@@ -1145,15 +1145,10 @@ fn execute_sync(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
         {
             return Err(WdError::script_timeout());
         }
-        // A synchronous script's return value is captured above, but it may have queued tasks that a
-        // live event loop would then run — most importantly `window.postMessage`, which delivers on a
-        // task. WPT's testdriver delivers action/test-completion results by having wptrunner
-        // `execute_script("window.postMessage(...)")`; without pumping the loop here that message
-        // never reaches the page's `message` listener and `test_driver` promises hang. Tick a few
-        // times so those tasks settle before we return.
-        for _ in 0..5 {
-            s.engine.tick();
-        }
+        // Apply pending scrolls and deliver postMessage (including WPT testdriver
+        // replies). A tick can also paint an entire frame. The server loop pumps
+        // subsequent tasks between requests, so leave later animation frames to it.
+        s.engine.tick();
         s.output(decode_eval_result(&raw)?)
     })
 }
@@ -2096,6 +2091,35 @@ mod tests {
     }
 
     #[test]
+    fn offscreen_skip_link_does_not_finish_startup_before_the_location_chooser() {
+        let mut engine = window_engine(320, 240, 1.).ok().unwrap();
+        engine.console_eval(
+            r##"
+            document.body.innerHTML = '<a href="#main" style="position:absolute;top:-80px">Skip to main content</a><main id="main" style="height:100vh"></main>';
+            let turns = 0;
+            function step() {
+                document.body.dataset.turn = ++turns;
+                if (turns === 18) {
+                    document.querySelector('main').innerHTML =
+                        '<label>Select your location<select><option>Albania</option><option>Japan</option></select></label>';
+                }
+                if (turns < 24) setTimeout(step, 0);
+            }
+            setTimeout(step, 0);
+            "##,
+        );
+        engine.render();
+        assert!(!engine.has_layout_content());
+        settle_initial_content(&mut engine, Instant::now(), Duration::from_secs(5));
+        assert!(engine.has_layout_content());
+        assert_eq!(engine.console_eval("turns"), "18");
+        assert_eq!(
+            engine.console_eval("document.querySelector('select').options.length"),
+            "2"
+        );
+    }
+
+    #[test]
     fn async_script_timeout_can_be_cleared() {
         let sessions = Mutex::default();
         let id = create_session(&sessions, r#"{"capabilities":{}}"#);
@@ -2136,6 +2160,39 @@ mod tests {
         let err = execute_async(id, r#"{"script":"","args":[]}"#, &sessions).unwrap_err();
         assert_eq!(err.code, "script timeout");
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn scroll_commands_yield_between_screenshots_on_an_animating_page() {
+        let sessions = Mutex::default();
+        let id = create_session(
+            &sessions,
+            r#"{"capabilities":{"alwaysMatch":{"windowRect":{"width":180,"height":100}}}}"#,
+        );
+        let run = |script: &str| {
+            execute_sync(
+                &id,
+                &serde_json::json!({"script":script,"args":[]}).to_string(),
+                &sessions,
+            )
+            .unwrap()
+        };
+        run("document.title='Scroll';document.body.innerHTML='<div style=\"height:3600px;background:linear-gradient(red,blue)\"></div>';window.framesRun=0;window.addEventListener('message',()=>window.delivered=true)");
+        assert_eq!(
+            get_title(&id, &sessions).unwrap(),
+            Json::Str("Scroll".into())
+        );
+        get_source(&id, &sessions).unwrap();
+        let first = screenshot(&id, &sessions).unwrap();
+        run("window.postMessage('ready','*'); requestAnimationFrame(function step(){framesRun++; if(framesRun<10) requestAnimationFrame(step)}); window.scrollTo(0,750)");
+        let second = screenshot(&id, &sessions).unwrap();
+        assert!(first.as_str() != second.as_str());
+        assert_eq!(
+            run("return [scrollY,framesRun <= 1,window.delivered].join()"),
+            Json::Str("750,true,true".into())
+        );
+        run("window.scrollTo(0,1750)");
+        assert_eq!(run("return scrollY"), Json::Num(1750.));
     }
 
     #[test]

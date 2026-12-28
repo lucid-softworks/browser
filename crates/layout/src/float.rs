@@ -25,6 +25,9 @@ pub(crate) struct FloatCtx {
     right_edge: f32,
     lefts: Vec<FloatRect>,
     rights: Vec<FloatRect>,
+    /// Bottom edges of outer floats in the same formatting context. These
+    /// affect clearance, but do not contribute to this block's auto height.
+    outer_clearance: Option<(f32, f32)>,
 }
 
 impl FloatCtx {
@@ -34,12 +37,20 @@ impl FloatCtx {
             right_edge,
             lefts: Vec::new(),
             rights: Vec::new(),
+            outer_clearance: None,
         }
+    }
+
+    pub(crate) fn inherit_clearance(&mut self, outer: &Self) {
+        self.outer_clearance = Some((
+            outer.clear_to(style::Clear::Left, f32::NEG_INFINITY),
+            outer.clear_to(style::Clear::Right, f32::NEG_INFINITY),
+        ));
     }
 
     /// True if no floats have been placed (the common case — lets callers skip all float work).
     pub(crate) fn is_empty(&self) -> bool {
-        self.lefts.is_empty() && self.rights.is_empty()
+        self.lefts.is_empty() && self.rights.is_empty() && self.outer_clearance.is_none()
     }
 
     /// The available horizontal band `[left, right]` for content occupying the vertical range
@@ -80,6 +91,14 @@ impl FloatCtx {
         let mut y = min_y;
         let want_left = matches!(clear, style::Clear::Left | style::Clear::Both);
         let want_right = matches!(clear, style::Clear::Right | style::Clear::Both);
+        if let Some((left, right)) = self.outer_clearance {
+            if want_left {
+                y = y.max(left);
+            }
+            if want_right {
+                y = y.max(right);
+            }
+        }
         if want_left {
             for f in &self.lefts {
                 y = y.max(f.bottom);
@@ -107,7 +126,9 @@ impl FloatCtx {
         let (x, y) = loop {
             let (l, r) = self.band(y, height);
             let avail = r - l;
-            if avail >= width || avail >= (self.right_edge - self.left_edge) {
+            // Compare the same rounded edge that intrinsic sizing used when summing widths.
+            // Subtracting the occupied span can lose enough precision to wrap an exact fit.
+            if l + width <= r || avail >= (self.right_edge - self.left_edge) {
                 // Fits in this band (or the band is already the full width — nothing more to gain
                 // by dropping further, so place it and let it overflow).
                 let x = match side {

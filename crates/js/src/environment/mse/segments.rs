@@ -226,7 +226,7 @@ fn parse(stream: &mut Stream, bytes: &[u8], offset: f64, audio_only: bool) -> Op
                         budget = budget.checked_sub(range.len())?;
                         target.push(Sample {
                             config: config.clone(),
-                            data: file.get(range)?.to_vec(),
+                            data: file.get(range)?.into(),
                             pts: sample.composition_timestamp as f64 / scale + offset,
                             duration: sample.duration as f64 / scale,
                             sync: sample.is_sync,

@@ -1,10 +1,19 @@
 //! CSSOM selector serialization. Namespace bindings are local to a stylesheet.
 use super::{syntax::*, tables::*};
 use std::collections::HashMap;
+#[derive(Default, PartialEq)]
+enum Context {
+    #[default]
+    Ordinary,
+    ScopeStart,
+    ScopeEnd,
+}
 #[derive(Default)]
 pub(super) struct Namespaces {
+    context: Context,
     pub default: Option<String>,
     pub prefixes: HashMap<String, String>,
+    strict: bool,
 }
 pub(super) fn namespace(s: &str) -> (&str, &str) {
     let s = s.trim();
@@ -154,8 +163,27 @@ fn part(s: &str) -> Option<&str> {
     }
 }
 impl Namespaces {
+    pub(super) fn scope(s: &str, limit: bool) -> Option<String> {
+        Self {
+            context: if limit {
+                Context::ScopeEnd
+            } else {
+                Context::ScopeStart
+            },
+            ..Self::default()
+        }
+        .normalize(s)
+    }
     pub fn normalize(&self, s: &str) -> Option<String> {
         self.list(css::strip_comments(s).trim(), 0)
+    }
+    pub(super) fn supported(s: &str) -> bool {
+        Self {
+            strict: true,
+            ..Self::default()
+        }
+        .normalize(s)
+        .is_some()
     }
     fn list(&self, s: &str, depth: usize) -> Option<String> {
         if depth > 48 {
@@ -180,6 +208,12 @@ impl Namespaces {
                 continue;
             }
             if matches!(c, '>' | '+' | '~') {
+                if out.is_empty() && self.context == Context::ScopeEnd && depth == 0 {
+                    out.push(c);
+                    out.push(' ');
+                    s = s[1..].trim_start();
+                    continue;
+                }
                 if out.is_empty() || out.ends_with(' ') {
                     return None;
                 }
@@ -190,6 +224,10 @@ impl Namespaces {
                 continue;
             }
             match c {
+                '&' if self.context == Context::ScopeEnd => {
+                    out.push('&');
+                    s = &s[1..];
+                }
                 '.' | '#' => {
                     let name = ident(&s[1..])?;
                     out.push(c);
@@ -217,6 +255,11 @@ impl Namespaces {
                     } else {
                         ""
                     };
+                    if self.context != Context::Ordinary
+                        && (double || PSEUDO_ELEMENTS.contains(&name.as_str()))
+                    {
+                        return None;
+                    }
                     if name.starts_with("view-transition") {
                         if !double || depth != 0 {
                             return None;
@@ -227,6 +270,14 @@ impl Namespaces {
                             functional.then_some(arg),
                             s,
                         )?);
+                        break;
+                    }
+                    if name == "slotted" {
+                        if !double || !functional || depth != 0 {
+                            return None;
+                        }
+                        out.push_str("::");
+                        out.push_str(&style::slotted_pseudo(arg, s, self.strict)?);
                         break;
                     }
                     if PSEUDO_ELEMENTS.contains(&name.as_str()) && arg.is_empty() {

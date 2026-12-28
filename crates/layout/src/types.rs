@@ -316,6 +316,8 @@ pub struct LayoutBox {
     pub(crate) stacked_item: bool,
     /// A collapsed separator after an atomic inline, consumed only if another item follows on the line.
     pub(crate) trailing_space: bool,
+    /// CSS pixels available below a sticky box in its original containing block.
+    pub(crate) sticky_travel: f32,
     /// The inline whose anonymous block contains this in-flow block. Its
     /// margins still hit the inline even though the boxes are laid out as siblings.
     pub(crate) split_inline_parent: Option<dom::NodeId>,
@@ -360,6 +362,7 @@ impl LayoutBox {
             may_overflow_vertically: false,
             stacked_item: false,
             trailing_space: false,
+            sticky_travel: 0.,
             split_inline_parent: None,
             children_collapse_through: false,
             input_size: None,

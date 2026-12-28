@@ -362,6 +362,22 @@ pub(crate) fn has_math_func(value: &str) -> bool {
         || lower.contains("clamp(")
 }
 
+/// Each decoration can occur once, in any order. CSSOM uses grammar order.
+pub fn text_decoration_line(value: &str) -> Option<String> {
+    let value = value.trim().to_ascii_lowercase();
+    if matches!(value.as_str(), "none" | "spelling-error" | "grammar-error") {
+        return Some(value);
+    }
+    let mut lines = Vec::new();
+    for line in ["underline", "overline", "line-through", "blink"] {
+        if value.split_ascii_whitespace().any(|word| word == line) {
+            lines.push(line);
+        }
+    }
+    (!lines.is_empty() && lines.len() == value.split_ascii_whitespace().count())
+        .then(|| lines.join(" "))
+}
+
 /// Only predefined counter styles fold case. Author-supplied identifiers
 /// and string markers retain their spelling.
 pub fn counter_style_name(value: &str) -> String {
@@ -551,6 +567,16 @@ pub(crate) fn parse_inset_value(val: &str, font_size: f32) -> InsetValue {
 /// into an [`InsetValue::Calc`]. The length part is absolutized to px. Terms may appear in either
 /// order. Returns `None` if the expression isn't this shape (caller falls back).
 pub(crate) fn parse_calc_percent(val: &str, font_size: f32) -> Option<InsetValue> {
+    if val.contains("progress(") && val.contains('%') {
+        if let Some(math::Quantity::Length(px, pct)) =
+            math::parse(val, math::Metrics::current(font_size))
+        {
+            return Some(InsetValue::Calc {
+                pct: pct as f32,
+                px: px as f32,
+            });
+        }
+    }
     // Strip the outer `calc(...)`.
     let inner = val.trim().strip_prefix("calc(")?.strip_suffix(')')?.trim();
     let mut pct = 0.0f32;

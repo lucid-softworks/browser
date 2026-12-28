@@ -127,21 +127,25 @@ pub(super) fn complete(ctx: &mut Ctx, xhr: &Value, result: Js<Envelope>, sync: b
     let text = js_str(ctx, &env.text);
     ctx.member_set(xhr, "responseText", text.clone())?;
     let response = match &*field(ctx, xhr, "responseType")? {
-        "blob" => {
-            let mime = match ctx.member_get(xhr, "__overrideMime")? {
-                Value::Str(value) => Value::Str(value),
-                _ => Value::str(
-                    env.headers
-                        .get("content-type")
-                        .and_then(|raw| mime::serialize(raw))
-                        .unwrap_or_else(|| "text/xml".into()),
-                ),
-            };
+        kind @ ("arraybuffer" | "blob") => {
             let data = match env.binary {
                 Some(encoded) => primitives::base64_decode(&encoded).ok_or_else(|| failed(ctx))?,
                 None => env.text.into_bytes(),
             };
-            blob::make(ctx, &data, mime)?
+            if kind == "arraybuffer" {
+                blob::buffer(ctx, &data)?
+            } else {
+                let mime = match ctx.member_get(xhr, "__overrideMime")? {
+                    Value::Str(value) => Value::Str(value),
+                    _ => Value::str(
+                        env.headers
+                            .get("content-type")
+                            .and_then(|raw| mime::serialize(raw))
+                            .unwrap_or_else(|| "text/xml".into()),
+                    ),
+                };
+                blob::make(ctx, &data, mime)?
+            }
         }
         "json" => {
             let json = global(ctx, "JSON")?;

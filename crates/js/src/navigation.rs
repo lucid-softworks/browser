@@ -92,7 +92,7 @@ fn install_relation(
             ctx.invoke(wrap, Value::Undefined, &[Value::Num(target.0 as f64)])
         }),
     );
-    ctx.define_accessor_value(obj, name, Some(get), None, true);
+    ctx.define_accessor_value(obj, name, Some(get), None, false);
 }
 
 pub(super) fn install_element_children(ctx: &Ctx, obj: &Value, id: dom::NodeId) {
@@ -114,5 +114,5 @@ pub(super) fn install_element_children(ctx: &Ctx, obj: &Value, id: dom::NodeId) 
             Ok(Value::Num(count as f64))
         }),
     );
-    ctx.define_accessor_value(obj, "childElementCount", Some(count), None, true);
+    ctx.define_accessor_value(obj, "childElementCount", Some(count), None, false);
 }

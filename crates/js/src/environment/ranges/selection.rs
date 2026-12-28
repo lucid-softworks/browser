@@ -172,7 +172,7 @@ fn run(ctx: &mut Ctx, s: Value, op: &str, args: &[Value]) -> Js {
             if empty {
                 Ok(Value::str(""))
             } else {
-                invoke(ctx, &r, "toString", &[])
+                contents::stringify(ctx, &r, true)
             }
         }
     }

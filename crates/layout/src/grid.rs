@@ -75,7 +75,7 @@ pub(crate) fn layout_grid(
     measurer: &dyn TextMeasurer,
 ) -> f32 {
     let cs = style_of(boxx, styles).cloned().unwrap_or_default();
-    let content = boxx.dimensions.content;
+    let mut content = boxx.dimensions.content;
 
     // In-flow item indices.
     let mut items: Vec<usize> = boxx
@@ -296,10 +296,26 @@ pub(crate) fn layout_grid(
 
     // Size newly created implicit columns using the existing Auto track policy.
     col_tracks.resize(num_cols, style::TrackSize::Auto);
+    // Under a max-content constraint, auto tracks grow to each column’s
+    // max-content contribution, including implicit columns. Sharing the
+    // viewport width would wrap each card before its scroller could overflow.
+    if cs.width_max_content && !row_lanes {
+        for track in &mut col_tracks {
+            if *track == style::TrackSize::Auto {
+                *track = style::TrackSize::MaxContent;
+            }
+        }
+    }
     // Resolve single-column contributions before sharing space with other tracks.
     let mut minima = vec![0f32; num_cols];
     let mut maxima = vec![0f32; num_cols];
-    let stretch = matches!(cs.justify_content_css.as_str(), "normal" | "stretch");
+    // Flexible tracks consume free space before alignment. First let an
+    // adjacent auto track grow from its minimum up to max-content, so
+    // breakable text is not forced down to the longest single word.
+    let flexible = col_tracks.iter().any(
+        |track| matches!(track, style::TrackSize::Fr(f) | style::TrackSize::MinFr(_, f) if *f > 0.),
+    );
+    let stretch = !flexible && matches!(cs.justify_content_css.as_str(), "normal" | "stretch");
     // Collect each item's contribution once, after placement has created
     // implicit tracks. An intrinsic minimum may exceed a fixed maximum.
     for p in placed
@@ -328,6 +344,10 @@ pub(crate) fn layout_grid(
             || style_of(child, styles).is_some_and(|s| s.width_max_content);
         let min = if definite {
             intrinsic_width(child, styles, measurer)
+        } else if style_of(child, styles).is_some_and(is_flex_row) {
+            // Text alone misses replaced flex items. Use the row's min-content
+            // contributions, including definite image widths and flex bases.
+            intrinsic_width_for(child, styles, measurer, true)
         } else {
             crate::table::cell_min_content_width(child, styles, measurer)
         };
@@ -360,6 +380,11 @@ pub(crate) fn layout_grid(
     for c in 0..num_cols {
         col_x[c + 1] =
             col_x[c] + col_widths[c] + if c + 1 < num_cols { cs.column_gap } else { 0.0 };
+    }
+
+    if cs.width_max_content && !row_lanes {
+        content.width = clamp_width(boxx, col_x[num_cols], content.width, styles);
+        boxx.dimensions.content.width = content.width;
     }
 
     // Regular grids resolve widths inside a column span. Lane widths were
@@ -411,7 +436,26 @@ pub(crate) fn layout_grid(
         let laid = if matches!(child.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
             child.dimensions.content.height
         } else {
-            layout_flex_item_contents(child, ctx, styles, measurer)
+            // The track has supplied a definite inline size even when the
+            // item has no explicit width. Reserve its preferred block size
+            // in the auto row before any descendants or images have loaded.
+            let preferred = if ccs.height.is_none() && ccs.height_pct.is_none() {
+                ratio_content_height(
+                    &ccs,
+                    cw,
+                    edges_h - m.left - m.right,
+                    edges_v - m.top - m.bottom,
+                )
+            } else {
+                None
+            };
+            // Percentage-height descendants depend on this definite ratio size,
+            // even during the measurement pass before external images load.
+            if let Some(height) = preferred {
+                child.dimensions.content.height = height;
+            }
+            let natural = layout_flex_item_contents(child, ctx, styles, measurer);
+            natural.max(preferred.unwrap_or_default())
         };
         measured_h[p.idx] = laid;
         let mb_top = child.dimensions.margin_box().y;
@@ -481,10 +525,17 @@ pub(crate) fn layout_grid(
         .children
         .iter()
         .map(|c| {
-            match style_of(c, styles)
-                .map(|s| s.align_self)
-                .unwrap_or(style::AlignSelf::Auto)
-            {
+            let item = style_of(c, styles);
+            // Normal alignment preserves a preferred ratio in a taller row.
+            // Explicit stretch still fills the row.
+            if item.is_some_and(|s| {
+                s.aspect_ratio.is_some()
+                    && (s.align_self_css == "normal"
+                        || s.align_self_css == "auto" && cs.align_items_css == "normal")
+            }) {
+                return style::AlignSelf::FlexStart;
+            }
+            match item.map(|s| s.align_self).unwrap_or(style::AlignSelf::Auto) {
                 style::AlignSelf::Auto => crate::flex::align_items_to_self(cs.align_items),
                 other => other,
             }
@@ -743,8 +794,7 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
         share = remaining / (caps.len() - i) as f32;
         remaining = (remaining - share.min(*limit)).max(0.);
     }
-    // Auto tracks take an equal share of remaining if no fr; if fr present, auto → 0 (min-content
-    // approximated as 0 for simplicity).
+    // Stretch any remaining auto tracks only after flexible sizing.
     let auto_each = if fr_total == 0.0 && auto_count > 0 {
         remaining / auto_count as f32
     } else {

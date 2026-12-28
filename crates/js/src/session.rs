@@ -1072,7 +1072,14 @@ pub(crate) fn session_thread_main(
     // The script realm keeps the response URL, while relative imports use
     // the document base just like the engine's initial module graph.
     let module_base = document_base_url(&shared.borrow(), &url);
-    let registry = install_module_loader(&mut engine, modules, fetcher.clone(), &module_base);
+    let registry = install_module_loader(
+        &mut engine,
+        modules,
+        fetcher.clone(),
+        &module_base,
+        &url,
+        &shared.borrow(),
+    );
     {
         let scope = engine.ctx();
         // Share one fetcher between the module loader and the JS `fetch()` primitive (as run_modules).
@@ -1181,6 +1188,7 @@ pub(crate) fn session_thread_main(
         // Load drain done; switch the timer clock to real time so subsequent ticks/events run
         // setInterval/setTimeout/rAF over actual elapsed time.
         call_global_fn(scope, "__enterRealtime", &[]);
+        crate::worker::enter_realtime(scope);
 
         // Send the initial snapshot back to Session::new's caller.
         let _ = init_tx.send((shared.borrow().clone(), results));
@@ -1593,6 +1601,61 @@ mod session_tests {
         session.repl_eval("p.clearRect(0,0,2,1); p.fillStyle='red'; p.fillRect(0,0,1,1)");
         session.set_canvas_pixels(frame);
         assert_eq!(session.repl_eval(read).0, "255,0,0,255,0,0,0,0");
+    }
+
+    #[test]
+    fn interactive_load_checkpoints_lifecycle_and_defers_tasks_until_a_tick() {
+        let host = HostContext::default();
+        host.defer_startup_tasks();
+        let _guard = host.enter();
+        // Hold the transport until after the first snapshot. The timeout
+        // also lets a regressed implementation finish instead of hanging.
+        let (release, pending) = std::sync::mpsc::channel();
+        let pending = std::sync::Mutex::new(pending);
+        let (session, _, out) = Session::new(
+            html::parse("<body></body>"),
+            vec![r#"
+                const order = ['script'];
+                fetch('/pending').then(r => r.text()).then(text => console.log(text));
+                addEventListener('load', () => {
+                    order.push('load');
+                    Promise.resolve().then(() => console.log(order.concat('promise').join()));
+                    setTimeout(() => console.log('timer'), 0);
+                });
+            "#
+            .into()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.test/",
+            Box::new(|_| None),
+            Arc::new(move |_, _, _, _| {
+                pending
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .ok()?;
+                Some(r#"{"status":200,"ok":true,"url":"https://example.test/pending","body":"delivered"}"#.into())
+            }),
+            Arc::new(|_, _, _, _| Err("no sockets".into())),
+            Arc::new(|_| String::new()),
+            Arc::new(|_, _| false),
+            None,
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(out[0].console, ["script,load,promise"]);
+        let (_, log) = session.tick().expect("deferred timer");
+        assert_eq!(log, ["timer"]);
+        release.send(()).unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            if let Some((_, lines)) = session.tick() {
+                if lines.iter().any(|line| line == "delivered") {
+                    break;
+                }
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::yield_now();
+        }
     }
 
     #[test]

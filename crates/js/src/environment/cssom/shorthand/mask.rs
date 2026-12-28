@@ -34,11 +34,20 @@ fn position(tokens: &[&str]) -> Option<String> {
         _ => return None,
     })
 }
-fn layer(input: &str) -> Option<[String; 8]> {
+/// Both layered shorthands share image, position, size, repeat, origin and
+/// clip grammar. Their last two slots and initial boxes differ.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Mask,
+    Background,
+    FinalBackground,
+}
+pub(super) fn layer(input: &str, kind: Kind) -> Option<[String; 8]> {
+    let mask = kind == Kind::Mask;
     if input.is_empty() {
         return None;
     }
-    let mut fields = INITIAL.map(str::to_owned);
+    let mut fields = if mask { INITIAL } else { background::INITIAL }.map(str::to_owned);
     let tokens = if let Some(i) = find(input, '/') {
         let mut tokens = words(&input[..i]);
         tokens.push("/");
@@ -68,8 +77,19 @@ fn layer(input: &str) -> Option<[String; 8]> {
         after_position = false;
         let index = match token {
             "none" => 0,
-            "match-source" | "alpha" | "luminance" => 7,
-            "add" | "subtract" | "intersect" | "exclude" => 6,
+            "match-source" | "alpha" | "luminance" if mask => 7,
+            "add" | "subtract" | "intersect" | "exclude" if mask => 6,
+            "fixed" | "scroll" | "local" if !mask => 6,
+            _ if kind == Kind::FinalBackground
+                && !wide(token)
+                && super::super::validation::color(token) =>
+            {
+                7
+            }
+            "border-area" | "text" if !mask => {
+                boxes.push(token);
+                continue;
+            }
             "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "round" | "space" => {
                 if !repeats.is_empty() {
                     return None;
@@ -84,6 +104,9 @@ fn layer(input: &str) -> Option<[String; 8]> {
             }
             "border-box" | "padding-box" | "content-box" | "fill-box" | "stroke-box"
             | "view-box" | "no-clip" => {
+                if !mask && !matches!(token, "border-box" | "padding-box" | "content-box") {
+                    return None;
+                }
                 boxes.push(token);
                 continue;
             }
@@ -150,6 +173,19 @@ fn layer(input: &str) -> Option<[String; 8]> {
         }
         _ => return None,
     };
+    if !mask {
+        let (origin, clip) = match boxes.as_slice() {
+            [] => ("padding-box", "border-box"),
+            ["border-area", "text"] | ["text", "border-area"] => ("border-box", "border-area text"),
+            [a @ ("border-area" | "text")] => ("border-box", *a),
+            [a] => (*a, *a),
+            [a, b] if !matches!(*a, "text" | "border-area") => (*a, *b),
+            _ => return None,
+        };
+        fields[4] = origin.into();
+        fields[5] = clip.into();
+        return Some(fields);
+    }
     let (origin, clip) = match boxes.as_slice() {
         [] => ("border-box", "border-box"),
         ["no-clip"] => ("border-box", "no-clip"),
@@ -166,7 +202,7 @@ fn layer(input: &str) -> Option<[String; 8]> {
 pub(crate) fn expand(value: &str) -> Option<Vec<String>> {
     let layers = split(value, |c| c == ',')
         .into_iter()
-        .map(layer)
+        .map(|s| layer(s, Kind::Mask))
         .collect::<Option<Vec<_>>>()?;
     let mut out: Vec<String> = (0..8)
         .map(|i| {

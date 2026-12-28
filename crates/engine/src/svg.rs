@@ -440,6 +440,12 @@ fn apply_paint(
                 a: 255,
             });
         }
+        // Explicitly unpainted CSS paths (e.g. an open outline) must not
+        // acquire the default black fill when the path closes for filling.
+        if let Some(fill) = cs.extra_properties.get("fill") {
+            st.fill_url = paint_url_id(fill);
+            st.fill = resolve_paint(fill, st.fill, current);
+        }
         // Forced colors: a painted fill/stroke resolves to the element's (already-forced)
         // currentColor, unless the element opted out with forced-color-adjust:none. A `url()` paint
         // (gradient/pattern) is left alone — its own stops carry the forced/system colors.
@@ -553,10 +559,17 @@ fn viewbox_affine(el: &dom::ElementData, out_w: f32, out_h: f32) -> Affine {
 
 /// Find the first element in the document with `id="id"` (for `<use xlink:href="#id">` resolution).
 fn find_by_id(doc: &Document, id: &str) -> Option<NodeId> {
-    (0..doc.len()).map(NodeId).find(|&n| {
-        matches!(&doc.get(n).data,
-            NodeData::Element(e) if e.attrs.get("id").map(|s| s == id).unwrap_or(false))
-    })
+    // Template clones can leave a detached definition with the same ID in
+    // the arena. Fragment references use the first match in document order.
+    let mut pending = vec![doc.root()];
+    while let Some(node) = pending.pop() {
+        let entry = doc.get(node);
+        if matches!(&entry.data, NodeData::Element(el) if el.id()==Some(id)) {
+            return Some(node);
+        }
+        pending.extend(entry.children.iter().rev().copied());
+    }
+    None
 }
 
 struct RenderContext<'a> {
@@ -838,8 +851,12 @@ fn render_element_body(
                     .fill_url
                     .as_deref()
                     .and_then(|id| render_pattern(doc, id, child_m, context, depth + 1));
+                let gradient = child_state
+                    .fill_url
+                    .as_deref()
+                    .and_then(|id| resolve_gradient(doc, id, context.styles));
                 paint_shape(
-                    doc,
+                    gradient,
                     surf,
                     subpaths,
                     closed,
@@ -1089,7 +1106,7 @@ fn grad_coord(el: &dom::ElementData, name: &str, default: f32) -> f32 {
 /// Resolve a gradient element (by id) into a [`Gradient`]: its stops (following one level of
 /// `xlink:href` stop inheritance), geometry, units, and `gradientTransform`. `None` if the id isn't a
 /// gradient or has no stops.
-fn resolve_gradient(doc: &Document, id: &str) -> Option<Gradient> {
+fn resolve_gradient(doc: &Document, id: &str, styles: Option<&StyleMap>) -> Option<Gradient> {
     let node = find_by_id(doc, id)?;
     let el = match &doc.get(node).data {
         NodeData::Element(e) => e,
@@ -1109,12 +1126,12 @@ fn resolve_gradient(doc: &Document, id: &str) -> Option<Gradient> {
         .unwrap_or_else(Affine::identity);
 
     // Stops: this element's <stop> children, else inherited via xlink:href (one hop).
-    let mut stops = collect_stops(doc, node);
+    let mut stops = collect_stops(doc, node, styles);
     if stops.is_empty() {
         if let Some(href) = attr(el, "href").or_else(|| attr(el, "xlink:href")) {
             if let Some(rid) = href.trim().strip_prefix('#') {
                 if let Some(rnode) = find_by_id(doc, rid) {
-                    stops = collect_stops(doc, rnode);
+                    stops = collect_stops(doc, rnode, styles);
                 }
             }
         }
@@ -1146,7 +1163,7 @@ fn resolve_gradient(doc: &Document, id: &str) -> Option<Gradient> {
 }
 
 /// Collect `<stop>` children (offset + resolved color incl. stop-opacity) of a gradient element.
-fn collect_stops(doc: &Document, grad: NodeId) -> Vec<GradStop> {
+fn collect_stops(doc: &Document, grad: NodeId, styles: Option<&StyleMap>) -> Vec<GradStop> {
     let mut out = Vec::new();
     for &c in &doc.get(grad).children {
         let el = match &doc.get(c).data {
@@ -1169,8 +1186,14 @@ fn collect_stops(doc: &Document, grad: NodeId) -> Vec<GradStop> {
         let is_system = stop_color_str
             .as_deref()
             .is_some_and(|c| style::is_system_color_keyword(&c.trim().to_ascii_lowercase()));
-        let mut color = stop_color_str
-            .and_then(|c| parse_css_color(c.trim()))
+        // CSS may supply the stop through a class or custom property on
+        // the gradient definition, independently of the referencing shape.
+        let computed = styles
+            .and_then(|map| map.get(&c))
+            .and_then(|cs| cs.extra_colors.as_ref()?.get("stop-color"))
+            .map(|&(r, g, b)| Color { r, g, b, a: 255 });
+        let mut color = computed
+            .or_else(|| stop_color_str.and_then(|c| parse_css_color(c.trim())))
             .unwrap_or(Color {
                 r: 0,
                 g: 0,
@@ -1436,7 +1459,7 @@ fn render_pattern(
 
 /// Fill (all subpaths together, honoring fill-rule) then stroke (each subpath) a flattened shape.
 fn paint_shape(
-    doc: &Document,
+    mut gradient: Option<Gradient>,
     surf: &mut Surface,
     subpaths: &[Vec<(f32, f32)>],
     closed: &[bool],
@@ -1444,11 +1467,6 @@ fn paint_shape(
     m: &Affine,
     pattern: Option<&Pattern>,
 ) {
-    // Gradient fill takes precedence over the solid fallback when the ref resolves.
-    let mut gradient = state
-        .fill_url
-        .as_deref()
-        .and_then(|id| resolve_gradient(doc, id));
     // Forced colors: a non-system gradient stop resolves to the shape's forced currentColor (so a
     // gradient of author colors collapses to solid); system-color stops are preserved.
     if let (Some(g), Some((r, gn, b))) = (gradient.as_mut(), state.force_stops) {
@@ -1956,6 +1974,37 @@ mod tests {
             0,
             "the original defs rect is not drawn in place"
         );
+    }
+
+    #[test]
+    fn css_gradient_stops_and_unfilled_outlines_preserve_the_background() {
+        let mut doc = html::parse(
+            r##"<svg width="50" height="10">
+          <defs><linearGradient id="snow"><stop offset="0" stop-color="red"/></linearGradient>
+          <linearGradient id="snow"><stop class="top" offset="0" stop-color="black"/>
+          <stop class="bottom" offset="1"/></linearGradient></defs>
+          <rect fill="url(#snow)" width="20" height="10"/>
+          <rect class="paint" x="20" width="20" height="10"/>
+          <path class="outline" d="M0 0H50V10H0Z" fill="black"/>
+        </svg>"##,
+        );
+        let stale = find_by_id(&doc, "snow").unwrap();
+        let parent = doc.get(stale).parent.unwrap();
+        doc.get_mut(parent).children.retain(|&id| id != stale);
+        doc.get_mut(stale).parent = None;
+        let sheet = css::parse(
+            "svg{--ice:#cceeff}
+            .top{stop-color:white}.bottom{stop-color:var(--ice)}
+            .paint{fill:url(#snow)}.outline{fill:none;stroke:blue}",
+        );
+        let styles = style::cascade(&doc, &[sheet]);
+        let img = rasterize_svg(&doc, svg_id(&doc), 50, 10, None, Some(&styles));
+        for x in [0, 20] {
+            assert!(px(&img, x + 2, 5).0 > 240);
+            assert!(px(&img, x + 18, 5).0 < 220);
+            assert_eq!(px(&img, x + 18, 5).2, 255);
+        }
+        assert_eq!(px(&img, 45, 5).3, 0);
     }
 
     #[test]

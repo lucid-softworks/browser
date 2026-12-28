@@ -216,6 +216,7 @@ pub(crate) fn drain_event_loop(
     }
 
     crate::iframe::begin_frame_drain(scope);
+    crate::worker::begin_drain(scope);
     // Reset the per-drain interval-fired set, then fire lifecycle events
     // (readystatechange/DOMContentLoaded/load) — idempotent, so re-running on a tick costs nothing.
     call_global_fn(scope, "__beginDrain", &[]);
@@ -227,6 +228,9 @@ pub(crate) fn drain_event_loop(
     let tick = scope.op_state().take::<HostTick>().is_some();
     let initial_version = tick.then(|| host_state(scope).dom_version.get());
     let load = scope.op_state().take::<LoadStart>();
+    // Interactive hosts have their own frame clock. Leave all queued tasks
+    // and network completions pending until the first live rendering turn.
+    let defer_tasks = load.is_some() && crate::HostContext::current().startup_tasks_deferred();
     let start = load
         .as_ref()
         .map_or_else(std::time::Instant::now, |load| load.0);
@@ -245,6 +249,9 @@ pub(crate) fn drain_event_loop(
     // loop stays alive on the network budget while either the page or a worker has requests pending.
     let mut worker_in_flight = 0usize;
     loop {
+        if defer_tasks {
+            break;
+        }
         if scope.execution_cancelled() {
             if let Some(last) = results.last_mut() {
                 last.error = Some(EXECUTION_STOPPED.to_string());
@@ -277,7 +284,11 @@ pub(crate) fn drain_event_loop(
         // ticks cheap. Worker fetches resolve inside pump_workers below, which also reports the live
         // worker in-flight count.
         let in_flight = page_in_flight + worker_in_flight;
-        budget = if in_flight > 0 {
+        // Sequential dynamic imports can yield through timers between fetches.
+        // Keep the network budget during startup while imports make progress.
+        budget = if in_flight > 0
+            || (load.is_some() && crate::modules::loading_modules(scope, idle_budget))
+        {
             network_budget
         } else {
             idle_budget
@@ -376,12 +387,12 @@ pub(crate) fn drain_event_loop(
 
     // One final sweep: settle any completions that landed after the loop's last check, then run a
     // microtask checkpoint so their `.then` chains progress before we snapshot.
-    if resolve_completed_fetches(scope, fetch_rx) {
+    if !defer_tasks && resolve_completed_fetches(scope, fetch_rx) {
         did_work = true;
         microtask_checkpoint(scope);
     }
     // Same final sweep for WebSocket events that arrived after the loop's last pass.
-    if deliver_ws_events(scope, ws_evt_rx) {
+    if !defer_tasks && deliver_ws_events(scope, ws_evt_rx) {
         did_work = true;
         microtask_checkpoint(scope);
     }
@@ -389,7 +400,8 @@ pub(crate) fn drain_event_loop(
     // The final sweeps must not restart a backlog after a live load yielded.
     // Pending callbacks remain in the same realm for subsequent render turns.
     let can_run_task = || {
-        !render_turn
+        !defer_tasks
+            && !render_turn
             && (load.is_none() || (iterations < EVENT_LOOP_CAP && start.elapsed() < budget))
     };
 
@@ -490,21 +502,41 @@ pub(crate) fn run_due_timers(scope: &mut Ctx) -> bool {
     timers::run_phase(scope, "")
 }
 
-/// Drain all currently-available background fetch completions (non-blocking `try_recv`) and settle
+/// Drain available background fetch completions (non-blocking `try_recv`) and settle
 /// each one's JS promise. Returns whether any completion was delivered. No-op when `fetch_rx` is
 /// `None` (the no-DOM / eval paths that never start async fetches).
 pub(crate) fn resolve_completed_fetches(
     scope: &mut Ctx,
     fetch_rx: Option<&Receiver<FetchCompletion>>,
 ) -> bool {
+    // Reserve half the 12 ms task window for non-network work on live tabs.
+    let budget = scope
+        .op_state()
+        .has::<RenderTurns>()
+        .then_some(std::time::Duration::from_millis(6));
+    drain_fetches(scope, fetch_rx, budget)
+}
+
+fn drain_fetches(
+    scope: &mut Ctx,
+    fetch_rx: Option<&Receiver<FetchCompletion>>,
+    budget: Option<std::time::Duration>,
+) -> bool {
     let rx = match fetch_rx {
         Some(rx) => rx,
         None => return false,
     };
+    // Building a Response decodes its body. A service worker precaching a
+    // large application can keep this queue full for seconds. Leave time
+    // for the promise checkpoint and rendering, then resume in FIFO order.
+    let start = std::time::Instant::now();
     let mut any = false;
     while let Ok(completion) = rx.try_recv() {
         deliver_fetch_completion(scope, completion);
         any = true;
+        if budget.is_some_and(|limit| start.elapsed() >= limit) {
+            break;
+        }
     }
     any
 }
@@ -517,7 +549,17 @@ pub(crate) fn deliver_fetch_completion(scope: &mut Ctx, completion: FetchComplet
         state.in_flight.set(state.in_flight.get().saturating_sub(1));
     }
     match env {
-        Some(envelope) => {
+        Some(response @ crate::FetchResponse::Http { .. }) => {
+            let state = host_state(scope);
+            let key = id.to_string();
+            state
+                .fetch_responses
+                .borrow_mut()
+                .insert(key.clone(), response);
+            let _ = crate::environment::network::deliver_native(scope, &key);
+            state.fetch_responses.borrow_mut().remove(&key);
+        }
+        Some(crate::FetchResponse::Json(envelope)) => {
             let envelope = js_str(scope, &envelope);
             call_global_fn(scope, "__resolveFetch", &[Value::Num(id as f64), envelope]);
         }
@@ -574,4 +616,23 @@ pub(crate) fn deliver_ws_event(scope: &mut Ctx, id: u64, kind: u8, payload: &str
         "__wsDeliver",
         &[Value::Num(id as f64), Value::Num(kind as f64), payload],
     );
+}
+
+#[test]
+fn a_fetch_sweep_leaves_later_responses_queued_when_the_frame_budget_expires() {
+    let mut engine = lumen::Engine::new();
+    let ctx = engine.ctx();
+    let (tx, rx) = std::sync::mpsc::channel();
+    for id in 1..=3 {
+        tx.send((id, None)).unwrap();
+    }
+    // A live turn always makes progress, even with no time left.
+    assert!(drain_fetches(
+        ctx,
+        Some(&rx),
+        Some(std::time::Duration::ZERO)
+    ));
+    assert_eq!(rx.try_recv().unwrap().0, 2);
+    assert!(drain_fetches(ctx, Some(&rx), None));
+    assert!(!drain_fetches(ctx, Some(&rx), None));
 }
