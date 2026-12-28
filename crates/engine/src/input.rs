@@ -29,11 +29,15 @@ impl Engine {
     /// Take a navigation requested by page script or an uncancelled link/form activation.
     /// The host owns its history and loads the destination after the event has completed.
     pub fn take_navigation_request(&mut self) -> Option<(String, bool)> {
+        self.take_navigation_with_body()
+            .map(|(url, replace, _)| (url, replace))
+    }
+    pub fn take_navigation_with_body(&mut self) -> Option<(String, bool, Option<String>)> {
         let _host = self.js_context.enter();
         if let LoadState::Failed { url, retry, .. } = &mut self.state {
-            return std::mem::take(retry).then(|| (url.clone(), true));
+            return std::mem::take(retry).then(|| (url.clone(), true, None));
         }
-        js::take_pending_navigation()
+        js::take_navigation_with_body()
     }
 
     /// Traverse a fragment history entry in the existing JS realm. Return false when the host

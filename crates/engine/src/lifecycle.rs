@@ -329,17 +329,33 @@ impl Engine {
 
     /// Limit the top-level network request to the caller's remaining navigation budget.
     pub fn load_url_until(&mut self, url: &str, deadline: Option<Instant>) -> i32 {
-        self.load_url_inner(url, true, None, deadline)
+        self.load_url_inner(url, true, None, deadline, None)
+    }
+    pub fn load_form_until(
+        &mut self,
+        url: &str,
+        deadline: Option<Instant>,
+        body: Option<&str>,
+    ) -> i32 {
+        self.load_url_inner(url, true, None, deadline, body)
     }
 
     /// For shells with their own tab badges. Offer an early paint while scripts
     /// and other resources are still pending, and skip the unused icon request.
-    pub fn load_page(&mut self, url: &str, mut preview: impl FnMut(Framebuffer)) -> i32 {
+    pub fn load_page(&mut self, url: &str, preview: impl FnMut(Framebuffer)) -> i32 {
+        self.load_page_with_body(url, None, preview)
+    }
+    pub fn load_page_with_body(
+        &mut self,
+        url: &str,
+        body: Option<&str>,
+        mut preview: impl FnMut(Framebuffer),
+    ) -> i32 {
         // Wait for author code and child realms to stop, but allow one old
         // heap to be released in parallel. Join it by the next load or close.
         self.retiring = self.session.take().map(js::Session::retire);
         self.prepare_navigation();
-        self.load_url_inner(url, false, Some(&mut preview), None)
+        self.load_url_inner(url, false, Some(&mut preview), None, body)
     }
 
     fn paint_html_prefix(
@@ -387,6 +403,7 @@ impl Engine {
         fetch_icon: bool,
         mut preview: Option<&mut dyn FnMut(Framebuffer)>,
         deadline: Option<Instant>,
+        body: Option<&str>,
     ) -> i32 {
         let _host = self.js_context.enter();
         self.font_faces.clear();
@@ -439,7 +456,7 @@ impl Engine {
         let (parser, result) = loop {
             let mut parser = html::StreamParser::new();
             let mut last_paint: Option<Instant> = None;
-            let result = net::fetch_navigation_chunks(&target, deadline, &mut |chunk, hint| {
+            let result = net::navigate_with_body(&target, deadline, body, &mut |chunk, hint| {
                 // Try an early screen of text, then retry once for large heads. The full
                 // parse will check the base URL and stylesheet list again.
                 let before = parser.bytes().len();
@@ -793,10 +810,10 @@ impl Engine {
         let sources = collect_style_sources(doc, base);
         let has_external = sources
             .iter()
-            .any(|s| matches!(s, StyleSource::External(_, _)));
+            .any(|s| matches!(s, StyleSource::External(_, _, _)));
         let inline_font_face = sources
             .iter()
-            .any(|s| matches!(s, StyleSource::Inline(t, _) if t.contains("@font-face")));
+            .any(|s| matches!(s, StyleSource::Inline(t, _,_) if t.contains("@font-face")));
         if !has_external && !inline_font_face {
             return;
         }

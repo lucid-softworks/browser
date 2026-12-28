@@ -1201,7 +1201,42 @@ pub fn fetch_navigation_chunks(
     deadline: Option<std::time::Instant>,
     on_chunk: &mut NavigationSink<'_>,
 ) -> Result<ResponseMeta, RequestFailure> {
-    // GET-only streaming: no request body or custom headers. Records the network log exactly once.
+    navigate_with_body(url, deadline, None, on_chunk)
+}
+
+/// URL-encoded, same-origin form submissions use the usual navigation
+/// response path but never replay a POST on transport errors.
+pub fn navigate_with_body(
+    url: &str,
+    deadline: Option<std::time::Instant>,
+    body: Option<&str>,
+    on_chunk: &mut NavigationSink<'_>,
+) -> Result<ResponseMeta, RequestFailure> {
+    if let Some(body) = body {
+        let target = wurl::Url::parse(url)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .ok_or_else(|| RequestFailure {
+                status: 0,
+                category: "url",
+                message: "invalid form target".into(),
+            })?;
+        return request_streaming_core(
+            "POST",
+            url,
+            Some(body.as_bytes()),
+            &[
+                (
+                    "Content-Type".into(),
+                    "application/x-www-form-urlencoded".into(),
+                ),
+                ("Origin".into(), target.origin()),
+            ],
+            RequestKind::Navigation(deadline),
+            RequestOpts::default(),
+            on_chunk,
+        );
+    }
     request_streaming_core(
         "GET",
         url,
@@ -1502,7 +1537,9 @@ fn request_streaming_inner(
     }
 
     // Whether this method carries a request body.
-    let has_body = matches!(method_uc.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
+    let mut method = method;
+    let mut headers = headers;
+    let mut has_body = matches!(method_uc.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
 
     // Retry policy is asymmetric, because retry cost differs hugely by failure type:
     //   * Retry rate limits (429) and server failures (5xx) with backoff. A 403
@@ -1596,6 +1633,19 @@ fn request_streaming_inner(
                         category: "redirect",
                         message: "invalid or excessive navigation redirect".into(),
                     })?;
+                if has_body {
+                    if matches!(resp.status(), 301..=303) {
+                        method = "GET";
+                        headers = &[];
+                        has_body = false;
+                    } else if !wurl::Url::parse(url).is_ok_and(|u| u.origin() == next.origin()) {
+                        return Err(RequestFailure {
+                            status: resp.status(),
+                            category: "redirect",
+                            message: "refused cross-origin form body redirect".into(),
+                        });
+                    }
+                }
                 if redirects == 0 && next.href() == format!("{url}/") {
                     redirect_expiry = revisit::expiry(&resp);
                 }
@@ -1626,7 +1676,7 @@ fn request_streaming_inner(
                 if opts.allow_error_status || error_document {
                     break resp;
                 }
-                if (code == 429 || code >= 500) && attempt < 3 {
+                if !(navigation && has_body) && (code == 429 || code >= 500) && attempt < 3 {
                     attempt += 1;
                     std::thread::sleep(backoff(attempt).min(remaining()));
                     continue;
@@ -1640,7 +1690,7 @@ fn request_streaming_inner(
             // Transport/connection error (reset, timeout, DNS): a single quick retry only, so a
             // stalled resource can't multiply an 8s timeout into a minute-long page-load freeze.
             Err(e) => {
-                if attempt < 1 {
+                if !(navigation && has_body) && attempt < 1 {
                     attempt += 1;
                     std::thread::sleep(backoff(attempt).min(remaining()));
                     continue;
@@ -2248,7 +2298,7 @@ mod tests {
 
     // The cookie jar is a process-global; serialize the cookie tests (which clear and mutate it)
     // so they don't interfere when the test runner executes them in parallel.
-    static COOKIE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static COOKIE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn has(cookies: &str, pair: &str) -> bool {
         cookies.split("; ").any(|c| c == pair)

@@ -809,6 +809,8 @@ pub(crate) struct Entry {
 /// build time (those conditions don't depend on the element). Selectors that the matcher would
 /// never match (combinators etc.) are dropped entirely.
 pub(crate) struct SelectorIndex<'a> {
+    // Keep live scope separate from reusable selector buckets.
+    scopes: Vec<Option<usize>>,
     has_cache: HasCache,
     position_tries: HashMap<&'a str, &'a css::PositionTryRule>,
     pub(crate) rules: Vec<&'a css::Rule>,
@@ -1027,6 +1029,12 @@ mod selector_cache_tests {
 
 impl<'a> SelectorIndex<'a> {
     pub(crate) fn matches(&self, doc: &dom::Document, id: dom::NodeId, entry: &Entry) -> bool {
+        if entry.origin != 0
+            && !self.scopes.is_empty()
+            && self.scopes[entry.order] != doc.containing_shadow_root(id).map(|n| n.0)
+        {
+            return false;
+        }
         match_selector(doc, id, &entry.compiled.selector, Some(&self.has_cache))
     }
 
@@ -1040,6 +1048,8 @@ impl<'a> SelectorIndex<'a> {
         let mut rules = Vec::with_capacity(
             ua.rules.len() + author.iter().map(|s| s.rules.len()).sum::<usize>(),
         );
+        let mut scopes = Vec::new();
+        let scoped = author.iter().any(|s| s.shadow_root.is_some());
         let mut counts = Vec::with_capacity(rules.capacity());
         for (i, sheet) in std::iter::once(ua).chain(author).enumerate() {
             let enabled = i == 0 || media_applies(sheet.owner_media.as_deref());
@@ -1050,6 +1060,9 @@ impl<'a> SelectorIndex<'a> {
             }
             for rule in &sheet.rules {
                 rules.push(rule);
+                if scoped {
+                    scopes.push(sheet.shadow_root);
+                }
                 let active = enabled
                     && media_applies(rule.media.as_deref())
                     && container_applies(rule.container.as_deref());
@@ -1093,6 +1106,7 @@ impl<'a> SelectorIndex<'a> {
         };
         LAST_SELECTORS.set(cache);
         SelectorIndex {
+            scopes,
             has_cache: HasCache::default(),
             position_tries,
             rules,

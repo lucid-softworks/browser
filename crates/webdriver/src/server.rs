@@ -702,13 +702,14 @@ fn settle_navigation(session: &mut Session) -> Result<(), WdError> {
             tab.url = url;
             tab.engine.load_url(&tab.url);
         }
-        let Some((url, replace)) = session.engine.take_navigation_request() else {
+        let Some((url, replace, body)) = session.engine.take_navigation_with_body() else {
             break;
         };
-        let same_document = engine::Engine::is_fragment_navigation(&session.url, &url);
+        let same_document =
+            body.is_none() && engine::Engine::is_fragment_navigation(&session.url, &url);
         session.record_navigation(url.clone(), replace);
         if !same_document {
-            load_and_wait(session, &url)?;
+            load_and_wait_with_body(session, &url, body.as_deref())?;
         }
     }
     Ok(())
@@ -958,6 +959,13 @@ fn navigate(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
 
 /// Load a top-level document and wait for its initial event-loop work to settle.
 fn load_and_wait(session: &mut Session, url: &str) -> Result<(), WdError> {
+    load_and_wait_with_body(session, url, None)
+}
+fn load_and_wait_with_body(
+    session: &mut Session,
+    url: &str,
+    body: Option<&str>,
+) -> Result<(), WdError> {
     session.frames.clear();
     session.document_id = uuid::Uuid::new_v4();
     let start = Instant::now();
@@ -970,7 +978,7 @@ fn load_and_wait(session: &mut Session, url: &str) -> Result<(), WdError> {
     session
         .engine
         .track_history(session.history_index, session.history.len());
-    session.engine.load_url_until(url, deadline);
+    session.engine.load_form_until(url, deadline, body);
     while session.page_load_strategy != "none"
         && start.elapsed() < timeout
         && !session.engine.script_execution_stopped()

@@ -57,6 +57,8 @@ pub fn position_try_descriptor(name: &str) -> bool {
 /// `@namespace`).
 #[derive(Debug, Clone, Default)]
 pub struct Stylesheet {
+    /// Owning shadow tree, or None for a document sheet.
+    pub shadow_root: Option<usize>,
     /// Media list on the owning HTML style or link element, independent of nested @media.
     pub owner_media: Option<String>,
     pub rules: Vec<Rule>,
