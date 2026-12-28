@@ -9002,6 +9002,34 @@ mod tests {
     }
 
     #[test]
+    fn complementary_percentage_columns_share_a_wrapping_flex_line() {
+        let mut e = load_rendered(
+            r#"<!doctype html>
+            <style>
+                .card { display:flex; flex-wrap:wrap; width:454px; border:1px solid }
+                .card > div { flex:0 0 auto }
+                .photo { width:33.3333%; height:100px }
+                .description { width:66.6667% }
+                .extra { column-gap:0.01px }
+            </style>
+            <section class="card"><div class="photo"></div><div class="description">Event details</div></section>
+            <section class="card extra"><div class="photo"></div><div class="description">Event details</div></section>"#,
+            "browser-wrapping-percentage-columns.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"Array.from(document.querySelectorAll('.card'),card=>{
+            const [image,text]=Array.from(card.children,el=>el.getBoundingClientRect());
+            return [Math.round(text.left-image.left),Math.round(text.top-image.top)].join();
+        }).join('|')"#
+            ),
+            "151,0|0,100"
+        );
+    }
+
+    #[test]
     fn flex_rows_respect_width_limits_when_sharing_space() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
