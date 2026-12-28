@@ -96,12 +96,19 @@ impl Stream {
     }
 }
 
+/// Adjacent timestamps may differ by a millisecond after track timescale
+/// conversion. Allow for rounding of both endpoints and the threshold.
+pub fn contiguous(end: f64, start: f64) -> bool {
+    let roundoff = 2. * f64::EPSILON * end.abs().max(start.abs()).max(1.);
+    start - end <= 0.001 + roundoff
+}
+
 fn ranges(track: &VecDeque<Sample>) -> Vec<(f64, f64)> {
     let mut ranges: Vec<_> = track.iter().map(|s| (s.pts, s.pts + s.duration)).collect();
     ranges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let mut merged: Vec<(f64, f64)> = vec![];
     for (start, end) in ranges {
-        if let Some(last) = merged.last_mut().filter(|r| start <= r.1 + 0.001) {
+        if let Some(last) = merged.last_mut().filter(|r| contiguous(r.1, start)) {
             last.1 = last.1.max(end);
         } else {
             merged.push((start, end));
@@ -113,6 +120,28 @@ fn ranges(track: &VecDeque<Sample>) -> Vec<(f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn millisecond_rounding_preserves_continuity_but_not_real_gaps() {
+        let track = [
+            (0.067, 1.234),
+            (1.235, 1.501),
+            (1.502, 1.668),
+            (1.669001, 2.),
+        ]
+        .into_iter()
+        .map(|(pts, end)| Sample {
+            pts,
+            duration: end - pts,
+            sync: true,
+            config: Default::default(),
+            data: Default::default(),
+        })
+        .collect();
+        assert_eq!(ranges(&track), [(0.067, 1.668), (1.669001, 2.)]);
+        assert!(contiguous(3600.123, 3600.124));
+        assert!(!contiguous(3600.123, 3600.124001));
+    }
 
     #[test]
     fn replay_merges_played_intervals_across_seeks() {
