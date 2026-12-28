@@ -219,8 +219,12 @@ mod tests {
     #[test]
     fn socket_bursts_yield_to_rendering_and_checkpoint_each_message() {
         let mut rt = Runtime::new();
-        let mut results = [rt.eval("var seen=[]; function __wsDeliver(id, kind, payload) { seen.push(payload); Promise.resolve().then(() => seen.push('microtask')); }")];
+        let mut results = [rt.eval("var seen=[]; function recordMessage(payload) { seen.push(payload); Promise.resolve().then(() => seen.push('microtask')); }")];
         let ctx = rt.engine.ctx();
+        let global = ctx.global_this();
+        primitives::set_fn(ctx, &global, "__wsDeliver", |ctx, args, _| {
+            call_global_fn(ctx, "recordMessage", &[args.get(2)]);
+        });
         ctx.op_state().put(crate::eval_loop::RenderTurns);
         let (tx, rx) = std::sync::mpsc::channel();
         for i in 0..150 {
