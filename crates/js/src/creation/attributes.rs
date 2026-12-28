@@ -119,6 +119,7 @@ fn remove(ctx: &mut Ctx, el: &Value, id: NodeId, key: &str) -> Js<()> {
     node::detach(ctx, el, id, key)?;
     let state = host_state(ctx);
     style_query::remove_dom_attribute(&state, id, key.into());
+    svg_interfaces::members::list_changed(ctx, el, key)?;
     if key.starts_with("on") {
         events::handlers::attribute(ctx, el, key, None)?;
     }
@@ -165,7 +166,8 @@ fn method(ctx: &mut Ctx, el: Value, op: &str, args: &[Value]) -> Js {
                     .insert(key.clone(), m);
                 key
             });
-            style_query::set_dom_attribute(&state, id, key, v);
+            style_query::set_dom_attribute(&state, id, key.clone(), v);
+            svg_interfaces::members::list_changed(ctx, &el, &key)?;
             return Ok(Undefined);
         }
         "hasAttributeNS" => {
@@ -258,8 +260,14 @@ pub(super) fn install(ctx: &mut Ctx, proto: &Value, interfaces: &wrappers::Inter
         let f = ctx.new_native_fn(
             op,
             n,
-            Rc::new(move |ctx, el, args| method(ctx, el, op, args)),
+            Rc::new(move |ctx, el, args| {
+                if let Some(native) = receiver_method(ctx, &el, op)? {
+                    return ctx.invoke(native, el, args);
+                }
+                method(ctx, el, op, args)
+            }),
         );
+        ctx.set_realm_value_for_host(&ctx.global_this(), op, f.clone());
         interfaces.builtin(ctx, proto, op, f)?;
     }
     map::install(ctx, proto)

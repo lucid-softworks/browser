@@ -204,27 +204,38 @@ pub(super) fn install(ctx: &mut Ctx) -> Result<(), Value> {
         let f = ctx.member_get(&reflect, name)?;
         ctx.set_realm_value_for_host(&g, name, f);
     }
+    let stores = Rc::new(RefCell::new(Vec::<(&'static str, Store)>::new()));
+    for (method_name, n) in [
+        ("key", 1),
+        ("getItem", 1),
+        ("setItem", 2),
+        ("removeItem", 1),
+        ("clear", 0),
+    ] {
+        let stores = stores.clone();
+        let f = ctx.new_native_fn(
+            method_name,
+            n,
+            Rc::new(move |ctx, this, args| {
+                let bucket = stores
+                    .borrow()
+                    .iter()
+                    .find_map(|(name, bucket)| {
+                        let obj = ctx.realm_value_for_host(&ctx.global_this(), name)?;
+                        ctx.values_strict_equal(&this, &obj).then(|| bucket.clone())
+                    })
+                    .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))?;
+                method(ctx, &bucket, method_name, args)
+            }),
+        );
+        api.builtin(ctx, &proto, method_name, f)?;
+    }
     for (name, bucket) in [
         ("localStorage", Bucket::load(storage_path(&origin))),
         ("sessionStorage", Bucket::default()),
     ] {
         let bucket = Rc::new(RefCell::new(bucket));
         let target = ctx.new_object_with_proto(&proto);
-        for (method_name, n) in [
-            ("key", 1),
-            ("getItem", 1),
-            ("setItem", 2),
-            ("removeItem", 1),
-            ("clear", 0),
-        ] {
-            let store = bucket.clone();
-            let f = ctx.new_native_fn(
-                method_name,
-                n,
-                Rc::new(move |ctx, _, args| method(ctx, &store, method_name, args)),
-            );
-            api.builtin(ctx, &target, method_name, f)?;
-        }
         let store = bucket.clone();
         let length = ctx.new_native_fn(
             "get length",
@@ -250,6 +261,8 @@ pub(super) fn install(ctx: &mut Ctx) -> Result<(), Value> {
             ctx.member_set(&handler, op, f)?;
         }
         let storage = ctx.construct_value(proxy.clone(), &[target, handler])?;
+        ctx.set_realm_value_for_host(&g, name, storage.clone());
+        stores.borrow_mut().push((name, bucket));
         ctx.member_set(&g, name, storage)?;
     }
     Ok(())

@@ -428,6 +428,23 @@ fn column_widths(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) -> (Vec<f32>, Vec<f32>) {
+    // A definite cell width (including an HTML width hint) is a minimum in
+    // automatic table layout. Let the table overflow before shrinking below it.
+    let minimum = |cell: &LayoutBox| {
+        let content = cell_min_content_width(cell, styles, measurer);
+        let Some(width) = explicit_width(cell, styles) else {
+            return content;
+        };
+        let edges = if style_of(cell, styles)
+            .is_some_and(|s| s.box_sizing == style::BoxSizing::BorderBox)
+        {
+            0.
+        } else {
+            let d = cell.dimensions;
+            d.padding.left + d.padding.right + d.border.left + d.border.right
+        };
+        content.max(width + edges)
+    };
     // --- 3. Column widths (auto layout). ---
     // Per-column min-content and preferred (max-content) widths from single-column cells.
     let mut col_min = vec![0.0f32; col_count];
@@ -435,7 +452,7 @@ fn column_widths(
     for cell in cells {
         if cell.colspan == 1 {
             let c = cell.col;
-            col_min[c] = col_min[c].max(cell_min_content_width(&cell.boxx, styles, measurer));
+            col_min[c] = col_min[c].max(minimum(&cell.boxx));
             col_pref[c] = col_pref[c].max(intrinsic_width(&cell.boxx, styles, measurer));
         }
     }
@@ -446,7 +463,7 @@ fn column_widths(
             let end = (start + cell.colspan).min(col_count);
             let span_min: f32 = col_min[start..end].iter().sum();
             let span_pref: f32 = col_pref[start..end].iter().sum();
-            let need_min = cell_min_content_width(&cell.boxx, styles, measurer);
+            let need_min = minimum(&cell.boxx);
             let need_pref = intrinsic_width(&cell.boxx, styles, measurer);
             let n = (end - start) as f32;
             if need_min > span_min && n > 0.0 {

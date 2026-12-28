@@ -104,9 +104,9 @@ pub struct PropertyRule {
     pub name: String,
     /// The declared `syntax` string with surrounding quotes stripped (e.g. `<length>`, `*`).
     pub syntax: String,
-    /// The `inherits` flag (defaults to false if absent / unparseable).
+    /// The `inherits` flag (defaults to true if absent / unparseable).
     pub inherits: bool,
-    /// The `initial-value`, if declared. `None` when omitted (only valid for the `*` syntax).
+    /// The `initial-value`, if declared. `None` when omitted.
     pub initial_value: Option<String>,
 }
 
@@ -304,7 +304,7 @@ pub fn serialize_unicode_ranges(value: &str) -> Option<String> {
     )
 }
 
-fn face_weight(value: &str) -> Option<(u16, u16)> {
+pub fn face_weight(value: &str) -> Option<(u16, u16)> {
     let parse = |word: &str| match word.to_ascii_lowercase().as_str() {
         "normal" => Some(400),
         "bold" => Some(700),
@@ -340,6 +340,26 @@ fn font_face_unicode_intervals() {
     for bad in ["U+?1", "U+110000", "U+bb-aa", "U+", "U+1234567"] {
         assert_eq!(unicode_range(bad), None);
     }
+}
+
+/// Ordered URL candidates shared by @font-face and the FontFace constructor.
+pub fn font_sources(v: &str) -> Vec<String> {
+    let mut src = Vec::new();
+    // Split the comma-separated source list and keep each `url(...)`'s target.
+    for part in split_top_level_commas(v) {
+        let part = part.trim();
+        if let Some(rest) = part.strip_prefix("url(") {
+            if let Some(idx) = rest.find(')') {
+                if let Some(u) = strip_url_or_string(&format!("url({}", &rest[..=idx])) {
+                    if !u.is_empty() {
+                        src.push(u);
+                    }
+                }
+            }
+        }
+    }
+
+    src
 }
 
 /// Parse an `@font-face` descriptor body into a [`FontFaceRule`]. Requires a `font-family` and at
@@ -381,22 +401,7 @@ fn parse_font_face_body(body: &str) -> Option<FontFaceRule> {
                     family = Some(unq.to_string());
                 }
             }
-            "src" => {
-                // Split the comma-separated source list and keep each `url(...)`'s target.
-                for part in split_top_level_commas(&v) {
-                    let part = part.trim();
-                    if let Some(rest) = part.strip_prefix("url(") {
-                        if let Some(idx) = rest.find(')') {
-                            if let Some(u) = strip_url_or_string(&format!("url({}", &rest[..=idx]))
-                            {
-                                if !u.is_empty() {
-                                    src.push(u);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            "src" => src.extend(font_sources(&v)),
             _ => {}
         }
     }
@@ -566,23 +571,25 @@ fn strip_url_or_string(s: &str) -> Option<String> {
 }
 
 /// Parse the descriptor body of an `@property --x { … }` rule.
-fn parse_property_body(name: &str, body: &str) -> PropertyRule {
+pub fn parse_property_body(name: &str, body: &str) -> PropertyRule {
     let mut rule = PropertyRule {
         name: name.to_string(),
-        ..Default::default()
+        inherits: true,
+        syntax: "*".into(),
+        initial_value: None,
     };
     for (k, v) in parse_declarations(body) {
         match k.as_str() {
             "syntax" => {
                 let v = v.trim();
-                let v = v
-                    .strip_prefix('"')
-                    .and_then(|r| r.strip_suffix('"'))
-                    .or_else(|| v.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')))
-                    .unwrap_or(v);
-                rule.syntax = v.trim().to_string();
+                if let Some(q) = v.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+                    if let Some(s) = v[1..].strip_suffix(q) {
+                        rule.syntax = s.into();
+                    }
+                }
             }
-            "inherits" => rule.inherits = v.trim().eq_ignore_ascii_case("true"),
+            "inherits" if v.eq_ignore_ascii_case("true") => rule.inherits = true,
+            "inherits" if v.eq_ignore_ascii_case("false") => rule.inherits = false,
             "initial-value" => rule.initial_value = Some(v.trim().to_string()),
             _ => {}
         }

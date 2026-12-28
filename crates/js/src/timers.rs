@@ -116,6 +116,21 @@ impl Clock {
     }
 }
 
+pub(super) fn is_realtime(ctx: &Ctx) -> bool {
+    clock(ctx).borrow().real_start.is_some()
+}
+
+pub(super) fn enter_realtime(ctx: &mut Ctx) {
+    let time = wall_time(ctx);
+    clock(ctx).borrow_mut().enter_realtime(time);
+}
+
+pub(super) fn begin_turn(ctx: &Ctx, global: &Value) {
+    if let Some(clock) = ctx.realm_resource_for_host::<RefCell<Clock>>(global) {
+        clock.borrow_mut().begin();
+    }
+}
+
 fn clock(ctx: &Ctx) -> Rc<RefCell<Clock>> {
     ctx.realm_resource_for_host(&ctx.global_this())
         .expect("realm timer clock")
@@ -356,10 +371,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Result<(), Value> {
                 let queue = clock(ctx);
                 match name {
                     "__beginDrain" => queue.borrow_mut().begin(),
-                    "__enterRealtime" => {
-                        let time = wall_time(ctx);
-                        queue.borrow_mut().enter_realtime(time);
-                    }
+                    "__enterRealtime" => enter_realtime(ctx),
                     "__loopNow" => return Ok(Value::Num(loop_time(ctx, &queue))),
                     _ => {
                         let start = loop_time(ctx, &queue);

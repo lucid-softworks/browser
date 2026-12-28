@@ -184,16 +184,34 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         hidden(ctx, &p, "substr", f)?;
     }
     location::install(ctx, &g)?;
+    sanitizer::install(ctx, &g)?;
     viewport::install(ctx, &g)?;
     lifecycle::install(ctx, &g)?;
     activation::install(ctx, &g)?;
-    let orientation = object(
-        ctx,
-        &[
-            ("type", Value::str("landscape-primary")),
-            ("angle", Num(0.)),
-        ],
-    )?;
+    wrappers::Interfaces::new(ctx)?.install(ctx, "ScreenOrientation", Some("EventTarget"), true)?;
+    let orientation = instance(ctx, "ScreenOrientation")?;
+    const ORIENTATION: &str = "screen.orientation";
+    ctx.set_realm_value_for_host(&g, ORIENTATION, orientation.clone());
+    events::handlers::init_listeners(ctx, &orientation)?;
+    ctx.member_set(&orientation, "onchange", Null)?;
+    let proto = prototype(ctx, "ScreenOrientation")?;
+    // The desktop screen is fixed, even when its window is resized.
+    for (key, value) in [
+        ("type", Value::str("landscape-primary")),
+        ("angle", Num(0.)),
+    ] {
+        let get = ctx.new_native_fn(
+            &format!("get {key}"),
+            0,
+            Rc::new(move |ctx, this, _| {
+                if !ctx.values_strict_equal(&this, &collections::root(ctx, ORIENTATION)) {
+                    return Err(ctx.make_error("TypeError", "Illegal invocation"));
+                }
+                Ok(value.clone())
+            }),
+        );
+        ctx.define_accessor_value(&proto, key, Some(get), None, true);
+    }
     let screen = object(
         ctx,
         &[

@@ -140,7 +140,8 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
             ],
         )?;
         let map = collections::root(ctx, CONTEXTS);
-        invoke(ctx, &map, "set", &[obj.clone(), data])
+        invoke(ctx, &map, "set", &[obj.clone(), data.clone()])?;
+        offline::destination(ctx, obj, &data)
     })?;
     hidden(ctx, &g, "AudioContext", ctor)?;
     let buf = constructor(ctx, "AudioBuffer", 1, |ctx, obj, args| {
@@ -165,7 +166,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         (
             &context,
             CONTEXTS,
-            &["state", "sampleRate", "currentTime"][..],
+            &["state", "sampleRate", "currentTime", "destination"][..],
         ),
         (
             &audio_buffer,

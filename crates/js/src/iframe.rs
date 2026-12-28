@@ -640,7 +640,7 @@ fn build_browsing_context(
                     headers
                 };
                 let Some((doc, final_url)) = request_fetcher("GET", url, b"", &headers)
-                    .and_then(|env| parse_frame_response(&env))
+                    .and_then(|env| parse_frame_response(&env.into_json()))
                 else {
                     return false;
                 };
@@ -776,7 +776,7 @@ fn build_browsing_context(
         for (index, (external, module, source)) in scripts.into_iter().enumerate() {
             let (key, body) = if external {
                 let Some(body) = request_fetcher("GET", &source, b"", "{}")
-                    .and_then(|envelope| extract_envelope_body(&envelope))
+                    .and_then(|envelope| extract_envelope_body(&envelope.into_json()))
                 else {
                     continue;
                 };

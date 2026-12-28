@@ -81,7 +81,17 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                     ));
                 }
                 let shared = stream(ctx, &video)?;
-                if matches!(key, "buffered" | "seekable" | "played") {
+                if key == "seekable" {
+                    let Some(shared) = shared else {
+                        return time_ranges(ctx, vec![]);
+                    };
+                    let record = get(ctx, &video)?;
+                    let source = ctx.member_get(&record, "owner")?;
+                    let duration = number(ctx, &source, "duration")?;
+                    let ranges = seekable(duration, &shared.lock().unwrap());
+                    return time_ranges(ctx, ranges);
+                }
+                if matches!(key, "buffered" | "played") {
                     let ranges = shared
                         .map(|s| {
                             let s = s.lock().unwrap();
@@ -140,4 +150,43 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         ctx.define_accessor_value(&p, key, Some(get), set, true);
     }
     Ok(())
+}
+
+// MSE extends the HTML seekable algorithm for an unbounded presentation.
+// Seekable spans gaps even though buffered must preserve them.
+fn seekable(duration: f64, stream: &Stream) -> Vec<(f64, f64)> {
+    if duration.is_nan() {
+        return vec![];
+    }
+    if duration != f64::INFINITY {
+        return vec![(0., duration)];
+    }
+    match (
+        stream.live_seekable,
+        stream.ranges.first(),
+        stream.ranges.last(),
+    ) {
+        (Some((a, b)), Some(first), Some(last)) => vec![(a.min(first.0), b.max(last.1))],
+        (Some(range), _, _) => vec![range],
+        (None, _, Some(last)) => vec![(0., last.1)],
+        _ => vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn infinite_seekable_spans_disjoint_buffered_ranges() {
+        let mut s = Stream {
+            ranges: vec![(12., 13.), (15., 17.)],
+            ..Default::default()
+        };
+        assert_eq!(seekable(f64::INFINITY, &s), vec![(0., 17.)]);
+        s.live_seekable = Some((20., 22.));
+        assert_eq!(seekable(f64::INFINITY, &s), vec![(12., 22.)]);
+        s.live_seekable = Some((1., 3.));
+        assert_eq!(seekable(f64::INFINITY, &s), vec![(1., 17.)]);
+        assert_eq!(s.ranges.len(), 2);
+    }
 }
