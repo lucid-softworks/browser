@@ -221,7 +221,13 @@ fn media(ctx: &mut Ctx, el: &Value, op: &str, v: &Value) -> Js {
         "play" | "pause" => {
             if video {
                 let raw = ctx.member_get(el, "__node")?;
-                call(ctx, "__mediaPlaying", &[raw, Bool(op == "play")])?;
+                let id = wrappers::node_id(ctx, &raw)
+                    .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))?;
+                let playing = host_state(ctx).doc.borrow().media_playing.get(&id) == Some(&true);
+                if playing != (op == "play") {
+                    call(ctx, "__mediaPlaying", &[raw, Bool(!playing)])?;
+                    mse::playback_changed(ctx, el, !playing)?;
+                }
             }
             if op == "play" {
                 promise(ctx, Ok(Undefined))

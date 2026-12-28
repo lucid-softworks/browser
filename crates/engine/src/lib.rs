@@ -6201,6 +6201,52 @@ mod tests {
     }
 
     #[test]
+    fn media_source_reports_playback_transitions_and_deferred_seeks() {
+        let bytes = include_bytes!("../tests/fixtures/red-blue-fragmented.mp4");
+        let mut e = load_rendered(
+            r#"<video></video><script>
+            const v=document.querySelector("video"),ms=new MediaSource(),events=[];
+            let b;
+            for (const kind of ["play","playing","pause","seeking","seeked","waiting"]) {
+                v.addEventListener(kind,()=>events.push(kind));
+            }
+            ms.onsourceopen=()=>{b=ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"')};
+            v.src=URL.createObjectURL(ms);
+        </script>"#,
+            "media-events.html",
+            80,
+            80,
+        );
+        let pump = |engine: &mut Engine| {
+            for _ in 0..12 {
+                engine.tick();
+            }
+        };
+        pump(&mut e);
+        e.console_eval("v.play();v.play();v.pause();v.pause()");
+        pump(&mut e);
+        assert_eq!(e.console_eval("events.join()"), "play,waiting,pause");
+        assert_eq!(
+            e.console_eval("events.length=0;v.currentTime=0.5;v.seeking"),
+            "true"
+        );
+        pump(&mut e);
+        assert_eq!(
+            e.console_eval("[events.join(),v.seeking,v.paused].join()"),
+            "seeking,true,true"
+        );
+        e.console_eval(&format!("b.appendBuffer(new Uint8Array({bytes:?}))"));
+        pump(&mut e);
+        assert_eq!(
+            e.console_eval("[events.join(),v.seeking,v.paused].join()"),
+            "seeking,seeked,false,true"
+        );
+        e.console_eval("events.length=0;v.play();v.play()");
+        pump(&mut e);
+        assert_eq!(e.console_eval("events.join()"), "play,playing");
+    }
+
+    #[test]
     fn media_source_streams_fragments_before_end_of_stream() {
         // Remuxed red-blue.mp4 using -c copy -movflags empty_moov+default_base_moof+frag_every_frame.
         let bytes = include_bytes!("../tests/fixtures/red-blue-fragmented.mp4");
@@ -6268,6 +6314,7 @@ mod tests {
         e.advance_videos(now + std::time::Duration::from_secs(3));
         e.tick();
         assert_eq!(e.console_eval("v.currentTime"), "1");
+        assert_eq!(e.console_eval("v.readyState"), "1");
         assert_eq!(
             e.console_eval("playback.slice(-2).join()"),
             "timeupdate,waiting"

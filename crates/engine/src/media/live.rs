@@ -68,8 +68,15 @@ impl Live {
             self.pending.clear();
             self.codec = None;
         }
-        let &(start, end) = s.ranges.iter().find(|r| r.1 >= s.position)?;
-        if s.position < start && frames.is_empty() {
+        // Seeking ahead of a live buffer is a temporary wait, not a
+        // decoder failure. Never advance the clock through a gap.
+        let Some(&(start, end)) = s.ranges.iter().find(|r| r.1 >= s.position) else {
+            return Some(false);
+        };
+        if s.position < start {
+            if s.position != 0. || !s.played.is_empty() {
+                return Some(false);
+            }
             s.position = start;
         }
         let previous = s.position;
@@ -165,6 +172,19 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unbuffered_seeks_wait_without_advancing_or_failing() {
+        let mut live = Live::new(Default::default(), None);
+        live.stream.lock().unwrap().ranges = vec![(0., 1.), (3., 4.)];
+        for target in [2., 5.] {
+            live.stream.lock().unwrap().position = target;
+            assert!(!live.advance(0.1, &mut vec![]));
+            let stream = live.stream.lock().unwrap();
+            assert_eq!(stream.position, target);
+            assert!(!stream.failed);
+        }
+    }
 
     #[test]
     fn live_keyframes_may_repeat_the_validated_parameter_sets() {
