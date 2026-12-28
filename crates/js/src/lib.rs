@@ -9756,6 +9756,37 @@ mod tests {
     }
 
     #[test]
+    fn worker_interfaces_are_only_exposed_in_the_worker_realm() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const names = ['WorkerGlobalScope', 'DedicatedWorkerGlobalScope',
+                               'WorkerNavigator', 'WorkerLocation'];
+                const src = `
+                    const role = self.name;
+                    onmessage = ({data}) => postMessage([
+                        role, data.every(name => typeof self[name] === 'function'),
+                        self instanceof WorkerGlobalScope,
+                        self instanceof DedicatedWorkerGlobalScope
+                    ]);
+                `;
+                const worker = new Worker(URL.createObjectURL(new Blob([src])), {name: "pool-member"});
+                worker.onmessage = e => document.body.setAttribute('data-reply',
+                    [names.every(name => !(name in window)), ...e.data].join());
+                worker.postMessage(names);
+            "#
+            .into()],
+            "https://example.com/app/",
+        );
+        assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+        assert_eq!(
+            attr_of(&doc, body, "data-reply").as_deref(),
+            Some("true,pool-member,true,true,true")
+        );
+    }
+
+    #[test]
     fn dedicated_worker_round_trips_messages_and_imports() {
         // A dedicated Worker runs its script in a DedicatedWorkerGlobalScope on the page's shared
         // event loop. The page posts a message; the worker replies via self.postMessage; the reply

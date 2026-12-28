@@ -12,9 +12,12 @@ use crate::{
     WsEvent,
 };
 
-fn install_scope(ctx: &mut Ctx, href: &Value) -> Result<(), Value> {
+fn install_scope(ctx: &mut Ctx, href: &Value, worker_name: Value) -> Result<(), Value> {
     let g = ctx.global_this();
     let interfaces = crate::wrappers::Interfaces::new(ctx)?;
+    for name in ["WorkerNavigator", "WorkerLocation"] {
+        interfaces.install(ctx, name, None, false)?;
+    }
     let symbol = ctx.member_get(&g, "Symbol")?;
     let instance = ctx.member_get(&symbol, "hasInstance")?;
     let define = ctx
@@ -64,9 +67,14 @@ fn install_scope(ctx: &mut Ctx, href: &Value) -> Result<(), Value> {
         ctx.member_set(&location, "toString", stringify)?;
         interfaces.builtin(ctx, &g, "location", location)?;
     }
-    if !matches!(ctx.member_get(&g, "name")?, Value::Str(_)) {
-        ctx.member_set(&g, "name", Value::str(""))?;
-    }
+    // Pool workers commonly inspect their name in the first line of the
+    // script to determine whether to start more workers.
+    let getter = ctx.new_native_fn(
+        "get name",
+        0,
+        Rc::new(move |_, _, _| Ok(worker_name.clone())),
+    );
+    ctx.define_accessor_value(&g, "name", Some(getter), None, true);
     for key in ["onmessage", "onmessageerror", "onerror"] {
         ctx.member_set(&g, key, Value::Null)?;
     }
@@ -274,6 +282,10 @@ pub(crate) fn register_worker_natives(scope: &mut Ctx, global: &Value) {
 fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
     let id = args.get(0).number_value(scope).unwrap_or(0.0) as u32;
     let script_url = arg_str(scope, &args, 1);
+    let worker_name = match args.get(3) {
+        name @ Value::Str(_) => name,
+        _ => Value::str(""),
+    };
     // Optional inline source (e.g. a decoded data:/blob: worker) to run instead of fetching.
     let inline_src: Option<String> = if script_url.starts_with("blob:") {
         let data = object_url_data(scope, &script_url);
@@ -347,7 +359,7 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
             ],
         )
         .is_err()
-            || install_scope(cscope, &href).is_err()
+            || install_scope(cscope, &href, worker_name).is_err()
             || crate::messaging::install(cscope, id, crate::messaging::Endpoint::Worker).is_err()
         {
             return false;
