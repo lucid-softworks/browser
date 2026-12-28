@@ -136,10 +136,9 @@ mod tests {
                 32.,
                 255,
             );
+            let (pixels, _) = fb.pixels.as_chunks::<4>();
             assert!(
-                fb.pixels
-                    .chunks_exact(4)
-                    .any(|c| c[0] != c[1] || c[1] != c[2]),
+                pixels.iter().any(|[r, g, b, _]| r != g || g != b),
                 "{cluster}"
             );
         }
