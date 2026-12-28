@@ -52,6 +52,12 @@ fn get(ctx: &mut Ctx, bag: &Value, key: &str) -> Js {
             return Ok(Value::str(v));
         }
     }
+    let foreign = ctx.member_get(bag, "foreign")?;
+    if !matches!(foreign, Undefined) {
+        if let Some(v) = presentation::foreign(ctx, &foreign, key)? {
+            return Ok(Value::str(v));
+        }
+    }
     let pseudo = ctx.member_get(bag, "pseudo")?;
     ctx.invoke(
         root(ctx, "computed.prop"),
@@ -72,6 +78,9 @@ fn readonly(ctx: &mut Ctx) -> Js {
 pub(crate) fn kebab(key: &str) -> String {
     if key == "cssFloat" {
         return "float".into();
+    }
+    if key.starts_with("--") {
+        return key.to_owned();
     }
     if key.contains('-') {
         return key.to_ascii_lowercase();
@@ -143,7 +152,11 @@ fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
             ctx.member_get(&list, "length")
         }
         "getPropertyValue" => {
-            let key = ctx.coerce_string(arg)?.to_ascii_lowercase();
+            let key = ctx.coerce_string(arg)?;
+            if key.starts_with("--") {
+                return get(ctx, &bag, &key);
+            }
+            let key = key.to_ascii_lowercase();
             get(ctx, &bag, &key)
         }
         "getPropertyPriority" | "cssText" => Ok(Value::str("")),
@@ -166,6 +179,13 @@ fn declaration(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
         && matches!(ctx.member_get(el,"namespaceURI")?,Value::Str(ns) if &*ns=="http://www.w3.org/2000/svg")
     {
         ctx.member_set(&bag, "svg", el.clone())?;
+    } else if let Some(node) = wrappers::node_id(ctx, &id) {
+        let state = host_state(ctx);
+        let doc = state.doc.borrow();
+        if doc.get(node).parent.is_some_and(|p| matches!(&doc.get(p).data,dom::NodeData::Element(e)
+            if e.namespace.as_deref()==Some("http://www.w3.org/2000/svg") && !e.tag.eq_ignore_ascii_case("foreignObject"))) {
+            ctx.member_set(&bag,"foreign",el.clone())?;
+        }
     }
     ctx.member_set(&bag, "id", id)?;
     ctx.member_set(&bag, "pseudo", pseudo)?;

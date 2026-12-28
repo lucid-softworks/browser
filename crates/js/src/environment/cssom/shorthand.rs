@@ -1,5 +1,8 @@
 //! Shorthand expansion and CSSOM value serialization use identical longhand order.
+pub(super) mod grid;
 use super::{calc, syntax::*, tables::*};
+pub(super) mod background;
+pub(super) mod mask;
 
 const IMAGE: [&str; 5] = ["none", "100%", "1", "0", "stretch"];
 pub(super) fn longhands(name: &str) -> &'static [&'static str] {
@@ -197,6 +200,8 @@ pub(super) fn expand(name: &str, v: &str) -> Option<Vec<String>> {
     }
     let s = lower.as_str();
     let parts = match name {
+        "background" => return background::expand(v),
+        "mask" => return mask::expand(v),
         "flex" => return flex(if matches!(s, "none" | "auto") { s } else { v }),
         "font" => {
             let f = style::parse_font_shorthand(v)?;
@@ -215,7 +220,11 @@ pub(super) fn expand(name: &str, v: &str) -> Option<Vec<String>> {
                     .collect(),
             );
         }
+        "grid-row" | "grid-column" | "grid-area" => return grid::expand(name, v),
         "font-variant" => return variant(s),
+        "scroll-padding" | "scroll-padding-inline" | "scroll-padding-block" => {
+            return style::scroll_padding::expand(name, v, None)
+        }
         "contain-intrinsic-size" => return intrinsic(v),
         "marker" => vec![v; 3],
         "border-image" if s == "none" => IMAGE.to_vec(),
@@ -310,6 +319,8 @@ fn pair(name: &str) -> bool {
                 | "gap"
                 | "margin-inline"
                 | "margin-block"
+                | "scroll-padding-block"
+                | "scroll-padding-inline"
                 | "padding-inline"
                 | "padding-block"
                 | "inset-inline"
@@ -340,6 +351,8 @@ pub(super) fn serialize(name: &str, v: &[&str]) -> String {
         };
     }
     match name {
+        "background" => background::serialize(v),
+        "mask" => mask::serialize(v),
         "border-radius" => {
             let mut x = vec![];
             let mut y = vec![];
@@ -371,6 +384,7 @@ pub(super) fn serialize(name: &str, v: &[&str]) -> String {
                 "medium",
             )
         }
+        "grid-row" | "grid-column" | "grid-area" => grid::serialize(name, v),
         "border-image" if v == IMAGE => "none".into(),
         "border-top" | "border-right" | "border-bottom" | "border-left" | "column-rule" => {
             omit(v, &["medium", "none", "currentcolor"], "medium")

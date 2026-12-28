@@ -182,6 +182,7 @@ impl Engine {
             let child = &mut renderer.engine;
             child.js_context = snapshot.host;
             child.open_audio = self.open_audio;
+            child.background_media = self.background_media;
             if child.is_dark != self.is_dark {
                 child.layout_cache = None;
             }
@@ -202,6 +203,7 @@ impl Engine {
                     &snapshot.doc,
                     &base_url(&snapshot.doc, &snapshot.url),
                     child.open_audio,
+                    child.background_media,
                 );
                 child.state = LoadState::Loaded {
                     url: snapshot.url,

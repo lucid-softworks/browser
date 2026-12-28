@@ -102,7 +102,7 @@ pub(crate) fn values(s: &str, separator: char) -> Option<Vec<&str>> {
     Some(result)
 }
 
-fn string(s: &str) -> bool {
+pub(crate) fn string(s: &str) -> bool {
     let mut it = s.char_indices();
     let Some((_, q @ ('"' | '\''))) = it.next() else {
         return false;
@@ -116,7 +116,7 @@ fn string(s: &str) -> bool {
     }
     true
 }
-fn url(s: &str) -> bool {
+pub(crate) fn url(s: &str) -> bool {
     let Some(body) = s.strip_prefix("url(").and_then(|v| v.strip_suffix(')')) else {
         return false;
     };

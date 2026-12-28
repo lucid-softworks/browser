@@ -194,8 +194,8 @@ impl Browser {
             width: self.viewport.0,
             height: self.viewport.1,
             scale,
+            dark,
         });
-        self.send(Command::Appearance(dark));
         self.applied_environment = (scale, dark);
     }
     fn navigate(&mut self, tx: &mut Tx) {

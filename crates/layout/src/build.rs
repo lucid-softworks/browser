@@ -354,11 +354,11 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         {
             Some(Box::new(PaintExtras {
                 object_position: cs.object_position(),
-                gradient_tile: match (cs.background_repeat, cs.background_size) {
+                gradient_tile: match (cs.background_repeat, &cs.background_size) {
                     (style::BgRepeat::NoRepeat, style::BgSize::Exact(w, h))
                         if cs.background_gradient.is_some() =>
                     {
-                        Some(([w, h], cs.background_position))
+                        Some(([*w, *h], cs.background_position))
                     }
                     _ => None,
                 },
@@ -373,7 +373,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                 mask_gradient: cs.mask_gradient.clone(),
                 background_image: cs.background_image_url.as_ref().map(|url| style::BgImage {
                     url: url.clone(),
-                    size: cs.background_size,
+                    size: cs.background_size.clone(),
                     repeat: cs.background_repeat,
                     position: cs.background_position,
                 }),
@@ -700,7 +700,9 @@ pub(crate) fn build_replaced_or_control(
                 }
             }
         };
-        if cw <= 0.0 || ch <= 0.0 {
+        // A percentage minimum can give a zero-width frame a real viewport
+        // once its containing block is known.
+        if (cw <= 0.0 && !(is_frame && cs.min_width.is_some())) || ch <= 0.0 {
             // No drawable bitmap and no explicit size. For <img> with alt text, lay out a small
             // box containing the alt string so a broken image isn't a 0×0 nothing.
             if is_img {
@@ -1026,6 +1028,19 @@ pub(crate) fn build_box(
             }
             let collapsed = collapse_whitespace(text);
             if collapsed.is_empty() {
+                // Preserve a separator between inline runs without generating
+                // an anonymous line box for indentation between blocks.
+                let mut previous = out.last_mut();
+                while let Some(b) = previous {
+                    match &mut b.content {
+                        BoxContent::Inline => previous = b.children.last_mut(),
+                        BoxContent::Text(t) if !text.is_empty() && !t.ends_with(' ') => {
+                            t.push(' ');
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
                 return;
             }
             // Text nodes inherit paint info from the nearest element ancestor; the cascade
@@ -1131,8 +1146,10 @@ pub(crate) fn build_box(
                 && cs.float == style::Float::None
                 && !children.is_empty()
                 && children.iter().all(|child| {
-                    matches!(child.content, BoxContent::Block)
-                        && float_of(child, styles) != style::Float::None
+                    matches!(
+                        child.content,
+                        BoxContent::Block | BoxContent::Image(_) | BoxContent::Widget(_)
+                    ) && float_of(child, styles) != style::Float::None
                 })
                 && cs.padding == style::Edges::default()
                 && cs.margin == style::Edges::default()
@@ -1473,6 +1490,9 @@ pub(crate) fn nearest_element_text_transform(
 pub(crate) fn apply_text_transform(s: &str, t: style::TextTransform) -> String {
     match t {
         style::TextTransform::None => s.to_string(),
+        style::TextTransform::MathAuto => {
+            style::math_auto(s).map_or_else(|| s.to_owned(), |c| c.to_string())
+        }
         style::TextTransform::Uppercase => s.to_uppercase(),
         style::TextTransform::Lowercase => s.to_lowercase(),
         style::TextTransform::Capitalize => {
