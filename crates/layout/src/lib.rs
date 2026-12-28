@@ -7760,6 +7760,30 @@ mod tests {
     }
 
     #[test]
+    fn nowrap_cells_measure_the_widest_forced_line() {
+        for nested in [false, true] {
+            let mut doc = dom::Document::new();
+            let table = doc.append_element(doc.root(), "table");
+            set_attr(&mut doc, table, "style", "width:30px;border-spacing:0");
+            let row = doc.append_element(table, "tr");
+            let cell = doc.append_element(row, "td");
+            set_attr(&mut doc, cell, "nowrap", "");
+            set_attr(&mut doc, cell, "style", "font-size:10px;padding:0");
+            let parent = if nested {
+                doc.append_element(cell, "span")
+            } else {
+                cell
+            };
+            doc.append_child(parent, dom::NodeData::Text("one two three".into()));
+            doc.append_element(parent, "br");
+            doc.append_child(parent, dom::NodeData::Text("four five".into()));
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&root, cell).width, 78., "nested={nested}");
+        }
+    }
+
+    #[test]
     fn table_column_reserves_nowrap_heading_width() {
         for nested in [true, false] {
             let mut doc = dom::Document::new();

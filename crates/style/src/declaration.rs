@@ -1428,6 +1428,10 @@ pub(crate) fn presentational_hints(
             }
         }
         "td" | "th" => {
+            // A boolean hint, even when the attribute value is "false".
+            if el.attrs.contains_key("nowrap") {
+                out.push(("white-space".into(), "nowrap".into()));
+            }
             // Cell-level: inherit `border`/`cellpadding` from the nearest ancestor `<table>`.
             if let Some(tbl) = ancestor_table(doc, node_id) {
                 if let Some(b) = tbl.attrs.get("border") {

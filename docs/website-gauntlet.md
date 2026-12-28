@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 12 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 988 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 13 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 987 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -79,7 +79,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 12 | [lingeries.com](https://lingeries.com) | 🟡 Partial |  |  | Untitled and standalone Chromium 146 failed DNS resolution for the apex and www hostnames. Google and Cloudflare DNS both reported unreachable authoritative nameservers. No page timings. |
 | 13 | [lingscars.com](https://lingscars.com) | 🟡 Partial |  |  | Verified a 100 px header, car carousel, make selector, Abarth search, model page, offer details and Back in Untitled. Windowed Chromium 146 opened the homepage but encountered Cloudflare verification during search and repeat visits. No validated timing pairs. |
 | 14 | [arngren.net](https://arngren.net) | ✅ 100% passing | 🟢 85.9 / 97.9 | 🟢 41.1 / 104.0 | [94eb3417](https://github.com/lucid-softworks/browser/commit/94eb3417342d88d771396ba0222dbb2f558e0ca2) · Both loaded 416 of 417 images, missing only the visitor counter. Verified the 3,495 px catalog, bottom-right background, Akvarium and a tricycle link after scrolling right. Back restored (950, 600) ([#1509](https://github.com/lucid-softworks/browser/issues/1509)). Both search forms reached the same 404. Untitled won 5/5 repeat loads and 5/5 first renders against Chromium 146. |
-| 15 | [yvettesbridalformal.p1r8.net](https://yvettesbridalformal.p1r8.net) | 🟡 Partial |  |  | The tuxedo page opened. **Sweep** · Both reached the same URL via “ENTER YVETTE'S”. Back restored the original URL in Browser. |
+| 15 | [yvettesbridalformal.p1r8.net](https://yvettesbridalformal.p1r8.net) | ✅ 100% passing | 🟠 116.1 / 96.2 | 🟢 28.3 / 56.0 | [41e49ee2](https://github.com/lucid-softworks/browser/commit/41e49ee2b9a45a8bc2898e90241fb21491f2771a) · Verified the 1,666 × 11,703 px archive, table labels, floral background at 10,500 px, bridal page, tuxedo rentals, Pink Links and Back. Both browsers loaded 51 of 53 images. The other two returned 404. Untitled won 5/5 first renders and 1/5 repeat loads against Chromium 146. |
 | 16 | [suzannecollinsbooks.com](https://suzannecollinsbooks.com) | 🟡 Partial |  |  | The www homepage loaded on retry. **Sweep** · Both reached the same URL via “About”. Back restored the original URL in Browser. |
 | 17 | [pennyjuice.com](https://pennyjuice.com) | 🟡 Partial |  |  | The initial request failed. **Sweep** · Browser reported no live page. Chromium could not resolve the hostname. |
 | 18 | [pacificnorthwesttreeoctopus.com](https://pacificnorthwesttreeoctopus.com) | 🟡 Partial |  |  | The FAQ opened on the alternate host zapatopi.net. **Sweep** · Browser reported no live page. Chromium could not resolve the hostname. |

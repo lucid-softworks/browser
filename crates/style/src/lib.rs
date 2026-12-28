@@ -4214,6 +4214,23 @@ mod tests {
     }
 
     #[test]
+    fn cell_nowrap_is_inherited_and_author_css_can_override_it() {
+        let markup = r#"<table><tr><th nowrap>Head</th><td nowrap="false" width="30"><span>One two</span></td></tr></table>"#;
+        assert_eq!(
+            cs_of(markup, "", |e| e.tag == "th").white_space,
+            WhiteSpace::Nowrap
+        );
+        assert_eq!(
+            cs_of(markup, "", |e| e.tag == "span").white_space,
+            WhiteSpace::Nowrap
+        );
+        assert_eq!(
+            cs_of(markup, "td {white-space:normal}", |e| e.tag == "span").white_space,
+            WhiteSpace::Normal
+        );
+    }
+
+    #[test]
     fn pres_cellpadding_and_cellspacing() {
         let td = cs_of(
             r#"<html><body><table cellpadding="10" cellspacing="4"><tr><td>x</td></tr></table></body></html>"#,

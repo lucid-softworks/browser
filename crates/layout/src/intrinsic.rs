@@ -300,6 +300,17 @@ fn intrinsic_line_width(
         if is_out_of_flow(child, styles) {
             continue;
         }
+        // A forced break inside a nested inline ends the current line just
+        // like a direct child break. Keep walking the enclosing wrappers.
+        if matches!(child.content, BoxContent::LineBreak) {
+            max_block = max_block.max(max_inline);
+            max_inline = 0.;
+            separator = None;
+            has_item = false;
+            after_atomic = false;
+            (left, right) = (0., 0.);
+            continue;
+        }
         let side = float_of(child, styles);
         if side != style::Float::None {
             match clear_of(child, styles) {

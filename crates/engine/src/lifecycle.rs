@@ -594,65 +594,8 @@ impl Engine {
                 let mut images = HashMap::new();
                 let mut sources = ImageSources::new();
                 let doc = if scriptable {
-                    // Pre-layout the parsed document (inline-CSS only, no network) so the JS session
-                    // can seed `layout_rects` BEFORE its scripts run. Synchronous layout-dependent
-                    // reads during load (getBoundingClientRect / elementFromPoint / caret*FromPoint)
-                    // then see real geometry instead of 0/null. Best-effort: external CSS/images
-                    // aren't loaded yet, and the engine re-lays-out + re-pushes authoritatively after.
-                    // Load @font-face web fonts before scripts so the seed layout measures text in
-                    // the right font (the inline cascade below names the family; the face is loaded
-                    // here from the page's stylesheets, including external ones like WPT's ahem.css).
-                    let initial_rects = if previewed {
-                        navigation_css.refresh(&final_doc, &base, &mut early_styles, &mut console);
-                        let styles = early_styles;
-                        self.load_web_fonts(&styles, &base, &final_doc);
-                        self.state = LoadState::Loaded {
-                            url: meta.final_url.clone(),
-                            doc: Some(final_doc.clone()),
-                            styles,
-                            console: Vec::new(),
-                            images: HashMap::new(),
-                            image_sources: None,
-                        };
-                        self.layout_cache = None;
-                        let dw = ((self.vp_w as f32) * self.scale).round().max(1.) as u32;
-                        let dh = ((self.vp_h as f32) * self.scale).round().max(1.) as u32;
-                        self.ensure_layout(dw, dh, 0.);
-                        // The early frame has no background images yet. Never reuse
-                        // per-node bitmaps from the previous document.
-                        self.bg_bitmaps.clear();
-                        self.canvas_bg = None;
-                        self.layout_snapshot()
-                    } else {
-                        self.load_web_fonts_early(&final_doc, &base, &mut navigation_css);
-                        let inline_styles = collect_inline_stylesheets(&final_doc, &base);
-                        let no_images: PageImages = HashMap::new();
-                        compute_initial_rects(
-                            &final_doc,
-                            &inline_styles,
-                            &no_images,
-                            self.font.as_ref(),
-                            &self.font_faces,
-                            self.vp_w,
-                            self.vp_h,
-                            self.scale,
-                            self.is_dark,
-                        )
-                    };
-                    // Start a persistent JS runtime: runs classic scripts + ES modules and stays
-                    // alive so event handlers/timers keep working. Returns the initial snapshot.
-                    final_doc.picture_in_picture_enabled = self.picture_in_picture_enabled
-                        && !meta.headers.iter().any(|(name, value)| {
-                            name == "permissions-policy"
-                                && value.split(',').any(|directive| {
-                                    directive.split_once('=').is_some_and(|(key, list)| {
-                                        key.trim() == "picture-in-picture"
-                                            && !matches!(list.trim(), "*" | "(self)")
-                                    })
-                                })
-                        });
-                    // Overlap the parser's image requests with desktop script
-                    // startup. Keep the same bounded worker pool and observer.
+                    // Start parser-discovered images before stylesheet loading and initial
+                    // layout. Only the layout thread selects responsive candidates.
                     let mut image_log = Vec::new();
                     let (session, mut snapshot, sess_console) = std::thread::scope(|scope| {
                         if previewed {
@@ -672,6 +615,68 @@ impl Engine {
                                 });
                             }
                         }
+                        // Pre-layout the parsed document (inline-CSS only, no network) so the JS session
+                        // can seed `layout_rects` BEFORE its scripts run. Synchronous layout-dependent
+                        // reads during load (getBoundingClientRect / elementFromPoint / caret*FromPoint)
+                        // then see real geometry instead of 0/null. Best-effort: external CSS/images
+                        // aren't loaded yet, and the engine re-lays-out + re-pushes authoritatively after.
+                        // Load @font-face web fonts before scripts so the seed layout measures text in
+                        // the right font (the inline cascade below names the family; the face is loaded
+                        // here from the page's stylesheets, including external ones like WPT's ahem.css).
+                        let initial_rects = if previewed {
+                            navigation_css.refresh(
+                                &final_doc,
+                                &base,
+                                &mut early_styles,
+                                &mut console,
+                            );
+                            let styles = early_styles;
+                            self.load_web_fonts(&styles, &base, &final_doc);
+                            self.state = LoadState::Loaded {
+                                url: meta.final_url.clone(),
+                                doc: Some(final_doc.clone()),
+                                styles,
+                                console: Vec::new(),
+                                images: HashMap::new(),
+                                image_sources: None,
+                            };
+                            self.layout_cache = None;
+                            let dw = ((self.vp_w as f32) * self.scale).round().max(1.) as u32;
+                            let dh = ((self.vp_h as f32) * self.scale).round().max(1.) as u32;
+                            self.ensure_layout(dw, dh, 0.);
+                            // The early frame has no background images yet. Never reuse
+                            // per-node bitmaps from the previous document.
+                            self.bg_bitmaps.clear();
+                            self.canvas_bg = None;
+                            self.layout_snapshot()
+                        } else {
+                            self.load_web_fonts_early(&final_doc, &base, &mut navigation_css);
+                            let inline_styles = collect_inline_stylesheets(&final_doc, &base);
+                            let no_images: PageImages = HashMap::new();
+                            compute_initial_rects(
+                                &final_doc,
+                                &inline_styles,
+                                &no_images,
+                                self.font.as_ref(),
+                                &self.font_faces,
+                                self.vp_w,
+                                self.vp_h,
+                                self.scale,
+                                self.is_dark,
+                            )
+                        };
+                        // Start a persistent JS runtime: runs classic scripts + ES modules and stays
+                        // alive so event handlers/timers keep working. Returns the initial snapshot.
+                        final_doc.picture_in_picture_enabled = self.picture_in_picture_enabled
+                            && !meta.headers.iter().any(|(name, value)| {
+                                name == "permissions-policy"
+                                    && value.split(',').any(|directive| {
+                                        directive.split_once('=').is_some_and(|(key, list)| {
+                                            key.trim() == "picture-in-picture"
+                                                && !matches!(list.trim(), "*" | "(self)")
+                                        })
+                                    })
+                            });
                         start_session(
                             final_doc,
                             &meta.final_url,
@@ -1389,39 +1394,57 @@ impl Engine {
                 let vh = ((self.vp_h as f32 * self.scale).max(content_h))
                     .round()
                     .clamp(1.0, 8192.0) as u32;
-                // Cache a whole number of tiles for a repeating natural-size layer.
-                // Keep narrow images in strips so scrolling a wide page needs neither
-                // a document-sized bitmap nor a separate blit for every pixel.
-                let strip = match bg.as_slice() {
-                    [layer]
-                        if matches!(
-                            layer.repeat,
-                            style::BgRepeat::Repeat | style::BgRepeat::RepeatX
-                        ) && matches!(layer.size, style::BgSize::Auto)
-                            && matches!(
-                                layer.position.0,
-                                style::BgLen::Auto
-                                    | style::BgLen::Px(_)
-                                    | style::BgLen::Pct(0.)
-                                    | style::BgLen::Calc(0., _)
-                            ) =>
-                    {
-                        self.bg_sources
-                            .get(&layer.url)
-                            .map(|src| src.bitmap.w)
-                            .filter(|&w| w > 0 && w <= vw)
-                            .map(|w| 128u32.div_ceil(w) * w)
-                    }
-                    _ => None,
+                // Cache whole tiles on each repeating axis. A minimum strip size
+                // keeps tiny tiles cheap to paint. Percentage positioning needs
+                // the original extent, so leave that axis at its full size.
+                let strip = |tile: u32, extent: u32, position: style::BgLen, repeat: bool| {
+                    let independent = matches!(
+                        position,
+                        style::BgLen::Auto
+                            | style::BgLen::Px(_)
+                            | style::BgLen::Pct(0.)
+                            | style::BgLen::Calc(0., _)
+                    );
+                    (repeat && independent && tile > 0 && tile <= extent)
+                        .then(|| 128u32.div_ceil(tile) * tile)
+                };
+                let (x, y) = match bg.as_slice() {
+                    [layer] if matches!(layer.size, style::BgSize::Auto) => self
+                        .bg_sources
+                        .get(&layer.url)
+                        .map(|src| {
+                            use style::BgRepeat::*;
+                            (
+                                strip(
+                                    src.bitmap.w,
+                                    vw,
+                                    layer.position.0,
+                                    matches!(layer.repeat, Repeat | RepeatX),
+                                ),
+                                strip(
+                                    src.bitmap.h,
+                                    vh,
+                                    layer.position.1,
+                                    matches!(layer.repeat, Repeat | RepeatY),
+                                ),
+                            )
+                        })
+                        .unwrap_or_default(),
+                    _ => (None, None),
                 };
                 self.canvas_bg = compose_layers(
                     &self.bg_sources,
-                    strip.unwrap_or(vw),
-                    vh,
+                    x.unwrap_or(vw),
+                    y.unwrap_or(vh),
                     layout::Edges::default(),
                     &bg,
                 )
-                .map(|image| (pid, image, strip.is_some()));
+                .map(|bitmap| CanvasBackground {
+                    node: pid,
+                    bitmap,
+                    repeat_x: x.is_some(),
+                    repeat_y: y.is_some(),
+                });
             }
         }
 
@@ -1713,21 +1736,32 @@ impl Engine {
                 );
                 // Then the propagated root/body background image (CSS background propagation), at the
                 // canvas origin, scrolled with the page.
-                if let Some((_, bg, repeat_x)) = &self.canvas_bg {
-                    let mut dst = Rect {
-                        x: -(self.scroll_x.round() as i32),
-                        y: -(self.scroll_y.round() as i32),
-                        w: bg.w as i32,
-                        h: bg.h as i32,
-                    };
-                    if *repeat_x {
-                        dst.x = -((-dst.x) % dst.w);
-                        while dst.x < dw as i32 {
-                            fb.blit_rgba(dst, &bg.rgba, bg.w, bg.h);
-                            dst.x += dst.w;
+                if let Some(canvas) = &self.canvas_bg {
+                    let bg = &canvas.bitmap;
+                    let (w, h) = (bg.w as i32, bg.h as i32);
+                    let origin = |offset: f32, size: i32, repeat: bool| {
+                        let offset = offset.round() as i32;
+                        if repeat {
+                            -(offset % size)
+                        } else {
+                            -offset
                         }
-                    } else {
-                        fb.blit_rgba(dst, &bg.rgba, bg.w, bg.h);
+                    };
+                    let left = origin(self.scroll_x, w, canvas.repeat_x);
+                    let mut y = origin(self.scroll_y, h, canvas.repeat_y);
+                    while y < dh as i32 {
+                        let mut x = left;
+                        while x < dw as i32 {
+                            fb.blit_rgba(Rect { x, y, w, h }, &bg.rgba, bg.w, bg.h);
+                            if !canvas.repeat_x {
+                                break;
+                            }
+                            x += w;
+                        }
+                        if !canvas.repeat_y {
+                            break;
+                        }
+                        y += h;
                     }
                 }
             }
@@ -1846,7 +1880,7 @@ impl Engine {
                             &self.svg_bitmaps,
                             &self.mask_bitmaps,
                             &self.bg_bitmaps,
-                            self.canvas_bg.as_ref().map(|(id, _, _)| *id),
+                            self.canvas_bg.as_ref().map(|canvas| canvas.node),
                             &sel_ranges,
                             &mut run_idx,
                             &sel_styles,
