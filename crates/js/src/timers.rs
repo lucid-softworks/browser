@@ -24,6 +24,7 @@ fn loop_time(ctx: &mut Ctx, queue: &RefCell<Clock>) -> f64 {
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     HostTask,
+    PostedMessage,
     Timeout,
     Interval,
     Frame,
@@ -43,6 +44,7 @@ struct Task {
 #[derive(Default)]
 struct Clock {
     next_id: u64,
+    last_posted: bool,
     tasks: Vec<Task>,
     free: Vec<usize>,
     virtual_ms: f64,
@@ -77,6 +79,14 @@ impl Clock {
         } else {
             now
         };
+        // Posted messages and timers are different task sources. Alternate
+        // when both have work, so a timer backlog cannot stall a scheduler
+        // using MessageChannel, or a reposting port starve ready timers.
+        let priority = |task: &Task| {
+            phase == "task"
+                && task.when <= now
+                && (task.kind == Kind::PostedMessage) != self.last_posted
+        };
         let (index, task) = self
             .tasks
             .iter()
@@ -90,7 +100,12 @@ impl Clock {
                         _ => true,
                     }
             })
-            .min_by(|(_, a), (_, b)| a.when.total_cmp(&b.when).then(a.id.cmp(&b.id)))?;
+            .min_by(|(_, a), (_, b)| {
+                priority(b)
+                    .cmp(&priority(a))
+                    .then_with(|| a.when.total_cmp(&b.when))
+                    .then(a.id.cmp(&b.id))
+            })?;
         if self.real_start.is_some() || self.network_wait.is_some() {
             if task.when > now {
                 return None;
@@ -102,6 +117,9 @@ impl Clock {
                 return None;
             }
             self.virtual_ms = now.max(task.when);
+        }
+        if phase == "task" {
+            self.last_posted = task.kind == Kind::PostedMessage;
         }
         if task.kind == Kind::Interval {
             self.tasks[index].fired = true;
@@ -135,12 +153,18 @@ fn clock(ctx: &Ctx) -> Rc<RefCell<Clock>> {
     ctx.realm_resource_for_host(&ctx.global_this())
         .expect("realm timer clock")
 }
-pub(super) fn has_frame(ctx: &Ctx) -> bool {
-    clock(ctx)
+/// A pending frame is not a reason to idle while tasks are already runnable.
+/// Drop the clock borrow before consulting a potentially script-defined Date.now.
+pub(super) fn frame_due(ctx: &mut Ctx) -> bool {
+    let queue = clock(ctx);
+    let earliest = queue
         .borrow()
         .tasks
         .iter()
-        .any(|task| task.kind == Kind::Frame)
+        .filter(|task| task.kind == Kind::Frame)
+        .map(|task| task.when)
+        .min_by(f64::total_cmp);
+    earliest.is_some_and(|when| when <= loop_time(ctx, &queue))
 }
 
 fn roots(ctx: &Ctx) -> Value {
@@ -150,6 +174,10 @@ fn roots(ctx: &Ctx) -> Value {
 /// Queue a host task alongside timers, without exposing a cancellable timer.
 pub(super) fn queue_task(ctx: &mut Ctx, callback: Value) -> Result<(), Value> {
     schedule(ctx, Kind::HostTask, &[callback]).map(|_| ())
+}
+
+pub(super) fn queue_message(ctx: &mut Ctx, callback: Value) -> Result<(), Value> {
+    schedule(ctx, Kind::PostedMessage, &[callback]).map(|_| ())
 }
 
 fn schedule(ctx: &mut Ctx, kind: Kind, args: &[Value]) -> Result<Value, Value> {
@@ -207,11 +235,9 @@ fn clear(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
     if let Some(id) = args.first().and_then(Value::as_num_opt) {
         let queue = clock(ctx);
         let mut q = queue.borrow_mut();
-        if let Some(i) = q
-            .tasks
-            .iter()
-            .position(|task| task.kind != Kind::HostTask && task.id as f64 == id)
-        {
+        if let Some(i) = q.tasks.iter().position(|task| {
+            !matches!(task.kind, Kind::HostTask | Kind::PostedMessage) && task.id as f64 == id
+        }) {
             let task = q.tasks.swap_remove(i);
             q.free.push(task.slot);
             drop(q);
@@ -412,6 +438,29 @@ pub(super) fn run_phase(ctx: &mut Ctx, phase: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn posted_messages_and_timers_take_turns_without_reordering_either_source() {
+        let mut clock = Clock::default();
+        clock.enter_realtime(0.);
+        for id in 1..=6 {
+            clock.tasks.push(Task {
+                id,
+                slot: id as usize,
+                argc: 0,
+                kind: if id <= 3 {
+                    Kind::Timeout
+                } else {
+                    Kind::PostedMessage
+                },
+                delay: 0.,
+                when: id as f64,
+                fired: false,
+            });
+        }
+        let order: Vec<_> = (0..6).map(|_| clock.due("task", 10.).unwrap().id).collect();
+        assert_eq!(order, [4, 1, 5, 2, 6, 3]);
+    }
 
     #[test]
     fn overdue_interval_yields_to_already_queued_tasks() {
