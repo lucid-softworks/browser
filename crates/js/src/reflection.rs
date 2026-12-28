@@ -37,7 +37,7 @@ enum Kind {
     Positive(u32),
     Fallback(u32),
     Clamped(u32, u32),
-    Float,
+    Meter,
     PositiveFloat,
     // Canonical keywords and the missing and invalid value defaults.
     Keywords(
@@ -144,6 +144,23 @@ fn resolve(ctx: &mut Ctx, input: &str) -> Js<Option<wurl::Url>> {
     let base = wurl::Url::parse(&primitives::document_base_url(&doc, &page)).ok();
     let encoding = doc.source_encoding.unwrap_or("UTF-8");
     Ok(wurl::Url::parse_in_document(input, base.as_ref(), encoding).ok())
+}
+
+// Compute each exposed value from the current attributes. Clamping must not
+// overwrite the supplied values when the range subsequently widens.
+fn meter(el: &dom::ElementData, attr: &str) -> f64 {
+    let read = |name: &str| el.attrs.get(name).and_then(|s| number(s, true));
+    let min = read("min").unwrap_or(0.);
+    let max = read("max").unwrap_or(1.).max(min);
+    let low = || read("low").unwrap_or(min).clamp(min, max);
+    match attr {
+        "min" => min,
+        "max" => max,
+        "low" => low(),
+        "high" => read("high").unwrap_or(max).clamp(low(), max),
+        "optimum" => read("optimum").unwrap_or(min.midpoint(max)).clamp(min, max),
+        _ => read("value").unwrap_or(0.).clamp(min, max),
+    }
 }
 
 /// Collect the current descendant text before collapsing HTML spaces, so
@@ -275,7 +292,14 @@ fn get(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr) -> Js {
         Clamped(min, max) => Num(integer()
             .filter(|n| *n >= 0.)
             .map_or(1., |x| x.clamp(min as f64, max as f64))),
-        Float => Num(number(s, true).unwrap_or(0.)),
+        Meter => {
+            let state = host_state(ctx);
+            let doc = state.doc.borrow();
+            let dom::NodeData::Element(el) = &doc.get(id).data else {
+                unreachable!()
+            };
+            Num(meter(el, attr))
+        }
         PositiveFloat => Num(number(s, true).filter(|x| *x > 0.).unwrap_or(1.)),
         Keywords(keys, missing, invalid) => {
             let keyword = match raw.as_deref() {
@@ -365,8 +389,11 @@ fn set(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, v: &Value) -> Js
         Text | NullToEmpty | Url | Action | FrameDoc | FrameUrl | OptionValue | Keywords(..) => {
             string(ctx)?
         }
-        Float | PositiveFloat => {
+        Meter | PositiveFloat => {
             let n = ctx.coerce_number(v)?;
+            if matches!(kind, Meter) && !n.is_finite() {
+                return Err(ctx.make_error("TypeError", "Expected a finite meter value"));
+            }
             if matches!(kind, PositiveFloat) && (n <= 0. || n.is_nan()) {
                 return Ok(Undefined);
             }

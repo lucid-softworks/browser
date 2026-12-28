@@ -1336,6 +1336,10 @@ pub(crate) fn compute_element_style<'a>(
         "overflow-x",
         "overflow-y",
         "position-area",
+        "scroll-padding-top",
+        "scroll-padding-right",
+        "scroll-padding-bottom",
+        "scroll-padding-left",
         "contain",
         "content-visibility",
         "background-color",
@@ -1664,6 +1668,9 @@ pub(crate) fn compute_element_style<'a>(
         let index = crate::selector::element_index(doc, node_id).map_or(1, |(i, _)| i + 1);
         lower.replace("sibling-index()", &index.to_string())
     };
+    // Resolve logical scroll padding only after writing-mode and direction
+    // have finished cascading, preserving physical/logical declaration order.
+    let mut scroll_padding = Vec::new();
     // Normal (non-important) declarations, in ascending cascade order (later wins).
     for m in &matches {
         for (prop, val) in m.decls {
@@ -1680,6 +1687,10 @@ pub(crate) fn compute_element_style<'a>(
             let resolved = Environment::element(&vars, parent_vars, el, style.font_size)
                 .declaration(prop, val);
             let resolved = resolve_index(resolved);
+            if prop.starts_with("scroll-padding") {
+                scroll_padding.push((prop, resolved));
+                continue;
+            }
             if prop.eq_ignore_ascii_case("font") {
                 crate::declaration::apply_font_shorthand_preserving_size(
                     &mut style, &resolved, parent,
@@ -1715,6 +1726,10 @@ pub(crate) fn compute_element_style<'a>(
             let resolved = Environment::element(&vars, parent_vars, el, style.font_size)
                 .declaration(prop, val);
             let resolved = resolve_index(resolved);
+            if prop.starts_with("scroll-padding") {
+                scroll_padding.push((prop, resolved));
+                continue;
+            }
             if prop.eq_ignore_ascii_case("font") {
                 crate::declaration::apply_font_shorthand_preserving_size(
                     &mut style, &resolved, parent,
@@ -1732,6 +1747,10 @@ pub(crate) fn compute_element_style<'a>(
                 m.base,
             );
         }
+    }
+
+    for (name, value) in scroll_padding {
+        style.set_scroll_padding(name, &value, parent);
     }
 
     if let Some(names) = style.extra_properties.get("position-try-fallbacks") {

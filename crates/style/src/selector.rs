@@ -773,11 +773,11 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
                         }
                         "slotted" if double_colon => {
                             let arg = pe_arg.as_deref()?.trim();
-                            let (_, _, pseudo) = parse_compound(arg)?;
-                            if arg.is_empty() || pseudo.is_some() {
-                                return None;
-                            }
-                            Some(PseudoElement::Other(format!("slotted({arg})")))
+                            let tail: String = chars[after_pe..].iter().collect();
+                            let (key, specificity) = parse_slotted(arg, &tail, false)?;
+                            spec.add(specificity);
+                            after_pe = n;
+                            Some(PseudoElement::Other(key))
                         }
                         "before" if pe_arg.is_none() => Some(PseudoElement::Before),
                         "after" if pe_arg.is_none() => Some(PseudoElement::After),
@@ -853,6 +853,74 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
         }
     }
     Some((compound, spec, pseudo_element))
+}
+
+/// ::slotted() takes exactly one compound, followed only by a tree-abiding
+/// pseudo-element or a forgiving selector-list pseudo-class. A supports
+/// query must reject the latter when its arguments cannot follow ::slotted.
+fn parse_slotted(arg: &str, tail: &str, strict: bool) -> Option<(String, Spec)> {
+    let arg = arg.trim();
+    let (_, mut spec, pseudo) = parse_compound(arg)?;
+    if arg.is_empty() || pseudo.is_some() {
+        return None;
+    }
+    let suffix = tail.to_ascii_lowercase();
+    match suffix.as_str() {
+        "" => {}
+        "::before"
+        | "::after"
+        | "::details-content"
+        | "::file-selector-button"
+        | "::placeholder"
+        | "::marker"
+        | "::picker(select)"
+        | "::picker-icon"
+        | "::scroll-marker-group"
+        | "::scroll-marker"
+        | "::checkmark" => spec.c += 1,
+        s if s.starts_with("::scroll-button(") => {
+            let direction = s
+                .strip_prefix("::scroll-button(")?
+                .strip_suffix(')')?
+                .trim();
+            if !matches!(
+                direction,
+                "*" | "up"
+                    | "right"
+                    | "down"
+                    | "left"
+                    | "block-start"
+                    | "block-end"
+                    | "inline-start"
+                    | "inline-end"
+            ) {
+                return None;
+            }
+            spec.c += 1;
+        }
+        s if !strict && (s.starts_with(":is(") || s.starts_with(":where(")) => {
+            let (_, body) = s.split_once('(')?;
+            let body = body.strip_suffix(')')?;
+            let mut depth = 0usize;
+            for c in body.chars() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth = depth.checked_sub(1)?,
+                    _ => {}
+                }
+            }
+            if depth != 0 {
+                return None;
+            }
+            return Some((format!("slotted({arg}){tail}"), spec));
+        }
+        _ => return None,
+    }
+    Some((format!("slotted({arg}){suffix}"), spec))
+}
+
+pub fn slotted_pseudo(arg: &str, tail: &str, strict: bool) -> Option<String> {
+    parse_slotted(arg, tail, strict).map(|(key, _)| key)
 }
 
 /// Validate and normalize a pseudo-element `name` (already lowercased) plus its optional functional

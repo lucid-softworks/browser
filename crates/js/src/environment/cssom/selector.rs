@@ -5,6 +5,7 @@ use std::collections::HashMap;
 pub(super) struct Namespaces {
     pub default: Option<String>,
     pub prefixes: HashMap<String, String>,
+    strict: bool,
 }
 pub(super) fn namespace(s: &str) -> (&str, &str) {
     let s = s.trim();
@@ -157,6 +158,14 @@ impl Namespaces {
     pub fn normalize(&self, s: &str) -> Option<String> {
         self.list(css::strip_comments(s).trim(), 0)
     }
+    pub(super) fn supported(s: &str) -> bool {
+        Self {
+            strict: true,
+            ..Self::default()
+        }
+        .normalize(s)
+        .is_some()
+    }
     fn list(&self, s: &str, depth: usize) -> Option<String> {
         if depth > 48 {
             return None;
@@ -227,6 +236,14 @@ impl Namespaces {
                             functional.then_some(arg),
                             s,
                         )?);
+                        break;
+                    }
+                    if name == "slotted" {
+                        if !double || !functional || depth != 0 {
+                            return None;
+                        }
+                        out.push_str("::");
+                        out.push_str(&style::slotted_pseudo(arg, s, self.strict)?);
                         break;
                     }
                     if PSEUDO_ELEMENTS.contains(&name.as_str()) && arg.is_empty() {

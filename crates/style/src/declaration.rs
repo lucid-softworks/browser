@@ -1602,6 +1602,27 @@ pub(crate) fn apply_declaration(
     inherited_color: (u8, u8, u8),
     base: Option<&str>,
 ) {
+    // Number-valued properties can use a progress ratio directly or
+    // participate in arithmetic before their normal range restrictions.
+    let computed;
+    let val = if matches!(
+        prop,
+        "opacity" | "order" | "column-count" | "flex-grow" | "flex-shrink"
+    ) && val.contains('(')
+    {
+        if let Some(n) = math::Metrics::current(style.font_size).number(val, parent.width) {
+            computed = math::fmt(if matches!(prop, "order" | "column-count") {
+                (n + 0.5).floor()
+            } else {
+                n
+            });
+            &computed
+        } else {
+            val
+        }
+    } else {
+        val
+    };
     // Logical sizing longhands resolve to physical width/height (the engine's LTR horizontal-tb
     // assumption), so the existing physical arms below handle them (incl. percentage / min-max).
     let prop = match prop {
@@ -2183,7 +2204,15 @@ pub(crate) fn apply_declaration(
         }
         "transform" => {
             let v = val.trim();
-            if v.eq_ignore_ascii_case("none") {
+            style.extra_properties.remove(prop);
+            if let Some(m) = rotation_3d(v, style.font_size) {
+                style.transform = Some([m[0], m[1], m[4], m[5], 0., 0.].map(|n| n as f32));
+                style.transform_percent = [0.; 4];
+                style.extra_properties.insert(
+                    prop.into(),
+                    format!("matrix3d({})", m.map(math::fmt).join(", ")),
+                );
+            } else if v.eq_ignore_ascii_case("none") {
                 style.transform = None;
                 style.transform_percent = [0.; 4];
             } else if let Some((matrix, percent)) = parse_transform(v, style.font_size) {
@@ -2524,12 +2553,9 @@ pub(crate) fn apply_declaration(
             }
         }
         "scale" => {
-            if let Some(value) =
-                math::Metrics::current(style.font_size).computed_number(val, parent.width)
-            {
-                style.extra_properties.insert("scale".into(), value);
-            } else if val == "none" {
-                style.extra_properties.remove("scale");
+            let context = (math::Metrics::current(style.font_size), parent.width);
+            if let Some(value) = math::scale(val, Some(context)) {
+                style.extra_properties.insert(prop.into(), value);
             }
         }
         "z-index" => {
