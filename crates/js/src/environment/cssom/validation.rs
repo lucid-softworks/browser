@@ -117,6 +117,9 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     if super::image_set::handles(name, v) {
         return super::image_set::serialize(name, value).is_some();
     }
+    if name == "font-size-adjust" {
+        return super::normalize::font_size_adjust(v).is_some();
+    }
     if name == "font-family" {
         return style::serialize_font_family(value).is_some();
     }
