@@ -7963,6 +7963,30 @@ mod tests {
     }
 
     #[test]
+    fn percentage_columns_reserve_fixed_dividers() {
+        let mut doc = dom::Document::new();
+        let table = doc.append_element(doc.root(), "table");
+        set_attr(&mut doc, table, "style", "width:100%;border-spacing:0");
+        let row = doc.append_element(table, "tr");
+        let mut cells = Vec::new();
+        for (width, text) in [
+            ("49%", "a longer headline with several words"),
+            ("4", ""),
+            ("49%", "short"),
+        ] {
+            let cell = doc.append_element(row, "td");
+            set_attr(&mut doc, cell, "width", width);
+            doc.append_child(cell, dom::NodeData::Text(text.into()));
+            cells.push(cell);
+        }
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 304., 600., &Stub, &HashMap::new(), None);
+        for (cell, expected) in cells.into_iter().zip([149., 6., 149.]) {
+            assert_eq!(rect_of(&root, cell).width, expected);
+        }
+    }
+
+    #[test]
     fn table_explicit_cell_width_sizes_column() {
         // A cell with an explicit width (what the `width="200"` presentational hint maps to) sizes
         // its column to that width.

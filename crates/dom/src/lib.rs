@@ -197,6 +197,8 @@ pub struct Document {
     pub quirks_mode: bool,
     /// Encoding selected when parsing a byte stream, independent of later meta edits.
     pub source_encoding: Option<&'static str>,
+    /// Referrer policy supplied by the navigation response.
+    pub referrer_policy: Option<String>,
     /// Image constructor nodes can request a resource before insertion. The
     /// revision distinguishes consecutive assignments, even to the same URL.
     pub constructed_images: Arc<IndexMap<NodeId, u64>>,
@@ -255,6 +257,7 @@ impl Document {
             && Arc::ptr_eq(&self.modal_dialogs, &other.modal_dialogs)
             && self.quirks_mode == other.quirks_mode
             && self.source_encoding == other.source_encoding
+            && self.referrer_policy == other.referrer_policy
             && self.picture_in_picture == other.picture_in_picture
             && self.picture_in_picture_enabled == other.picture_in_picture_enabled
             && Arc::ptr_eq(&self.constructed_images, &other.constructed_images)

@@ -610,9 +610,11 @@ pub(crate) fn apply_font_shorthand_preserving_size(
     val: &str,
     parent: &ComputedStyle,
 ) {
+    let medium = style.font_size_medium;
     let size = style.font_size;
     apply_font_shorthand_with_size(style, val, parent, Some(size));
     style.font_size = size;
+    style.font_size_medium = medium;
 }
 
 fn apply_font_shorthand_with_size(
@@ -627,6 +629,7 @@ fn apply_font_shorthand_with_size(
     // The font longhands all inherit, so `unset` is `inherit`.
     if lower == "inherit" || lower == "unset" {
         style.font_size = parent.font_size;
+        style.font_size_medium = parent.font_size_medium;
         style.font_family = parent.font_family.clone();
         style.font_weight = parent.font_weight;
         style.italic = parent.italic;
@@ -652,6 +655,7 @@ fn apply_font_shorthand_with_size(
         )
     {
         style.font_size = ComputedStyle::default().font_size;
+        style.font_size_medium = true;
         style.font_family = None;
         style.font_weight = 400.;
         style.italic = false;
@@ -668,6 +672,7 @@ fn apply_font_shorthand_with_size(
             return;
         };
         style.font_size = size;
+        style.font_size_medium = f.size.eq_ignore_ascii_case("medium");
         style.font_family = Some(f.family);
         style.font_weight = parse_font_weight(&f.weight, parent.font_weight).unwrap_or(400.);
         style.italic = matches!(f.style.as_str(), "italic" | "oblique");
@@ -2293,6 +2298,11 @@ pub(crate) fn apply_declaration(
         "font-size" => {
             if let Some(sz) = parse_font_size(val, parent.font_size) {
                 style.font_size = sz;
+                style.font_size_medium = match val.trim().to_ascii_lowercase().as_str() {
+                    "initial" | "medium" => true,
+                    "inherit" | "unset" => parent.font_size_medium,
+                    _ => false,
+                };
             }
         }
         "font-family" => {

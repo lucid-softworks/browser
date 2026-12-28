@@ -2482,8 +2482,8 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
         // html/body keep explicit UA color rules (rather than dropping them) so body's color doesn't
         // inherit a `:root` author color the way a real `:root` selector would; author rules still
         // override.
-        "html { color: {TEXT}; font-size: 16px }
-         body { color: {TEXT}; font-size: 16px; margin: 8px }
+        "html { color: {TEXT}; font-size: medium }
+         body { color: {TEXT}; font-size: medium; margin: 8px }
          script, style, title { display: none }
          address, article, aside, blockquote, center, div, figure, figcaption, footer, form,
          h1, h2, h3, h4, h5, h6, header, hgroup, hr, legend, listing, main, nav, p, plaintext,

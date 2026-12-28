@@ -123,9 +123,12 @@ impl Engine {
         None
     }
 
-    /// A stopped script realm cannot run activation behavior. Only follow
-    /// ordinary links that the current tab can handle without another target.
-    fn stopped_link(&self, node: dom::NodeId) -> Option<String> {
+    pub fn take_new_tab_request(&self) -> Option<String> {
+        let _host = self.js_context.enter();
+        js::take_new_tab_request()
+    }
+
+    fn ordinary_link(&self, node: dom::NodeId, new_tab: bool) -> Option<String> {
         let LoadState::Loaded {
             doc: Some(doc),
             url,
@@ -172,7 +175,11 @@ impl Engine {
             .map(String::as_str)
             .or_else(|| base_attribute(doc, "target"))
             .unwrap_or_default();
-        if !target.is_empty() && !target.eq_ignore_ascii_case("_self") {
+        if !(if new_tab {
+            target.eq_ignore_ascii_case("_blank")
+        } else {
+            target.is_empty() || target.eq_ignore_ascii_case("_self")
+        }) {
             return None;
         }
         let href = link.attrs.get("href")?;
@@ -323,12 +330,18 @@ impl Engine {
         // A stopped realm cannot deliver events or run activation behavior. Only
         // fall back for a subsequent click, never for one that ran a handler.
         if session.execution_stopped() {
-            let Some(url) = self.stopped_link(node) else {
+            let Some(url) = self.ordinary_link(node, false) else {
                 return false;
             };
             return js::queue_stopped_link(url);
         }
+        // Only the uncancelled native link action may use this destination.
+        js::set_blank_link(
+            self.ordinary_link(node, true)
+                .filter(|s| s.starts_with("https://") || s.starts_with("http://")),
+        );
         let (mut snapshot, mut console) = session.dispatch_event(node.0, "click", cx, cy);
+        js::set_blank_link(None);
         snapshot.prune_invalid();
 
         // New text focus: the nearest ancestor-or-self of the hit node that is an editable text

@@ -278,6 +278,7 @@ fn poll(state: &mut Browser, _time: f64, tx: &mut Tx) -> bool {
             }
         }
     }
+    let mut new_tabs = Vec::new();
     for (index, tab) in state.tabs.iter_mut().enumerate() {
         let Some(worker) = &tab.worker else { continue };
         let snapshot = worker.take_snapshot();
@@ -325,6 +326,7 @@ fn poll(state: &mut Browser, _time: f64, tx: &mut Tx) -> bool {
                     tx.focus("address", true);
                 }
                 Event::Clipboard(value) => tx.copy(value),
+                Event::OpenTab(url) if index == state.active => new_tabs.push(url),
                 Event::OpenMail(url) if index == state.active => {
                     if let Err(error) = tx.open_url(&url) {
                         tab.record_console(tab.snapshot.document_id, error.to_string());
@@ -336,6 +338,11 @@ fn poll(state: &mut Browser, _time: f64, tx: &mut Tx) -> bool {
             }
             changed = true;
         }
+    }
+    for url in new_tabs {
+        state.add_tab(url);
+        state.reveal_tab(tx);
+        tx.focus("page", false);
     }
     changed
 }

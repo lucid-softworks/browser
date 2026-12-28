@@ -54,6 +54,8 @@ struct HostData {
     history_position: (usize, usize),
     history_changes: Option<Vec<(String, bool)>>,
     navigation: Option<(String, bool)>,
+    blank_link: Option<String>,
+    new_tab: Option<String>,
     interaction: (Option<usize>, Option<usize>),
     revision: u64,
     font: Option<Arc<fontdue::Font>>,
@@ -77,6 +79,8 @@ impl Default for HostContext {
             highlights: Vec::new(),
             scroll: None,
             navigation: None,
+            blank_link: None,
+            new_tab: None,
             history_position: (0, 1),
             history_changes: None,
             interaction: (None, None),
@@ -296,6 +300,22 @@ pub fn take_pending_scroll() -> Option<f32> {
 }
 pub(crate) fn set_pending_scroll(y: f32) {
     with_data(|d| d.scroll = Some(y));
+}
+/// Limit new tabs to the link under a host-dispatched pointer click.
+pub fn set_blank_link(url: Option<String>) {
+    with_data(|d| d.blank_link = url);
+}
+pub(crate) fn activate_blank_link(href: &str) -> bool {
+    with_data(|d| {
+        if d.blank_link.as_deref() != Some(href) || d.shutdown {
+            return false;
+        }
+        d.new_tab = d.blank_link.take();
+        true
+    })
+}
+pub fn take_new_tab_request() -> Option<String> {
+    with_data(|d| d.new_tab.take())
 }
 /// Take a top-level page navigation request: destination and whether to replace history.
 pub fn take_pending_navigation() -> Option<(String, bool)> {

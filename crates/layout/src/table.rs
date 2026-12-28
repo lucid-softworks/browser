@@ -675,9 +675,8 @@ pub(crate) fn layout_table(
         None if table_cs.width_pct.is_some() => avail.max(sum_min),
         None => sum_pref.min(avail),
     };
-    // When every column has a percentage, distribute the available width
-    // in that ratio, including any leftover space. Keep intrinsic sizing
-    // for mixed columns or when a minimum makes that split infeasible.
+    // Reserve fixed widths before dividing the remainder among percentage
+    // columns. Keep intrinsic sizing for auto columns or infeasible splits.
     let mut fixed: Vec<_> = (0..col_count)
         .map(|c| col_attr_widths.get(c).is_some_and(Option::is_some))
         .collect();
@@ -694,13 +693,24 @@ pub(crate) fn layout_table(
         }
     }
     let total = percentages.iter().sum::<f32>();
-    if percentages
-        .iter()
-        .zip(&col_min)
-        .all(|(&pct, &min)| pct > 0.0 && target * (pct / total) >= min)
+    let reserved: f32 = (0..col_count)
+        .filter(|&c| percentages[c] == 0.)
+        .map(|c| col_pref[c])
+        .sum();
+    let remaining = target - reserved;
+    if total > 0.
+        && (0..col_count).all(|c| {
+            if percentages[c] > 0. {
+                remaining * (percentages[c] / total) >= col_min[c]
+            } else {
+                fixed[c]
+            }
+        })
     {
         for (width, pct) in col_w.iter_mut().zip(percentages) {
-            *width = target * (pct / total);
+            if pct > 0. {
+                *width = remaining * (pct / total);
+            }
         }
     } else if target > sum_pref && sum_pref > 0.0 {
         // Give surplus space to auto columns before growing constrained columns.

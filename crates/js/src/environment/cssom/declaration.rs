@@ -40,6 +40,7 @@ impl Declaration {
         let v = Value::str(text.as_str());
         if rule.as_obj().is_some() {
             ctx.member_set(&rule, "__body", v)?;
+            hidden(ctx, &rule, "__serializedBody", Undefined)?;
             let sheet = ctx.member_get(&rule, "__sheet")?;
             sheet::dirty(ctx, &sheet)?;
         } else {

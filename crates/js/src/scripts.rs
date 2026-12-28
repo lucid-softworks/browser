@@ -121,7 +121,45 @@ pub(super) fn clear(ctx: &Ctx) {
     }
 }
 
-fn run_dynamic(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+// Cross-origin script requests use the document origin by default. Never
+// derive it from <base>, which may point at a different site.
+fn script_referrer(doc: &dom::Document, id: NodeId, page: &str, dest: &str) -> Option<String> {
+    let dom::NodeData::Element(script) = &doc.get(id).data else {
+        return None;
+    };
+    let mut policy = doc
+        .referrer_policy
+        .as_deref()
+        .unwrap_or("strict-origin-when-cross-origin");
+    let mut metas = Vec::new();
+    collect_by_tag(doc, doc.root(), "meta", &mut metas);
+    for meta in metas {
+        if let dom::NodeData::Element(e) = &doc.get(meta).data {
+            if e.attrs
+                .get("name")
+                .is_some_and(|name| name.eq_ignore_ascii_case("referrer"))
+            {
+                if let Some(value) = e.attrs.get("content") {
+                    policy = value;
+                }
+            }
+        }
+    }
+    if let Some(value) = script
+        .attrs
+        .get("referrerpolicy")
+        .filter(|v| !v.trim().is_empty())
+    {
+        policy = value;
+    }
+    crate::iframe::origin_referrer(page, dest, policy)
+}
+
+fn run_dynamic(
+    ctx: &mut Ctx,
+    args: &[Value],
+    request: Option<&(String, String)>,
+) -> Result<Value, Value> {
     let [id, el, url, inline, module] = args else {
         return Ok(Value::Undefined);
     };
@@ -136,7 +174,19 @@ fn run_dynamic(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> 
     }
     let external = matches!(url, Value::Str(_));
     let global = ctx.global_this();
-    let source = if external {
+    let source = if let Some((dest, referrer)) = request {
+        let mut headers = String::from(r#"{"Referer":"#);
+        crate::primitives::json_escape_into(referrer, &mut headers);
+        headers.push('}');
+        match (host_state(ctx).request_fetcher)("GET", dest, b"", &headers) {
+            Some(FetchResponse::Http {
+                status: 200..=299,
+                body,
+                ..
+            }) => js_str(ctx, &String::from_utf8_lossy(&body)),
+            _ => Value::Null,
+        }
+    } else if external {
         let fetch = host_get(ctx, "__fetch");
         ctx.invoke(fetch, Value::Undefined, std::slice::from_ref(url))?
     } else {
@@ -225,6 +275,13 @@ fn inserted(ctx: &mut Ctx, ids: Vec<NodeId>) -> Result<(), Value> {
         } else {
             Value::Null
         };
+        let request = if matches!(url, Value::Str(_)) {
+            let dest = url.to_rust_string_lossy(ctx);
+            script_referrer(&state.doc.borrow(), id, &state.page_url.borrow(), &dest)
+                .map(|origin| (dest, origin))
+        } else {
+            None
+        };
         let asynchronous =
             module || (matches!(url, Value::Str(_)) && !scripts.written.borrow().contains(&id));
         let args = [
@@ -240,13 +297,17 @@ fn inserted(ctx: &mut Ctx, ids: Vec<NodeId>) -> Result<(), Value> {
                 .borrow_mut()
                 .insert(id, state.doc.borrow().root());
             // The scheduled argument list roots the wrapper even if removed before load.
-            let callback = ctx.new_native_fn("loadScript", 0, Rc::new(run_dynamic));
+            let callback = ctx.new_native_fn(
+                "loadScript",
+                0,
+                Rc::new(move |ctx, _, args| run_dynamic(ctx, args, request.as_ref())),
+            );
             let timeout = ctx.member_get(&global, "setTimeout")?;
             let mut values = vec![callback, Value::Num(0.)];
             values.extend(args);
             ctx.invoke(timeout, Value::Undefined, &values)?;
         } else {
-            run_dynamic(ctx, Value::Undefined, &args)?;
+            run_dynamic(ctx, &args, request.as_ref())?;
         }
     }
     Ok(())

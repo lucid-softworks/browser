@@ -3969,6 +3969,17 @@ mod tests {
     }
 
     #[test]
+    fn monospace_medium_tracks_family_but_preserves_explicit_sizes() {
+        let size =
+            |css| cs_of("<div><tt><b>Headline</b></tt></div>", css, |e| e.tag == "b").font_size;
+        assert_eq!(size(""), 13.);
+        assert_eq!(size("div {font-size:16px}"), 16.);
+        assert_eq!(size("b {font-family:serif}"), 16.);
+        assert_eq!(size("tt {font-size:20px}"), 20.);
+        assert_eq!(size("b {font-size:2em}"), 26.);
+    }
+
+    #[test]
     fn code_elements_default_to_monospace() {
         for tag in ["pre", "code", "kbd", "samp", "tt", "textarea"] {
             let html = format!("<{tag}>text</{tag}>");

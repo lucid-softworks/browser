@@ -1715,6 +1715,8 @@ fn request_streaming_inner(
         && cache.is_some()
         && redirects == 0
         && resp.header("Set-Cookie").is_none()
+        // A body-only hit would lose the document's script referrer policy.
+        && resp.header("Referrer-Policy").is_none()
         && !resp.all("Cache-Control").iter().any(|value| {
             value.split(',').any(|directive| {
                 let key = directive.split('=').next().unwrap_or_default().trim();
