@@ -37,7 +37,7 @@ impl layout::TextMeasurer for FontMeasurer<'_> {
             system: self.font,
             faces: self.faces,
         }
-        .web_face(family)
+        .family_face(family)
         .unwrap_or(self.font)
         .normal_line_height(px)
     }
