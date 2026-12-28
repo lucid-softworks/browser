@@ -233,7 +233,45 @@ pub(crate) fn install_event_target(ctx: &mut Ctx) -> Js<()> {
 /// Allocate private listener storage without shadowing inherited EventTarget methods.
 pub(crate) fn init_listeners(ctx: &mut Ctx, obj: &Value) -> Js<()> {
     let owner = ctx.new_object_with_proto(&Null);
-    wrappers::hidden(ctx, obj, "__listeners", owner)
+    wrappers::hidden(ctx, obj, "__listeners", owner.clone())?;
+    register_target(ctx, obj, owner)
+}
+
+// Share receiver identity between same-origin realms, like the Event registry.
+// The wrapper itself traces the owner. Neither is kept alive by this table.
+#[derive(Default)]
+pub(super) struct Targets(HashMap<usize, (WeakObject, WeakObject)>);
+
+pub(crate) fn register_target(ctx: &mut Ctx, obj: &Value, owner: Value) -> Js<()> {
+    let (Some(key), Some(target), Some(registry)) = (
+        ctx.object_addr(obj),
+        WeakObject::new(obj),
+        WeakObject::new(&owner),
+    ) else {
+        return Err(ctx.make_error("TypeError", "Invalid event target"));
+    };
+    let targets = &mut ctx
+        .op_state()
+        .get_mut::<Targets>()
+        .expect("event targets")
+        .0;
+    if targets.len() >= targets.capacity() {
+        targets.retain(|_, (target, _)| target.upgrade().is_some());
+    }
+    targets.insert(key, (target, registry));
+    Ok(())
+}
+
+pub(super) fn listener_owner(ctx: &mut Ctx, obj: &Value) -> Js {
+    // Reading the slot materializes deferred collection entries. A forwarding
+    // proxy can see the same slot, but only the registered wrapper is a target.
+    let owner = ctx.member_get(obj, "__listeners")?;
+    ctx.object_addr(obj)
+        .and_then(|key| ctx.op_state().get::<Targets>()?.0.get(&key))
+        .filter(|(target, _)| target.upgrade().is_some())
+        .and_then(|(_, registry)| registry.upgrade())
+        .filter(|registered| ctx.values_strict_equal(&owner, registered))
+        .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))
 }
 
 pub(crate) fn target(ctx: &mut Ctx, obj: &Value) -> Js<()> {
@@ -255,9 +293,7 @@ pub(crate) fn target(ctx: &mut Ctx, obj: &Value) -> Js<()> {
 }
 
 fn handler_state(ctx: &mut Ctx, obj: &Value) -> Js {
-    if !ctx.has_own_value(obj, &Value::str("__listeners"))? {
-        return Err(ctx.make_error("TypeError", "Illegal invocation"));
-    }
+    listener_owner(ctx, obj)?;
     reflection::wrapper_state(ctx, obj)
 }
 
