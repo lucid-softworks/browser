@@ -5940,6 +5940,28 @@ mod tests {
     }
 
     #[test]
+    fn dropdown_block_static_position_covers_later_controls() {
+        let html = r#"<style>
+          body { margin:0 }
+          main { width:240px; position:relative }
+          button { display:inline-block; width:100%; height:40px }
+          #panel { position:absolute; top:100%; width:100%; z-index:50; background:lime }
+          #panel a { display:block; height:120px; overflow:auto }
+          #other { position:relative; background:red; height:120px }
+        </style><main><button>All makes</button><div id="panel"><a href="https://example.org/make"></a></div></main>
+        <div id="other"></div>"#;
+        let e = load_rendered(html, "browser_dropdown_block.html", 320, 200);
+        for x in [8, 120, 234] {
+            assert_eq!(px_at(&e, x, 85), (0, 255, 0));
+            assert_eq!(
+                e.link_at(x as f32, 85.),
+                Some("https://example.org/make".into())
+            );
+        }
+        assert_eq!(px_at(&e, 248, 85), (255, 0, 0));
+    }
+
+    #[test]
     fn absolute_controls_stack_across_auto_wrappers_and_respect_clips() {
         for (name, wrapper, expected) in [
             ("auto", "", "control"),

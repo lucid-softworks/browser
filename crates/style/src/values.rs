@@ -403,6 +403,8 @@ pub struct ComputedStyle {
     /// Whether this element participates in block flow (`display: block`) vs inline.
     /// Derived from [`display`](Self::display); kept for existing readers.
     pub display_block: bool,
+    /// Hypothetical outer display for absolute positioning, before blockification.
+    pub static_position_block: bool,
     /// The full display mode. Drives layout dispatch.
     pub display: Display,
     /// Canonical display spelling when the formatting context alone loses information.

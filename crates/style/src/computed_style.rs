@@ -34,6 +34,7 @@ impl Default for ComputedStyle {
             text_align: TextAlign::Start,
             display_none: false,
             display_block: false,
+            static_position_block: false,
             display: Display::Inline,
             display_detail: None,
             box_parent_display: Display::Inline,

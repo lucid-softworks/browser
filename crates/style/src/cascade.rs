@@ -1173,6 +1173,7 @@ pub(crate) fn compute_element_style<'a>(
         },
         display_none: false, // not inherited
         display_block: false,
+        static_position_block: false,
         display: Display::Inline,
         display_detail: None,
         box_parent_display: if parent.display == Display::Contents {
@@ -1846,6 +1847,10 @@ pub(crate) fn compute_element_style<'a>(
             style.display = Display::None;
         }
     }
+    style.static_position_block = matches!(
+        style.display,
+        Display::Block | Display::Flex | Display::Grid | Display::Table
+    );
     blockify_item(style.box_parent_display, &mut style);
     if style.float != Float::None || matches!(style.position, Position::Absolute | Position::Fixed)
     {
