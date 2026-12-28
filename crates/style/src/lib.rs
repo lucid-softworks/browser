@@ -1936,6 +1936,14 @@ mod tests {
                 active
             );
             assert_eq!(media_applies(Some("(forced-colors)")), active);
+            assert_eq!(media_applies(Some("(prefers-contrast)")), active);
+            assert_eq!(media_applies(Some("(prefers-contrast: custom)")), active);
+            assert_eq!(
+                media_applies(Some("(prefers-contrast: no-preference)")),
+                !active
+            );
+            assert!(!media_applies(Some("(prefers-contrast: more)")));
+            assert!(!media_applies(Some("(prefers-contrast: less)")));
             assert_eq!(
                 media_applies(Some("screen and (FORCED-COLORS: ACTIVE)")),
                 active

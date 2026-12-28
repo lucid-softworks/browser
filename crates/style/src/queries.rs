@@ -154,6 +154,16 @@ fn media_conjunction_matches(lower: &str) -> bool {
                             return false;
                         }
                     }
+                    "prefers-contrast" => {
+                        let expected = if forced_colors_active() {
+                            "custom"
+                        } else {
+                            "no-preference"
+                        };
+                        if value != expected {
+                            return false;
+                        }
+                    }
                     "prefers-color-scheme" => {
                         let dark = color_scheme_dark();
                         if (value == "dark" && !dark) || (value == "light" && dark) {
@@ -165,7 +175,7 @@ fn media_conjunction_matches(lower: &str) -> bool {
                 }
             } else if inner.trim() == "-ms-high-contrast" {
                 return false;
-            } else if inner.trim() == "forced-colors" {
+            } else if matches!(inner.trim(), "forced-colors" | "prefers-contrast") {
                 if !forced_colors_active() {
                     return false;
                 }

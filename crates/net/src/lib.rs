@@ -1388,7 +1388,14 @@ fn request_streaming_inner(
         });
     }
 
+    let navigation = matches!(kind, RequestKind::Navigation(_));
+    let mut cookie_header = if opts.credentials {
+        cookies_for_request(url)
+    } else {
+        String::new()
+    };
     let cache = if !matches!(kind, RequestKind::Bounded(_))
+        && (!navigation || cookie_header.is_empty())
         && can_use_body_cache(&method_uc, headers, opts)
     {
         cache_path(url)
@@ -1421,16 +1428,6 @@ fn request_streaming_inner(
     // Whether this method carries a request body.
     let has_body = matches!(method_uc.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
 
-    // Inject cookies for this request URL from our shared jar (document.cookie and HTTP share it).
-    // The HTTP Cookie header includes HttpOnly cookies (unlike document.cookie). A non-credentialed
-    // request (`opts.credentials == false`) sends none.
-    let cookie_header = if opts.credentials {
-        cookies_for_request(url)
-    } else {
-        String::new()
-    };
-    let has_cookie_header = !cookie_header.is_empty();
-
     // Retry policy is asymmetric, because retry cost differs hugely by failure type:
     //   * Retry rate limits (429) and server failures (5xx) with backoff. A 403
     //     denies access, so surface it without repeating the same request.
@@ -1444,8 +1441,13 @@ fn request_streaming_inner(
         }
         _ => std::time::Duration::MAX,
     };
+    // Navigation is a plain GET. Follow each hop here so the shared jar sees
+    // intermediate Set-Cookie fields and selects cookies for the new URL.
+    let mut destination = url.to_owned();
+    let mut redirects = 0;
     let mut attempt = 0;
     let resp = loop {
+        let url = destination.as_str();
         let timeout = remaining().min(std::time::Duration::from_secs(8));
         if timeout.is_zero() {
             return Err(RequestFailure {
@@ -1454,7 +1456,7 @@ fn request_streaming_inner(
                 message: "navigation deadline exceeded".into(),
             });
         }
-        let ag = if opts.follow_redirects {
+        let ag = if opts.follow_redirects && !navigation {
             agent()
         } else {
             agent_no_redirect()
@@ -1480,7 +1482,7 @@ fn request_streaming_inner(
         if !has("Accept-Language") {
             req = req.set("Accept-Language", "en-US,en;q=0.9");
         }
-        if has_cookie_header {
+        if !cookie_header.is_empty() {
             req = req.set("Cookie", &cookie_header);
         }
         for (name, value) in headers {
@@ -1499,6 +1501,32 @@ fn request_streaming_inner(
             })
         };
         match result {
+            Ok(resp) if navigation && matches!(resp.status(), 301 | 302 | 303 | 307 | 308) => {
+                let Some(location) = resp.header("Location") else {
+                    break resp;
+                };
+                let next = wurl::Url::parse(url)
+                    .and_then(|base| wurl::Url::parse_with_base(location, &base))
+                    .ok()
+                    .filter(|u| {
+                        matches!(u.scheme(), "http" | "https")
+                            && u.username().is_empty()
+                            && u.password().is_empty()
+                            && redirects < 20
+                    })
+                    .ok_or_else(|| RequestFailure {
+                        status: resp.status(),
+                        category: "redirect",
+                        message: "invalid or excessive navigation redirect".into(),
+                    })?;
+                for sc in resp.all("set-cookie") {
+                    set_cookie_from_http(url, sc);
+                }
+                destination = hsts_upgrade(&next.href()).into_owned();
+                cookie_header = cookies_for_request(&destination);
+                redirects += 1;
+                attempt = 0;
+            }
             Ok(resp) => break resp,
             // A 4xx/5xx status. The Fetch model (fetch()/XHR) wants the response itself — return it
             // verbatim, no status-based retry. Other callers keep the historical Err mapping (with a
@@ -1625,7 +1653,17 @@ fn request_streaming_inner(
     // Stream the body: read into a fixed buffer and hand each block to `on_chunk` as it arrives,
     // never buffering the whole body here. On a cache MISS we accumulate a copy locally so the
     // disk cache can still be populated after a successful read.
-    let want_cache = status == 200 && cache.is_some();
+    // The body-only cache cannot replay cookies or revalidate responses.
+    let want_cache = status == 200
+        && cache.is_some()
+        && redirects == 0
+        && resp.header("Set-Cookie").is_none()
+        && !resp.all("Cache-Control").iter().any(|value| {
+            value.split(',').any(|directive| {
+                let key = directive.split('=').next().unwrap_or_default().trim();
+                key.eq_ignore_ascii_case("no-store") || key.eq_ignore_ascii_case("no-cache")
+            })
+        });
     let mut cache_buf: Vec<u8> = Vec::new();
     // CORS preflight is decided from the status and headers. Do not wait
     // for a body that might never end, even on a rejected preflight.
@@ -1718,7 +1756,7 @@ fn cache_dir() -> Option<std::path::PathBuf> {
 /// Magic prefix marking a cache entry that carries a metadata header (final URL + content-type)
 /// ahead of the body. The trailing digit is the format version; bump it when the header layout
 /// changes so older builds don't misread a newer entry.
-const CACHE_MAGIC: &[u8] = b"BRWC1\n";
+const CACHE_MAGIC: &[u8] = b"BRWC2\n";
 
 /// Parse the header of a metadata-carrying cache entry: [`CACHE_MAGIC`], then `final_url\n`, then
 /// `content_type\n`, then the raw body. Returns `(final_url, content_type, body_offset)`, or `None`
@@ -2505,6 +2543,33 @@ mod tests {
         fetch(&url).unwrap();
         request("GET", &url, None, &[("uSeR-aGeNt".into(), "Test/1".into())]).unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn navigation_selects_cookies_again_after_a_redirect() {
+        use std::io::{BufRead, BufReader, Write};
+        let _guard = COOKIE_TEST_LOCK.lock().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let start = format!("{origin}/from/start");
+        assert!(set_cookie(&start, "original=1; Path=/from"));
+        let server = std::thread::spawn(move || {
+            for (cookie, response) in [
+                ("original=1", "302 Found\r\nLocation: ../to/end\r\nSet-Cookie: redirected=1; HttpOnly; Path=/to"),
+                ("redirected=1", "200 OK"),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let headers = BufReader::new(&stream).lines().map(Result::unwrap)
+                    .take_while(|line| !line.is_empty()).collect::<Vec<_>>();
+                write!(stream, "HTTP/1.1 {response}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                assert!(headers.iter().any(|h| h.eq_ignore_ascii_case(&format!("Cookie: {cookie}"))), "{headers:?}");
+            }
+        });
+        let meta = fetch_navigation(&start, &mut |_| {}).unwrap();
+        assert_eq!(meta.final_url, format!("{origin}/to/end"));
+        assert!(!cookies_for_document(&meta.final_url).contains("redirected="));
+        server.join().unwrap();
+        clear_cookies();
     }
 
     #[test]
