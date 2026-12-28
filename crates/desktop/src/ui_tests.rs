@@ -479,3 +479,23 @@ fn network_panel_filters_selects_and_isolates_tabs_and_reloads() {
     click(&mut runtime, "tools-console");
     assert!(runtime.find("console-input").is_some());
 }
+
+#[test]
+fn script_dialog_routes_actions_to_the_affected_tab() {
+    let mut runtime = runtime(1.0);
+    for (key, decision) in [
+        ("script-wait", engine::ScriptDecision::Wait),
+        ("script-stop", engine::ScriptDecision::Stop),
+    ] {
+        let (reply, rx) = std::sync::mpsc::channel();
+        runtime.state.tabs[0].script_prompt = Some(reply);
+        runtime.state.add_tab("about:blank".into());
+        settle(&mut runtime);
+        assert!(runtime.find("script-dialog").is_none());
+        runtime.state.activate(0);
+        settle(&mut runtime);
+        click(&mut runtime, key);
+        assert_eq!(rx.try_recv(), Ok(decision));
+        assert!(runtime.find("script-dialog").is_none());
+    }
+}

@@ -155,6 +155,15 @@ impl InterruptHandle {
     }
 }
 
+pub use js::{ScriptDecision, ScriptPrompt};
+
+impl Engine {
+    /// Install before navigation for interactive hosts with a responsive UI thread.
+    pub fn set_script_prompt(&self, prompt: ScriptPrompt) {
+        self.js_context.set_script_prompt(prompt);
+    }
+}
+
 pub struct Engine {
     /// Browser-owned settings and outputs shared with this tab's JS worker.
     js_context: js::HostContext,

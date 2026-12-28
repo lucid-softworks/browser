@@ -19,6 +19,7 @@ struct Tab {
     starts_here: bool,
     search: TextEdit,
     worker: Option<Worker>,
+    script_prompt: Option<std::sync::mpsc::Sender<engine::ScriptDecision>>,
     snapshot: Snapshot,
     pixels: Pixels,
     pip: Option<pip::Presentation>,
@@ -106,7 +107,30 @@ impl Browser {
     fn tab(&self) -> Option<&Tab> {
         self.tabs.get(self.active)
     }
+    fn answer_script(&mut self, decision: engine::ScriptDecision, tx: &mut Tx) {
+        if let Some(reply) = self
+            .tabs
+            .get_mut(self.active)
+            .and_then(|tab| tab.script_prompt.take())
+        {
+            let _ = reply.send(decision);
+            tx.focus("page", false);
+        }
+    }
+
     fn send(&mut self, command: Command) {
+        if matches!(
+            command,
+            Command::Navigate(_) | Command::Reload | Command::Back | Command::Forward
+        ) {
+            if let Some(reply) = self
+                .tabs
+                .get_mut(self.active)
+                .and_then(|tab| tab.script_prompt.take())
+            {
+                let _ = reply.send(engine::ScriptDecision::Stop);
+            }
+        }
         if let Some(worker) = self.tab().and_then(|tab| tab.worker.as_ref()) {
             if !worker.send(command) {
                 self.status = Some("The page is busy. Try again, or open a new tab.".into());
@@ -124,16 +148,15 @@ impl Browser {
         self.reveal_tab(tx);
     }
     fn add_tab(&mut self, url: String) {
-        let worker =
-            self.waker
-                .clone()
-                .and_then(|wake| match Worker::spawn(wake, !rune::is_headless()) {
-                    Ok(worker) => Some(worker),
-                    Err(error) => {
-                        self.status = Some(format!("Could not open tab: {error}"));
-                        None
-                    }
-                });
+        let worker = self.waker.clone().and_then(|wake| {
+            match Worker::spawn(wake, !rune::is_headless(), !self.wait_for_page) {
+                Ok(worker) => Some(worker),
+                Err(error) => {
+                    self.status = Some(format!("Could not open tab: {error}"));
+                    None
+                }
+            }
+        });
         let id = self.next_id;
         self.next_id += 1;
         self.tabs.push(Tab {
@@ -141,6 +164,7 @@ impl Browser {
             starts_here: url.is_empty(),
             search: TextEdit::default(),
             worker,
+            script_prompt: None,
             snapshot: Snapshot::default(),
             pixels: Pixels::default(),
             pip: None,
@@ -283,6 +307,17 @@ fn poll(state: &mut Browser, _time: f64, tx: &mut Tx) -> bool {
         changed |= tab.network.drain(&tab.snapshot);
         for event in events {
             match event {
+                Event::ScriptPrompt(reply) => {
+                    tab.script_prompt = reply;
+                    if index == state.active {
+                        if tab.script_prompt.is_some() {
+                            state.select = None;
+                            tx.focus("script-wait", false);
+                        } else if matches!(tx.focused(), Some("script-wait" | "script-stop")) {
+                            tx.focus("page", false);
+                        }
+                    }
+                }
                 Event::LeavePage if index == state.active && tx.focused() == Some("page") => {
                     tx.focus("address", true);
                 }
@@ -328,6 +363,56 @@ fn button(
             theme.text_secondary
         }))
         .on_press_tx(action)
+}
+
+fn script_dialog(dark: bool) -> El {
+    let theme = tok::theme(dark);
+    let actions = row()
+        .w_full()
+        .justify_end()
+        .gap(8.0)
+        .child(
+            button("script-stop", "Stop", true, dark, |s, tx| {
+                s.answer_script(engine::ScriptDecision::Stop, tx)
+            })
+            .border(1.0, theme.card_border),
+        )
+        .child(
+            button("script-wait", "Wait", true, dark, |s, tx| {
+                s.answer_script(engine::ScriptDecision::Wait, tx)
+            })
+            .fill(theme.control_off),
+        );
+    el().key("page")
+        .center()
+        .fill(theme.bg)
+        .radius(11.0)
+        .padding(12.0)
+        .child(
+            col()
+                .key("script-dialog")
+                .role("dialog")
+                .label("Page unresponsive")
+                .w_full()
+                .max_w(352.0)
+                .padding(20.0)
+                .gap(12.0)
+                .radius(12.0)
+                .fill(theme.card)
+                .border(1.0, theme.card_border)
+                .child(
+                    text("Page unresponsive")
+                        .font(tok::TextStyle::new(17.0, 600.0))
+                        .color(theme.text),
+                )
+                .child(
+                    text("You can wait for this page to respond or stop its scripts.")
+                        .font(type_::BODY)
+                        .color(theme.text_secondary)
+                        .wrap(),
+                )
+                .child(actions),
+        )
 }
 
 fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
@@ -412,7 +497,9 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
         })
         .on_key(page_key);
     if let Some(tab) = state.tab() {
-        page = if tab.is_start(&tab.snapshot) {
+        page = if tab.script_prompt.is_some() {
+            script_dialog(dark)
+        } else if tab.is_start(&tab.snapshot) {
             chrome.start_page(tab)
         } else {
             page.pixels(&tab.pixels)
@@ -572,6 +659,12 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
 }
 
 fn shortcuts(state: &mut Browser, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.tab().is_some_and(|tab| tab.script_prompt.is_some())
+        && matches!(event.key, Key::Escape)
+    {
+        state.answer_script(engine::ScriptDecision::Wait, tx);
+        return true;
+    }
     if event.is_command('l') {
         state.focus_address(tx);
         return true;

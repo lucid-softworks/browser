@@ -198,6 +198,7 @@ pub struct TabStats {
 }
 
 pub struct Session {
+    prompt: Option<ScriptPrompt>,
     execution: ExecutionControl,
     last_snapshot: std::sync::Mutex<dom::Document>,
     tx: std::sync::mpsc::Sender<SessionCmd>,
@@ -265,6 +266,20 @@ impl Spare {
 }
 
 impl Session {
+    fn receive<T>(
+        &self,
+        rx: &std::sync::mpsc::Receiver<T>,
+        grace_secs: u64,
+    ) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+        execution::receive(
+            rx,
+            &self.execution,
+            self.prompt.as_ref(),
+            execution_budget(),
+            std::time::Duration::from_secs(grace_secs),
+        )
+    }
+
     pub fn set_frame_pixels(&self, updates: Vec<crate::FramePixels>) {
         let _ = self.tx.send(SessionCmd::FramePixels { updates });
     }
@@ -278,7 +293,7 @@ impl Session {
         {
             return Vec::new();
         }
-        rx.recv_timeout(execution_budget()).unwrap_or_default()
+        self.receive(&rx, 0).unwrap_or_default()
     }
 
     // Rendering queries must not advance timers, mutate the page, or drain future animation frames.
@@ -297,7 +312,7 @@ impl Session {
         {
             return String::new();
         }
-        rx.recv_timeout(execution_budget()).unwrap_or_default()
+        self.receive(&rx, 0).unwrap_or_default()
     }
 
     pub fn execution_stopped(&self) -> bool {
@@ -316,7 +331,7 @@ impl Session {
         &self,
         receiver: std::sync::mpsc::Receiver<(dom::Document, Vec<String>)>,
     ) -> (dom::Document, Vec<String>) {
-        match receiver.recv_timeout(execution_budget() + std::time::Duration::from_secs(2)) {
+        match self.receive(&receiver, 2) {
             Ok((doc, console)) => {
                 self.remember(&doc);
                 (doc, console)
@@ -449,6 +464,7 @@ impl Session {
         let stats_thread = stats.clone();
 
         let host_context = HostContext::current();
+        let prompt = host_context.script_prompt();
         let execution = host_context.new_execution();
         let thread_execution = execution.clone();
         let spawn = Spare::launch(
@@ -485,6 +501,7 @@ impl Session {
             Err(e) => {
                 return (
                     Session {
+                        prompt,
                         execution,
                         last_snapshot: std::sync::Mutex::new(fallback.clone()),
                         tx: cmd_tx,
@@ -504,8 +521,13 @@ impl Session {
         on_started();
         // Block (bounded) for the initial load to finish. On timeout/panic, render the pre-script
         // DOM — matching the existing channel-timeout fallback in run_with_dom/run_modules.
-        let budget = execution_budget() + std::time::Duration::from_secs(2);
-        let (snapshot, outputs) = match init_rx.recv_timeout(budget) {
+        let (snapshot, outputs) = match execution::receive(
+            &init_rx,
+            &execution,
+            prompt.as_ref(),
+            execution_budget(),
+            std::time::Duration::from_secs(2),
+        ) {
             Ok(result) => result,
             Err(_) => {
                 execution.cancel();
@@ -522,6 +544,7 @@ impl Session {
 
         (
             Session {
+                prompt,
                 execution,
                 last_snapshot: std::sync::Mutex::new(snapshot.clone()),
                 tx: cmd_tx,
@@ -619,9 +642,7 @@ impl Session {
             reply: reply_tx,
         };
         if self.tx.send(cmd).is_ok() {
-            if let Ok(result) =
-                reply_rx.recv_timeout(execution_budget() + std::time::Duration::from_secs(2))
-            {
+            if let Ok(result) = self.receive(&reply_rx, 2) {
                 self.remember(&result.0);
                 return result;
             }
@@ -754,7 +775,7 @@ impl Session {
                 reply,
             })
             .map_err(|_| WebDriverFrameError::NoSuchWindow)?;
-        rx.recv_timeout(execution_budget())
+        self.receive(&rx, 0)
             .unwrap_or(Err(WebDriverFrameError::NoSuchWindow))
     }
 
@@ -798,7 +819,7 @@ impl Session {
                 reply,
             })
             .ok()?;
-        rx.recv_timeout(execution_budget()).ok().flatten()
+        self.receive(&rx, 0).ok().flatten()
     }
 
     /// Run the editing steps on the runtime thread and keep DOM changes from listeners.
@@ -860,7 +881,7 @@ impl Session {
         {
             return self.stopped_output();
         }
-        match reply_rx.recv_timeout(execution_budget() + std::time::Duration::from_secs(2)) {
+        match self.receive(&reply_rx, 2) {
             Ok((out, doc, console)) => {
                 self.remember(&doc);
                 (out, doc, console)
@@ -974,7 +995,7 @@ impl Session {
         if self.tx.send(SessionCmd::Tick { reply: reply_tx }).is_err() {
             return None;
         }
-        match reply_rx.recv_timeout(execution_budget() + std::time::Duration::from_secs(2)) {
+        match self.receive(&reply_rx, 2) {
             Ok(result) => {
                 if let Some((doc, _)) = &result {
                     self.remember(doc);
@@ -1062,7 +1083,10 @@ pub(crate) fn session_thread_main(
     // session and is drained (non-blocking) on every drain pass alongside the fetch channel.
     let (ws_evt_tx, ws_evt_rx) = std::sync::mpsc::channel::<WsEvent>();
     let load_start = std::time::Instant::now();
-    let initial_operation = execution.enter(execution_budget());
+    // Interactive tabs are supervised by the waiting host. A Lumen deadline
+    // is irreversible, so only unattended sessions install one.
+    let bounded = HostContext::current().script_prompt().is_none();
+    let initial_operation = bounded.then(|| execution.enter(execution_budget()));
     let warm = prepared.is_some();
     let mut engine = prepared.unwrap_or_else(|| controlled_engine(&execution));
     if warm {
@@ -1208,7 +1232,7 @@ pub(crate) fn session_thread_main(
         if execution.is_cancelled() && !matches!(cmd, SessionCmd::Stop(_)) {
             break;
         }
-        let _operation = execution.enter(execution_budget());
+        let _operation = bounded.then(|| execution.enter(execution_budget()));
         let __cmd_t0 = std::time::Instant::now();
         match cmd {
             SessionCmd::Dispatch {
