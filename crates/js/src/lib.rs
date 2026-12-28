@@ -10705,6 +10705,69 @@ mod tests {
     }
 
     #[test]
+    fn parent_requests_keep_their_origin_when_a_frame_runs_scripts() {
+        let (doc, body) = doc_with_body("");
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = requests.clone();
+        let transport: crate::RequestFetcher = Arc::new(move |_method, url, _, _| {
+            let body = if url.ends_with("frame.html") {
+                "<script>(async () => { await 0; await fetch('/child'); })();</script>"
+            } else {
+                log.lock().unwrap().push(url.to_string());
+                if url.ends_with("/products") {
+                    "Palette"
+                } else {
+                    "ok"
+                }
+            };
+            Some(serde_json::json!({"status":200, "ok":true, "url":url, "body":body, "contentType":"text/html"}).to_string())
+        });
+        let source = r#"
+            Promise.resolve().then(() => fetch('/catalog'));
+            const frame=document.createElement('iframe');
+            (async () => {
+                await 0;
+                const response = await fetch("/products");
+                const link = document.createElement("a");
+                link.textContent = await response.text();
+                document.body.appendChild(link);
+            })();
+            const saved = window.setTimeout;
+            window.setTimeout = () => { throw new Error("page timer"); };
+            frame.src='https://child.test/obsolete';
+            document.body.appendChild(frame);
+            if (typeof frame.contentWindow.document.open !== "function") throw Error("no initial document");
+            frame.src='https://child.test/frame.html';
+            window.setTimeout = saved;
+        "#;
+        let (_session, snapshot, out) = Session::new(
+            doc,
+            vec![source.into()],
+            vec![],
+            std::collections::HashMap::<String, String>::new(),
+            "https://parent.test/",
+            no_fetch(),
+            transport,
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+        assert_eq!(text_content(&snapshot, body), "Palette");
+        let mut requests = requests.lock().unwrap().clone();
+        requests.sort();
+        assert_eq!(
+            requests,
+            [
+                "https://child.test/child",
+                "https://parent.test/catalog",
+                "https://parent.test/products"
+            ]
+        );
+    }
+
+    #[test]
     fn iframe_async_fetch_then_postmessage_roundtrips() {
         // A cross-origin frame that, on receiving an OBJECT message, does an async CORS fetch and
         // posts the result back to the parent — the wpt/cors remote-origin pattern (page -> frame ->

@@ -51,7 +51,8 @@ pub(super) fn load(ctx: &mut Ctx, el: &Value, nav: &str, sync: bool) -> Js<()> {
     hidden(ctx, el, "__frameLoadedKey", key.clone())?;
     hidden(ctx, el, "__cdocWrap", Undefined)?;
     let generation = begin_load(ctx, el)?;
-    if !flag(ctx, el, "__history")? {
+    let initial = !flag(ctx, el, "__history")?;
+    if initial {
         let empty = ctx.make_array(vec![]);
         hidden(ctx, el, "__history", empty)?;
         hidden(ctx, el, "__histIndex", Num(-1.))?;
@@ -65,14 +66,52 @@ pub(super) fn load(ctx: &mut Ctx, el: &Value, nav: &str, sync: bool) -> Js<()> {
     let map = global(ctx, "__framesByNode")?;
     let index = ctx.coerce_string(&id)?;
     ctx.member_set(&map, &index, el.clone())?;
-    let ok = call(
+    // External navigations initiated by script belong to a later task. Running
+    // child scripts here would drain the shared microtask queue before the
+    // parent script returns, resuming its async functions in the child realm.
+    let remote = matches!(&url, Value::Str(s) if s.starts_with("https:") || s.starts_with("http:"));
+    if !sync && remote && matches!(srcdoc, Null | Undefined) {
+        // Expose the initial empty document while the network task is pending.
+        if initial {
+            call(
+                ctx,
+                "__iframeLoad",
+                &[id.clone(), Value::str("about:blank"), Null],
+            )?;
+        }
+        let navigate = ctx.new_native_fn(
+            "navigateFrame",
+            0,
+            Rc::new(move |ctx, el, args| {
+                if number(ctx, &el, "__frameLoadGeneration")? == generation
+                    && flag(ctx, &el, "isConnected")?
+                {
+                    commit(ctx, &el, args, generation, true)?;
+                }
+                Ok(Undefined)
+            }),
+        );
+        let task = bind(
+            ctx,
+            navigate,
+            &[el.clone(), id, url, srcdoc, Value::str(nav)],
+        )?;
+        crate::timers::queue_task(ctx, task)?;
+        return Ok(());
+    }
+    commit(
         ctx,
-        "__iframeLoad",
-        &[id, url.clone(), srcdoc.clone(), Value::str(nav)],
+        el,
+        &[id, url, srcdoc, Value::str(nav)],
+        generation,
+        sync,
     )
-    .is_ok_and(|v| v.boolean_value(ctx));
-    if finish_load(ctx, el, generation, ok, sync)? && ok && matches!(srcdoc, Null | Undefined) {
-        let _ = refresh(ctx, el, &url, generation);
+}
+
+fn commit(ctx: &mut Ctx, el: &Value, request: &[Value], generation: f64, sync: bool) -> Js<()> {
+    let ok = call(ctx, "__iframeLoad", request).is_ok_and(|v| v.boolean_value(ctx));
+    if finish_load(ctx, el, generation, ok, sync)? && ok && matches!(request[2], Null | Undefined) {
+        let _ = refresh(ctx, el, &request[1], generation);
     }
     Ok(())
 }
