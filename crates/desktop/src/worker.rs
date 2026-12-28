@@ -462,6 +462,9 @@ impl Tab {
     }
 
     fn navigate(&mut self, url: String, new_entry: bool) {
+        self.navigate_with_body(url, new_entry, None)
+    }
+    fn navigate_with_body(&mut self, url: String, new_entry: bool, body: Option<&str>) {
         self.snapshot.document_id += 1;
         self.network_scope = None;
         self.snapshot.requests = Default::default();
@@ -499,7 +502,7 @@ impl Tab {
         // A preview supersedes the previous page. Reclaim its allocation only
         // if neither the UI nor the mailbox still holds the old pixels.
         let previous = self.snapshot.frame.clone();
-        let status = self.engine.load_page(&url, |frame| {
+        let status = self.engine.load_page_with_body(&url, body, |frame| {
             // Wait for the committed origin before showing redirected content
             // under a decentralized address.
             if self.snapshot.gateway.is_some() {
@@ -551,7 +554,7 @@ impl Tab {
             }
         }
         // One request per event-loop turn keeps a redirecting page from starving commands.
-        if let Some((url, replace)) = self.engine.take_navigation_request() {
+        if let Some((url, replace, body)) = self.engine.take_navigation_with_body() {
             if url
                 .get(..7)
                 .is_some_and(|s| s.eq_ignore_ascii_case("mailto:"))
@@ -566,7 +569,7 @@ impl Tab {
                 .gateway
                 .as_ref()
                 .map_or(self.snapshot.url.as_str(), |g| g.target.as_str());
-            let fragment = engine::Engine::is_fragment_navigation(current, &url);
+            let fragment = body.is_none() && engine::Engine::is_fragment_navigation(current, &url);
             let url = self
                 .snapshot
                 .gateway
@@ -583,7 +586,7 @@ impl Tab {
                 self.snapshot.url = url;
                 self.publish(true);
             } else {
-                self.navigate(url, !replace);
+                self.navigate_with_body(url, !replace, body.as_deref());
             }
         }
     }

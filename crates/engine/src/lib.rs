@@ -4050,6 +4050,43 @@ mod tests {
     }
 
     #[test]
+    fn form_post_navigates_once_then_follows_303_with_get() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (request,status,body) in [
+                ("GET / ", "200 OK", "<form method=post action='/find?tab=car'><input name=make value='A B'><button id=go>Go</button></form>"),
+                ("POST /find?tab=car ","303 See Other\r\nLocation: /results",""),
+                ("GET /results ", "200 OK","<title>Found</title>"),
+            ] {
+                let (mut stream,_)=listener.accept().unwrap();
+                let mut reader=BufReader::new(&stream);
+                let mut head=String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut head).unwrap(),0);
+                }
+                assert!(head.starts_with(request),"{head}");
+                if request.starts_with("POST") {
+                    assert!(head.to_lowercase().contains("content-type: application/x-www-form-urlencoded"));
+                    let mut buf=[0;8];
+                    reader.read_exact(&mut buf).unwrap();
+                    assert_eq!(&buf,b"make=A+B");
+                } else {assert!(!head.to_lowercase().contains("content-type:"));}
+                write!(stream,"HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        let mut e = Engine::new();
+        assert_eq!(e.load_page(&format!("{origin}/"), |_| {}), 0);
+        e.console_eval("document.getElementById('go').click()");
+        let (url, _, body) = e.take_navigation_with_body().unwrap();
+        assert_eq!(body.as_deref(), Some("make=A+B"));
+        assert_eq!(e.load_page_with_body(&url, body.as_deref(), |_| {}), 0);
+        assert_eq!(e.current_url(), Some(format!("{origin}/results").as_str()));
+        server.join().unwrap();
+    }
+
+    #[test]
     fn enter_activates_the_first_associated_submitter() {
         let mut e = load_rendered(
             r#"<body><button form="f" id="go" name="go" value="yes" formaction="https://example.org/find">Find</button>
@@ -5808,6 +5845,33 @@ mod tests {
         let _ = e.render();
         let _ = std::fs::remove_file(&path);
         e
+    }
+
+    #[test]
+    fn shadow_sheet_reset_does_not_change_document_rem_sizes() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>html {font-size:62.5%} body {margin:0}
+            .card {width:10rem;height:20px;background:red}</style>
+            <div class="card"></div><div id="host"></div>
+            <script>
+            const root = document.getElementById('host').attachShadow({mode:'open'});
+            root.innerHTML = '<style>:host,:root {font:initial;line-height:initial} .card {width:4rem;height:20px;background:blue}</style><div class="card"></div>';
+            </script>"#,
+            "browser_shadow_stylesheet_scope.html",
+            240,
+            100,
+        );
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.documentElement).fontSize"),
+            "10px"
+        );
+        assert_eq!(
+            e.console_eval("getComputedStyle(root.querySelector('.card')).width"),
+            "40px"
+        );
+        assert_eq!(px_at(&e, 90, 10), (255, 0, 0));
+        assert_ne!(px_at(&e, 120, 10), (255, 0, 0));
+        assert_eq!(px_at(&e, 30, 30), (0, 0, 255));
     }
 
     #[test]
@@ -9446,12 +9510,12 @@ mod tests {
         );
         let sources = collect_style_sources(&doc, "https://a.com/x/page.html");
         assert_eq!(sources.len(), 3, "got {sources:?}");
-        assert!(matches!(&sources[0], StyleSource::Inline(s, _) if s.contains("color:red")));
+        assert!(matches!(&sources[0], StyleSource::Inline(s, _,_) if s.contains("color:red")));
         assert_eq!(
             sources[1],
-            StyleSource::External("https://a.com/theme.css".to_string(), None)
+            StyleSource::External("https://a.com/theme.css".to_string(), None, None)
         );
-        assert!(matches!(&sources[2], StyleSource::Inline(s, _) if s.contains("color:blue")));
+        assert!(matches!(&sources[2], StyleSource::Inline(s, _,_) if s.contains("color:blue")));
     }
 
     #[test]
@@ -9978,6 +10042,7 @@ mod tests {
             collect_style_sources(&doc, "https://example.com/"),
             vec![StyleSource::Inline(
                 "div { color: green; height: 3px; }".into(),
+                None,
                 None
             )]
         );
@@ -10008,7 +10073,7 @@ mod tests {
         let inline = sources
             .iter()
             .find_map(|s| match s {
-                StyleSource::Inline(t, _) => Some(t.clone()),
+                StyleSource::Inline(t, _, _) => Some(t.clone()),
                 _ => None,
             })
             .expect("an inline <style> source");
@@ -10044,8 +10109,8 @@ mod tests {
         let inline = sources
             .iter()
             .find_map(|s| match s {
-                StyleSource::Inline(t, _) => Some(t.clone()),
-                StyleSource::External(_, _) => None,
+                StyleSource::Inline(t, _, _) => Some(t.clone()),
+                StyleSource::External(_, _, _) => None,
             })
             .expect("an inline <style> source");
         assert!(

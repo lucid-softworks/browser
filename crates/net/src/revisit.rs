@@ -123,6 +123,7 @@ mod tests {
 
     #[test]
     fn replay_keeps_policy_and_redirect_destination_and_checks_expiry() {
+        let _guard = crate::tests::COOKIE_TEST_LOCK.lock().unwrap();
         let path = Path::new("cache-test/replay");
         let url = "https://static.invalid/archive";
         let meta = ResponseMeta {

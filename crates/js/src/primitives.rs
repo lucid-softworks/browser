@@ -418,6 +418,7 @@ pub(crate) fn document_base_url(doc: &dom::Document, page_url: &str) -> String {
 
 #[derive(PartialEq)]
 struct SheetSource {
+    shadow_root: Option<usize>,
     css: Rc<str>,
     base: String,
     media: Option<String>,
@@ -651,6 +652,9 @@ pub(crate) fn collect_author_sheets(
             };
         if applies && !e.css.trim().is_empty() {
             linked.sources.push(SheetSource {
+                shadow_root: doc
+                    .containing_shadow_root(dom::NodeId(e.seq))
+                    .map(|id| id.0),
                 css: e.css,
                 base: e.base,
                 media: e.media,
@@ -671,6 +675,7 @@ pub(crate) fn collect_author_sheets(
                     css::parse_with_base(&source.css, &source.base)
                 };
                 sheet.owner_media.clone_from(&source.media);
+                sheet.shadow_root = source.shadow_root;
                 sheet
             })
             .collect()

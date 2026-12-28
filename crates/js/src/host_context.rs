@@ -53,7 +53,7 @@ struct HostData {
     scroll: Option<f32>,
     history_position: (usize, usize),
     history_changes: Option<Vec<(String, bool)>>,
-    navigation: Option<(String, bool)>,
+    navigation: Option<(String, bool, Option<String>)>,
     blank_link: Option<String>,
     new_tab: Option<String>,
     interaction: (Option<usize>, Option<usize>),
@@ -319,7 +319,14 @@ pub fn take_new_tab_request() -> Option<String> {
 }
 /// Take a top-level page navigation request: destination and whether to replace history.
 pub fn take_pending_navigation() -> Option<(String, bool)> {
+    take_navigation_with_body().map(|(url, replace, _)| (url, replace))
+}
+/// A form body travels with the request, never in session history.
+pub fn take_navigation_with_body() -> Option<(String, bool, Option<String>)> {
     with_data(|d| d.navigation.take())
+}
+pub(crate) fn submit_post(url: String, body: String) {
+    with_data(|d| d.navigation = Some((url, false, Some(body))));
 }
 /// Do not overwrite an outstanding navigation or start another during shutdown.
 pub fn queue_stopped_link(url: String) -> bool {
@@ -327,14 +334,14 @@ pub fn queue_stopped_link(url: String) -> bool {
         if d.shutdown || d.navigation.is_some() || !d.execution.is_cancelled() {
             return false;
         }
-        d.navigation = Some((url, false));
+        d.navigation = Some((url, false, None));
         true
     })
 }
 /// Let a navigation already requested by a load handler take precedence.
 pub fn queue_document_refresh(url: String) {
     with_data(|d| {
-        d.navigation.get_or_insert((url, true));
+        d.navigation.get_or_insert((url, true, None));
     });
 }
 pub(crate) fn initial_history_position() -> (usize, usize) {
@@ -348,7 +355,7 @@ pub(crate) fn record_history_change(url: String, replace: bool) {
     });
 }
 pub(crate) fn set_pending_navigation(url: String, replace: bool) {
-    with_data(|d| d.navigation = Some((url, replace)));
+    with_data(|d| d.navigation = Some((url, replace, None)));
 }
 // Frames have separate viewports but move with their top-level window.
 pub fn set_window_position(x: i32, y: i32) {

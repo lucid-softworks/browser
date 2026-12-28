@@ -228,6 +228,16 @@ impl Document {
         NodeId(0)
     }
 
+    pub fn containing_shadow_root(&self, mut id: NodeId) -> Option<NodeId> {
+        loop {
+            let node = self.get(id);
+            if node.is_shadow_root {
+                return Some(id);
+            }
+            id = node.parent?;
+        }
+    }
+
     pub fn get(&self, id: NodeId) -> &Node {
         &self.pages[id.0 / PAGE_SIZE][id.0 % PAGE_SIZE]
     }

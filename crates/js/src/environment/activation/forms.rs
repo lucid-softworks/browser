@@ -1,4 +1,4 @@
-//! Form ownership and GET submission in document order, including controls
+//! Form ownership and URL-encoded submission in document order, including controls
 //! associated by the form attribute outside the form subtree.
 use super::*;
 
@@ -67,9 +67,11 @@ pub(crate) fn submit(ctx: &mut Ctx, form: &Value, submitter: &Value, fire: bool)
         }
     }
     let method = form_value(ctx, form, submitter, "method")?;
+    let mut post = false;
     if method.boolean_value(ctx) {
         let method = ctx.coerce_string(&method)?;
-        if !method.eq_ignore_ascii_case("get") {
+        post = method.eq_ignore_ascii_case("post");
+        if !post && !method.eq_ignore_ascii_case("get") {
             let console = global(ctx, "console")?;
             invoke(
                 ctx,
@@ -132,6 +134,31 @@ pub(crate) fn submit(ctx: &mut Ctx, form: &Value, submitter: &Value, fire: bool)
         invoke(ctx, &params, "append", &[name, s])?;
     }
     let search = invoke(ctx, &params, "toString", &[])?;
+    if post {
+        let encoding = form_value(ctx, form, submitter, "enctype")?;
+        if encoding.boolean_value(ctx)
+            && !ctx
+                .coerce_string(&encoding)?
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        {
+            return Ok(());
+        }
+        let href = ctx.member_get(&dest, "href")?;
+        let Ok(target) = wurl::Url::parse(&ctx.coerce_string(&href)?) else {
+            return Ok(());
+        };
+        let Ok(source) = wurl::Url::parse(&host_state(ctx).page_url.borrow()) else {
+            return Ok(());
+        };
+        if matches!(target.scheme(), "http" | "https")
+            && source.origin() == target.origin()
+            && target.username().is_empty()
+            && target.password().is_empty()
+        {
+            crate::submit_post(target.href(), ctx.coerce_string(&search)?.to_string());
+        }
+        return Ok(());
+    }
     ctx.member_set(&dest, "search", search)?;
     let href = ctx.member_get(&dest, "href")?;
     ctx.member_set(&loc, "href", href)

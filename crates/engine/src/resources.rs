@@ -36,8 +36,8 @@ pub(crate) const MAX_SCRIPT_BYTES: usize = 32 * 1024 * 1024;
 /// external `<link rel=stylesheet href>` whose `href` resolved to an absolute URL.
 #[derive(Debug, PartialEq, Eq)]
 pub enum StyleSource {
-    Inline(String, Option<String>),
-    External(String, Option<String>),
+    Inline(String, Option<String>, Option<dom::NodeId>),
+    External(String, Option<String>, Option<dom::NodeId>),
 }
 
 /// Fetch on the request thread and transfer ownership of the HTTP response to JS.
@@ -535,6 +535,7 @@ pub(crate) fn style_sources_with_links(
                     out.push(StyleSource::Inline(
                         raw_text_content(doc, id),
                         e.attrs.get("media").cloned(),
+                        doc.containing_shadow_root(id),
                     ));
                     return;
                 }
@@ -544,7 +545,11 @@ pub(crate) fn style_sources_with_links(
                             if !abs.starts_with("data:") {
                                 link(id, href, &abs);
                             }
-                            out.push(StyleSource::External(abs, e.attrs.get("media").cloned()));
+                            out.push(StyleSource::External(
+                                abs,
+                                e.attrs.get("media").cloned(),
+                                doc.containing_shadow_root(id),
+                            ));
                         }
                     }
                     return;
@@ -588,7 +593,8 @@ pub(crate) struct NavigationCss {
 #[derive(Default)]
 struct SheetVisits {
     media: Option<String>,
-    seen: std::collections::HashSet<(String, Option<String>)>,
+    shadow_root: Option<dom::NodeId>,
+    seen: std::collections::HashSet<(String, Option<String>, Option<dom::NodeId>)>,
 }
 
 // Keep import discovery, fetch limits, and diagnostics on the navigation
@@ -668,6 +674,7 @@ impl<'scope, 'env> SheetParsers<'scope, 'env> {
         for (i, result) in self.pending {
             let mut sheet = result.recv().expect("stylesheet parser stopped");
             sheet.owner_media = self.sheets[i].owner_media.take();
+            sheet.shadow_root = self.sheets[i].shadow_root;
             self.sheets[i] = sheet;
         }
         self.sheets
@@ -742,15 +749,21 @@ impl NavigationCss {
         let sheets = std::thread::scope(|scope| {
             let mut sheets = SheetParsers::new(scope);
             for source in &sources {
+                let first = sheets.sheets.len();
                 match source {
-                    StyleSource::Inline(src, media) => {
+                    StyleSource::Inline(src, media, root) => {
+                        visits.shadow_root = *root;
                         visits.media.clone_from(media);
                         self.process_css_text(src, base, &mut sheets, &mut console, &mut visits);
                     }
-                    StyleSource::External(url, media) => {
+                    StyleSource::External(url, media, root) => {
+                        visits.shadow_root = *root;
                         visits.media.clone_from(media);
                         self.fetch_css(url, &mut sheets, &mut console, &mut visits);
                     }
+                }
+                for sheet in &mut sheets.sheets[first..] {
+                    sheet.shadow_root = visits.shadow_root.map(|id| id.0);
                 }
             }
             sheets.finish()
@@ -758,7 +771,7 @@ impl NavigationCss {
         self.sources = sources;
         self.base = base.to_owned();
         self.bodies
-            .retain(|url, _| visits.seen.iter().any(|(u, _)| u == url));
+            .retain(|url, _| visits.seen.iter().any(|(u, _, _)| u == url));
         (sheets, console)
     }
 
@@ -794,7 +807,10 @@ impl NavigationCss {
         console: &mut Vec<String>,
         visits: &mut SheetVisits,
     ) {
-        if !visits.seen.insert((url.to_string(), visits.media.clone())) {
+        if !visits
+            .seen
+            .insert((url.to_string(), visits.media.clone(), visits.shadow_root))
+        {
             return; // already fetched (dedup / cycle guard)
         }
         if visits.seen.len() > MAX_EXTERNAL_STYLESHEETS {
@@ -841,6 +857,7 @@ pub(crate) fn collect_inline_stylesheets(doc: &dom::Document, base: &str) -> Vec
                 // Inline `<style>` resolves relative `url(...)` against the document base URL.
                 let mut sheet = css::parse_with_base(&raw_text_content(doc, id), base);
                 sheet.owner_media = e.attrs.get("media").cloned();
+                sheet.shadow_root = doc.containing_shadow_root(id).map(|id| id.0);
                 out.push(sheet);
                 return; // a <style>'s text body isn't markup
             }
@@ -1874,11 +1891,12 @@ mod sheet_parser_tests {
         for last in [".last", ".changed"] {
             let (sheets, notes) = css.collect(
                 vec![
-                    StyleSource::Inline(".first{color:green}".into(), None),
-                    StyleSource::External(url.into(), Some("screen".into())),
+                    StyleSource::Inline(".first{color:green}".into(), None, None),
+                    StyleSource::External(url.into(), Some("screen".into()), None),
                     StyleSource::Inline(
                         format!("@import 'css/b.css';{pad}{last}{{color:red}}"),
                         Some("print".into()),
+                        None,
                     ),
                 ],
                 base,
