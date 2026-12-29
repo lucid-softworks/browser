@@ -405,6 +405,22 @@ pub(crate) fn layout_flex_with_height(
         };
         let auto_min = if main_horizontal
             && ccs.min_width.is_none()
+            && matches!(
+                ccs.display,
+                style::Display::Flex | style::Display::InlineFlex
+            )
+            && matches!(
+                ccs.flex_direction,
+                style::FlexDirection::Row | style::FlexDirection::RowReverse
+            )
+            && ccs.flex_wrap == style::FlexWrap::NoWrap
+            && ccs.width.is_some()
+        {
+            // A single-line track can overflow its parent. Its specified width
+            // caps the content-based minimum, even with a different flex basis.
+            row_minimum(child, styles, measurer).min(content_width())
+        } else if main_horizontal
+            && ccs.min_width.is_none()
             && (ccs.display == style::Display::Block
                 || basis.is_some()
                 || ccs.flex_basis_pct.is_some()

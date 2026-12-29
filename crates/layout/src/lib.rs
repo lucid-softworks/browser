@@ -2557,6 +2557,39 @@ mod tests {
     }
 
     #[test]
+    fn flex_track_minimum_respects_specified_width_and_shrink_opt_outs() {
+        for (width, extra, expected) in [
+            (400, "", 300.),
+            (240, "", 240.),
+            (400, "min-width:0", 180.),
+            (400, "overflow:auto", 180.),
+        ] {
+            let mut doc = dom::Document::new();
+            let outer = doc.append_element(doc.root(), "div");
+            let track = doc.append_element(outer, "div");
+            set_attr(
+                &mut doc,
+                outer,
+                "style",
+                "display:flex;width:180px;overflow:auto",
+            );
+            set_attr(
+                &mut doc,
+                track,
+                "style",
+                &format!("display:flex;width:{width}px;{extra}"),
+            );
+            for _ in 0..3 {
+                let item = doc.append_element(track, "div");
+                set_attr(&mut doc, item, "style", "width:100px;min-width:100px");
+            }
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 400., 300., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, track).width, expected, "{width} {extra}");
+        }
+    }
+
+    #[test]
     fn flex_auto_minimum_keeps_nested_single_line_items_apart() {
         for (extra, expected) in [
             ("", 110.),
@@ -7607,6 +7640,24 @@ mod tests {
         let r = pseudo.dimensions.content;
         assert_eq!((r.x, r.y, r.width, r.height), (4., 15., 24., 2.));
         assert!(pseudo.node.is_none());
+    }
+
+    #[test]
+    fn generated_table_clears_floats_at_end_of_block() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        let item = doc.append_element(row, "div");
+        let mut after = pseudo_style("");
+        after.display = style::Display::Table;
+        after.clear = style::Clear::Both;
+        let mut wrapper = block_style(true);
+        wrapper.after = Some(Box::new(after));
+        let styles = HashMap::from([
+            (row, wrapper),
+            (item, floated(80., 40., style::Float::Left)),
+        ]);
+        let tree = layout_document(&doc, &styles, 400., 300., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, row).height, 40.);
     }
 
     #[test]

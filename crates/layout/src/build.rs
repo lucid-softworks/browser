@@ -1034,7 +1034,7 @@ pub(crate) fn build_pseudo_box(
     let content_str = cs.content.clone().unwrap_or_default();
     let block_display = matches!(
         cs.display,
-        style::Display::Block | style::Display::Flex | style::Display::Grid
+        style::Display::Block | style::Display::Flex | style::Display::Grid | style::Display::Table
     ) || (cs.display == style::Display::Inline && cs.display_block);
     let positioned = matches!(
         cs.position,
