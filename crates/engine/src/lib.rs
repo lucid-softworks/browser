@@ -7707,6 +7707,37 @@ mod tests {
     }
 
     #[test]
+    fn svg_background_paints_text_inside_a_positioned_span() {
+        let font = SystemFont::from_bytes(
+            include_bytes!("../../desktop/assets/Inter-Regular.ttf").to_vec(),
+        )
+        .unwrap();
+        let url = "data:image/svg+xml,%3Csvg width='130' height='60'%3E%3Ctext style='font-size:24px'%3E%3Ctspan x='40' y='35'%3E%3Ctspan%3EHello%3C/tspan%3E%3C/tspan%3E%3C/text%3E%3C/svg%3E";
+        let image = load_bg_source(url, "about:blank", Some(&font))
+            .unwrap()
+            .bitmap;
+        assert!(image
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .any(|(i, p)| i % 130 >= 40 && i / 130 < 21 && p[3] > 0));
+    }
+
+    #[test]
+    fn standalone_svg_keeps_physical_units_and_far_edge_at_the_raster_limit() {
+        let svg = br#"<svg width="508mm" height="10in"><rect x="1440" y="0" width="480" height="100%" fill="red"/></svg>"#;
+        let image = decode_image_source(svg, "image/svg+xml", "test.svg").unwrap();
+        assert!((image.ratio.unwrap() - 2.).abs() < 0.001);
+        let bitmap = image.bitmap;
+        assert_eq!((bitmap.w, bitmap.h), (1024, 512));
+        let alpha = |x: usize| bitmap.rgba[(480 * 1024 + x) * 4 + 3];
+        assert_eq!(alpha(200), 0);
+        assert_eq!(alpha(950), 255);
+    }
+
+    #[test]
     fn wide_inline_svg_keeps_its_aspect_ratio_at_the_raster_limit() {
         let e = load_rendered(
             r#"<body style="margin:0;background:black"><svg width="5208" height="256" viewBox="0 0 5208 256" style="display:block"><rect width="5208" height="256" fill="white"/></svg>"#,

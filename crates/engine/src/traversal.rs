@@ -761,15 +761,19 @@ pub(crate) fn collect_bg_targets(b: &layout::LayoutBox, out: &mut Vec<Background
 /// Fetch + decode a `background-image` source `url` (resolved against `base`) into a decoded RGBA
 /// image at natural size. Handles `data:` URLs and http(s); SVG is rasterized at its intrinsic size
 /// with its unrounded intrinsic ratio retained for sizing. Returns `None` on fetch/decode failure.
-pub(crate) fn load_bg_source(url: &str, base: &str) -> Option<ImageSource> {
+pub(crate) fn load_bg_source(
+    url: &str,
+    base: &str,
+    font: Option<&SystemFont>,
+) -> Option<ImageSource> {
     let url = url.trim();
     if url.starts_with("data:") {
         let bytes = decode_data_url(url)?;
-        return decode_image_source(&bytes, "", url);
+        return decode_image_source_with_font(&bytes, "", url, font);
     }
     let abs = resolve_url(base, url)?;
     let resp = net::fetch(&abs).ok()?;
-    decode_image_source(&resp.body, &resp.content_type, &abs)
+    decode_image_source_with_font(&resp.body, &resp.content_type, &abs, font)
 }
 
 /// Resolve a [`style::BgLen`] against a box extent (px) and the image's natural extent. `auto`

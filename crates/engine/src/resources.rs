@@ -1445,6 +1445,15 @@ pub(crate) struct ImageSource {
 }
 
 pub(crate) fn decode_image_source(bytes: &[u8], ctype: &str, url: &str) -> Option<ImageSource> {
+    decode_image_source_with_font(bytes, ctype, url, None)
+}
+
+pub(crate) fn decode_image_source_with_font(
+    bytes: &[u8],
+    ctype: &str,
+    url: &str,
+    font: Option<&SystemFont>,
+) -> Option<ImageSource> {
     let ct = ctype.to_ascii_lowercase();
     let path = url
         .split(['?', '#'])
@@ -1452,7 +1461,7 @@ pub(crate) fn decode_image_source(bytes: &[u8], ctype: &str, url: &str) -> Optio
         .unwrap_or("")
         .to_ascii_lowercase();
     if is_svg_source(&ct, &path, bytes) {
-        decode_svg_image(bytes)
+        decode_svg_image(bytes, font)
     } else {
         let bitmap = decode_image(bytes)?;
         Some(ImageSource {
@@ -1514,7 +1523,7 @@ fn svg_bitmap_size(width: f32, height: f32) -> (u32, u32) {
 
 /// Parse standalone SVG markup and rasterize it at its intrinsic size (from width/height/viewBox),
 /// clamped so a missing/huge size can't blow up memory. For `<img src="*.svg">`.
-fn decode_svg_image(bytes: &[u8]) -> Option<ImageSource> {
+fn decode_svg_image(bytes: &[u8], font: Option<&SystemFont>) -> Option<ImageSource> {
     let markup = String::from_utf8_lossy(bytes);
     let doc = html::parse(&markup);
     let svg_id = find_svg_root(&doc, doc.root())?;
@@ -1525,7 +1534,7 @@ fn decode_svg_image(bytes: &[u8]) -> Option<ImageSource> {
     let (w, h) = svg_bitmap_size(iw, ih);
     Some(ImageSource {
         ratio: crate::svg::intrinsic_ratio(el),
-        bitmap: crate::svg::rasterize_svg(&doc, svg_id, w, h, None, None),
+        bitmap: crate::svg::rasterize_svg(&doc, svg_id, w, h, font, None),
     })
 }
 

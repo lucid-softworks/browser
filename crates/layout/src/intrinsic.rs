@@ -50,6 +50,11 @@ pub(crate) fn limit_image_size(
         rect.width *= scale;
         rect.height *= scale;
     } else {
+        // A specified width can still be reduced by max-width. Resolve
+        // auto height from that used width before applying max-height.
+        if cs.height.is_none() && (cs.height_pct.is_none() || cb_height <= 0.) && rect.width > w {
+            rect.height *= w / rect.width;
+        }
         rect.width = rect.width.min(w);
         rect.height = rect.height.min(h);
     }

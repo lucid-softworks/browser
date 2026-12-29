@@ -32,9 +32,17 @@ pub(super) fn lookup(path: &Path, url: &str) -> Option<(ResponseMeta, Arc<[u8]>)
         .find(|e| e.path == path && e.url == url && e.expires > Instant::now())?;
     let hit = (entry.meta.clone(), entry.bytes.clone());
     drop(entries);
-    if !super::collect_cookies(url, true, true).is_empty()
+    // Only the empty Cookie variant is stored. A script cookie also
+    // changes that variant, even when no server cookie is present.
+    let server_only = !hit.0.headers.iter().any(|(key, value)| {
+        key.eq_ignore_ascii_case("vary")
+            && value
+                .split(',')
+                .any(|v| v.trim().eq_ignore_ascii_case("cookie"))
+    });
+    if !super::collect_cookies(url, true, server_only).is_empty()
         || (hit.0.final_url != url
-            && !super::collect_cookies(&hit.0.final_url, true, true).is_empty())
+            && !super::collect_cookies(&hit.0.final_url, true, server_only).is_empty())
     {
         return None;
     }
@@ -75,9 +83,9 @@ pub(super) fn canonical_redirect(url: &str, next: &str) -> bool {
         && next == format!("https://www.{host}/")
 }
 
-// Only accept an unambiguous public lifetime. Leave other directives,
-// including private, no-cache and no-store, to the network path.
-fn public_lifetime(resp: &ureq::Response) -> Option<u64> {
+// A browser may also reuse explicitly fresh anonymous static assets
+// without "public". Leave private, no-cache and no-store to the network.
+fn explicit_lifetime(resp: &ureq::Response, asset: bool) -> Option<u64> {
     let mut public = false;
     let mut lifetime = None;
     for directive in resp.all("Cache-Control").iter().flat_map(|v| v.split(',')) {
@@ -96,7 +104,7 @@ fn public_lifetime(resp: &ureq::Response) -> Option<u64> {
             lifetime = Some(value.parse().ok()?);
         }
     }
-    if public {
+    if public || asset {
         lifetime
     } else {
         None
@@ -106,9 +114,21 @@ fn public_lifetime(resp: &ureq::Response) -> Option<u64> {
 // Without an explicit policy only reuse files unchanged for at least a day
 // or a permanent canonical redirect. Never retain an entry for over a minute.
 pub(super) fn expiry(resp: &ureq::Response) -> Option<Instant> {
+    // Only extend eligibility for direct, explicitly cacheable asset
+    // responses. A valid max-age takes precedence over Expires.
+    let asset = resp.status() == 200
+        && resp.has("Cache-Control")
+        && resp.header("Content-Type").is_some_and(|value| {
+            let mime = value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            mime == "text/css" || mime.starts_with("image/") || mime.starts_with("font/")
+        });
     if [
         "Set-Cookie",
-        "Expires",
         "Pragma",
         "Content-Range",
         "Clear-Site-Data",
@@ -116,10 +136,11 @@ pub(super) fn expiry(resp: &ureq::Response) -> Option<Instant> {
     ]
     .iter()
     .any(|h| resp.has(h))
-        || resp
-            .all("Vary")
-            .iter()
-            .any(|v| !v.trim().eq_ignore_ascii_case("accept-encoding"))
+        || (!asset && resp.has("Expires"))
+        || resp.all("Vary").iter().flat_map(|v| v.split(',')).any(|v| {
+            !(v.trim().eq_ignore_ascii_case("accept-encoding")
+                || asset && v.trim().eq_ignore_ascii_case("cookie"))
+        })
     {
         return None;
     }
@@ -128,7 +149,7 @@ pub(super) fn expiry(resp: &ureq::Response) -> Option<Instant> {
         .saturating_sub(date)
         .max(resp.header("Age").unwrap_or("0").parse().ok()?);
     let ttl = match resp.status() {
-        200 if resp.has("Cache-Control") => public_lifetime(resp)?,
+        200 if resp.has("Cache-Control") => explicit_lifetime(resp, asset)?,
         _ if resp.has("Cache-Control") => return None,
         301 | 308 => 60,
         200 if date.saturating_sub(parse_cookie_date(resp.header("Last-Modified")?)?) >= 86400 => {
@@ -193,6 +214,29 @@ mod tests {
     }
 
     #[test]
+    fn explicitly_fresh_assets_can_vary_on_anonymous_cookies() {
+        let eligible = |mime: &str, policy: &str, vary: &str| {
+            let response: ureq::Response = format!(
+                "HTTP/1.1 200 OK\r\nDate: Wed, 22 May 2097 15:24:50 GMT\r\n\
+                 Content-Type: {mime}\r\nCache-Control: {policy}\r\nAge: 10\r\n\
+                 Expires: Wed, 22 May 2097 15:25:50 GMT\r\nVary: {vary}\r\n\r\n"
+            )
+            .parse()
+            .unwrap();
+            expiry(&response).is_some()
+        };
+        let vary = "Accept-Encoding,cookie";
+        assert!(eligible("text/css; charset=utf-8", "max-age=60", vary));
+        assert!(eligible("image/svg+xml", "max-age=60", "Cookie"));
+        assert!(!eligible("text/html", "max-age=60", vary));
+        assert!(!eligible("text/css", "max-age=60", "Cookie, Origin"));
+        assert!(!eligible("text/css", "max-age=60", "*"));
+        for policy in ["max-age=10", "max-age=60, private", "no-store", "no-cache"] {
+            assert!(!eligible("text/css", policy, vary));
+        }
+    }
+
+    #[test]
     fn heuristic_freshness_respects_policy_and_age() {
         let eligible = |extra: &str| {
             let response: ureq::Response = format!(
@@ -234,6 +278,14 @@ mod tests {
         store(path, url, now + Duration::from_secs(60), &meta, vec![42]);
         let (hit, bytes) = lookup(path, url).unwrap();
         crate::set_cookie(url, "script=one; Path=/");
+        assert!(lookup(path, url).is_some());
+        let mut varied = meta.clone();
+        varied
+            .headers
+            .push(("Vary".into(), "Accept-Encoding, Cookie".into()));
+        store(path, url, now + Duration::from_secs(60), &varied, vec![42]);
+        assert!(lookup(path, url).is_none());
+        crate::set_cookie(url, "script=; Path=/; Max-Age=0");
         assert!(lookup(path, url).is_some());
         crate::set_cookie_from_http(url, "session=changed; Path=/");
         assert!(lookup(path, url).is_none());

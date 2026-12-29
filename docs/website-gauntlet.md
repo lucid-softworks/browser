@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 15 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 985 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 16 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 984 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -97,7 +97,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 28 | [gnu.org](https://gnu.org) | 🟡 Partial |  |  | Retest blocked. Untitled could not connect and standalone Chromium 146 reported a network change. HTTP and HTTPS probes to both gnu.org and www.gnu.org received no response. No valid timings. Earlier sweep reached Software. |
 | 29 | [kernel.org](https://kernel.org) | 🟡 Partial | 🟢 13.1 / 16.9 | 🟢 6.4 / 28.0 | [c1e41813](https://github.com/lucid-softworks/browser/commit/c1e4181303e7e3d03a856793fd6ebb3e1981ef64) · Verified striped release rows, FAQ, Releases, Back, the 600 px menu and horizontal wheel scrolling to the changelog column. [Nested scrollbar missing](https://github.com/lucid-softworks/browser/issues/1531). Untitled won 4/5 repeat loads and 5/5 repeat first renders against Chromium 146. |
 | 30 | [apache.org](https://apache.org) | 🟡 Partial | 🟠 192.9 / 56.0 | 🟢 27.7 / 44.0 | [3a9ae700](https://github.com/lucid-softworks/browser/commit/3a9ae700d76bc05a53e6decdd08443716e96c5ed) · Verified the homepage artwork, Projects menu, See Projects, Sponsor, Back, the 600 px menu and search for hadoop → Board history. [Result thumbnails collapse](https://github.com/lucid-softworks/browser/issues/1533). Untitled won 5/5 repeat first renders and [0/5 loads](https://github.com/lucid-softworks/browser/issues/1534) against Chromium 146. |
-| 31 | [debian.org](https://debian.org) | 🟡 Partial |  |  | Why Debian opened. **Sweep** · Both reached the same URL via “People”. Back restored the original URL in Browser. |
+| 31 | [debian.org](https://debian.org) | ✅ 100% passing | 🟠 83.8 / 26.9 | 🟢 34.2 / 60.0 | [35b7e82b](https://github.com/lucid-softworks/browser/commit/35b7e82b1ebe9213976e122ffaa3cd87eee568cb) · Verified banner, icons, carousel, People, Why Debian, Other downloads, installer link target, Back, bookworm search and 600 px layout. Untitled won 5/5 repeat first renders and [0/5 loads](https://github.com/lucid-softworks/browser/issues/1536) against Chromium 146. |
 | 32 | [archlinux.org](https://archlinux.org) | 🟡 Partial |  |  | Package Search opened. **Sweep** · Both reached the same URL via “Learn more...”. Back restored the original URL in Browser. |
 | 33 | [gentoo.org](https://gentoo.org) | 🟡 Partial |  |  | Getting Started opened. **Sweep** · Both reached the same URL via “Learn more”. Back restored the original URL in Browser. |
 | 34 | [freebsd.org](https://freebsd.org) | 🟡 Partial |  |  | About opened. **Sweep** · Both reached the same URL via “announcement”. Back restored the original URL in Browser. |
