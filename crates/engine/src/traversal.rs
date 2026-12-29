@@ -585,6 +585,7 @@ pub(crate) fn scale_layout_tree(b: &mut layout::LayoutBox, s: f32) {
     }
     if let Some(ext) = b.style.extras.as_deref_mut() {
         ext.border_radius *= s;
+        ext.backdrop_blur *= s;
         for sh in &mut ext.box_shadows {
             sh.dx *= s;
             sh.dy *= s;

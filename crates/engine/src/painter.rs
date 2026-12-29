@@ -479,6 +479,16 @@ pub(crate) fn paint_box_opacity(
                 c
             }
         };
+        if let Some(ex) = extras.filter(|ex| axis && ex.backdrop_blur > 0.) {
+            let dst = xf_rect(xf, border.x, border.y, border.width, border.height);
+            blur_backdrop(
+                fb,
+                dst,
+                radius * xf.a.abs(),
+                ex.backdrop_blur * xf.a.abs(),
+                opacity,
+            );
+        }
         // (0) OUTER box-shadows: painted BEFORE the background so the box sits on top.
         if let Some(ex) = extras {
             for sh in &ex.box_shadows {
@@ -1222,6 +1232,46 @@ pub(crate) fn paint_box_opacity(
     if let Some(mask) = mask {
         mask.composite(fb);
     }
+}
+
+/// Blur only the visible portion of the border box. Sampling from the
+/// existing framebuffer before painting the panel keeps its children sharp.
+fn blur_backdrop(fb: &mut Framebuffer, dst: Rect, radius: f32, sigma: f32, opacity: f32) {
+    let area = intersect_clip(
+        Some(intersect_clip(fb.clip, dst)),
+        Rect {
+            x: 0,
+            y: 0,
+            w: fb.width as i32,
+            h: fb.height as i32,
+        },
+    );
+    if area.w == 0 || area.h == 0 || sigma <= 0. {
+        return;
+    }
+    let corners = save_rounded_corners(fb, dst, radius);
+    let stride = fb.stride as usize;
+    let start = area.y as usize * stride + area.x as usize * 4;
+    let row_bytes = area.w as usize * 4;
+    let mut source = Vec::with_capacity(row_bytes * area.h as usize);
+    for row in fb.pixels[start..].chunks(stride).take(area.h as usize) {
+        source.extend_from_slice(&row[..row_bytes]);
+    }
+    let input = image::RgbaImage::from_raw(area.w as u32, area.h as u32, source).unwrap();
+    let blurred = image::imageops::fast_blur(&input, sigma.min(area.w.max(area.h) as f32));
+    for (row, samples) in fb.pixels[start..]
+        .chunks_mut(stride)
+        .zip(blurred.as_raw().chunks_exact(row_bytes))
+    {
+        if opacity >= 1. {
+            row[..row_bytes].copy_from_slice(samples);
+        } else {
+            for (old, &new) in row.iter_mut().zip(samples) {
+                *old = (*old as f32 + (new as f32 - *old as f32) * opacity).round() as u8;
+            }
+        }
+    }
+    restore_rounded_corners(fb, corners);
 }
 
 struct MaskBackdrop<'a> {

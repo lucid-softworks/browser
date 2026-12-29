@@ -5447,6 +5447,46 @@ mod tests {
     }
 
     #[test]
+    fn backdrop_blur_softens_only_the_pixels_behind_the_panel() {
+        let e = load_rendered(
+            r#"<style>body{margin:0;background:white}div{width:40px;height:60px;background:black}
+            section{position:fixed;left:10px;top:10px;width:60px;height:40px;backdrop-filter:blur(4px)}
+            aside{width:10px;height:10px;background:red}</style>
+            <div></div><section><aside></aside></section>"#,
+            "blur.html",
+            80,
+            60,
+        );
+        assert_eq!(px_at(&e, 39, 5), (0, 0, 0));
+        assert_eq!(px_at(&e, 40, 5), (255, 255, 255));
+        let dark = px_at(&e, 39, 30).0;
+        let light = px_at(&e, 40, 30).0;
+        assert!(0 < dark && dark < light && light < 255, "{dark} {light}");
+        assert_eq!(px_at(&e, 19, 15), (255, 0, 0));
+    }
+
+    #[test]
+    fn grid_input_value_does_not_widen_the_auto_track() {
+        let mut e = load_rendered(
+            r#"<style>
+        main{display:grid;width:360px;grid-template-columns:32px auto;gap:8px}
+        input{width:100%;box-sizing:border-box;white-space:nowrap}
+        </style><main><span>Label</span><input size="10" readonly value="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"></main>"#,
+            "grid-input.html",
+            700,
+            300,
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('input').offsetWidth"),
+            "320"
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('main').scrollWidth"),
+            "360"
+        );
+    }
+
+    #[test]
     fn closed_details_suppresses_styled_children_until_open() {
         let mut e = load_rendered(
             r#"<style>details > * {display:block;height:20px}</style>

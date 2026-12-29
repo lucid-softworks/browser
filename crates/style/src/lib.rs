@@ -136,6 +136,22 @@ mod tests {
     }
 
     #[test]
+    fn double_position_gradient_stops_preserve_hard_edges() {
+        let Gradient::Linear { stops, .. } =
+            grad("linear-gradient(#00b952 0 95%, rgb(55, 140, 204) 95% 100%)")
+        else {
+            panic!("expected linear gradient")
+        };
+        assert_eq!(
+            stops.iter().map(|s| s.pos).collect::<Vec<_>>(),
+            [0., 0.95, 0.95, 1.]
+        );
+        assert_eq!(stops[0].color, stops[1].color);
+        assert_ne!(stops[1].color, stops[2].color);
+        assert_eq!(stops[2].color, stops[3].color);
+    }
+
+    #[test]
     fn linear_gradient_angle_two_stops() {
         match grad("linear-gradient(90deg, red, blue)") {
             Gradient::Linear { angle_deg, stops } => {

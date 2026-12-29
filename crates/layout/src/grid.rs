@@ -338,7 +338,10 @@ pub(crate) fn layout_grid(
         let child = &boxx.children[p.idx];
         let margin = child.dimensions.margin;
         let edges = margin.left + margin.right;
-        let definite = explicit_width(child, styles).is_some()
+        // A text field scrolls its value internally. Use its size attribute
+        // for intrinsic track sizing, not the length of the current value.
+        let definite = child.input_size.is_some()
+            || explicit_width(child, styles).is_some()
             || matches!(child.content, BoxContent::Image(_) | BoxContent::Widget(_))
             || style_of(child, styles).is_some_and(|s| s.width_max_content);
         let min = if definite {

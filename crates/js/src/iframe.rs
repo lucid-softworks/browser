@@ -800,8 +800,8 @@ fn build_browsing_context(
         ctx.set_import_base_for_host(&script_base);
         for (index, (external, module, source)) in scripts.into_iter().enumerate() {
             let (key, body) = if external {
-                let Some(body) = request_fetcher("GET", &source, b"", "{}")
-                    .and_then(|envelope| extract_envelope_body(&envelope.into_json()))
+                let Some(body) =
+                    request_fetcher("GET", &source, b"", "{}").and_then(frame_script_source)
                 else {
                     continue;
                 };
@@ -1163,8 +1163,31 @@ fn parse_frame_response(env: &str) -> Option<(dom::Document, Option<String>)> {
     Some((doc, url))
 }
 
-fn extract_envelope_body(env: &str) -> Option<String> {
-    extract_envelope_string(env, "\"body\"")
+/// Use the transport bytes directly for large embedded players. Synthetic
+/// responses from embedders still arrive as JSON envelopes.
+fn frame_script_source(response: crate::FetchResponse) -> Option<String> {
+    match response {
+        crate::FetchResponse::Http { status, body, .. } => {
+            (200..300).contains(&status).then(|| {
+                String::from_utf8(body)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+            })
+        }
+        crate::FetchResponse::Json(json) => {
+            let mut response: serde_json::Value = serde_json::from_str(&json).ok()?;
+            if response["ok"] == false
+                || response["status"]
+                    .as_u64()
+                    .is_some_and(|s| !(200..300).contains(&s))
+            {
+                return None;
+            }
+            match response["body"].take() {
+                serde_json::Value::String(source) => Some(source),
+                _ => None,
+            }
+        }
+    }
 }
 
 /// The serialized origin never includes credentials, a path, query or fragment.
@@ -1197,65 +1220,31 @@ fn same_origin(a: &str, b: &str) -> bool {
     }
 }
 
-fn extract_envelope_string(env: &str, key: &str) -> Option<String> {
-    let mut i = env.find(key)? + key.len();
-    let bytes = env.as_bytes();
-    while i < bytes.len() && bytes[i] != b'"' {
-        // skip whitespace + the colon
-        if bytes[i] == b':' || bytes[i].is_ascii_whitespace() {
-            i += 1;
-        } else {
-            return None; // unexpected (body wasn't a string)
-        }
-    }
-    if i >= bytes.len() {
-        return None;
-    }
-    i += 1; // opening quote
-    let mut out = String::new();
-    let chars: Vec<char> = env[i..].chars().collect();
-    let mut j = 0;
-    while j < chars.len() {
-        let c = chars[j];
-        if c == '"' {
-            return Some(out);
-        }
-        if c == '\\' {
-            j += 1;
-            if j >= chars.len() {
-                break;
-            }
-            match chars[j] {
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                'b' => out.push('\u{8}'),
-                'f' => out.push('\u{c}'),
-                '/' => out.push('/'),
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                'u' => {
-                    let hex: String = chars[j + 1..(j + 5).min(chars.len())].iter().collect();
-                    if let Ok(cp) = u32::from_str_radix(&hex, 16) {
-                        if let Some(ch) = char::from_u32(cp) {
-                            out.push(ch);
-                        }
-                    }
-                    j += 4;
-                }
-                other => out.push(other),
-            }
-        } else {
-            out.push(c);
-        }
-        j += 1;
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use crate::*;
+
+    #[test]
+    fn frame_scripts_decode_transport_bytes_and_ignore_error_pages() {
+        let script = |status| FetchResponse::Http {
+            status,
+            status_text: String::new(),
+            url: String::new(),
+            content_type: "text/javascript".into(),
+            headers: vec![],
+            body: b"let x = '\xff'".to_vec(),
+        };
+        assert_eq!(
+            super::frame_script_source(script(200)).as_deref(),
+            Some("let x = '�'")
+        );
+        assert!(super::frame_script_source(script(404)).is_none());
+        assert_eq!(
+            super::frame_script_source(r#"{"body":"\ud83d\ude80"}"#.into()).as_deref(),
+            Some("🚀")
+        );
+        assert!(super::frame_script_source(r#"{"status":500,"body":"error"}"#.into()).is_none());
+    }
 
     #[test]
     fn hidden_frame_ignores_stale_boxes_without_forcing_parent_layout() {

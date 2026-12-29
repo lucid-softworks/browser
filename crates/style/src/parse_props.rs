@@ -852,16 +852,22 @@ pub(crate) fn parse_gradient(
     // Parse each "color [pos]" stop; remember which positions were explicit for distribution.
     let mut explicit: Vec<Option<(f32, f32)>> = Vec::new();
     for part in &parts {
-        // Split the color from a trailing position. The color may contain spaces (rgb( ... )),
-        // so split off a trailing token only if it looks like a position (ends with % or a unit).
-        let (color_str, pos) = split_stop(part);
+        // A double-position stop is two adjacent stops of the same
+        // color. Expand it before distributing omitted positions.
+        let (prefix, last) = split_stop(part);
+        let (color_str, first) = split_stop(prefix);
         let color = parse_rgba_ctx(color_str, current, inherited)?;
-        stops.push(GradientStop {
+        let stop = GradientStop {
             color,
             pos: 0.0,
             px: 0.0,
-        });
-        explicit.push(pos);
+        };
+        if first.is_some() {
+            stops.push(stop);
+            explicit.push(first);
+        }
+        stops.push(stop);
+        explicit.push(last);
     }
     if stops.len() < 2 {
         return None;
@@ -956,9 +962,8 @@ pub(crate) fn parse_linear_direction(s: &str) -> Option<f32> {
     parse_angle_deg(s)
 }
 
-/// Split a gradient color-stop into `(color_str, Option<position 0..1>)`. The position is the
-/// trailing token if it ends with `%` or a length unit; `%` resolves directly, `px` against an
-/// assumed 200px line.
+/// Remove one trailing gradient position, keeping percentages and pixels
+/// separate until the gradient line length is known.
 pub(crate) fn split_stop(part: &str) -> (&str, Option<(f32, f32)>) {
     let trimmed = part.trim();
     // Find the last whitespace-delimited token.
@@ -966,7 +971,11 @@ pub(crate) fn split_stop(part: &str) -> (&str, Option<(f32, f32)>) {
         let last = trimmed[idx + 1..].trim();
         let pos = if let Some(p) = last.strip_suffix('%') {
             p.trim().parse::<f32>().ok().map(|x| (x / 100.0, 0.0))
-        } else if last.ends_with("px") || last.ends_with("rem") || last.ends_with("em") {
+        } else if last.parse::<f32>() == Ok(0.)
+            || last.ends_with("px")
+            || last.ends_with("rem")
+            || last.ends_with("em")
+        {
             parse_length(last).map(|px| (0.0, px))
         } else {
             None
