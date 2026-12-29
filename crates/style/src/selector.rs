@@ -1982,8 +1982,17 @@ fn relative_matches(
 #[derive(Default)]
 pub(crate) struct HasCache {
     single_compounds: bool,
+    preceding: std::cell::RefCell<std::collections::HashMap<*const Compound, PrefixMatch>>,
     last: std::cell::RefCell<std::collections::HashMap<*const Pseudo, (dom::NodeId, bool)>>,
     siblings: std::cell::RefCell<std::collections::HashMap<*const ComplexSelector, SiblingMatches>>,
+}
+
+#[derive(Clone, Copy)]
+struct PrefixMatch {
+    parent: dom::NodeId,
+    // All siblings strictly before this position have been considered.
+    position: usize,
+    matched: bool,
 }
 
 struct SiblingMatches {
@@ -2060,6 +2069,41 @@ impl HasCache {
         let result = evaluate();
         self.last.borrow_mut().insert(key, (id, result));
         result
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sibling_prefix_matches_uncached_search_across_parents_and_backtracking() {
+    let mut doc = dom::Document::new();
+    let mut lists = Vec::new();
+    for _ in 0..2 {
+        let list = doc.append_element(doc.root(), "ul");
+        let mut items = Vec::new();
+        for i in 0..25 {
+            doc.append_child(list, dom::NodeData::Text(" ".into()));
+            items.push(doc.append_element(list, if i == 7 { "b" } else { "li" }));
+        }
+        lists.push(items);
+    }
+    for source in [
+        "ul > b ~ li",
+        "ol > b ~ li",
+        "b ~ li ~ li",
+        "li:not(b ~ li)",
+    ] {
+        let compiled = compile_selector(source).unwrap();
+        let cache = HasCache::default();
+        for list in [&lists[0], &lists[1], &lists[0]] {
+            for i in [0, 4, 6, 8, 9, 20, 6, 8, 24, 1] {
+                let id = list[i];
+                assert_eq!(
+                    match_selector(&doc, id, &compiled.selector, Some(&cache)),
+                    match_selector(&doc, id, &compiled.selector, None),
+                    "{source} {i}"
+                );
+            }
+        }
     }
 }
 
@@ -2146,14 +2190,57 @@ fn match_from(
             false
         }
         Combinator::SubsequentSibling => {
-            for s in prev_element_siblings(doc, node) {
-                if compound_matches(doc, s, compound, cache)
+            let Some(parent) = parent_of(doc, node) else {
+                return false;
+            };
+            let children = &doc.get(parent).children;
+            let matches = |&s: &dom::NodeId| {
+                compound_matches(doc, s, compound, cache)
                     && match_from(doc, s, parts, idx + 1, cache)
-                {
-                    return true;
-                }
-            }
-            false
+            };
+            let Some(cache) = cache.filter(|_| children.len() >= 16) else {
+                return children
+                    .iter()
+                    .position(|&id| id == node)
+                    .is_some_and(|pos| children[..pos].iter().rev().any(matches));
+            };
+            // A ~ B tests the same left-hand selector for every B in a list.
+            // Reuse the prefix only within this cascade. Copy the cursor out
+            // before recursing because A can itself contain sibling selectors.
+            let key = std::ptr::from_ref(compound);
+            let mut prefix = cache
+                .preceding
+                .borrow()
+                .get(&key)
+                .copied()
+                .filter(|p| p.parent == parent)
+                .unwrap_or(PrefixMatch {
+                    parent,
+                    position: 0,
+                    matched: false,
+                });
+            let pos = if let Some(offset) = children[prefix.position..]
+                .iter()
+                .position(|&id| id == node)
+            {
+                prefix.position + offset
+            } else {
+                // Backtracking can revisit a node before the first match.
+                let Some(pos) = children[..prefix.position]
+                    .iter()
+                    .position(|&id| id == node)
+                else {
+                    return false;
+                };
+                prefix.position = 0;
+                prefix.matched = false;
+                pos
+            };
+            prefix.matched =
+                prefix.matched || children[prefix.position..pos].iter().rev().any(matches);
+            prefix.position = pos;
+            cache.preceding.borrow_mut().insert(key, prefix);
+            prefix.matched
         }
     }
 }
