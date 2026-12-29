@@ -253,6 +253,13 @@ pub enum TrackSize {
     Auto,
     AutoRepeatFill(f32),
     AutoRepeatFit(f32),
+    AutoRepeatMinFr {
+        fit: bool,
+        min: f32,
+        fr: f32,
+    },
+    /// Empty auto-fit track after placement. Unlike a 0px track it has no gutter.
+    Collapsed,
 }
 
 /// A grid line placement: `(start_line, GridSpan)`. Lines are 1-based as in CSS.
