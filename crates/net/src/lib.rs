@@ -1605,6 +1605,12 @@ fn request_streaming_inner(
         .as_ref()
         .map_or_else(|| url.to_owned(), |(meta, _)| meta.final_url.clone());
     let mut redirect_expiry = None;
+    if navigation && anonymous && conditional.is_none() {
+        if let Some((next, expires)) = memory_key.and_then(|key| revisit::redirect(key, url)) {
+            destination = next;
+            redirect_expiry = Some(expires);
+        }
+    }
     let mut redirects = usize::from(destination != url);
     let mut attempt = 0;
     let resp = loop {
@@ -1722,6 +1728,11 @@ fn request_streaming_inner(
                 }
                 if redirects == 0 && revisit::canonical_redirect(url, &next.href()) {
                     redirect_expiry = revisit::expiry(&resp);
+                    if let (Some(key), Some(expires)) =
+                        (memory_key.filter(|_| anonymous), redirect_expiry)
+                    {
+                        revisit::remember_redirect(key, url, &next.href(), expires);
+                    }
                 }
                 for sc in resp.all("set-cookie") {
                     set_cookie_from_http(url, sc);

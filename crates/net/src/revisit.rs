@@ -18,7 +18,46 @@ struct Entry {
 static ENTRIES: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
 pub(super) const MAX_BYTES: usize = 512 * 1024;
 
+// The redirect and its destination have independent cache policies. A fresh
+// redirect can save a hop even when the destination must be fetched each time.
+struct Redirect {
+    path: PathBuf,
+    url: String,
+    next: String,
+    expires: Instant,
+}
+static REDIRECTS: Mutex<VecDeque<Redirect>> = Mutex::new(VecDeque::new());
+
+pub(super) fn remember_redirect(path: &Path, url: &str, next: &str, expires: Instant) {
+    if let Ok(mut entries) = REDIRECTS.lock() {
+        let now = Instant::now();
+        entries.retain(|e| e.expires > now && (e.path != path || e.url != url));
+        if entries.len() >= 64 {
+            entries.pop_front();
+        }
+        entries.push_back(Redirect {
+            path: path.to_owned(),
+            url: url.to_owned(),
+            next: next.to_owned(),
+            expires,
+        });
+    }
+}
+
+pub(super) fn redirect(path: &Path, url: &str) -> Option<(String, Instant)> {
+    let entries = REDIRECTS.lock().ok()?;
+    let entry = entries
+        .iter()
+        .find(|e| e.path == path && e.url == url && e.expires > Instant::now())?;
+    let hit = (entry.next.clone(), entry.expires);
+    drop(entries);
+    super::cookies_for_request(&hit.0).is_empty().then_some(hit)
+}
+
 pub(super) fn clear() {
+    if let Ok(mut entries) = REDIRECTS.lock() {
+        entries.clear();
+    }
     if let Ok(mut entries) = VALIDATORS.lock() {
         entries.clear();
     }
@@ -472,6 +511,21 @@ mod tests {
         for policy in ["max-age=10", "max-age=60, private", "no-store", "no-cache"] {
             assert!(!eligible("text/css", policy, vary));
         }
+    }
+
+    #[test]
+    fn redirect_only_reuses_the_hop_within_its_original_lifetime_and_partition() {
+        let path = Path::new("redirect-only");
+        let url = "https://redirect-only.example/";
+        let next = "https://www.redirect-only.example/";
+        let until = Instant::now() + Duration::from_secs(30);
+        remember_redirect(path, url, next, until);
+        assert_eq!(redirect(path, url), Some((next.into(), until)));
+        assert!(lookup(path, url).is_none());
+        assert!(redirect(Path::new("other"), url).is_none());
+        assert!(redirect(path, next).is_none());
+        remember_redirect(path, url, next, Instant::now());
+        assert!(redirect(path, url).is_none());
     }
 
     #[test]
