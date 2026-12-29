@@ -1600,10 +1600,20 @@ fn request_streaming_inner(
         .as_ref()
         .map_or_else(|| url.to_owned(), |(meta, _)| meta.final_url.clone());
     let mut redirect_expiry = None;
+    let mut moved_homepage = None;
     if navigation && anonymous && conditional.is_none() {
         if let Some((next, expires)) = memory_key.and_then(|key| revisit::redirect(key, url)) {
+            // Only canonical aliases may share response bodies or validators.
+            redirect_expiry = revisit::canonical_redirect(url, &next).then_some(expires);
+            if redirect_expiry.is_none() {
+                // Revalidate only the exact destination. A cached alias of
+                // that URL must not silently introduce another redirect.
+                moved_homepage = self::cache_path(&next);
+                conditional = moved_homepage
+                    .as_deref()
+                    .and_then(|path| revisit::conditional(path, &next, false));
+            }
             destination = next;
-            redirect_expiry = Some(expires);
         }
     }
     let mut redirects = usize::from(destination != url);
@@ -1721,12 +1731,19 @@ fn request_streaming_inner(
                         });
                     }
                 }
-                if redirects == 0 && revisit::canonical_redirect(url, &next.href()) {
-                    redirect_expiry = revisit::expiry(&resp);
-                    if let (Some(key), Some(expires)) =
-                        (memory_key.filter(|_| anonymous), redirect_expiry)
-                    {
-                        revisit::remember_redirect(key, url, &next.href(), expires);
+                if redirects == 0 {
+                    let target = next.href();
+                    let canonical = revisit::canonical_redirect(url, &target);
+                    if canonical || revisit::homepage_move(url, &target) {
+                        if let (Some(key), Some(expires)) =
+                            (memory_key.filter(|_| anonymous), revisit::expiry(&resp))
+                        {
+                            revisit::remember_redirect(key, url, &target, expires);
+                            redirect_expiry = canonical.then_some(expires);
+                            if !canonical {
+                                moved_homepage = self::cache_path(&target);
+                            }
+                        }
                     }
                 }
                 for sc in resp.all("set-cookie") {
@@ -1883,7 +1900,11 @@ fn request_streaming_inner(
                 key.eq_ignore_ascii_case("no-store") || key.eq_ignore_ascii_case("no-cache")
             })
         });
-    let revalidate = memory_key
+    let (validator_key, validator_url) = match (redirects, moved_homepage.as_deref()) {
+        (1, Some(path)) => (Some(path), destination.as_str()),
+        _ => (memory_key, url),
+    };
+    let revalidate = validator_key
         .filter(|_| {
             !want_cache
                 && anonymous
@@ -1894,7 +1915,7 @@ fn request_streaming_inner(
         .and_then(|key| {
             let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
             match redirects {
-                0 if destination == url => Some((key, limit)),
+                0 | 1 if destination == validator_url => Some((key, limit)),
                 1 => Some((key, limit.min(redirect_expiry?))),
                 _ => None,
             }
@@ -2013,7 +2034,7 @@ fn request_streaming_inner(
     if let (Some(key), Some(expiry)) = (memory_key, memory_expiry) {
         revisit::store(key, url, expiry, &meta, cache_buf);
     } else if let Some((key, expiry)) = revalidate {
-        revisit::remember(key, url, expiry, &meta, cache_buf);
+        revisit::remember(key, validator_url, expiry, &meta, cache_buf);
     }
     Ok(meta)
 }
