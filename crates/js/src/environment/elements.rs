@@ -211,18 +211,26 @@ pub(super) fn mp4(value: &str) -> bool {
             .is_ok_and(|v| matches!(v, 9..=13 | 20..=22 | 30..=32 | 40..=42))
 }
 fn media(ctx: &mut Ctx, el: &Value, op: &str, v: &Value) -> Js {
-    let video = tag(ctx, el) == "video";
+    let kind = tag(ctx, el);
+    let video = kind == "video";
     match op {
-        "canPlayType" => Ok(Value::str(if video && mp4(&ctx.coerce_string(v)?) {
-            "maybe"
-        } else {
-            ""
-        })),
+        "canPlayType" => Ok(Value::str(
+            if (video && mp4(&ctx.coerce_string(v)?))
+                || (kind == "audio" && mse::mpeg_type(&ctx.coerce_string(v)?))
+            {
+                "maybe"
+            } else {
+                ""
+            },
+        )),
         "play" | "pause" => {
-            if video {
+            if video || kind == "audio" {
                 let raw = ctx.member_get(el, "__node")?;
                 let id = wrappers::node_id(ctx, &raw)
                     .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))?;
+                if kind == "audio" && op == "play" {
+                    mse::prepare_audio(ctx, el, id)?;
+                }
                 let playing = host_state(ctx).doc.borrow().media_playing.get(&id) == Some(&true);
                 if playing != (op == "play") {
                     call(ctx, "__mediaPlaying", &[raw, Bool(!playing)])?;
@@ -351,14 +359,6 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let show = ctx.new_native_fn("showPicker", 0, Rc::new(controls::show_picker));
     hidden(ctx, &input, "showPicker", show)?;
     controls::install_checkedness(ctx, &input);
-    let media = prototype(ctx, "HTMLMediaElement")?;
-    for (name, value) in [
-        ("currentTime", Num(0.)),
-        ("volume", Num(1.)),
-        ("paused", Bool(true)),
-    ] {
-        hidden(ctx, &media, name, value)?;
-    }
     let dialog = prototype(ctx, "HTMLDialogElement")?;
     methods(
         ctx,

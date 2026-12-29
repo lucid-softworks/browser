@@ -129,6 +129,64 @@ fn playable(s: &Stream) -> bool {
     })
 }
 
+pub(super) fn mpeg_type(value: &str) -> bool {
+    let mime = value.split(';').next().unwrap_or_default().trim();
+    mime.eq_ignore_ascii_case("audio/mpeg") || mime.eq_ignore_ascii_case("audio/mp3")
+}
+
+pub(super) fn prepare_audio(ctx: &mut Ctx, el: &Value, id: NodeId) -> Js<()> {
+    let state = host_state(ctx);
+    let src = {
+        let doc = state.doc.borrow();
+        let node = doc.get(id);
+        let dom::NodeData::Element(audio) = &node.data else {
+            return Ok(());
+        };
+        audio
+            .attrs
+            .get("src")
+            .or_else(|| {
+                node.children.iter().find_map(|child| {
+                    let dom::NodeData::Element(e) = &doc.get(*child).data else {
+                        return None;
+                    };
+                    if e.tag != "source"
+                        || e.attrs
+                            .get("type")
+                            .is_some_and(|t| !t.is_empty() && !mpeg_type(t))
+                    {
+                        return None;
+                    }
+                    e.attrs.get("src").filter(|src| !src.trim().is_empty())
+                })
+            })
+            .cloned()
+    };
+    let Some(src) = src.filter(|url| !url.trim().is_empty()) else {
+        return Ok(());
+    };
+    if let Some(shared) = stream(ctx, el)? {
+        let mut s = shared.lock().unwrap();
+        if s.progressive_audio.as_deref() == Some(&src) {
+            if s.reported_end {
+                s.position = 0.;
+                s.generation += 1;
+                s.reported_end = false;
+            }
+            return Ok(());
+        }
+    }
+    let s = Stream {
+        progressive_audio: Some(src.into()),
+        volume: Some(number(ctx, el, "volume")? as f32),
+        muted: flag(ctx, el, "muted")?,
+        ..Stream::default()
+    };
+    Arc::make_mut(&mut state.doc.borrow_mut().media_streams).insert(id, Arc::new(Mutex::new(s)));
+    state.bump_dom_version();
+    Ok(())
+}
+
 pub(super) fn playback_changed(ctx: &mut Ctx, video: &Value, playing: bool) -> Js<()> {
     if !playing {
         queue(ctx, video, "timeupdate")?;
@@ -638,6 +696,15 @@ pub(crate) fn notifications(doc: &dom::Document) -> Vec<(NodeId, Shared, &'stati
             s.last_update = s.position;
             notify("timeupdate");
         }
+        if finished
+            && s.progressive_audio.is_some()
+            && matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.attrs.contains_key("loop"))
+        {
+            s.position = 0.;
+            s.generation += 1;
+            s.last_update = 0.;
+            continue;
+        }
         if finished && !s.reported_end {
             notify("ended");
         }
@@ -664,7 +731,9 @@ pub(crate) fn notify(ctx: &mut Ctx, id: NodeId, shared: Shared, kind: &str) -> J
         if kind == "seeked" && shared.lock().unwrap().seeking {
             return Ok(Undefined);
         }
-        if kind == "ended" {
+        if kind == "ended"
+            || (kind == "error" && shared.lock().unwrap().progressive_audio.is_some())
+        {
             call(ctx, "__mediaPlaying", &[raw, Bool(false)])?;
         }
         fire(ctx, &video, kind)?;

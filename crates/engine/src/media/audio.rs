@@ -4,11 +4,62 @@ use dom::stream::{Sample, Stream};
 use symphonia::{
     core::{
         audio::{AudioBufferRef, Signal},
-        codecs::{CodecParameters, Decoder, CODEC_TYPE_AAC},
-        formats::Packet,
+        codecs::{CodecParameters, Decoder, CODEC_TYPE_AAC, CODEC_TYPE_MP3},
+        formats::{FormatReader, Packet},
+        io::MediaSourceStream,
     },
-    default::codecs::AacDecoder,
+    default::{
+        codecs::{AacDecoder, MpaDecoder},
+        formats::MpaReader,
+    },
 };
+
+// Reuse the existing bounded playback window and output device. Never hold
+// the shared document lock during network I/O or packet parsing.
+pub(super) fn load_progressive(shared: &std::sync::Mutex<Stream>, url: &str) {
+    {
+        let s = shared.lock().unwrap();
+        if s.progressive_audio.is_none() || s.failed || !s.audio_samples.is_empty() {
+            return;
+        }
+    }
+    let packets = std::panic::catch_unwind(|| mp3_packets(super::media_bytes(url)?))
+        .ok()
+        .flatten();
+    let mut s = shared.lock().unwrap();
+    if let Some(samples) = packets {
+        s.audio_samples = samples;
+        s.rebuild_ranges();
+        s.ended = true;
+    } else {
+        s.failed = true;
+    }
+}
+
+fn mp3_packets(bytes: Vec<u8>) -> Option<std::collections::VecDeque<Sample>> {
+    let source = MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes)), Default::default());
+    let mut reader = MpaReader::try_new(source, &Default::default()).ok()?;
+    let params = &reader.default_track()?.codec_params;
+    if params.codec != CODEC_TYPE_MP3 {
+        return None;
+    }
+    let rate = f64::from(params.sample_rate?);
+    let mut samples = std::collections::VecDeque::new();
+    let config = std::sync::Arc::<[u8]>::default();
+    while let Ok(packet) = reader.next_packet() {
+        if samples.len() >= 65536 || packet.dur() == 0 {
+            return None;
+        }
+        samples.push_back(Sample {
+            config: config.clone(),
+            data: packet.buf().into(),
+            pts: packet.ts() as f64 / rate,
+            duration: packet.dur() as f64 / rate,
+            sync: true,
+        });
+    }
+    (!samples.is_empty()).then_some(samples)
+}
 
 /// One output per playing element. Dropping it stops queued sound.
 pub trait AudioOutput: Send {
@@ -21,6 +72,7 @@ pub type OpenAudio = fn() -> Option<Box<dyn AudioOutput>>;
 
 #[derive(Default)]
 pub(super) struct Audio {
+    mp3: Option<Box<MpaDecoder>>,
     decoder: Option<(std::sync::Arc<[u8]>, Box<AacDecoder>)>,
     output: Option<Box<dyn AudioOutput>>,
     open: Option<OpenAudio>,
@@ -48,6 +100,7 @@ impl Audio {
     }
 
     pub fn reset(&mut self) {
+        self.mp3 = None;
         self.decoder = None;
         self.until = None;
         if let Some(out) = &mut self.output {
@@ -67,6 +120,7 @@ impl Audio {
             .audio_samples
             .partition_point(|sample| sample.pts + sample.duration <= cursor + 1e-6);
         Stream {
+            progressive_audio: s.progressive_audio.clone(),
             audio_samples: s
                 .audio_samples
                 .iter()
@@ -105,6 +159,7 @@ impl Audio {
                 if sample.pts > s.position {
                     break;
                 }
+                self.mp3 = None;
                 self.decoder = None;
                 cursor = s.position;
             }
@@ -113,7 +168,13 @@ impl Audio {
                 self.output = self.open.and_then(|open| open())
             }
             let rate = self.output.as_ref().map_or(48000, |o| o.sample_rate());
-            let frames = self.decode(sample, rate, cursor, s.volume.unwrap_or(1.))?;
+            let frames = self.decode(
+                sample,
+                rate,
+                cursor,
+                s.volume.unwrap_or(1.),
+                s.progressive_audio.is_some(),
+            )?;
             if let Some(out) = &mut self.output {
                 out.write(&frames)
             }
@@ -129,22 +190,34 @@ impl Audio {
         rate: u32,
         from: f64,
         gain: f32,
+        mp3: bool,
     ) -> Option<Vec<[f32; 2]>> {
-        if self
-            .decoder
-            .as_ref()
-            .is_none_or(|(config, _)| config != &sample.config)
-        {
-            let mut params = CodecParameters::new();
-            params
-                .for_codec(CODEC_TYPE_AAC)
-                .with_extra_data(sample.config.to_vec().into_boxed_slice());
-            self.decoder = Some((
-                sample.config.clone(),
-                Box::new(AacDecoder::try_new(&params, &Default::default()).ok()?),
-            ));
-        }
-        let (_, decoder) = self.decoder.as_mut()?;
+        let decoder: &mut dyn Decoder = if mp3 {
+            if self.mp3.is_none() {
+                let mut params = CodecParameters::new();
+                params.for_codec(CODEC_TYPE_MP3);
+                self.mp3 = Some(Box::new(
+                    MpaDecoder::try_new(&params, &Default::default()).ok()?,
+                ));
+            }
+            self.mp3.as_deref_mut()?
+        } else {
+            if self
+                .decoder
+                .as_ref()
+                .is_none_or(|(config, _)| config != &sample.config)
+            {
+                let mut params = CodecParameters::new();
+                params
+                    .for_codec(CODEC_TYPE_AAC)
+                    .with_extra_data(sample.config.to_vec().into_boxed_slice());
+                self.decoder = Some((
+                    sample.config.clone(),
+                    Box::new(AacDecoder::try_new(&params, &Default::default()).ok()?),
+                ));
+            }
+            self.decoder.as_mut()?.1.as_mut()
+        };
         let packet = Packet::new_from_slice(0, 0, 1024, &sample.data);
         let AudioBufferRef::F32(pcm) = decoder.decode(&packet).ok()? else {
             return None;
@@ -176,4 +249,39 @@ impl Audio {
         }
         Some(frames)
     }
+}
+
+#[test]
+fn silent_mp3_uses_the_audio_clock_and_output() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static WRITTEN: AtomicUsize = AtomicUsize::new(0);
+    struct Sink;
+    impl AudioOutput for Sink {
+        fn sample_rate(&self) -> u32 {
+            48000
+        }
+        fn write(&mut self, frames: &[[f32; 2]]) {
+            assert!(frames.iter().all(|frame| *frame == [0., 0.]));
+            WRITTEN.fetch_add(frames.len(), Ordering::Relaxed);
+        }
+        fn clear(&mut self) {}
+    }
+    // MPEG-1 Layer III, 128 kbps at 44.1 kHz, empty granules.
+    let mut frame = [0u8; 417];
+    frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0]);
+    let mut stream = Stream {
+        progressive_audio: Some("silent.mp3".into()),
+        audio_samples: mp3_packets(frame.repeat(8)).unwrap(),
+        ..Stream::default()
+    };
+    stream.rebuild_ranges();
+    let mut audio = Audio::new(Some(|| Some(Box::new(Sink))));
+    audio
+        .advance(&audio.window(&stream), stream.ranges[0].1)
+        .unwrap();
+    assert!(audio.active());
+    assert!(WRITTEN.load(Ordering::Relaxed) > 3000);
+    audio.pause();
+    assert!(!audio.active());
+    assert!(mp3_packets(vec![0; 100]).is_none());
 }

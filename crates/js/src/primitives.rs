@@ -1085,7 +1085,7 @@ fn prim_media_playing(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn)
     let playing = arg_str(scope, &args, 1) == "true";
     let state = host_state(scope);
     let mut doc = state.doc.borrow_mut();
-    if matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.tag == "video")
+    if matches!(&doc.get(id).data, dom::NodeData::Element(e) if matches!(e.tag.as_str(), "video" | "audio"))
         && doc.media_playing.get(&id) != Some(&playing)
     {
         Arc::make_mut(&mut doc.media_playing).insert(id, playing);

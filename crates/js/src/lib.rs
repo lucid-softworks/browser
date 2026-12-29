@@ -7190,6 +7190,24 @@ mod tests {
     }
 
     #[test]
+    fn audio_play_pause_and_seek_are_per_element() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const a = new Audio("silent.mp3"), other = new Audio();
+            document.body.appendChild(a);
+            a.play();
+            const playing = !a.paused && other.paused;
+            a.pause();
+            a.currentTime = 1;
+            [playing, a.paused, a.currentTime === 1, other.currentTime === 0,
+             a.canPlayType('audio/mpeg') === 'maybe', a.canPlayType('audio/ogg') === ''].every(Boolean)
+        "#,
+        );
+        assert_eq!(out.value.as_deref(), Some("true"), "{:?}", out.error);
+    }
+
+    #[test]
     fn media_elements_share_playback_methods_and_audio_constructs_a_node() {
         let out = env_eval(
             "https://example.test/",
