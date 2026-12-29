@@ -1,5 +1,9 @@
 use crate::*;
 
+// A memory cache hit can arrive in a single callback. Bound speculative
+// parsing and layout to the same prefix used for a streamed response.
+const PREVIEW_PREFIX_BYTES: usize = 32 * 1024;
+
 type PendingFace<'a> = (String, (u16, u16), &'a css::FontFaceRule);
 
 // Only the first source can be requested before earlier candidates are
@@ -476,7 +480,8 @@ impl Engine {
         mime: &str,
         paint: &mut dyn FnMut(Framebuffer),
     ) -> Option<(NavigationCss, Vec<css::Stylesheet>)> {
-        let doc = html::parse_bytes(bytes, mime);
+        let prefix = &bytes[..bytes.len().min(PREVIEW_PREFIX_BYTES)];
+        let doc = html::parse_bytes(prefix, mime);
         let base = base_url(&doc, url);
         let (css, styles) = NavigationCss::preview(&doc, &base)?;
         self.state = LoadState::Loaded {
@@ -634,7 +639,7 @@ impl Engine {
                 parser.feed(chunk);
                 if preview.is_some()
                     && prefix_styles.is_none()
-                    && [12 * 1024, 32 * 1024]
+                    && [12 * 1024, PREVIEW_PREFIX_BYTES]
                         .into_iter()
                         .any(|limit| before < limit && parser.bytes().len() >= limit)
                 {
@@ -2449,4 +2454,28 @@ fn highlight_styles(
         }
     }
     (ranges, out)
+}
+
+#[cfg(test)]
+#[test]
+fn single_chunk_preview_limits_work_without_consuming_the_tail() {
+    let mut engine = Engine::new();
+    engine.set_viewport(200, 100, 1.);
+    let html=format!("<!doctype html><style>body{{background:red}}</style><body>First story{}<style>body{{background:blue}}</style><p>Last story</p>", " ".repeat(PREVIEW_PREFIX_BYTES));
+    let mut painted = false;
+    let (mut css, mut styles) = engine
+        .paint_html_prefix(
+            html.as_bytes(),
+            "https://example.test/",
+            "text/html",
+            &mut |frame| {
+                assert_eq!(&frame.pixels[0..3], &[255, 0, 0]);
+                painted = true;
+            },
+        )
+        .unwrap();
+    assert!(painted);
+    let full = html::parse(&html);
+    assert!(css.refresh(&full, "https://example.test/", &mut styles, &mut vec![]));
+    assert_eq!(styles.len(), 2);
 }

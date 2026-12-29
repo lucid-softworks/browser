@@ -3553,6 +3553,37 @@ pub(crate) fn apply_declaration(
         }
         // --- text-decoration (underline / line-through) ---
         "text-decoration" | "text-decoration-line" => {
+            // An explicit inherit replaces earlier declarations, including the
+            // UA underline on links. The offset is separate from the shorthand.
+            let inherit = val.trim().eq_ignore_ascii_case("inherit");
+            let reset = val.trim().eq_ignore_ascii_case("initial")
+                || val.trim().eq_ignore_ascii_case("unset");
+            if inherit || reset {
+                style.underline = inherit && parent.underline;
+                style.overline = inherit && parent.overline;
+                style.line_through = inherit && parent.line_through;
+                if prop == "text-decoration" {
+                    style.underline_style.color = if inherit {
+                        parent.underline_style.color
+                    } else {
+                        None
+                    };
+                    style.underline_style.thickness = if inherit {
+                        parent.underline_style.thickness
+                    } else {
+                        None
+                    };
+                }
+                let line = if inherit {
+                    parent.get_property("text-decoration-line")
+                } else {
+                    "none".into()
+                };
+                style
+                    .extra_properties
+                    .insert("text-decoration-line".into(), line);
+                return;
+            }
             // Computed style also exposes blink and error decorations, which
             // have no corresponding paint flag.
             if let Some(line) = text_decoration_line(val) {
