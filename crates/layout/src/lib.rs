@@ -6833,6 +6833,27 @@ mod tests {
     }
 
     #[test]
+    fn floated_submit_shrink_wraps_its_label() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let input = doc.append_element(parent, "input");
+        set_attr(&mut doc, input, "type", "submit");
+        set_attr(&mut doc, input, "value", "Create My Site");
+        set_attr(
+            &mut doc,
+            input,
+            "style",
+            "float:right;box-sizing:border-box;padding:10px 25px;border:1px solid;font-size:15px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 200., 600., &Stub, &HashMap::new(), None);
+        let rect = rect_of(&tree, input);
+        assert!(rect.width > 120. && rect.width <= 200., "{rect:?}");
+        assert!(rect.height < 50., "{rect:?}");
+        assert!((rect.x + rect.width - 200.).abs() < 0.01);
+    }
+
+    #[test]
     fn styled_input_fragments_do_not_reapply_control_dimensions() {
         let mut doc = dom::Document::new();
         let root = doc.root();
