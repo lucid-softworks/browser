@@ -5017,6 +5017,35 @@ mod tests {
     }
 
     #[test]
+    fn text_inline_edges_paint_once_without_changing_line_height() {
+        for (width, lines) in [(150, 1), (50, 2)] {
+            let mut doc = dom::Document::new();
+            let block = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, block, "style", &format!("width:{width}px"));
+            let link = doc.append_element(block, "a");
+            set_attr(
+                &mut doc,
+                link,
+                "style",
+                "padding:3px 5px;border:2px solid red;line-height:20px",
+            );
+            doc.append_child(link, dom::NodeData::Text("one two".into()));
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+            let words = collect_text_box_list(&tree);
+            assert_eq!(words.len(), lines);
+            for (i, word) in words.iter().enumerate() {
+                let d = word.dimensions;
+                assert_eq!(d.content.height, 20.);
+                assert_eq!(d.border_box().height, 30.);
+                assert_eq!(d.border.left, if i == 0 { 2. } else { 0. });
+                assert_eq!(d.padding.right, if i + 1 == lines { 5. } else { 0. });
+                assert_eq!(d.border_box().x, rect_of(&tree, block).x);
+            }
+        }
+    }
+
+    #[test]
     fn nested_inline_margins_separate_adjacent_links() {
         let mut doc = dom::Document::new();
         let nav = doc.append_element(doc.root(), "div");

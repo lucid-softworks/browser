@@ -52,6 +52,7 @@ pub(crate) fn layout_inline_children(
     // We move children out so atomic boxes can be re-emitted into the new child list.
     let original_children = std::mem::take(&mut boxx.children);
     let mut items: Vec<InlineItem> = Vec::new();
+    let mut decorations = HashMap::new();
     collect_inline_items(
         original_children,
         ctx,
@@ -59,6 +60,7 @@ pub(crate) fn layout_inline_children(
         styles,
         measurer,
         &mut items,
+        &mut decorations,
     );
 
     // Floats constrain line boxes, not the block or percentage sizing of its children.
@@ -593,8 +595,31 @@ pub(crate) fn layout_inline_children(
         total_h += lh;
     }
 
+    // Apply after line sizing: horizontal edges already advanced the pen
+    // and vertical decorations must not increase the line height. Slice
+    // the inline at wraps, keeping only its outermost left/right edges.
+    if !decorations.is_empty() {
+        for runs in new_children.chunk_by_mut(|a, b| a.node == b.node) {
+            let Some(&(padding, border)) = runs[0].node.and_then(|id| decorations.get(&id)) else {
+                continue;
+            };
+            let last = runs.len() - 1;
+            for (i, run) in runs.iter_mut().enumerate() {
+                let d = &mut run.dimensions;
+                d.padding = padding;
+                d.border = border;
+                if i != 0 {
+                    d.padding.left = 0.;
+                    d.border.left = 0.;
+                }
+                if i != last {
+                    d.padding.right = 0.;
+                    d.border.right = 0.;
+                }
+            }
+        }
+    }
     boxx.children = new_children;
-    let _ = ctx;
     total_h
 }
 
@@ -913,6 +938,7 @@ pub(crate) fn collect_inline_items(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
     out: &mut Vec<InlineItem>,
+    decorations: &mut HashMap<dom::NodeId, (Edges, Edges)>,
 ) {
     let (cb_width, cb_height) = containing_size;
     for mut child in children {
@@ -1099,6 +1125,16 @@ pub(crate) fn collect_inline_items(
                 });
             }
             BoxContent::Inline => {
+                // For a text-only inline the emitted runs already carry the
+                // wrapper's paint style. Keep its resolved edges as well.
+                let d = child.dimensions;
+                if d.padding != Edges::default() || d.border != Edges::default() {
+                    if let [text] = child.children.as_slice() {
+                        if let (BoxContent::Text(_), Some(id)) = (&text.content, text.node) {
+                            decorations.insert(id, (d.padding, d.border));
+                        }
+                    }
+                }
                 let start = out.len();
                 collect_inline_items(
                     std::mem::take(&mut child.children),
@@ -1107,6 +1143,7 @@ pub(crate) fn collect_inline_items(
                     styles,
                     measurer,
                     out,
+                    decorations,
                 );
                 if out.len() == start {
                     // An empty inline creates a line only if it has inline-axis
