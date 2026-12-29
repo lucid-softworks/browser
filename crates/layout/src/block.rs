@@ -393,6 +393,30 @@ fn layout_block_beside_floats(
             style::Display::Table => {
                 layout_table(boxx, child_ctx, styles, measurer, Some(containing.width))
             }
+            // A block containing only table parts needs an anonymous table
+            // inside its own box. Keep the block width as the scrollport.
+            style::Display::Block
+                if !boxx.children.is_empty()
+                    && boxx.children.iter().all(|child| {
+                        matches!(
+                            display_of(child, styles),
+                            style::Display::TableRow
+                                | style::Display::TableRowGroup
+                                | style::Display::TableHeaderGroup
+                                | style::Display::TableFooterGroup
+                                | style::Display::TableCaption
+                        )
+                    })
+                    && boxx
+                        .children
+                        .iter()
+                        .any(|child| display_of(child, styles) != style::Display::TableCaption) =>
+            {
+                let width = boxx.dimensions.content.width;
+                let height = layout_table(boxx, child_ctx, styles, measurer, None);
+                boxx.dimensions.content.width = width;
+                height
+            }
             _ if style_of(boxx, styles)
                 .and_then(|cs| cs.column_count)
                 .is_some() =>

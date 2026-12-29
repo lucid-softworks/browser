@@ -7834,6 +7834,23 @@ mod tests {
     }
 
     #[test]
+    fn table_column_keeps_inline_links_and_nonbreaking_spaces_together() {
+        let mut doc = dom::Document::new();
+        let table = doc.append_element(doc.root(), "table");
+        set_attr(&mut doc, table, "style", "width:20px");
+        let tr = doc.append_element(table, "tr");
+        let cell = doc.append_element(tr, "td");
+        set_attr(&mut doc, cell, "style", "font-size:10px");
+        doc.append_child(cell, dom::NodeData::Text("[".into()));
+        let link = doc.append_element(cell, "a");
+        doc.append_child(link, dom::NodeData::Text("view\u{a0}diff".into()));
+        doc.append_child(cell, dom::NodeData::Text("]".into()));
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert!(rect_of(&root, cell).width >= 66.);
+    }
+
+    #[test]
     fn table_column_reserves_nowrap_heading_width() {
         for nested in [true, false] {
             let mut doc = dom::Document::new();

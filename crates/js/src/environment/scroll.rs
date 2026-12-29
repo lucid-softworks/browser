@@ -203,12 +203,17 @@ fn scroll(ctx: &mut Ctx, el: Value, op: &'static str, args: &[Value]) -> Js {
     Ok(Undefined)
 }
 fn wheel(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
+    let property = if arg(args, 2).boolean_value(ctx) {
+        "scrollLeft"
+    } else {
+        "scrollTop"
+    };
     let delta = ctx.coerce_number(arg(args, 1))?;
     for id in items(ctx, arg(args, 0))? {
         let el = call(ctx, "__nodeFor", &[id])?;
-        let old = metric(ctx, &el, "scrollTop");
-        ctx.member_set(&el, "scrollTop", Num(old + delta))?;
-        if metric(ctx, &el, "scrollTop") != old {
+        let old = metric(ctx, &el, property);
+        ctx.member_set(&el, property, Num(old + delta))?;
+        if metric(ctx, &el, property) != old {
             fire(ctx, &el)?;
             return Ok(Bool(true));
         }
@@ -380,7 +385,7 @@ pub(crate) fn install(ctx: &mut Ctx, proto: &Value) -> Js<()> {
             hidden(ctx, proto, "scrollTo", f)?
         }
     }
-    let f = ctx.new_native_fn("__scrollElements", 2, Rc::new(wheel));
+    let f = ctx.new_native_fn("__scrollElements", 3, Rc::new(wheel));
     set_host_value(ctx, "__scrollElements", f)?;
     let f = ctx.new_native_fn("__elementScrollOffsets", 0, Rc::new(offsets));
     set_host_value(ctx, "__elementScrollOffsets", f)

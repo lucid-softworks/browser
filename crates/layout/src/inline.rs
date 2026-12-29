@@ -689,6 +689,8 @@ pub(crate) fn tb_text(b: &LayoutBox) -> String {
 
 /// A single word with its paint style, ready for line breaking.
 pub(crate) struct InlineWord {
+    /// This text continues the previous unbreakable segment across an inline boundary.
+    pub(crate) joins_previous: bool,
     pub(crate) text: String,
     pub(crate) leads_space: bool,
     pub(crate) ends_space: bool,
@@ -1203,6 +1205,15 @@ pub(crate) fn collect_inline_words(
     out: &mut Vec<InlineWord>,
     descend: &impl Fn(&LayoutBox) -> bool,
 ) {
+    collect_word_runs(children, out, descend, false);
+}
+
+fn collect_word_runs(
+    children: &[LayoutBox],
+    out: &mut Vec<InlineWord>,
+    descend: &impl Fn(&LayoutBox) -> bool,
+    mut can_join: bool,
+) -> bool {
     for child in children {
         match &child.content {
             BoxContent::Text(text) => {
@@ -1217,6 +1228,7 @@ pub(crate) fn collect_inline_words(
                 if let Some(segments) = preserved {
                     for segment in segments {
                         out.push(InlineWord {
+                            joins_previous: false,
                             leads_space: false,
                             ends_space: false,
                             text: segment.to_owned(),
@@ -1224,6 +1236,7 @@ pub(crate) fn collect_inline_words(
                             node: child.node,
                         });
                     }
+                    can_join = false;
                     continue;
                 }
                 // Segment as the line-filling path does, so min-content width agrees with what
@@ -1239,6 +1252,7 @@ pub(crate) fn collect_inline_words(
                         .enumerate()
                     {
                         out.push(InlineWord {
+                            joins_previous: can_join && !separated && out.len() == start,
                             leads_space: i == 0 && (separated || out.len() != start),
                             ends_space: false,
                             text: seg.to_string(),
@@ -1250,11 +1264,19 @@ pub(crate) fn collect_inline_words(
                 if let Some(last) = out[start..].last_mut() {
                     last.ends_space = text.ends_with(is_breaking_space);
                 }
+                if !text.is_empty() {
+                    can_join = !text.ends_with(is_breaking_space);
+                }
             }
-            BoxContent::Inline | BoxContent::Block | BoxContent::Anonymous if descend(child) => {
-                collect_inline_words(&child.children, out, descend);
+            BoxContent::Inline if descend(child) => {
+                can_join = collect_word_runs(&child.children, out, descend, can_join);
             }
-            _ => {}
+            BoxContent::Block | BoxContent::Anonymous if descend(child) => {
+                collect_word_runs(&child.children, out, descend, false);
+                can_join = false;
+            }
+            _ => can_join = false,
         }
     }
+    can_join
 }

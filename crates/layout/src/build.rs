@@ -303,6 +303,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         italic: cs.italic,
         background_color: cs.background_color,
         background_alpha: cs.background_alpha,
+        row_background: None,
         border_colors: cs.border_colors,
         border_color: cs.border_color,
         border_collapse: cs.border_collapse,
