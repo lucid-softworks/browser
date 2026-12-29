@@ -354,7 +354,7 @@ fn document_nodes(ctx: &mut Ctx, doc: &Value) -> Result<(), Value> {
             let state = host_state(ctx);
             let existing = {
                 let d = state.doc.borrow();
-                find_by_tag(&d, d.root(), "title")
+                d.title_element()
             };
             let title = if let Some(id) = existing {
                 Value::Num(id.0 as f64)

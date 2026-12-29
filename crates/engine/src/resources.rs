@@ -1441,6 +1441,7 @@ pub(crate) fn decode_any_image(bytes: &[u8], ctype: &str, url: &str) -> Option<D
 /// The bitmap is a bounded sample. Its rounded dimensions need not have
 /// the intrinsic aspect ratio used by CSS to size a vector background.
 pub(crate) struct ImageSource {
+    pub(crate) ratio_only: bool,
     pub(crate) vector: Option<Box<VectorBackground>>,
     pub(crate) bitmap: DecodedImage,
     pub(crate) ratio: Option<f32>,
@@ -1473,6 +1474,7 @@ pub(crate) fn decode_image_source_with_font(
     } else {
         let bitmap = decode_image(bytes)?;
         Some(ImageSource {
+            ratio_only: false,
             vector: None,
             ratio: Some(bitmap.w as f32 / bitmap.h.max(1) as f32),
             bitmap,
@@ -1543,6 +1545,12 @@ fn decode_svg_image(bytes: &[u8], font: Option<&SystemFont>) -> Option<ImageSour
     let (iw, ih) = crate::svg::intrinsic_size(el);
     let (w, h) = svg_bitmap_size(iw, ih);
     let ratio = crate::svg::intrinsic_ratio(el);
+    let ratio_only = ratio.is_some()
+        && ["width", "height"].iter().all(|name| {
+            layout::svg::attr(el, name)
+                .and_then(layout::svg::parse_len)
+                .is_none()
+        });
     let bitmap = crate::svg::rasterize_svg(&doc, svg_id, w, h, font, None);
     // Keep the vector geometry when the bounded sample lost detail.
     let vector = (iw.round() > w as f32 || ih.round() > h as f32).then(|| {
@@ -1553,6 +1561,7 @@ fn decode_svg_image(bytes: &[u8], font: Option<&SystemFont>) -> Option<ImageSour
         })
     });
     Some(ImageSource {
+        ratio_only,
         ratio,
         bitmap,
         vector,

@@ -5,6 +5,7 @@ pub(crate) mod controls;
 mod internals;
 mod partial;
 mod references;
+mod tables;
 mod validation;
 fn computed(ctx: &mut Ctx, obj: &Value, k: &str) -> Js {
     let id = ctx.member_get(obj, "__node")?;
@@ -385,6 +386,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
             if k=="matches"{hidden(ctx,&proto,"webkitMatchesSelector",f)?;}
         }
     }
+    tables::install(ctx)?;
     let select = prototype(ctx, "HTMLSelectElement")?;
     let add = ctx.new_native_fn("add", 1, Rc::new(controls::add_option));
     hidden(ctx, &select, "add", add)?;

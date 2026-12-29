@@ -810,7 +810,7 @@ pub(crate) fn bg_tile_size(
     let (sw, sh) = (src.bitmap.w.max(1) as f32, src.bitmap.h.max(1) as f32);
     let (bw, bh) = (box_w as f32, box_h as f32);
     let dimensions = match size {
-        style::BgSize::Auto => return (sw, sh),
+        style::BgSize::Auto => (None, None),
         style::BgSize::Cover | style::BgSize::Contain => return fit_size(src.ratio, bw, bh, size),
         style::BgSize::Exact(x, y) => (resolve_bg_len(x, bw), resolve_bg_len(y, bh)),
         style::BgSize::Calculated(expr) => expr.resolve(bw, bh),
@@ -825,6 +825,9 @@ pub(crate) fn bg_tile_size(
         (Some(w), Some(h)) => (w, h),
         (Some(w), None) => (w, w / ratio),
         (None, Some(h)) => (h * ratio, h),
+        // A viewBox supplies a ratio, not a CSS pixel size. Fit it into
+        // the positioning area when neither axis is specified.
+        (None, None) if src.ratio_only => fit_size(src.ratio, bw, bh, style::BgSize::Contain),
         (None, None) => (sw, sh),
     }
 }
@@ -1355,6 +1358,16 @@ pub(crate) fn find_tag(doc: &dom::Document, root: dom::NodeId, tag: &str) -> Opt
 mod background_tests {
     use super::*;
     use style::{BgImage, BgLen, BgRepeat, BgSize};
+    #[test]
+    fn auto_background_fits_a_ratio_only_svg_in_the_positioning_area() {
+        let svg = br#"<svg viewBox="0 0 100 100"></svg>"#;
+        let source = decode_image_source(svg, "image/svg+xml", "").unwrap();
+        assert_eq!(bg_tile_size(&source, 48, 60, BgSize::Auto), (48., 48.));
+        let sized = br#"<svg width="100" height="100" viewBox="0 0 100 100"></svg>"#;
+        let source = decode_image_source(sized, "image/svg+xml", "").unwrap();
+        assert_eq!(bg_tile_size(&source, 48, 60, BgSize::Auto), (100., 100.));
+    }
+
     #[test]
     fn nested_background_sizes_resolve_against_each_positioning_area() {
         style::set_viewport_metrics(1280., 800., 1.);

@@ -1269,7 +1269,10 @@ pub(crate) fn build_box(
                 && cs.transform.is_none()
                 && cs.translate.is_none()
                 && node.parent.and_then(|p| styles.get(&p)).is_some_and(|s| {
-                    matches!(s.display, style::Display::Block | style::Display::Inline)
+                    matches!(
+                        s.display,
+                        style::Display::Block | style::Display::Inline | style::Display::TableCell
+                    )
                 })
             {
                 let count = children

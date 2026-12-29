@@ -2293,29 +2293,14 @@ impl Engine {
             LoadState::Loaded { doc: Some(d), .. } => d,
             _ => return None,
         };
-        fn find(doc: &dom::Document, id: dom::NodeId) -> Option<String> {
-            if let dom::NodeData::Element(e) = &doc.get(id).data {
-                if e.tag.eq_ignore_ascii_case("title") {
-                    let mut s = String::new();
-                    for &c in &doc.get(id).children {
-                        if let dom::NodeData::Text(t) = &doc.get(c).data {
-                            s.push_str(t);
-                        }
-                    }
-                    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-                    if !s.is_empty() {
-                        return Some(s);
-                    }
-                }
+        let mut title = String::new();
+        for &child in &doc.get(doc.title_element()?).children {
+            if let dom::NodeData::Text(text) = &doc.get(child).data {
+                title.push_str(text);
             }
-            for &c in &doc.get(id).children {
-                if let Some(t) = find(doc, c) {
-                    return Some(t);
-                }
-            }
-            None
         }
-        find(doc, doc.root())
+        let title = title.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+        (!title.is_empty()).then_some(title)
     }
 }
 
