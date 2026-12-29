@@ -179,26 +179,45 @@ fn fill_sampled(
     }
     let y0 = miny.floor().max(0.0) as i32;
     let y1 = (maxy.ceil() as i32).min(surf.h as i32);
-    // Crossing: (x, winding direction +1/-1).
+    if y1 <= y0 {
+        return;
+    }
+    // Only visit edges that straddle this pixel centre. Interpolate from the
+    // original endpoints so tall edges accumulate no rounding drift.
+    let mut edges = Vec::new();
+    for poly in subpaths {
+        let Some(&last) = poly.last() else { continue };
+        let mut a = last;
+        for &b in poly {
+            if a.1 != b.1 && a.1.is_finite() && b.1.is_finite() {
+                edges.push((a.1.min(b.1), a.1.max(b.1), a, b));
+            }
+            a = b;
+        }
+    }
+    edges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut pending = edges.as_slice();
+    let mut active = Vec::new();
     let mut xs: Vec<(f32, i32)> = Vec::new();
     for y in y0..y1 {
         let py = y as f32 + 0.5;
         xs.clear();
-        for poly in subpaths {
-            let n = poly.len();
-            if n < 2 {
-                continue;
+        while let Some(&(start, end, a, b)) = pending.first() {
+            if start > py {
+                break;
             }
-            for i in 0..n {
-                let (ax, ay) = poly[i];
-                let (bx, by) = poly[(i + 1) % n];
-                if (ay <= py && by > py) || (by <= py && ay > py) {
-                    let t = (py - ay) / (by - ay);
-                    let dir = if by > ay { 1 } else { -1 };
-                    xs.push((ax + t * (bx - ax), dir));
-                }
-            }
+            active.push((end, a, b));
+            pending = &pending[1..];
         }
+        active.retain(|&(end, (ax, ay), (bx, by))| {
+            if end <= py {
+                return false;
+            }
+            let t = (py - ay) / (by - ay);
+            let dir = if by > ay { 1 } else { -1 };
+            xs.push((ax + t * (bx - ax), dir));
+            true
+        });
         xs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         if evenodd {
             let mut i = 0;
@@ -1991,6 +2010,35 @@ fn collect_text(doc: &Document, node: NodeId) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scanlines_admit_and_retire_edges_at_pixel_centres() {
+        let outer = vec![(1., -2.), (7., -2.), (7., 6.5), (1., 6.5)];
+        let inner = vec![(3., 1.5), (5., 1.5), (5., 4.5), (3., 4.5)];
+        for evenodd in [false, true] {
+            let mut surf = Surface::new(8, 8);
+            fill_subpaths(
+                &mut surf,
+                &[outer.clone(), inner.clone()],
+                Color {
+                    r: 1,
+                    g: 2,
+                    b: 3,
+                    a: 255,
+                },
+                evenodd,
+            );
+            for y in 0..8 {
+                for x in 0..8 {
+                    let hole = evenodd && (3..5).contains(&x) && (1..4).contains(&y);
+                    assert_eq!(
+                        surf.px[(y * 8 + x) * 4 + 3] != 0,
+                        (1..7).contains(&x) && y < 6 && !hole
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn parses_transform_translate_scale() {

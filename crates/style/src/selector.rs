@@ -288,6 +288,7 @@ pub(crate) enum Pseudo {
     /// Unrecognized syntax is an error in unforgiving DOM selector lists.
     Unknown,
     Target(Option<dom::NodeId>),
+    Scope(Option<dom::NodeId>),
 }
 
 /// An `An+B` argument for `:nth-*`.
@@ -1424,7 +1425,8 @@ pub(crate) fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<(Pseudo, Spe
         "popover-open" => Pseudo::PopoverOpen,
         // Best-effort never-match (parse cleanly, never match).
         "target" => Pseudo::Target(None),
-        "scope" | "defined" | "dir" | "host" | "host-context" | "default" | "placeholder-shown"
+        "scope" => Pseudo::Scope(None),
+        "defined" | "dir" | "host" | "host-context" | "default" | "placeholder-shown"
         | "read-only" | "read-write" | "in-range" | "out-of-range" | "valid" | "invalid"
         | "indeterminate" | "autofill" => Pseudo::NeverMatch,
         "lang" => {
@@ -1697,7 +1699,11 @@ pub(crate) fn prev_element_siblings(doc: &dom::Document, id: dom::NodeId) -> Vec
 
 /// ParentNode has no namespace resolver. Reject undeclared prefixes and
 /// unknown pseudos even inside nested selectors, before visiting any node.
-fn prepare_query(selector: &mut ComplexSelector, target: Option<dom::NodeId>) -> bool {
+fn prepare_query(
+    selector: &mut ComplexSelector,
+    target: Option<dom::NodeId>,
+    scope: Option<dom::NodeId>,
+) -> bool {
     for (_, c) in &mut selector.parts {
         if matches!(c.type_ns, NsConstraint::Prefixed(_))
             || c.attrs.iter().any(|a| !is_ident(&a.name))
@@ -1708,15 +1714,16 @@ fn prepare_query(selector: &mut ComplexSelector, target: Option<dom::NodeId>) ->
             match pseudo {
                 Pseudo::Unknown => return false,
                 Pseudo::Target(node) => *node = target,
+                Pseudo::Scope(node) => *node = scope,
                 // DOM queries must never reveal a link's visited state.
                 Pseudo::Visited => *pseudo = Pseudo::NeverMatch,
                 Pseudo::Not(args) | Pseudo::Has(args) => {
-                    if !args.iter_mut().all(|arg| prepare_query(arg, target)) {
+                    if !args.iter_mut().all(|arg| prepare_query(arg, target, scope)) {
                         return false;
                     }
                 }
                 Pseudo::Is(args) | Pseudo::Where(args) => {
-                    args.retain_mut(|arg| prepare_query(arg, target))
+                    args.retain_mut(|arg| prepare_query(arg, target, scope))
                 }
                 _ => {}
             }
@@ -1749,6 +1756,7 @@ fn tree_only(sel: &ComplexSelector) -> bool {
                 args.iter().all(tree_only)
             }
             Pseudo::Root
+            | Pseudo::Scope(_)
             | Pseudo::Empty
             | Pseudo::FirstChild
             | Pseudo::LastChild
@@ -1777,7 +1785,7 @@ pub fn query_snapshot(
     Some(scan_groups(
         doc,
         root,
-        &query_groups(selectors, target)?,
+        &query_groups(doc, root, selectors, target)?,
         false,
     ))
 }
@@ -1793,16 +1801,31 @@ pub fn query_first(
     Some(scan_groups(
         doc,
         root,
-        &query_groups(selectors, target)?,
+        &query_groups(doc, root, selectors, target)?,
         true,
     ))
 }
 
-fn query_groups(selectors: &str, target: Option<dom::NodeId>) -> Option<Vec<ComplexSelector>> {
+fn query_groups(
+    doc: &dom::Document,
+    root: dom::NodeId,
+    selectors: &str,
+    target: Option<dom::NodeId>,
+) -> Option<Vec<ComplexSelector>> {
+    let scope = match doc.get(root).data {
+        dom::NodeData::Document => doc
+            .get(root)
+            .children
+            .iter()
+            .copied()
+            .find(|&n| el_of(doc, n).is_some()),
+        dom::NodeData::Element(_) => Some(root),
+        _ => None,
+    };
     let mut groups = Vec::new();
     for group in split_selector_list(selectors) {
         let mut selector = parse_complex(&group)?;
-        if !prepare_query(&mut selector, target) {
+        if !prepare_query(&mut selector, target, scope) {
             return None;
         }
         if selector.pseudo_element.is_none() {
@@ -1882,7 +1905,7 @@ pub fn element_matches(doc: &dom::Document, id: dom::NodeId, selectors: &str) ->
     let mut matched = false;
     for group in split_selector_list(selectors) {
         let mut selector = parse_complex(&group)?;
-        if !prepare_query(&mut selector, None) {
+        if !prepare_query(&mut selector, None, Some(id)) {
             return None;
         }
         if !matched && selector.pseudo_element.is_none() {
@@ -2308,7 +2331,17 @@ fn pseudo_matches(
     cache: Option<&HasCache>,
 ) -> bool {
     match p {
-        Pseudo::Root => el.tag.eq_ignore_ascii_case("html"),
+        Pseudo::Root => doc.get(id).parent.is_some_and(|parent| {
+            matches!(doc.get(parent).data, dom::NodeData::Document)
+                && doc
+                    .get(parent)
+                    .children
+                    .iter()
+                    .copied()
+                    .find(|&n| el_of(doc, n).is_some())
+                    == Some(id)
+        }),
+        Pseudo::Scope(node) => *node == Some(id),
         Pseudo::Heading(levels) => heading_level(doc, id, el)
             .is_some_and(|level| levels.as_ref().is_none_or(|list| list.contains(&level))),
         Pseudo::FirstChild => element_index(doc, id).map(|(i, _)| i == 0).unwrap_or(false),

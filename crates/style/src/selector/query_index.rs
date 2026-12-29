@@ -29,7 +29,7 @@ impl QueryIndex {
         selectors: &str,
         target: Option<NodeId>,
     ) -> Option<QuerySnapshot> {
-        let groups = query_groups(selectors, target)?;
+        let groups = query_groups(doc, doc.root(), selectors, target)?;
         if let [group] = groups.as_slice() {
             if doc.len() >= 256 && eligible(group) {
                 if self.version.replace(version) != Some(version) {
