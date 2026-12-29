@@ -175,6 +175,7 @@ impl Engine {
             state: LoadState::Empty,
             font,
             font_faces: HashMap::new(),
+            web_font_cache: Default::default(),
             script_fonts: Default::default(),
             active_fonts: None,
             scroll_x: 0.,
@@ -471,6 +472,7 @@ impl Engine {
     ) -> i32 {
         let _host = self.js_context.enter();
         self.font_faces.clear();
+        self.web_font_cache.begin_navigation();
         self.script_fonts = Default::default();
         self.active_fonts = None;
         // Forced layout needs the same system fallback chain even before any web fonts load.
@@ -960,7 +962,7 @@ impl Engine {
                         .and_then(|url| net::fetch(&url).ok())
                         .map(|resp| resp.body)
                 };
-                let Some(face) = bytes.and_then(SystemFont::from_bytes) else {
+                let Some(face) = bytes.and_then(|body| self.web_font_cache.decode(body)) else {
                     continue;
                 };
                 changed = true;

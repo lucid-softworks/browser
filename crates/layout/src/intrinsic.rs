@@ -339,6 +339,27 @@ fn intrinsic_line_width(
             pending.pop();
             continue;
         };
+        // A generated label can share its control's node for hit testing.
+        // Measure the text run before consulting the element's float or position.
+        if matches!(child.content, BoxContent::Text(_)) {
+            words.clear();
+            collect_inline_words(std::slice::from_ref(child), &mut words, &|_| false);
+            for word in &words {
+                if has_item && (word.leads_space || separator.is_some()) {
+                    let font = if after_atomic {
+                        separator.unwrap_or(&word.style)
+                    } else {
+                        &word.style
+                    };
+                    max_inline += measure(" ", font);
+                }
+                max_inline += measure(&word.text, &word.style);
+                has_item = true;
+                after_atomic = false;
+                separator = word.ends_space.then_some(&child.style);
+            }
+            continue;
+        }
         if is_out_of_flow(child, styles) {
             continue;
         }
@@ -384,25 +405,6 @@ fn intrinsic_line_width(
                 right += width;
             }
             max_block = max_block.max(left + right);
-            continue;
-        }
-        if matches!(child.content, BoxContent::Text(_)) {
-            words.clear();
-            collect_inline_words(std::slice::from_ref(child), &mut words, &|_| false);
-            for word in &words {
-                if has_item && (word.leads_space || separator.is_some()) {
-                    let font = if after_atomic {
-                        separator.unwrap_or(&word.style)
-                    } else {
-                        &word.style
-                    };
-                    max_inline += measure(" ", font);
-                }
-                max_inline += measure(&word.text, &word.style);
-                has_item = true;
-                after_atomic = false;
-                separator = word.ends_space.then_some(&child.style);
-            }
             continue;
         }
         let atomic = matches!(
