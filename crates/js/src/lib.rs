@@ -14524,6 +14524,31 @@ mod tests {
     }
 
     #[test]
+    fn table_insertions_use_section_order_and_ignore_non_cells() {
+        let doc = html::parse("<body><table id=t><tfoot><tr></tr></tfoot><tbody></tbody><thead><tr></tr></thead></table>");
+        let script = r#"
+            const t = document.getElementById('t'), b = t.querySelector('tbody');
+            const result = [t.insertRow(0).parentNode.tagName, t.insertRow(-1).parentNode.tagName];
+            const row = b.insertRow();
+            row.appendChild(document.createTextNode(' '));
+            const h = document.createElement('th');
+            row.appendChild(h);
+            const first = row.insertCell(0);
+            const last = row.insertCell();
+            result.push(first.tagName, first.nextSibling === h, h.nextSibling === last);
+            const empty = document.createElement('table');
+            for (const fn of [()=>empty.insertRow(1), ()=>row.insertCell(-2), ()=>b.insertRow(2),
+                              ()=>HTMLTableElement.prototype.insertRow.call(row)]) {
+                try { fn() } catch(e) { result.push(e.name) }
+            }
+            result.push(empty.childNodes.length, empty.insertRow().parentNode.tagName);
+            result.join('|')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(out[0].value.as_deref(), Some("THEAD|TFOOT|TD|true|true|IndexSizeError|IndexSizeError|IndexSizeError|TypeError|0|TBODY"), "{out:?}");
+    }
+
+    #[test]
     fn select_add_resolves_indices_inside_groups_and_preserves_selected_options() {
         let doc = html::parse("<body><select id=s></select>");
         let script = r#"
