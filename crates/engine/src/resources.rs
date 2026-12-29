@@ -912,6 +912,7 @@ pub(crate) fn collect_images(
 
 #[derive(Default)]
 pub(crate) struct ImageSources {
+    pub(crate) sprites: crate::svg::SpriteSheets,
     active: HashMap<dom::NodeId, (String, bool)>,
     // Once a request has participated in the document walk, removing its
     // element must release the bitmap. A new src can start a detached load.
