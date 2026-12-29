@@ -292,6 +292,18 @@ impl Namespaces {
                     out.push_str(&name);
                     let arg = match name.as_str() {
                         "not" | "is" | "where" | "has" => self.list(arg, depth + 1)?,
+                        "host" if functional => {
+                            // :host() takes one compound selector, not a selector list.
+                            if split(arg, |c| {
+                                c.is_whitespace() || matches!(c, ',' | '>' | '+' | '~')
+                            })
+                            .len()
+                                != 1
+                            {
+                                return None;
+                            }
+                            self.list(arg, depth + 1)?
+                        }
                         "heading" if functional => style::heading_levels(arg)?
                             .iter()
                             .map(i32::to_string)
@@ -345,4 +357,15 @@ fn serialize() {
     );
     assert!(ns.normalize("unknown|div").is_none());
     assert!(ns.normalize(".a >").is_none());
+}
+
+#[test]
+fn shadow_host_selectors() {
+    let ns = Namespaces::default();
+    for valid in [":host", ":host(.ready) img", ":host([title=\"a b\"])"] {
+        assert_eq!(ns.normalize(valid).as_deref(), Some(valid));
+    }
+    for invalid in [":host()", ":host(a,b)", ":host(a > b)", "::host"] {
+        assert_eq!(ns.normalize(invalid), None);
+    }
 }

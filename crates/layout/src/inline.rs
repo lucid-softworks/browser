@@ -1151,26 +1151,13 @@ pub(crate) fn collect_inline_items(
                             }
                         }
                         let max_width = child.max_width(cs);
-                        let rect = &mut child.dimensions.content;
-                        let limit = |size: Option<style::SizeConstraint>, basis: f32| match size {
-                            Some(style::SizeConstraint::Px(px)) => px.max(0.),
-                            Some(style::SizeConstraint::Pct(p)) if basis > 0. => basis * p,
-                            _ => f32::INFINITY,
-                        };
-                        let w = limit(max_width, cb_width);
-                        let h = limit(cs.max_height, cb_height);
-                        if cs.width.is_none()
-                            && cs.height.is_none()
-                            && rect.width > 0.
-                            && rect.height > 0.
-                        {
-                            let scale = (w / rect.width).min(h / rect.height).min(1.);
-                            rect.width *= scale;
-                            rect.height *= scale;
-                        } else {
-                            rect.width = rect.width.min(w);
-                            rect.height = rect.height.min(h);
-                        }
+                        crate::intrinsic::limit_image_size(
+                            &mut child.dimensions.content,
+                            cs,
+                            max_width,
+                            cb_width,
+                            cb_height,
+                        );
                     }
                 }
                 layout_image_box(&mut child, containing);

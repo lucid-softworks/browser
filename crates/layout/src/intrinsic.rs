@@ -31,6 +31,45 @@ impl LayoutBox {
     }
 }
 
+pub(crate) fn limit_image_size(
+    rect: &mut Rect,
+    cs: &style::ComputedStyle,
+    max_width: Option<style::SizeConstraint>,
+    cb_width: f32,
+    cb_height: f32,
+) {
+    let limit = |size: Option<style::SizeConstraint>, basis: f32| match size {
+        Some(style::SizeConstraint::Px(px)) => px.max(0.),
+        Some(style::SizeConstraint::Pct(p)) if basis > 0. => basis * p,
+        _ => f32::INFINITY,
+    };
+    let w = limit(max_width, cb_width);
+    let h = limit(cs.max_height, cb_height);
+    if cs.width.is_none() && cs.height.is_none() && rect.width > 0. && rect.height > 0. {
+        let scale = (w / rect.width).min(h / rect.height).min(1.);
+        rect.width *= scale;
+        rect.height *= scale;
+    } else {
+        rect.width = rect.width.min(w);
+        rect.height = rect.height.min(h);
+    }
+}
+
+fn image_width_delta(
+    child: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> f32 {
+    let mut rect = child.dimensions.content;
+    if child.style.is_iframe {
+        return 0.;
+    }
+    if let Some(cs) = style_of(child, styles) {
+        // Intrinsic sizing has no definite basis for percentage maxima.
+        limit_image_size(&mut rect, cs, child.max_width(cs), 0., 0.);
+    }
+    rect.width - child.dimensions.content.width
+}
+
 /// Estimate the intrinsic content width of a box: explicit width if set, else the widest line
 /// of text it would produce laid out unconstrained (max-content), plus its descendants' needs.
 /// Used by inline-block (to size atomically) and flex (content base size).
@@ -128,7 +167,10 @@ pub(crate) fn intrinsic_width_for(
             return cs.contain_intrinsic_width.unwrap_or(0.0) + p.left + p.right + b.left + b.right;
         }
     }
-    if matches!(boxx.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
+    if matches!(boxx.content, BoxContent::Image(_)) {
+        return boxx.dimensions.border_box().width + image_width_delta(boxx, styles);
+    }
+    if matches!(boxx.content, BoxContent::Widget(_)) {
         return boxx.dimensions.border_box().width;
     }
     if let Some(w) = explicit_width(boxx, styles).or_else(|| boxx.textarea_width(measurer)) {
@@ -378,7 +420,7 @@ fn intrinsic_line_width(
         }
         match child.content {
             BoxContent::Image(_) => {
-                let width = child.dimensions.margin_box().width;
+                let width = child.dimensions.margin_box().width + image_width_delta(child, styles);
                 if image_is_block(child, styles) {
                     max_block = max_block.max(width);
                 } else {

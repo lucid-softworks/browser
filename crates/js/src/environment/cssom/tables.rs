@@ -857,6 +857,7 @@ pub(super) const PSEUDO_CLASSES: &[&str] = &[
     "focus",
     "focus-visible",
     "focus-within",
+    "host",
     "heading",
     "has",
     "hover",

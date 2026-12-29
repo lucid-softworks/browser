@@ -6125,6 +6125,35 @@ mod tests {
     }
 
     #[test]
+    fn absolute_link_shrink_wraps_constrained_images() {
+        let mut doc = dom::Document::new();
+        let link = doc.append_element(doc.root(), "a");
+        set_attr(
+            &mut doc,
+            link,
+            "style",
+            "position:absolute;left:0;text-align:center",
+        );
+        let a = doc.append_element(link, "img");
+        let b = doc.append_element(link, "img");
+        set_attr(&mut doc, a, "style", "max-width:200px");
+        set_attr(&mut doc, b, "style", "max-height:100px;opacity:0.01");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(
+            &doc,
+            &styles,
+            800.,
+            600.,
+            &Stub,
+            &HashMap::from([(a, (328., 164.)), (b, (328., 164.))]),
+            None,
+        );
+        assert_eq!(rect_of(&tree, link).width, 400.);
+        assert_eq!(rect_of(&tree, a).x, rect_of(&tree, link).x);
+        assert_eq!(rect_of(&tree, b).x, rect_of(&tree, a).x + 200.);
+    }
+
+    #[test]
     fn linked_image_percentage_hint_uses_container_unless_css_overrides_it() {
         for (css, width) in [
             ("", 320.),
