@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 41 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 959 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 42 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 958 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -142,7 +142,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 73 | [emacs.org](https://emacs.org) | 🟡 Partial |  |  | The homepage and download page previously opened on retry. On retest Untitled showed a connection error and Chromium reported ERR_NETWORK_CHANGED. Direct requests to emacs.org and www.gnu.org/software/emacs/ timed out. No valid timing pairs. |
 | 74 | [tmux.github.io](https://tmux.github.io) | ✅ 100% passing | 🟠 707.7 / 100.0 | 🟢 24.3 / 76.0 | [4955ed4b](https://github.com/lucid-softworks/browser/commit/4955ed4b2e64b46bc1891eae596d39ef14843457) · Verified the redirect, Getting Started, Back, page filtering and footer scrolling. Timed the [destination wiki](https://github.com/tmux/tmux/wiki) directly in both browsers. Untitled won 5/5 first renders and 0/5 repeat loads. Document height was 1,075 px vs 1,072 px in Chromium 146. |
 | 75 | [ffmpeg.org](https://ffmpeg.org) | ✅ 100% passing | 🟠 105.0 / 54.0 | 🟢 18.5 / 64.0 | [3d71d184](https://github.com/lucid-softworks/browser/commit/3d71d184e5a066b1d1f745f759ecb53e56f04cf6) · Verified the title ([#1039](https://github.com/lucid-softworks/browser/issues/1039)), Download, all three platform tabs, Documentation, Back, the 600 px menu and both AVIF news photos. Untitled won 5/5 repeat first renders and 0/5 repeat loads. |
-| 76 | [imagemagick.org](https://imagemagick.org) | 🟡 Partial |  |  | Scripts timed out before Tools navigation. [#942](https://github.com/lucid-softworks/browser/issues/942) **Sweep** · WebDriver failed during the click or follow-up check. |
+| 76 | [imagemagick.org](https://imagemagick.org) | ✅ 100% passing | 🟠 541.5 / 254.7 | 🟢 55.4 / 108.0 | [30998e9c](https://github.com/lucid-softworks/browser/commit/30998e9cf8fa68f6957b4bfdd265ca1cd048db97) · Verified Tools ([#942](https://github.com/lucid-softworks/browser/issues/942)), Back, both themes, the 600 px menu, sticky sidebar, two matches for “blur” and Back to Top. Untitled won 5/5 repeat first renders and 0/5 repeat loads. Chromium added the search fragment `#gsc.tab=0` before sampling. The document URL and title matched. |
 | 77 | [blender.org](https://blender.org) | 🟡 Partial |  |  | HTTP 403 in Browser. Chromium showed a verification prompt. **Sweep** · Browser showed a verification prompt. |
 | 78 | [gimp.org](https://gimp.org) | 🟡 Partial |  |  | Docs opened. [#943](https://github.com/lucid-softworks/browser/pull/943) restored contrast. The tagline overlaps navigation. [#947](https://github.com/lucid-softworks/browser/issues/947) **Sweep** · Both reached the same URL via “News”. Back restored the original URL in Browser. |
 | 79 | [inkscape.org](https://inkscape.org) | 🟡 Partial |  |  | About opened. The banner overlaps the navigation. [#946](https://github.com/lucid-softworks/browser/issues/946) **Sweep** · The Browser URL stayed unchanged after clicking “About”. |
