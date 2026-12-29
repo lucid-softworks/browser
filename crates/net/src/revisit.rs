@@ -14,6 +14,7 @@ struct Entry {
     expires: Instant,
     meta: ResponseMeta,
     bytes: Arc<[u8]>,
+    navigation_cookie: Option<String>,
 }
 static ENTRIES: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
 pub(super) const MAX_BYTES: usize = 512 * 1024;
@@ -116,6 +117,7 @@ pub(super) fn store(path: &Path, url: &str, expires: Instant, meta: &ResponseMet
             expires,
             meta: meta.clone(),
             bytes: bytes.into(),
+            navigation_cookie: None,
         });
     }
 }
@@ -124,6 +126,52 @@ pub(super) fn store(path: &Path, url: &str, expires: Instant, meta: &ResponseMet
 // successful conditional GET can authorize replay of a no-cache response.
 const VALIDATOR_BUDGET: usize = 32 * 1024 * 1024;
 static VALIDATORS: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
+
+/// Only ordinary, header-free HTTPS navigations use this path. The URL,
+/// cookie string and all default request fields stay fixed across validation.
+/// A 304 with the same tag is required even for a private cache entry.
+pub(super) fn navigation_tag(resp: &ureq::Response) -> bool {
+    if resp.status() != 200
+        || resp.all("ETag").len() != 1
+        || [
+            "Set-Cookie",
+            "Clear-Site-Data",
+            "Content-Range",
+            "WWW-Authenticate",
+        ]
+        .iter()
+        .any(|h| resp.has(h))
+        || resp
+            .all("Vary")
+            .iter()
+            .flat_map(|v| v.split(','))
+            .any(|v| v.trim() == "*")
+    {
+        return false;
+    }
+    let mut revalidate = false;
+    for item in resp.all("Cache-Control").iter().flat_map(|v| v.split(',')) {
+        let directive = item.trim();
+        if directive
+            .split('=')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case("no-store")
+        {
+            return false;
+        }
+        revalidate |= directive.eq_ignore_ascii_case("no-cache")
+            || directive.eq_ignore_ascii_case("max-age=0");
+    }
+    let tag = resp.header("ETag").unwrap_or_default();
+    let opaque = tag.strip_prefix("W/").unwrap_or(tag);
+    revalidate
+        && opaque
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .is_some_and(|v| v.bytes().all(|b| b.is_ascii_graphic() && b != b'"'))
+}
 
 pub(super) fn validator(resp: &ureq::Response) -> bool {
     resp.status() == 200
@@ -163,16 +211,20 @@ pub(super) fn remember(
     expires: Instant,
     meta: &ResponseMeta,
     bytes: Vec<u8>,
+    navigation_cookie: Option<String>,
 ) {
-    let Some(size) = meta
-        .headers
-        .iter()
-        .find(|(k, _)| k == "content-length")
-        .and_then(|(_, v)| v.parse::<usize>().ok())
-    else {
+    let size = bytes.len();
+    if size == 0 || size > VALIDATOR_BUDGET {
         return;
-    };
-    if size != bytes.len() || size > VALIDATOR_BUDGET {
+    }
+    // The navigation path stores a complete decoded stream, whose size can
+    // differ from the wire Content-Length. Date validators require a match.
+    if navigation_cookie.is_none()
+        && !meta
+            .headers
+            .iter()
+            .any(|(k, v)| k == "content-length" && v.parse::<usize>().ok() == Some(size))
+    {
         return;
     }
     if let Ok(mut entries) = VALIDATORS.lock() {
@@ -191,6 +243,7 @@ pub(super) fn remember(
             expires,
             meta: meta.clone(),
             bytes: bytes.into(),
+            navigation_cookie,
         });
     }
 }
@@ -199,11 +252,19 @@ pub(super) fn conditional(
     path: &Path,
     url: &str,
     navigation: bool,
+    cookie: &str,
 ) -> Option<(ResponseMeta, Arc<[u8]>)> {
     let entries = VALIDATORS.lock().ok()?;
     let e = entries
         .iter()
         .find(|e| e.path == path && e.url == url && e.expires > Instant::now())?;
+    if let Some(saved) = &e.navigation_cookie {
+        return (navigation && saved == cookie && e.meta.final_url == url)
+            .then(|| (e.meta.clone(), e.bytes.clone()));
+    }
+    if !cookie.is_empty() {
+        return None;
+    }
     if e.meta.final_url != url && (!navigation || !canonical_redirect(url, &e.meta.final_url)) {
         return None;
     }
@@ -226,11 +287,19 @@ pub(super) fn validated(mut meta: ResponseMeta, resp: &ureq::Response) -> Option
     if resp.status() != 304 || resp.get_url() != meta.final_url {
         return None;
     }
+    if let Some((_, tag)) = meta.headers.iter().find(|(name, _)| name == "etag") {
+        if resp.all("ETag").len() != 1 || resp.header("ETag")? != tag {
+            return None;
+        }
+    }
     for name in resp.headers_names() {
         let name = name.to_ascii_lowercase();
         match name.as_str() {
             "connection" | "keep-alive" | "transfer-encoding" => continue,
-            "date" | "age" | "expires" => {
+            field
+                if matches!(field, "date" | "age" | "expires")
+                    || field.ends_with("-request-id") =>
+            {
                 meta.headers.retain(|(k, _)| k != &name);
                 let value = resp.header(&name)?.to_owned();
                 meta.headers.push((name, value));
@@ -412,6 +481,66 @@ mod tests {
     }
 
     #[test]
+    fn navigation_tags_require_matching_request_and_confirmation() {
+        let _guard = crate::tests::COOKIE_TEST_LOCK.lock().unwrap();
+        let response = |status, tag: &str, extra: &str| -> ureq::Response {
+            format!("HTTP/1.1 {status} OK\r\nCache-Control: private, max-age=0, must-revalidate\r\nETag: {tag}\r\n{extra}\r\n\r\n").parse().unwrap()
+        };
+        let tag = "W/\"rev1\"";
+        assert!(navigation_tag(&response(200, tag, "Vary: Accept, Cookie")));
+        for extra in [
+            "Set-Cookie: a=b",
+            "Vary: *",
+            "Cache-Control: no-store",
+            "ETag: other",
+            "Content-Range: bytes 0-3/4",
+        ] {
+            assert!(!navigation_tag(&response(200, tag, extra)));
+        }
+        assert!(!navigation_tag(&response(200, "*", "")));
+        let check = response(304, tag, "X-Request-Id: next");
+        let url = check.get_url();
+        let path = Path::new("cache-test/navigation-tag");
+        let meta = ResponseMeta {
+            status: 200,
+            status_text: "OK".into(),
+            content_type: "text/html".into(),
+            final_url: url.into(),
+            headers: vec![
+                ("etag".into(), tag.into()),
+                (
+                    "cache-control".into(),
+                    "private, max-age=0, must-revalidate".into(),
+                ),
+            ],
+            cross_origin_isolated: false,
+            verified_ipfs: false,
+        };
+        remember(
+            path,
+            url,
+            Instant::now() + Duration::from_secs(60),
+            &meta,
+            vec![42],
+            Some("a=b".into()),
+        );
+        assert!(lookup(path, url).is_none());
+        assert!(conditional(path, url, true, "a=c").is_none());
+        assert!(conditional(path, url, false, "a=b").is_none());
+        let (hit, bytes) = conditional(path, url, true, "a=b").unwrap();
+        assert_eq!(&*bytes, &[42]);
+        assert!(validated(hit.clone(), &response(304, "\"rev2\"", "")).is_none());
+        assert!(validated(hit.clone(), &response(304, tag, "Set-Cookie: a=c")).is_none());
+        assert!(validated(
+            hit.clone(),
+            &response(304, tag, "Content-Security-Policy: default-src 'none'")
+        )
+        .is_none());
+        assert!(validated(hit, &check).is_some());
+        invalidate(&bytes);
+    }
+
+    #[test]
     fn no_cache_requires_revalidation_and_keeps_the_original_metadata() {
         let _guard = crate::tests::COOKIE_TEST_LOCK.lock().unwrap();
         let response = |status, extra: &str| -> ureq::Response {
@@ -448,12 +577,12 @@ mod tests {
             verified_ipfs: false,
         };
         let until = Instant::now() + Duration::from_secs(60);
-        remember(path, url, until, &meta, vec![1]);
-        assert!(conditional(path, url, true).is_none());
-        remember(path, url, until, &meta, vec![1, 2, 3]);
+        remember(path, url, until, &meta, vec![1], None);
+        assert!(conditional(path, url, true, "").is_none());
+        remember(path, url, until, &meta, vec![1, 2, 3], None);
         assert!(lookup(path, url).is_none());
-        assert!(conditional(path, url, false).is_none());
-        let (mut hit, bytes) = conditional(path, url, true).unwrap();
+        assert!(conditional(path, url, false, "").is_none());
+        let (mut hit, bytes) = conditional(path, url, true, "").unwrap();
         assert_eq!(&*bytes, &[1, 2, 3]);
         let confirmation = response(304, "Date: Tue, 29 Dec 2026 01:00:00 GMT");
         assert!(validated(hit.clone(), &confirmation).is_none());
@@ -465,7 +594,7 @@ mod tests {
         assert_eq!(refreshed.content_type, "image/gif");
         assert!(refreshed.headers.iter().any(|(k, _)| k == "date"));
         invalidate(&bytes);
-        assert!(conditional(path, url, true).is_none());
+        assert!(conditional(path, url, true, "").is_none());
     }
 
     #[test]

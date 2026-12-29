@@ -131,7 +131,9 @@ pub(crate) fn collapse_block_edges(
         return;
     }
     let in_flow = |child: &&mut LayoutBox| {
-        !is_out_of_flow(child, styles) && float_of(child, styles) == style::Float::None
+        !matches!(child.content, BoxContent::Marker(_))
+            && !is_out_of_flow(child, styles)
+            && float_of(child, styles) == style::Float::None
     };
     let adjoining = |child: &&mut LayoutBox| {
         matches!(child.content, BoxContent::Block)

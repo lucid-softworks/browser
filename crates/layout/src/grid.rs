@@ -818,6 +818,11 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
                     floors.push((*min, *f));
                 }
             }
+            style::TrackSize::PercentRange { min, pct, offset } => {
+                // Percentages use the content box before subtracting gutters.
+                fixed += min;
+                caps.push((avail * pct / 100. + offset - min).max(0.));
+            }
             style::TrackSize::Capped(limit) => caps.push(*limit),
             style::TrackSize::FixedRange(min, max) => {
                 fixed += min;
@@ -881,6 +886,9 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
             style::TrackSize::Pct(p) => space * (p / 100.0),
             style::TrackSize::Fr(f) => fr_unit * f,
             style::TrackSize::MinFr(min, f) => min.max(fr_unit * f),
+            style::TrackSize::PercentRange { min, pct, offset } => {
+                (min + share).min((avail * pct / 100. + offset).max(*min))
+            }
             style::TrackSize::Capped(limit) => share.min(*limit),
             style::TrackSize::FixedRange(min, max) => (min + share).min(*max),
             style::TrackSize::MinContent
@@ -1006,7 +1014,9 @@ pub(crate) fn resolve_row_heights(
                 style::TrackSize::Px(v) => *v,
                 style::TrackSize::Pct(_) => content_rows[i],
                 style::TrackSize::Fr(_) => content_rows[i],
-                style::TrackSize::MinFr(min, _) => min.max(content_rows[i]),
+                style::TrackSize::MinFr(min, _) | style::TrackSize::PercentRange { min, .. } => {
+                    min.max(content_rows[i])
+                }
                 style::TrackSize::Capped(limit)
                 | style::TrackSize::AutoCapped(limit)
                 | style::TrackSize::FixedRange(_, limit) => *limit,

@@ -210,6 +210,19 @@ pub(crate) fn track_str(t: TrackSize) -> String {
         TrackSize::MinContent => "min-content".into(),
         TrackSize::AutoCapped(v) => format!("minmax(auto, {})", px(v)),
         TrackSize::FixedRange(min, max) => format!("minmax({}, {})", px(min), px(max)),
+        TrackSize::PercentRange { min, pct, offset } => {
+            let limit = if offset == 0. {
+                format!("{}%", num(pct))
+            } else {
+                format!(
+                    "calc({}% {} {})",
+                    num(pct),
+                    if offset < 0. { "-" } else { "+" },
+                    px(offset.abs())
+                )
+            };
+            format!("minmax({}, {limit})", px(min))
+        }
         TrackSize::Capped(v) => format!("minmax(0px, {})", px(v)),
         TrackSize::Px(v) => px(v),
         TrackSize::Fr(v) => format!("{}fr", num(v)),

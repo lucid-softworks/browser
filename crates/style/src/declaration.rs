@@ -1011,6 +1011,29 @@ fn parse_track_size_fs(tok: &str, font_size: f32) -> Option<TrackSize> {
         if max.trim() == "min-content" {
             return Some(TrackSize::MinIntrinsic(min));
         }
+        if max.contains('%') {
+            if let Some(pct) = max
+                .trim()
+                .strip_suffix('%')
+                .and_then(|p| p.parse::<f32>().ok())
+            {
+                return (pct.is_finite() && pct >= 0.).then_some(TrackSize::PercentRange {
+                    min,
+                    pct,
+                    offset: 0.,
+                });
+            }
+            if let InsetValue::Calc { pct, px } =
+                crate::lengths::parse_calc_percent(max.trim(), font_size)?
+            {
+                return Some(TrackSize::PercentRange {
+                    min,
+                    pct,
+                    offset: px,
+                });
+            }
+            return None;
+        }
         if let Some(limit) = parse_length_fs(max.trim(), font_size) {
             if !limit.is_finite() || limit < 0. {
                 return None;
@@ -3277,6 +3300,12 @@ pub(crate) fn apply_declaration(
             style.width_authored = true;
             style.width_min_content = val.trim().eq_ignore_ascii_case("min-content");
             style.width_max_content = val.trim().eq_ignore_ascii_case("max-content");
+            style.width_math = (val.contains('%')
+                && (val.contains("min(") || val.contains("max(") || val.contains("clamp("))
+                && math::Metrics::current(style.font_size)
+                    .length(val, Some(100.))
+                    .is_some())
+            .then(|| val.into());
             style.width_ch = ch_count(val).filter(|v| *v >= 0.);
             if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(val, style.font_size) {
                 style.width = None;

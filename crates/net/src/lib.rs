@@ -1593,9 +1593,8 @@ fn request_streaming_inner(
     };
     // Navigation is a plain GET. Follow each hop here so the shared jar sees
     // intermediate Set-Cookie fields and selects cookies for the new URL.
-    let mut conditional = memory_key
-        .filter(|_| anonymous)
-        .and_then(|key| revisit::conditional(key, url, navigation));
+    let mut conditional =
+        memory_key.and_then(|key| revisit::conditional(key, url, navigation, &cookie_header));
     let mut destination = conditional
         .as_ref()
         .map_or_else(|| url.to_owned(), |(meta, _)| meta.final_url.clone());
@@ -1611,7 +1610,7 @@ fn request_streaming_inner(
                 moved_homepage = self::cache_path(&next);
                 conditional = moved_homepage
                     .as_deref()
-                    .and_then(|path| revisit::conditional(path, &next, false));
+                    .and_then(|path| revisit::conditional(path, &next, false, ""));
             }
             destination = next;
         }
@@ -1644,7 +1643,10 @@ fn request_streaming_inner(
         let has = |n: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(n));
         let mut req = ag.request(method, url);
         if let Some((meta, _)) = &conditional {
-            if let Some((_, date)) = meta.headers.iter().find(|(k, _)| k == "last-modified") {
+            if let Some((_, tag)) = meta.headers.iter().find(|(k, _)| k == "etag") {
+                req = req.set("If-None-Match", tag);
+            } else if let Some((_, date)) = meta.headers.iter().find(|(k, _)| k == "last-modified")
+            {
                 req = req.set("If-Modified-Since", date);
             }
         }
@@ -1888,6 +1890,11 @@ fn request_streaming_inner(
     // never buffering the whole body here. On a cache MISS we accumulate a copy locally so the
     // disk cache can still be populated after a successful read.
     // The body-only cache cannot replay cookies or revalidate responses.
+    let tagged_navigation = navigation
+        && memory_key.is_some()
+        && redirects == 0
+        && final_url == destination
+        && revisit::navigation_tag(&resp);
     let want_cache = status == 200
         && cache.is_some()
         && redirects == 0
@@ -1897,20 +1904,24 @@ fn request_streaming_inner(
         && !resp.all("Cache-Control").iter().any(|value| {
             value.split(',').any(|directive| {
                 let key = directive.split('=').next().unwrap_or_default().trim();
-                key.eq_ignore_ascii_case("no-store") || key.eq_ignore_ascii_case("no-cache")
+                key.eq_ignore_ascii_case("no-store")
+                    || key.eq_ignore_ascii_case("no-cache")
+                    || (navigation && (key.eq_ignore_ascii_case("private")
+                        || directive.trim().eq_ignore_ascii_case("max-age=0")))
             })
         });
     let (validator_key, validator_url) = match (redirects, moved_homepage.as_deref()) {
         (1, Some(path)) => (Some(path), destination.as_str()),
         _ => (memory_key, url),
     };
-    let revalidate = validator_key
+    let mut revalidate = validator_key
         .filter(|_| {
-            !want_cache
-                && anonymous
-                && cookie_header.is_empty()
-                && final_url == destination
-                && revisit::validator(&resp)
+            tagged_navigation
+                || !want_cache
+                    && anonymous
+                    && cookie_header.is_empty()
+                    && final_url == destination
+                    && revisit::validator(&resp)
         })
         .and_then(|key| {
             let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -1990,6 +2001,9 @@ fn request_streaming_inner(
         }
         if cache_buf.len() + n > revisit::MAX_BYTES {
             memory_expiry = None;
+            if tagged_navigation {
+                revalidate = None;
+            }
         }
         if want_cache || memory_expiry.is_some() || revalidate.is_some() {
             cache_buf.extend_from_slice(&buf[..n]);
@@ -2034,7 +2048,14 @@ fn request_streaming_inner(
     if let (Some(key), Some(expiry)) = (memory_key, memory_expiry) {
         revisit::store(key, url, expiry, &meta, cache_buf);
     } else if let Some((key, expiry)) = revalidate {
-        revisit::remember(key, validator_url, expiry, &meta, cache_buf);
+        revisit::remember(
+            key,
+            validator_url,
+            expiry,
+            &meta,
+            cache_buf,
+            tagged_navigation.then_some(cookie_header),
+        );
     }
     Ok(meta)
 }

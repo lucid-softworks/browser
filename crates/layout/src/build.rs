@@ -477,7 +477,36 @@ pub(crate) fn build_children(
     // author rule overrides the UA display value of other children.
     let closed = matches!(&doc.get(parent_id).data, dom::NodeData::Element(el)
         if el.tag == "details" && !el.attrs.contains_key("open"));
-    for &child in &doc.get(parent_id).children {
+    // A shadow root is a document fragment. Render its children in the
+    // host's formatting context without a box for the backing element.
+    let children = &doc.get(parent_id).children;
+    let shadow = children
+        .iter()
+        .copied()
+        .find(|id| id.0 < doc.len() && doc.get(*id).is_shadow_root);
+    let children = if let Some(root) = shadow {
+        let mut pending = doc.get(root).children.clone();
+        let mut slotted = false;
+        while let Some(id) = pending.pop() {
+            let node = doc.get(id);
+            if matches!(&node.data, dom::NodeData::Element(el) if el.tag == "slot") {
+                slotted = true;
+                break;
+            }
+            if !node.is_shadow_root {
+                pending.extend_from_slice(&node.children);
+            }
+        }
+        // Leave hosts with insertion points on the existing slot path.
+        if slotted {
+            children
+        } else {
+            &doc.get(root).children
+        }
+    } else {
+        children
+    };
+    for &child in children {
         // Defensive: never index the arena with a stale/garbage child id (see prune_invalid).
         if child.0 >= doc.len() {
             continue;

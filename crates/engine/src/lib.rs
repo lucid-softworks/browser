@@ -5447,6 +5447,89 @@ mod tests {
     }
 
     #[test]
+    fn percentage_minimum_uses_flex_content_width() {
+        let mut e = load_rendered(
+            r#"<style>main { display:flex; width:400px }span {flex-shrink:0; width:min(240px,55%)} article {width:600px;display:flex}</style>
+            <main><span>Small</span></main><article><span>Large</span></article>"#,
+            "cards.html",
+            900,
+            400,
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('main span').offsetWidth"),
+            "220"
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('article span').offsetWidth"),
+            "240"
+        );
+    }
+
+    #[test]
+    fn percentage_grid_limit_uses_container_before_gaps() {
+        let mut e = load_rendered(
+            r#"<style>
+        main { display:grid; width:600px; gap:24px; grid-template-columns:minmax(0,calc(100% - 200px - 24px)) 0 auto }
+        aside { grid-column:2/span 2; width:200px }
+        </style><main><article>Wiki</article><aside>Pages</aside></main>"#,
+            "tracks.html",
+            900,
+            400,
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('article').offsetWidth"),
+            "376"
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('main').scrollWidth"),
+            "600"
+        );
+    }
+
+    #[test]
+    fn outside_marker_allows_first_paragraph_margin_to_collapse() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>li {line-height:24px} p {margin:16px 0}</style>
+            <ul><li><p>First</p></li><li><p>Second</p></li></ul>"#,
+            "items.html",
+            600,
+            400,
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('li').offsetHeight"),
+            "24"
+        );
+        assert_eq!(
+            e.console_eval(
+                "document.querySelector('p').offsetTop - document.querySelector('li').offsetTop"
+            ),
+            "0"
+        );
+    }
+
+    #[test]
+    fn inline_shadow_host_replaces_fallback_without_a_block_wrapper() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>p{line-height:24px}</style>
+            <p>Edited <x-date>Original text</x-date> yesterday</p>
+            <script>document.querySelector('x-date').attachShadow({mode:'open'}).innerHTML='<span>Updated</span>'</script>"#,
+            "date.html",
+            600,
+            400,
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('p').offsetHeight"),
+            "24"
+        );
+        assert_eq!(
+            e.console_eval(
+                "document.querySelector('x-date').shadowRoot.firstChild.offsetWidth > 0"
+            ),
+            "true"
+        );
+    }
+
+    #[test]
     fn backdrop_blur_softens_only_the_pixels_behind_the_panel() {
         let e = load_rendered(
             r#"<style>body{margin:0;background:white}div{width:40px;height:60px;background:black}
