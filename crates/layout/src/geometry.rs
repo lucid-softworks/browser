@@ -234,7 +234,9 @@ fn order_subtree(
             && style.is_some_and(|s| {
                 (s.position == Position::Fixed
                     || (s.position == Position::Absolute && !clips.absolute)
-                    || ((s.position == Position::Sticky || child.stacked_item) && !clips.sticky))
+                    || ((matches!(s.position, Position::Sticky | Position::Relative)
+                        || child.stacked_item)
+                        && !clips.sticky))
                     && s.z_index.unwrap_or(0) > 0
             })
         {

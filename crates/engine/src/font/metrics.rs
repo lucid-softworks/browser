@@ -19,10 +19,36 @@ impl SystemFont {
         let mut rest = text;
         while let Some(first) = rest.chars().next() {
             let face = self.font_for(first);
+            // The final fallback is an on-demand outline, without a fontdue
+            // metrics table. Use the same glyph and baseline as the painter.
+            if face.lookup_glyph_index(first) == 0 {
+                if let Some((font, id)) = super::OutlineFont::cjk(first) {
+                    let coords = Default::default();
+                    if let Some(glyph) = font.rasterize(id, px, weight, &coords) {
+                        let min = Point::new(
+                            metrics.width + glyph.left as f32,
+                            -glyph.top as f32 - glyph.height as f32,
+                        );
+                        let max =
+                            Point::new(min.x + glyph.width as f32, min.y + glyph.height as f32);
+                        ink = Some(match ink {
+                            None => Bounds::new(min, max),
+                            Some(old) => Bounds::from_points([old.min, old.max, min, max]),
+                        });
+                    }
+                    metrics.width += font.advance(id, px, weight, &coords);
+                    rest = &rest[first.len_utf8()..];
+                    continue;
+                }
+            }
             let end = rest
                 .char_indices()
                 .skip(1)
-                .find(|(_, ch)| !std::ptr::eq(face, self.font_for(*ch)))
+                .find(|(_, ch)| {
+                    !std::ptr::eq(face, self.font_for(*ch))
+                        || (face.lookup_glyph_index(*ch) == 0
+                            && super::OutlineFont::cjk(*ch).is_some())
+                })
                 .map_or(rest.len(), |(i, _)| i);
             let (run, next) = rest.split_at(end);
             rest = next;

@@ -270,6 +270,14 @@ impl Face {
             variable: outline.filter(|font| font.has_weight_axis()),
         })
     }
+    fn scaled_outline(&self, ch: char) -> Option<(&OutlineFont, u16)> {
+        let id = self.lookup_glyph_index(ch);
+        if id == 0 {
+            return OutlineFont::cjk(ch);
+        }
+        Some((self.variable.as_deref()?, id))
+    }
+
     fn lookup_glyph_index(&self, ch: char) -> u16 {
         self.base.lookup_glyph_index(ch)
     }
@@ -545,8 +553,8 @@ impl GlyphRasterizer for SystemFont {
     fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap> {
         let face = self.font_for(ch);
         // Variable CFF2 collections can have valid cmap entries but no static outlines.
-        if let Some(font) = &face.variable {
-            return font.rasterize(face.lookup_glyph_index(ch), px, 400., &Default::default());
+        if let Some((font, id)) = face.scaled_outline(ch) {
+            return font.rasterize(id, px, 400., &Default::default());
         }
         let (m, coverage) = face.base.rasterize(ch, px);
         if m.width == 0 || m.height == 0 {
@@ -566,8 +574,8 @@ impl GlyphRasterizer for SystemFont {
 
     fn advance(&self, ch: char, px: f32) -> f32 {
         let face = self.font_for(ch);
-        if let Some(font) = &face.variable {
-            return font.advance(face.lookup_glyph_index(ch), px, 400., &Default::default());
+        if let Some((font, id)) = face.scaled_outline(ch) {
+            return font.advance(id, px, 400., &Default::default());
         }
         face.base.metrics(ch, px).advance_width
     }
@@ -595,7 +603,7 @@ impl RunFont<'_> {
 
     fn variable_glyph(&self, ch: char) -> Option<(&OutlineFont, u16)> {
         let face = self.web?.font_for(ch);
-        Some((face.variable.as_ref()?, face.lookup_glyph_index(ch)))
+        face.scaled_outline(ch)
     }
 }
 
@@ -816,4 +824,20 @@ fn web_font_reuse_requires_identical_bytes_and_recent_use() {
     cache.begin_navigation();
     cache.begin_navigation();
     assert!(cache.entries.is_empty());
+}
+
+#[test]
+fn bundled_cjk_covers_localized_navigation_without_system_fonts() {
+    let mut previous = None;
+    for ch in "日本語ホームページ简体中文首页한국어".chars() {
+        let (font, id) = OutlineFont::cjk(ch).unwrap();
+        let coords = Default::default();
+        let glyph = font.rasterize(id, 20., 400., &coords).unwrap();
+        assert!(glyph.coverage.iter().any(|&a| a > 0));
+        assert_ne!(previous.as_ref(), Some(&glyph.coverage));
+        assert_eq!(font.advance(id, 20., 400., &coords), glyph.advance);
+        previous = Some(glyph.coverage);
+    }
+    assert!(OutlineFont::cjk('A').is_none());
+    assert!(OutlineFont::cjk('🌈').is_none());
 }
