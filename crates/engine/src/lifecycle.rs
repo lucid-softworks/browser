@@ -1,5 +1,67 @@
 use crate::*;
 
+// Avoid blocking navigation on fallback URLs for faces referenced exclusively
+// by absent classes. Recheck after scripts mutate the document. Unknown
+// selectors, inline uses and faces with no CSS references stay eager.
+fn unused_class_font(styles: &[css::Stylesheet], doc: &dom::Document, family: &str) -> bool {
+    let mut classes = Vec::new();
+    for rule in styles.iter().flat_map(|sheet| &sheet.rules) {
+        if !rule.declarations.iter().any(|(name, value)| {
+            (matches!(name.as_str(), "font" | "font-family") || name.starts_with("--"))
+                && value.to_ascii_lowercase().contains(family)
+        }) {
+            continue;
+        }
+        for selector in &rule.selectors {
+            let Some(rest) = selector.strip_prefix('.') else {
+                return false;
+            };
+            let class = rest.split_once(':').map_or(rest, |(name, _)| name);
+            if class.is_empty()
+                || !class
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return false;
+            }
+            classes.push(class);
+        }
+    }
+    !classes.is_empty()
+        && !(0..doc.len()).any(|i| {
+            let dom::NodeData::Element(el) = &doc.get(dom::NodeId(i)).data else {
+                return false;
+            };
+            el.classes()
+                .any(|name| classes.iter().any(|class| class.eq_ignore_ascii_case(name)))
+                || ["style", "face"].iter().any(|attr| {
+                    el.attrs
+                        .get(*attr)
+                        .is_some_and(|v| v.to_ascii_lowercase().contains(family))
+                })
+        })
+}
+
+#[test]
+fn class_font_checks_pseudo_elements_and_inline_overrides() {
+    let sheets = [css::parse(
+        ".icon{font:14px Icons}.alert:before{font-family:Icons}",
+    )];
+    assert!(unused_class_font(&sheets, &html::parse("<p>text"), "icons"));
+    for markup in [
+        "<i class=icon>",
+        "<p class='other alert'>",
+        "<p style='font-family:Icons'>",
+    ] {
+        assert!(!unused_class_font(&sheets, &html::parse(markup), "icons"));
+    }
+    assert!(!unused_class_font(
+        &[css::parse("body{font-family:Icons}")],
+        &html::parse("<p>"),
+        "icons"
+    ));
+}
+
 /// CSS Overflow §3.3 propagates body overflow to the viewport only when
 /// both axes on the HTML root are visible. A viewport clip acts as hidden.
 fn viewport_scroll_hidden(
@@ -860,6 +922,7 @@ impl Engine {
         // The current text API requests upright faces. Try those before
         // slanted fallbacks, irrespective of stylesheet declaration order.
         rules.sort_by_key(|rule| rule.slanted);
+        let mut unused = HashMap::new();
         for ff in rules {
             let weight = ff.weight.unwrap_or((400, 400));
             let key = ff.family.to_ascii_lowercase();
@@ -876,6 +939,12 @@ impl Engine {
                             .next()
                             .is_some()
                     }))
+            {
+                continue;
+            }
+            if *unused
+                .entry(key.clone())
+                .or_insert_with(|| unused_class_font(styles, doc, &key))
             {
                 continue;
             }

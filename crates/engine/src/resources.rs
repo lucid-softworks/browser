@@ -837,12 +837,19 @@ impl NavigationCss {
                     }
                 }
             };
-            let text: std::sync::Arc<str> = String::from_utf8_lossy(&body).as_ref().into();
+            let text = decode_stylesheet(&body);
             self.bodies.insert(url.to_owned(), text.clone());
             text
         };
         self.process_css_text(&text, url, sheets, console, visits);
     }
+}
+
+// Consume the UTF-8 signature only at the byte boundary. In inline CSS,
+// U+FEFF is part of the source and can be a valid identifier character.
+fn decode_stylesheet(bytes: &[u8]) -> std::sync::Arc<str> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    String::from_utf8_lossy(bytes).as_ref().into()
 }
 
 /// Collect ONLY inline `<style>` stylesheets, parsed directly — NO `<link>`/`@import` network
@@ -1953,6 +1960,13 @@ mod image_budget_tests {
 #[cfg(test)]
 mod sheet_parser_tests {
     use super::*;
+
+    #[test]
+    fn leading_utf8_signature_does_not_hide_stylesheet_imports() {
+        let text = decode_stylesheet(b"\xef\xbb\xbf@import url(//example.test/font.css);.book{}");
+        assert_eq!(css::extract_imports(&text), ["//example.test/font.css"]);
+        assert_eq!(&*decode_stylesheet("a\u{feff}{}".as_bytes()), "a\u{feff}{}");
+    }
 
     #[test]
     fn large_sheets_preserve_import_order_media_and_base_on_refresh() {

@@ -1655,7 +1655,7 @@ fn request_streaming_inner(
                         });
                     }
                 }
-                if redirects == 0 && next.href() == format!("{url}/") {
+                if redirects == 0 && revisit::canonical_redirect(url, &next.href()) {
                     redirect_expiry = revisit::expiry(&resp);
                 }
                 for sc in resp.all("set-cookie") {
