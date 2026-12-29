@@ -788,13 +788,34 @@ pub(crate) fn apply_flex_shorthand(style: &mut ComputedStyle, val: &str) {
 }
 
 /// Parse a `gap` value: 1 value → both row & column; 2 values → row column.
-pub(crate) fn parse_gap(val: &str) -> Option<(f32, f32)> {
-    let parts: Vec<f32> = val.split_whitespace().filter_map(parse_length).collect();
-    match parts.len() {
-        1 => Some((parts[0], parts[0])),
-        n if n >= 2 => Some((parts[0], parts[1])),
+pub(crate) fn parse_gap(val: &str, font_size: f32) -> Option<(f32, f32)> {
+    let parts = tokenize_paren_aware(val);
+    let length = |v: &str| parse_length_fs(v, font_size).filter(|n| *n >= 0.);
+    match parts.as_slice() {
+        [one] => {
+            let n = length(one)?;
+            Some((n, n))
+        }
+        [row, column] => Some((length(row)?, length(column)?)),
         _ => None,
     }
+}
+
+fn individual_translate(value: &str, font_size: f32) -> Option<[f32; 4]> {
+    let parts = tokenize_paren_aware(value);
+    let axis = |v: &str| match math::parse(v, math::Metrics::current(font_size))? {
+        math::Quantity::Scalar(0.) => Some((0., 0.)),
+        math::Quantity::Length(px, pct) if px.is_finite() && pct.is_finite() => {
+            Some((px as f32, pct as f32 / 100.))
+        }
+        _ => None,
+    };
+    let (x, y) = match parts.as_slice() {
+        [x] => (axis(x)?, (0., 0.)),
+        [x, y] => (axis(x)?, axis(y)?),
+        _ => return None,
+    };
+    Some([x.0, y.0, x.1, y.1])
 }
 
 /// Hard cap on the number of expanded grid tracks. A single `repeat()` is already bounded, but a
@@ -2302,6 +2323,13 @@ pub(crate) fn apply_declaration(
                 style.box_shadows = shadows;
             }
         }
+        "translate" => {
+            if val.eq_ignore_ascii_case("none") {
+                style.translate = None;
+            } else if let Some(offset) = individual_translate(val, style.font_size) {
+                style.translate = Some(offset);
+            }
+        }
         "transform" => {
             let v = val.trim();
             style.extra_properties.remove(prop);
@@ -2952,7 +2980,7 @@ pub(crate) fn apply_declaration(
         // The `grid-*-gap` spellings are the original Grid-only names, kept as aliases of the
         // unprefixed properties. Plenty of existing content (and test) still uses them.
         "gap" | "grid-gap" => {
-            if let Some((r, c)) = parse_gap(val) {
+            if let Some((r, c)) = parse_gap(val, style.font_size) {
                 style.row_gap = r;
                 style.column_gap = c;
             }

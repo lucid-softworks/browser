@@ -148,6 +148,7 @@ impl Default for ComputedStyle {
             box_shadows: Vec::new(),
             transform: None,
             transform_percent: [0.; 4],
+            translate: None,
             transform_origin: (0.5, 0.5),
             mask_image: None,
             mask_gradient: None,
@@ -193,6 +194,28 @@ fn size_value(length: Option<f32>, fraction: Option<f32>, offset: f32) -> String
         format!("{}%", num(p * 100.))
     } else {
         "auto".into()
+    }
+}
+
+fn serialize_translate([x, y, u, v]: [f32; 4]) -> String {
+    let axis = |length: f32, fraction: f32| {
+        if fraction == 0. {
+            px(length)
+        } else if length == 0. {
+            format!("{}%", num(fraction * 100.))
+        } else {
+            format!(
+                "calc({}% {} {})",
+                num(fraction * 100.),
+                if length < 0. { "-" } else { "+" },
+                px(length.abs())
+            )
+        }
+    };
+    if y == 0. && v == 0. {
+        axis(x, u)
+    } else {
+        format!("{} {}", axis(x, u), axis(y, v))
     }
 }
 
@@ -593,6 +616,7 @@ impl ComputedStyle {
                 if self.font_variant_emoji_emoji { "emoji" } else { "text" }.to_string()
             }
             "column-count" => self.column_count.map_or_else(|| "auto".into(), |n| n.to_string()),
+            "translate" => self.translate.map_or_else(|| "none".into(), serialize_translate),
             "transform" => self.transform.map_or_else(String::new, |m| format!("matrix({})", m.map(num).join(", "))),
             "opacity" => num(self.opacity),
             "border-radius" => self

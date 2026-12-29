@@ -34,6 +34,7 @@ use layout::svg::geometry::{flatten_ellipse, flatten_path, flatten_rect, parse_t
 use layout::svg::{attr, parse_len, parse_numbers};
 pub(crate) use layout::svg::{intrinsic_ratio, intrinsic_size};
 use paint::{Color, GlyphRasterizer};
+use std::collections::HashMap;
 
 use crate::canvas::parse_css_color_pub as parse_css_color;
 use crate::font::SystemFont;
@@ -629,10 +630,107 @@ fn viewbox_affine(el: &dom::ElementData, out_w: f32, out_h: f32) -> Affine {
     Affine::identity()
 }
 
+/// External SVG documents are inert and scoped to one page. Fetch during
+/// resource discovery, never from the rasterizer or a nested sprite.
+#[derive(Default)]
+pub(crate) struct SpriteSheets {
+    sheets: HashMap<String, Option<Document>>,
+    uses: HashMap<NodeId, String>,
+}
+
+fn sprite_url(page: &str, base: &str, path: &str) -> Option<String> {
+    let page = wurl::Url::parse(page).ok()?;
+    let base = wurl::Url::parse(base).ok()?;
+    let url = wurl::Url::parse_with_base(path, &base).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.origin() == page.origin()
+        && url.username().is_empty()
+        && url.password().is_empty())
+    .then(|| url.href())
+}
+
+fn fetch_sprite(url: &str) -> Option<Document> {
+    // Avoid following redirects across origins, including via the body cache.
+    let response = net::request_ext(
+        "GET",
+        url,
+        None,
+        &[],
+        net::RequestOpts {
+            follow_redirects: false,
+            ..Default::default()
+        },
+    )
+    .ok()?;
+    if !(200..300).contains(&response.status)
+        || !response
+            .content_type
+            .split(';')
+            .next()?
+            .trim()
+            .eq_ignore_ascii_case("image/svg+xml")
+    {
+        return None;
+    }
+    Some(html::parse(std::str::from_utf8(&response.body).ok()?))
+}
+
+impl SpriteSheets {
+    pub(crate) fn refresh(&mut self, doc: &Document, base: &str, page: &str) {
+        self.discover(doc, base, page);
+        self.load_pending();
+    }
+
+    pub(crate) fn discover(&mut self, doc: &Document, base: &str, page: &str) -> bool {
+        self.uses.clear();
+        let mut pending = vec![(doc.root(), false)];
+        let mut live = std::collections::HashSet::new();
+        while let Some((id, mut in_svg)) = pending.pop() {
+            let node = doc.get(id);
+            if let NodeData::Element(el) = &node.data {
+                in_svg |= el.tag.eq_ignore_ascii_case("svg");
+                pending.extend(node.children.iter().rev().map(|&child| (child, in_svg)));
+                if !in_svg || !el.tag.eq_ignore_ascii_case("use") {
+                    continue;
+                }
+                let Some((path, fragment)) = attr(el, "href")
+                    .or_else(|| attr(el, "xlink:href"))
+                    .and_then(|href| href.trim().split_once('#'))
+                else {
+                    continue;
+                };
+                if path.is_empty() || fragment.is_empty() {
+                    continue;
+                }
+                if let Some(url) = sprite_url(page, base, path) {
+                    if live.len() < crate::MAX_EXTERNAL_IMAGES || live.contains(&url) {
+                        live.insert(url.clone());
+                        self.uses.insert(id, url);
+                    }
+                }
+            } else {
+                pending.extend(node.children.iter().rev().map(|&child| (child, in_svg)));
+            }
+        }
+        self.sheets.retain(|url, _| live.contains(url));
+        self.sheets.len() != live.len()
+    }
+
+    pub(crate) fn load_pending(&mut self) {
+        for url in self.uses.values() {
+            if !self.sheets.contains_key(url) {
+                self.sheets.insert(url.clone(), fetch_sprite(url));
+            }
+        }
+    }
+}
+
 /// Share one lazy fragment index across the SVGs in a layout pass. Borrowing
 /// the document prevents retaining stale entries across DOM mutations.
 pub(crate) struct SvgIds<'a> {
     doc: &'a Document,
+    sheets: HashMap<&'a str, SvgIds<'a>>,
+    uses: Option<&'a HashMap<NodeId, String>>,
     index: std::cell::OnceCell<std::collections::HashMap<&'a str, NodeId>>,
 }
 
@@ -640,7 +738,18 @@ impl<'a> SvgIds<'a> {
     pub(crate) fn new(doc: &'a Document) -> Self {
         Self {
             doc,
+            sheets: HashMap::new(),
+            uses: None,
             index: Default::default(),
+        }
+    }
+
+    pub(crate) fn attach_sprites(&mut self, sprites: &'a SpriteSheets) {
+        self.uses = Some(&sprites.uses);
+        for (url, doc) in &sprites.sheets {
+            if let Some(doc) = doc {
+                self.sheets.insert(url, Self::new(doc));
+            }
         }
     }
 
@@ -1103,13 +1212,16 @@ fn render_element_body(
             // `<use xlink:href="#id">`: render the referenced element at this use's (x,y).
             "use" => {
                 let href = attr(el, "href").or_else(|| attr(el, "xlink:href"));
-                if let Some(id) = href.and_then(|h| h.trim().strip_prefix('#').map(str::to_string))
-                {
-                    if let Some(target) = context.ids.find(&id) {
+                let Some((path, id)) = href.and_then(|h| h.trim().split_once('#')) else {
+                    return;
+                };
+                let use_m = child_m.then(Affine::translate(
+                    num_attr(el, "x", 0.),
+                    num_attr(el, "y", 0.),
+                ));
+                if path.is_empty() {
+                    if let Some(target) = context.ids.find(id) {
                         if target != child && !context.active.contains(&target) {
-                            let ux = num_attr(el, "x", 0.0);
-                            let uy = num_attr(el, "y", 0.0);
-                            let use_m = child_m.then(Affine::translate(ux, uy));
                             context.active.push(target);
                             render_element(
                                 doc,
@@ -1123,6 +1235,57 @@ fn render_element_body(
                             context.active.pop();
                         }
                     }
+                } else if let Some(ids) = context
+                    .ids
+                    .uses
+                    .and_then(|uses| uses.get(&child))
+                    .and_then(|url| context.ids.sheets.get(url.as_str()))
+                {
+                    let Some(target) = ids.find(id) else {
+                        return;
+                    };
+                    // Node IDs and author styles belong to the referenced document.
+                    let mut nested = RenderContext {
+                        ids,
+                        font: context.font,
+                        styles: None,
+                        viewport: context.viewport,
+                        active: vec![target],
+                        clipping: context.clipping,
+                        pattern_pixels: context.pattern_pixels,
+                    };
+                    if let NodeData::Element(symbol) = &ids.doc.get(target).data {
+                        if symbol.tag.eq_ignore_ascii_case("symbol") {
+                            let w = num_attr(el, "width", context.viewport.0);
+                            let h = num_attr(el, "height", context.viewport.1);
+                            if w <= 0. || h <= 0. {
+                                return;
+                            }
+                            let transform = viewbox_affine(symbol, w, h);
+                            nested.viewport = (w / transform.a, h / transform.d);
+                            let state = apply_paint(symbol, None, child_state);
+                            render_children(
+                                ids.doc,
+                                target,
+                                use_m.then(transform),
+                                &state,
+                                surf,
+                                &mut nested,
+                                depth + 1,
+                            );
+                        } else {
+                            render_element(
+                                ids.doc,
+                                target,
+                                use_m,
+                                &child_state,
+                                surf,
+                                &mut nested,
+                                depth + 1,
+                            );
+                        }
+                    }
+                    context.pattern_pixels = nested.pattern_pixels;
                 }
             }
             "rect" => {
@@ -1876,6 +2039,42 @@ mod tests {
         let doc = html::parse(html);
         let id = svg_id(&doc);
         rasterize_svg(&doc, id, w, h, None, None)
+    }
+
+    #[test]
+    fn external_symbol_scopes_ids_and_inherits_use_paint() {
+        let page = "https://example.org/page";
+        let doc = html::parse(
+            r##"<svg><defs><rect id="mark" fill="red" width="8" height="8"/></defs>
+            <use href="icons.svg#mark" x="2" width="8" height="8" fill="blue"/>
+            <use xlink:href="icons.svg#mark" x="10" width="8" height="8" fill="red"/>
+            <use href="https://other.example/icons.svg#mark"/></svg>"##,
+        );
+        let mut sprites = SpriteSheets::default();
+        assert!(sprites.discover(&doc, page, page));
+        assert_eq!(sprites.uses.len(), 2);
+        let sprite = html::parse(
+            r##"<svg><defs><symbol id="mark" viewBox="0 0 4 4"><use href="#shape"/></symbol><rect id="shape" width="4" height="4"/></defs></svg>"##,
+        );
+        sprites
+            .sheets
+            .insert("https://example.org/icons.svg".into(), Some(sprite));
+        assert!(!sprites.discover(&doc, page, page));
+        let mut ids = SvgIds::new(&doc);
+        ids.attach_sprites(&sprites);
+        let image = rasterize_with_ids(
+            &ids,
+            svg_id(&doc),
+            RasterRegion::full(20, 8),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(px(&image, 1, 6).3, 0);
+        assert_eq!(px(&image, 9, 6), (0, 0, 255, 255));
+        assert_eq!(px(&image, 16, 6), (255, 0, 0, 255));
+        assert!(sprite_url(page, "https://other.example/", "icons.svg").is_none());
+        assert!(sprite_url(page, page, "file:///icons.svg").is_none());
     }
 
     #[test]

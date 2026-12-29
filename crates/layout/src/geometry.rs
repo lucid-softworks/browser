@@ -186,6 +186,7 @@ fn order_subtree(
                 || ((s.position != Position::Static || item_parent) && s.z_index.is_some())
                 || s.opacity < 1.0
                 || s.transform.is_some()
+                || s.translate.is_some()
                 || s.mask_image.is_some()
         });
         // A static scrollport between an absolute box and its containing

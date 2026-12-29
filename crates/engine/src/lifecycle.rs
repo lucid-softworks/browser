@@ -723,6 +723,14 @@ impl Engine {
                                 &mut sources,
                                 &mut images,
                             );
+                            if sources.sprites.discover(&final_doc, &base, &meta.final_url) {
+                                let observer = net::NetworkObserver::current();
+                                let sprites = &mut sources.sprites;
+                                scope.spawn(move || {
+                                    let _guard = observer.enter();
+                                    sprites.load_pending();
+                                });
+                            }
                             if !batch.is_empty() {
                                 let observer = net::NetworkObserver::current();
                                 let (base, log, bitmaps) = (&base, &mut image_log, &mut images);
@@ -833,6 +841,7 @@ impl Engine {
                 // without fetching unchanged sources a second time.
                 if let Some(d) = &doc {
                     refresh_images(d, &base, &mut console, &mut sources, &mut images);
+                    sources.sprites.refresh(d, &base, &meta.final_url);
                 }
 
                 // Pick up any @font-face declared in runtime-injected stylesheets (most are already
@@ -1171,6 +1180,7 @@ impl Engine {
                 }
             }
             refresh_images(doc, &base, console, sources, images);
+            sources.sprites.refresh(doc, &base, url);
             self.videos
                 .sync(doc, &base, self.open_audio, self.background_media);
         }
@@ -1354,14 +1364,23 @@ impl Engine {
     /// and hidden icons need no independent rasterization.
     pub(crate) fn update_svg_bitmaps(&mut self) {
         self.svg_bitmaps.clear();
-        let (LoadState::Loaded { doc: Some(doc), .. }, Some(cache)) =
-            (&self.state, &self.layout_cache)
+        let (
+            LoadState::Loaded {
+                doc: Some(doc),
+                image_sources,
+                ..
+            },
+            Some(cache),
+        ) = (&self.state, &self.layout_cache)
         else {
             return;
         };
         let mut rects = HashMap::new();
         collect_content_rects(&cache.root, &mut rects);
-        let ids = svg::SvgIds::new(doc);
+        let mut ids = svg::SvgIds::new(doc);
+        if let Some(sources) = image_sources {
+            ids.attach_sprites(&sources.sprites);
+        }
         for (node, r) in rects {
             let id = dom::NodeId(node);
             let dom::NodeData::Element(el) = &doc.get(id).data else {

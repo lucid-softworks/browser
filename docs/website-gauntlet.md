@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 19 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 981 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 20 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 980 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -110,7 +110,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 41 | [savannah.gnu.org](https://savannah.gnu.org) | 🟡 Partial |  |  | [bb8eb862](https://github.com/lucid-softworks/browser/commit/bb8eb862449706d5e4031164cdc24800571a9cdc) · The earlier sweep reached the FAQ and restored Home with Back. This run received unstyled Savannah HTML in Untitled and unrelated content in Chromium 146. Hosting requirements and FAQ requests failed. Verified the stalled resource retry fix locally. No valid timing pairs. |
 | 42 | [cpan.org](https://cpan.org) | 🟡 Partial | 🟠 127.7 / 36.0 | 🟢 18.2 / 32.0 | [dcac4eac](https://github.com/lucid-softworks/browser/commit/dcac4eac4062158dfbc738fbdf43d1f8580dde07) · Verified Home, Modules, Ports, Perl Source, FAQ, Mirrors, installation instructions, Back and 600 px layout. Untitled opened JSON search results and documentation. MetaCPAN challenged Chromium 146. Untitled won 4/5 repeat first renders and [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1554). |
 | 43 | [pypi.org](https://pypi.org) | 🟡 Partial | 🟠 157.7 / 45.0 | 🟢 25.1 / 48.0 | [0401bcdb](https://github.com/lucid-softworks/browser/commit/0401bcdb865bc1872778fe22f9a211714f02ba88) · Verified language and 600 px menus, Browse projects, Back, requests search, package details, history and files in Untitled. Chromium 146 challenged browsing and search. [Layout differences](https://github.com/lucid-softworks/browser/issues/1557) remain. Untitled won 5/5 repeat first renders and [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1556). |
-| 44 | [rubygems.org](https://rubygems.org) | 🟡 Partial |  |  | Explore opened. **Sweep** · Both reached the same URL via “Explore”. Back restored the original URL in Browser. |
+| 44 | [rubygems.org](https://rubygems.org) | ✅ 100% passing | 🟠 123.7 / 28.3 | 🟢 24.6 / 32.0 | [0a44556d](https://github.com/lucid-softworks/browser/commit/0a44556d0335a70c73b09f642d972b3c28d87663) · Verified Explore, Back, Rails autocomplete, search submission, gem details, versions, installation instructions, Stats, dark mode and the 600 px menu. [Cosmetic differences](https://github.com/lucid-softworks/browser/issues/1560) remain. Untitled won 5/5 repeat first renders and [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1559) against Chromium 146. |
 | 45 | [crates.io](https://crates.io) | 🟡 Partial |  |  | The registry homepage loaded. **Sweep** · Links 89 / 89. |
 | 46 | [pkg.go.dev](https://pkg.go.dev) | 🟡 Partial |  |  | Search Help opened. **Sweep** · Both reached the same URL via ““Unmarshal””. Back restored the original URL in Browser. |
 | 47 | [docs.python.org](https://docs.python.org) | 🟡 Partial |  |  | The Python tutorial opened. **Sweep** · Browser navigated via “index”. Back restored the original URL in Browser. |
