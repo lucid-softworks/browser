@@ -935,6 +935,56 @@ fn paint_background_layer(
         style::BgRepeat::RepeatY => (false, true),
         style::BgRepeat::NoRepeat => (false, false),
     };
+    // A large, non-repeating SVG need not be stretched from its thumbnail.
+    // Render the visible intersection in strips so temporary surfaces
+    // never require more pixels than the bounded image sample.
+    if let Some(vector) = source.vector.as_ref().filter(|_| {
+        !rep_x
+            && !rep_y
+            && (tw > src.w as f32 || th > src.h as f32)
+            && tw.is_finite()
+            && th.is_finite()
+    }) {
+        let x = off_x.ceil().max(0.) as u32;
+        let y = off_y.ceil().max(0.) as u32;
+        let w = box_w.min((off_x + tw).ceil() as u32).saturating_sub(x);
+        let h = box_h.min((off_y + th).ceil() as u32).saturating_sub(y);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let strip_w = w.min(svg::MAX_DIM);
+        let strip_h = (resources::SVG_SAMPLE_EDGE.pow(2) / strip_w).min(svg::MAX_DIM);
+        for dy in (0..h).step_by(strip_h as usize) {
+            for dx in (0..w).step_by(strip_w as usize) {
+                let left = x + dx;
+                let top = y + dy;
+                let region = svg::RasterRegion {
+                    size: (strip_w.min(w - dx), strip_h.min(h - dy)),
+                    viewport: (tw, th),
+                    offset: (off_x - left as f32, off_y - top as f32),
+                };
+                let crop = svg::rasterize_region(
+                    &vector.doc,
+                    vector.root,
+                    region,
+                    vector.font.as_ref(),
+                    None,
+                );
+                for (row, pixels) in crop.rgba.chunks_exact(crop.w as usize * 4).enumerate() {
+                    let start = ((top as usize + row) * box_w as usize + left as usize) * 4;
+                    for (dst, src) in out[start..]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(pixels.as_chunks::<4>().0)
+                    {
+                        composite_pixel(dst, src, bg.lighten);
+                    }
+                }
+            }
+        }
+        return;
+    }
     for oy in 0..box_h {
         // Tile-local y for this row (wrapped when repeating; skipped when outside a non-repeated tile).
         let mut ty = oy as f32 - off_y;
@@ -1336,6 +1386,44 @@ mod background_tests {
         let pixel = |y: usize| &painted.rgba[4 * (1248 * y + 624)..][..4];
         assert_eq!(pixel(40), [255, 0, 0, 255]);
         assert_eq!(pixel(780), [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn centered_wide_svg_background_preserves_single_pixel_detail() {
+        let svg = br#"<svg viewBox="0 0 6000 300"><rect x="3000" width="1" height="100%" fill="red"/></svg>"#;
+        let source = decode_image_source(svg, "image/svg+xml", "").unwrap();
+        let bg = BgImage {
+            lighten: false,
+            url: String::new(),
+            size: BgSize::Exact(BgLen::Px(6000.), BgLen::Px(300.)),
+            repeat: BgRepeat::NoRepeat,
+            position: (BgLen::Pct(0.5), BgLen::Px(4.)),
+        };
+        let painted = compose_background(&source, 100, 320, layout::Edges::default(), &bg);
+        let alpha = |x: usize, y: usize| painted.rgba[(y * 100 + x) * 4 + 3];
+        assert_eq!([alpha(49, 4), alpha(50, 4), alpha(51, 4)], [0, 255, 0]);
+        assert_eq!([alpha(50, 3), alpha(50, 303), alpha(50, 304)], [0, 255, 0]);
+    }
+
+    #[test]
+    fn svg_background_strips_use_the_same_viewport() {
+        let svg = br#"<svg viewBox="0 0 5000 300"><rect x="4095" width="2" height="100%" fill="red"/></svg>"#;
+        let source = decode_image_source(svg, "image/svg+xml", "").unwrap();
+        let bg = BgImage {
+            lighten: false,
+            url: String::new(),
+            size: BgSize::Exact(BgLen::Px(5000.), BgLen::Px(300.)),
+            repeat: BgRepeat::NoRepeat,
+            position: (BgLen::Px(0.), BgLen::Px(0.)),
+        };
+        let painted = compose_background(&source, 5000, 300, layout::Edges::default(), &bg);
+        for y in [0, 255, 256, 299] {
+            let alpha = |x: usize| painted.rgba[(y * 5000 + x) * 4 + 3];
+            assert_eq!(
+                [alpha(4094), alpha(4095), alpha(4096), alpha(4097)],
+                [0, 255, 255, 0]
+            );
+        }
     }
 
     #[test]

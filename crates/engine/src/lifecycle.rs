@@ -1383,8 +1383,7 @@ impl Engine {
             let bmp = svg::rasterize_with_ids(
                 &ids,
                 id,
-                pixels(w),
-                pixels(h),
+                svg::RasterRegion::full(pixels(w), pixels(h)),
                 self.font.as_ref(),
                 Some(&cache.styles),
                 false,
