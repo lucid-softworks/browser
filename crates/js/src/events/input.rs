@@ -51,6 +51,9 @@ fn synthetic(ctx: &mut Ctx, args: &[Value], bubbles: bool) -> Js {
             }
         }
     }
+    if bubbles && kind == "click" {
+        crate::environment::elements::dismiss_outside_popovers(ctx, &node)?;
+    }
     let class = match kind {
         "keydown" | "keypress" | "keyup" => "KeyboardEvent",
         "beforeinput" | "input" if flag(ctx, props, "inputType")? => "InputEvent",

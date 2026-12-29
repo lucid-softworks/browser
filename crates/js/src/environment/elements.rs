@@ -79,6 +79,55 @@ fn style_map(ctx: &mut Ctx, el: &Value) -> Js {
     )?;
     Ok(map)
 }
+/// The desktop host delivers a completed pointer gesture as a click. Close
+/// auto and hint panels above its nearest open panel or popover invoker.
+/// Script-dispatched clicks do not go through this host input path.
+pub(crate) fn dismiss_outside_popovers(ctx: &mut Ctx, target: &Value) -> Js<()> {
+    use creation::document::wrap;
+    let state = host_state(ctx);
+    let open = state.doc.borrow().open_popovers.clone();
+    if open.is_empty() {
+        return Ok(());
+    }
+    let raw = ctx.member_get(target, "__node")?;
+    let mut current = wrappers::node_id(ctx, &raw);
+    let mut keep = 0;
+    while let Some(id) = current {
+        if let Some(index) = open.get_index_of(&id) {
+            keep = keep.max(index + 1);
+        }
+        let invoker = matches!(&state.doc.borrow().get(id).data,
+            dom::NodeData::Element(el) if matches!(el.tag.as_str(), "button" | "input"));
+        if invoker {
+            let button = wrap(ctx, id)?;
+            let panel = ctx.member_get(&button, "popoverTargetElement")?;
+            if panel.as_obj().is_some() {
+                if let Ok(node) = aria::receiver(ctx, &panel) {
+                    if let Some(index) = open.get_index_of(&node) {
+                        keep = keep.max(index + 1);
+                    }
+                }
+            }
+        }
+        current = state.doc.borrow().get(id).parent;
+    }
+    // Toggle handlers can remove other panels. Recheck each before closing it.
+    for &id in open.iter().skip(keep).rev() {
+        let dismiss = {
+            let doc = state.doc.borrow();
+            doc.open_popovers.contains(&id)
+                && matches!(&doc.get(id).data,
+                dom::NodeData::Element(el) if el.attrs.get("popover").is_some_and(|v|
+                    v.is_empty() || v.eq_ignore_ascii_case("auto") || v.eq_ignore_ascii_case("hint")))
+        };
+        if dismiss {
+            let panel = wrap(ctx, id)?;
+            popover(ctx, &panel, "hidePopover", &Undefined, &Null)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn popover(ctx: &mut Ctx, el: &Value, op: &str, v: &Value, source: &Value) -> Js {
     if !has(ctx, el, "popover") {
         return Err(exception(
