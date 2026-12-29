@@ -602,12 +602,13 @@ struct SheetVisits {
 }
 
 // Keep import discovery, fetch limits, and diagnostics on the navigation
-// thread. Only the independent, CPU-bound body parses run in parallel.
+// thread. Independent downloads and body parses may finish out of order.
 const PARALLEL_SHEET_BYTES: usize = 32 * 1024;
 type ParseJob = Box<dyn FnOnce() + Send>;
 
 struct SheetParsers<'scope, 'env> {
     scope: &'scope std::thread::Scope<'scope, 'env>,
+    downloads: HashMap<String, std::thread::ScopedJoinHandle<'scope, Result<Vec<u8>, String>>>,
     limit: usize,
     workers: Vec<std::sync::mpsc::SyncSender<ParseJob>>,
     sheets: Vec<css::Stylesheet>,
@@ -618,10 +619,46 @@ impl<'scope, 'env> SheetParsers<'scope, 'env> {
     fn new(scope: &'scope std::thread::Scope<'scope, 'env>) -> Self {
         Self {
             scope,
+            downloads: HashMap::new(),
             limit: std::thread::available_parallelism().map_or(0, |n| (n.get() - 1).min(3)),
             workers: vec![],
             sheets: vec![],
             pending: vec![],
+        }
+    }
+
+    // The caller fetches the first sheet. Start up to five siblings while
+    // it waits, reserving one visit per outstanding URL against the import cap.
+    fn start_siblings<'a>(
+        &mut self,
+        urls: impl Iterator<Item = &'a str>,
+        css: &NavigationCss,
+        visits: &SheetVisits,
+    ) {
+        if css.cache_only {
+            return;
+        }
+        for url in urls.skip(1) {
+            if self.downloads.len() >= 5
+                || visits.seen.len() + self.downloads.len() + 1 >= MAX_EXTERNAL_STYLESHEETS
+            {
+                break;
+            }
+            if !(url.starts_with("https://") || url.starts_with("http://"))
+                || css.bodies.contains_key(url)
+                || self.downloads.contains_key(url)
+                || visits.seen.iter().any(|(seen, _, _)| seen == url)
+            {
+                continue;
+            }
+            let observer = net::NetworkObserver::current();
+            let target = url.to_owned();
+            if let Ok(job) = std::thread::Builder::new().spawn_scoped(self.scope, move || {
+                let _guard = observer.enter();
+                net::fetch(&target).map(|response| response.body)
+            }) {
+                self.downloads.insert(url.to_owned(), job);
+            }
         }
     }
 
@@ -771,6 +808,14 @@ impl NavigationCss {
         let mut visits = SheetVisits::default();
         let sheets = std::thread::scope(|scope| {
             let mut sheets = SheetParsers::new(scope);
+            sheets.start_siblings(
+                sources.iter().filter_map(|source| match source {
+                    StyleSource::External(url, ..) => Some(url.as_str()),
+                    _ => None,
+                }),
+                self,
+                &visits,
+            );
             for source in &sources {
                 let first = sheets.sheets.len();
                 match source {
@@ -812,10 +857,19 @@ impl NavigationCss {
         console: &mut Vec<String>,
         visits: &mut SheetVisits,
     ) {
-        for spec in css::extract_imports(text) {
-            match resolve_url(base_url, &spec) {
-                Some(abs) => self.fetch_css(&abs, sheets, console, visits),
-                None => console.push(format!("[skipped @import (unresolvable): {spec}]")),
+        let imports: Vec<_> = css::extract_imports(text)
+            .into_iter()
+            .map(|spec| resolve_url(base_url, &spec).ok_or(spec))
+            .collect();
+        sheets.start_siblings(
+            imports.iter().filter_map(|r| r.as_deref().ok()),
+            self,
+            visits,
+        );
+        for import in imports {
+            match import {
+                Ok(abs) => self.fetch_css(&abs, sheets, console, visits),
+                Err(spec) => console.push(format!("[skipped @import (unresolvable): {spec}]")),
             }
         }
         // Always fetch through the current navigation and walk imports.
@@ -840,18 +894,18 @@ impl NavigationCss {
         console: &mut Vec<String>,
         visits: &mut SheetVisits,
     ) {
-        if !visits
-            .seen
-            .insert((url.to_string(), visits.media.clone(), visits.shadow_root))
-        {
-            return; // already fetched (dedup / cycle guard)
+        let key = (url.to_string(), visits.media.clone(), visits.shadow_root);
+        if visits.seen.contains(&key) {
+            return;
         }
-        if visits.seen.len() > MAX_EXTERNAL_STYLESHEETS {
+        let download = sheets.downloads.remove(url);
+        if visits.seen.len() + sheets.downloads.len() >= MAX_EXTERNAL_STYLESHEETS {
             console.push(format!(
                 "[skipped stylesheet (limit {MAX_EXTERNAL_STYLESHEETS} reached): {url}]"
             ));
             return;
         }
+        visits.seen.insert(key);
         let text = if let Some(text) = self.bodies.get(url) {
             std::sync::Arc::clone(text)
         } else {
@@ -862,8 +916,12 @@ impl NavigationCss {
                 };
                 body
             } else {
-                match net::fetch(url) {
-                    Ok(resp) => resp.body,
+                let result = match download {
+                    Some(job) => job.join().expect("stylesheet download stopped"),
+                    None => net::fetch(url).map(|resp| resp.body),
+                };
+                match result {
+                    Ok(body) => body,
                     Err(e) => {
                         console.push(format!("[failed to load stylesheet: {url} — {e}]"));
                         return;
@@ -2040,6 +2098,47 @@ mod sheet_parser_tests {
         let text = decode_stylesheet(b"\xef\xbb\xbf@import url(//example.test/font.css);.book{}");
         assert_eq!(css::extract_imports(&text), ["//example.test/font.css"]);
         assert_eq!(&*decode_stylesheet("a\u{feff}{}".as_bytes()), "a\u{feff}{}");
+    }
+
+    #[test]
+    fn concurrent_sheets_keep_import_order_and_share_the_linked_body() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            // Neither request can finish until both have reached the server.
+            let mut requests = HashMap::new();
+            for stream in listener.incoming().take(2).map(Result::unwrap) {
+                let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+                let request = lines.next().unwrap();
+                lines.take_while(|line| !line.is_empty()).for_each(drop);
+                let path = request.split_whitespace().nth(1).unwrap();
+                requests.insert(path.to_owned(), stream);
+            }
+            drop(listener);
+            for (path, body) in [
+                ("/b.css", ".b{color:blue}"),
+                ("/a.css", "@import 'b.css';.a{color:red}"),
+            ] {
+                let mut stream = requests.remove(path).unwrap();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        let mut css = NavigationCss::default();
+        let (sheets, notes) = css.collect(
+            vec![
+                StyleSource::External(format!("{base}a.css"), None, None),
+                StyleSource::External(format!("{base}b.css"), Some("print".into()), None),
+            ],
+            &base,
+        );
+        server.join().unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        let order: Vec<_> = sheets
+            .iter()
+            .map(|s| (s.rules[0].selectors[0].as_str(), s.owner_media.as_deref()))
+            .collect();
+        assert_eq!(order, [(".b", None), (".a", None), (".b", Some("print"))]);
     }
 
     #[test]

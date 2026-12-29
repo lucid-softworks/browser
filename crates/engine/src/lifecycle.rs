@@ -499,6 +499,16 @@ impl Engine {
             images: HashMap::new(),
             image_sources: None,
         };
+        if !self.paint_text_preview(paint) {
+            return None;
+        }
+        let LoadState::Loaded { styles, .. } = &mut self.state else {
+            return None;
+        };
+        Some((css, std::mem::take(styles)))
+    }
+
+    fn paint_text_preview(&mut self, paint: &mut dyn FnMut(Framebuffer)) -> bool {
         self.layout_cache = None;
         self.bg_bitmaps.clear();
         self.canvas_bg = None;
@@ -506,18 +516,15 @@ impl Engine {
         let dh = (self.vp_h as f32 * self.scale).round().max(1.) as u32;
         self.ensure_layout(dw, dh, 0.);
         if !self.has_layout_content() {
-            return None;
+            return false;
         }
-        // Skip mask and SVG resource loading while the response is open.
+        // Skip mask and SVG resource loading for this text-only frame.
         self.mask_bitmaps.clear();
         if let Some(cache) = self.layout_cache.as_mut() {
             cache.bitmaps_ready = true;
         }
         paint(self.render_owned());
-        let LoadState::Loaded { styles, .. } = &mut self.state else {
-            return None;
-        };
-        Some((css, std::mem::take(styles)))
+        true
     }
 
     pub(crate) fn scroll_to_initial_fragment(&mut self) {
@@ -751,7 +758,7 @@ impl Engine {
 
                 // Bound the extra snapshot for desktop previews. Use the sheets
                 // collected for font discovery so linked CSS is ready before paint.
-                let preview = preview.filter(|_| {
+                let mut preview = preview.filter(|_| {
                     looks_html
                         && !is_image
                         && !is_xml
@@ -769,6 +776,7 @@ impl Engine {
                 } else {
                     None
                 };
+                let painted_prefix = prefix_styles.is_some();
                 let (mut navigation_css, mut early_styles) = prefix_styles.unwrap_or_default();
                 let mut images = HashMap::new();
                 let mut sources = ImageSources::new();
@@ -817,16 +825,37 @@ impl Engine {
                                 &mut early_styles,
                                 &mut console,
                             );
-                            let styles = early_styles;
-                            self.load_web_fonts(&styles, &base, &final_doc);
+                            // A cold stylesheet miss prevented the streaming frame.
+                            // Show styled text with fallback faces while web fonts load,
+                            // then measure with the actual faces before starting scripts.
+                            let fallback = !painted_prefix
+                                && early_styles.iter().any(|sheet| {
+                                    sheet.font_face_rules.iter().any(|face| {
+                                        face.src.iter().any(|src| !src.starts_with("data:"))
+                                    })
+                                });
                             self.state = LoadState::Loaded {
                                 url: meta.final_url.clone(),
                                 doc: Some(final_doc.clone()),
-                                styles,
+                                styles: early_styles,
                                 console: Vec::new(),
                                 images: HashMap::new(),
                                 image_sources: None,
                             };
+                            if fallback {
+                                if let Some(paint) = preview.as_deref_mut() {
+                                    self.paint_text_preview(paint);
+                                }
+                            }
+                            let LoadState::Loaded { styles, .. } = &mut self.state else {
+                                unreachable!()
+                            };
+                            let sheets = std::mem::take(styles);
+                            self.load_web_fonts(&sheets, &base, &final_doc);
+                            let LoadState::Loaded { styles, .. } = &mut self.state else {
+                                unreachable!()
+                            };
+                            *styles = sheets;
                             self.layout_cache = None;
                             let dw = ((self.vp_w as f32) * self.scale).round().max(1.) as u32;
                             let dh = ((self.vp_h as f32) * self.scale).round().max(1.) as u32;

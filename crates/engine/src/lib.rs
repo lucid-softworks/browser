@@ -13258,6 +13258,45 @@ mod tests {
     }
 
     #[test]
+    fn desktop_paints_styled_text_before_external_font_finishes() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (painted, wait) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for mut stream in listener.incoming().take(2).map(Result::unwrap) {
+                let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
+                let request = lines.next().unwrap();
+                lines.take_while(|line| !line.is_empty()).for_each(drop);
+                let (mime, body) = if request.starts_with("GET /font.woff ") {
+                    wait.recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                    ("font/woff", "invalid font")
+                } else {
+                    ("text/html", "<!doctype html><style>@font-face{font-family:demo;src:url('/font.woff')}body{background:red;font-family:demo}</style><body>Visible text<script>document.body.style.background='blue'</script>")
+                };
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        let mut engine = Engine::new();
+        engine.set_viewport(200, 100, 1.);
+        let mut first = true;
+        assert_eq!(
+            engine.load_page(&format!("http://{addr}/"), |frame| {
+                if first {
+                    assert_eq!(&frame.pixels[..3], &[255, 0, 0]);
+                    painted.send(()).unwrap();
+                    first = false;
+                }
+            }),
+            0
+        );
+        server.join().unwrap();
+        assert!(!first);
+        assert_eq!(&engine.render().pixels[..3], &[0, 0, 255]);
+    }
+
+    #[test]
     fn desktop_preview_uses_linked_css_and_refreshes_after_script_changes() {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
