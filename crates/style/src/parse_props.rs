@@ -473,6 +473,10 @@ pub(crate) fn parse_background_shorthand(
             _ => {}
         }
         spaced.push(c);
+        // A top-level function ends its token even in minified values like url(x)100% 0.
+        if c == ')' && depth == 0 {
+            spaced.push(' ');
+        }
     }
     if depth != 0 {
         return None;

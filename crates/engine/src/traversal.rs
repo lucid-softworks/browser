@@ -758,6 +758,48 @@ pub(crate) fn collect_bg_targets(b: &layout::LayoutBox, out: &mut Vec<Background
     }
 }
 
+// A secure page already has an HTTPS endpoint for its own origin. Upgrade
+// legacy background URLs before the network cache lookup and redirect handling.
+fn background_request_url(base: &str, url: &str) -> Option<String> {
+    let abs = resolve_url(base, url)?;
+    if let Some(rest) = abs.strip_prefix("http://") {
+        let page = wurl::Url::parse(base).ok()?;
+        if page.scheme() == "https" {
+            let secure = wurl::Url::parse(&format!("https://{rest}")).ok()?;
+            if secure.origin() == page.origin() {
+                return Some(secure.href());
+            }
+        }
+    }
+    Some(abs)
+}
+
+#[test]
+fn secure_backgrounds_upgrade_only_matching_origins() {
+    let page = "https://example.org/docs/";
+    for (url, expected) in [
+        (
+            "http://example.org//tile.png?q=1",
+            "https://example.org//tile.png?q=1",
+        ),
+        (
+            "http://example.org:8080/tile.png",
+            "http://example.org:8080/tile.png",
+        ),
+        (
+            "http://example.org.other/tile.png",
+            "http://example.org.other/tile.png",
+        ),
+        ("tile.png", "https://example.org/docs/tile.png"),
+    ] {
+        assert_eq!(background_request_url(page, url).as_deref(), Some(expected));
+    }
+    assert_eq!(
+        background_request_url("http://example.org/", "tile.png").as_deref(),
+        Some("http://example.org/tile.png")
+    );
+}
+
 /// Fetch + decode a `background-image` source `url` (resolved against `base`) into a decoded RGBA
 /// image at natural size. Handles `data:` URLs and http(s); SVG is rasterized at its intrinsic size
 /// with its unrounded intrinsic ratio retained for sizing. Returns `None` on fetch/decode failure.
@@ -771,7 +813,7 @@ pub(crate) fn load_bg_source(
         let bytes = decode_data_url(url)?;
         return decode_image_source_with_font(&bytes, "", url, font);
     }
-    let abs = resolve_url(base, url)?;
+    let abs = background_request_url(base, url)?;
     let resp = net::fetch(&abs).ok()?;
     decode_image_source_with_font(&resp.body, &resp.content_type, &abs, font)
 }

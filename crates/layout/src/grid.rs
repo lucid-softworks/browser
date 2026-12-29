@@ -1023,6 +1023,23 @@ pub(crate) fn resolve_row_heights(
     }
 }
 
+// Negative line numbers count back from the last explicit grid line.
+// Resolve both ends before doing span arithmetic.
+fn resolve_lines(mut placement: style::GridPlacement, tracks: usize) -> style::GridPlacement {
+    let resolve = |line: i32| {
+        if line < 0 {
+            (tracks as i32 + 2 + line).max(1)
+        } else {
+            line
+        }
+    };
+    placement.start = placement.start.map(resolve);
+    if let style::GridEnd::Line(end) = placement.end {
+        placement.end = style::GridEnd::Line(resolve(end));
+    }
+    placement
+}
+
 /// Convert a `GridPlacement` into a 0-based `(start_col, span)` within `num` tracks. Auto start
 /// returns `(None-like)` via the column being unknown — callers handle `None` separately, so here
 /// we encode auto-start as returning column 0 with the caller checking `start`. To keep the
@@ -1034,6 +1051,7 @@ pub(crate) fn placement_to_cell(
     match p {
         None => (None, 1),
         Some(pl) => {
+            let pl = resolve_lines(pl, num);
             let span = match pl.end {
                 style::GridEnd::Span(s) => (s.max(1)) as usize,
                 style::GridEnd::Line(e) => {
@@ -1080,6 +1098,7 @@ fn grid_axis_edges(
     let Some(pl) = placement else {
         return (start_edge.min(end_edge), start_edge.max(end_edge));
     };
+    let pl = resolve_lines(pl, lines.len().saturating_sub(1));
     let start_line = pl
         .start
         .or_else(|| match (pl.start_span, pl.end) {
