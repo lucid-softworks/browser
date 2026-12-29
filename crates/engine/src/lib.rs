@@ -4102,6 +4102,30 @@ mod tests {
     }
 
     #[test]
+    fn script_link_click_keeps_the_menu_in_the_current_document() {
+        let mut e = load_rendered(
+            r#"<style>body{margin:0} a{display:block;width:150px;height:40px}</style>
+            <a href="/first">First</a>
+            <a href="javascript:void(0)" onclick="document.body.classList.toggle('open')">Menu</a>"#,
+            "browser_script_link_menu.html",
+            800,
+            600,
+        );
+        // Collection scans defer wrapper initialization after the first anchor.
+        assert_eq!(e.console_eval("Array.from(document.links).length"), "2");
+        assert_eq!(
+            e.console_eval("typeof document.links[1].onclick"),
+            "function"
+        );
+        for expected in ["open", ""] {
+            e.dispatch_click(8., 50.);
+            e.render();
+            assert!(e.take_navigation_request().is_none());
+            assert_eq!(e.console_eval("document.body.className"), expected);
+        }
+    }
+
+    #[test]
     fn stopped_scripts_leave_hit_tested_links_usable() {
         let mut e = load_rendered(
             r#"<style>body{margin:0} nav a {display:block;width:100px;height:40px}</style>

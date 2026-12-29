@@ -160,26 +160,7 @@ fn click(ctx: &mut Ctx, el: &Value) -> Js {
             ("cancelable", Bool(true)),
         ],
     )?;
-    if invoke(ctx, el, "dispatchEvent", &[ev])?.boolean_value(ctx) && link {
-        let href = attr(ctx, el, "href")?;
-        let loc = global(ctx, "location")?;
-        let base = ctx.member_get(&loc, "href")?;
-        if let Ok(href) = resolve(ctx, &href, &base) {
-            if let Some(source) = href.strip_prefix("javascript:") {
-                let code = call(ctx, "decodeURIComponent", &[Value::str(source)])
-                    .unwrap_or_else(|_| Value::str(source));
-                let task = ctx.new_native_fn(
-                    "",
-                    0,
-                    Rc::new(|ctx, _, args| {
-                        let _ = call(ctx, "eval", args);
-                        Ok(Undefined)
-                    }),
-                );
-                schedule(ctx, task, &[Undefined, code])?;
-            }
-        }
-    }
+    invoke(ctx, el, "dispatchEvent", &[ev])?;
     Ok(Undefined)
 }
 pub(super) fn mp4(value: &str) -> bool {

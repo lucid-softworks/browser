@@ -11303,7 +11303,7 @@ mod tests {
             entry.clone(),
             r#"
                 var a = document.body.appendChild(document.createElement('a'));
-                a.href = 'javascript:globalThis.ranGood = 7';
+                a.href = 'javascript:globalThis.ranGood = (globalThis.ranGood || 0) + 7';
                 a.click();
                 a.href = 'javascript://test:test/%0aglobalThis.ranBad = 1';
                 a.click();

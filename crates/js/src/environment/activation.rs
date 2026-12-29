@@ -50,6 +50,28 @@ fn interactive(ctx: &mut Ctx, el: &Value) -> bool {
         _ => false,
     }
 }
+fn queue_script_link(ctx: &mut Ctx, href: &Value) -> Js<()> {
+    let loc = global(ctx, "location")?;
+    let base = ctx.member_get(&loc, "href")?;
+    let Ok(parsed) = resolve(ctx, href, &base) else {
+        return Ok(());
+    };
+    let Some(source) = parsed.strip_prefix("javascript:") else {
+        return Ok(());
+    };
+    let code = call(ctx, "decodeURIComponent", &[Value::str(source)])
+        .unwrap_or_else(|_| Value::str(source));
+    let task = ctx.new_native_fn(
+        "",
+        0,
+        Rc::new(|ctx, _, args| {
+            let _ = call(ctx, "eval", args);
+            Ok(Undefined)
+        }),
+    );
+    schedule(ctx, task, &[Undefined, code])
+}
+
 fn kind(ctx: &mut Ctx, el: &Value, descendants: &[Value]) -> Js<Option<Kind>> {
     if ctx.member_get(el, "nodeType")?.as_num_opt() != Some(1.) || has(ctx, el, "disabled") {
         return Ok(None);
@@ -327,7 +349,16 @@ impl Activation {
                     href = attr(ctx, &el, "href")?;
                 }
                 if href.boolean_value(ctx) {
+                    // Pointer, keyboard and programmatic clicks share this default
+                    // action. Script URLs run in the current realm and must not
+                    // also enqueue a network navigation.
                     if let Value::Str(url) = &href {
+                        if url
+                            .get(.."javascript:".len())
+                            .is_some_and(|s| s.eq_ignore_ascii_case("javascript:"))
+                        {
+                            return queue_script_link(ctx, &href);
+                        }
                         if crate::activate_blank_link(url) {
                             return Ok(());
                         }
