@@ -1749,7 +1749,7 @@ pub(crate) fn prim_title_text(scope: &mut Ctx, _args: NativeArgs, rv: &mut Nativ
     let state = host_state(scope);
     let s = {
         let d = state.doc.borrow();
-        find_by_tag(&d, d.root(), "title")
+        d.title_element()
             .map(|n| text_content(&d, n))
             .unwrap_or_default()
     };

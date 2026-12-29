@@ -394,6 +394,32 @@ impl Document {
         id
     }
 
+    /// The first HTML title in tree order. A standalone SVG document
+    /// takes its title from a direct child of the root SVG instead.
+    pub fn title_element(&self) -> Option<NodeId> {
+        const SVG: &str = "http://www.w3.org/2000/svg";
+        let root = self
+            .get(self.root())
+            .children
+            .iter()
+            .copied()
+            .find(|&id| matches!(self.get(id).data, NodeData::Element(_)))?;
+        if matches!(&self.get(root).data, NodeData::Element(e) if e.tag == "svg" && e.namespace.as_deref() == Some(SVG))
+        {
+            return self.get(root).children.iter().copied().find(|&id| matches!(&self.get(id).data, NodeData::Element(e) if e.tag == "title" && e.namespace.as_deref() == Some(SVG)));
+        }
+        let mut pending = vec![self.root()];
+        while let Some(id) = pending.pop() {
+            let node = self.get(id);
+            if matches!(&node.data, NodeData::Element(e) if e.tag == "title" && e.namespace.as_deref().is_none_or(|ns| ns == "http://www.w3.org/1999/xhtml"))
+            {
+                return Some(id);
+            }
+            pending.extend(node.children.iter().rev().copied());
+        }
+        None
+    }
+
     /// Allocate `data` as a child of `parent`, linking both directions.
     pub fn append_child(&mut self, parent: NodeId, data: NodeData) -> NodeId {
         let id = self.alloc(data, Some(parent));

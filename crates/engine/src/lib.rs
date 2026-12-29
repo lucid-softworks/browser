@@ -1051,6 +1051,24 @@ mod tests {
     }
 
     #[test]
+    fn inline_svg_title_does_not_name_the_page() {
+        let mut e = load_rendered(
+            "<html><head></head><body><svg><title>search</title></svg></body></html>",
+            "inline_svg_title.html",
+            400,
+            300,
+        );
+        assert_eq!(e.title(), None);
+        assert_eq!(e.console_eval("document.title"), "");
+        e.console_eval("document.title = 'Page'");
+        assert_eq!(e.console_eval("document.title"), "Page");
+        assert_eq!(
+            e.console_eval("document.querySelector('svg title').textContent"),
+            "search"
+        );
+    }
+
+    #[test]
     fn title_inside_body_is_metadata_by_default() {
         let mut e = load_rendered(
             "<body><header><title>Page name</title></header><h1>Visible</h1></body>",
