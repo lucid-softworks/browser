@@ -2496,6 +2496,34 @@ mod tests {
     }
 
     #[test]
+    fn decoration_inheritance_replaces_link_defaults() {
+        let doc = html::parse(
+            r#"<a href="/" id="plain">Plain</a>
+            <div style="text-decoration:overline line-through;text-decoration-thickness:3px">
+            <a href="/" id="copy">Copy</a>
+            <a href="/" id="line">Line</a>
+            <a href="/" id="reset">Reset</a></div>"#,
+        );
+        let map=cascade(&doc,&[css::parse("a {text-underline-offset:5px;text-decoration:inherit} #line {text-decoration-thickness:2px;text-decoration-line:inherit} #reset {text-decoration:unset}")]);
+        let get = |id| &map[&elem(&doc, |e| e.id() == Some(id))];
+        for id in ["plain", "reset"] {
+            assert_eq!(get(id).get_property("text-decoration-line"), "none");
+            assert!(!get(id).underline && !get(id).overline && !get(id).line_through);
+        }
+        for id in ["copy", "line"] {
+            let s = get(id);
+            assert!(!s.underline && s.overline && s.line_through);
+            assert_eq!(
+                s.get_property("text-decoration-line"),
+                "overline line-through"
+            );
+            assert_eq!(s.underline_style.offset, Some(5.));
+        }
+        assert_eq!(get("copy").underline_style.thickness, Some(3.));
+        assert_eq!(get("line").underline_style.thickness, Some(2.));
+    }
+
+    #[test]
     fn ua_inline_text_defaults_cascade() {
         // The UA stylesheet styles inline text elements; verify a representative set reaches
         // the computed style (and is reported by getComputedStyle).
