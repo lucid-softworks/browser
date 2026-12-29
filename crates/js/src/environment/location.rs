@@ -19,6 +19,11 @@ fn main_location(ctx: &Ctx) -> Rc<Location> {
 pub(super) fn file_document(ctx: &Ctx) -> bool {
     main_location(ctx).initial.borrow().starts_with("file:")
 }
+/// Same-document history can change the fallback URL without fetching a page.
+pub(crate) fn document_url(ctx: &Ctx) -> String {
+    main_location(ctx).href()
+}
+
 pub(crate) fn origin(ctx: &Ctx) -> String {
     main_location(ctx)
         .current
@@ -327,7 +332,7 @@ fn history(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
     Ok(Undefined)
 }
 fn base_uri(ctx: &mut Ctx, doc: Value, _: &[Value]) -> Js {
-    let base = main_location(ctx).initial.borrow().clone();
+    let base = document_url(ctx);
     if let Ok(el) = invoke(ctx, &doc, "querySelector", &[Value::str("base[href]")]) {
         if el.boolean_value(ctx) {
             if let Ok(value) = invoke(ctx, &el, "getAttribute", &[Value::str("href")]) {
