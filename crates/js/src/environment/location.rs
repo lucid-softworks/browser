@@ -37,9 +37,33 @@ fn emit(ctx: &mut Ctx, class: &str, kind: &str, dict: Value) -> Js {
     let event = ctx.construct_value(ctor, &[Value::str(kind), dict])?;
     call(ctx, "dispatchEvent", &[event])
 }
+pub(crate) fn update_target(ctx: &mut Ctx, href: &str) {
+    let state = host_state(ctx);
+    let mut doc = state.doc.borrow_mut();
+    let target = href
+        .split_once('#')
+        .filter(|(_, f)| !f.is_empty())
+        .and_then(|(_, fragment)| {
+            find_by_id(&doc, doc.root(), fragment).or_else(|| {
+                fragment
+                    .contains('%')
+                    .then(|| {
+                        find_by_id(&doc, doc.root(), &primitives::percent_decode_str(fragment))
+                    })
+                    .flatten()
+            })
+        });
+    if doc.fragment_target() != target {
+        doc.set_fragment_target(target);
+        drop(doc);
+        state.bump_dom_version();
+    }
+}
+
 // Fragment navigation runs after synchronous handlers may have changed
 // which panel is visible. Use document coordinates from the updated tree.
 fn scroll_fragment(ctx: &mut Ctx, href: &str) -> bool {
+    update_target(ctx, href);
     let Some((_, fragment)) = href.split_once('#') else {
         return true;
     };
@@ -48,21 +72,16 @@ fn scroll_fragment(ctx: &mut Ctx, href: &str) -> bool {
         return true;
     }
     let state = host_state(ctx);
-    let id = {
-        let doc = state.doc.borrow();
-        find_by_id(&doc, doc.root(), fragment).or_else(|| {
-            fragment
-                .contains('%')
-                .then(|| find_by_id(&doc, doc.root(), &primitives::percent_decode_str(fragment)))
-                .flatten()
-        })
-    };
+    let id = state.doc.borrow().fragment_target();
     if let Some(id) = id {
         crate::forced_layout::ensure_layout_fresh(&state);
         let Some(&(_, y, _, _)) = state.layout_rects.borrow().get(&id.0) else {
             return false;
         };
-        set_pending_scroll(y.max(0.));
+        let margin = crate::style_query::with_computed_style(&state, id, |s| {
+            s.map_or(0., style::ComputedStyle::scroll_margin_top)
+        });
+        set_pending_scroll((y - margin).max(0.));
     } else if fragment.eq_ignore_ascii_case("top") {
         set_pending_scroll(0.);
     }

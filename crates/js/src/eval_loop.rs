@@ -83,6 +83,9 @@ fn configure_page(scope: &mut Ctx, url: &str) -> Result<(), &'static str> {
     let page_url = js_str(scope, url);
     set_host_value(scope, "__pageURL", page_url).map_err(|_| "browser bootstrap: set URL")?;
     *host_state(scope).page_url.borrow_mut() = url.to_string();
+    if url.contains('#') {
+        environment::location::update_target(scope, url);
+    }
     let (vw, vh, dpr) = device_metrics();
     for (name, num) in [
         ("innerWidth", vw),

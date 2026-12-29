@@ -2424,7 +2424,7 @@ fn pseudo_matches(
         Pseudo::Is(list) | Pseudo::Where(list) => {
             list.iter().any(|s| match_selector(doc, id, s, cache))
         }
-        Pseudo::Target(node) => *node == Some(id),
+        Pseudo::Target(node) => node.or(doc.fragment_target()) == Some(id),
         Pseudo::NeverMatch | Pseudo::Unknown => false,
     }
 }

@@ -191,6 +191,14 @@ pub(super) fn queue_task(ctx: &mut Ctx, callback: Value) -> Result<(), Value> {
     schedule(ctx, Kind::HostTask, &[callback]).map(|_| ())
 }
 
+/// Root the script wrapper and source arguments in the native task queue.
+/// Page timers can be overridden or cancelled independently of script loads.
+pub(super) fn queue_script(ctx: &mut Ctx, callback: Value, args: &[Value]) -> Result<(), Value> {
+    let mut values = vec![callback, Value::Num(0.)];
+    values.extend_from_slice(args);
+    schedule(ctx, Kind::HostTask, &values).map(|_| ())
+}
+
 pub(super) fn queue_media(ctx: &mut Ctx, callback: Value) -> Result<(), Value> {
     schedule(ctx, Kind::Media, &[callback]).map(|_| ())
 }

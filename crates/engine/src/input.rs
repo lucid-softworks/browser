@@ -974,6 +974,7 @@ impl Engine {
             }
         }
         if let Some(y_css) = js::take_pending_scroll() {
+            self.fragment_anchor = None;
             let y = (y_css * self.scale).max(0.0);
             if (y - self.scroll_y).abs() > 0.5 {
                 self.scroll_y = y;

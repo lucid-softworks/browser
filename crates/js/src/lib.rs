@@ -1457,6 +1457,52 @@ mod tests {
     }
 
     #[test]
+    fn window_load_waits_for_dynamic_modules_and_failed_scripts() {
+        let script = r#"
+            window.order = [];
+            window.setTimeout = () => { throw new Error('page timer called'); };
+            document.addEventListener('DOMContentLoaded', () => order.push('dom'));
+            const module = document.createElement('script');
+            module.type = 'module';
+            module.src = '/frontend.js';
+            module.onload = () => order.push('module');
+            document.head.appendChild(module);
+        "#;
+        let (session, _, _) = Session::new(
+            html::parse("<body></body>"),
+            vec![script.into()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.com/",
+            Box::new(|url| {
+                (url == "https://example.com/frontend.js").then(|| {
+                    (
+                        r#"
+                    window.order.push(document.readyState);
+                    window.addEventListener('load', () => window.order.push(document.readyState));
+                    Promise.resolve().then(() => {
+                        const missing = document.createElement('script');
+                        missing.src = '/missing.js';
+                        missing.onerror = () => window.order.push('error');
+                        document.head.appendChild(missing);
+                    });
+                "#
+                        .into(),
+                        "text/javascript".into(),
+                    )
+                })
+            }),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        let (value, _, _) = session.repl_eval("order.join('|')");
+        assert_eq!(value, "dom|interactive|module|error|complete");
+    }
+
+    #[test]
     fn dynamic_classic_scripts_execute_once_with_current_script() {
         let doc = html::parse("<body></body>");
         let (session, _, outputs) = Session::new(

@@ -1661,9 +1661,13 @@ pub(crate) fn compute_element_style<'a>(
                 | "overflow-y"
                 | "position-area"
                 | "scroll-padding-top"
+                | "scroll-margin-top"
                 | "scroll-padding-right"
+                | "scroll-margin-right"
                 | "scroll-padding-bottom"
+                | "scroll-margin-bottom"
                 | "scroll-padding-left"
+                | "scroll-margin-left"
                 | "contain"
                 | "content-visibility"
                 | "content"
@@ -2045,7 +2049,7 @@ pub(crate) fn compute_element_style<'a>(
             let resolved = Environment::element(&vars, parent_vars, el, style.font_size)
                 .declaration(prop, val);
             let resolved = resolve_index(resolved);
-            if prop.starts_with("scroll-padding") {
+            if prop.starts_with("scroll-padding") || prop.starts_with("scroll-margin") {
                 scroll_padding.push((prop, resolved));
                 continue;
             }
@@ -2084,7 +2088,7 @@ pub(crate) fn compute_element_style<'a>(
             let resolved = Environment::element(&vars, parent_vars, el, style.font_size)
                 .declaration(prop, val);
             let resolved = resolve_index(resolved);
-            if prop.starts_with("scroll-padding") {
+            if prop.starts_with("scroll-padding") || prop.starts_with("scroll-margin") {
                 scroll_padding.push((prop, resolved));
                 continue;
             }

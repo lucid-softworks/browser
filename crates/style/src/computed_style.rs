@@ -333,9 +333,13 @@ impl ComputedStyle {
             "margin-inline-start" => format!("margin-{}", side(is)),
             "margin-inline-end" => format!("margin-{}", side(ie)),
             "scroll-padding-block-start" => format!("scroll-padding-{}", side(bs)),
+            "scroll-margin-block-start" => format!("scroll-margin-{}", side(bs)),
             "scroll-padding-block-end" => format!("scroll-padding-{}", side(be)),
+            "scroll-margin-block-end" => format!("scroll-margin-{}", side(be)),
             "scroll-padding-inline-start" => format!("scroll-padding-{}", side(is)),
+            "scroll-margin-inline-start" => format!("scroll-margin-{}", side(is)),
             "scroll-padding-inline-end" => format!("scroll-padding-{}", side(ie)),
+            "scroll-margin-inline-end" => format!("scroll-margin-{}", side(ie)),
             "padding-block-start" => format!("padding-{}", side(bs)),
             "padding-block-end" => format!("padding-{}", side(be)),
             "padding-inline-start" => format!("padding-{}", side(is)),
@@ -769,7 +773,7 @@ impl ComputedStyle {
             "padding-right" => px(self.padding.right),
             "padding-bottom" => px(self.padding.bottom),
             "padding-left" => px(self.padding.left),
-            name if name.starts_with("scroll-padding") => self.scroll_padding(name),
+            name if name.starts_with("scroll-padding") || name.starts_with("scroll-margin") => self.scroll_padding(name),
             "padding" => edges_str(self.padding),
 
             // --- border widths ---

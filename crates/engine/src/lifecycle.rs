@@ -180,6 +180,7 @@ impl Engine {
             active_fonts: None,
             scroll_x: 0.,
             scroll_y: 0.0,
+            fragment_anchor: None,
             is_dark: false,
             layout_cache: None,
             element_scroll_offsets: HashMap::new(),
@@ -259,6 +260,7 @@ impl Engine {
             .as_ref()
             .is_some_and(|c| c.viewport_scroll_hidden)
         {
+            self.fragment_anchor = None;
             self.scroll_y = (self.scroll_y + dy).max(0.0);
         }
     }
@@ -474,9 +476,6 @@ impl Engine {
         let Some((_, fragment)) = url.split_once('#').filter(|(_, f)| !f.is_empty()) else {
             return;
         };
-        let Some(cache) = self.layout_cache.as_mut() else {
-            return;
-        };
         let bytes = percent_decode(fragment);
         let decoded = String::from_utf8_lossy(&bytes);
         let mut pending = vec![doc.root()];
@@ -495,6 +494,15 @@ impl Engine {
             pending.extend(node.children.iter().rev().copied());
         }
         if let Some(id) = target {
+            self.align_fragment(id);
+        }
+    }
+
+    fn align_fragment(&mut self, id: dom::NodeId) {
+        let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
+            return;
+        };
+        if let Some(cache) = self.layout_cache.as_mut() {
             let rects = cache
                 .observer_rects
                 .get_or_insert_with(|| layout::node_rects(&cache.root, doc, &cache.styles));
@@ -510,7 +518,15 @@ impl Engine {
                             .length(value, Some(self.vp_h as f32))
                     })
                     .unwrap_or(0.);
-                self.scroll_y = cache.clamp_scroll_y((rect.y - padding * self.scale).max(0.));
+                let margin = cache
+                    .styles
+                    .get(&id)
+                    .map_or(0., style::ComputedStyle::scroll_margin_top);
+                self.scroll_y =
+                    cache.clamp_scroll_y((rect.y - (padding + margin) * self.scale).max(0.));
+                if doc.fragment_target() == Some(id) {
+                    self.fragment_anchor = Some((id, self.scroll_y));
+                }
             }
         }
     }
@@ -532,6 +548,7 @@ impl Engine {
         self.sync_page_measurer();
         js::set_manual_scroll_restoration(false);
         self.scroll_x = 0.;
+        self.fragment_anchor = None;
         self.scroll_y = 0.0; // new navigation starts at the top
         self.element_scroll_offsets.clear();
         self.layout_cache = None; // invalidate cached layout for the previous page
@@ -1301,6 +1318,15 @@ impl Engine {
                 styles,
             },
         );
+        // A late script or font can change the target's document position.
+        // Only realign if neither the viewport nor the target has changed.
+        if let Some((id, y)) = self.fragment_anchor.take() {
+            if self.scroll_y == y
+                && matches!(&self.state, LoadState::Loaded { doc: Some(doc), .. } if doc.fragment_target() == Some(id))
+            {
+                self.align_fragment(id);
+            }
+        }
         true
     }
 

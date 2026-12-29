@@ -31,6 +31,11 @@ fn scripts(ctx: &Ctx) -> Rc<Scripts> {
         .expect("installed script state")
 }
 
+pub(crate) fn pending_loads(ctx: &Ctx) -> bool {
+    ctx.realm_resource_for_host::<Scripts>(&ctx.global_this())
+        .is_some_and(|scripts| !scripts.queued_documents.borrow().is_empty())
+}
+
 fn number(id: NodeId) -> Value {
     Value::Num(id.0 as f64)
 }
@@ -305,12 +310,16 @@ fn inserted(ctx: &mut Ctx, ids: Vec<NodeId>) -> Result<(), Value> {
             let callback = ctx.new_native_fn(
                 "loadScript",
                 0,
-                Rc::new(move |ctx, _, args| run_dynamic(ctx, args, request.as_ref())),
+                Rc::new(move |ctx, _, args| {
+                    let result = run_dynamic(ctx, args, request.as_ref());
+                    environment::lifecycle::script_finished(ctx)?;
+                    result
+                }),
             );
-            let timeout = ctx.member_get(&global, "setTimeout")?;
-            let mut values = vec![callback, Value::Num(0.)];
-            values.extend(args);
-            ctx.invoke(timeout, Value::Undefined, &values)?;
+            if let Err(error) = timers::queue_script(ctx, callback, &args) {
+                scripts.queued_documents.borrow_mut().remove(&id);
+                return Err(error);
+            }
         } else {
             run_dynamic(ctx, &args, request.as_ref())?;
         }

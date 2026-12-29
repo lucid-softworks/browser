@@ -222,6 +222,8 @@ pub struct Engine {
     /// Vertical scroll offset of the page content, in device pixels (0 = top). Clamped to
     /// the laid-out document height during `render`.
     scroll_y: f32,
+    // Preserve the initial target across layout shifts until the viewport moves.
+    fragment_anchor: Option<(dom::NodeId, f32)>,
     /// Whether the effective OS appearance is Dark. Pushed by the host on launch and on
     /// every Light/Dark toggle; surfaced to page JS (`matchMedia('(prefers-color-scheme: dark)')`)
     /// and the CSS cascade (`@media (prefers-color-scheme)`).
@@ -2547,6 +2549,58 @@ mod tests {
         e.scroll_to_initial_fragment();
         e.render();
         assert_eq!(e.console_eval("scrollY"), "330");
+    }
+
+    #[test]
+    fn initial_fragment_tracks_layout_shifts_until_user_scroll() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0;height:1400px"><div id="space" style="height:300px"></div>
+            <h2 style="margin:0;scroll-margin-top:30px" id="item">Item</h2>"#,
+            "fragment-shift.html",
+            300,
+            200,
+        );
+        e.console_eval("location.hash='item'");
+        e.apply_pending_scroll();
+        if let LoadState::Loaded { url, .. } = &mut e.state {
+            *url = format!("{}#item", url.split('#').next().unwrap());
+        }
+        e.render();
+        e.scroll_to_initial_fragment();
+        e.console_eval("document.getElementById('space').style.height='260px'");
+        e.render();
+        assert_eq!(e.console_eval("scrollY"), "230");
+        e.scroll_by(55.);
+        e.console_eval("document.getElementById('space').style.height='350px'");
+        e.render();
+        assert_eq!(e.console_eval("scrollY"), "285");
+    }
+
+    #[test]
+    fn fragment_targets_use_signed_scroll_margins_and_clear_on_navigation() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>:target { scroll-margin:calc(2rem + 8px) 0 -5px }</style>
+            <body style="margin:0;height:1200px"><div style="height:350px"></div>
+            <h2 style="margin:0" id="item">Item</h2>"#,
+            "target-margin.html",
+            300,
+            200,
+        );
+        e.console_eval("location.hash='item'");
+        e.apply_pending_scroll();
+        e.render();
+        assert_eq!(e.console_eval("scrollY"), "310");
+        assert_eq!(
+            e.console_eval(
+                "getComputedStyle(document.querySelector(':target')).scrollMarginBottom"
+            ),
+            "-5px"
+        );
+        e.console_eval("location.hash='top'");
+        assert_eq!(
+            e.console_eval("document.querySelector(':target') === null"),
+            "true"
+        );
     }
 
     #[test]
