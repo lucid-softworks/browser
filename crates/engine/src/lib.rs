@@ -13838,6 +13838,42 @@ mod tests {
     }
 
     #[test]
+    fn block_table_retains_columns_and_scrolls_under_the_pointer() {
+        let html = r#"<!doctype html><style>
+            body {margin:0} table {display:block;overflow-x:auto;width:100px;border-spacing:0}
+            td {padding:0} div {width:90px;height:30px;background:red}
+            td+td div {background:lime}
+        </style><table id="list"><tr><td><div></div></td><td><div></div></td></tr></table>"#;
+        let mut e = load_rendered(html, "block_table_wheel.html", 240, 120);
+        assert_eq!(px_at(&e, 20, 10), (255, 0, 0));
+        assert_eq!(px_at(&e, 110, 10), (255, 255, 255));
+        e.scroll_horizontal_at(20., 10., 80.);
+        e.render();
+        assert_eq!(
+            e.console_eval("document.getElementById('list').scrollLeft"),
+            "80"
+        );
+        assert_eq!(px_at(&e, 20, 10), (0, 255, 0));
+        assert_eq!(e.scroll_x, 0.);
+    }
+
+    #[test]
+    fn alternating_row_colors_show_through_cells_but_not_spacing() {
+        let html = r#"<!doctype html><style>
+        body {margin:0} table {border-spacing:4px;background:white}
+        tr:nth-child(2n+1) {background:red}
+        td {width:30px;height:20px;padding:0}
+        td+td {background:rgba(0,0,255,.5)}
+        </style><table><tr><td></td><td></td></tr><tr><td></td><td></td></tr></table>"#;
+        let e = load_rendered(html, "table_row_colors.html", 160, 100);
+        assert_eq!(px_at(&e, 10, 10), (255, 0, 0));
+        assert_eq!(px_at(&e, 36, 10), (255, 255, 255));
+        assert_eq!(px_at(&e, 10, 33), (255, 255, 255));
+        let (r, g, b) = px_at(&e, 45, 10);
+        assert!(r.abs_diff(128) <= 1 && g == 0 && b.abs_diff(128) <= 1);
+    }
+
+    #[test]
     fn table_cells_align_content_within_spare_row_height() {
         for (attrs, offset) in [
             ("", "40"),

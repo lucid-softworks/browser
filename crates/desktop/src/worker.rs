@@ -739,7 +739,7 @@ impl Tab {
                 dirty
             }
             Command::Wheel { x, y, dx, dy } => {
-                self.engine.scroll_horizontal(dx);
+                self.engine.scroll_horizontal_at(x, y, dx);
                 self.engine.scroll_at(x, y, dy);
                 true
             }

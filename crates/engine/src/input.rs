@@ -245,16 +245,29 @@ impl Engine {
     /// Scroll the innermost movable container under the pointer, chaining to the
     /// viewport at its limits. Coordinates and delta are in device pixels.
     pub fn scroll_at(&mut self, x: f32, y: f32, dy: f32) {
-        if !dy.is_finite() || dy == 0.0 {
+        self.scroll_axis_at(x, y, dy, false);
+    }
+
+    pub fn scroll_horizontal_at(&mut self, x: f32, y: f32, dx: f32) {
+        self.scroll_axis_at(x, y, dx, true);
+    }
+
+    fn scroll_axis_at(&mut self, x: f32, y: f32, delta: f32, horizontal: bool) {
+        let overflow = if horizontal {
+            "overflow-x"
+        } else {
+            "overflow-y"
+        };
+        if !delta.is_finite() || delta == 0.0 {
             return;
         }
         // Input can arrive in batches before the next paint.
         if self.layout_cache.is_none() && self.session.is_some() {
             self.render();
         }
-        if !self.frame_renderers.is_empty() {
+        if !horizontal && !self.frame_renderers.is_empty() {
             if let Some(id) = self.mouse_target(x, y) {
-                if self.scroll_frame(id, dy) {
+                if self.scroll_frame(id, delta) {
                     return;
                 }
             }
@@ -275,7 +288,7 @@ impl Engine {
                 }
                 if cache.styles.get(&id).is_some_and(|style| {
                     style.overflow_scrollport
-                        && matches!(style.get_property("overflow-y").as_str(), "auto" | "scroll")
+                        && matches!(style.get_property(overflow).as_str(), "auto" | "scroll")
                 }) {
                     ids.push(id.0);
                 }
@@ -283,14 +296,19 @@ impl Engine {
             }
         }
         if let Some(session) = self.session.as_ref().filter(|_| !ids.is_empty()) {
-            let (moved, mut snapshot, lines) = session.scroll_elements(&ids, dy / self.scale);
+            let (moved, mut snapshot, lines) =
+                session.scroll_elements(&ids, delta / self.scale, horizontal);
             if moved {
                 snapshot.prune_invalid();
                 self.adopt_frame_snapshot(snapshot, lines);
                 return;
             }
         }
-        self.scroll_by(dy);
+        if horizontal {
+            self.scroll_horizontal(delta);
+        } else {
+            self.scroll_by(delta);
+        }
     }
 
     /// Dispatch a raw mouse event of `kind` (e.g. "mousedown", "mouseup", "dblclick",

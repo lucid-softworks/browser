@@ -243,10 +243,22 @@ fn collect_group_rows(
 /// Extract the cell boxes (`display: table-cell`) that are children of one `<tr>` box.
 fn extract_cells(row: LayoutBox, styles: &HashMap<dom::NodeId, style::ComputedStyle>) -> TableRow {
     let min_height = explicit_height(&row, styles).unwrap_or_default().max(0.0);
+    // In separated tables the row color covers the cells, but not the
+    // inter-cell spacing. Keep the cell's own background as a separate layer.
+    let background = row.style.background_color.map(|(r, g, b)| style::Rgba {
+        r,
+        g,
+        b,
+        a: row.style.background_alpha,
+    });
     let cells = row
         .children
         .into_iter()
         .filter(|c| style_of(c, styles).map(|cs| cs.display) == Some(style::Display::TableCell))
+        .map(|mut cell| {
+            cell.style.row_background = background;
+            cell
+        })
         .collect();
     TableRow { cells, min_height }
 }
@@ -319,24 +331,22 @@ pub(crate) fn cell_min_content_width(
         !is_out_of_flow(child, styles) && display_of(child, styles) != style::Display::Table
     });
     let mut max_word = 0.0f32;
+    let mut run = 0.;
     for w in &words {
-        let measure = |token: &str| {
-            run_width(
-                measurer,
-                token,
-                w.style.font_size,
-                w.style.font_weight,
-                w.style.letter_spacing,
-                w.style.font_family.as_deref(),
-            )
-        };
-        if w.style.white_space == style::WhiteSpace::BreakSpaces {
-            max_word = max_word.max(measure(&w.text));
-        } else {
-            for token in w.text.split_whitespace() {
-                max_word = max_word.max(measure(token));
-            }
+        // Segmentation already respects non-breaking spaces. Inline markup
+        // alone does not introduce a break, as in [<a>view&nbsp;diff</a>].
+        if !w.joins_previous {
+            run = 0.;
         }
+        run += run_width(
+            measurer,
+            &w.text,
+            w.style.font_size,
+            w.style.font_weight,
+            w.style.letter_spacing,
+            w.style.font_family.as_deref(),
+        );
+        max_word = max_word.max(run);
     }
     // A nowrap inline formatting context has no soft breaks between words.
     // Measure it as a unit, including headings nested inside a cell.

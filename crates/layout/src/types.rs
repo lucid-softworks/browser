@@ -77,6 +77,8 @@ pub struct PaintStyle {
     pub background_color: Option<(u8, u8, u8)>,
     /// Background alpha is independent of the opacity of the whole element.
     pub background_alpha: u8,
+    /// Table rows are flattened during layout. Paint their color behind each cell.
+    pub row_background: Option<style::Rgba>,
     pub border_color: (u8, u8, u8),
     pub border_colors: Option<[style::Rgba; 4]>,
     /// `border-collapse` (inherited from the table). On a collapsed table the painter draws cell
@@ -195,6 +197,7 @@ impl Default for PaintStyle {
             italic: false,
             background_color: None,
             background_alpha: 255,
+            row_background: None,
             border_colors: None,
             border_color: (0, 0, 0),
             border_collapse: style::BorderCollapse::Separate,

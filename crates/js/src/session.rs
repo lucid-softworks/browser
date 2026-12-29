@@ -777,11 +777,20 @@ impl Session {
     }
 
     /// Try the hit element and its scrollable ancestors in order, retaining scroll listener edits.
-    pub fn scroll_elements(&self, ids: &[usize], dy: f32) -> (bool, dom::Document, Vec<String>) {
+    pub fn scroll_elements(
+        &self,
+        ids: &[usize],
+        delta: f32,
+        horizontal: bool,
+    ) -> (bool, dom::Document, Vec<String>) {
         let ids = ids.to_vec();
         let (out, doc, console) = self.run(move |ctx| {
             let arr = ctx.make_array(ids.into_iter().map(|id| Num(id as f64)).collect());
-            call(ctx, "__scrollElements", &[arr, Num(dy as f64)])
+            call(
+                ctx,
+                "__scrollElements",
+                &[arr, Num(delta as f64), Value::Bool(horizontal)],
+            )
         });
         (out.value.as_deref() == Some("true"), doc, console)
     }

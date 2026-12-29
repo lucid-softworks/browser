@@ -1560,7 +1560,8 @@ fn perform_actions(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult
                             ));
                         }
                         s.engine.scroll_at(x * s.scale, y * s.scale, dy * s.scale);
-                        s.engine.scroll_horizontal(dx * s.scale);
+                        s.engine
+                            .scroll_horizontal_at(x * s.scale, y * s.scale, dx * s.scale);
                         // Commit the clamped viewport offset before the next tick.
                         s.engine.render();
                         continue;

@@ -482,6 +482,26 @@ pub(crate) fn paint_box_opacity(
             }
         }
 
+        if let Some(row) = b.style.row_background {
+            let color = Color {
+                r: row.r,
+                g: row.g,
+                b: row.b,
+                a: scale_alpha(row.a, opacity),
+            };
+            fill_box(
+                fb,
+                xf,
+                border.x,
+                border.y,
+                border.width,
+                border.height,
+                0.,
+                color,
+                axis,
+            );
+        }
+
         // (a) Background fills the border box: a gradient if set, else the solid color. When the box
         // carries a `mask-image`, the background is composited only through the mask's opaque pixels
         // (the icon technique: `background: currentColor; mask: url(icon.svg)`) — see `paint_masked_bg`.
