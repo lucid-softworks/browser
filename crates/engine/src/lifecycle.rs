@@ -1,5 +1,49 @@
 use crate::*;
 
+type PendingFace<'a> = (String, (u16, u16), &'a css::FontFaceRule);
+
+// Only the first source can be requested before earlier candidates are
+// decoded. Keep decoding and face registration on the layout thread.
+fn fetch_independent_fonts(
+    batch: &[PendingFace],
+    doc_base: &str,
+    failed: &std::collections::HashSet<String>,
+) -> HashMap<String, Option<Vec<u8>>> {
+    if batch.len() < 2 {
+        return HashMap::new();
+    }
+    std::thread::scope(|scope| {
+        let mut jobs = HashMap::new();
+        for (_, _, ff) in batch {
+            let Some(src) = ff.src.first() else { continue };
+            if src
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+            {
+                continue;
+            }
+            let Some(url) = resolve_url(ff.base_url.as_deref().unwrap_or(doc_base), src) else {
+                continue;
+            };
+            if failed.contains(&url) || !(url.starts_with("https://") || url.starts_with("http://"))
+            {
+                continue;
+            }
+            jobs.entry(url).or_insert_with_key(|url| {
+                let observer = net::NetworkObserver::current();
+                let url = url.clone();
+                scope.spawn(move || {
+                    let _guard = observer.enter();
+                    net::fetch(&url).ok().map(|resp| resp.body)
+                })
+            });
+        }
+        jobs.into_iter()
+            .map(|(url, job)| (url, job.join().unwrap()))
+            .collect::<HashMap<_, _>>()
+    })
+}
+
 // Avoid blocking navigation on fallback URLs for faces referenced exclusively
 // by absent classes. Recheck after scripts mutate the document. Unknown
 // selectors, inline uses and faces with no CSS references stay eager.
@@ -1005,56 +1049,98 @@ impl Engine {
         // slanted fallbacks, irrespective of stylesheet declaration order.
         rules.sort_by_key(|rule| rule.slanted);
         let mut unused = HashMap::new();
-        for ff in rules {
-            let weight = ff.weight.unwrap_or((400, 400));
-            let key = ff.family.to_ascii_lowercase();
-            if self
-                .font_faces
-                .get(&key)
-                .and_then(|f| f.variant(weight))
-                .is_some_and(|f| f.has_subset(&ff.unicode_ranges))
-                || (!ff.unicode_ranges.is_empty()
+        let mut pending = rules
+            .into_iter()
+            .filter_map(|ff| {
+                let weight = ff.weight.unwrap_or((400, 400));
+                let key = ff.family.to_ascii_lowercase();
+                if !ff.unicode_ranges.is_empty()
                     && !ff.unicode_ranges.iter().any(|&(a, b)| {
                         codepoints
                             .get_or_init(document_chars)
                             .range(a..=b)
                             .next()
                             .is_some()
-                    }))
-            {
-                continue;
-            }
-            if *unused
-                .entry(key.clone())
-                .or_insert_with(|| unused_class_font(styles, doc, &key))
-            {
-                continue;
-            }
-            let sheet_base = ff.base_url.as_deref().unwrap_or(doc_base);
-            for src in &ff.src {
-                let bytes = if src
-                    .get(..5)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+                    })
                 {
-                    data_payload(src).map(|(_, bytes)| bytes)
-                } else {
-                    resolve_url(sheet_base, src)
-                        .and_then(|url| net::fetch(&url).ok())
-                        .map(|resp| resp.body)
-                };
-                let Some(face) = bytes.and_then(|body| self.web_font_cache.decode(body)) else {
-                    continue;
-                };
-                changed = true;
-                let face = face
-                    .with_ranges(ff.unicode_ranges.clone())
-                    .with_weight(weight);
-                if let Some(family) = self.font_faces.get_mut(&key) {
-                    family.insert_variant(face);
-                } else {
-                    self.font_faces.insert(key.clone(), face);
+                    return None;
                 }
-                break;
+                if *unused
+                    .entry(key.clone())
+                    .or_insert_with(|| unused_class_font(styles, doc, &key))
+                {
+                    return None;
+                }
+                Some((key, weight, ff))
+            })
+            .peekable();
+
+        // Overlap independent requests, bounding both threads and outstanding
+        // bodies. Preserve declaration order and never speculate past a source
+        // that might satisfy the same face.
+        while pending.peek().is_some() {
+            let mut batch: Vec<PendingFace> = Vec::new();
+            while batch.len() < 6 {
+                let Some((key, weight, ff)) = pending.peek() else {
+                    break;
+                };
+                if batch.iter().any(|(k, w, f)| {
+                    k == key && w == weight && f.unicode_ranges == ff.unicode_ranges
+                }) {
+                    break;
+                }
+                if self
+                    .font_faces
+                    .get(key)
+                    .and_then(|f| f.variant(*weight))
+                    .is_some_and(|f| f.has_subset(&ff.unicode_ranges))
+                {
+                    pending.next();
+                    continue;
+                }
+                batch.push(pending.next().unwrap());
+            }
+            let mut bodies =
+                fetch_independent_fonts(&batch, doc_base, &self.web_font_cache.failed_urls);
+            for (key, weight, ff) in batch {
+                let sheet_base = ff.base_url.as_deref().unwrap_or(doc_base);
+                for src in &ff.src {
+                    let bytes = if src
+                        .get(..5)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+                    {
+                        data_payload(src).map(|(_, bytes)| bytes)
+                    } else {
+                        let Some(url) = resolve_url(sheet_base, src) else {
+                            continue;
+                        };
+                        if self.web_font_cache.failed_urls.contains(&url) {
+                            continue;
+                        }
+                        let body = bodies
+                            .remove(&url)
+                            .unwrap_or_else(|| net::fetch(&url).ok().map(|resp| resp.body));
+                        if body.is_none()
+                            && (url.starts_with("https://") || url.starts_with("http://"))
+                        {
+                            self.web_font_cache.failed_urls.insert(url);
+                        }
+                        body
+                    };
+                    let Some(face) = bytes.and_then(|body| self.web_font_cache.decode(body)) else {
+                        continue;
+                    };
+                    changed = true;
+                    let face = face
+                        .with_ranges(ff.unicode_ranges.clone())
+                        .with_weight(weight);
+                    if let Some(family) = self.font_faces.get_mut(&key) {
+                        family.insert_variant(face);
+                    } else {
+                        self.font_faces.insert(key.clone(), face);
+                    }
+                    break;
+                }
             }
         }
         if changed {

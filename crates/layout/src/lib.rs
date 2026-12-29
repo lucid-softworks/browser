@@ -8870,6 +8870,40 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_right_floats_share_inline_space_until_one_wraps() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, row, "style", "width:300px");
+        let label = doc.append_element(row, "span");
+        set_attr(
+            &mut doc,
+            label,
+            "style",
+            "display:inline-block;width:100px;height:24px",
+        );
+        let fields = [110, 80, 60, 5].map(|width| {
+            doc.append_child(row, dom::NodeData::Text(" ".into()));
+            let field = doc.append_element(row, "div");
+            set_attr(
+                &mut doc,
+                field,
+                "style",
+                &format!("float:right;width:{width}px;height:20px"),
+            );
+            field
+        });
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let label = rect_of(&tree, label);
+        let [first, second, third, last] = fields.map(|id| rect_of(&tree, id));
+        assert_eq!(first.y, label.y);
+        assert_eq!(second.y, label.y);
+        assert_eq!(second.x + second.width, first.x);
+        assert!(third.y >= label.y + label.height);
+        assert!(last.y >= third.y);
+    }
+
+    #[test]
     fn two_left_floats_pack_side_by_side() {
         let mut doc = dom::Document::new();
         let root = doc.root();
