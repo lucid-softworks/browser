@@ -823,7 +823,7 @@ fn individual_translate(value: &str, font_size: f32) -> Option<[f32; 4]> {
 /// × `repeat(1000, …)`, which would expand to 100M tracks and exhaust memory. Real engines cap the
 /// track count (Blink's limit is ~1e6); 10,000 is far more than any real layout needs and keeps the
 /// expanded Vec (and downstream grid sizing) bounded. Once reached, remaining tokens are ignored.
-const MAX_GRID_TRACKS: usize = 10_000;
+pub const MAX_GRID_TRACKS: usize = 10_000;
 
 /// Parse a space-separated grid track list. Supports `Npx`, `Nfr`, `N%`, `auto`, and
 /// `repeat(n, <track>)` (expanded). Unrecognized tokens are skipped. The total expanded track count
@@ -877,18 +877,20 @@ fn parse_track_list_fs(val: &str, font_size: f32) -> Vec<TrackSize> {
                         }
                         out.extend(inner_tracks.iter().copied());
                     }
-                } else if let Some(size) =
-                    parse_track_size_fs(rest.trim(), font_size).and_then(|track| {
-                        if let TrackSize::Px(size) = track {
-                            Some(size)
-                        } else {
-                            None
+                } else if matches!(count_s.trim(), "auto-fill" | "auto-fit") {
+                    let fit = count_s.trim() == "auto-fit";
+                    let body = rest.trim();
+                    match parse_track_size_fs(body, font_size) {
+                        Some(TrackSize::Px(size)) if fit => {
+                            out.push(TrackSize::AutoRepeatFit(size))
                         }
-                    })
-                {
-                    match count_s.trim() {
-                        "auto-fill" => out.push(TrackSize::AutoRepeatFill(size)),
-                        "auto-fit" => out.push(TrackSize::AutoRepeatFit(size)),
+                        Some(TrackSize::Px(size)) => out.push(TrackSize::AutoRepeatFill(size)),
+                        Some(TrackSize::MinFr(min, fr)) => {
+                            out.push(TrackSize::AutoRepeatMinFr { fit, min, fr })
+                        }
+                        Some(TrackSize::Fr(fr)) if body.starts_with("minmax(") => {
+                            out.push(TrackSize::AutoRepeatMinFr { fit, min: 0., fr })
+                        }
                         _ => {}
                     }
                 }

@@ -5307,6 +5307,41 @@ mod tests {
     }
 
     #[test]
+    fn grid_flexible_auto_repeat_wraps_and_collapses_unused_gutters() {
+        let items = [("height:20px", ""); 3];
+        for (width, mode, expected) in [
+            (320, "auto-fit", 100.),
+            (320, "auto-fill", 56.),
+            (150, "auto-fit", 70.),
+        ] {
+            let rects = grid_item_rects(&format!("display:grid;width:{width}px;gap:10px;grid-template-columns:repeat({mode},minmax(50px,1fr))"),&items);
+            assert_eq!(rects[0].width, expected, "{mode} {width}");
+            assert_eq!(rects[1].x, expected + 10.);
+            assert_eq!(rects[2].y, if width == 150 { 30. } else { 0. });
+        }
+    }
+
+    #[test]
+    fn auto_fit_keeps_spanned_and_explicit_tracks() {
+        let rects=grid_item_rects("display:grid;width:320px;gap:10px;grid-template-columns:repeat(auto-fit,minmax(50px,1fr))",&[("grid-column:1 / 3",""),("grid-column:5","")]);
+        assert_eq!(rects[0].width, 210.);
+        assert_eq!((rects[1].x, rects[1].width), (220., 100.));
+    }
+
+    #[test]
+    fn zero_repeat_breadth_only_has_a_floor_during_counting() {
+        let zero = [style::TrackSize::AutoRepeatFill(0.)];
+        assert_eq!(
+            resolve_unmeasured_grid_tracks(&zero, 5., 0., 1),
+            vec![0.; 5]
+        );
+        assert_eq!(
+            resolve_unmeasured_grid_tracks(&zero, f32::MAX, 0., 1).len(),
+            style::MAX_GRID_TRACKS
+        );
+    }
+
+    #[test]
     fn grid_auto_columns_reserve_max_content_before_sharing_free_space() {
         let items = [
             ("width:max-content", "XXXXX XXXXX"),

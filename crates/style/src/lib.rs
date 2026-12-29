@@ -49,7 +49,7 @@ pub use colors::named_color;
 pub use colors::parse_rgba_ctx;
 pub use colors::system_color;
 pub use computed_style::*;
-pub use declaration::{canvas_font, parse_font_shorthand, FontShorthand};
+pub use declaration::{canvas_font, parse_font_shorthand, FontShorthand, MAX_GRID_TRACKS};
 pub use lengths::*;
 pub use parse_props::serialize_box_shadow;
 use property::computed_registration;
@@ -1690,6 +1690,15 @@ mod tests {
                 TrackSize::AutoRepeatFit(20.0)
             ]
         );
+        assert_eq!(
+            parse_track_list("repeat(auto-fit, minmax(50px, 1fr))"),
+            vec![TrackSize::AutoRepeatMinFr {
+                fit: true,
+                min: 50.,
+                fr: 1.
+            }]
+        );
+        assert!(parse_track_list("repeat(auto-fit, 1fr)").is_empty());
         // Pathological input (grid-template-columns-crash.html builds 100k chained repeats) must not
         // expand without bound: the total track count is capped instead of exhausting memory.
         let mut huge = String::new();

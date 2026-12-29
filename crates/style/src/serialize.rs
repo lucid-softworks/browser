@@ -211,6 +211,12 @@ pub(crate) fn track_str(t: TrackSize) -> String {
         TrackSize::Pct(p) => format!("{}%", num(p)),
         TrackSize::Auto => "auto".to_string(),
         TrackSize::AutoRepeatFill(v) => format!("repeat(auto-fill, {})", px(v)),
+        TrackSize::Collapsed => px(0.),
+        TrackSize::AutoRepeatMinFr { fit, min, fr } => format!(
+            "repeat({}, {})",
+            if fit { "auto-fit" } else { "auto-fill" },
+            track_str(TrackSize::MinFr(min, fr))
+        ),
         TrackSize::AutoRepeatFit(v) => format!("repeat(auto-fit, {})", px(v)),
     }
 }

@@ -667,36 +667,8 @@ fn resolved_grid_tracks(
     available: f32,
     gap: f32,
     item_count: usize,
-    columns: bool,
 ) -> String {
-    let mut expanded = Vec::new();
-    for track in tracks {
-        match *track {
-            style::TrackSize::AutoRepeatFill(size) | style::TrackSize::AutoRepeatFit(size) => {
-                let repetitions = (available + gap).max(0.0) / (size + gap).max(f32::EPSILON);
-                // In an indefinite inline axis, auto-fit uses the largest whole number that fits;
-                // the block axis and auto-fill cover the minimum size with a final repetition.
-                let count = if columns && matches!(track, style::TrackSize::AutoRepeatFit(_)) {
-                    repetitions.floor()
-                } else {
-                    repetitions.ceil()
-                } as usize;
-                let count = count.max(1);
-                for index in 0..count {
-                    let used = if matches!(track, style::TrackSize::AutoRepeatFit(_))
-                        && index >= item_count
-                    {
-                        0.0
-                    } else {
-                        size
-                    };
-                    expanded.push(style::TrackSize::Px(used));
-                }
-            }
-            other => expanded.push(other),
-        }
-    }
-    layout::resolve_unmeasured_grid_tracks(expanded, available, gap)
+    layout::resolve_unmeasured_grid_tracks(tracks, available, gap, item_count)
         .into_iter()
         .map(style::serialize_px)
         .collect::<Vec<_>>()
@@ -831,7 +803,7 @@ pub(crate) fn resolved_property(
                     }
                     .max(0.0);
                     let gap = if columns { cs.column_gap } else { cs.row_gap };
-                    resolved_grid_tracks(tracks, available, gap, item_count, columns)
+                    resolved_grid_tracks(tracks, available, gap, item_count)
                 })
             } else if matches!(name.as_str(), "min-width" | "min-height") {
                 with_cascade_map(&state, |doc, map| {
