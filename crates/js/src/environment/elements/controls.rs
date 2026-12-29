@@ -68,6 +68,31 @@ fn caret(ctx: &mut Ctx, el: &Value, text: &Value) -> Js {
     let end = ctx.member_get(text, "length")?;
     activation::keyboard::range(ctx, el, end.clone(), end, &Undefined)
 }
+pub(super) fn option(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
+    if !ctx.is_constructing() {
+        return Err(ctx.make_error("TypeError", "Option requires new"));
+    }
+    let el = creation::create(ctx, &[Value::str("option")], false)?;
+    for (key, arg) in ["textContent", "value"].into_iter().zip(args) {
+        if !matches!(arg, Undefined) {
+            let text = ctx.coerce_string(arg)?;
+            ctx.member_set(&el, key, Value::str(text))?;
+        }
+    }
+    if args.get(2).is_some_and(|arg| arg.boolean_value(ctx)) {
+        ctx.member_set(&el, "defaultSelected", Bool(true))?;
+    }
+    // Construction sets the live selection independently of the attribute,
+    // without marking it dirty like a later assignment to .selected would.
+    let selected = args.get(3).is_some_and(|arg| arg.boolean_value(ctx));
+    let id = node(ctx, &el)?;
+    host_state(ctx)
+        .doc
+        .borrow_mut()
+        .set_option_selected(id, selected);
+    Ok(el)
+}
+
 fn option_value(ctx: &mut Ctx, el: &Value) -> Js {
     let v = attr(ctx, el, "value")?;
     if !matches!(v, Null | Undefined) {

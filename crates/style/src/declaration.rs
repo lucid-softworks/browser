@@ -787,10 +787,18 @@ pub(crate) fn apply_flex_shorthand(style: &mut ComputedStyle, val: &str) {
     }
 }
 
+fn gap_length(value: &str, font_size: f32) -> Option<f32> {
+    if value.eq_ignore_ascii_case("normal") {
+        Some(0.)
+    } else {
+        parse_length_fs(value, font_size).filter(|n| *n >= 0.)
+    }
+}
+
 /// Parse a `gap` value: 1 value → both row & column; 2 values → row column.
 pub(crate) fn parse_gap(val: &str, font_size: f32) -> Option<(f32, f32)> {
     let parts = tokenize_paren_aware(val);
-    let length = |v: &str| parse_length_fs(v, font_size).filter(|n| *n >= 0.);
+    let length = |v: &str| gap_length(v, font_size);
     match parts.as_slice() {
         [one] => {
             let n = length(one)?;
@@ -2981,20 +2989,23 @@ pub(crate) fn apply_declaration(
         // --- Gaps ---
         // The `grid-*-gap` spellings are the original Grid-only names, kept as aliases of the
         // unprefixed properties. Plenty of existing content (and test) still uses them.
-        "gap" | "grid-gap" => {
-            if let Some((r, c)) = parse_gap(val, style.font_size) {
-                style.row_gap = r;
-                style.column_gap = c;
-            }
-        }
-        "row-gap" | "grid-row-gap" => {
-            if let Some(v) = parse_length(val) {
-                style.row_gap = v;
-            }
-        }
-        "column-gap" | "grid-column-gap" => {
-            if let Some(v) = parse_length(val) {
-                style.column_gap = v;
+        "gap" | "grid-gap" | "row-gap" | "grid-row-gap" | "column-gap" | "grid-column-gap" => {
+            let name = prop.strip_prefix("grid-").unwrap_or(prop);
+            // Explicit inheritance copies computed lengths even through ancestors
+            // that don't themselves lay out a flex or grid container.
+            let gaps = match val.trim().to_ascii_lowercase().as_str() {
+                "inherit" => Some((parent.row_gap, parent.column_gap)),
+                "initial" | "unset" => Some((0., 0.)),
+                _ if name == "gap" => parse_gap(val, style.font_size),
+                _ => gap_length(val.trim(), style.font_size).map(|v| (v, v)),
+            };
+            if let Some((row, column)) = gaps {
+                if name != "column-gap" {
+                    style.row_gap = row;
+                }
+                if name != "row-gap" {
+                    style.column_gap = column;
+                }
             }
         }
 

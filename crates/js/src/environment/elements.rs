@@ -387,6 +387,11 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         }
     }
     tables::install(ctx)?;
+    let ctor = ctx.new_native_fn("Option", 0, Rc::new(controls::option));
+    let proto = prototype(ctx, "HTMLOptionElement")?;
+    ctx.set_constructor_prototype(&ctor, &proto);
+    let global = ctx.global_this();
+    hidden(ctx, &global, "Option", ctor)?;
     let select = prototype(ctx, "HTMLSelectElement")?;
     let add = ctx.new_native_fn("add", 1, Rc::new(controls::add_option));
     hidden(ctx, &select, "add", add)?;

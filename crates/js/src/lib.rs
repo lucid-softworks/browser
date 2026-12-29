@@ -3557,6 +3557,34 @@ mod tests {
     }
 
     #[test]
+    fn option_constructor_keeps_default_and_live_selection_independent() {
+        let (_, out) = run_with_dom(
+            html::parse("<select></select>"),
+            vec![r#"
+                const a = new Option("One", "1", true);
+                const b = new Option("Two", undefined, false, true);
+                const c = new Option(null, null);
+                const result = [Option.prototype === HTMLOptionElement.prototype,
+                    a instanceof Option, a.defaultSelected, a.selected, b.selected,
+                    b.hasAttribute("value"), b.value, c.text, c.value, new Option().childNodes.length];
+                const select = document.querySelector("select");
+                select.add(a);
+                select.appendChild(b);
+                result.push(select.options.length, select.value);
+                try { Option(); } catch (e) { result.push(e.name); }
+                result.join("|")
+            "#.to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|true|true|false|true|false|Two|null|null|0|2|Two|TypeError"),
+            "{:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
     fn image_constructor_returns_an_insertable_img_element() {
         let doc = html::parse("<html><body></body></html>");
         let (_d, out) = run_with_dom(
