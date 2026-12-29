@@ -1591,6 +1591,42 @@ mod tests {
     }
 
     #[test]
+    fn cell_link_keeps_title_beside_floated_image() {
+        let mut doc = dom::Document::new();
+        let table = doc.append_element(doc.root(), "table");
+        set_attr(&mut doc, table, "style", "width:400px");
+        let row = doc.append_element(table, "tr");
+        let cell = doc.append_element(row, "td");
+        let link = doc.append_element(cell, "a");
+        let image = doc.append_element(link, "img");
+        set_attr(
+            &mut doc,
+            image,
+            "style",
+            "float:left;width:48px;height:48px",
+        );
+        let title = doc.append_element(link, "span");
+        doc.append_child(title, dom::NodeData::Text("Article".into()));
+        let author = doc.append_element(cell, "span");
+        set_attr(
+            &mut doc,
+            author,
+            "style",
+            "float:right;width:64px;height:20px",
+        );
+        let category = doc.append_element(cell, "div");
+        doc.append_child(category, dom::NodeData::Text("Category".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let icon = rect_of(&tree, image);
+        let text = collect_text_box_list(&tree)[0].dimensions.content;
+        assert!(text.width > 0. && text.x >= icon.x + icon.width);
+        assert!(text.y < icon.y + icon.height);
+        assert!(text.x + text.width <= rect_of(&tree, author).x);
+        assert!(rect_of(&tree, category).y < icon.y + icon.height);
+    }
+
+    #[test]
     fn floated_anchors_in_plain_inline_wrappers_share_the_parent_float_band() {
         let mut doc = dom::Document::new();
         let menu = doc.append_element(doc.root(), "ul");
