@@ -44,12 +44,10 @@ pub(crate) fn update_target(ctx: &mut Ctx, href: &str) {
         .split_once('#')
         .filter(|(_, f)| !f.is_empty())
         .and_then(|(_, fragment)| {
-            find_by_id(&doc, doc.root(), fragment).or_else(|| {
+            doc.find_fragment(fragment).or_else(|| {
                 fragment
                     .contains('%')
-                    .then(|| {
-                        find_by_id(&doc, doc.root(), &primitives::percent_decode_str(fragment))
-                    })
+                    .then(|| doc.find_fragment(&primitives::percent_decode_str(fragment)))
                     .flatten()
             })
         });

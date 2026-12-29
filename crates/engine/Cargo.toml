@@ -24,6 +24,7 @@ layout = { path = "../layout" }
 js = { path = "../js" }
 wurl = { path = "../wurl" }
 image = "0.25"
+gif = "0.14.2"
 jxl-oxide = "0.12.6"
 brotli = "8.0.4"
 flate2 = "1"

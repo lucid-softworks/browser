@@ -2682,6 +2682,33 @@ mod tests {
     }
 
     #[test]
+    fn named_anchor_scrolls_and_defers_to_a_matching_id() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0;height:1200px">
+            <div name="manual index"></div><div style="height:350px"></div>
+            <a name="manual index" style="display:block;height:40px">Index</a>
+            <a name="manual index">Duplicate</a><a name="section">Section</a>
+            <div id="section">By id</div>"#,
+            "named-fragment.html",
+            300,
+            200,
+        );
+        e.console_eval("location.hash='manual%20index'");
+        e.apply_pending_scroll();
+        e.render();
+        assert_eq!(e.console_eval("scrollY"), "350");
+        assert_eq!(
+            e.console_eval("document.querySelector(':target').textContent"),
+            "Index"
+        );
+        e.console_eval("location.hash='section'");
+        assert_eq!(
+            e.console_eval("document.querySelector(':target').textContent"),
+            "By id"
+        );
+    }
+
+    #[test]
     fn fragment_change_scrolls_to_the_newly_visible_target() {
         let mut e = load_rendered(
             r#"<!doctype html><body style="margin:0;height:1200px"><div style="height:350px"></div>

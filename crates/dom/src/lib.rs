@@ -230,6 +230,36 @@ impl Document {
         NodeId(0)
     }
 
+    /// A matching ID anywhere in the document wins over the first
+    /// legacy HTML anchor with the same name, regardless of tree order.
+    pub fn find_fragment(&self, fragment: &str) -> Option<NodeId> {
+        if fragment.is_empty() {
+            return None;
+        }
+        let mut anchor = None;
+        let mut pending = vec![self.root()];
+        while let Some(id) = pending.pop() {
+            let node = self.get(id);
+            if let NodeData::Element(el) = &node.data {
+                if el.id() == Some(fragment) {
+                    return Some(id);
+                }
+                if anchor.is_none()
+                    && el.tag == "a"
+                    && el
+                        .namespace
+                        .as_deref()
+                        .is_none_or(|ns| ns == "http://www.w3.org/1999/xhtml")
+                    && el.attrs.get("name").is_some_and(|name| name == fragment)
+                {
+                    anchor = Some(id);
+                }
+            }
+            pending.extend(node.children.iter().rev().copied());
+        }
+        anchor
+    }
+
     // Node zero is the document, so it can never be a fragment target.
     // Keep this optional index in the document header's existing padding.
     pub fn fragment_target(&self) -> Option<NodeId> {
