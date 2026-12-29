@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 18 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 982 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 19 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 981 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -102,7 +102,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 33 | [gentoo.org](https://gentoo.org) | ✅ 100% passing | 🟠 68.0 / 25.5 | 🟢 15.5 / 40.0 | [fc5bc0da](https://github.com/lucid-softworks/browser/commit/fc5bc0dafc2ea522dc3e2b22b35dd03b8c5e930f) · Verified About, Get started, FOSDEM, Downloads, all five amd64 tabs and fragment scrolling, Back, site dropdown and 600 px menu. Untitled won 5/5 repeat first renders and [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1540) against Chromium 146. |
 | 34 | [freebsd.org](https://freebsd.org) | 🟡 Partial | 🟠 69.6 / 34.9 | 🟢 11.6 / 44.0 | [aafb5b9f](https://github.com/lucid-softworks/browser/commit/aafb5b9f2f81618c35c92770ff9f1422f224f526) · Verified About, 15.2 announcement and notes, download anchor and columns, Back, 600 px menu, theme switching and persistence. Both submitted the scoped handbook search but DuckDuckGo challenged both. Untitled won 5/5 repeat first renders and [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1542) against Chromium 146. |
 | 35 | [openbsd.org](https://openbsd.org) | ✅ 100% passing | 🟠 287.3 / 244.4 | 🟢 238.8 / 264.0 | [6ce94b0e](https://github.com/lucid-softworks/browser/commit/6ce94b0e8d75db701c380e3cf2b3cc687c675f87) · Verified Project Goals, FAQ, Download fragment, 8.0 release, Hardware Platforms, Back, dark mode and 600 px layout. Untitled won 4/5 repeat first renders and [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1544) against Chromium 146. |
-| 36 | [netbsd.org](https://netbsd.org) | 🟡 Partial |  |  | Recent Changes opened. **Sweep** · Both reached the same URL via “About”. Back restored the original URL in Browser. |
+| 36 | [netbsd.org](https://netbsd.org) | ✅ 100% passing | 🟢 9.7 / 18.6 | 🟢 6.8 / 28.0 | [ed87dadd](https://github.com/lucid-softworks/browser/commit/ed87dadd857d3aaca8a472e524e0b07ce21af65d) · Verified About, Recent Changes, Documentation, The NetBSD Guide, 11.1 release notes, amd64, Back, dark mode, desktop menu and independent sidebar scrolling at 600 px. Untitled won 5/5 repeat loads and 5/5 repeat first renders against Chromium 146. |
 | 37 | [slackware.com](https://slackware.com) | 🟡 Partial |  |  | The information page opened. **Sweep** · Browser reported no live page. Chromium’s connection was refused. |
 | 38 | [linuxfromscratch.org](https://linuxfromscratch.org) | 🟡 Partial |  |  | The LFS project homepage opened. **Sweep** · Both reached the same URL via “News”. Back restored the original URL in Browser. |
 | 39 | [distrowatch.com](https://distrowatch.com) | 🟡 Partial |  |  | Scripts reached the execution deadline. **Sweep** · WebDriver failed during Back. |
