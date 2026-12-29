@@ -473,6 +473,20 @@ pub(crate) fn build_children(
         }
     }
 
+    // A hidden, non-interactive generated tooltip must not turn an inline
+    // into a block container. Elide it before anonymous line wrappers are
+    // created. A style change (e.g. :hover) rebuilds its generated box.
+    if parent_style.is_some_and(|s| {
+        s.display == style::Display::Inline && (s.before.is_some() || s.after.is_some())
+    }) {
+        flat.retain(|child| {
+            !(child.generated_pseudo.is_some()
+                && child.style.opacity == 0.
+                && child.style.pointer_events_none
+                && is_out_of_flow(child, styles))
+        });
+    }
+
     if let Some(letter) = parent_style.and_then(|s| s.first_letter.as_deref()) {
         first_letter::apply(&mut flat, letter);
     }

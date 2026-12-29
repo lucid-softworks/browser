@@ -14255,6 +14255,20 @@ mod tests {
     }
 
     #[test]
+    fn invisible_positioned_tooltips_do_not_split_inline_table_content() {
+        let mut e = load_rendered(
+            r#"<style>
+            code,var {position:relative;display:inline flow}
+            code::before,var::after {content:"hint";position:absolute;bottom:100%;opacity:0;pointer-events:none}
+            </style><table><tr><td>cmd</td><td>[<code>-a</code> <var>arg</var>] [<code>-b</code> <var>file</var>]</td></tr></table>"#,
+            "inline-generated-tooltip.html",
+            640,
+            240,
+        );
+        assert_eq!(e.console_eval("document.querySelector('table').offsetHeight < 40 && document.querySelectorAll('var')[1].offsetLeft > document.querySelector('code').offsetLeft"), "true");
+    }
+
+    #[test]
     fn table_center_hint_positions_the_table_and_respects_author_margins() {
         let mut e = load_rendered(
             r#"<style>table {width:100px;border-spacing:0} #override {margin:0}</style>
