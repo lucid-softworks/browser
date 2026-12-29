@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 30 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 970 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 31 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 969 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -126,7 +126,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 57 | [racket-lang.org](https://racket-lang.org) | ✅ 100% passing | 🟠 211.7 / 124.2 | 🟢 135.3 / 136.0 | [4d10668b](https://github.com/lucid-softworks/browser/commit/4d10668b76661a256368f8642a4b4592bc0fa2b5) · Verified header borders and fills at 1280 and 600 px, logo and code separation, all 20 tabs, Books deep link, Donate, Docs, Packages, Download and Back. Untitled won [1/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1590) and 3/5 first renders against Chromium 146. |
 | 58 | [fortran-lang.org](https://fortran-lang.org) | 🟡 Partial | 🟠 348.1 / 80.1 | 🟢 55.2 / 60.0 | [4ed39c02](https://github.com/lucid-softworks/browser/commit/4ed39c02f166844b7ea92d2264cdbc2078ea422d) · Verified More → Roadmap, Back, dark and light themes, the 600 px menu, Learn and search results for “array”. [Header alignment, icons and Learn cards](https://github.com/lucid-softworks/browser/issues/1594) differ. Reusing parsed CSS cut median first render from 63.5 to 50.0 ms in seven paired runs. Untitled won [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1593) and 4/5 first renders against Chromium 146. |
 | 59 | [sqlite.org](https://sqlite.org) | ✅ 100% passing | 🟢 8.7 / 14.8 | 🟢 4.0 / 28.0 | [4d10668b](https://github.com/lucid-softworks/browser/commit/4d10668b76661a256368f8642a4b4592bc0fa2b5) · Verified tagline and navigation spacing, About, Documentation, Download, License, Support, Purchase, Prior Releases, Back, the 480 px menu and 83 documentation results for “window”. Untitled won 5/5 repeat loads and 5/5 first renders against Chromium 146. |
-| 60 | [postgresql.org](https://postgresql.org) | 🟡 Partial |  |  | Documentation opened. The buttons share a row and [#943](https://github.com/lucid-softworks/browser/pull/943) restores the header shading. **Sweep** · Both reached the same URL via “About”. Back restored the original URL in Browser. |
+| 60 | [postgresql.org](https://postgresql.org) | ✅ 100% passing | 🟠 167.7 / 83.4 | 🟢 43.7 / 52.0 | [d60951b6](https://github.com/lucid-softworks/browser/commit/d60951b6f355c6e3a688a29e9885dd91c884c13f) · Verified both hero buttons, eight header destinations through signed-out login, Back, theme switching, the 600 px menu, “vacuum” search, pagination and Routine Vacuuming. Untitled won [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1597) and 5/5 first renders against Chromium 146. |
 | 61 | [mysql.com](https://mysql.com) | 🟡 Partial |  |  | Access denied with HTTP 403. [#922](https://github.com/lucid-softworks/browser/issues/922) **Sweep** · Browser showed an access or server error. |
 | 62 | [mariadb.org](https://mariadb.org) | 🟡 Partial |  |  | Scripts timed out before download navigation. [#918](https://github.com/lucid-softworks/browser/issues/918) **Sweep** · Both reached the same URL via “Documentation”. Back restored the original URL in Browser. |
 | 63 | [redis.io](https://redis.io) | 🟡 Partial |  |  | Slow first paint and long event loop delays. [#930](https://github.com/lucid-softworks/browser/issues/930) **Sweep** · The Browser URL stayed unchanged after clicking the selected link. |
