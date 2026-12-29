@@ -1625,6 +1625,7 @@ pub(crate) fn compute_element_style<'a>(
         box_shadows: Vec::new(),
         transform: None,
         transform_percent: [0.; 4],
+        translate: None,
         transform_origin: (0.5, 0.5),
         // `mask-image` is not inherited; each box starts unmasked.
         mask_image: None,
@@ -2295,6 +2296,7 @@ fn cascade_pseudo(
     ps.box_shadows = Vec::new();
     ps.transform = None;
     ps.transform_percent = [0.; 4];
+    ps.translate = None;
     ps.transform_origin = (0.5, 0.5);
     ps.margin = Edges::default();
     ps.padding = Edges::default();
@@ -2461,6 +2463,7 @@ pub fn compute_pseudo_style(
     ps.box_shadows = Vec::new();
     ps.transform = None;
     ps.transform_percent = [0.; 4];
+    ps.translate = None;
     ps.transform_origin = (0.5, 0.5);
     ps.margin = Edges::default();
     ps.padding = Edges::default();

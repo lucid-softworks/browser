@@ -1646,8 +1646,13 @@ mod tests {
 
     #[test]
     fn gap_one_and_two_values() {
-        assert_eq!(parse_gap("10px"), Some((10.0, 10.0)));
-        assert_eq!(parse_gap("10px 20px"), Some((10.0, 20.0)));
+        assert_eq!(
+            parse_gap("calc(0.25rem * 10) calc(2px + 3px)", 16.),
+            Some((40., 5.))
+        );
+        assert_eq!(parse_gap("10px invalid", 16.), None);
+        assert_eq!(parse_gap("10px", 16.), Some((10.0, 10.0)));
+        assert_eq!(parse_gap("10px 20px", 16.), Some((10.0, 20.0)));
     }
 
     #[test]

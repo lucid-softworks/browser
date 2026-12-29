@@ -295,6 +295,16 @@ pub(crate) fn is_caret_field(el: &dom::ElementData) -> bool {
 
 /// Build the paint style for an element from its computed style.
 pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
+    // Individual translation precedes the transform list in CSS matrix order.
+    let mut transform = cs.transform;
+    let mut percent = cs.transform_percent;
+    if let Some([x, y, u, v]) = cs.translate {
+        let matrix = transform.get_or_insert([1., 0., 0., 1., 0., 0.]);
+        matrix[4] += x;
+        matrix[5] += y;
+        percent[0] += u;
+        percent[3] += v;
+    }
     PaintStyle {
         color: cs.color,
         color_alpha: cs.color_alpha,
@@ -355,7 +365,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         extras: if cs.clip_rect.is_some()
             || cs.background_gradient.is_some()
             || !cs.box_shadows.is_empty()
-            || cs.transform.is_some()
+            || transform.is_some()
             || cs.border_radius != 0.0
             || cs.border_radius_pct.is_some()
             || cs.mask_image.is_some()
@@ -383,8 +393,8 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                 },
                 background_gradient: cs.background_gradient.clone(),
                 box_shadows: cs.box_shadows.clone(),
-                transform: cs.transform,
-                transform_percent: cs.transform_percent,
+                transform,
+                transform_percent: percent,
                 transform_origin: cs.transform_origin,
                 border_radius: cs.border_radius,
                 border_radius_pct: cs.border_radius_pct,
@@ -1231,6 +1241,7 @@ pub(crate) fn build_box(
                 && cs.border == style::Edges::default()
                 && cs.opacity == 1.
                 && cs.transform.is_none()
+                && cs.translate.is_none()
                 && node.parent.and_then(|p| styles.get(&p)).is_some_and(|s| {
                     matches!(s.display, style::Display::Block | style::Display::Inline)
                 })

@@ -4443,6 +4443,20 @@ mod tests {
     }
 
     #[test]
+    fn individual_translate_centers_an_absolute_button_after_layout() {
+        let mut doc = dom::Document::new();
+        let form = doc.append_element(doc.root(), "div");
+        let button = doc.append_element(form, "button");
+        set_attr(&mut doc, form, "style", "position:relative;height:56px");
+        set_attr(&mut doc,button,"style","position:absolute;top:50%;left:0;width:36px;height:36px;border:0;padding:0;translate:0 calc(calc(1 / 2 * 100%) * -1);transform:translateX(5px)");
+        let styles = style::cascade(&doc, &[]);
+        assert_eq!(styles[&button].get_property("translate"), "0px -50%");
+        let root = layout_document(&doc, &styles, 600., 800., &Stub, &HashMap::new(), None);
+        let rect = rect_of(&root, button);
+        assert_eq!((rect.x, rect.y), (5., 10.));
+    }
+
+    #[test]
     fn absolute_menu_respects_static_parent_and_nested_min_width() {
         for (sizing, width) in [("border-box", 180.), ("content-box", 200.)] {
             let mut doc = dom::Document::new();
