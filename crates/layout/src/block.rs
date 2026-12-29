@@ -483,6 +483,40 @@ fn layout_block_beside_floats(
     } else {
         child_ctx
     };
+    if child_ctx.positioned.height != resolve_ctx.positioned.height {
+        // Direct children use the final padding box below. Descendants inside static
+        // wrappers already resolved their percentage top against the provisional height.
+        let mut pending: Vec<_> = boxx
+            .children
+            .iter_mut()
+            .filter(|child| position_of(child, styles) == style::Position::Static)
+            .collect();
+        while let Some(wrapper) = pending.pop() {
+            for child in &mut wrapper.children {
+                match position_of(child, styles) {
+                    style::Position::Static => pending.push(child),
+                    style::Position::Absolute => {
+                        let Some(cs) = style_of(child, styles) else {
+                            continue;
+                        };
+                        if cs.bottom.is_some() || cs.bottom_spec.resolve_px(0.).is_some() {
+                            continue;
+                        }
+                        if let (Some(old), Some(new)) = (
+                            cs.top_spec.resolve_px(child_ctx.positioned.height),
+                            cs.top_spec.resolve_px(resolve_ctx.positioned.height),
+                        ) {
+                            if old == new {
+                                continue;
+                            }
+                            translate_layout_subtree(child, 0., new - old);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
     resolve_out_of_flow(boxx, resolve_ctx, styles, measurer);
 
     // Apply a `position: relative` offset (after normal flow, without affecting siblings).
@@ -981,9 +1015,28 @@ pub(crate) fn layout_multicol(
             style_of(child, styles).is_some_and(|cs| cs.column_span_all)
                 && !is_out_of_flow(child, styles)
         });
-    let close_set = |children: &mut Vec<LayoutBox>, start, top, col, columns: &[f32]| {
+    let close_set = |children: &mut Vec<LayoutBox>, start: usize, top, col, columns: &[f32]| {
         let bottom = columns.iter().copied().fold(top, f32::max);
         // Explicit column breaks already determined the set's height.
+        // For uniform rows, round up to a whole row instead of fragmenting
+        // the middle item when the count is odd.
+        let items = &mut children[start..];
+        if cs.height.is_none() && col == 0 && n > 1 && items.len() > 1 {
+            let row = items[0].dimensions.margin_box().height;
+            if row > 0.
+                && items.iter().all(|item| {
+                    !is_out_of_flow(item, styles) && item.dimensions.margin_box().height == row
+                })
+            {
+                let rows = items.len().div_ceil(n);
+                let height = rows as f32 * row;
+                for (i, item) in items.iter_mut().enumerate().skip(rows) {
+                    let column = (i / rows) as f32;
+                    translate_layout_subtree(item, column * (col_width + gap), -column * height);
+                }
+                return top + height;
+            }
+        }
         if balance && col == 0 {
             balance_column_set(children, start, top, bottom, n, col_width + gap, styles)
         } else {

@@ -7377,6 +7377,40 @@ mod tests {
     }
 
     #[test]
+    fn auto_columns_keep_odd_uniform_rows_whole() {
+        let html = r#"<style>
+            body { margin:0 } section { column-count:2; column-gap:20px }
+            div { height:30px; background:lime } main { height:20px; background:red }
+        </style><section><div></div><div></div><div></div></section><main></main>"#;
+        let e = load_rendered(html, "browser_uniform_columns.html", 320, 200);
+        assert_eq!(px_at(&e, 20, 55), (0, 255, 0));
+        assert_eq!(px_at(&e, 180, 25), (0, 255, 0));
+        assert_eq!(px_at(&e, 180, 35), (255, 255, 255));
+        assert_eq!(px_at(&e, 20, 65), (255, 0, 0));
+    }
+
+    #[test]
+    fn relative_navigation_stacks_above_a_later_positioned_section() {
+        let html = r#"<style>
+          body { margin:0 }
+          nav { position:relative; z-index:2 } nav div { height:40px }
+          a { position:absolute; inset-inline-start:50%; transform:translateX(-50%);
+              inset-block-start:calc(100% + 4px); width:120px; height:60px; background:lime }
+          main { position:relative; background:red; height:100px }
+        </style><header><nav><div><a href="https://example.org/about"></a></div></nav></header><main></main>"#;
+        let e = load_rendered(html, "browser_positioned_nav.html", 320, 200);
+        assert_eq!(px_at(&e, 160, 42), (255, 0, 0));
+        assert_eq!(px_at(&e, 90, 65), (255, 0, 0));
+        for x in [101, 160, 219] {
+            assert_eq!(px_at(&e, x, 65), (0, 255, 0));
+            assert_eq!(
+                e.link_at(x as f32, 65.),
+                Some("https://example.org/about".into())
+            );
+        }
+    }
+
+    #[test]
     fn dropdown_block_static_position_covers_later_controls() {
         let html = r#"<style>
           body { margin:0 }

@@ -1653,6 +1653,13 @@ pub(crate) fn apply_declaration(
     } else {
         val
     };
+    // Resolve logical inset longhands before the physical inset handlers so
+    // percentages and mixed calc() lengths keep their containing-block basis.
+    let physical_inset = prop
+        .starts_with("inset-")
+        .then(|| style.physical_for_logical(prop))
+        .flatten();
+    let prop = physical_inset.as_deref().unwrap_or(prop);
     // Logical sizing longhands resolve to physical width/height (the engine's LTR horizontal-tb
     // assumption), so the existing physical arms below handle them (incl. percentage / min-max).
     let prop = match prop {
