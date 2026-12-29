@@ -313,6 +313,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         is_button: false,
         is_single_line_input: false,
         is_video_poster: false,
+        image_invert: 0.,
         image_fit: None,
         is_iframe: false,
         is_svg: false,
@@ -787,6 +788,13 @@ pub(crate) fn build_replaced_or_control(
         }
         let mut bx = LayoutBox::new(BoxContent::Image(id), paint_style_of(cs), Some(id));
         bx.style.is_iframe = is_frame;
+        // Computed percentages are already normalized to a scalar. Leave
+        // compound filters intact until we can render the entire chain.
+        bx.style.image_invert = cs
+            .extra_properties
+            .get("filter")
+            .and_then(|s| s.strip_prefix("invert(")?.strip_suffix(')')?.parse().ok())
+            .unwrap_or(0.);
         if is_img && !is_frame {
             bx.style.image_fit = match cs.extra_properties.get("object-fit").map(String::as_str) {
                 Some("cover") => Some(ImageFit::Cover),

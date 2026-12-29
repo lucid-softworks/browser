@@ -1,4 +1,4 @@
-//! Break opportunities *inside* a text run (a UAX #14 subset for CJK).
+//! Break opportunities *inside* a text run (hyphens and a UAX #14 subset for CJK).
 //!
 //! Inline layout treats the text between breaking spaces as one atomic unit, so a line can only
 //! ever be broken where the author wrote a space. That is fine for Latin prose but wrong for
@@ -15,7 +15,7 @@
 //!
 //! `word-break` selects between three answers: `normal` gives the ideograph-to-ideograph
 //! opportunities above, `break-all` adds one between every pair including Latin, and `keep-all`
-//! removes the letter-to-letter ones so a run wraps only at spaces. The pair prohibitions apply to
+//! removes the letter-to-letter ones so a run still wraps at hyphens. The pair prohibitions apply to
 //! all three — no value of `word-break` may strand a full stop at the start of a line.
 //!
 //! Normal permits Hangul syllable breaks; keep-all suppresses them.
@@ -81,13 +81,22 @@ fn forbidden_at_line_end(c: char) -> bool {
 ///
 /// The pair prohibitions are checked first because they hold regardless of `word-break`: even
 /// `break-all` must not strand a closing bracket or a full stop at the start of a line.
-fn can_break_between(prev: char, next: char, mode: style::WordBreak) -> bool {
+fn can_break_between(before: Option<char>, prev: char, next: char, mode: style::WordBreak) -> bool {
     if matches!(prev, '\u{a0}' | '\u{202f}' | '\u{2060}' | '\u{feff}')
         || matches!(next, '\u{a0}' | '\u{202f}' | '\u{2060}' | '\u{feff}')
         || forbidden_at_line_start(next)
         || forbidden_at_line_end(prev)
     {
         return false;
+    }
+    // Keep a leading minus with its number, but allow a version or
+    // range after a word-internal hyphen. U+2011 stays nonbreaking.
+    if matches!(prev, '-' | '‐')
+        && (next.is_alphabetic()
+            || next == '-'
+            || (next.is_numeric() && before.is_some_and(char::is_alphanumeric)))
+    {
+        return true;
     }
     // U+3000 IDEOGRAPHIC SPACE is a space, not a typographic letter unit, despite sitting in the CJK
     // punctuation block. `keep-all` only suppresses opportunities *between letters*, so the one after
@@ -103,8 +112,11 @@ fn can_break_between(prev: char, next: char, mode: style::WordBreak) -> bool {
 }
 
 /// Cheap pre-check so the common all-Latin run does no segmentation work at all.
-fn has_ideographic(s: &str) -> bool {
-    s.chars().any(is_ideographic)
+fn has_break_candidate(s: &str, mode: style::WordBreak) -> bool {
+    s.chars().any(|c| {
+        matches!(c, '-' | '‐' | '\u{3000}')
+            || (mode == style::WordBreak::Normal && is_ideographic(c))
+    })
 }
 
 /// Split a run into the largest pieces that must stay together on one line.
@@ -117,38 +129,42 @@ pub(crate) fn segments(run: &str, mode: style::WordBreak) -> Vec<&str> {
     // all-Latin `normal` run costs one cheap pass and no allocation beyond the single-element vec.
     let may_have_break = match mode {
         style::WordBreak::BreakAll => true,
-        style::WordBreak::Normal => has_ideographic(run),
-        // `keep-all` suppresses every letter-to-letter opportunity, leaving only the one after an
-        // ideographic space.
-        style::WordBreak::KeepAll => run.contains('\u{3000}'),
+        _ => has_break_candidate(run, mode),
     };
     if !may_have_break {
         return vec![run];
     }
-    split_at_opportunities(run, |prev, next| can_break_between(prev, next, mode))
+    split_at_opportunities(run, |before, prev, next| {
+        can_break_between(before, prev, next, mode)
+    })
 }
 
 /// The first space stays with its preceding word. Each subsequent preserved
 /// space may occupy a line of its own, even at the end of the run.
 pub(crate) fn break_spaces(run: &str, mode: style::WordBreak) -> Vec<&str> {
-    split_at_opportunities(run, |prev, next| {
+    split_at_opportunities(run, |before, prev, next| {
         matches!(prev, ' ' | '\t')
-            || (!matches!(next, ' ' | '\t') && can_break_between(prev, next, mode))
+            || (!matches!(next, ' ' | '\t') && can_break_between(before, prev, next, mode))
     })
 }
 
-fn split_at_opportunities(run: &str, can_break: impl Fn(char, char) -> bool) -> Vec<&str> {
+fn split_at_opportunities(
+    run: &str,
+    can_break: impl Fn(Option<char>, char, char) -> bool,
+) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0;
+    let mut before = None;
     let mut prev: Option<char> = None;
     for (i, cluster) in crate::text_units::grapheme_indices(run) {
         let c = cluster.chars().next().expect("nonempty grapheme");
         if let Some(p) = prev {
-            if can_break(p, c) {
+            if can_break(before, p, c) {
                 out.push(&run[start..i]);
                 start = i;
             }
         }
+        before = prev;
         prev = Some(c);
     }
     out.push(&run[start..]);
@@ -165,7 +181,15 @@ mod tests {
     }
 
     #[test]
-    fn latin_runs_are_never_segmented() {
+    fn hyphenated_words_wrap_without_splitting_negative_numbers() {
+        assert_eq!(seg("Data-Dumper-1.0"), ["Data-", "Dumper-", "1.0"]);
+        assert_eq!(seg("-123"), ["-123"]);
+        assert_eq!(seg("non‑breaking"), ["non‑breaking"]);
+        assert_eq!(segments("a‐b", style::WordBreak::KeepAll), ["a‐", "b"]);
+    }
+
+    #[test]
+    fn unhyphenated_latin_runs_stay_together() {
         assert_eq!(seg("hello"), vec!["hello"]);
         assert_eq!(seg(""), vec![""]);
     }

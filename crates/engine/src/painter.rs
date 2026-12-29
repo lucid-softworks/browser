@@ -217,6 +217,16 @@ pub(crate) fn xf_rect(xf: &Affine, x: f32, y: f32, w: f32, h: f32) -> Rect {
     }
 }
 
+fn image_sample(mut color: Color, invert: f32, opacity: f32) -> Color {
+    if invert != 0. {
+        for c in [&mut color.r, &mut color.g, &mut color.b] {
+            *c = (f32::from(*c) * (1. - 2. * invert) + 255. * invert).round() as u8;
+        }
+    }
+    color.a = scale_alpha(color.a, opacity);
+    color
+}
+
 /// Map device pixel centers back into the replaced element. A transformed
 /// bounding rectangle alone loses both the orientation and the source axes.
 fn paint_transformed_image(
@@ -260,6 +270,7 @@ fn paint_transformed_image(
             let ix = ((sx * img.w as f32) as u32).min(img.w - 1);
             let iy = ((sy * img.h as f32) as u32).min(img.h - 1);
             let i = (iy as usize * img.w as usize + ix as usize) * 4;
+            let invert = b.style.image_invert;
             let [r, g, b, a] = img.rgba[i..i + 4] else {
                 unreachable!()
             };
@@ -267,12 +278,7 @@ fn paint_transformed_image(
                 x,
                 y,
                 255,
-                Color {
-                    r,
-                    g,
-                    b,
-                    a: scale_alpha(a, opacity),
-                },
+                image_sample(Color { r, g, b, a }, invert, opacity),
             );
         }
     }
@@ -1087,16 +1093,14 @@ pub(crate) fn paint_box_opacity(
                             target.y += y.round() as i32;
                             fb.clip = Some(intersect_clip(saved, dst));
                         }
-                        if opacity >= 0.999 {
+                        if opacity >= 0.999 && b.style.image_invert == 0. {
                             if !video.as_mut().is_some_and(|v| v.reserve(fb, *node, target)) {
                                 fb.blit_rgba(target, &img.rgba, img.w, img.h);
                             }
                         } else {
-                            let mut scaled = img.rgba.clone();
-                            for px in scaled.as_chunks_mut::<4>().0 {
-                                px[3] = scale_alpha(px[3], opacity);
-                            }
-                            fb.blit_rgba(target, &scaled, img.w, img.h);
+                            fb.blit_rgba_with(target, &img.rgba, img.w, img.h, |c| {
+                                image_sample(c, b.style.image_invert, opacity)
+                            });
                         }
                         restore_rounded_corners(fb, corners);
                         fb.clip = saved;

@@ -6819,6 +6819,23 @@ mod tests {
     }
 
     #[test]
+    fn image_invert_filters_samples_without_mutating_shared_pixels() {
+        let red = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let e = load_rendered(
+            &format!(
+                r#"<style>body{{margin:0}}img{{display:block;width:16px;height:16px}}</style>
+        <img style="filter:invert(.50)" src="{red}"><img style="filter:invert(100%);transform:scaleX(-1)" src="{red}"><img src="{red}">"#
+            ),
+            "browser_inverted_image.html",
+            64,
+            64,
+        );
+        assert_eq!(px_at(&e, 8, 8), (128, 128, 128));
+        assert_eq!(px_at(&e, 8, 24), (0, 255, 255));
+        assert_eq!(px_at(&e, 8, 40), (255, 0, 0));
+    }
+
+    #[test]
     fn image_radius_clips_replaced_pixels_without_overflow_hidden() {
         let red = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
         let e = load_rendered(
