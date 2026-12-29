@@ -4289,6 +4289,32 @@ mod tests {
     }
 
     #[test]
+    fn listener_identity_includes_type_and_capture_and_preserves_insertion_order() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const target = new EventTarget(), log = [];
+            const first = () => log.push("a");
+            const second = () => log.push("b");
+            target.addEventListener("x", first);
+            target.addEventListener("x", first, {once:true});
+            target.addEventListener("x", second);
+            target.addEventListener("x", first, true);
+            target.addEventListener("y", first);
+            target.dispatchEvent(new Event("x"));
+            target.dispatchEvent(new Event("x"));
+            target.removeEventListener("x", first);
+            target.addEventListener("x", first);
+            target.dispatchEvent(new Event("x"));
+            target.dispatchEvent(new Event("y"));
+            log.join("")
+        "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(out.value.as_deref(), Some("aabaababaa"));
+    }
+
+    #[test]
     fn event_dispatch_handles_listener_replacement_and_passive_cancelation() {
         let out = env_eval(
             "https://example.test/",

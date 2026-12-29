@@ -3,18 +3,26 @@
 use super::*;
 use crate::environment::activation;
 
+// The target's traced slot keeps a registered callback alive, so its
+// object address is stable for the lifetime of this key.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ListenerKey {
+    kind: Rc<str>,
+    address: usize,
+    capture: bool,
+}
+
 struct Listener {
-    kind: String,
+    key: ListenerKey,
     callback: WeakObject,
     slot: usize,
-    capture: bool,
     once: bool,
     passive: bool,
     removed: Cell<bool>,
 }
 #[derive(Default)]
 struct Registry {
-    entries: Vec<Rc<Listener>>,
+    entries: indexmap::IndexMap<ListenerKey, Rc<Listener>>,
     free: Vec<usize>,
 }
 type List = Rc<RefCell<Registry>>;
@@ -46,7 +54,7 @@ fn remove(ctx: &mut Ctx, owner: &Value, list: &List, entry: &Rc<Listener>) -> Js
     if !entry.removed.replace(true) {
         {
             let mut data = list.borrow_mut();
-            data.entries.retain(|v| !Rc::ptr_eq(v, entry));
+            data.entries.shift_remove(&entry.key);
             data.free.push(entry.slot);
         }
         ctx.member_set(owner, &entry.slot.to_string(), Undefined)?;
@@ -107,18 +115,12 @@ fn register(ctx: &mut Ctx, target: &Value, owner: Value, args: &[Value], add: bo
     let Some(list) = registry(ctx, &owner, add) else {
         return Ok(Undefined);
     };
-    let existing = list
-        .borrow()
-        .entries
-        .iter()
-        .find(|v| {
-            v.kind == kind
-                && v.capture == capture
-                && v.callback
-                    .upgrade()
-                    .is_some_and(|cb| ctx.values_strict_equal(&cb, callback))
-        })
-        .cloned();
+    let key = ListenerKey {
+        kind: kind.as_str().into(),
+        address: ctx.object_addr(callback).expect("listener is an object"),
+        capture,
+    };
+    let existing = list.borrow().entries.get(&key).cloned();
     if let Some(entry) = existing {
         if !add {
             remove(ctx, &owner, &list, &entry)?;
@@ -144,15 +146,14 @@ fn register(ctx: &mut Ctx, target: &Value, owner: Value, args: &[Value], add: bo
     };
     ctx.member_set(&owner, &slot.to_string(), callback.clone())?;
     let entry = Rc::new(Listener {
-        kind,
+        key: key.clone(),
         callback: weak,
         slot,
-        capture,
         once,
         passive,
         removed: Cell::new(false),
     });
-    list.borrow_mut().entries.push(entry.clone());
+    list.borrow_mut().entries.insert(key, entry.clone());
     let subscribe = field(ctx, &signal, "addEventListener")?;
     if subscribe.is_callable() {
         let owner = WeakObject::new(&owner).unwrap();
@@ -190,9 +191,17 @@ impl Dispatch<'_> {
         if let Some(list) = registry(ctx, &owner, false) {
             // Snapshot registrations, not JS callbacks. Removal during dispatch
             // invalidates an entry even if the same function is registered again.
-            let entries = list.borrow().entries.clone();
+            let entries: Vec<_> = list
+                .borrow()
+                .entries
+                .values()
+                .filter(|entry| {
+                    entry.key.capture == capture && entry.key.kind.as_ref() == self.kind
+                })
+                .cloned()
+                .collect();
             for entry in entries {
-                if entry.removed.get() || entry.capture != capture || entry.kind != self.kind {
+                if entry.removed.get() {
                     continue;
                 }
                 let Some(cb) = entry.callback.upgrade() else {
