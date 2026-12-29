@@ -357,27 +357,69 @@ fn font_face_unicode_intervals() {
 
 /// Ordered URL candidates shared by @font-face and the FontFace constructor.
 pub fn font_sources(v: &str) -> Vec<String> {
+    font_source_list(v).unwrap_or_default()
+}
+
+// Distinguish a valid list with no usable URLs from an invalid descriptor.
+// The former still supersedes an earlier src declaration.
+fn font_source_list(v: &str) -> Option<Vec<String>> {
     let mut src = Vec::new();
-    // Split the comma-separated source list and keep each `url(...)`'s target.
+    let mut valid = false;
     for part in split_top_level_commas(v) {
         let part = part.trim();
-        if let Some(rest) = part.strip_prefix("url(") {
-            if let Some(idx) = rest.find(')') {
-                if let Some(u) = strip_url_or_string(&format!("url({}", &rest[..=idx])) {
-                    if !u.is_empty() {
-                        src.push(u);
-                    }
+        if part
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("local("))
+        {
+            valid |= part.contains(')');
+            continue;
+        }
+        let Some(rest) = part.strip_prefix("url(") else {
+            continue;
+        };
+        let Some((url, tail)) = rest.split_once(')') else {
+            continue;
+        };
+        let Some(u) = strip_url_or_string(&format!("url({url})")).filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        valid = true;
+        let tail = tail.trim_start();
+        if tail
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("format("))
+        {
+            if let Some((hint, _)) = tail[7..].split_once(')') {
+                // The font loader cannot decode EOT or SVG font containers.
+                // Without a hint, try the bytes regardless of file extension.
+                let format = hint.trim().trim_matches(['\'', '"']);
+                if format.eq_ignore_ascii_case("embedded-opentype")
+                    || format.eq_ignore_ascii_case("svg")
+                {
+                    continue;
                 }
             }
         }
+        src.push(u);
     }
-
-    src
+    valid.then_some(src)
 }
 
-/// Parse an `@font-face` descriptor body into a [`FontFaceRule`]. Requires a `font-family` and at
-/// least one `url(...)` in `src`; returns `None` otherwise. `local(...)` and `format(...)` parts of
-/// `src` are ignored — only the fetchable `url(...)` sources are kept, in declared order.
+#[test]
+fn unsupported_font_formats_skip_only_marked_candidates() {
+    assert_eq!(
+        font_sources(
+            r#"url(legacy) format("embedded-opentype"), url(a) FORMAT('WOFF'), url(b) format(SVG), url(c.eot)"#
+        ),
+        ["a", "c.eot"]
+    );
+    assert!(parse_font_face_body(
+        "font-family: Demo; src: url(old.ttf); src: url(legacy) format('embedded-opentype')"
+    )
+    .is_none());
+}
+
+/// Parse a family and its usable URL sources in fallback order.
 fn parse_font_face_body(body: &str) -> Option<FontFaceRule> {
     let mut family: Option<String> = None;
     let mut weight = None;
@@ -417,8 +459,7 @@ fn parse_font_face_body(body: &str) -> Option<FontFaceRule> {
             "src" => {
                 // A later source list replaces the legacy descriptor. Only
                 // candidates within that list are fallbacks for one another.
-                let candidates = font_sources(&v);
-                if !candidates.is_empty() || v.trim_start().starts_with("local(") {
+                if let Some(candidates) = font_source_list(&v) {
                     src = candidates;
                 }
             }
