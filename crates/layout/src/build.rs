@@ -1514,10 +1514,15 @@ pub(crate) fn push_li_marker(
         if mps.font_size <= 0.0 {
             mps.font_size = 16.0;
         }
-        children.insert(
-            0,
-            LayoutBox::new(BoxContent::Marker(marker.into()), mps, Some(id)),
-        );
+        // Summary markers occupy space inside the line, ahead of authored
+        // ::before content. Ordinary list markers hang outside the line.
+        let content = if matches!(&doc.get(id).data, dom::NodeData::Element(el) if el.tag == "summary")
+        {
+            BoxContent::Text(format!("{marker} "))
+        } else {
+            BoxContent::Marker(marker.into())
+        };
+        children.insert(0, LayoutBox::new(content, mps, Some(id)));
     }
 }
 
@@ -1529,6 +1534,8 @@ pub(crate) fn li_marker_text(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<String> {
     match cs.list_style_type {
+        style::ListStyleType::DisclosureClosed => Some("▸".into()),
+        style::ListStyleType::DisclosureOpen => Some("▾".into()),
         style::ListStyleType::None => None,
         style::ListStyleType::Disc => Some("\u{2022}".to_string()), // •
         style::ListStyleType::Circle => Some("\u{25E6}".to_string()), // ◦

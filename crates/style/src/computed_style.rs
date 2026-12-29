@@ -699,6 +699,8 @@ impl ComputedStyle {
             }
             .to_string(),
             "list-style-type" => match self.list_style_type {
+                ListStyleType::DisclosureOpen => "disclosure-open",
+                ListStyleType::DisclosureClosed => "disclosure-closed",
                 ListStyleType::Disc => "disc",
                 ListStyleType::Circle => "circle",
                 ListStyleType::Square => "square",

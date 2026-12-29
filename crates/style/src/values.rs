@@ -1056,6 +1056,8 @@ pub enum ListStyleType {
     Square,
     /// `1.`, `2.`, `3.` … (the `ol` default).
     Decimal,
+    DisclosureOpen,
+    DisclosureClosed,
     /// No marker.
     None,
 }

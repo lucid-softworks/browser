@@ -452,6 +452,8 @@ pub fn counter_style_name(value: &str) -> String {
 /// Parse a single `list-style-type` keyword into a [`ListStyleType`] (None for unknown tokens).
 pub(crate) fn parse_list_style_type(val: &str) -> Option<ListStyleType> {
     match val.trim().to_ascii_lowercase().as_str() {
+        "disclosure-open" => Some(ListStyleType::DisclosureOpen),
+        "disclosure-closed" => Some(ListStyleType::DisclosureClosed),
         "disc" => Some(ListStyleType::Disc),
         "circle" => Some(ListStyleType::Circle),
         "square" => Some(ListStyleType::Square),

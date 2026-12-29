@@ -1176,6 +1176,7 @@ pub(crate) fn set_dom_attribute(state: &HostState, n: dom::NodeId, name: String,
     } else {
         None
     };
+    let mut group = None;
     if let dom::NodeData::Element(e) = &mut state.doc.borrow_mut().get_mut(n).data {
         if attr_names_document(e, &name) {
             state.bump_document_names();
@@ -1184,6 +1185,18 @@ pub(crate) fn set_dom_attribute(state: &HostState, n: dom::NodeId, name: String,
             state.file_lists.borrow_mut().remove(&n);
         }
         let previous = e.attrs.insert(name.clone(), value);
+        if e.tag == "details"
+            && ((name == "open" && previous.is_none())
+                || (name == "name"
+                    && e.attrs.contains_key("open")
+                    && previous.as_ref() != e.attrs.get("name")))
+        {
+            group = e
+                .attrs
+                .get("name")
+                .filter(|v| !v.is_empty())
+                .map(|v| (v.clone(), name == "open"));
+        }
         if name == "type" && e.tag == "input" {
             environment::input::type_changed(e, previous.as_deref());
         }
@@ -1203,6 +1216,39 @@ pub(crate) fn set_dom_attribute(state: &HostState, n: dom::NodeId, name: String,
         added: Vec::new(),
         removed: Vec::new(),
     });
+    if let Some((group, opening)) = group {
+        enforce_details_group(state, n, &group, opening);
+    }
+}
+
+// Opening a member closes its peers. An already-open element joining a
+// group instead yields to the existing member. Groups are tree-scoped.
+fn enforce_details_group(state: &HostState, id: dom::NodeId, name: &str, opening: bool) {
+    let doc = state.doc.borrow();
+    let mut root = id;
+    while let Some(parent) = doc.get(root).parent {
+        root = parent;
+    }
+    let mut close = Vec::new();
+    let mut stack = vec![root];
+    while let Some(other) = stack.pop() {
+        let node = doc.get(other);
+        if other != id
+            && matches!(&node.data, dom::NodeData::Element(e)
+            if e.tag == "details" && e.attrs.contains_key("open") && e.attrs.get("name").is_some_and(|v| v == name))
+        {
+            if !opening {
+                close.push(id);
+                break;
+            }
+            close.push(other);
+        }
+        stack.extend(node.children.iter().rev().copied());
+    }
+    drop(doc);
+    for target in close {
+        remove_dom_attribute(state, target, "open".into());
+    }
 }
 
 /// `__removeAttr(id, name)`
