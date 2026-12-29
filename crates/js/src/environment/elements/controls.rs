@@ -128,6 +128,71 @@ pub(crate) fn inserted(doc: &mut Document, root: NodeId) -> bool {
     }
     false
 }
+/// HTMLSelectElement.add and HTMLOptionsCollection.add share the flattened
+/// index, but insertion happens inside the reference option's actual parent.
+pub(super) fn add_option(ctx: &mut Ctx, el: Value, args: &[Value]) -> Js {
+    let select = reflection::checked_receiver(ctx, &el, "HTMLSelectElement")?;
+    let item = arg(args, 0);
+    let child = reflection::checked_receiver(ctx, item, "HTMLOptionElement")
+        .or_else(|_| reflection::checked_receiver(ctx, item, "HTMLOptGroupElement"))?;
+    let state = host_state(ctx);
+    let before = arg(args, 1);
+    let reference = if matches!(before, Null | Undefined) {
+        None
+    } else if let Ok(id) = reflection::checked_receiver(ctx, before, "HTMLElement") {
+        Some(id)
+    } else {
+        let n = ctx.coerce_number(before)?;
+        let index = if n.is_finite() {
+            n.trunc().rem_euclid(4294967296.) as u32
+        } else {
+            0
+        };
+        state
+            .doc
+            .borrow()
+            .select_options(select)
+            .get(index as usize)
+            .copied()
+    };
+    let ancestor = |start, target| {
+        let doc = state.doc.borrow();
+        let mut cur = doc.get(start).parent;
+        while let Some(id) = cur {
+            if id == target {
+                return true;
+            }
+            cur = doc.get(id).parent;
+        }
+        false
+    };
+    if ancestor(select, child) {
+        return Err(exception(
+            ctx,
+            "HierarchyRequestError",
+            "Cannot insert an ancestor",
+        ));
+    }
+    let (parent, reference) = if let Some(id) = reference {
+        if !ancestor(id, select) {
+            return Err(exception(
+                ctx,
+                "NotFoundError",
+                "Reference is outside the select",
+            ));
+        }
+        if child == id {
+            return Ok(Undefined);
+        }
+        let parent = state.doc.borrow().get(id).parent.unwrap();
+        (parent, creation::document::wrap(ctx, id)?)
+    } else {
+        (select, Null)
+    };
+    crate::mutations::insert_before(ctx, parent, item.clone(), reference)?;
+    Ok(Undefined)
+}
+
 fn select(ctx: &mut Ctx, el: Value, key: &str, value: Option<&Value>) -> Js {
     let id = node(ctx, &el)?;
     let state = host_state(ctx);
@@ -179,6 +244,11 @@ fn select(ctx: &mut Ctx, el: Value, key: &str, value: Option<&Value>) -> Js {
         );
         let resolve = bind(ctx, resolve, std::slice::from_ref(&el))?;
         let list = call(ctx, "__makeHTMLCollection", &[resolve])?;
+        if !selected {
+            let add = ctx.new_native_fn("add", 1, Rc::new(add_option));
+            let bound = bind(ctx, add, std::slice::from_ref(&el))?;
+            hidden(ctx, &list, "add", bound)?;
+        }
         hidden(ctx, &el, cache, list.clone())?;
         return Ok(list);
     }

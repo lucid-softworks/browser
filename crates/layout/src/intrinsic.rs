@@ -207,6 +207,10 @@ pub(crate) fn intrinsic_width_for(
     let b = boxx.dimensions.border;
     let edges = p.left + p.right + b.left + b.right;
 
+    if let Some(width) = boxx.select_width {
+        return edges + width;
+    }
+
     // A text input's preferred width is stable across placeholder, value
     // and focus changes. Reserve a wide final glyph and the search clear button.
     if let Some((columns, search)) = boxx.input_size {

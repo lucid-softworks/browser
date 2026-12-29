@@ -385,6 +385,9 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
             if k=="matches"{hidden(ctx,&proto,"webkitMatchesSelector",f)?;}
         }
     }
+    let select = prototype(ctx, "HTMLSelectElement")?;
+    let add = ctx.new_native_fn("add", 1, Rc::new(controls::add_option));
+    hidden(ctx, &select, "add", add)?;
     let input = prototype(ctx, "HTMLInputElement")?;
     let show = ctx.new_native_fn("showPicker", 0, Rc::new(controls::show_picker));
     hidden(ctx, &input, "showPicker", show)?;

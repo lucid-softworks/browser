@@ -14524,6 +14524,40 @@ mod tests {
     }
 
     #[test]
+    fn select_add_resolves_indices_inside_groups_and_preserves_selected_options() {
+        let doc = html::parse("<body><select id=s></select>");
+        let script = r#"
+            const s = document.getElementById('s'), opts = s.options;
+            function option(text) {
+                const o = document.createElement('option');
+                o.text = text;
+                return o;
+            }
+            const group = document.createElement('optgroup');
+            const b = option('B');
+            group.appendChild(b);
+            s.add(group);
+            const a = option('A');
+            opts.add(a, 0);
+            const c = option('C');
+            c.selected = true;
+            s.add(c, -1);
+            s.add(b, a);
+            s.add(a, a);
+            const result = [opts.length, opts[0] === b, a.parentNode === group, s.value, s.selectedIndex];
+            try { s.add(option('D'), document.body); } catch (e) { result.push(e.name); }
+            try { s.add(document.createElement('div')); } catch (e) { result.push(e.name); }
+            result.join('|')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("3|true|true|C|2|NotFoundError|TypeError"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn select_options_remain_live_across_mutation_and_selection() {
         let doc = html::parse(
             "<html><body><select id=s><option value=a>A</option></select></body></html>",

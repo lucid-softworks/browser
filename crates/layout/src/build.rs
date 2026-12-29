@@ -200,6 +200,29 @@ pub(crate) fn size_widget_box(
     bx.dimensions.content.height = cs.height.unwrap_or(default_h).max(1.0);
 }
 
+fn option_label(doc: &dom::Document, opt: dom::NodeId) -> String {
+    if let dom::NodeData::Element(el) = &doc.get(opt).data {
+        if let Some(label) = el.attrs.get("label").filter(|s| !s.is_empty()) {
+            return label.clone();
+        }
+    }
+    let mut s = String::new();
+    fn gather(doc: &dom::Document, id: dom::NodeId, s: &mut String) {
+        for &child in &doc.get(id).children {
+            if child.0 >= doc.len() {
+                continue;
+            }
+            match &doc.get(child).data {
+                dom::NodeData::Text(t) => s.push_str(t),
+                dom::NodeData::Element(_) => gather(doc, child, s),
+                _ => {}
+            }
+        }
+    }
+    gather(doc, opt, &mut s);
+    collapse_whitespace(&s)
+}
+
 /// The label a `<select>` (id `select_id`) should display in its (single-line) dropdown control:
 /// the text of its selected `<option>`. Walks all descendant `<option>` elements depth-first
 /// (including those nested inside `<optgroup>`), and picks, in priority order:
@@ -216,24 +239,7 @@ pub(crate) fn selected_option_text(doc: &dom::Document, select_id: dom::NodeId) 
         return String::new();
     }
 
-    // The collapsed text content of an <option> (its descendant text nodes).
-    let option_text = |opt: dom::NodeId| -> String {
-        let mut s = String::new();
-        fn gather(doc: &dom::Document, id: dom::NodeId, s: &mut String) {
-            for &child in &doc.get(id).children {
-                if child.0 >= doc.len() {
-                    continue;
-                }
-                match &doc.get(child).data {
-                    dom::NodeData::Text(t) => s.push_str(t),
-                    dom::NodeData::Element(_) => gather(doc, child, s),
-                    _ => {}
-                }
-            }
-        }
-        gather(doc, opt, &mut s);
-        collapse_whitespace(&s)
-    };
+    let option_text = |opt| option_label(doc, opt);
 
     // Prefer current selectedness over the original content attribute.
     let selected = doc.selected_options(select_id);
@@ -1197,6 +1203,26 @@ pub(crate) fn build_box(
                 if let Some(mut produced) =
                     build_replaced_or_control(doc, el, id, cs, intrinsic_sizes, focused)
                 {
+                    if el.tag == "select" {
+                        // The closed control paints only one label, but its intrinsic
+                        // width must accommodate every option, including optgroups.
+                        let measure = |text: &str| {
+                            crate::inline::run_width(
+                                bx_ctx.measurer,
+                                text,
+                                cs.font_size,
+                                cs.font_weight,
+                                cs.letter_spacing,
+                                cs.font_family.as_deref(),
+                            )
+                        };
+                        let widest = doc
+                            .select_options(id)
+                            .into_iter()
+                            .map(|option| measure(&option_label(doc, option)))
+                            .fold(0.0, f32::max);
+                        produced.select_width = Some(widest + measure("  ▾"));
+                    }
                     if produced.input_size.is_some() || produced.textarea_grid.is_some() {
                         apply_ch_lengths(&mut produced, cs, bx_ctx.measurer);
                     }

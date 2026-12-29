@@ -949,7 +949,18 @@ pub(crate) fn collect_inline_items(
                 cb_width
             } else {
                 let preferred = intrinsic_width(&child, styles, measurer) + m.left + m.right;
-                if preferred > cb_width && display_of(&child, styles) == style::Display::InlineBlock
+                if preferred > cb_width && display_of(&child, styles) == style::Display::InlineFlex
+                {
+                    // An auto-sized inline flex container also uses fit-content.
+                    // A wrapping row can break between items instead of expanding
+                    // the line to the sum of all its max-content contributions.
+                    let minimum =
+                        crate::intrinsic::intrinsic_width_for(&child, styles, measurer, true)
+                            + m.left
+                            + m.right;
+                    preferred.min(cb_width.max(minimum))
+                } else if preferred > cb_width
+                    && display_of(&child, styles) == style::Display::InlineBlock
                 {
                     let minimum = crate::table::cell_min_content_width(&child, styles, measurer)
                         + m.left

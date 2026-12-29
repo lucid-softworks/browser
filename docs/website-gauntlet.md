@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 21 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 979 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 22 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 978 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -113,7 +113,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 44 | [rubygems.org](https://rubygems.org) | ✅ 100% passing | 🟠 123.7 / 28.3 | 🟢 24.6 / 32.0 | [0a44556d](https://github.com/lucid-softworks/browser/commit/0a44556d0335a70c73b09f642d972b3c28d87663) · Verified Explore, Back, Rails autocomplete, search submission, gem details, versions, installation instructions, Stats, dark mode and the 600 px menu. [Cosmetic differences](https://github.com/lucid-softworks/browser/issues/1560) remain. Untitled won 5/5 repeat first renders and [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1559) against Chromium 146. |
 | 45 | [crates.io](https://crates.io) | 🟡 Partial | 🟠 703.6 / 104.5 | 🟠 836.5 / 160.0 | [9f0ed6fa](https://github.com/lucid-softworks/browser/commit/9f0ed6fa18eabfe437ff0884308aceb92d6ca9f5) · Verified news, the 600 px menu, dark mode, outside dismissal, Serde search, README, versions, dependencies and Back. [Snow overlaps news and metadata wraps early](https://github.com/lucid-softworks/browser/issues/1562). Untitled won [0/5 repeat loads and first renders](https://github.com/lucid-softworks/browser/issues/1563) against Chromium 146. |
 | 46 | [pkg.go.dev](https://pkg.go.dev) | ✅ 100% passing | 🟢 30.5 / 61.0 | 🟢 9.8 / 40.0 | [02cf8964](https://github.com/lucid-softworks/browser/commit/02cf8964230ee8373b5f20d696e7435be014d57a) · Verified the cookie notice, mobile menu, carousel, Search Help, Unmarshal example, Back, typed search and the highlighted encoding/json function 70 px below the viewport top. [Minor differences](https://github.com/lucid-softworks/browser/issues/1565) remain. Untitled won 5/5 repeat loads and first renders against Chromium 146. |
-| 47 | [docs.python.org](https://docs.python.org) | 🟡 Partial |  |  | The Python tutorial opened. **Sweep** · Browser navigated via “index”. Back restored the original URL in Browser. |
+| 47 | [docs.python.org](https://docs.python.org) | ✅ 100% passing | 🟢 63.9 / 72.1 | 🟢 19.8 / 80.0 | [4dc56eb6](https://github.com/lucid-softworks/browser/commit/4dc56eb6098552c29bdfdeae9a0db0997f944883) · Verified Tutorial, introduction, Back, index through Z, asyncio search and module, 600 px menu, and theme, Python 3.14 and French switches via DOM events. [Header and form styling differences](https://github.com/lucid-softworks/browser/issues/1567) remain. Untitled won 4/5 repeat loads and 5/5 first renders against Chromium 146. |
 | 48 | [cppreference.com](https://cppreference.com) | 🟡 Partial |  |  | The C++ reference opened. **Sweep** · Both reached the same URL via “Comments”. Back restored the original URL in Browser. |
 | 49 | [cplusplus.com](https://cplusplus.com) | 🟡 Partial |  |  | Scripts reached the execution deadline. **Sweep** · The Browser URL stayed unchanged after clicking “ARTICLES”. Chromium navigated. |
 | 50 | [php.net](https://php.net) | 🟡 Partial |  |  | Documentation opened. **Sweep** · Both reached the same URL via “Documentation”. Back restored the original URL in Browser. |
