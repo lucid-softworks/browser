@@ -407,6 +407,9 @@ pub(crate) fn cell_min_content_width(
                 max_word = max_word.max(image_floor(child, styles));
                 continue;
             }
+            if matches!(child.content, BoxContent::Block) {
+                max_word = max_word.max(crate::intrinsic::definite_min_border_width(child, styles));
+            }
             if matches!(child.content, BoxContent::Block) && explicit_width(child, styles).is_some()
             {
                 max_word = max_word.max(intrinsic_width(child, styles, measurer));

@@ -1168,37 +1168,7 @@ pub(crate) fn is_css_ident(s: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii())
 }
 
-/// Consume one escape, including the optional whitespace terminating a hex escape.
-pub(crate) fn consume_escape(chars: &[char], i: &mut usize) -> Option<char> {
-    *i += 1;
-    let first = *chars.get(*i)?;
-    if !first.is_ascii_hexdigit() {
-        *i += 1;
-        return match first {
-            '\n' | '\r' | '\x0c' => None,
-            '\0' => Some(char::REPLACEMENT_CHARACTER),
-            c => Some(c),
-        };
-    }
-    let mut code = 0;
-    for _ in 0..6 {
-        let Some(digit) = chars.get(*i).and_then(|c| c.to_digit(16)) else {
-            break;
-        };
-        code = code * 16 + digit;
-        *i += 1;
-    }
-    if chars.get(*i..*i + 2) == Some(&['\r', '\n']) {
-        *i += 2;
-    } else if chars.get(*i).is_some_and(char::is_ascii_whitespace) {
-        *i += 1;
-    }
-    Some(
-        char::from_u32(code)
-            .filter(|&c| c != '\0')
-            .unwrap_or(char::REPLACEMENT_CHARACTER),
-    )
-}
+pub(crate) use css::consume_escape;
 
 /// Decode a CSS identifier that may contain escapes (`\61`, `\ `, …). Returns `None` if the input
 /// isn't a valid identifier (contains a raw delimiter, etc.). Used to normalize pseudo-element

@@ -159,6 +159,25 @@ fn row_contribution(
     contribution
 }
 
+pub(crate) fn definite_min_border_width(
+    child: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> f32 {
+    let Some(cs) = style_of(child, styles) else {
+        return 0.;
+    };
+    let Some(style::SizeConstraint::Px(min)) = cs.min_width else {
+        return 0.;
+    };
+    let d = child.dimensions;
+    let edges = d.padding.left + d.padding.right + d.border.left + d.border.right;
+    if cs.box_sizing == style::BoxSizing::BorderBox {
+        min.max(edges)
+    } else {
+        min + edges
+    }
+}
+
 pub(crate) fn intrinsic_width_for(
     boxx: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
@@ -480,7 +499,9 @@ fn intrinsic_line_width(
                 // margins do not feed back into the next intrinsic measurement.
                 let margins =
                     style_of(child, styles).map_or(0.0, |s| s.margin.left + s.margin.right);
-                max_block = max_block.max(intrinsic_width(child, styles, measurer) + margins);
+                let width = intrinsic_width(child, styles, measurer)
+                    .max(definite_min_border_width(child, styles));
+                max_block = max_block.max(width + margins);
             }
             _ => {}
         }

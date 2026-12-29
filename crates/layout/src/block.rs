@@ -1588,7 +1588,9 @@ pub(crate) fn resolve_out_of_flow(
                     if block_flow
                         && style_of(child, styles).is_some_and(|s| s.static_position_block)
                     {
-                        block_cursor
+                        // A first child still has a static position in its
+                        // in-flow parent, even when a higher ancestor positions it.
+                        block_cursor.or(Some((parent_content.x, parent_content.y)))
                     } else {
                         inline_cursor.or(block_cursor)
                     },

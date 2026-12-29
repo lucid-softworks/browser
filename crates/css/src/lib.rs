@@ -420,6 +420,122 @@ fn unsupported_font_formats_skip_only_marked_candidates() {
 }
 
 /// Parse a family and its usable URL sources in fallback order.
+/// Consume one escape, including the optional whitespace terminating a hex escape.
+pub fn consume_escape(chars: &[char], i: &mut usize) -> Option<char> {
+    *i += 1;
+    let first = *chars.get(*i)?;
+    if !first.is_ascii_hexdigit() {
+        *i += 1;
+        return match first {
+            '\n' | '\r' | '\x0c' => None,
+            '\0' => Some(char::REPLACEMENT_CHARACTER),
+            c => Some(c),
+        };
+    }
+    let mut code = 0;
+    for _ in 0..6 {
+        let Some(digit) = chars.get(*i).and_then(|c| c.to_digit(16)) else {
+            break;
+        };
+        code = code * 16 + digit;
+        *i += 1;
+    }
+    if chars.get(*i..*i + 2) == Some(&['\r', '\n']) {
+        *i += 2;
+    } else if chars.get(*i).is_some_and(char::is_ascii_whitespace) {
+        *i += 1;
+    }
+    Some(
+        char::from_u32(code)
+            .filter(|&c| c != '\0')
+            .unwrap_or(char::REPLACEMENT_CHARACTER),
+    )
+}
+
+// Validate token starts before decoding escapes. An escaped digit may begin
+// an identifier, but a literal leading digit would start a number or dimension.
+pub fn family_words(chars: &[char]) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let mut word = String::new();
+        let start = i;
+        while i < chars.len() && !chars[i].is_ascii_whitespace() {
+            let c = chars[i];
+            if c == '\\' {
+                word.push(consume_escape(chars, &mut i)?);
+            } else {
+                let digit_allowed = i > start && !(i == start + 1 && chars[start] == '-');
+                if c.is_ascii()
+                    && !(c.is_ascii_alphabetic()
+                        || matches!(c, '-' | '_')
+                        || digit_allowed && c.is_ascii_digit())
+                {
+                    return None;
+                }
+                word.push(c);
+                i += 1;
+            }
+        }
+        if chars[start..i] == ['-'] {
+            return None;
+        }
+        words.push(word);
+    }
+    Some(words)
+}
+
+/// Decode the interior of a quoted family name, preserving literal spaces.
+pub fn decode_family_string(chars: &[char]) -> Option<String> {
+    let mut name = String::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' {
+            if matches!(chars.get(i + 1), Some('\n' | '\r' | '\x0c')) {
+                i += if chars[i + 1..].starts_with(&['\r', '\n']) {
+                    3
+                } else {
+                    2
+                };
+            } else {
+                name.push(consume_escape(chars, &mut i)?);
+            }
+        } else {
+            name.push(chars[i]);
+            i += 1;
+        }
+    }
+    Some(name)
+}
+
+fn face_family(value: &str) -> Option<String> {
+    let chars: Vec<_> = value.trim().chars().collect();
+    let name = match chars.as_slice() {
+        [quote @ ('\'' | '"'), body @ .., end] if quote == end => decode_family_string(body)?,
+        _ => family_words(&chars)?.join(" "),
+    };
+    (!name.is_empty()).then_some(name)
+}
+
+#[test]
+fn face_families_match_decoded_css_names() {
+    for (value, expected) in [
+        (r"Icon   Family\ 7 Free", "Icon Family 7 Free"),
+        (r"Source Sans\20 3", "Source Sans 3"),
+        (r#" "A  B\20 C" "#, "A  B C"),
+        (r"\31 23", "123"),
+    ] {
+        let sheet = parse(&format!(
+            "@font-face {{font-family:{value};src:url(face.woff2)}}"
+        ));
+        assert_eq!(sheet.font_face_rules[0].family, expected);
+    }
+}
+
 fn parse_font_face_body(body: &str) -> Option<FontFaceRule> {
     let mut family: Option<String> = None;
     let mut weight = None;
@@ -445,15 +561,8 @@ fn parse_font_face_body(body: &str) -> Option<FontFaceRule> {
                 }
             }
             "font-family" => {
-                // Strip one layer of surrounding quotes; keep the raw family name otherwise.
-                let t = v.trim();
-                let unq = t
-                    .strip_prefix('"')
-                    .and_then(|r| r.strip_suffix('"'))
-                    .or_else(|| t.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')))
-                    .unwrap_or(t);
-                if !unq.is_empty() {
-                    family = Some(unq.to_string());
+                if let Some(name) = face_family(&v) {
+                    family = Some(name);
                 }
             }
             "src" => {
