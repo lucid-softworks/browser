@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 27 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 973 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 28 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 972 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -119,7 +119,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 50 | [php.net](https://php.net) | ✅ 100% passing | 🟠 107.3 / 80.4 | 🟢 18.6 / 48.0 | [6c4173e2](https://github.com/lucid-softworks/browser/commit/6c4173e20dd690a04e52c5e903c404ff980b8113) · Verified Documentation, English manual, Back, strlen suggestions, Enter, first result, French via DOM events, and opening and closing the 600 px menu. [Styling and search URL differences](https://github.com/lucid-softworks/browser/issues/1574) remain. Untitled won [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1573) and 5/5 first renders against Chromium 146. |
 | 51 | [perl.org](https://perl.org) | ✅ 100% passing | 🟠 108.7 / 55.5 | 🟢 20.7 / 48.0 | [c94481ee](https://github.com/lucid-softworks/browser/commit/c94481ee763e00775d7c2b4da4ee8688249065b4) · Verified About, Back, Learn, Docs, CPAN, Community, Download, the Windows section link and opening and closing the 600 px menu. Untitled won [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1576) and 5/5 first renders against Chromium 146. |
 | 52 | [lua.org](https://lua.org) | ✅ 100% passing | 🟢 10.5 / 11.3 | 🟢 9.7 / 32.0 | [24056724](https://github.com/lucid-softworks/browser/commit/24056724d3ee0b54ddabfb4b606fee4b9b7dd8ba) · Verified animated logo playback, About, Back, Getting Started, Download, Documentation, Community, Site Map, Português and the Lua 5.5 manual index by click and direct navigation. [Heading alignment](https://github.com/lucid-softworks/browser/issues/1578) differs. Untitled won 4/5 repeat loads and 5/5 first renders against Chromium 146. |
-| 53 | [haskell.org](https://haskell.org) | 🟡 Partial |  |  | Documentation opened. **Sweep** · Both reached the same URL via “Documentation”. Back restored the original URL in Browser. |
+| 53 | [haskell.org](https://haskell.org) | ✅ 100% passing | 🟠 232.1 / 55.5 | 🟢 26.1 / 56.0 | [cf6c2c2e](https://github.com/lucid-softworks/browser/commit/cf6c2c2e9fac54c84863f3dc7af1ad2911d1d6a9) · Verified four testimonials, carousel paging, code expansion and collapse, the 600 px menu, Documentation, Get Started, Downloads, Community, Security, Donate and Back. Untitled won [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1580) and 5/5 first renders against Chromium 146. |
 | 54 | [erlang.org](https://erlang.org) | 🟡 Partial |  |  | Documentation opened. **Sweep** · Both reached the same URL via “Documentation”. Back restored the original URL in Browser. |
 | 55 | [elixir-lang.org](https://elixir-lang.org) | 🟡 Partial |  |  | The homepage loaded. **Sweep** · The Browser URL stayed unchanged after clicking “Docs”. Chromium navigated. |
 | 56 | [ocaml.org](https://ocaml.org) | 🟡 Partial |  |  | Why OCaml opened. **Sweep** · Both reached the same URL via “News”. Back restored the original URL in Browser. |
