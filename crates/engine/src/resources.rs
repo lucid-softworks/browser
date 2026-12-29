@@ -1440,8 +1440,15 @@ pub(crate) fn decode_any_image(bytes: &[u8], ctype: &str, url: &str) -> Option<D
 /// The bitmap is a bounded sample. Its rounded dimensions need not have
 /// the intrinsic aspect ratio used by CSS to size a vector background.
 pub(crate) struct ImageSource {
+    pub(crate) vector: Option<Box<VectorBackground>>,
     pub(crate) bitmap: DecodedImage,
     pub(crate) ratio: Option<f32>,
+}
+
+pub(crate) struct VectorBackground {
+    pub doc: dom::Document,
+    pub root: dom::NodeId,
+    pub font: Option<SystemFont>,
 }
 
 pub(crate) fn decode_image_source(bytes: &[u8], ctype: &str, url: &str) -> Option<ImageSource> {
@@ -1465,6 +1472,7 @@ pub(crate) fn decode_image_source_with_font(
     } else {
         let bitmap = decode_image(bytes)?;
         Some(ImageSource {
+            vector: None,
             ratio: Some(bitmap.w as f32 / bitmap.h.max(1) as f32),
             bitmap,
         })
@@ -1513,11 +1521,12 @@ fn decode_svg_sized(
     Some(crate::svg::rasterize_svg(&doc, svg_id, w, h, font, None))
 }
 
+pub(crate) const SVG_SAMPLE_EDGE: u32 = 1024;
+
 /// Bound raster memory while preserving the aspect ratio used by image layout.
 fn svg_bitmap_size(width: f32, height: f32) -> (u32, u32) {
-    const LIMIT: u32 = 1024;
-    let scale = (LIMIT as f32 / width.max(height)).min(1.);
-    let pixels = |length: f32| ((length * scale).round() as u32).clamp(1, LIMIT);
+    let scale = (SVG_SAMPLE_EDGE as f32 / width.max(height)).min(1.);
+    let pixels = |length: f32| ((length * scale).round() as u32).clamp(1, SVG_SAMPLE_EDGE);
     (pixels(width), pixels(height))
 }
 
@@ -1532,9 +1541,20 @@ fn decode_svg_image(bytes: &[u8], font: Option<&SystemFont>) -> Option<ImageSour
     };
     let (iw, ih) = crate::svg::intrinsic_size(el);
     let (w, h) = svg_bitmap_size(iw, ih);
+    let ratio = crate::svg::intrinsic_ratio(el);
+    let bitmap = crate::svg::rasterize_svg(&doc, svg_id, w, h, font, None);
+    // Keep the vector geometry when the bounded sample lost detail.
+    let vector = (iw.round() > w as f32 || ih.round() > h as f32).then(|| {
+        Box::new(VectorBackground {
+            doc,
+            root: svg_id,
+            font: font.cloned(),
+        })
+    });
     Some(ImageSource {
-        ratio: crate::svg::intrinsic_ratio(el),
-        bitmap: crate::svg::rasterize_svg(&doc, svg_id, w, h, font, None),
+        ratio,
+        bitmap,
+        vector,
     })
 }
 

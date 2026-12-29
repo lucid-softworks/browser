@@ -39,7 +39,7 @@ use crate::canvas::parse_css_color_pub as parse_css_color;
 use crate::font::SystemFont;
 use crate::DecodedImage;
 
-const MAX_DIM: u32 = 4096;
+pub(crate) const MAX_DIM: u32 = 4096;
 // Inherited paint state (cloned + overridden per element).
 // ----------------------------------------------------------------------------------------------
 
@@ -485,6 +485,35 @@ pub fn rasterize_svg(
     font: Option<&SystemFont>,
     styles: Option<&StyleMap>,
 ) -> DecodedImage {
+    rasterize_region(doc, svg_id, RasterRegion::full(out_w, out_h), font, styles)
+}
+
+/// The surface can cover just a window into a larger SVG viewport. Keep
+/// viewBox fitting and percentage lengths relative to the full viewport.
+pub(crate) struct RasterRegion {
+    pub size: (u32, u32),
+    pub viewport: (f32, f32),
+    pub offset: (f32, f32),
+}
+
+impl RasterRegion {
+    pub fn full(w: u32, h: u32) -> Self {
+        let size = (w.clamp(1, MAX_DIM), h.clamp(1, MAX_DIM));
+        Self {
+            size,
+            viewport: (size.0 as f32, size.1 as f32),
+            offset: (0., 0.),
+        }
+    }
+}
+
+pub(crate) fn rasterize_region(
+    doc: &Document,
+    svg_id: NodeId,
+    region: RasterRegion,
+    font: Option<&SystemFont>,
+    styles: Option<&StyleMap>,
+) -> DecodedImage {
     // Standalone SVG images do not have the embedding document's cascade.
     // Apply their own style elements without fetching external resources.
     let embedded = if styles.is_none() {
@@ -496,8 +525,7 @@ pub fn rasterize_svg(
     rasterize_with_ids(
         &SvgIds::new(doc),
         svg_id,
-        out_w,
-        out_h,
+        region,
         font,
         styles.or(embedded.as_ref()),
         styles.is_none(),
@@ -507,15 +535,14 @@ pub fn rasterize_svg(
 pub(crate) fn rasterize_with_ids(
     ids: &SvgIds<'_>,
     svg_id: NodeId,
-    out_w: u32,
-    out_h: u32,
+    region: RasterRegion,
     font: Option<&SystemFont>,
     styles: Option<&StyleMap>,
     standalone: bool,
 ) -> DecodedImage {
     let doc = ids.doc;
-    let out_w = out_w.clamp(1, MAX_DIM);
-    let out_h = out_h.clamp(1, MAX_DIM);
+    let (out_w, out_h) = region.size;
+    let (vw, vh) = region.viewport;
     let mut surf = Surface::new(out_w, out_h);
 
     let el = match &doc.get(svg_id).data {
@@ -542,15 +569,15 @@ pub(crate) fn rasterize_with_ids(
     let base = if standalone && attr(el, "viewbox").is_none() {
         // Sampling a large image into a bounded bitmap must preserve the
         // drawing's coordinate space, including percentage geometry.
-        let scale = |axis, extent: u32| {
+        let scale = |axis, extent: f32| {
             attr(el, axis)
                 .and_then(parse_len)
                 .filter(|v| *v > 0.)
-                .map_or(1., |v| extent as f32 / v)
+                .map_or(1., |v| extent / v)
         };
-        Affine::scale(scale("width", out_w), scale("height", out_h))
+        Affine::scale(scale("width", vw), scale("height", vh))
     } else {
-        viewbox_affine(el, out_w as f32, out_h as f32)
+        viewbox_affine(el, vw, vh)
     };
 
     let root_state = apply_paint(
@@ -562,11 +589,12 @@ pub(crate) fn rasterize_with_ids(
         ids,
         font,
         styles,
-        viewport: (out_w as f32 / base.a, out_h as f32 / base.d),
+        viewport: (vw / base.a, vh / base.d),
         active: Vec::new(),
         clipping: false,
         pattern_pixels: MAX_DIM * MAX_DIM,
     };
+    let base = Affine::translate(region.offset.0, region.offset.1).then(base);
     render_children(doc, svg_id, base, &root_state, &mut surf, &mut context, 0);
 
     DecodedImage {
