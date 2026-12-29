@@ -183,6 +183,7 @@ pub struct PaintExtras {
     /// A `mask-image` source (the icon technique), if any. When set, the painter composites the
     /// box's background through the mask's opaque (alpha) pixels. `None` = unmasked.
     pub mask_image: Option<style::MaskImage>,
+    pub backdrop_blur: f32,
     pub mask_gradient: Option<Box<style::Gradient>>,
     /// URL background layers in front-to-back CSS order. The engine fetches/decodes it and composes a
     /// per-box bitmap (honoring size/repeat/position) the painter blits as the background.

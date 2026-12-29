@@ -602,6 +602,11 @@ fn collect_rects(
                 parent = doc.get(id).parent;
             }
         }
+        // Editor text and caret share the input's node for hit testing.
+        // Scrolled text cannot enlarge the control's border box.
+        if boxx.style.is_single_line_input {
+            return;
+        }
         for child in &boxx.children {
             walk(child, doc, styles, out, fragments, skip_fixed);
         }
