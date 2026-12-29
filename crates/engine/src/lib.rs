@@ -12059,6 +12059,44 @@ mod tests {
     }
 
     #[test]
+    fn linked_floats_share_the_intrinsic_width_of_a_standalone_row() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+        html {font:125%/1.5 sans-serif} section {display:inline-block}
+        section>span {display:table-row} b {float:left;width:5em;height:2em}
+        #second {float:right;width:4em;margin-left:1em}
+        </style><section><span>Title</span><span><a href="/a"><b id="first">One</b></a>
+        <a href="/b"><b id="second">Two</b></a></span></section>"#,
+            "row-links.html",
+            600,
+            300,
+        );
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.body).fontSize"),
+            "20px"
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('section').offsetWidth"),
+            "200"
+        );
+        assert_eq!(e.console_eval("second.offsetTop-first.offsetTop"), "0");
+        assert_eq!(e.console_eval("second.offsetLeft-first.offsetLeft"), "120");
+    }
+
+    #[test]
+    fn inline_block_svg_bottom_meets_adjacent_text_baseline() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+        body {font:20px/30px sans-serif} svg {display:inline-block;width:16px;height:16px}
+        </style><div><svg></svg> Label</div>"#,
+            "svg-baseline.html",
+            300,
+            200,
+        );
+        assert_eq!(e.console_eval("document.querySelector('svg').getBoundingClientRect().top-document.querySelector('div').getBoundingClientRect().top"),"5");
+    }
+
+    #[test]
     fn inline_block_tagline_uses_last_line_baseline_beside_logo() {
         let mut e = load_rendered(
             r#"<style>body{margin:0;font:20px/24px sans-serif}
