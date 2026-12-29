@@ -121,10 +121,15 @@ pub(super) fn clear(ctx: &Ctx) {
     }
 }
 
-// Cross-origin script requests use the document origin by default. Never
+// Cross-origin script and iframe requests use the document origin by default. Never
 // derive it from <base>, which may point at a different site.
-fn script_referrer(doc: &dom::Document, id: NodeId, page: &str, dest: &str) -> Option<String> {
-    let dom::NodeData::Element(script) = &doc.get(id).data else {
+pub(super) fn element_referrer(
+    doc: &dom::Document,
+    id: NodeId,
+    page: &str,
+    dest: &str,
+) -> Option<String> {
+    let dom::NodeData::Element(element) = &doc.get(id).data else {
         return None;
     };
     let mut policy = doc
@@ -145,7 +150,7 @@ fn script_referrer(doc: &dom::Document, id: NodeId, page: &str, dest: &str) -> O
             }
         }
     }
-    if let Some(value) = script
+    if let Some(value) = element
         .attrs
         .get("referrerpolicy")
         .filter(|v| !v.trim().is_empty())
@@ -277,7 +282,7 @@ fn inserted(ctx: &mut Ctx, ids: Vec<NodeId>) -> Result<(), Value> {
         };
         let request = if matches!(url, Value::Str(_)) {
             let dest = url.to_rust_string_lossy(ctx);
-            script_referrer(&state.doc.borrow(), id, &state.page_url.borrow(), &dest)
+            element_referrer(&state.doc.borrow(), id, &state.page_url.borrow(), &dest)
                 .map(|origin| (dest, origin))
         } else {
             None

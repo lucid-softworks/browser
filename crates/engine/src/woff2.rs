@@ -762,7 +762,7 @@ fn brotli_decompress_exact(input: &[u8]) -> Option<Vec<u8>> {
 /// Assemble a valid SFNT: offset table + table directory (records sorted by tag) + 4-byte-padded
 /// table data (in the original directory order). Table checksums are filled in; `head`'s
 /// `checkSumAdjustment` is left as-is since our font parser does not validate it.
-fn assemble_sfnt(flavor: u32, tables: &[([u8; 4], &[u8])]) -> Vec<u8> {
+pub(crate) fn assemble_sfnt(flavor: u32, tables: &[([u8; 4], &[u8])]) -> Vec<u8> {
     let num = tables.len() as u16;
     let mut entry_selector = 0u16;
     while (1u32 << (entry_selector + 1)) <= u32::from(num) {

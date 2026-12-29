@@ -334,6 +334,17 @@ fn font_face_weight_descriptors() {
 }
 
 #[test]
+fn font_face_uses_last_source_list() {
+    let face = parse_font_face_body(
+        "font-family: Demo; src: url(old.eot); src: local(Demo), url(new.woff), url(new.ttf); src: invalid",
+    ).unwrap();
+    assert_eq!(face.src, ["new.woff", "new.ttf"]);
+    assert!(
+        parse_font_face_body("font-family: Demo; src: url(old.eot); src: local(Demo)").is_none()
+    );
+}
+
+#[test]
 fn font_face_unicode_intervals() {
     let f =
         parse_font_face_body("font-family:test;src:url(a);unicode-range:U+??, u+2000-206F,U+FFFD")
@@ -403,7 +414,14 @@ fn parse_font_face_body(body: &str) -> Option<FontFaceRule> {
                     family = Some(unq.to_string());
                 }
             }
-            "src" => src.extend(font_sources(&v)),
+            "src" => {
+                // A later source list replaces the legacy descriptor. Only
+                // candidates within that list are fallbacks for one another.
+                let candidates = font_sources(&v);
+                if !candidates.is_empty() || v.trim_start().starts_with("local(") {
+                    src = candidates;
+                }
+            }
             _ => {}
         }
     }

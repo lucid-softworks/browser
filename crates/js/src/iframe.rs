@@ -623,20 +623,16 @@ fn build_browsing_context(
         }
     };
 
-    // Only opt in to the explicit origin policies supported here. Do not
-    // infer a policy from a missing attribute without the response policy.
     let page_url = page_state.page_url.borrow().clone();
     let mut referrer = String::new();
     if !is_aux && srcdoc.is_none() {
-        let doc = page_state.doc.borrow();
-        if let dom::NodeData::Element(el) = &doc.get(dom::NodeId(node_id as usize)).data {
-            let policy = el
-                .attrs
-                .get("referrerpolicy")
-                .map(String::as_str)
-                .unwrap_or("");
-            referrer = origin_referrer(&page_url, url, policy).unwrap_or_default();
-        }
+        referrer = crate::scripts::element_referrer(
+            &page_state.doc.borrow(),
+            dom::NodeId(node_id as usize),
+            &page_url,
+            url,
+        )
+        .unwrap_or_default();
     }
 
     // Resolve the frame's document HTML + its base URL (+ the response's charset, if any).
@@ -1150,11 +1146,20 @@ fn parse_frame_response(env: &str) -> Option<(dom::Document, Option<String>)> {
         None => response["body"].as_str()?.as_bytes(),
     };
     let content_type = response["contentType"].as_str().unwrap_or_default();
-    let doc = if bytes.is_empty() {
+    let mut doc = if bytes.is_empty() {
         dom::Document::new()
     } else {
         html::parse_bytes(bytes, content_type)
     };
+    // A nested frame inherits the policy of its own embedding document.
+    doc.referrer_policy = response["headers"].as_array().and_then(|headers| {
+        headers.iter().find_map(|pair| {
+            if pair[0].as_str()?.eq_ignore_ascii_case("referrer-policy") {
+                return pair[1].as_str().map(str::to_owned);
+            }
+            None
+        })
+    });
     Some((doc, url))
 }
 
@@ -1278,6 +1283,37 @@ mod tests {
         state.bump_dom_version();
         assert_eq!(super::frame_content_size(&state, id).0, 123.);
         assert_eq!(state.rects_dom_version.get(), state.dom_version.get());
+    }
+
+    #[test]
+    fn iframe_referrer_uses_element_meta_and_response_policy() {
+        let refer = |markup: &str, headers: &str| {
+            let env = format!(r#"{{"body":"{markup}","headers":[{headers}]}}"#);
+            let (doc, _) = super::parse_frame_response(&env).unwrap();
+            let mut ids = Vec::new();
+            crate::collect_by_tag(&doc, doc.root(), "iframe", &mut ids);
+            crate::scripts::element_referrer(
+                &doc,
+                ids[0],
+                "https://parent.test/private?secret",
+                "https://child.test/embed",
+            )
+        };
+        let header = r#"["Referrer-Policy","no-referrer"]"#;
+        assert_eq!(
+            refer("<iframe>", "").as_deref(),
+            Some("https://parent.test/")
+        );
+        assert_eq!(refer("<iframe>", header), None);
+        assert_eq!(
+            refer("<meta name=referrer content=no-referrer><iframe>", ""),
+            None
+        );
+        assert_eq!(refer("<iframe referrerpolicy=no-referrer>", ""), None);
+        assert_eq!(
+            refer("<iframe referrerpolicy=origin>", header).as_deref(),
+            Some("https://parent.test/")
+        );
     }
 
     #[test]

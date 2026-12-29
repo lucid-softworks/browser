@@ -14,6 +14,7 @@ mod media;
 pub use media::audio::{AudioOutput, OpenAudio};
 pub use media::{PictureInPictureFrame, VideoLayer};
 mod svg;
+mod woff;
 mod woff2;
 
 pub(crate) use std::collections::HashMap;
