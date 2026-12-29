@@ -246,6 +246,18 @@ pub(super) fn validated(mut meta: ResponseMeta, resp: &ureq::Response) -> Option
     Some(meta)
 }
 
+// A permanent move between HTTPS homepages can save the redirect
+// request without allowing the new site's bytes under the old site's key.
+// The destination has already been resolved and checked by navigation.
+pub(super) fn homepage_move(url: &str, next: &str) -> bool {
+    fn host(url: &str) -> Option<&str> {
+        let authority = url.strip_prefix("https://")?;
+        let host = authority.strip_suffix('/').unwrap_or(authority);
+        (!host.is_empty() && !host.contains(['/', '@', ':', '?', '#'])).then_some(host)
+    }
+    matches!((host(url), host(next)), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b))
+}
+
 // Restrict replay to a single canonicalization. Both URLs still have to
 // pass cookie checks, and both responses must be independently fresh.
 pub(super) fn canonical_redirect(url: &str, next: &str) -> bool {
@@ -527,6 +539,40 @@ mod tests {
         assert!(!eligible("text/css", "max-age=60", "*"));
         for policy in ["max-age=10", "max-age=60, private", "no-store", "no-cache"] {
             assert!(!eligible("text/css", policy, vary));
+        }
+    }
+
+    #[test]
+    fn permanent_homepage_moves_only_reuse_the_redirect() {
+        let url = "https://old.example/";
+        let next = "https://www.new.example/";
+        assert!(homepage_move(url, next));
+        assert!(!canonical_redirect(url, next));
+        for invalid in [
+            "http://old.example/",
+            "https://old.example/login",
+            "https://old.example/?token=x",
+            "https://old.example/#section",
+            "https://user@old.example/",
+            "https://old.example:8443/",
+        ] {
+            assert!(!homepage_move(invalid, next));
+            assert!(!homepage_move(next, invalid));
+        }
+        assert!(!homepage_move(url, url));
+        for (status, header, allowed) in [
+            (301, "", true),
+            (308, "", true),
+            (302, "", false),
+            (307, "", false),
+            (301, "Cache-Control: no-store", false),
+            (301, "Set-Cookie: session=x", false),
+        ] {
+            let response: ureq::Response =
+                format!("HTTP/1.1 {status} Redirect\r\nLocation: {next}\r\n{header}\r\n\r\n")
+                    .parse()
+                    .unwrap();
+            assert_eq!(expiry(&response).is_some(), allowed);
         }
     }
 
