@@ -111,7 +111,7 @@ pub fn layout_document(
         scrollport: None,
     };
     layout_block(&mut root, containing, ctx, styles, measurer);
-    geometry::order_for_paint(&mut root, styles);
+    geometry::order_for_paint(&mut root, styles, doc);
     root
 }
 

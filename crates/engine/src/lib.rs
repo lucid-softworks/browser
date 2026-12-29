@@ -2993,6 +2993,33 @@ mod tests {
     }
 
     #[test]
+    fn popovers_receive_pointer_input_in_opening_order_above_positioned_content() {
+        let mut e = load_rendered(
+            r#"<style>
+                div { position:fixed; inset:0; width:150px; height:100px; margin:0 }
+                #header { z-index:999 }
+            </style>
+            <div id="header"></div>
+            <div id="front" popover="manual"></div>
+            <div id="back" popover="manual"></div>
+            <script>
+                document.getElementById('back').showPopover();
+                document.getElementById('front').showPopover();
+                document.addEventListener('click', e => document.body.dataset.hit = e.target.id);
+            </script>"#,
+            "popover-order.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(60,40).id"),
+            "front"
+        );
+        e.dispatch_click(60., 40.);
+        assert_eq!(e.console_eval("document.body.dataset.hit"), "front");
+    }
+
+    #[test]
     fn positioned_widget_overlays_label_for_delegated_clicks() {
         let mut e = load_rendered(
             r#"<body style="margin:0">
