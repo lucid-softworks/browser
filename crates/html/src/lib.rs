@@ -1182,6 +1182,16 @@ impl<'a> Parser<'a> {
             self.reconstruct_formatting();
         }
         self.fragment_table_start(&tag);
+        // A cell directly in a table or row group implies a new row.
+        if matches!(tag.as_str(), "td" | "th")
+            && matches!(
+                self.tag_of(self.current_parent()),
+                "table" | "tbody" | "thead" | "tfoot"
+            )
+        {
+            let row = self.doc.append_element(self.current_parent(), "tr");
+            self.open.push(row);
+        }
         let parent = self.current_parent();
         let namespace = match &self.doc.get(parent).data {
             NodeData::Element(el) if el.namespace.is_some() && !integration_point(el, &tag) => {
@@ -1505,6 +1515,17 @@ impl<'a> Parser<'a> {
             .iter()
             .rposition(|&id| matches!(&self.doc.get(id).data, NodeData::Element(e) if e.tag == tag))
         {
+            // A stray row or cell closer inside a nested table must not
+            // match an open element belonging to an enclosing table.
+            if matches!(
+                tag.as_str(),
+                "tr" | "td" | "th" | "thead" | "tbody" | "tfoot"
+            ) && self.open[idx + 1..]
+                .iter()
+                .any(|&id| matches!(self.tag_of(id), "table" | "template"))
+            {
+                return;
+            }
             // Don't pop past the body element: a stray `</div>` must never unwind body/html.
             let floor = self
                 .body
@@ -2139,6 +2160,26 @@ mod tests {
                 .filter(|&id| tag_of(&doc, id) == "tr")
                 .collect();
             assert_eq!(rows.len(), 2);
+            assert_eq!(children(&doc, rows[1]).len(), 2);
+        }
+    }
+
+    #[test]
+    fn stray_nested_row_closer_keeps_following_content_in_the_outer_cell() {
+        for group in ["", "<tbody>"] {
+            let doc = parse(&format!("<table><tr><td><table>{group}<tr><td>A</td></tr></tr><td>B<td>C</tr></table><p>after</p></td></tr></table>"));
+            let table = children(&doc, body_of(&doc))[0];
+            let outer = children(&doc, children(&doc, table)[0])[0];
+            let contents = children(&doc, outer);
+            assert_eq!(tag_of(&doc, contents[1]), "p");
+            let parent = if group.is_empty() {
+                contents[0]
+            } else {
+                children(&doc, contents[0])[0]
+            };
+            let rows = children(&doc, parent);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(tag_of(&doc, rows[1]), "tr");
             assert_eq!(children(&doc, rows[1]).len(), 2);
         }
     }
