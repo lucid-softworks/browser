@@ -661,6 +661,66 @@ mod tests {
     }
 
     #[test]
+    fn independent_fonts_overlap_and_failed_sources_retry_only_on_navigation() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::time::{Duration, Instant};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                // Hold both responses until both requests have arrived.
+                let until = Instant::now() + Duration::from_secs(10);
+                let mut requests = Vec::new();
+                while requests.len() < 2 {
+                    assert!(Instant::now() < until, "missing concurrent font request");
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            stream
+                                .set_read_timeout(Some(Duration::from_secs(5)))
+                                .unwrap();
+                            let mut reader = BufReader::new(&mut stream);
+                            let mut line = String::new();
+                            reader.read_line(&mut line).unwrap();
+                            requests.push((line, stream));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2))
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+                requests.sort_by(|a, b| a.0.cmp(&b.0));
+                assert!(requests[0].0.starts_with("GET /a "));
+                assert!(requests[1].0.starts_with("GET /b "));
+                for (_, mut stream) in requests {
+                    stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                }
+            }
+        });
+        let sheets = [css::parse(
+            "@font-face{font-family:A;src:url(a)} @font-face{font-family:B;src:url(b)}",
+        )];
+        let mut engine = Engine::new();
+        let doc = html::parse("<p>test");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _scope = net::NetworkObserver::new(move |request| {
+            if !request.pending {
+                tx.send(request.entry.status).unwrap();
+            }
+        })
+        .enter();
+        for _ in 0..2 {
+            engine.web_font_cache.begin_navigation();
+            engine.load_web_fonts(&sheets, &base, &doc);
+            assert_eq!(rx.try_iter().collect::<Vec<_>>(), [404, 404]);
+            engine.load_web_fonts(&sheets, &base, &doc);
+            assert!(rx.try_recv().is_err());
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
     fn embedded_web_font_skips_invalid_candidates() {
         let mut data = String::from("data:application/x-font-ttf;charset=utf-8;base64,");
         append_base64(

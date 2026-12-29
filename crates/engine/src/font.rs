@@ -780,11 +780,14 @@ fn noto_cjk_collection_supplies_distinct_measurable_glyphs() {
 /// Store faces before attaching the page's unicode ranges and weight descriptors.
 #[derive(Default)]
 pub(crate) struct WebFontCache {
+    // The initial layout and post-script layout share one set of failed requests.
+    pub(crate) failed_urls: std::collections::HashSet<String>,
     entries: Vec<(Vec<u8>, SystemFont, bool)>,
 }
 
 impl WebFontCache {
     pub(crate) fn begin_navigation(&mut self) {
+        self.failed_urls.clear();
         self.entries.retain_mut(|(_, _, used)| std::mem::take(used));
     }
 
