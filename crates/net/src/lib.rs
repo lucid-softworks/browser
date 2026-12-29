@@ -1192,8 +1192,8 @@ pub fn fetch_navigation_until(
     fetch_navigation_chunks(url, deadline, &mut |chunk, _| on_chunk(chunk))
 }
 
-/// Live HTML chunks carry the final response URL and MIME type. Buffered
-/// cache hits and synthetic responses are delivered whole without a hint.
+/// Live and cached responses carry the final URL and MIME type when known.
+/// Legacy body-only entries and synthetic responses omit the hint.
 pub type NavigationSink<'a> = dyn FnMut(&[u8], Option<(&str, &str)>) + 'a;
 
 pub fn fetch_navigation_chunks(
@@ -1562,12 +1562,7 @@ fn request_streaming_inner(
             // small header (see the write path) so a cached navigation reports the SAME address as a
             // live one — e.g. en.wikipedia.org/ → /wiki/Main_Page. Legacy (header-less) entries fall
             // back to deriving both from the requested URL, the old behaviour.
-            let (final_url, content_type, body_off) = match parse_cache_header(&bytes) {
-                Some((u, ct, off)) => (u, ct, off),
-                None => (url.to_string(), content_type_from_url(url), 0),
-            };
-            // Deliver the cached body in one chunk.
-            on_chunk(&bytes[body_off..], None);
+            let (final_url, content_type) = deliver_cached_body(url, &bytes, on_chunk);
             return Ok(ResponseMeta {
                 status: 200,
                 status_text: "OK".to_string(),
@@ -2053,6 +2048,20 @@ fn parse_cache_header(bytes: &[u8]) -> Option<(String, String, usize)> {
     let content_type = std::str::from_utf8(&after[..nl2]).ok()?.to_string();
     let body_offset = CACHE_MAGIC.len() + nl1 + 1 + nl2 + 1;
     Some((final_url, content_type, body_offset))
+}
+
+fn deliver_cached_body(
+    url: &str,
+    bytes: &[u8],
+    on_chunk: &mut NavigationSink<'_>,
+) -> (String, String) {
+    if let Some((final_url, content_type, offset)) = parse_cache_header(bytes) {
+        on_chunk(&bytes[offset..], Some((&final_url, &content_type)));
+        (final_url, content_type)
+    } else {
+        on_chunk(bytes, None);
+        (url.to_owned(), content_type_from_url(url))
+    }
 }
 
 /// Read a previously cached subresource without opening a connection.
@@ -3126,6 +3135,18 @@ mod tests {
         assert_eq!(url, "https://en.wikipedia.org/wiki/Main_Page");
         assert_eq!(ct, "text/html; charset=utf-8");
         assert_eq!(&entry[off..], b"<!doctype html>body");
+
+        let mut delivered = false;
+        deliver_cached_body("https://example.org/", &entry, &mut |body, hint| {
+            assert_eq!(hint, Some((url.as_str(), ct.as_str())));
+            assert_eq!(body, b"<!doctype html>body");
+            delivered = true;
+        });
+        assert!(delivered);
+        deliver_cached_body("https://example.org/", b"legacy", &mut |body, hint| {
+            assert_eq!(body, b"legacy");
+            assert!(hint.is_none());
+        });
 
         // A legacy body-only entry (no magic) → None, so the caller derives both from the requested
         // URL exactly as before. A body that merely starts like the magic but isn't is also legacy.
