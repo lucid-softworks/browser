@@ -684,7 +684,7 @@ fn apply_font_shorthand_with_size(
             }
         }
         style.line_height = parse_line_height(&f.line_height, used_size.unwrap_or(size));
-        style.line_height_ratio = f.line_height.parse().ok();
+        style.line_height_ratio = line_height_ratio(&f.line_height, used_size.unwrap_or(size));
     }
 }
 
@@ -3347,7 +3347,7 @@ pub(crate) fn apply_declaration(
                     parse_line_height(v, style.font_size).filter(|n| n.is_finite() && *n >= 0.)
                 {
                     style.line_height = Some(px);
-                    style.line_height_ratio = v.parse().ok();
+                    style.line_height_ratio = line_height_ratio(v, style.font_size);
                 }
             }
         },

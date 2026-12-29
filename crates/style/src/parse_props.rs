@@ -187,6 +187,18 @@ pub(crate) fn apply_padding(style: &mut ComputedStyle, prop: &str, val: &str) {
     }
 }
 
+/// A calculated number inherits as a multiplier, even if it came from
+/// dividing two dimensions. Lengths and percentages inherit as pixels.
+pub(crate) fn line_height_ratio(value: &str, font_size: f32) -> Option<f32> {
+    if has_math_func(value) {
+        math::Metrics::current(font_size)
+            .number(value, None)
+            .map(|n| n as f32)
+    } else {
+        value.trim().parse().ok()
+    }
+}
+
 /// Parse `line-height`: unitless number (× font-size), `px`, or `%`/`em`/`rem` (× font-size,
 /// rem × 16). `normal` → `None` (use the font metric). Returns resolved px.
 pub(crate) fn parse_line_height(val: &str, font_size: f32) -> Option<f32> {
@@ -195,7 +207,9 @@ pub(crate) fn parse_line_height(val: &str, font_size: f32) -> Option<f32> {
         return None;
     }
     if has_math_func(&v) {
-        return font_length(&v, font_size);
+        return line_height_ratio(&v, font_size)
+            .map(|ratio| ratio * font_size)
+            .or_else(|| font_length(&v, font_size));
     }
     if let Some(p) = v.strip_suffix('%') {
         return p.trim().parse::<f32>().ok().map(|x| x / 100.0 * font_size);

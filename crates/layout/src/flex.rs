@@ -345,17 +345,6 @@ pub(crate) fn layout_flex_with_height(
                 })
                 .unwrap_or_else(|| intrinsic_cross_height(child, styles, measurer))
         };
-        let base_main = if !main_horizontal && basis.is_none() && ccs.flex_basis_pct.is_none() {
-            flex_outer_height(
-                child,
-                styles,
-                base_content + main_edges,
-                definite_height,
-                true,
-            )
-        } else {
-            base_content + main_edges
-        };
         // Cross base size (content-box) for the item.
         let cross_content = if let Some((_, h)) = image_size {
             h
@@ -379,6 +368,40 @@ pub(crate) fn layout_flex_with_height(
             (content.width - cross_edges).max(0.)
         } else {
             content_width()
+        };
+        // A scrollable column item is constrained to its allocated height
+        // in the final pass. For an auto basis measure the content first,
+        // so shrink distributes the overflow instead of sizing it to padding.
+        let base_content = if !main_horizontal
+            && main_avail.is_finite()
+            && ccs.overflow_scrollport
+            && basis.is_none()
+            && ccs.flex_basis_pct.is_none()
+            && ccs.height.is_none()
+            && ccs.height_pct.is_none()
+            && matches!(child.content, BoxContent::Block)
+        {
+            let mut probe = child.clone();
+            probe.dimensions.content.width = cross_content;
+            probe.dimensions.content.height = 0.;
+            let probe_ctx = Ctx {
+                measuring_flex: true,
+                ..ctx
+            };
+            grow_stack(|| layout_flex_item_contents(&mut probe, probe_ctx, styles, measurer))
+        } else {
+            base_content
+        };
+        let base_main = if !main_horizontal && basis.is_none() && ccs.flex_basis_pct.is_none() {
+            flex_outer_height(
+                child,
+                styles,
+                base_content + main_edges,
+                definite_height,
+                true,
+            )
+        } else {
+            base_content + main_edges
         };
         let auto_min = if main_horizontal
             && ccs.min_width.is_none()

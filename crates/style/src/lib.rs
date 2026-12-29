@@ -2342,11 +2342,45 @@ mod tests {
     }
 
     #[test]
+    fn first_match_and_id_groups_preserve_tree_order_and_validate_all_selectors() {
+        let doc = html::parse("<main><p id=b></p><i id=a></i><b id=b></b><em></em></main>");
+        let root = elem(&doc, |e| e.tag == "main");
+        let ids = "#a,#b,#a,#c,#d,#e,#f,#g";
+        let expected = query_snapshot(&doc, root, "p,i,b", None).unwrap().nodes;
+        assert_eq!(
+            query_snapshot(&doc, root, ids, None).unwrap().nodes,
+            expected
+        );
+        assert_eq!(
+            query_first(&doc, root, ids, None).unwrap().nodes,
+            expected[..1]
+        );
+        assert_eq!(
+            query_first(&doc, root, "i,p", None).unwrap().nodes,
+            expected[..1]
+        );
+        assert!(query_first(&doc, root, "p,[", None).is_none());
+        assert_eq!(
+            query_snapshot(&doc, root, &format!("{ids},em"), None)
+                .unwrap()
+                .nodes
+                .len(),
+            4
+        );
+    }
+
+    #[test]
     fn line_height_recomputes_only_unitless_values() {
         let doc = html::parse("<div><span>label</span></div>");
         for (declaration, expected) in [
             ("font: 20px/1.5 sans-serif", 15.),
             ("font-size:20px;line-height:1.5", 15.),
+            ("font-size:20px;line-height:calc(24 / 16)", 15.),
+            ("font-size:20px;line-height:calc(1.5 * 20px)", 30.),
+            (
+                "font-size:20px;--leading:calc(1.5 / 1);line-height:var(--leading)",
+                15.,
+            ),
             ("font-size:20px;line-height:150%", 30.),
             ("font-size:20px;line-height:30px", 30.),
         ] {

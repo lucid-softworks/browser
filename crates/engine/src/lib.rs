@@ -7377,6 +7377,24 @@ mod tests {
     }
 
     #[test]
+    fn scrollable_flex_column_measures_auto_basis_before_shrinking() {
+        for (height, end) in [(45, 55), (150, 100)] {
+            let html = format!(
+                r#"<style>
+                body {{ margin:0 }}
+                aside,nav {{ display:flex;flex-direction:column }}
+                aside {{ height:100px }}
+                nav {{ min-height:0;overflow-y:auto;padding:5px;background:lime }}
+                div {{ height:{height}px;flex-shrink:0 }}
+            </style><aside><nav><div></div></nav></aside>"#
+            );
+            let e = load_rendered(&html, "browser_scroll_column.html", 200, 140);
+            assert_eq!(px_at(&e, 2, end - 1), (0, 255, 0));
+            assert_eq!(px_at(&e, 2, end), (255, 255, 255));
+        }
+    }
+
+    #[test]
     fn wrap_reverse_flips_lines_and_cross_start_without_reordering_items() {
         let html = r#"<style>
             body { margin:0 }
