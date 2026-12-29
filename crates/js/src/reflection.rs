@@ -150,8 +150,7 @@ pub(super) fn root(ctx: &Ctx, key: &str) -> Value {
 }
 
 fn resolve(ctx: &mut Ctx, input: &str) -> Js<Option<wurl::Url>> {
-    let page = host_get(ctx, "__pageURL");
-    let page = page.to_rust_string_lossy(ctx);
+    let page = crate::environment::location::document_url(ctx);
     let state = host_state(ctx);
     let doc = state.doc.borrow();
     let base = wurl::Url::parse(&primitives::document_base_url(&doc, &page)).ok();

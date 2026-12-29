@@ -43,7 +43,7 @@ impl QueryIndex {
                 }
             }
         }
-        Some(scan_groups(doc, doc.root(), &groups))
+        Some(scan_groups(doc, doc.root(), &groups, false))
     }
 }
 

@@ -6988,6 +6988,32 @@ mod tests {
     }
 
     #[test]
+    fn fragment_links_follow_history_url_before_activation() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const a = document.createElement('a');
+                a.href = '#abstract';
+                history.pushState({}, '', '/articles/123/');
+                const pushed = [document.baseURI, a.href];
+                history.replaceState({}, '', '/articles/456/');
+                pushed.concat([a.baseURI, a.href]).join('|')
+            "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some(concat!(
+                "https://example.com/articles/123/|https://example.com/articles/123/#abstract|",
+                "https://example.com/articles/456/|https://example.com/articles/456/#abstract"
+            ))
+        );
+    }
+
+    #[test]
     fn node_base_uri_tracks_the_document_base_url() {
         let (doc, _body) = doc_with_body("");
         let (_doc, out) = run_with_dom(

@@ -1804,7 +1804,28 @@ pub fn query_snapshot(
     selectors: &str,
     target: Option<dom::NodeId>,
 ) -> Option<QuerySnapshot> {
-    Some(scan_groups(doc, root, &query_groups(selectors, target)?))
+    Some(scan_groups(
+        doc,
+        root,
+        &query_groups(selectors, target)?,
+        false,
+    ))
+}
+
+/// Validate the complete list before stopping at its first match in tree order.
+/// Callers that need to filter shadow descendants must use a full snapshot.
+pub fn query_first(
+    doc: &dom::Document,
+    root: dom::NodeId,
+    selectors: &str,
+    target: Option<dom::NodeId>,
+) -> Option<QuerySnapshot> {
+    Some(scan_groups(
+        doc,
+        root,
+        &query_groups(selectors, target)?,
+        true,
+    ))
 }
 
 fn query_groups(selectors: &str, target: Option<dom::NodeId>) -> Option<Vec<ComplexSelector>> {
@@ -1825,7 +1846,34 @@ fn scan_groups(
     doc: &dom::Document,
     root: dom::NodeId,
     groups: &[ComplexSelector],
+    first_only: bool,
 ) -> QuerySnapshot {
+    // Large tables of contents query many IDs at once. Scan in tree order
+    // so duplicate IDs and repeated selectors retain querySelectorAll semantics.
+    let ids = (groups.len() >= 8
+        && !NAMESPACE_BINDINGS.with(|env| env.borrow().default_ns.is_some()))
+    .then(|| {
+        groups
+            .iter()
+            .map(|group| {
+                let [(_, c)] = group.parts.as_slice() else {
+                    return None;
+                };
+                if c.type_ns == NsConstraint::Unspecified
+                    && c.type_part.is_none()
+                    && c.ids.len() == 1
+                    && c.classes.is_empty()
+                    && c.pseudos.is_empty()
+                    && c.attrs.is_empty()
+                {
+                    Some(c.ids[0].as_str())
+                } else {
+                    None
+                }
+            })
+            .collect::<Option<std::collections::HashSet<_>>>()
+    })
+    .flatten();
     let cache = HasCache {
         // A single compound is visited once per candidate. Only selectors
         // with a left-hand side can retest an anchor for different subjects.
@@ -1835,11 +1883,20 @@ fn scan_groups(
     let mut result = Vec::new();
     let mut work: Vec<_> = doc.get(root).children.iter().rev().copied().collect();
     while let Some(id) = work.pop() {
-        if groups
-            .iter()
-            .any(|g| match_selector(doc, id, g, Some(&cache)))
-        {
+        let matched = if let Some(ids) = &ids {
+            el_of(doc, id)
+                .and_then(|el| el.id())
+                .is_some_and(|name| ids.contains(name))
+        } else {
+            groups
+                .iter()
+                .any(|g| match_selector(doc, id, g, Some(&cache)))
+        };
+        if matched {
             result.push(id);
+            if first_only {
+                break;
+            }
         }
         work.extend(doc.get(id).children.iter().rev().copied());
     }

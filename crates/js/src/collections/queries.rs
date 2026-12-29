@@ -154,7 +154,8 @@ fn select(ctx: &mut Ctx, cache: &QueryCache, id: NodeId, selector: &str, all: bo
             return k.list.create(ctx);
         }
     }
-    let reusable = all && matches!(host_get(ctx, "__shadowRootIds"), Undefined | Null);
+    let unshadowed = matches!(host_get(ctx, "__shadowRootIds"), Undefined | Null);
+    let reusable = all && unshadowed;
     let snapshot = {
         let doc = state.doc.borrow();
         let url = state.page_url.borrow();
@@ -164,7 +165,9 @@ fn select(ctx: &mut Ctx, cache: &QueryCache, id: NodeId, selector: &str, all: bo
             .and_then(|(_, fragment)| {
                 find_by_id(&doc, doc.root(), &primitives::percent_decode_str(fragment))
             });
-        if reusable && id == doc.root() {
+        if !all && unshadowed {
+            style::query_first(&doc, id, selector, target)
+        } else if reusable && id == doc.root() {
             state
                 .query_index
                 .borrow_mut()
