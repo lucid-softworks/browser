@@ -104,7 +104,7 @@ struct OverflowClips {
     absolute: bool,
 }
 
-/// Positioned overlays with a positive stack level participate in their nearest
+/// Positioned overlays can participate in the paint order of their nearest
 /// stacking context. Coordinates are absolute after layout. Move the whole
 /// subtree so hit testing and painting use the same order.
 pub(crate) fn order_for_paint(
@@ -277,6 +277,23 @@ fn order_subtree(
         {
             overlays.push(boxx.children.remove(index));
             continue;
+        }
+        // Fixed boxes at stack level zero paint above ordinary flow, even
+        // through floats and static wrappers. Keep their tree order alongside
+        // other positioned children of a positioned ancestor. Overflow alone
+        // cannot clip a viewport-fixed box.
+        if !is_context
+            && position == Position::Fixed
+            && style.is_some_and(|s| s.z_index.unwrap_or(0) == 0)
+        {
+            if clips.sticky || (!positioned_parent && escape.is_none()) {
+                overlays.push(boxx.children.remove(index));
+                continue;
+            }
+            if let Some(target) = escape.as_deref_mut() {
+                target.push(boxx.children.remove(index));
+                continue;
+            }
         }
         if position == Position::Absolute {
             if let Some(target) = escape.as_deref_mut() {
