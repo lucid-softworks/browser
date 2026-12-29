@@ -18,7 +18,7 @@ pub(crate) fn paint_box(
     video: &mut Option<media::Capture>,
     canvas_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     svg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
-    mask_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
+    mask_bitmaps: &HashMap<layout::BoxOrigin, DecodedImage>,
     bg_bitmaps: &HashMap<layout::BoxOrigin, DecodedImage>,
     canvas_bg_node: Option<dom::NodeId>,
     sel_ranges: &[Option<(usize, usize)>],
@@ -354,7 +354,7 @@ pub(crate) fn paint_box_opacity(
     video: &mut Option<media::Capture>,
     canvas_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     svg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
-    mask_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
+    mask_bitmaps: &HashMap<layout::BoxOrigin, DecodedImage>,
     bg_bitmaps: &HashMap<layout::BoxOrigin, DecodedImage>,
     canvas_bg_node: Option<dom::NodeId>,
     mask_budget: usize,
@@ -505,7 +505,7 @@ pub(crate) fn paint_box_opacity(
         // (a) Background fills the border box: a gradient if set, else the solid color. When the box
         // carries a `mask-image`, the background is composited only through the mask's opaque pixels
         // (the icon technique: `background: currentColor; mask: url(icon.svg)`) — see `paint_masked_bg`.
-        let mask_cov = b.node.and_then(|n| mask_bitmaps.get(&n));
+        let mask_cov = b.origin().and_then(|n| mask_bitmaps.get(&n));
         if let Some(cov) = mask_cov {
             if let Some((r, g, bl)) = b.style.background_color {
                 // Masked solid background: stamp the color through the coverage alpha.

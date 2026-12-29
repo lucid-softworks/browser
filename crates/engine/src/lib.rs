@@ -278,10 +278,10 @@ pub struct Engine {
     /// (`collect_masks`): either an SVG source string (rasterized to alpha at paint size) or a
     /// decoded raster whose alpha channel is the coverage. Drives [`Engine::mask_bitmaps`].
     mask_sources: HashMap<String, MaskSource>,
-    /// Per-box mask coverage bitmaps keyed by the masked element's node id. Rebuilt each `render`
+    /// Per-box mask coverage bitmaps keyed by element or pseudo-element. Rebuilt each `render`
     /// (after layout) by rasterizing the box's [`MaskSource`] to its border-box device size; the
     /// alpha channel is the coverage the painter multiplies the background by.
-    mask_bitmaps: HashMap<dom::NodeId, DecodedImage>,
+    mask_bitmaps: HashMap<layout::BoxOrigin, DecodedImage>,
     /// The current page's decoded favicon (RGBA8), resolved from `<link rel=icon>` (or the
     /// origin's `/favicon.ico`) during `load_url`. `None` until one loads. Read by the shell to show
     /// the site icon in the tab and address bar. Cleared at the start of each navigation.
@@ -291,7 +291,7 @@ pub struct Engine {
     /// shared across boxes that use the same image). Rebuilt per navigation.
     bg_sources: HashMap<String, ImageSource>,
     /// Per-box composed `background-image` bitmaps (border-box device size, image placed per
-    /// size/repeat/position), keyed by node id. Rebuilt each layout (`update_bg_image_bitmaps`).
+    /// size/repeat/position), keyed by element or pseudo-element. Rebuilt each layout (`update_bg_image_bitmaps`).
     bg_bitmaps: HashMap<layout::BoxOrigin, DecodedImage>,
     /// The root/body `background-image` propagated to the viewport (CSS background propagation),
     /// composed at the full viewport size. Painted on the canvas after the background color; the
@@ -1739,6 +1739,20 @@ mod tests {
         assert_eq!(green(95, 95), 0);
         assert!((180..200).contains(&green(50, 50)));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn generated_icon_mask_preserves_the_origin_background() {
+        let html = r#"<style>
+            body {margin:0}
+            div {position:relative;background:lime;width:60px;height:40px}
+            div::before {content:'';position:absolute;top:0;left:0;width:40px;height:40px;background:red;
+              mask-image:url("data:image/svg+xml,%3Csvg viewBox='0 0 20 20'%3E%3Ccircle cx='10' cy='10' r='9' fill='black'/%3E%3C/svg%3E");mask-size:contain}
+            </style><div></div>"#;
+        let e = load_rendered(html, "generated-icon-mask.html", 100, 100);
+        assert_eq!(px_at(&e, 20, 20), (255, 0, 0));
+        assert_eq!(px_at(&e, 1, 1), (0, 255, 0));
+        assert_eq!(px_at(&e, 55, 1), (0, 255, 0));
     }
 
     #[test]
@@ -10916,7 +10930,7 @@ mod tests {
             &mut None,
             &no_canvas,
             &no_canvas,
-            &no_canvas,
+            &HashMap::new(),
             &HashMap::new(),
             None,
             &[],
@@ -10983,7 +10997,7 @@ mod tests {
                 &mut None,
                 &no_canvas,
                 &no_canvas,
-                &no_canvas,
+                &HashMap::new(),
                 &HashMap::new(),
                 None,
                 &[],
@@ -11068,7 +11082,7 @@ mod tests {
             &mut None,
             &no_canvas,
             &no_canvas,
-            &no_canvas,
+            &HashMap::new(),
             &HashMap::new(),
             None,
             &[],

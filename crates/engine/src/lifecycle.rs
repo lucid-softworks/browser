@@ -1346,8 +1346,8 @@ impl Engine {
     /// mask coverage the painter multiplies the background by. Guarded: mask-free pages clear the
     /// caches and pay nothing. Call AFTER `ensure_layout`.
     pub(crate) fn update_mask_bitmaps(&mut self) {
-        // Gather (node, border-box device rect, MaskImage) for every masked box in the layout tree.
-        let mut targets: Vec<(dom::NodeId, layout::Rect, style::MaskImage)> = Vec::new();
+        // Gather (box origin, border-box device rect, MaskImage) for every masked box in the layout tree.
+        let mut targets: Vec<(layout::BoxOrigin, layout::Rect, style::MaskImage)> = Vec::new();
         if let Some(cache) = &self.layout_cache {
             collect_mask_targets(&cache.root, &mut targets);
         }
@@ -1385,7 +1385,7 @@ impl Engine {
         self.mask_sources.retain(|k, _| live.contains(k));
 
         let font = self.font.as_ref();
-        let mut next: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
+        let mut next: HashMap<layout::BoxOrigin, DecodedImage> = HashMap::new();
         for (id, rect, mask) in targets {
             let src = match self.mask_sources.get(&mask.url) {
                 Some(s) => s,

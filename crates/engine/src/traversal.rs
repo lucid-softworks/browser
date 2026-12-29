@@ -728,9 +728,9 @@ pub(crate) fn compute_initial_rects(
 /// and a `mask-image` in their paint extras qualify.
 pub(crate) fn collect_mask_targets(
     b: &layout::LayoutBox,
-    out: &mut Vec<(dom::NodeId, layout::Rect, style::MaskImage)>,
+    out: &mut Vec<(layout::BoxOrigin, layout::Rect, style::MaskImage)>,
 ) {
-    if let Some(node) = b.node {
+    if let Some(node) = b.origin() {
         if let Some(mask) = b.style.extras.as_deref().and_then(|e| e.mask_image.clone()) {
             out.push((node, b.dimensions.border_box(), mask));
         }
