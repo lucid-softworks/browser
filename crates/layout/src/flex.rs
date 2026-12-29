@@ -1525,7 +1525,7 @@ fn flex_outer_height(
     };
     let resolve = |limit: style::SizeConstraint| match limit {
         style::SizeConstraint::Px(px) => Some(px),
-        style::SizeConstraint::Pct(p) => basis.map(|h| h * p),
+        other => basis.map(|h| other.resolve(h)),
     };
     if let Some(max) = cs.max_height.and_then(resolve) {
         height = height.min(max);

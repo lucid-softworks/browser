@@ -1070,6 +1070,8 @@ pub enum SizeConstraint {
     Px(f32),
     /// A percentage of the containing block's size (0..=100 → 0.0..=1.0 already divided here).
     Pct(f32),
+    /// Mixed length and percentage, resolved against the containing block.
+    Calc { fraction: f32, px: f32 },
 }
 
 impl SizeConstraint {
@@ -1078,6 +1080,7 @@ impl SizeConstraint {
         match self {
             SizeConstraint::Px(v) => *v,
             SizeConstraint::Pct(p) => basis * p,
+            SizeConstraint::Calc { fraction, px } => (basis * fraction + px).max(0.),
         }
     }
 }

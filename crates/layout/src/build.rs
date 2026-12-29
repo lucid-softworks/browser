@@ -459,9 +459,20 @@ pub(crate) fn build_children(
             push_li_marker(doc, parent_id, cs, styles, &mut flat);
         }
     }
+    // Closed details only lays out its first summary, even when an
+    // author rule overrides the UA display value of other children.
+    let closed = matches!(&doc.get(parent_id).data, dom::NodeData::Element(el)
+        if el.tag == "details" && !el.attrs.contains_key("open"));
     for &child in &doc.get(parent_id).children {
         // Defensive: never index the arena with a stale/garbage child id (see prune_invalid).
         if child.0 >= doc.len() {
+            continue;
+        }
+        if closed {
+            if matches!(&doc.get(child).data, dom::NodeData::Element(el) if el.tag == "summary") {
+                build_box(doc, child, bx, &mut flat);
+                break;
+            }
             continue;
         }
         build_box(doc, child, bx, &mut flat);
