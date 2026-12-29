@@ -58,8 +58,25 @@ pub(super) fn store(path: &Path, url: &str, expires: Instant, meta: &ResponseMet
     }
 }
 
+// Restrict replay to a single canonicalization. Both URLs still have to
+// pass cookie checks, and both responses must be independently fresh.
+pub(super) fn canonical_redirect(url: &str, next: &str) -> bool {
+    if next.strip_suffix('/') == Some(url) {
+        return true;
+    }
+    let Some(host) = url
+        .strip_prefix("https://")
+        .map(|s| s.strip_suffix('/').unwrap_or(s))
+    else {
+        return false;
+    };
+    !host.is_empty()
+        && !host.contains(['/', '@', ':', '?', '#'])
+        && next == format!("https://www.{host}/")
+}
+
 // Respect explicit policies by leaving them to the existing network path.
-// Only reuse files unchanged for at least a day, for at most a minute. A permanent slash redirect is also
+// Only reuse files unchanged for at least a day, for at most a minute. A permanent canonical redirect is also
 // eligible for at most a minute, never longer than the final response.
 pub(super) fn expiry(resp: &ureq::Response) -> Option<Instant> {
     if [
@@ -97,6 +114,29 @@ pub(super) fn expiry(resp: &ureq::Response) -> Option<Instant> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn canonical_redirect_only_adds_slash_or_www_at_root() {
+        assert!(canonical_redirect(
+            "https://example.org/a",
+            "https://example.org/a/"
+        ));
+        for url in ["https://example.org", "https://example.org/"] {
+            assert!(canonical_redirect(url, "https://www.example.org/"));
+            for next in [
+                "http://www.example.org/",
+                "https://www.example.org.evil.test/",
+                "https://www.example.org/login",
+                "https://www.example.org/?id=1",
+            ] {
+                assert!(!canonical_redirect(url, next));
+            }
+        }
+        assert!(!canonical_redirect(
+            "https://example.org/a",
+            "https://www.example.org/a"
+        ));
+    }
+
     #[test]
     fn heuristic_freshness_respects_policy_and_age() {
         let eligible = |extra: &str| {

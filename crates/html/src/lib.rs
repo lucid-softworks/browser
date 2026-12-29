@@ -992,12 +992,6 @@ impl<'a> Parser<'a> {
         // cursor on '<'
         self.pos += 1;
         let mut tag = self.read_tag_name();
-        if self.context.is_some()
-            && tag == "image"
-            && matches!(&self.doc.get(self.current_parent()).data,NodeData::Element(e) if e.namespace.is_none())
-        {
-            tag = "img".into()
-        }
         if tag.is_empty() {
             // Shouldn't happen given the caller's check, but be defensive.
             return;
@@ -1197,6 +1191,11 @@ impl<'a> Parser<'a> {
             _ if tag == "math" => Some(MATHML_NS.to_string()),
             _ => None,
         };
+        // HTML reprocesses the legacy <image> start tag as the void <img>.
+        // Resolve the namespace first so SVG images keep their own semantics.
+        if namespace.is_none() && tag == "image" {
+            tag = "img".into();
+        }
         // Inside SVG content, restore the camelCase of SVG's adjusted attribute names (the tokenizer
         // lowercases them). Rebuild the map preserving insertion order; later duplicates keep the
         // first-wins behavior of the original map.
@@ -1756,6 +1755,19 @@ mod tests {
         assert_eq!(attrs.get("name").map(String::as_str), Some("n"));
         assert_eq!(attrs.get("size").map(String::as_str), Some("10"));
         assert_eq!(attrs.get("disabled").map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn image_alias_is_void_only_in_html() {
+        let doc = parse("<IMAGE src=photo.jpg srcset='small.jpg 320w'></image>caption<svg><image href='art.png'/><foreignObject><image src=icon.png></foreignObject></svg>");
+        let body = children(&doc, body_of(&doc));
+        assert!(matches!(&doc.get(body[0]).data, NodeData::Element(el)
+            if el.tag=="img" && el.attrs.get("src").map(String::as_str)==Some("photo.jpg") && el.attrs.get("srcset").map(String::as_str)==Some("small.jpg 320w")));
+        assert_eq!(text_of(&doc, body[1]), Some("caption"));
+        let svg = children(&doc, body[2]);
+        assert!(matches!(&doc.get(svg[0]).data,NodeData::Element(el)
+            if el.tag=="image" && el.namespace.as_deref()==Some(SVG_NS)));
+        assert_eq!(tag_of(&doc, children(&doc, svg[1])[0]), "img");
     }
 
     #[test]
