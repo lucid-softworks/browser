@@ -2532,18 +2532,16 @@ pub(crate) fn is_empty_element(doc: &dom::Document, id: dom::NodeId) -> bool {
 
 /// The built-in user-agent stylesheet: sane defaults on a white page canvas.
 pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
-    // html/body default text color is themed by the root's used `color-scheme` (resolved by the
+    // The default root text color is themed by the root's used `color-scheme` (resolved by the
     // cascade pre-pass before this runs): black on a light page, light grey (`#e8e8e8`) on a dark
     // one. Form-control text/background (`input`/`button`/…) is intentionally left light — control
     // & scrollbar theming is out of scope.
     let (tr, tg, tb) = ua_default_text_color();
     let text = format!("#{tr:02x}{tg:02x}{tb:02x}");
     let sheet =
-        // html/body keep explicit UA color rules (rather than dropping them) so body's color doesn't
-        // inherit a `:root` author color the way a real `:root` selector would; author rules still
-        // override.
+        // Body inherits the root color unless the page supplies its own.
         "html { color: {TEXT}; font-size: medium }
-         body { color: {TEXT}; font-size: medium; margin: 8px }
+         body { font-size: medium; margin: 8px }
          script, style, title { display: none }
          address, article, aside, blockquote, center, div, figure, figcaption, footer, form,
          h1, h2, h3, h4, h5, h6, header, hgroup, hr, legend, listing, main, nav, p, plaintext,

@@ -1767,6 +1767,35 @@ mod tests {
     }
 
     #[test]
+    fn independent_blocks_avoid_floats_without_rebasing_percentage_widths() {
+        for (css, x, y, width) in [
+            ("overflow:hidden", 60., 0., 260.),
+            ("display:flow-root;width:50%", 60., 0., 200.),
+            ("overflow:auto;min-width:75%", 60., 40., 340.),
+            ("overflow:hidden;width:100%", 0., 60., 400.),
+        ] {
+            let mut doc = dom::Document::new();
+            let root = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, root, "style", "width:400px");
+            for style in [
+                "float:left;width:60px;height:60px",
+                "float:right;width:80px;height:40px",
+            ] {
+                let f = doc.append_element(root, "div");
+                set_attr(&mut doc, f, "style", style);
+            }
+            let item = doc.append_element(root, "div");
+            set_attr(&mut doc, item, "style", &format!("height:20px;{css}"));
+            let next = doc.append_element(root, "div");
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let r = rect_of(&tree, item);
+            assert_eq!((r.x, r.y, r.width), (x, y, width), "{css}");
+            assert_eq!(rect_of(&tree, next).y, y + 20., "{css}");
+        }
+    }
+
+    #[test]
     fn float_only_paragraph_shares_its_band_unless_it_establishes_a_flow_root() {
         for isolated in [false, true] {
             let mut doc = dom::Document::new();

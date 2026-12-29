@@ -2207,6 +2207,18 @@ mod tests {
     }
 
     #[test]
+    fn body_inherits_root_text_color_unless_overridden() {
+        let page = "<html><body><section><p>Intro</p></section></body></html>";
+        for (css, expected) in [
+            ("html { background:#292929; color:#ccc }", (204, 204, 204)),
+            (":root {color:#ccc} body {color:#345}", (51, 68, 85)),
+            ("html {color:#ccc} body {color:initial}", (0, 0, 0)),
+        ] {
+            assert_eq!(cs_of(page, css, |e| e.tag == "p").color, expected, "{css}");
+        }
+    }
+
+    #[test]
     fn root_dark_scheme_themes_default_text() {
         // :root { color-scheme: dark } → root used scheme dark → default UA text light. The map's
         // colors are captured using this thread's root scheme, independently of other cascades.
@@ -2916,9 +2928,9 @@ mod tests {
         // <div class="foo">: div.foo doesn't match (needs tag div — it does), wait it's a div
         // so div.foo matches → #0a0b0c too.
         // <span class="bar">: only `*` and `.foo.bar` (no, needs foo) — none color it, so it
-        // inherits the html/body UA color.
+        // inherits the author color from :root through body.
         let span = elem(&doc, |e| e.tag == "span");
-        assert_eq!(map[&span].color, (0, 0, 0));
+        assert_eq!(map[&span].color, (1, 1, 1));
         assert!(!span_is_bold(&map, &doc));
     }
 

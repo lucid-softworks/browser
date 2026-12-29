@@ -244,8 +244,18 @@ pub(crate) fn layout_block(
         styles,
         measurer,
         None,
-        containing.height > 0.,
+        BlockBasis {
+            width: containing.width,
+            definite_height: containing.height > 0.,
+        },
     );
+}
+
+// A float can reduce the available space without changing the containing
+// block used to resolve percentage sizes.
+struct BlockBasis {
+    width: f32,
+    definite_height: bool,
 }
 
 fn layout_block_beside_floats(
@@ -255,8 +265,9 @@ fn layout_block_beside_floats(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
     floats: Option<&mut FloatCtx>,
-    definite_cb_height: bool,
+    basis: BlockBasis,
 ) {
+    let definite_cb_height = basis.definite_height;
     // A drawn form widget is replaced-like: its content size was fixed at build time. Place it like
     // an image (origin inside the containing block) and don't run block/inline formatting (which
     // would zero its pre-set height).
@@ -271,7 +282,7 @@ fn layout_block_beside_floats(
 
     // Explicit sizing comes from the box's DOM node's computed style (percentage width resolves
     // against the containing block's content width).
-    let explicit_w = resolved_width(boxx, styles, containing.width);
+    let explicit_w = resolved_width(boxx, styles, basis.width);
     // A definite height: an explicit px height, or a percentage height resolved against the
     // containing block's content height — but only when THAT is definite (a parent with an explicit/
     // percentage height threads its content height in via `containing.height`; an auto-height parent
@@ -309,7 +320,7 @@ fn layout_block_beside_floats(
             .unwrap_or_else(|| (containing.width - horizontal).max(0.0)),
     };
     // Clamp the used width to min-width / max-width (resolved against the containing block).
-    let content_width = clamp_width(boxx, tentative_width, containing.width, styles);
+    let content_width = clamp_width(boxx, tentative_width, basis.width, styles);
 
     // Resolve `auto` horizontal margins now the used width is known (in a non-inlined helper so this
     // recursive frame stays small). Re-read the (possibly centered) margin for positioning.
@@ -557,7 +568,16 @@ fn layout_block_beside_floats(
     resolve_out_of_flow(boxx, resolve_ctx, styles, measurer);
 
     // Apply a `position: relative` offset (after normal flow, without affecting siblings).
-    apply_relative_offset(boxx, containing, ctx.scrollport, styles, definite_cb_height);
+    apply_relative_offset(
+        boxx,
+        Rect {
+            width: basis.width,
+            ..containing
+        },
+        ctx.scrollport,
+        styles,
+        definite_cb_height,
+    );
 }
 
 #[derive(Default)]
@@ -831,23 +851,26 @@ fn layout_block_children_with_floats(
         }
         match &child.content {
             BoxContent::Block => {
-                let adjacent = (!child.style.clips_overflow
-                    && display_of(child, styles) == style::Display::Block
-                    && !style_of(child, styles).is_some_and(|s| {
+                let block = display_of(child, styles) == style::Display::Block;
+                let independent = child.style.clips_overflow
+                    || style_of(child, styles).is_some_and(|s| {
                         matches!(s.display_detail, Some("flow-root" | "flow-root list-item"))
                             || s.contain_width
                             || s.contain_height
-                    }))
-                .then_some(&mut floats);
+                    });
+                let basis = BlockBasis {
+                    width: containing.width,
+                    definite_height: definite_cb_height,
+                };
+                let mut containing = containing;
+                if block && independent && !floats.is_empty() {
+                    avoid_floats(child, &mut containing, &floats, styles);
+                    cursor_y = containing.y;
+                }
+                let adjacent = (block && !independent).then_some(&mut floats);
                 grow_stack(|| {
                     layout_block_beside_floats(
-                        child,
-                        containing,
-                        ctx,
-                        styles,
-                        measurer,
-                        adjacent,
-                        definite_cb_height,
+                        child, containing, ctx, styles, measurer, adjacent, basis,
                     )
                 })
             }
@@ -1198,6 +1221,45 @@ pub(crate) fn layout_multicol(
     let bottom = close_set(&mut boxx.children, set_start, col_top, col, &col_y);
     resolve_out_of_flow(boxx, ctx, styles, measurer);
     (bottom - content.y).max(0.)
+}
+
+/// An independent formatting context excludes floats from its entire
+/// border box. Drop below a float if even the minimum size cannot fit.
+fn avoid_floats(
+    child: &LayoutBox,
+    area: &mut Rect,
+    floats: &FloatCtx,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) {
+    let d = &child.dimensions;
+    let edges = d.padding.left + d.padding.right + d.border.left + d.border.right;
+    let width = resolved_width(child, styles, area.width).unwrap_or(0.);
+    let content = if box_sizing_of(child, styles) == style::BoxSizing::BorderBox {
+        (width - edges).max(0.)
+    } else {
+        width
+    };
+    let required = clamp_width(child, content, area.width, styles) + edges;
+    let mut top = area.y + d.margin.top;
+    loop {
+        let (left, right) = floats.band(top, 1.);
+        // Horizontal margins can already account for some or all of the float.
+        let start = (area.x + d.margin.left).max(left);
+        let end = (area.x + area.width - d.margin.right).min(right);
+        if left <= area.x && right >= area.x + area.width {
+            return;
+        }
+        if end > start && end - start >= required {
+            area.x = start - d.margin.left;
+            area.width = end - start + d.margin.left + d.margin.right;
+            return;
+        }
+        let Some(bottom) = floats.next_bottom_below(top) else {
+            return;
+        };
+        top = bottom;
+        area.y = bottom - d.margin.top;
+    }
 }
 
 /// Whether an in-flow child is inline-level — so it flows beside floats (within the float band)
