@@ -589,6 +589,10 @@ fn collect_rects(
                 doc.get(node).parent
             };
             while let Some(id) = parent {
+                if doc.get(id).is_shadow_root {
+                    parent = doc.get(id).parent;
+                    continue;
+                }
                 if out_of_flow(id)
                     || !styles
                         .get(&id)

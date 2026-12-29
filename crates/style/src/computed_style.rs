@@ -56,6 +56,7 @@ impl Default for ComputedStyle {
             width: None,
             width_pct: None,
             width_pct_offset: 0.,
+            width_math: None,
             width_ch: None,
             max_width_ch: None,
             margin_ch: [0.; 4],
@@ -267,6 +268,11 @@ impl ComputedStyle {
     /// Resolve the specified width before box-sizing adjustments, using the
     /// containing block as the basis for percentages and mixed lengths.
     pub fn resolve_width(&self, basis: f32) -> Option<f32> {
+        if let Some(expr) = &self.width_math {
+            return crate::math::Metrics::current(self.font_size)
+                .length(expr, Some(basis))
+                .map(|v| v.max(0.));
+        }
         self.width.or_else(|| {
             self.width_pct
                 .map(|p| (basis * p + self.width_pct_offset).max(0.))

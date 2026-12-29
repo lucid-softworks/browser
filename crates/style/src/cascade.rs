@@ -859,11 +859,11 @@ impl SelectorBuckets {
 }
 
 // The theme and root font prepasses and subsequent DOM queries usually see
-// the same selectors in the same order. Keep only the last index's syntax.
+// the same selectors in the same order. Keep syntax for the preview, parsed page and scripted page.
 // Declarations, media conditions and matching still use the current document.
 #[derive(Default)]
 struct SelectorCache {
-    entries: Vec<(Box<str>, Option<Rc<Compiled>>)>,
+    entries: Vec<(Rc<str>, Option<Rc<Compiled>>)>,
     buckets: Option<Rc<SelectorBuckets>>,
     counts: Vec<usize>,
     ua_len: usize,
@@ -898,6 +898,7 @@ impl SelectorCache {
 thread_local! {
     #[cfg(test)]
     static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PREVIOUS_SELECTORS: std::cell::RefCell<Vec<SelectorCache>> = const { std::cell::RefCell::new(Vec::new()) };
     static LAST_SELECTORS: std::cell::RefCell<SelectorCache> = std::cell::RefCell::default();
 }
 
@@ -1017,6 +1018,24 @@ mod selector_cache_tests {
     }
 
     #[test]
+    fn revisiting_a_prefix_reuses_its_index_with_live_rules() {
+        let ua = css::Stylesheet::default();
+        let prefix = [css::parse(".lead { color: red }")];
+        let full = [css::parse(".lead { color: red } .footer { color: blue }")];
+        let dynamic = [css::parse(
+            ".banner { display: none } .lead { color: green }",
+        )];
+        let first = SelectorIndex::build(&ua, &prefix);
+        SelectorIndex::build(&ua, &full);
+        SelectorIndex::build(&ua, &dynamic);
+        let edited = [css::parse(".lead { color: purple }")];
+        let again = SelectorIndex::build(&ua, &edited);
+        assert!(Rc::ptr_eq(&first.buckets, &again.buckets));
+        assert_eq!(again.rules[0].declarations[0].1, "purple");
+        assert!(!again.by_class.contains_key("footer"));
+    }
+
+    #[test]
     fn over_budget_selectors_still_compile_without_retaining_more_syntax() {
         let mut cache = SelectorCache {
             bytes: 2 * 1024 * 1024,
@@ -1072,16 +1091,39 @@ impl<'a> SelectorIndex<'a> {
         let mut cache = LAST_SELECTORS.take();
         // Exact text, grouping, origin and active rule positions must all
         // match. A media change or moving a selector can change precedence.
-        let reused = cache.buckets.as_ref().filter(|_| {
-            cache.ua_len == ua.rules.len()
+        let matches = |cache: &SelectorCache| {
+            cache.buckets.is_some()
+                && cache.ua_len == ua.rules.len()
                 && cache.counts == counts
                 && rules
                     .iter()
                     .zip(&counts)
                     .flat_map(|(rule, &n)| rule.selectors[..n].iter().map(String::as_str))
                     .eq(cache.entries.iter().map(|(text, _)| text.as_ref()))
-        });
-        let buckets = if let Some(previous) = reused {
+        };
+        // A navigation repeatedly alternates between distinct sheet lists.
+        // Keep two previous indexes, sharing unchanged selector strings and
+        // compiled syntax. Never cache declarations or DOM match results.
+        if !matches(&cache) {
+            PREVIOUS_SELECTORS.with_borrow_mut(|recent| {
+                let next = if let Some(i) = recent.iter().position(matches) {
+                    recent.remove(i)
+                } else {
+                    SelectorCache {
+                        entries: cache.entries.clone(),
+                        ..Default::default()
+                    }
+                };
+                if cache.buckets.is_some() {
+                    if recent.len() == 2 {
+                        recent.remove(0);
+                    }
+                    recent.push(std::mem::take(&mut cache));
+                }
+                cache = next;
+            });
+        }
+        let buckets = if let Some(previous) = &cache.buckets {
             Rc::clone(previous)
         } else {
             cache.next = 0;
@@ -1516,6 +1558,7 @@ pub(crate) fn compute_element_style<'a>(
         width: None,
         width_pct: None,
         width_pct_offset: 0.,
+        width_math: None,
         width_ch: None,
         max_width_ch: None,
         margin_ch: [0.; 4],
@@ -2309,6 +2352,7 @@ fn cascade_pseudo(
     ps.width = None;
     ps.width_pct = None;
     ps.width_pct_offset = 0.;
+    ps.width_math = None;
     ps.width_ch = None;
     ps.max_width_ch = None;
     ps.margin_ch = [0.; 4];
@@ -2476,6 +2520,7 @@ pub fn compute_pseudo_style(
     ps.width = None;
     ps.width_pct = None;
     ps.width_pct_offset = 0.;
+    ps.width_math = None;
     ps.width_ch = None;
     ps.max_width_ch = None;
     ps.margin_ch = [0.; 4];

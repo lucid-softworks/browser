@@ -482,6 +482,15 @@ impl Engine {
     ) -> Option<(NavigationCss, Vec<css::Stylesheet>)> {
         let prefix = &bytes[..bytes.len().min(PREVIEW_PREFIX_BYTES)];
         let doc = html::parse_bytes(prefix, mime);
+        // A large head may span multiple chunks. Leave the previous page's
+        // parsed styles intact until there is a body to paint.
+        if !(0..doc.len()).any(|i| {
+            let node = doc.get(dom::NodeId(i));
+            !node.children.is_empty()
+                && matches!(&node.data, dom::NodeData::Element(el) if el.tag == "body")
+        }) {
+            return None;
+        }
         let base = base_url(&doc, url);
         let mut next = NavigationCss::default();
         if let (Some(mut old), LoadState::Loaded { styles, .. }) =
@@ -2498,6 +2507,16 @@ fn single_chunk_preview_limits_work_without_consuming_the_tail() {
     let mut engine = Engine::new();
     engine.set_viewport(200, 100, 1.);
     let html=format!("<!doctype html><style>body{{background:red}}</style><body>First story{}<style>body{{background:blue}}</style><p>Last story</p>", " ".repeat(PREVIEW_PREFIX_BYTES));
+    engine.navigation_css = Some(NavigationCss::default());
+    assert!(engine
+        .paint_html_prefix(
+            b"<!doctype html><head><title>Head</title>",
+            "https://example.test/",
+            "text/html",
+            &mut |_| panic!("empty frame")
+        )
+        .is_none());
+    assert!(engine.navigation_css.is_some());
     let mut painted = false;
     let (mut css, mut styles) = engine
         .paint_html_prefix(

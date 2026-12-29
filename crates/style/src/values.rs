@@ -241,6 +241,12 @@ pub enum TrackSize {
     MinContent,
     /// minmax(0, <length>)
     Capped(f32),
+    /// A minmax track whose upper bound needs the grid's percentage basis.
+    PercentRange {
+        min: f32,
+        pct: f32,
+        offset: f32,
+    },
     /// minmax(<length>, <length>) with a nonzero minimum.
     FixedRange(f32, f32),
     /// minmax(auto, <length>)
@@ -454,6 +460,8 @@ pub struct ComputedStyle {
     pub width_pct: Option<f32>,
     /// Pixel term of a percentage-based calc() width.
     pub width_pct_offset: f32,
+    /// Percentage comparisons need the containing block before selecting a branch.
+    pub width_math: Option<Box<str>>,
     /// Font-relative counts resolved using the selected face at layout time.
     pub width_ch: Option<f32>,
     pub max_width_ch: Option<f32>,
