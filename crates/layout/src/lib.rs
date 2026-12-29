@@ -6125,6 +6125,58 @@ mod tests {
     }
 
     #[test]
+    fn inline_block_image_uses_height_of_positioned_ratio_card() {
+        let mut doc = dom::Document::new();
+        let card = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            card,
+            "style",
+            "position:absolute;width:120px;aspect-ratio:1/1;padding:10px;box-sizing:border-box",
+        );
+        let logo = doc.append_element(card, "img");
+        set_attr(
+            &mut doc,
+            logo,
+            "style",
+            "display:inline-block;width:100%;height:100%;object-fit:contain",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(
+            &doc,
+            &styles,
+            800.,
+            600.,
+            &Stub,
+            &HashMap::from([(logo, (200., 50.))]),
+            None,
+        );
+        let image = rect_of(&tree, logo);
+        assert_eq!((image.width, image.height), (100., 100.));
+    }
+
+    #[test]
+    fn absolute_menu_reserves_nested_nowrap_label_width() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, parent, "style", "position:relative;width:40px");
+        let menu = doc.append_element(parent, "div");
+        set_attr(&mut doc, menu, "style", "position:absolute;min-width:100%");
+        let item = doc.append_element(menu, "div");
+        let label = doc.append_element(item, "a");
+        set_attr(
+            &mut doc,
+            label,
+            "style",
+            "display:block;white-space:nowrap;padding:0 10px;font-size:10px",
+        );
+        doc.append_child(label, dom::NodeData::Text("one two three".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, menu).width, 98.);
+    }
+
+    #[test]
     fn absolute_link_shrink_wraps_constrained_images() {
         let mut doc = dom::Document::new();
         let link = doc.append_element(doc.root(), "a");

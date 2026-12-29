@@ -1346,8 +1346,8 @@ impl Engine {
     /// mask coverage the painter multiplies the background by. Guarded: mask-free pages clear the
     /// caches and pay nothing. Call AFTER `ensure_layout`.
     pub(crate) fn update_mask_bitmaps(&mut self) {
-        // Gather (node, border-box device rect, MaskImage) for every masked box in the layout tree.
-        let mut targets: Vec<(dom::NodeId, layout::Rect, style::MaskImage)> = Vec::new();
+        // Gather (box origin, border-box device rect, MaskImage) for every masked box in the layout tree.
+        let mut targets: Vec<(layout::BoxOrigin, layout::Rect, style::MaskImage)> = Vec::new();
         if let Some(cache) = &self.layout_cache {
             collect_mask_targets(&cache.root, &mut targets);
         }
@@ -1385,7 +1385,7 @@ impl Engine {
         self.mask_sources.retain(|k, _| live.contains(k));
 
         let font = self.font.as_ref();
-        let mut next: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
+        let mut next: HashMap<layout::BoxOrigin, DecodedImage> = HashMap::new();
         for (id, rect, mask) in targets {
             let src = match self.mask_sources.get(&mask.url) {
                 Some(s) => s,
@@ -1451,7 +1451,10 @@ impl Engine {
             let mut node = &cache.root;
             for _ in 0..3 {
                 if let Some(nid) = node.node {
-                    if targets.iter().any(|(n, _, _)| *n == nid) {
+                    if targets
+                        .iter()
+                        .any(|(n, _, _)| *n == layout::BoxOrigin::Element(nid))
+                    {
                         return Some((nid, cache.content_h));
                     }
                 }
@@ -1463,7 +1466,10 @@ impl Engine {
             None
         });
         if let Some((pid, content_h)) = prop {
-            if let Some(pos) = targets.iter().position(|(n, _, _)| *n == pid) {
+            if let Some(pos) = targets
+                .iter()
+                .position(|(n, _, _)| *n == layout::BoxOrigin::Element(pid))
+            {
                 let (_, _, bg) = targets.remove(pos);
                 let vw = (self.vp_w as f32 * self.scale).round().clamp(1.0, 8192.0) as u32;
                 let vh = ((self.vp_h as f32 * self.scale).max(content_h))
@@ -1523,7 +1529,7 @@ impl Engine {
             }
         }
 
-        let mut next: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
+        let mut next = HashMap::new();
         for (id, dimensions, bg) in targets {
             let rect = dimensions.border_box();
             let w = rect.width.round().clamp(1.0, 8192.0) as u32;

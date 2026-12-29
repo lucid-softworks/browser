@@ -1776,12 +1776,28 @@ fn layout_position_candidate(
         ) {
             preferred
         } else {
-            let available = cb.width - horizontal;
-            preferred.min(available.max(0.))
+            let available = (cb.width - horizontal).max(0.);
+            if preferred <= available {
+                preferred
+            } else {
+                // A nested nowrap label can be wider than the positioning ancestor.
+                let minimum =
+                    crate::table::cell_min_content_width(boxx, styles, measurer) - own_edges;
+                preferred.min(available.max(minimum))
+            }
         }
     };
     // Clamp to min/max-width against the containing block.
     let content_width = clamp_width(boxx, content_width, cb.width, styles);
+
+    // Resolve the preferred ratio before laying out percentage-height children.
+    let explicit_h = explicit_h.or_else(|| {
+        if replaced || explicit_w.is_none() && (inset_left.is_none() || inset_right.is_none()) {
+            return None;
+        }
+        ratio_content_height(cs, content_width, own_h_edges, own_v_edges)
+            .map(|height| clamp_height(boxx, height, cb.height, styles))
+    });
 
     // Opposing insets and a width constraint can leave free space even
     // when width is auto. Resolve margins after clamping (CSS 2.2 §10.4).

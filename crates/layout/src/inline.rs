@@ -963,7 +963,9 @@ pub(crate) fn collect_inline_items(
                 x: 0.0,
                 y: 0.0,
                 width,
-                height: if textarea { cb_height } else { 0.0 },
+                // Shrink-to-fit changes only the inline size. Percentage heights
+                // still resolve against the containing block's definite height.
+                height: cb_height,
             };
             layout_block(&mut child, containing, ctx, styles, measurer);
             // CSS 2.2 §10.3.9–10.3.10: inline-level auto margins are zero.
