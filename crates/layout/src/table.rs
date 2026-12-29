@@ -263,6 +263,22 @@ fn extract_cells(row: LayoutBox, styles: &HashMap<dom::NodeId, style::ComputedSt
     TableRow { cells, min_height }
 }
 
+/// Reserve an image's outer width unless it can shrink with its cell.
+fn image_floor(child: &LayoutBox, styles: &HashMap<dom::NodeId, style::ComputedStyle>) -> f32 {
+    let d = child.dimensions;
+    let width = d.content.width;
+    let minimum = match style_of(child, styles) {
+        Some(cs) if cs.width_pct.is_some() || child.style.svg_ratio_only => 0.,
+        Some(cs) => match child.max_width(cs) {
+            Some(style::SizeConstraint::Pct(_)) => 0.,
+            Some(style::SizeConstraint::Px(limit)) => width.min(limit),
+            None => width,
+        },
+        None => width,
+    };
+    d.margin_box().width - width + minimum
+}
+
 /// A percentage-sized nested table still needs room for each unbreakable
 /// descendant and the intervening cell edges. Walk once without recursively
 /// running the full table sizing algorithm for every nested table.
@@ -275,6 +291,10 @@ fn nested_table_floor(
     let mut floor = 0.0f32;
     while let Some((item, mut edges)) = pending.pop() {
         if is_out_of_flow(item, styles) {
+            continue;
+        }
+        if matches!(item.content, BoxContent::Image(_)) {
+            floor = floor.max(edges + image_floor(item, styles));
             continue;
         }
         if matches!(item.content, BoxContent::Block) && explicit_width(item, styles).is_some() {
@@ -383,21 +403,8 @@ pub(crate) fn cell_min_content_width(
                 max_word = max_word.max(nested_table_floor(child, styles, measurer));
                 continue;
             }
-            // An image cannot wrap. Reserve its outer width unless it can
-            // shrink with the cell once the percentage basis is known.
             if matches!(child.content, BoxContent::Image(_)) {
-                let d = child.dimensions;
-                let width = d.content.width;
-                let minimum = match style_of(child, styles) {
-                    Some(cs) if cs.width_pct.is_some() || child.style.svg_ratio_only => 0.,
-                    Some(cs) => match child.max_width(cs) {
-                        Some(style::SizeConstraint::Pct(_)) => 0.,
-                        Some(style::SizeConstraint::Px(limit)) => width.min(limit),
-                        None => width,
-                    },
-                    None => width,
-                };
-                max_word = max_word.max(d.margin_box().width - width + minimum);
+                max_word = max_word.max(image_floor(child, styles));
                 continue;
             }
             if matches!(child.content, BoxContent::Block) && explicit_width(child, styles).is_some()
@@ -660,7 +667,7 @@ pub(crate) fn layout_table(
             };
     }
 
-    let (col_min, mut col_pref) = column_widths(&cells, col_count, styles, measurer);
+    let (mut col_min, mut col_pref) = column_widths(&cells, col_count, styles, measurer);
     // Apply explicit `<col>`/`<colgroup>` widths as another minimum contribution. A cell's own
     // specified width can be larger and must not be overwritten by a narrower column declaration.
     for c in 0..col_count {
@@ -683,7 +690,7 @@ pub(crate) fn layout_table(
     // width (clamped to the containing content width) else the table shrinks to its preferred width,
     // capped to the available content width.
     let avail = (content.width - h_spacing_total).max(0.0);
-    let mut col_w = col_pref.clone();
+
     let target = match table_cs.width {
         Some(w) => (w - h_spacing_total).max(sum_min).min(avail.max(sum_min)),
         // A percentage width (e.g. `width: 100%`) is already resolved into `content.width`, so the
@@ -716,6 +723,22 @@ pub(crate) fn layout_table(
         }
     }
     let total = percentages.iter().sum::<f32>();
+    // In a mixed grid, reserve the requested percentages before sizing
+    // auto columns. Only lock them when all intrinsic minima still fit.
+    if total > 0. && fixed.contains(&false) {
+        let requested = |c: usize| (target * percentages[c]).max(col_min[c]);
+        if (0..col_count).map(requested).sum::<f32>() <= target {
+            for c in 0..col_count {
+                if percentages[c] > 0. {
+                    col_min[c] = col_min[c].max(target * percentages[c]);
+                    col_pref[c] = col_min[c];
+                }
+            }
+        }
+    }
+    let sum_min = col_min.iter().sum::<f32>();
+    let sum_pref = col_pref.iter().sum::<f32>();
+    let mut col_w = col_pref.clone();
     let reserved: f32 = (0..col_count)
         .filter(|&c| percentages[c] == 0.)
         .map(|c| col_pref[c])

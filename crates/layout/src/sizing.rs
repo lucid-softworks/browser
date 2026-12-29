@@ -343,7 +343,7 @@ pub(crate) fn text_align_of(
         .map(|cs| cs.text_align.resolve(cs.direction))
     {
         Some(style::TextAlign::Center | style::TextAlign::LegacyCenter) => TextAlignLocal::Center,
-        Some(style::TextAlign::Right) => TextAlignLocal::Right,
+        Some(style::TextAlign::Right | style::TextAlign::LegacyRight) => TextAlignLocal::Right,
         _ => TextAlignLocal::Left,
     }
 }

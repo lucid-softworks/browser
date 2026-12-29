@@ -1449,9 +1449,11 @@ pub(crate) fn compute_element_style<'a>(
     ancestors: &mut PathFilter,
 ) -> (ComputedStyle, Arc<HashMap<String, String>>) {
     // Legacy alignment passes through intervening blocks. A table consumes
-    // centering for its own margins and resets its contents to start alignment.
+    // alignment for its own margins and resets its contents to start alignment.
     // Author declarations can still override both defaults below.
     let centered_table = el.tag == "table" && parent.text_align == TextAlign::LegacyCenter;
+    let aligned_table =
+        centered_table || (el.tag == "table" && parent.text_align == TextAlign::LegacyRight);
     // Start from inherited values; non-inherited properties get reset below.
     let mut style = ComputedStyle {
         clip_rect: None,
@@ -1482,7 +1484,7 @@ pub(crate) fn compute_element_style<'a>(
         font_family: parent.font_family.clone(),
         font_weight: parent.font_weight,
         italic: parent.italic,
-        text_align: if centered_table {
+        text_align: if aligned_table {
             TextAlign::Start
         } else {
             parent.text_align
@@ -1540,7 +1542,7 @@ pub(crate) fn compute_element_style<'a>(
         margin: Edges::default(),
         quirky_margin_top: false,
         quirky_margin_bottom: false,
-        margin_auto: [false, centered_table, false, centered_table],
+        margin_auto: [false, centered_table, false, aligned_table],
         padding: Edges::default(),
         padding_pct: Edges::default(),
         border: Edges::default(),
