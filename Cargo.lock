@@ -1650,6 +1650,7 @@ dependencies = [
  "dom",
  "flate2",
  "fontdue",
+ "gif",
  "html",
  "icu_properties",
  "image",
