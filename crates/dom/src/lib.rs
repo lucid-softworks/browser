@@ -202,6 +202,8 @@ pub struct Document {
     /// Image constructor nodes can request a resource before insertion. The
     /// revision distinguishes consecutive assignments, even to the same URL.
     pub constructed_images: Arc<IndexMap<NodeId, u64>>,
+    /// Element designated by the most recent fragment navigation.
+    fragment_target: Option<std::num::NonZeroU32>,
     /// Elements currently in the popover showing state.
     pub open_popovers: Arc<indexmap::IndexSet<NodeId>>,
     /// Dialogs currently shown with showModal(), excluding modeless open dialogs.
@@ -226,6 +228,17 @@ impl Document {
     /// The document root, always [`NodeId`]`(0)`.
     pub fn root(&self) -> NodeId {
         NodeId(0)
+    }
+
+    // Node zero is the document, so it can never be a fragment target.
+    // Keep this optional index in the document header's existing padding.
+    pub fn fragment_target(&self) -> Option<NodeId> {
+        self.fragment_target.map(|id| NodeId(id.get() as usize))
+    }
+
+    pub fn set_fragment_target(&mut self, target: Option<NodeId>) {
+        self.fragment_target =
+            target.and_then(|id| u32::try_from(id.0).ok().and_then(std::num::NonZeroU32::new));
     }
 
     pub fn containing_shadow_root(&self, mut id: NodeId) -> Option<NodeId> {
@@ -263,7 +276,8 @@ impl Document {
     }
 
     fn same_document_state(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.open_popovers, &other.open_popovers)
+        self.fragment_target == other.fragment_target
+            && Arc::ptr_eq(&self.open_popovers, &other.open_popovers)
             && Arc::ptr_eq(&self.modal_dialogs, &other.modal_dialogs)
             && self.quirks_mode == other.quirks_mode
             && self.source_encoding == other.source_encoding

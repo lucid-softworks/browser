@@ -158,13 +158,7 @@ fn select(ctx: &mut Ctx, cache: &QueryCache, id: NodeId, selector: &str, all: bo
     let reusable = all && unshadowed;
     let snapshot = {
         let doc = state.doc.borrow();
-        let url = state.page_url.borrow();
-        let target = url
-            .split_once('#')
-            .filter(|(_, fragment)| !fragment.is_empty() && selector.contains(':'))
-            .and_then(|(_, fragment)| {
-                find_by_id(&doc, doc.root(), &primitives::percent_decode_str(fragment))
-            });
+        let target = doc.fragment_target();
         if !all && unshadowed {
             style::query_first(&doc, id, selector, target)
         } else if reusable && id == doc.root() {

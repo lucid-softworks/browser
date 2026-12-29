@@ -15,6 +15,14 @@ pub fn longhands(name: &str) -> &'static [&'static str] {
         ],
         "scroll-padding-block" => &["scroll-padding-block-start", "scroll-padding-block-end"],
         "scroll-padding-inline" => &["scroll-padding-inline-start", "scroll-padding-inline-end"],
+        "scroll-margin" => &[
+            "scroll-margin-top",
+            "scroll-margin-right",
+            "scroll-margin-bottom",
+            "scroll-margin-left",
+        ],
+        "scroll-margin-block" => &["scroll-margin-block-start", "scroll-margin-block-end"],
+        "scroll-margin-inline" => &["scroll-margin-inline-start", "scroll-margin-inline-end"],
         _ => &[],
     }
 }
@@ -64,7 +72,24 @@ pub fn expand(name: &str, value: &str, font: Option<f32>) -> Option<Vec<String>>
     let tokens = tokenize_paren_aware(&value.to_ascii_lowercase());
     let mut v = tokens
         .iter()
-        .map(|s| component(s, font))
+        .map(|s| {
+            if !name.starts_with("scroll-margin") {
+                return component(s, font);
+            }
+            // Scroll margins are signed lengths, without percentages or auto.
+            if s.contains('%') {
+                return None;
+            }
+            if math::numeric(s) == Some((0., "")) {
+                return Some("0px".into());
+            }
+            let px = Metrics::current(font.unwrap_or(16.)).length(s, None)?;
+            Some(if font.is_some() {
+                format!("{}px", math::fmt(px as f64))
+            } else {
+                s.clone()
+            })
+        })
         .collect::<Option<Vec<_>>>()?;
     let n = longhands(name).len().max(1);
     if v.is_empty() || v.len() > n {
@@ -76,11 +101,26 @@ pub fn expand(name: &str, value: &str, font: Option<f32>) -> Option<Vec<String>>
     Some(v)
 }
 
+fn initial(name: &str) -> &'static str {
+    if name.starts_with("scroll-margin") {
+        "0px"
+    } else {
+        "auto"
+    }
+}
+
 impl ComputedStyle {
+    pub fn scroll_margin_top(&self) -> f32 {
+        self.extra_properties
+            .get("scroll-margin-top")
+            .and_then(|v| v.strip_suffix("px")?.parse().ok())
+            .unwrap_or(0.)
+    }
+
     pub(crate) fn set_scroll_padding(&mut self, name: &str, value: &str, parent: &Self) {
         let keys = longhands(name);
         let values = match value {
-            "initial" | "unset" | "revert" => vec!["auto".into(); keys.len().max(1)],
+            "initial" | "unset" | "revert" => vec![initial(name).into(); keys.len().max(1)],
             "inherit" => {
                 if keys.is_empty() {
                     vec![parent.get_property(name)]
@@ -108,7 +148,7 @@ impl ComputedStyle {
             [_, right, _, left] if right != left => 4,
             [top, _, bottom, _] if top != bottom => 3,
             [a, b, ..] if a != b => 2,
-            [] => return "auto".into(),
+            [] => return initial(name).into(),
             _ => 1,
         };
         values[..n].join(" ")
