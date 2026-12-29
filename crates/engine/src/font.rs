@@ -410,13 +410,13 @@ impl SystemFont {
         None
     }
 
-    /// Load a font from in-memory `@font-face` `src` bytes. Bare TrueType/OpenType is parsed
-    /// directly; a WOFF2 (`wOF2`) wrapper is first decoded to SFNT (see [`crate::woff2`]) — a
-    /// MALFORMED WOFF2 fails to decode and yields `None`, so the caller falls back to the next
-    /// source (matching the WOFF2 conformance reftests). Legacy `woff` (1.0) is not decoded.
+    /// Decode WOFF or WOFF2 before parsing the SFNT. Invalid sources
+    /// return None so the caller can try the next candidate.
     pub fn from_bytes(bytes: Vec<u8>) -> Option<Self> {
         let bytes = if bytes.starts_with(b"wOF2") {
             crate::woff2::decode(&bytes)?
+        } else if bytes.starts_with(b"wOFF") {
+            crate::woff::decode(&bytes)?
         } else {
             bytes
         };

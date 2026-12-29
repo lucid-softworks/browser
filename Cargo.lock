@@ -1648,6 +1648,7 @@ dependencies = [
  "brotli",
  "css",
  "dom",
+ "flate2",
  "fontdue",
  "html",
  "icu_properties",
