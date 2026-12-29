@@ -1927,6 +1927,35 @@ mod tests {
     }
 
     #[test]
+    fn scoped_queries_bind_the_receiver_in_an_independent_xml_document() {
+        let (doc, _) = doc_with_body("");
+        let script = r#"
+            const feed = new DOMParser().parseFromString(
+                "<feed><entry><title>A</title><html><title>B</title></html></entry></feed>",
+                "application/xml"
+            );
+            const entries = feed.querySelectorAll(":root > entry");
+            const entry = entries[0];
+            [
+                entries.length,
+                feed.querySelectorAll(":root").length,
+                feed.querySelector(":scope > entry") === entry,
+                entry.querySelector(":scope > title").textContent,
+                entry.querySelectorAll(":is(:scope) > title").length,
+                entry.matches(":scope"),
+                entry.matches(":root"),
+                document.querySelector(":root") === document.documentElement
+            ].join("|")
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("1|1|true|A|1|true|false|true"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn borrowed_document_queries_and_traversal_use_the_parsed_tree() {
         let (doc, _) = doc_with_body("");
         let (_, out) = run_with_dom(

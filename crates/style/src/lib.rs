@@ -1421,6 +1421,18 @@ mod tests {
     }
 
     #[test]
+    fn margin_keeps_nested_math_and_auto_on_their_own_sides() {
+        let sheet = css::parse(
+            "h1 { --space:clamp(10px, calc(12px + 4px), 20px); margin:0 auto var(--space) }",
+        );
+        let doc = html::parse("<h1>Heading</h1>");
+        let map = cascade(&doc, &[sheet]);
+        let h = elem(&doc, |e| e.tag == "h1");
+        assert_eq!(map[&h].margin.bottom, 16.);
+        assert_eq!(map[&h].margin_auto, [false, true, false, true]);
+    }
+
+    #[test]
     fn margin_applied_via_cascade() {
         let sheet = css::parse("p { margin: 5px 10px }");
         let doc = html::parse(r#"<html><body><p>t</p></body></html>"#);

@@ -2993,6 +2993,58 @@ mod tests {
     }
 
     #[test]
+    fn outside_click_dismisses_auto_popover_but_keeps_manual_panel() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0;height:200px">
+            <div id="manual" popover="manual" style="position:fixed;left:200px;width:30px"></div>
+            <div id="panel" popover style="position:fixed;left:0;top:0;width:100px;height:70px;margin:0">Panel</div>
+            <script>
+                document.getElementById('manual').showPopover();
+                document.getElementById('panel').showPopover();
+            </script>"#,
+            "popover-dismiss.html",
+            320,
+            200,
+        );
+        let count = "String(document.querySelectorAll(':popover-open').length)";
+        e.dispatch_click(50., 40.);
+        assert_eq!(e.console_eval(count), "2");
+        e.dispatch_click(145., 120.);
+        assert_eq!(
+            e.console_eval("document.querySelector(':popover-open').id"),
+            "manual"
+        );
+        assert_eq!(e.console_eval(count), "1");
+    }
+
+    #[test]
+    fn popovers_receive_pointer_input_in_opening_order_above_positioned_content() {
+        let mut e = load_rendered(
+            r#"<style>
+                div { position:fixed; inset:0; width:150px; height:100px; margin:0 }
+                #header { z-index:999 }
+            </style>
+            <div id="header"></div>
+            <div id="front" popover="manual"></div>
+            <div id="back" popover="manual"></div>
+            <script>
+                document.getElementById('back').showPopover();
+                document.getElementById('front').showPopover();
+                document.addEventListener('click', e => document.body.dataset.hit = e.target.id);
+            </script>"#,
+            "popover-order.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(60,40).id"),
+            "front"
+        );
+        e.dispatch_click(60., 40.);
+        assert_eq!(e.console_eval("document.body.dataset.hit"), "front");
+    }
+
+    #[test]
     fn positioned_widget_overlays_label_for_delegated_clicks() {
         let mut e = load_rendered(
             r#"<body style="margin:0">

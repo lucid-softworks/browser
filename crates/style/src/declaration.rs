@@ -3082,7 +3082,9 @@ pub(crate) fn apply_declaration(
 
         // --- Box model: margin ---
         "margin" => {
-            if math::has_step_or_sign(&val.to_ascii_lowercase()) {
+            // Spaces inside calc(), clamp() and other functions do not
+            // separate shorthand sides.
+            if val.contains('(') {
                 let parts = tokenize_paren_aware(val);
                 if let Some(t) = parts.first() {
                     let r = parts.get(1).unwrap_or(t);

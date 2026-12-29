@@ -110,7 +110,41 @@ struct OverflowClips {
 pub(crate) fn order_for_paint(
     root: &mut LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    doc: &dom::Document,
 ) {
+    // Showing popovers form independent stacking contexts above all author
+    // z-indices. Extract them before sorting so ancestor clips and transforms
+    // do not apply, then append in opening order for both paint and input.
+    let mut layer = Vec::new();
+    if !doc.open_popovers.is_empty() {
+        collect_popovers(root, doc, &mut layer);
+        layer.sort_by_key(|(index, _)| *index);
+    }
+    order_context(root, styles);
+    for (_, mut panel) in layer {
+        order_context(&mut panel, styles);
+        root.children.push(panel);
+    }
+}
+
+fn collect_popovers(
+    parent: &mut LayoutBox,
+    doc: &dom::Document,
+    layer: &mut Vec<(usize, LayoutBox)>,
+) {
+    for i in (0..parent.children.len()).rev() {
+        let child = &mut parent.children[i];
+        collect_popovers(child, doc, layer);
+        if let Some(index) = child
+            .node
+            .and_then(|id| doc.open_popovers.get_index_of(&id))
+        {
+            layer.push((index, parent.children.remove(i)));
+        }
+    }
+}
+
+fn order_context(root: &mut LayoutBox, styles: &HashMap<dom::NodeId, style::ComputedStyle>) {
     order_subtree(
         root,
         styles,
