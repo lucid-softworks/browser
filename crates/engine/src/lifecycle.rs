@@ -462,6 +462,59 @@ impl Engine {
         Some((css, std::mem::take(styles)))
     }
 
+    pub(crate) fn scroll_to_initial_fragment(&mut self) {
+        let LoadState::Loaded {
+            url,
+            doc: Some(doc),
+            ..
+        } = &self.state
+        else {
+            return;
+        };
+        let Some((_, fragment)) = url.split_once('#').filter(|(_, f)| !f.is_empty()) else {
+            return;
+        };
+        let Some(cache) = self.layout_cache.as_mut() else {
+            return;
+        };
+        let bytes = percent_decode(fragment);
+        let decoded = String::from_utf8_lossy(&bytes);
+        let mut pending = vec![doc.root()];
+        let mut target = None;
+        while let Some(id) = pending.pop() {
+            let node = doc.get(id);
+            if let dom::NodeData::Element(el) = &node.data {
+                if el.id() == Some(fragment) {
+                    target = Some(id);
+                    break;
+                }
+                if target.is_none() && el.id() == Some(decoded.as_ref()) {
+                    target = Some(id);
+                }
+            }
+            pending.extend(node.children.iter().rev().copied());
+        }
+        if let Some(id) = target {
+            let rects = cache
+                .observer_rects
+                .get_or_insert_with(|| layout::node_rects(&cache.root, doc, &cache.styles));
+            if let Some(rect) = rects.get(&id.0).copied() {
+                let padding = doc
+                    .get(doc.root())
+                    .children
+                    .iter()
+                    .find_map(|node| cache.styles.get(node))
+                    .and_then(|s| {
+                        let value = s.extra_properties.get("scroll-padding-top")?;
+                        style::math::Metrics::current(s.font_size)
+                            .length(value, Some(self.vp_h as f32))
+                    })
+                    .unwrap_or(0.);
+                self.scroll_y = cache.clamp_scroll_y((rect.y - padding * self.scale).max(0.));
+            }
+        }
+    }
+
     fn load_url_inner(
         &mut self,
         url: &str,
@@ -812,6 +865,7 @@ impl Engine {
                     // own ensure_layout sees a valid cache and won't recompose them).
                     self.update_bg_image_bitmaps();
                 }
+                self.scroll_to_initial_fragment();
                 // The sheet is now applied and handlers can measure the updated layout.
                 self.deliver_stylesheet_events();
                 // Fire the initial IntersectionObserver/ResizeObserver observations.

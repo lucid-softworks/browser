@@ -403,6 +403,8 @@ fn layout_block_beside_floats(
                         matches!(
                             display_of(child, styles),
                             style::Display::TableCell
+                                | style::Display::TableColumn
+                                | style::Display::TableColumnGroup
                                 | style::Display::TableRow
                                 | style::Display::TableRowGroup
                                 | style::Display::TableHeaderGroup

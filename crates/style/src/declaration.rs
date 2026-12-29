@@ -1632,6 +1632,33 @@ pub(crate) fn apply_declaration(
     inherited_color: (u8, u8, u8),
     base: Option<&str>,
 ) {
+    let val = if matches!(prop, "color" | "background" | "background-color")
+        && val
+            .get(..11)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("light-dark("))
+    {
+        let Some(args) = val[11..].strip_suffix(')') else {
+            return;
+        };
+        let (light, Some(dark)) = split_first_comma(args) else {
+            return;
+        };
+        // Validate both branches before allowing the shorthand to reset other layers.
+        if split_first_comma(dark).1.is_some()
+            || [light, dark]
+                .iter()
+                .any(|c| parse_rgba_ctx(c, current_color, inherited_color).is_none())
+        {
+            return;
+        }
+        if style.color_scheme.resolves_dark(color_scheme_dark()) {
+            dark.trim()
+        } else {
+            light.trim()
+        }
+    } else {
+        val
+    };
     // Number-valued properties can use a progress ratio directly or
     // participate in arithmetic before their normal range restrictions.
     let computed;
@@ -2100,32 +2127,6 @@ pub(crate) fn apply_declaration(
                 }
                 return;
             }
-            let val = if val
-                .get(..11)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("light-dark("))
-            {
-                let Some(args) = val[11..].strip_suffix(')') else {
-                    return;
-                };
-                let (light, Some(dark)) = split_first_comma(args) else {
-                    return;
-                };
-                // Validate both branches before allowing the shorthand to reset other layers.
-                if split_first_comma(dark).1.is_some()
-                    || [light, dark]
-                        .iter()
-                        .any(|c| parse_rgba_ctx(c, current_color, inherited_color).is_none())
-                {
-                    return;
-                }
-                if style.color_scheme.resolves_dark(color_scheme_dark()) {
-                    dark.trim()
-                } else {
-                    light.trim()
-                }
-            } else {
-                val
-            };
             let shorthand_color;
             let color = if prop == "background" {
                 let Some(bg) = parse_background_shorthand(

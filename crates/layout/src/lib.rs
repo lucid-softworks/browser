@@ -8167,6 +8167,34 @@ mod tests {
     }
 
     #[test]
+    fn block_table_with_column_group_keeps_cells_in_one_row() {
+        let mut doc = dom::Document::new();
+        let table = doc.append_element(doc.root(), "table");
+        set_attr(
+            &mut doc,
+            table,
+            "style",
+            "display:block;overflow-x:auto;width:100%",
+        );
+        let group = doc.append_element(table, "colgroup");
+        for _ in 0..2 {
+            doc.append_element(group, "col");
+        }
+        let body = doc.append_element(table, "tbody");
+        let row = doc.append_element(body, "tr");
+        let [a, b] = ["Installer", "Images"].map(|text| {
+            let cell = doc.append_element(row, "td");
+            doc.append_child(cell, dom::NodeData::Text(text.into()));
+            cell
+        });
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 500., 400., &Stub, &HashMap::new(), None);
+        let (a, b) = (rect_of(&root, a), rect_of(&root, b));
+        assert_eq!(a.y, b.y);
+        assert!(b.x >= a.x + a.width && a.width > 0.);
+    }
+
+    #[test]
     fn percentage_table_columns_share_space_despite_different_text_lengths() {
         for (percentages, expected) in [
             ([30, 30, 30], [100., 100., 100.]),

@@ -34,6 +34,12 @@ fn dimension(v: &str) -> bool {
         })
 }
 pub(super) fn color(v: &str) -> bool {
+    if let Some(pair) = css::light_dark_arguments(v) {
+        return pair.iter().all(|v| plain_color(v.trim()));
+    }
+    plain_color(v)
+}
+fn plain_color(v: &str) -> bool {
     (v.starts_with("color-mix(") && style::serialize_color_mix(v).is_some())
         || style::named_color(v).is_some()
         || matches!(v, "transparent" | "currentcolor" | "inherit")

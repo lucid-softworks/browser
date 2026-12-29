@@ -405,6 +405,23 @@ mod tests {
     }
 
     #[test]
+    fn light_dark_feature_query_preserves_dynamic_theme_variables() {
+        let doc = html::parse(
+            "<html><head><meta name=color-scheme content=dark></head><body></body></html>",
+        );
+        let sheet = css::parse(
+            ":root{color-scheme:light dark;--bg:light-dark(white,#333);--fg:light-dark(black,#eee)}
+            :root:has(>head>meta[content=dark]){color-scheme:dark}
+            @supports not (color:light-dark(#000,#fff)){:root{--bg:white;--fg:black}}
+            body{color:var(--fg);background-color:var(--bg)}",
+        );
+        let styles = cascade(&doc, &[sheet]);
+        let body = &styles[&elem(&doc, |e| e.tag == "body")];
+        assert_eq!(body.background_color, Some((51, 51, 51)));
+        assert_eq!(body.color, (238, 238, 238));
+    }
+
+    #[test]
     fn light_dark_background_uses_the_cascaded_scheme() {
         let doc = html::parse("<div><p></p><span></span><i></i></div>");
         let sheet = css::parse(

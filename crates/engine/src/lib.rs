@@ -2531,6 +2531,25 @@ mod tests {
     }
 
     #[test]
+    fn initial_fragment_uses_document_coordinates_at_page_scale() {
+        let mut e = load_rendered(
+            r#"<!doctype html><html style="scroll-padding-top:20px"><body style="margin:0;height:1600px"><div style="height:350px"></div>
+            <h2 style="margin:0" id="new panel">Downloads</h2>"#,
+            "initial-fragment.html",
+            300,
+            200,
+        );
+        e.set_viewport(300, 200, 2.);
+        if let LoadState::Loaded { url, .. } = &mut e.state {
+            url.push_str("#new%20panel");
+        }
+        e.render();
+        e.scroll_to_initial_fragment();
+        e.render();
+        assert_eq!(e.console_eval("scrollY"), "330");
+    }
+
+    #[test]
     fn fragment_change_scrolls_to_the_newly_visible_target() {
         let mut e = load_rendered(
             r#"<!doctype html><body style="margin:0;height:1200px"><div style="height:350px"></div>

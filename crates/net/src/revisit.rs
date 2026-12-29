@@ -161,8 +161,11 @@ pub(super) fn expiry(resp: &ureq::Response) -> Option<Instant> {
     {
         return None;
     }
-    let date = parse_cookie_date(resp.header("Date")?)?;
-    let age = now_secs()
+    // When the origin omits Date, use receipt time. A malformed Date
+    // still disqualifies the response, and upstream Age still counts.
+    let now = now_secs();
+    let date = resp.header("Date").map_or(Some(now), parse_cookie_date)?;
+    let age = now
         .saturating_sub(date)
         .max(resp.header("Age").unwrap_or("0").parse().ok()?);
     let ttl = match resp.status() {
@@ -171,8 +174,25 @@ pub(super) fn expiry(resp: &ureq::Response) -> Option<Instant> {
         // Permanent canonical redirects can already be hours old at a CDN.
         // Allow a day of total age, still capped at one minute locally.
         301 | 308 => 86400,
-        200 if date.saturating_sub(parse_cookie_date(resp.header("Last-Modified")?)?) >= 86400 => {
-            60
+        200 => {
+            let modified = parse_cookie_date(resp.header("Last-Modified")?)?;
+            let unchanged = date.saturating_sub(modified);
+            if resp.header("Content-Type").is_some_and(|v| {
+                v.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("text/html")
+            }) {
+                // A short-lived document can still be fresh on a revisit.
+                // Allow 10% of its modification interval, at most a day
+                // including upstream age, with the same one-minute local cap.
+                (unchanged / 10).min(86400)
+            } else if unchanged >= 86400 {
+                60
+            } else {
+                return None;
+            }
         }
         _ => return None,
     };
@@ -281,6 +301,36 @@ mod tests {
             assert_eq!(expiry.is_some(), fresh);
             assert!(expiry.is_none_or(|t| t <= Instant::now() + Duration::from_secs(60)));
         }
+    }
+
+    #[test]
+    fn missing_date_uses_receipt_time_and_preserves_upstream_age() {
+        let eligible = |status, headers: &str| {
+            let response =
+                format!("HTTP/1.1 {status} OK\r\nContent-Type: text/html\r\n{headers}\r\n\r\n")
+                    .parse()
+                    .unwrap();
+            expiry(&response).is_some()
+        };
+        assert!(eligible(301, "Age: 120"));
+        assert!(!eligible(301, "Date: invalid"));
+        assert!(!eligible(302, "Age: 0"));
+        assert!(eligible(
+            200,
+            "Last-Modified: Tue, 01 Jan 2019 00:00:00 GMT"
+        ));
+        assert!(!eligible(
+            200,
+            "Last-Modified: Tue, 01 Jan 2019 00:00:00 GMT\r\nAge: 86400"
+        ));
+        let policy =
+            "Date: Wed, 22 May 2097 15:24:50 GMT\r\nLast-Modified: Wed, 22 May 2097 15:14:50 GMT";
+        assert!(eligible(200, &format!("{policy}\r\nAge: 59")));
+        assert!(!eligible(200, &format!("{policy}\r\nAge: 60")));
+        assert!(!eligible(
+            200,
+            &format!("{policy}\r\nCache-Control: private")
+        ));
     }
 
     #[test]

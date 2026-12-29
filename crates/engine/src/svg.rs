@@ -25,7 +25,7 @@
 //! - Pattern fills with user-space tile coordinates, including patternTransform.
 //!
 //! ## Skipped
-//! Filters, object-bounding-box patterns,
+//! Filters other than a single isotropic Gaussian blur, object-bounding-box patterns,
 //! `currentColor` (treated as black), external stylesheet loading, percentage lengths
 //! outside rectangle geometry, and other `preserveAspectRatio` alignments.
 
@@ -706,7 +706,7 @@ fn render_element(
     if depth > 256 {
         return;
     }
-    let (clip_id, mask_id, child_m) = match &doc.get(child).data {
+    let (clip_id, mask_id, child_m, blend, blur) = match &doc.get(child).data {
         NodeData::Element(el) => {
             let style = attr(el, "style").map(|s| s.to_string());
             let url_of = |name: &str| {
@@ -722,23 +722,33 @@ fn render_element(
                 Some(t) => m.then(parse_transform(t)),
                 None => m,
             };
-            (url_of("clip-path"), url_of("mask"), cm)
+            let blend = match prop(el, "mix-blend-mode", &style).as_deref() {
+                Some("screen") => Some(Blend::Screen),
+                Some("multiply") => Some(Blend::Multiply),
+                Some("soft-light") => Some(Blend::SoftLight),
+                _ => None,
+            };
+            let blur = url_of("filter").and_then(|id| blur_sigma(context.ids, &id, cm));
+            (url_of("clip-path"), url_of("mask"), cm, blend, blur)
         }
-        _ => (None, None, m),
+        _ => (None, None, m, None, None),
     };
-    if clip_id.is_none() && mask_id.is_none() {
+    if clip_id.is_none() && mask_id.is_none() && blend.is_none() && blur.is_none() {
         render_element_body(doc, child, m, state, surf, context, depth);
         return;
     }
     let mut temp = Surface::new(surf.w, surf.h);
     render_element_body(doc, child, m, state, &mut temp, context, depth);
+    if let Some(sigma) = blur {
+        blur_surface(&mut temp, sigma);
+    }
     if let Some(id) = clip_id {
         apply_clip(&mut temp, doc, &id, child_m, context, depth + 1);
     }
     if let Some(id) = mask_id {
         apply_mask(&mut temp, doc, &id, child_m, context, depth + 1);
     }
-    composite_over(surf, &temp);
+    composite_over(surf, &temp, blend);
 }
 
 /// Multiply each pixel's alpha in `temp` by the coverage of a `<clipPath>` (rendered in white).
@@ -836,24 +846,111 @@ fn apply_mask(
     }
 }
 
-/// Source-over composite `src` onto `dst` (both straight-alpha RGBA, same dimensions).
-fn composite_over(dst: &mut Surface, src: &Surface) {
-    let w = dst.w as i32;
-    for i in (0..src.px.len()).step_by(4) {
-        if src.px[i + 3] == 0 {
+fn blur_sigma(ids: &SvgIds<'_>, id: &str, m: Affine) -> Option<f32> {
+    let filter = ids.doc.get(ids.find(id)?);
+    if !matches!(&filter.data, NodeData::Element(e) if e.tag.eq_ignore_ascii_case("filter")) {
+        return None;
+    }
+    let mut primitives =
+        filter
+            .children
+            .iter()
+            .filter_map(|&child| match &ids.doc.get(child).data {
+                NodeData::Element(e) => Some(e),
+                _ => None,
+            });
+    let blur = primitives.next()?;
+    if primitives.next().is_some()
+        || !blur.tag.eq_ignore_ascii_case("feGaussianBlur")
+        || attr(blur, "in").is_some_and(|input| input != "SourceGraphic")
+    {
+        return None;
+    }
+    let values = parse_numbers(attr(blur, "stdDeviation")?);
+    let sigma = match values.as_slice() {
+        [s] => *s,
+        [x, y] if x == y => *x,
+        _ => return None,
+    } * m.a.hypot(m.b);
+    (sigma.is_finite() && sigma > 0.).then_some(sigma)
+}
+
+fn blur_surface(surface: &mut Surface, sigma: f32) {
+    // Convolve premultiplied colors so neighboring transparent pixels
+    // soften the edge without turning bright highlights black.
+    for p in surface.px.as_chunks_mut::<4>().0 {
+        let a = u16::from(p[3]);
+        for c in &mut p[..3] {
+            *c = ((u16::from(*c) * a + 127) / 255) as u8;
+        }
+    }
+    let input =
+        image::RgbaImage::from_raw(surface.w, surface.h, std::mem::take(&mut surface.px)).unwrap();
+    surface.px =
+        image::imageops::fast_blur(&input, sigma.min(surface.w.max(surface.h) as f32)).into_raw();
+    for p in surface.px.as_chunks_mut::<4>().0 {
+        let a = u16::from(p[3]);
+        if let Some(a) = std::num::NonZeroU16::new(a) {
+            for c in &mut p[..3] {
+                *c = ((u16::from(*c) * 255 + a.get() / 2) / a).min(255) as u8;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Blend {
+    Screen,
+    Multiply,
+    SoftLight,
+}
+
+impl Blend {
+    fn channel(self, b: f32, s: f32) -> f32 {
+        match self {
+            Self::Screen => b + s - b * s,
+            Self::Multiply => b * s,
+            Self::SoftLight if s <= 0.5 => b - (1. - 2. * s) * b * (1. - b),
+            Self::SoftLight => {
+                let d = if b <= 0.25 {
+                    ((16. * b - 12.) * b + 4.) * b
+                } else {
+                    b.sqrt()
+                };
+                b + (2. * s - 1.) * (d - b)
+            }
+        }
+    }
+}
+
+/// Blend only the overlap, then composite the isolated shape or group.
+fn composite_over(dst: &mut Surface, src: &Surface, blend: Option<Blend>) {
+    for (d, s) in dst
+        .px
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.px.as_chunks::<4>().0)
+    {
+        if s[3] == 0 {
             continue;
         }
-        let p = (i / 4) as i32;
-        dst.blend(
-            p % w,
-            p / w,
-            Color {
-                r: src.px[i],
-                g: src.px[i + 1],
-                b: src.px[i + 2],
-                a: src.px[i + 3],
-            },
-        );
+        if d[3] == 0 {
+            d.copy_from_slice(s);
+            continue;
+        }
+        let ab = f32::from(d[3]) / 255.;
+        let a = f32::from(s[3]) / 255.;
+        let out = a + ab * (1. - a);
+        for i in 0..3 {
+            let b = f32::from(d[i]) / 255.;
+            let source = f32::from(s[i]) / 255.;
+            let mixed = blend.map_or(source, |mode| {
+                source * (1. - ab) + ab * mode.channel(b, source)
+            });
+            d[i] = ((a * mixed + ab * (1. - a) * b) / out * 255.).round() as u8;
+        }
+        d[3] = (out * 255.).round() as u8;
     }
 }
 
@@ -1962,6 +2059,33 @@ mod tests {
         // A point on the rim (top, y≈10) should be black-ish.
         let rim = px(&img, 50, 10);
         assert!(rim.3 > 0, "rim should be stroked");
+    }
+
+    #[test]
+    fn blends_svg_layers_and_preserves_transparent_backdrops() {
+        for (mode, expected) in [("multiply", 64), ("screen", 192), ("soft-light", 128)] {
+            let img = render(
+                &format!(
+                    r##"<svg width="20" height="20"><rect width="10" height="20" fill="#808080"/><g style="mix-blend-mode:{mode}"><rect width="20" height="20" fill="#808080"/></g></svg>"##
+                ),
+                20,
+                20,
+            );
+            assert!(px(&img, 5, 5).0.abs_diff(expected) <= 1, "{mode}");
+            assert_eq!(px(&img, 15, 5), (128, 128, 128, 255));
+        }
+    }
+
+    #[test]
+    fn gaussian_blur_spreads_alpha_without_darkening_the_source() {
+        let img = render(
+            r##"<svg width="40" height="40"><defs><filter id="f"><feGaussianBlur stdDeviation="2"/></filter></defs><rect x="10" y="10" width="20" height="20" fill="red" filter="url(#f)"/></svg>"##,
+            40,
+            40,
+        );
+        let (r, _, _, a) = px(&img, 9, 20);
+        assert!(a > 0 && a < 128);
+        assert_eq!(r, 255);
     }
 
     #[test]
