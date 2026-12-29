@@ -254,7 +254,7 @@ fn layout_block_beside_floats(
     ctx: Ctx,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
-    floats: Option<&FloatCtx>,
+    floats: Option<&mut FloatCtx>,
     definite_cb_height: bool,
 ) {
     // A drawn form widget is replaced-like: its content size was fixed at build time. Place it like
@@ -402,7 +402,8 @@ fn layout_block_beside_floats(
                     && boxx.children.iter().all(|child| {
                         matches!(
                             display_of(child, styles),
-                            style::Display::TableRow
+                            style::Display::TableCell
+                                | style::Display::TableRow
                                 | style::Display::TableRowGroup
                                 | style::Display::TableHeaderGroup
                                 | style::Display::TableFooterGroup
@@ -437,7 +438,15 @@ fn layout_block_beside_floats(
                 } else if !boxx.children.is_empty() {
                     let align = text_align_of(boxx.node, styles);
                     let indent = text_indent_of(boxx.node, styles);
-                    layout_inline_children(boxx, align, indent, child_ctx, styles, measurer, floats)
+                    layout_inline_children(
+                        boxx,
+                        align,
+                        indent,
+                        child_ctx,
+                        styles,
+                        measurer,
+                        floats.as_deref().filter(|f| !f.is_empty()),
+                    )
                 } else {
                     0.0
                 }
@@ -672,7 +681,7 @@ fn layout_block_children_with_floats(
     ctx: Ctx,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
-    outer: Option<&FloatCtx>,
+    outer: Option<&mut FloatCtx>,
 ) -> f32 {
     let mut content = boxx.dimensions.content;
     // The synthetic document box establishes the initial containing block.
@@ -723,7 +732,7 @@ fn layout_block_children_with_floats(
     // Floats placed by this container (its own block formatting context). Empty for the common
     // float-free page, in which case every helper below is a cheap no-op and the flow is unchanged.
     let mut floats = FloatCtx::new(content.x, content.x + content.width);
-    if let Some(outer) = outer {
+    if let Some(outer) = outer.as_deref() {
         floats.inherit_floats(outer);
     }
     for child in &mut boxx.children {
@@ -816,15 +825,14 @@ fn layout_block_children_with_floats(
         }
         match &child.content {
             BoxContent::Block => {
-                let adjacent = (!floats.is_empty()
-                    && !child.style.clips_overflow
+                let adjacent = (!child.style.clips_overflow
                     && display_of(child, styles) == style::Display::Block
                     && !style_of(child, styles).is_some_and(|s| {
                         matches!(s.display_detail, Some("flow-root" | "flow-root list-item"))
                             || s.contain_width
                             || s.contain_height
                     }))
-                .then_some(&floats);
+                .then_some(&mut floats);
                 grow_stack(|| {
                     layout_block_beside_floats(
                         child,
@@ -930,7 +938,22 @@ fn layout_block_children_with_floats(
                 && !s.contain_height
                 && !s.contain_width
         });
-    // The container must be tall enough to contain its floats (it owns their formatting context).
+    // A block containing only floats has no in-flow height. Its floats
+    // still constrain subsequent siblings in the same formatting context.
+    if let Some(parent) = outer {
+        if !floats.is_empty()
+            && at_start
+            && cursor_y == content.y
+            && position_of(boxx, styles) == style::Position::Static
+            && boxx
+                .children
+                .iter()
+                .all(|c| float_of(c, styles) != style::Float::None)
+        {
+            floats.export_local_to(parent);
+            return 0.;
+        }
+    }
     let height = floats.max_bottom(cursor_y) - content.y;
     // Match the vertical centering used for a button's inline contents.
     // Positioned decorations use the button's own containing block.

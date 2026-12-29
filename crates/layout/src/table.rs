@@ -685,7 +685,14 @@ pub(crate) fn layout_table(
         Some(w) => (w - h_spacing_total).max(sum_min).min(avail.max(sum_min)),
         // A percentage width (e.g. `width: 100%`) is already resolved into `content.width`, so the
         // table fills the available width rather than shrinking to its preferred width.
-        None if table_cs.width_pct.is_some() => avail.max(sum_min),
+        None if table_cs.width_pct.is_some()
+            || (boxx.node.is_none()
+                && cells
+                    .iter()
+                    .all(|c| style_of(&c.boxx, styles).is_some_and(|s| s.width_pct.is_some()))) =>
+        {
+            avail.max(sum_min)
+        }
         None => sum_pref.min(avail),
     };
     // Reserve fixed widths before dividing the remainder among percentage

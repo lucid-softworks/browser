@@ -37,6 +37,38 @@ fn emit(ctx: &mut Ctx, class: &str, kind: &str, dict: Value) -> Js {
     let event = ctx.construct_value(ctor, &[Value::str(kind), dict])?;
     call(ctx, "dispatchEvent", &[event])
 }
+// Fragment navigation runs after synchronous handlers may have changed
+// which panel is visible. Use document coordinates from the updated tree.
+fn scroll_fragment(ctx: &mut Ctx, href: &str) -> bool {
+    let Some((_, fragment)) = href.split_once('#') else {
+        return true;
+    };
+    if fragment.is_empty() {
+        set_pending_scroll(0.);
+        return true;
+    }
+    let state = host_state(ctx);
+    let id = {
+        let doc = state.doc.borrow();
+        find_by_id(&doc, doc.root(), fragment).or_else(|| {
+            fragment
+                .contains('%')
+                .then(|| find_by_id(&doc, doc.root(), &primitives::percent_decode_str(fragment)))
+                .flatten()
+        })
+    };
+    if let Some(id) = id {
+        crate::forced_layout::ensure_layout_fresh(&state);
+        let Some(&(_, y, _, _)) = state.layout_rects.borrow().get(&id.0) else {
+            return false;
+        };
+        set_pending_scroll(y.max(0.));
+    } else if fragment.eq_ignore_ascii_case("top") {
+        set_pending_scroll(0.);
+    }
+    true
+}
+
 fn notify(ctx: &mut Ctx, old: &str, new: &str) -> Js<()> {
     let history = global(ctx, "history")?;
     let state = ctx.member_get(&history, "state")?;
@@ -45,6 +77,9 @@ fn notify(ctx: &mut Ctx, old: &str, new: &str) -> Js<()> {
     if !fragment_change(old, new) {
         return Ok(());
     }
+    // A delegated click can set the hash before a later listener reveals
+    // the target. Retry a boxless target once after the hashchange handlers.
+    let deferred = (!scroll_fragment(ctx, new)).then(|| new.to_owned());
     let dict = object(
         ctx,
         &[("oldURL", Value::str(old)), ("newURL", Value::str(new))],
@@ -52,7 +87,15 @@ fn notify(ctx: &mut Ctx, old: &str, new: &str) -> Js<()> {
     let f = ctx.new_native_fn(
         "",
         0,
-        Rc::new(|ctx, dict, _| emit(ctx, "HashChangeEvent", "hashchange", dict)),
+        Rc::new(move |ctx, dict, _| {
+            let result = emit(ctx, "HashChangeEvent", "hashchange", dict)?;
+            if let Some(href) = &deferred {
+                if document_url(ctx) == *href && crate::host_context::pending_scroll().is_none() {
+                    scroll_fragment(ctx, href);
+                }
+            }
+            Ok(result)
+        }),
     );
     let cb = bind(ctx, f, &[dict])?;
     call(ctx, "setTimeout", &[cb, Num(0.)])?;
