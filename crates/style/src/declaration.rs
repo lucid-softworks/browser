@@ -2580,7 +2580,8 @@ pub(crate) fn apply_declaration(
         }
         "min-height" if val.eq_ignore_ascii_case("inherit") => style.min_height = parent.min_height,
         "position" => match val.trim().to_ascii_lowercase().as_str() {
-            "static" => style.position = Position::Static,
+            "static" | "initial" | "unset" => style.position = Position::Static,
+            "inherit" => style.position = parent.position,
             "relative" => style.position = Position::Relative,
             "absolute" => style.position = Position::Absolute,
             "fixed" => style.position = Position::Fixed,

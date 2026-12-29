@@ -5447,6 +5447,71 @@ mod tests {
     }
 
     #[test]
+    fn negative_grid_lines_count_from_the_end_before_sizing_spans() {
+        let mut e = load_rendered(
+            r#"<style>
+            body {margin:0} main {display:grid;grid-template-columns:40px 100px;grid-template-rows:auto auto}
+            aside {grid-row:1/-1;grid-column:1;height:80px}
+            section {grid-column:-2/-1;height:20px}
+            </style><main><aside></aside><section></section><section></section></main>"#,
+            "negative-grid-lines.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('main').offsetHeight"),
+            "80"
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('section').offsetLeft"),
+            "40"
+        );
+    }
+
+    #[test]
+    fn flex_image_with_indefinite_percentage_height_uses_its_flexed_width() {
+        let mut e = load_rendered(
+            r#"<style>
+            main {display:flex;width:500px;align-items:center}
+            img {width:80%;height:100%;max-height:100%}
+            </style><main><img width="300" height="150" src="data:image/svg+xml,%3Csvg%20width='600'%20height='300'%3E%3C/svg%3E"></main>"#,
+            "flex-image-ratio.html",
+            600,
+            500,
+        );
+        for selector in ["main", "img"] {
+            assert_eq!(
+                e.console_eval(&format!(
+                    "document.querySelector('{selector}').offsetHeight"
+                )),
+                "200"
+            );
+        }
+    }
+
+    #[test]
+    fn position_unset_restores_normal_flow_at_a_media_breakpoint() {
+        let mut e = load_rendered(
+            r#"<style>
+            main {display:flex;align-items:center;justify-content:center}
+            div {position:absolute;width:80%;height:50px}
+            @media(max-width:600px) {div {position:unset}}
+            </style><main><div></div></main>"#,
+            "responsive-position-unset.html",
+            500,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('div')).position"),
+            "static"
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('main').offsetHeight"),
+            "50"
+        );
+    }
+
+    #[test]
     fn percentage_grid_rows_resolve_after_intrinsic_height_without_resizing_the_grid() {
         let mut e = load_rendered(
             r#"<!doctype html><style>

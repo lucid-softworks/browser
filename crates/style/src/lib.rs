@@ -501,6 +501,20 @@ mod tests {
     }
 
     #[test]
+    fn background_url_can_touch_position_or_repeat() {
+        for suffix in ["100% 0 no-repeat", "no-repeat 100% 0"] {
+            let doc = html::parse(&format!(
+                r#"<div style="background:url(bg.png){suffix}"></div>"#
+            ));
+            let map = cascade(&doc, &[]);
+            let cs = &map[&elem(&doc, |e| e.tag == "div")];
+            assert_eq!(cs.background_image_url.as_deref(), Some("bg.png"));
+            assert_eq!(cs.background_repeat, BgRepeat::NoRepeat);
+            assert_eq!(cs.background_position.0, BgLen::Pct(1.0));
+        }
+    }
+
+    #[test]
     fn background_shorthand_with_image_url() {
         let doc = html::parse(
             r#"<html><body><div style="background: url(bg.png) no-repeat center / cover">x</div></body></html>"#,

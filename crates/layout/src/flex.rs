@@ -779,7 +779,19 @@ pub(crate) fn layout_flex_with_height(
 
             // The item's cross-axis margin-box extent: explicit cross size if set, else the
             // greater of the single-line estimate and what the contents actually needed.
-            let cross_extent = if has_explicit_cross || stretches_to_line {
+            // An indefinite percentage height behaves as auto. Transfer the
+            // final flexed width, not the source bitmap's pixel dimensions.
+            let image_ratio = child.style.auto_image_ratio.filter(|_| {
+                main_horizontal
+                    && style_of(child, styles).is_some_and(|s| {
+                        s.width_pct.is_some()
+                            && s.height.is_none()
+                            && (s.height_pct.is_none() || definite_height.is_none())
+                    })
+            });
+            let cross_extent = if let Some(ratio) = image_ratio {
+                (item_main - meta.main_edges).max(0.) / ratio + meta.cross_edges
+            } else if has_explicit_cross || stretches_to_line {
                 meta.cross
             } else if main_horizontal {
                 (measured.unwrap().height + meta.cross_edges).max(meta.cross)
