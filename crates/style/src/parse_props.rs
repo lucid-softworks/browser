@@ -100,6 +100,12 @@ pub(crate) fn parse_size_constraint(val: &str, font_size: f32) -> Option<SizeCon
             .ok()
             .map(|x| SizeConstraint::Pct(x / 100.0));
     }
+    if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(&v, font_size) {
+        return Some(SizeConstraint::Calc {
+            fraction: pct / 100.,
+            px,
+        });
+    }
     parse_length_fs(val, font_size).map(SizeConstraint::Px)
 }
 

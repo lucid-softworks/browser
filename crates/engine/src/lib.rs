@@ -5447,6 +5447,54 @@ mod tests {
     }
 
     #[test]
+    fn closed_details_suppresses_styled_children_until_open() {
+        let mut e = load_rendered(
+            r#"<style>details > * {display:block;height:20px}</style>
+            <details>hidden<summary>Show</summary><div>Body</div><summary>Second</summary></details>"#,
+            "closed-disclosure.html",
+            600,
+            400,
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('details').offsetHeight"),
+            "20"
+        );
+        // A forced measurement of the hidden child still reports its
+        // specified height in Chromium. Check the disclosure's flow instead.
+        e.console_eval("document.querySelector('details').open=true");
+        e.render();
+        assert!(
+            e.console_eval("document.querySelector('details').offsetHeight")
+                .parse::<f32>()
+                .unwrap()
+                >= 60.
+        );
+        e.console_eval("document.querySelector('details').open=false");
+        e.render();
+        assert_eq!(
+            e.console_eval("document.querySelector('details').offsetHeight"),
+            "20"
+        );
+    }
+
+    #[test]
+    fn flex_item_max_width_subtracts_sidebar_from_container() {
+        let mut e = load_rendered(
+            r#"<style>
+            main {display:flex;width:800px;--side:17rem}
+            article {width:100%;max-width:calc(100% - var(--side));padding:16px;box-sizing:border-box}
+            </style><main><article>Text</article></main>"#,
+            "article-limit.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('article').offsetWidth"),
+            "528"
+        );
+    }
+
+    #[test]
     fn negative_grid_lines_count_from_the_end_before_sizing_spans() {
         let mut e = load_rendered(
             r#"<style>

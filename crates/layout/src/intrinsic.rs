@@ -40,7 +40,7 @@ pub(crate) fn limit_image_size(
 ) {
     let limit = |size: Option<style::SizeConstraint>, basis: f32| match size {
         Some(style::SizeConstraint::Px(px)) => px.max(0.),
-        Some(style::SizeConstraint::Pct(p)) if basis > 0. => basis * p,
+        Some(limit) if basis > 0. => limit.resolve(basis),
         _ => f32::INFINITY,
     };
     let w = limit(max_width, cb_width);
