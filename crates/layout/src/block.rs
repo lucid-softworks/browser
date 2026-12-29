@@ -1881,7 +1881,10 @@ fn layout_position_candidate(
         ) {
             preferred
         } else {
-            let available = (cb.width - horizontal).max(0.);
+            // A single specified inset consumes space on the anchored side.
+            // Opposing insets use the stretch branch above.
+            let inset = inset_left.or(inset_right).unwrap_or_default();
+            let available = (cb.width - horizontal - inset).max(0.);
             if preferred <= available {
                 preferred
             } else {

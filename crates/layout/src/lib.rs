@@ -4443,6 +4443,25 @@ mod tests {
     }
 
     #[test]
+    fn absolute_auto_width_reserves_one_sided_insets_before_wrapping() {
+        for (side, x) in [("left", 180.), ("right", 0.)] {
+            let mut doc = dom::Document::new();
+            let article = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                article,
+                "style",
+                &format!("position:absolute;{side}:180px;padding-right:100px;font-size:10px"),
+            );
+            doc.append_child(article, dom::NodeData::Text("word ".repeat(100)));
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 600., 800., &Stub, &HashMap::new(), None);
+            let rect = rect_of(&root, article);
+            assert_eq!((rect.x, rect.width), (x, 420.), "{side}");
+        }
+    }
+
+    #[test]
     fn absolute_right_top_shrinks_and_anchors_top_right() {
         // .badge (relative, auto width, height 60, padding 16) contains
         // .corner (absolute, top:6 right:6, padding:4, text "HI").
