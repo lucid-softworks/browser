@@ -4278,13 +4278,18 @@ mod tests {
     }
 
     #[test]
-    fn pres_align_center_on_cell() {
-        let cs = cs_of(
-            r#"<html><body><table><tr><td align="center">x</td></tr></table></body></html>"#,
-            "",
-            |e| e.tag == "td",
-        );
-        assert_eq!(cs.text_align, TextAlign::Center);
+    fn cell_align_hints_position_tables_and_yield_to_author_css() {
+        let markup = "<table><tr><td align=center>x</td><th align=right>y</th></tr></table>";
+        for (tag, expected) in [
+            ("td", TextAlign::LegacyCenter),
+            ("th", TextAlign::LegacyRight),
+        ] {
+            assert_eq!(cs_of(markup, "", |e| e.tag == tag).text_align, expected);
+            assert_eq!(
+                cs_of(markup, "td, th { text-align: center }", |e| e.tag == tag).text_align,
+                TextAlign::Center
+            );
+        }
     }
 
     #[test]
