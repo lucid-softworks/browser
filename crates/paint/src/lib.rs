@@ -343,6 +343,18 @@ impl Framebuffer {
     /// `src_w * src_h * 4` bytes; out-of-range / empty inputs are ignored. The destination is
     /// clipped to the framebuffer.
     pub fn blit_rgba(&mut self, dst: Rect, src: &[u8], src_w: u32, src_h: u32) {
+        self.blit_rgba_with(dst, src, src_w, src_h, std::convert::identity);
+    }
+
+    /// Map visible samples before compositing without copying the decoded image.
+    pub fn blit_rgba_with(
+        &mut self,
+        dst: Rect,
+        src: &[u8],
+        src_w: u32,
+        src_h: u32,
+        map: impl Fn(Color) -> Color,
+    ) {
         if src_w == 0 || src_h == 0 || dst.w <= 0 || dst.h <= 0 {
             return;
         }
@@ -374,7 +386,7 @@ impl Framebuffer {
                     a: src[si + 3],
                 };
                 let di = drow + (x as usize) * 4;
-                blend_over(&mut self.pixels[di..di + 4], c);
+                blend_over(&mut self.pixels[di..di + 4], map(c));
             }
         }
     }
