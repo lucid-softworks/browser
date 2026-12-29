@@ -7931,6 +7931,30 @@ mod tests {
     }
 
     #[test]
+    fn fixed_menu_paints_and_receives_clicks_above_later_flow() {
+        for level in ["auto", "0"] {
+            let html = format!(
+                r#"<style>
+                body {{margin:0}}
+                header {{float:right;width:40px}}
+                nav {{position:fixed;right:0;top:0;width:100px;height:100px;z-index:{level};background:lime}}
+                main {{height:150px;background:red}}
+            </style><header><nav id="menu"></nav></header><main></main>
+            <script>var hit='';document.addEventListener('click', e=>hit=e.target.id)</script>"#
+            );
+            let mut e = load_rendered(&html, &format!("fixed_menu_{level}.html"), 300, 220);
+            assert_eq!(px_at(&e, 250, 50), (0, 255, 0));
+            assert_eq!(
+                e.console_eval("document.elementFromPoint(250,50).id"),
+                "menu"
+            );
+            e.render();
+            e.dispatch_click(250., 50.);
+            assert_eq!(e.console_eval("hit"), "menu");
+        }
+    }
+
+    #[test]
     fn nested_fixed_dialog_stacks_in_nearest_context() {
         for (name, wrapper, level, expected) in [
             ("auto", "", 3, "dialog"),
