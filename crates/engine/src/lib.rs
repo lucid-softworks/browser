@@ -1810,6 +1810,31 @@ mod tests {
     }
 
     #[test]
+    fn gradient_clips_to_descendant_glyphs_and_leaves_padding_clear() {
+        for clip in ["background-clip", "-webkit-background-clip"] {
+            let mut e = load_rendered(
+                &format!(
+                    r#"<!doctype html><style>body{{margin:0;background:white}}div{{display:flex;width:160px;padding:10px;font:32px monospace;background:linear-gradient(90deg,red,blue);{clip}:text;-webkit-text-fill-color:transparent}}</style><div><span>MMMMMMM</span></div>"#
+                ),
+                "clip-text.html",
+                200,
+                80,
+            );
+            let fb = e.render();
+            assert_eq!(&fb.pixels[..4], &[255; 4]);
+            let mut reds = 0;
+            let mut blues = 0;
+            for p in fb.pixels.as_chunks::<4>().0 {
+                if p[1] < 100 {
+                    reds += usize::from(p[0] > p[2]);
+                    blues += usize::from(p[2] > p[0]);
+                }
+            }
+            assert!(reds > 10 && blues > 10, "{clip}: {reds}, {blues}");
+        }
+    }
+
+    #[test]
     fn gradient_masks_composite_nested_descendants() {
         let path = std::env::temp_dir().join("browser_gradient_masks.html");
         std::fs::write(&path,"<body style='margin:0;background:white'><div style='width:100px;mask-image:linear-gradient(90deg,#0000 20%,#000 80%)'><div style='height:100px;background:red;-webkit-mask-image:linear-gradient(#0000 20%,#000 80%)'></div></div></body>").unwrap();
@@ -2409,6 +2434,50 @@ mod tests {
             e.console_eval("action.scrollIntoView({block:'nearest'});panel.scrollTop"),
             "140"
         );
+    }
+
+    #[test]
+    fn viewport_scroll_bubbles_once_per_changed_frame() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0;height:600px">
+            <script>window.seen=[];
+            document.addEventListener("scroll", e=>seen.push(e.target===document && e.isTrusted));
+            window.addEventListener("scroll", ()=>seen.push(scrollY));</script>"#,
+            "viewport-scroll-events.html",
+            300,
+            200,
+        );
+        e.scroll_by(20.);
+        let _ = e.render();
+        e.scroll_by(30.);
+        let _ = e.render();
+        e.tick();
+        e.tick();
+        assert_eq!(e.console_eval("seen.join()"), "true,50");
+        e.scroll_by(1000.);
+        let _ = e.render();
+        e.tick();
+        e.scroll_by(1.);
+        let _ = e.render();
+        e.tick();
+        assert_eq!(e.console_eval("seen.join()"), "true,50,true,400");
+    }
+
+    #[test]
+    fn sticky_inset_is_relative_to_viewport_not_offset_parent() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body {margin:0} main {display:flex;margin-top:120px}
+            aside {height:800px} nav {position:sticky;top:40px;height:50px}
+            </style><main><aside><nav id="bar">Menu</nav></aside></main>"#,
+            "sticky-inset.html",
+            320,
+            240,
+        );
+        assert_eq!(e.console_eval("bar.getBoundingClientRect().top"), "120");
+        e.scroll_by(150.);
+        let _ = e.render();
+        assert_eq!(e.console_eval("bar.getBoundingClientRect().top"), "40");
     }
 
     #[test]

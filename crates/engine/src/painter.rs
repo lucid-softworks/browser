@@ -48,6 +48,7 @@ pub(crate) fn paint_box(
         run_idx,
         (0.0, fb.width as f32),
         None,
+        None,
         sel_styles,
     );
 }
@@ -372,6 +373,7 @@ pub(crate) fn paint_box_opacity(
     // not just the glyph run).
     line_x: (f32, f32),
     ellipsis_end: Option<f32>,
+    inherited_fill: Option<&dyn Fn(i32, i32) -> Color>,
     sel_styles: &HashMap<dom::NodeId, SelStyle>,
 ) {
     // This box's opacity multiplies into the inherited (effective) opacity for itself + subtree.
@@ -418,6 +420,41 @@ pub(crate) fn paint_box_opacity(
     };
 
     let axis = xf.is_axis_aligned();
+    // Anchor all descendant runs to one background, including across line breaks.
+    let clipped = extras.filter(|e| e.clip_to_text && !style::forced_colors_active());
+    let bounds = clipped.map(|_| xf_rect(xf, border.x, border.y, border.width, border.height));
+    let sampler = clipped
+        .and_then(|e| e.background_gradient.as_ref())
+        .zip(bounds)
+        .map(|(g, r)| gradient_sampler(g, r));
+    let sample = |x: i32, y: i32| {
+        if let Some(ref grad) = sampler {
+            let c = grad(x as f32 + 0.5, y as f32 + 0.5);
+            Color {
+                r: c.r,
+                g: c.g,
+                b: c.b,
+                a: scale_alpha(c.a, opacity),
+            }
+        } else {
+            let (r, g, bv) = b.style.background_color.unwrap_or_default();
+            Color {
+                r,
+                g,
+                b: bv,
+                a: if b.style.background_color.is_some() {
+                    scale_alpha(b.style.background_alpha, opacity)
+                } else {
+                    0
+                },
+            }
+        }
+    };
+    let text_background: Option<&dyn Fn(i32, i32) -> Color> = if clipped.is_some() {
+        Some(&sample)
+    } else {
+        inherited_fill
+    };
     // Device-space vertical extent of the box (for the visible-band clip). With a non-axis-aligned
     // transform we conservatively take the bounding box of the four mapped corners.
     let (top, bottom) = {
@@ -521,115 +558,116 @@ pub(crate) fn paint_box_opacity(
         // (a) Background fills the border box: a gradient if set, else the solid color. When the box
         // carries a `mask-image`, the background is composited only through the mask's opaque pixels
         // (the icon technique: `background: currentColor; mask: url(icon.svg)`) — see `paint_masked_bg`.
-        let mask_cov = b.origin().and_then(|n| mask_bitmaps.get(&n));
-        if let Some(cov) = mask_cov {
-            if let Some((r, g, bl)) = b.style.background_color {
-                // Masked solid background: stamp the color through the coverage alpha.
+        if clipped.is_none() {
+            let mask_cov = b.origin().and_then(|n| mask_bitmaps.get(&n));
+            if let Some(cov) = mask_cov {
+                if let Some((r, g, bl)) = b.style.background_color {
+                    // Masked solid background: stamp the color through the coverage alpha.
+                    let c = Color {
+                        r,
+                        g,
+                        b: bl,
+                        a: scale_alpha(b.style.background_alpha, opacity),
+                    };
+                    paint_masked_bg(fb, xf, border, cov, c, axis);
+                } else if let Some(grad) = extras.and_then(|e| e.background_gradient.as_ref()) {
+                    // Gradient-as-background under a mask is out of scope (the icon technique uses a solid
+                    // color). Paint the gradient unmasked so something shows. Rare.
+                    paint_gradient_fill(fb, xf, border, radius, grad, opacity, axis);
+                }
+            } else if let Some((r, g, bl)) = b.style.background_color {
                 let c = Color {
                     r,
                     g,
                     b: bl,
                     a: scale_alpha(b.style.background_alpha, opacity),
                 };
-                paint_masked_bg(fb, xf, border, cov, c, axis);
-            } else if let Some(grad) = extras.and_then(|e| e.background_gradient.as_ref()) {
-                // Gradient-as-background under a mask is out of scope (the icon technique uses a solid
-                // color). Paint the gradient unmasked so something shows. Rare.
-                paint_gradient_fill(fb, xf, border, radius, grad, opacity, axis);
+                // Forced-colors backplate: a per-line text fragment's Canvas background is painted by the
+                // separate `paint_backplates` pre-pass (full line-box width, before any glyphs), so skip
+                // it here — re-painting it now would overwrite an earlier inline fragment's glyphs.
+                let _ = line_x;
+                let is_backplate = matches!(b.content, layout::BoxContent::Text(_))
+                    && (r, g, bl) == (255, 255, 255)
+                    && style::forced_colors_active();
+                // The canvas already painted the propagated color underneath its image.
+                // Filling the originating box again would cover that image.
+                let on_canvas = canvas_bg_node.is_some() && b.node == canvas_bg_node;
+                if !is_backplate && !on_canvas {
+                    fill_box(
+                        fb,
+                        xf,
+                        border.x,
+                        border.y,
+                        border.width,
+                        border.height,
+                        radius,
+                        c,
+                        axis,
+                    );
+                }
             }
-        } else if let Some((r, g, bl)) = b.style.background_color {
-            let c = Color {
-                r,
-                g,
-                b: bl,
-                a: scale_alpha(b.style.background_alpha, opacity),
-            };
-            // Forced-colors backplate: a per-line text fragment's Canvas background is painted by the
-            // separate `paint_backplates` pre-pass (full line-box width, before any glyphs), so skip
-            // it here — re-painting it now would overwrite an earlier inline fragment's glyphs.
-            let _ = line_x;
-            let is_backplate = matches!(b.content, layout::BoxContent::Text(_))
-                && (r, g, bl) == (255, 255, 255)
-                && style::forced_colors_active();
-            // The canvas already painted the propagated color underneath its image.
-            // Filling the originating box again would cover that image.
-            let on_canvas = canvas_bg_node.is_some() && b.node == canvas_bg_node;
-            if !is_backplate && !on_canvas {
-                fill_box(
-                    fb,
-                    xf,
-                    border.x,
-                    border.y,
-                    border.width,
-                    border.height,
-                    radius,
-                    c,
-                    axis,
-                );
-            }
-        }
 
-        if let Some(ex) = extras.filter(|e| e.background_images.is_empty()) {
-            if let Some(grad) = ex
-                .background_gradient
-                .as_ref()
-                .filter(|_| mask_cov.is_none())
-            {
-                if let Some(([w, h], (x, y))) = ex.gradient_tile.filter(|_| axis) {
-                    let width = resolve_bg_len(w, border.width).unwrap_or(border.width);
-                    let height = resolve_bg_len(h, border.height).unwrap_or(border.height);
-                    if width > 0. && height > 0. {
-                        let tile = layout::Rect {
-                            x: border.x + bg_offset(x, border.width, width),
-                            y: border.y + bg_offset(y, border.height, height),
-                            width,
-                            height,
-                        };
-                        let saved = fb.clip;
-                        fb.clip = Some(intersect_clip(
-                            saved,
-                            xf_rect(xf, border.x, border.y, border.width, border.height),
-                        ));
-                        paint_gradient_fill(fb, xf, tile, 0., grad, opacity, axis);
-                        fb.clip = saved;
+            if let Some(ex) = extras.filter(|e| e.background_images.is_empty()) {
+                if let Some(grad) = ex
+                    .background_gradient
+                    .as_ref()
+                    .filter(|_| mask_cov.is_none())
+                {
+                    if let Some(([w, h], (x, y))) = ex.gradient_tile.filter(|_| axis) {
+                        let width = resolve_bg_len(w, border.width).unwrap_or(border.width);
+                        let height = resolve_bg_len(h, border.height).unwrap_or(border.height);
+                        if width > 0. && height > 0. {
+                            let tile = layout::Rect {
+                                x: border.x + bg_offset(x, border.width, width),
+                                y: border.y + bg_offset(y, border.height, height),
+                                width,
+                                height,
+                            };
+                            let saved = fb.clip;
+                            fb.clip = Some(intersect_clip(
+                                saved,
+                                xf_rect(xf, border.x, border.y, border.width, border.height),
+                            ));
+                            paint_gradient_fill(fb, xf, tile, 0., grad, opacity, axis);
+                            fb.clip = saved;
+                        }
+                    } else {
+                        paint_gradient_fill(fb, xf, border, radius, grad, opacity, axis);
                     }
-                } else {
+                }
+            }
+
+            // (a2) `background-image: url(...)`: composed per-box into a border-box-sized bitmap (image
+            // placed/tiled per size/repeat/position; transparent elsewhere), blitted source-over atop the
+            // background color. Axis-aligned only (rotated boxes skip the image — rare).
+            if axis {
+                if let Some(img) = b.origin().and_then(|n| bg_bitmaps.get(&n)) {
+                    let dst = xf_rect(xf, border.x, border.y, border.width, border.height);
+                    if dst.w > 0 && dst.h > 0 && dst.y < clip_bottom as i32 {
+                        if opacity >= 0.999 {
+                            fb.blit_rgba(dst, &img.rgba, img.w, img.h);
+                        } else {
+                            let mut scaled = img.rgba.clone();
+                            for px in scaled.as_chunks_mut::<4>().0 {
+                                px[3] = scale_alpha(px[3], opacity);
+                            }
+                            fb.blit_rgba(dst, &scaled, img.w, img.h);
+                        }
+                    }
+                }
+            }
+
+            // The first CSS background layer is frontmost. Paint it even
+            // if the underlying image failed to load.
+            if mask_cov.is_none() {
+                if let Some(grad) = extras
+                    .filter(|e| !e.background_images.is_empty())
+                    .and_then(|e| e.background_gradient.as_ref())
+                {
                     paint_gradient_fill(fb, xf, border, radius, grad, opacity, axis);
                 }
             }
         }
-
-        // (a2) `background-image: url(...)`: composed per-box into a border-box-sized bitmap (image
-        // placed/tiled per size/repeat/position; transparent elsewhere), blitted source-over atop the
-        // background color. Axis-aligned only (rotated boxes skip the image — rare).
-        if axis {
-            if let Some(img) = b.origin().and_then(|n| bg_bitmaps.get(&n)) {
-                let dst = xf_rect(xf, border.x, border.y, border.width, border.height);
-                if dst.w > 0 && dst.h > 0 && dst.y < clip_bottom as i32 {
-                    if opacity >= 0.999 {
-                        fb.blit_rgba(dst, &img.rgba, img.w, img.h);
-                    } else {
-                        let mut scaled = img.rgba.clone();
-                        for px in scaled.as_chunks_mut::<4>().0 {
-                            px[3] = scale_alpha(px[3], opacity);
-                        }
-                        fb.blit_rgba(dst, &scaled, img.w, img.h);
-                    }
-                }
-            }
-        }
-
-        // The first CSS background layer is frontmost. Paint it even
-        // if the underlying image failed to load.
-        if mask_cov.is_none() {
-            if let Some(grad) = extras
-                .filter(|e| !e.background_images.is_empty())
-                .and_then(|e| e.background_gradient.as_ref())
-            {
-                paint_gradient_fill(fb, xf, border, radius, grad, opacity, axis);
-            }
-        }
-
         // (b) Borders. For a collapsed table CELL, draw single shared 1px lines: left/top at the
         // border-box edges and right/bottom at the OUTER edge coordinate, so a cell's right line and
         // its flush neighbour's left line land on the same device pixel (a clean single-line grid,
@@ -831,8 +869,9 @@ pub(crate) fn paint_box_opacity(
                 let sel_range = sel_ranges.get(*run_idx).copied().flatten();
                 let fully_selected =
                     matches!(sel_range, Some((0, ce)) if ce > 0 && ce >= s.chars().count());
-                let (glyph, alpha) = match (fully_selected, sel_style) {
-                    (true, Some((_, Some(fg), _))) => (fg, 255),
+                let (glyph, alpha) = match (fully_selected, sel_style, b.style.text_fill) {
+                    (true, Some((_, Some(fg), _)), _) => (fg, 255),
+                    (_, _, Some(c)) if !style::forced_colors_active() => ((c.r, c.g, c.b), c.a),
                     _ => (tc, b.style.color_alpha),
                 };
                 let color = Color {
@@ -917,7 +956,7 @@ pub(crate) fn paint_box_opacity(
                 let shortened = ellipsis_end
                     .filter(|end| dx + content.width * sx > *end)
                     .map(|end| ellipsize(s, end - dx, &font, fs, b.style.letter_spacing * scale));
-                let end_x = draw_run(
+                let end_x = draw_run_with_fill(
                     fb,
                     &font,
                     shortened.as_deref().unwrap_or(s),
@@ -928,6 +967,7 @@ pub(crate) fn paint_box_opacity(
                     font.synthetic_bold(),
                     b.style.italic,
                     b.style.letter_spacing * scale,
+                    text_background,
                 );
                 let run_w = (end_x - x).max(0.0);
                 // A highlight pseudo (`::highlight(name)`/`::selection`) may carry its own underline.
@@ -1223,6 +1263,7 @@ pub(crate) fn paint_box_opacity(
             } else {
                 None
             },
+            text_background,
             sel_styles,
         );
     }
@@ -2431,6 +2472,7 @@ pub(crate) fn draw_text_spaced(
     color: Color,
     italic: bool,
     letter_spacing: f32,
+    fill: Option<&dyn Fn(i32, i32) -> Color>,
 ) -> f32 {
     let mut draw = |pen: f32, baseline_y: f32, g: &paint::GlyphBitmap| {
         for row in 0..g.height {
@@ -2444,7 +2486,13 @@ pub(crate) fn draw_text_spaced(
             let pixels = &g.coverage[row * g.width..(row + 1) * g.width];
             let mut blend = |col: usize, cov: u8| {
                 if cov != 0 {
-                    fb.blend_coverage(start + col as i32, baseline_y as i32 + y, cov, color);
+                    let (x, y) = (start + col as i32, baseline_y as i32 + y);
+                    if let Some(sample) = fill {
+                        fb.blend_coverage(x, y, cov, sample(x, y));
+                    }
+                    if color.a > 0 {
+                        fb.blend_coverage(x, y, cov, color);
+                    }
                 }
             };
             if fraction == 0 {

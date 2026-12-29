@@ -71,6 +71,7 @@ pub enum ImageFit {
 pub struct PaintStyle {
     pub color: (u8, u8, u8),
     pub color_alpha: u8,
+    pub text_fill: Option<style::Rgba>,
     pub font_size: f32,
     pub font_weight: f32,
     pub italic: bool,
@@ -165,6 +166,8 @@ pub struct PaintExtras {
     pub object_position: Option<(style::BgLen, style::BgLen)>,
     /// Explicit tile geometry for a non-repeating gradient.
     pub gradient_tile: Option<([style::BgLen; 2], (style::BgLen, style::BgLen))>,
+    /// Restrict the background paint to glyph coverage.
+    pub clip_to_text: bool,
     /// A `background-image` gradient (linear/radial), if any. Painted as the box's background.
     pub background_gradient: Option<style::Gradient>,
     /// `box-shadow` layers, painted back-to-front. Empty = none.
@@ -195,6 +198,7 @@ impl Default for PaintStyle {
         PaintStyle {
             color: (0, 0, 0),
             color_alpha: 255,
+            text_fill: None,
             font_size: 0.0,
             font_weight: 400.,
             italic: false,

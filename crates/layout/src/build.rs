@@ -327,6 +327,10 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
     PaintStyle {
         color: cs.color,
         color_alpha: cs.color_alpha,
+        text_fill: cs
+            .extra_properties
+            .get("-webkit-text-fill-color")
+            .and_then(|v| style::parse_rgba_ctx(v, cs.color, cs.color)),
         font_size: cs.font_size,
         font_weight: cs.font_weight,
         italic: cs.italic,
@@ -382,6 +386,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         // Only allocate the extras box when the element actually has a gradient/shadow/transform/
         // border-radius (all rare). border-radius lives here to keep the common PaintStyle small.
         extras: if cs.clip_rect.is_some()
+            || cs.extra_properties.contains_key("background-clip")
             || cs.background_gradient.is_some()
             || drop_shadow.is_some()
             || !cs.box_shadows.is_empty()
@@ -412,6 +417,10 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                     }
                     _ => None,
                 },
+                clip_to_text: cs
+                    .extra_properties
+                    .get("background-clip")
+                    .is_some_and(|v| v == "text"),
                 background_gradient: cs.background_gradient.clone(),
                 box_shadows: drop_shadow.map_or_else(|| cs.box_shadows.clone(), |s| vec![s]),
                 transform,
