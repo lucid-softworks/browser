@@ -763,3 +763,57 @@ fn noto_cjk_collection_supplies_distinct_measurable_glyphs() {
     assert_eq!(first.advance, font.advance('文', 20.));
     assert_eq!(first.advance, 20.);
 }
+
+/// Keep decoded faces local to this engine. Fetch and compare the actual body
+/// every time so revalidation, changed resources and URL permissions still apply.
+/// Store faces before attaching the page's unicode ranges and weight descriptors.
+#[derive(Default)]
+pub(crate) struct WebFontCache {
+    entries: Vec<(Vec<u8>, SystemFont, bool)>,
+}
+
+impl WebFontCache {
+    pub(crate) fn begin_navigation(&mut self) {
+        self.entries.retain_mut(|(_, _, used)| std::mem::take(used));
+    }
+
+    pub(crate) fn decode(&mut self, bytes: Vec<u8>) -> Option<SystemFont> {
+        // Bound retained input and face count. Larger fonts still decode normally.
+        if bytes.len() > 512 * 1024 {
+            return SystemFont::from_bytes(bytes);
+        }
+        if let Some((_, face, used)) = self.entries.iter_mut().find(|(body, _, _)| *body == bytes) {
+            *used = true;
+            return Some(face.clone());
+        }
+        if self.entries.len() == 8 {
+            let Some(i) = self.entries.iter().position(|(_, _, used)| !used) else {
+                return SystemFont::from_bytes(bytes);
+            };
+            let face = SystemFont::from_bytes(bytes.clone())?;
+            self.entries[i] = (bytes, face.clone(), true);
+            return Some(face);
+        }
+        let face = SystemFont::from_bytes(bytes.clone())?;
+        self.entries.push((bytes, face.clone(), true));
+        Some(face)
+    }
+}
+
+#[test]
+fn web_font_reuse_requires_identical_bytes_and_recent_use() {
+    let bytes = include_bytes!("../../desktop/assets/Inter-Regular.ttf");
+    let mut cache = WebFontCache::default();
+    let first = cache
+        .decode(bytes.to_vec())
+        .unwrap()
+        .with_weight((700, 700));
+    cache.begin_navigation();
+    assert!(cache.decode(vec![0; bytes.len()]).is_none());
+    let next = cache.decode(bytes.to_vec()).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first.font, &next.font));
+    assert_eq!(next.weight_range, (400, 400));
+    cache.begin_navigation();
+    cache.begin_navigation();
+    assert!(cache.entries.is_empty());
+}

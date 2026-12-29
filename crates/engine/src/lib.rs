@@ -215,6 +215,7 @@ pub struct Engine {
     /// stylesheets after load; consulted (alongside `font`) when measuring/painting text whose
     /// computed `font-family` names a declared face.
     font_faces: HashMap<String, SystemFont>,
+    web_font_cache: font::WebFontCache,
     script_fonts: font::script::ScriptFonts,
     active_fonts: Option<HashMap<String, SystemFont>>,
     scroll_x: f32,
