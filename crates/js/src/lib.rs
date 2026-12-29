@@ -11492,6 +11492,33 @@ mod tests {
     }
 
     #[test]
+    fn named_details_close_peers_in_the_same_tree() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            document.body.innerHTML = '<details name="nav" open><summary>A</summary></details><section><details name="nav"><summary>B</summary></details></section><details open></details>';
+            const [a,b,c] = document.querySelectorAll("details");
+            b.querySelector("summary").click();
+            const result = [a.open,b.open,c.open];
+            a.open = true;
+            result.push(a.open,b.open);
+            c.name = "nav";
+            result.push(c.open,a.open);
+            const detached = document.createElement("details");
+            detached.name = "nav";
+            detached.open = true;
+            result.push(detached.open,a.open);
+            result.join()
+        "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(
+            out.value.as_deref(),
+            Some("false,true,true,true,false,false,true,true,true")
+        );
+    }
+
+    #[test]
     fn click_dispatch_runs_one_activation_behavior() {
         let (doc, _body) = doc_with_body("");
         let (_doc, out) = run_with_dom(

@@ -661,7 +661,8 @@ pub(super) fn attributes(tag: &str) -> &'static [Attr] {
             Attr("cite", "cite", Url),
             Attr("dateTime", "datetime", Text),
         ],
-        "details" | "dialog" => &[Attr("open", "open", Flag)],
+        "details" => &[Attr("open", "open", Flag), Attr("name", "name", Text)],
+        "dialog" => &[Attr("open", "open", Flag)],
         "table" => &[
             Attr("align", "align", Text),
             Attr("border", "border", Text),

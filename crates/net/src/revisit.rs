@@ -76,12 +76,24 @@ pub(super) fn lookup(path: &Path, url: &str) -> Option<(ResponseMeta, Arc<[u8]>)
     drop(entries);
     // Only the empty Cookie variant is stored. A script cookie also
     // changes that variant, even when no server cookie is present.
-    let server_only = !hit.0.headers.iter().any(|(key, value)| {
-        key.eq_ignore_ascii_case("vary")
-            && value
-                .split(',')
-                .any(|v| v.trim().eq_ignore_ascii_case("cookie"))
-    });
+    let explicit_html = hit
+        .0
+        .content_type
+        .split(';')
+        .next()
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
+        && hit
+            .0
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("cache-control"));
+    let server_only = !explicit_html
+        && !hit.0.headers.iter().any(|(key, value)| {
+            key.eq_ignore_ascii_case("vary")
+                && value
+                    .split(',')
+                    .any(|v| v.trim().eq_ignore_ascii_case("cookie"))
+        });
     if !super::collect_cookies(url, true, server_only).is_empty()
         || (hit.0.final_url != url
             && !super::collect_cookies(&hit.0.final_url, true, server_only).is_empty())
@@ -300,17 +312,11 @@ pub(super) fn expiry(resp: &ureq::Response) -> Option<Instant> {
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
-            // For HTML require an explicit Cookie variant. Lookup checks
-            // both script and HTTP cookies before serving the anonymous one.
-            mime == "text/css"
+            // max-age also applies to anonymous HTML without Vary: Cookie.
+            // Keep the complete response metadata on these memory hits.
+            matches!(mime.as_str(), "text/css" | "text/html")
                 || mime.starts_with("image/")
                 || mime.starts_with("font/")
-                || (mime == "text/html"
-                    && resp
-                        .all("Vary")
-                        .iter()
-                        .flat_map(|v| v.split(','))
-                        .any(|v| v.trim().eq_ignore_ascii_case("cookie")))
         });
     if [
         "Set-Cookie",
@@ -502,7 +508,18 @@ mod tests {
             "public, max-age=60",
             "Accept-Encoding"
         ));
-        assert!(!eligible("text/html", "max-age=60", "Accept-Encoding"));
+        assert!(eligible("text/html", "max-age=60", "Accept-Encoding"));
+        assert!(!eligible("text/html", "max-age=10", "Accept-Encoding"));
+        assert!(!eligible(
+            "text/html",
+            "private, max-age=60",
+            "Accept-Encoding"
+        ));
+        assert!(!eligible(
+            "text/html",
+            "no-store, max-age=60",
+            "Accept-Encoding"
+        ));
         assert!(!eligible("text/html", "max-age=60", "Cookie, Origin"));
         assert!(!eligible("text/html", "max-age=60, private", vary));
         assert!(!eligible("text/html", "max-age=10", vary));
@@ -616,6 +633,12 @@ mod tests {
         let (hit, bytes) = lookup(path, url).unwrap();
         crate::set_cookie(url, "script=one; Path=/");
         assert!(lookup(path, url).is_some());
+        let mut fresh = meta.clone();
+        fresh
+            .headers
+            .push(("cache-control".into(), "max-age=60".into()));
+        store(path, url, now + Duration::from_secs(60), &fresh, vec![42]);
+        assert!(lookup(path, url).is_none());
         let mut varied = meta.clone();
         varied
             .headers

@@ -5971,6 +5971,22 @@ mod tests {
     }
 
     #[test]
+    fn summary_disclosure_uses_list_item_layout_and_respects_author_styles() {
+        let mut e = load_rendered(
+            r#"<style>body{margin:0} #menu{display:flex} #plain{list-style:none}</style>
+            <details><summary><span id="closed">A</span></summary></details>
+            <details open><summary><span id="opened">B</span></summary></details>
+            <details><summary id="menu"><span id="label">C</span></summary></details>
+            <details><summary id="plain"><span id="text">D</span></summary></details>"#,
+            "summary-disclosure.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval("Array.from(document.querySelectorAll('span'),s=>s.getBoundingClientRect().x>0).join()"), "true,true,false,false");
+        assert_eq!(e.console_eval("Array.from(document.querySelectorAll('summary'),s=>getComputedStyle(s).listStyleType).slice(0,2).join()"), "disclosure-closed,disclosure-open");
+    }
+
+    #[test]
     fn list_marker_names_preserve_custom_identifiers_and_strings() {
         let doc = html::parse(
             r#"<ul style="list-style-type:DECIMAL-LEADING-ZERO"><li></li></ul>

@@ -2696,8 +2696,8 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          hr { display: block; margin: 0.5em 0; height: 1px; background-color: #888888; border-top: 1px solid #888888 }
          caption { display: table-caption }
          details:not([open]) > :not(summary) { display: none }
-         summary::before { content: \"\\25B8 \" }
-         details[open] > summary::before { content: \"\\25BE \" }
+         details > summary:first-of-type { display: list-item; list-style-type: disclosure-closed }
+         details[open] > summary:first-of-type { list-style-type: disclosure-open }
          b { font-weight: bold }
          strong { font-weight: bold }
          i { font-style: italic }
