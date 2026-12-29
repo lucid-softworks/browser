@@ -1028,6 +1028,8 @@ fn supports_condition(prelude: &str) -> bool {
             return Some(matches!(
                 name,
                 "-webkit-line-clamp"
+                    | "-webkit-text-fill-color"
+                    | "-webkit-background-clip"
                     | "-webkit-mask"
                     | "-webkit-mask-image"
                     | "-webkit-tap-highlight-color"
@@ -1931,7 +1933,7 @@ mod tests {
     fn unsupported_prefixed_declarations_gate_nested_and_top_level_rules() {
         let sheet = parse(
             r#"
-        @supports ((-webkit-text-fill-color:transparent) and ((-webkit-background-clip:text) or (background-clip:text))) { .no {color:red} }
+        @supports ((-webkit-text-fill-color:transparent) and ((-webkit-background-clip:text) or (background-clip:text))) { .gradient {color:red} }
         .input { @supports (-unknown-x: on) {color:red} }
         @supports not (-unknown-x: on) { .fallback {color:green} }
         @supports (-unknown-x: on) or (display:grid) { .grid {display:grid} }
@@ -1943,7 +1945,7 @@ mod tests {
             .iter()
             .flat_map(|r| r.selectors.iter().map(String::as_str))
             .collect();
-        assert_eq!(selectors, [".fallback", ".grid", ".clamp"]);
+        assert_eq!(selectors, [".gradient", ".fallback", ".grid", ".clamp"]);
     }
 
     #[test]

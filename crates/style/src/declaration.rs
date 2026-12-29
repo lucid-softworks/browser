@@ -2164,6 +2164,46 @@ pub(crate) fn apply_declaration(
                 style.color_explicit = true;
             }
         }
+        "background-clip" | "-webkit-background-clip" => {
+            let clip = val.trim().to_ascii_lowercase();
+            match clip.as_str() {
+                "text" | "border-box" | "padding-box" | "content-box" => {
+                    style
+                        .extra_properties
+                        .insert("background-clip".into(), clip);
+                }
+                "initial" | "unset" => {
+                    style.extra_properties.remove("background-clip");
+                }
+                "inherit" => {
+                    style.extra_properties.remove("background-clip");
+                    if let Some(v) = parent.extra_properties.get("background-clip") {
+                        style
+                            .extra_properties
+                            .insert("background-clip".into(), v.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        "-webkit-text-fill-color" => {
+            let value = val.trim().to_ascii_lowercase();
+            match value.as_str() {
+                "initial" | "currentcolor" => {
+                    style.extra_properties.remove(prop);
+                }
+                "inherit" | "unset" => {
+                    style.extra_properties.remove(prop);
+                    if let Some(v) = parent.extra_properties.get(prop) {
+                        style.extra_properties.insert(prop.into(), v.clone());
+                    }
+                }
+                _ if parse_rgba_ctx(&value, current_color, inherited_color).is_some() => {
+                    style.extra_properties.insert(prop.into(), value);
+                }
+                _ => {}
+            }
+        }
         "background-color" | "background" => {
             let val = val.trim();
             // Both properties are non-inherited. Reuse transparent parsing so
@@ -2222,6 +2262,7 @@ pub(crate) fn apply_declaration(
                 ) else {
                     return;
                 };
+                style.extra_properties.remove("background-clip");
                 style.background_image_url = bg.url.as_deref().map(|u| resolve_css_url(u, base));
                 style.background_gradient = bg.gradient;
                 for key in [

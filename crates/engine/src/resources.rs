@@ -2005,6 +2005,35 @@ pub(crate) fn draw_run(
     italic: bool,
     letter_spacing: f32,
 ) -> f32 {
+    draw_run_with_fill(
+        fb,
+        font,
+        text,
+        x,
+        baseline_y,
+        px,
+        color,
+        bold,
+        italic,
+        letter_spacing,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_run_with_fill(
+    fb: &mut Framebuffer,
+    font: &dyn GlyphRasterizer,
+    text: &str,
+    x: f32,
+    baseline_y: f32,
+    px: f32,
+    color: Color,
+    bold: bool,
+    italic: bool,
+    letter_spacing: f32,
+    fill: Option<&dyn Fn(i32, i32) -> Color>,
+) -> f32 {
     let mut pen = x;
     font::emoji::runs(text, |text, emoji| {
         if let Some(id) = emoji {
@@ -2023,6 +2052,7 @@ pub(crate) fn draw_run(
             color,
             italic,
             letter_spacing,
+            fill,
         );
         if bold {
             draw_text_spaced(
@@ -2035,6 +2065,7 @@ pub(crate) fn draw_run(
                 color,
                 italic,
                 letter_spacing,
+                fill,
             );
         }
     });

@@ -1258,6 +1258,7 @@ pub(crate) fn session_thread_main(
         return;
     }
     engine.ctx().op_state().put(crate::eval_loop::RenderTurns);
+    let mut last_scroll = (0., 0.);
     let mut pending_images: Vec<(dom::NodeId, u64)> = Vec::new();
     // Commands reuse the persistent Lumen page realm.
     let mut stopped = None;
@@ -1390,6 +1391,19 @@ pub(crate) fn session_thread_main(
                 // Event handlers may replace the source of a later image.
                 // Recheck each revision without holding the DOM across JS.
                 let mut delivered = crate::iframe::notify_frame_images(engine.ctx());
+                // Rect updates and viewport changes can both publish offsets.
+                // Coalesce them before animation callbacks and dispatch only
+                // once the page can observe the final, clamped coordinates.
+                let state = host_state(engine.ctx());
+                let scroll = (state.viewport_scroll_x.get(), state.viewport_scroll_y.get());
+                if scroll != last_scroll {
+                    last_scroll = scroll;
+                    delivered = true;
+                    results.push(run_operation(
+                        engine.ctx(),
+                        crate::events::dispatch::viewport_scroll,
+                    ));
+                }
                 let events = environment::mse::notifications(&shared.borrow());
                 for (id, stream, kind) in events {
                     delivered = true;

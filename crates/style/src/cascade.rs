@@ -1689,6 +1689,7 @@ pub(crate) fn compute_element_style<'a>(
             name.as_str(),
             "filter"
                 | "backdrop-filter"
+                | "background-clip"
                 | "background-image"
                 | "background-size"
                 | "background-position"

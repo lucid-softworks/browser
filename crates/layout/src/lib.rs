@@ -108,7 +108,8 @@ pub fn layout_document(
         query_height: viewport.height,
         quirks_table_basis: None,
         viewport,
-        scrollport: None,
+        // Sticky offsets use the viewport until a scrolling ancestor replaces it.
+        scrollport: Some(viewport),
     };
     layout_block(&mut root, containing, ctx, styles, measurer);
     geometry::order_for_paint(&mut root, styles, doc);

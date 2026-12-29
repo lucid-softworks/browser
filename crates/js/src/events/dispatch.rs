@@ -309,6 +309,13 @@ fn path(ctx: &mut Ctx, target: &Value) -> Js<Vec<Value>> {
 
 /// Only user-agent actions may create trusted events. A later dispatchEvent
 /// from script always resets the flag, even for an existing native event.
+pub(crate) fn viewport_scroll(ctx: &mut Ctx) -> Js {
+    let document = root(ctx, "events.document");
+    let init = crate::environment::object(ctx, &[("bubbles", Bool(true))])?;
+    let event = construct(ctx, "Event", "scroll", &init)?;
+    dispatch_with_trust(ctx, &document, &event, true)
+}
+
 pub(crate) fn command(ctx: &mut Ctx, target: &Value, init: &Value) -> Js {
     let event = construct(ctx, "CommandEvent", "command", init)?;
     dispatch_with_trust(ctx, target, &event, true)
