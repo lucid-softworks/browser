@@ -5,6 +5,7 @@
 //! parse → style → layout → paint pipeline lands in later phases; the function boundaries
 //! (`html::parse`, `style`, `layout`) already exist as stubs so wiring them in is additive.
 
+mod avif;
 mod canvas;
 mod error_page;
 mod font;
@@ -5484,6 +5485,41 @@ mod tests {
             e.console_eval("document.querySelector('main').scrollWidth"),
             "600"
         );
+    }
+
+    #[test]
+    fn inline_block_alignment_does_not_shift_its_inner_baseline() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            a {display:inline-block;vertical-align:middle;font:20px/40px serif}
+            i {display:inline-block;line-height:20px}
+            </style><a><i>X</i> Label</a>"#,
+            "alignment.html",
+            600,
+            400,
+        );
+        assert_eq!(e.console_eval("document.querySelector('i').getBoundingClientRect().top - document.querySelector('a').getBoundingClientRect().top"),"10");
+    }
+
+    #[test]
+    fn auto_height_collapses_trailing_margin_unless_minimum_adds_space() {
+        for (minimum, height, gap) in [(1, 20, 40), (30, 30, 0)] {
+            let mut e = load_rendered(
+                &format!(
+                    r#"<!doctype html><style>
+            section {{min-height:{minimum}px}} div {{height:20px;margin-bottom:40px}}
+            </style><section><div></div></section><aside>Next</aside>"#
+                ),
+                "minimum.html",
+                600,
+                400,
+            );
+            assert_eq!(
+                e.console_eval("document.querySelector('section').offsetHeight"),
+                height.to_string()
+            );
+            assert_eq!(e.console_eval("document.querySelector('aside').offsetTop - document.querySelector('section').offsetTop"),(height+gap).to_string());
+        }
     }
 
     #[test]

@@ -1355,6 +1355,9 @@ pub(crate) fn load_images(
 /// Decode raster image bytes into straight-alpha RGBA8. Returns `None` on decode failure or if
 /// the decoded image would exceed [`MAX_IMAGE_PIXELS`]. Never panics.
 pub(crate) fn decode_image(bytes: &[u8]) -> Option<DecodedImage> {
+    if bytes.get(4..12) == Some(b"ftypavif") {
+        return crate::avif::decode(bytes);
+    }
     // The `image` crate has no JPEG XL decoder, so route `.jxl` bytes to `jxl-oxide` (pure Rust).
     if is_jxl(bytes) {
         return decode_jxl(bytes);

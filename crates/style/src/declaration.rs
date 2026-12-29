@@ -2411,13 +2411,13 @@ pub(crate) fn apply_declaration(
         }
         "font" => apply_font_shorthand(style, val, parent),
         "font-size" => {
-            if let Some(sz) = parse_font_size(val, parent.font_size) {
+            let keyword = val.trim().to_ascii_lowercase();
+            if matches!(keyword.as_str(), "inherit" | "unset") {
+                style.font_size = parent.font_size;
+                style.font_size_medium = parent.font_size_medium;
+            } else if let Some(sz) = parse_font_size(val, parent.font_size) {
                 style.font_size = sz;
-                style.font_size_medium = match val.trim().to_ascii_lowercase().as_str() {
-                    "initial" | "medium" => true,
-                    "inherit" | "unset" => parent.font_size_medium,
-                    _ => false,
-                };
+                style.font_size_medium = matches!(keyword.as_str(), "initial" | "medium");
             }
         }
         "font-family" => {
