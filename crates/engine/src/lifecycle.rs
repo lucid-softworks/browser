@@ -483,7 +483,14 @@ impl Engine {
         let prefix = &bytes[..bytes.len().min(PREVIEW_PREFIX_BYTES)];
         let doc = html::parse_bytes(prefix, mime);
         let base = base_url(&doc, url);
-        let (css, styles) = NavigationCss::preview(&doc, &base)?;
+        let mut next = NavigationCss::default();
+        if let (Some(mut old), LoadState::Loaded { styles, .. }) =
+            (self.navigation_css.take(), &mut self.state)
+        {
+            old.recycle(styles);
+            next = old.for_navigation();
+        }
+        let (css, styles) = next.preview(&doc, &base)?;
         self.state = LoadState::Loaded {
             url: url.to_owned(),
             doc: Some(doc),
@@ -595,7 +602,6 @@ impl Engine {
         self.hovered_node = None; // and nothing is hovered
         self.prev_intersecting.clear(); // observer change-tracking is per-page
         self.prev_size.clear();
-        self.navigation_css = None;
         self.frame_renderers.clear();
         self.videos = media::Videos::default();
         self.frame_snapshots = None;
@@ -686,6 +692,7 @@ impl Engine {
             break (parser, result);
         };
 
+        self.navigation_css = None;
         match result {
             Ok(meta) => {
                 // Cross-origin isolation (COOP+COEP on this navigation) drives self.crossOriginIsolated

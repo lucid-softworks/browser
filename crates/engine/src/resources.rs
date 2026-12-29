@@ -583,6 +583,10 @@ pub(crate) struct NavigationCss {
     sources: Vec<StyleSource>,
     base: String,
     bodies: HashMap<String, std::sync::Arc<str>>,
+    // Match parsed external sheets to their decoded source, even when a
+    // script inserts a style before them and changes their cascade order.
+    external_slots: Vec<(usize, String)>,
+    reusable: HashMap<String, (std::sync::Arc<str>, css::Stylesheet)>,
     // Resource bytes are shared, but each link has its own load lifecycle.
     delivered: HashMap<dom::NodeId, (String, String)>,
     pending: Vec<(dom::NodeId, String, String)>,
@@ -682,16 +686,33 @@ impl<'scope, 'env> SheetParsers<'scope, 'env> {
 }
 
 impl NavigationCss {
+    pub(crate) fn recycle(&mut self, styles: &mut [css::Stylesheet]) {
+        for (slot, url) in self.external_slots.drain(..) {
+            if let (Some(text), Some(sheet)) = (self.bodies.get(&url), styles.get_mut(slot)) {
+                self.reusable
+                    .insert(url, (text.clone(), std::mem::take(sheet)));
+            }
+        }
+    }
+
+    pub(crate) fn for_navigation(self) -> Self {
+        Self {
+            reusable: self.reusable,
+            ..Self::default()
+        }
+    }
+
     /// Never wait for a stylesheet (including imports) while receiving
     /// the document. Fall back to normal loading on any cache miss.
-    pub(crate) fn preview(doc: &dom::Document, base: &str) -> Option<(Self, Vec<css::Stylesheet>)> {
-        let mut css = Self {
-            cache_only: true,
-            ..Self::default()
-        };
-        let (sheets, errors) = css.collect(collect_style_sources(doc, base), base);
-        css.cache_only = false;
-        errors.is_empty().then_some((css, sheets))
+    pub(crate) fn preview(
+        mut self,
+        doc: &dom::Document,
+        base: &str,
+    ) -> Option<(Self, Vec<css::Stylesheet>)> {
+        self.cache_only = true;
+        let (sheets, errors) = self.collect(collect_style_sources(doc, base), base);
+        self.cache_only = false;
+        errors.is_empty().then_some((self, sheets))
     }
 
     pub(crate) fn refresh(
@@ -703,6 +724,7 @@ impl NavigationCss {
     ) -> bool {
         let sources = self.layout_sources(doc, base);
         if self.base != base || self.sources != sources {
+            self.recycle(styles);
             let (updated, messages) = self.collect(sources, base);
             *styles = updated;
             console.extend(messages);
@@ -745,6 +767,7 @@ impl NavigationCss {
         base: &str,
     ) -> (Vec<css::Stylesheet>, Vec<String>) {
         let mut console = Vec::new();
+        self.external_slots.clear();
         let mut visits = SheetVisits::default();
         let sheets = std::thread::scope(|scope| {
             let mut sheets = SheetParsers::new(scope);
@@ -768,6 +791,7 @@ impl NavigationCss {
             }
             sheets.finish()
         });
+        self.reusable.clear();
         self.sources = sources;
         self.base = base.to_owned();
         self.bodies
@@ -792,6 +816,15 @@ impl NavigationCss {
             match resolve_url(base_url, &spec) {
                 Some(abs) => self.fetch_css(&abs, sheets, console, visits),
                 None => console.push(format!("[skipped @import (unresolvable): {spec}]")),
+            }
+        }
+        // Always fetch through the current navigation and walk imports.
+        // Reuse only the parse of identical text with the same URL base.
+        if let Some((old, mut sheet)) = self.reusable.remove(base_url) {
+            if old.as_ref() == text {
+                sheet.owner_media.clone_from(&visits.media);
+                sheets.sheets.push(sheet);
+                return;
             }
         }
         sheets.push(text, base_url, &visits.media);
@@ -842,6 +875,8 @@ impl NavigationCss {
             text
         };
         self.process_css_text(&text, url, sheets, console, visits);
+        self.external_slots
+            .push((sheets.sheets.len() - 1, url.to_owned()));
     }
 }
 
@@ -2005,6 +2040,40 @@ mod sheet_parser_tests {
         let text = decode_stylesheet(b"\xef\xbb\xbf@import url(//example.test/font.css);.book{}");
         assert_eq!(css::extract_imports(&text), ["//example.test/font.css"]);
         assert_eq!(&*decode_stylesheet("a\u{feff}{}".as_bytes()), "a\u{feff}{}");
+    }
+
+    #[test]
+    fn reuse_external_syntax_only_after_checking_each_current_body() {
+        let base = "https://example.test/";
+        let url = "https://example.test/a.css";
+        let child = "https://example.test/b.css";
+        let source = |media: &str| StyleSource::External(url.into(), Some(media.into()), None);
+        let mut old = NavigationCss::default();
+        let text: std::sync::Arc<str> = "@import 'b.css';.a{color:red}".into();
+        old.bodies.insert(url.into(), text.clone());
+        old.bodies.insert(child.into(), ".old{color:blue}".into());
+        let (mut first, notes) = old.collect(vec![source("print")], base);
+        assert!(notes.is_empty());
+        let rules = first[1].rules.as_ptr();
+        old.delivered
+            .insert(dom::NodeId(1), (url.into(), url.into()));
+        old.recycle(&mut first);
+        let mut next = old.for_navigation();
+        assert!(next.bodies.is_empty() && next.delivered.is_empty());
+        next.bodies.insert(url.into(), text);
+        next.bodies.insert(child.into(), ".new{color:green}".into());
+        let (second, notes) = next.collect(
+            vec![
+                StyleSource::Inline("p{margin:0}".into(), None, None),
+                source("screen"),
+            ],
+            base,
+        );
+        assert!(notes.is_empty());
+        assert_eq!(second[1].rules[0].selectors[0], ".new");
+        assert_eq!(second[2].rules.as_ptr(), rules);
+        assert_eq!(second[2].owner_media.as_deref(), Some("screen"));
+        assert!(next.reusable.is_empty());
     }
 
     #[test]
