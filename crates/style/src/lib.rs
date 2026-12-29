@@ -1364,6 +1364,15 @@ mod tests {
     #[test]
     fn margin_shorthand_one_value() {
         assert_eq!(parse_edges_shorthand("10px", 16.0), Some(Edges::all(10.0)));
+        assert_eq!(
+            parse_edges_shorthand(".3em.3em 0", 20.),
+            Some(Edges {
+                top: 6.,
+                right: 6.,
+                bottom: 0.,
+                left: 6.
+            })
+        );
     }
 
     #[test]
