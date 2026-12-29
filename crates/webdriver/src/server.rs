@@ -1435,6 +1435,13 @@ fn perform_actions(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult
         enum Action<'a> {
             Key(&'a str, &'a str, engine::KeyAction),
             Pointer(&'a Json),
+            Wheel {
+                origin: Option<usize>,
+                x: f32,
+                y: f32,
+                dx: f32,
+                dy: f32,
+            },
         }
         let mut ticks: Vec<Vec<Action>> = Vec::new();
         for source in sources {
@@ -1447,6 +1454,51 @@ fn perform_actions(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult
             for (tick, item) in ticks.iter_mut().zip(items) {
                 match kind {
                     Some("pointer") => tick.push(Action::Pointer(item)),
+                    Some("wheel") => {
+                        source
+                            .get("id")
+                            .and_then(Json::as_str)
+                            .ok_or_else(|| WdError::invalid_argument("missing wheel source id"))?;
+                        match item.get("type").and_then(Json::as_str) {
+                            Some("pause") => continue,
+                            Some("scroll") => {}
+                            _ => return Err(WdError::invalid_argument("invalid wheel action")),
+                        }
+                        let integer = |name: &str| {
+                            item.get(name)
+                                .and_then(Json::as_f64)
+                                .filter(|v| v.fract() == 0. && v.abs() <= 9_007_199_254_740_991.)
+                                .map(|v| v as f32)
+                                .ok_or_else(|| {
+                                    WdError::invalid_argument("expected integer wheel argument")
+                                })
+                        };
+                        if item.get("duration").is_some() && integer("duration")? < 0. {
+                            return Err(WdError::invalid_argument("negative scroll duration"));
+                        }
+                        let origin = match item.get("origin") {
+                            None => None,
+                            Some(Json::Str(v)) if v == "viewport" => None,
+                            Some(o) => {
+                                let eid =
+                                    o.get(ELEMENT_KEY).and_then(Json::as_str).ok_or_else(|| {
+                                        WdError::invalid_argument("invalid scroll origin")
+                                    })?;
+                                Some(
+                                    s.local_handle(eid)?
+                                        .parse()
+                                        .map_err(|_| WdError::no_such_element())?,
+                                )
+                            }
+                        };
+                        tick.push(Action::Wheel {
+                            origin,
+                            x: integer("x")?,
+                            y: integer("y")?,
+                            dx: integer("deltaX")?,
+                            dy: integer("deltaY")?,
+                        });
+                    }
                     Some("key") => {
                         let id = source
                             .get("id")
@@ -1481,6 +1533,36 @@ fn perform_actions(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult
                 let item = match action {
                     Action::Key(id, value, action) => {
                         s.keyboard.dispatch(&mut s.engine, id, value, action);
+                        continue;
+                    }
+                    Action::Wheel {
+                        origin,
+                        mut x,
+                        mut y,
+                        dx,
+                        dy,
+                    } => {
+                        let w = s.rect.width as f32 / s.scale;
+                        let h = s.rect.height as f32 / s.scale;
+                        if let Some(handle) = origin {
+                            let r = s
+                                .engine
+                                .webdriver_rect_in(&s.frames, handle)
+                                .ok_or_else(WdError::no_such_element)?;
+                            x += ((r.x.max(0.) + (r.x + r.width).min(w)) / 2.).floor();
+                            y += ((r.y.max(0.) + (r.y + r.height).min(h)) / 2.).floor();
+                        }
+                        if x < 0. || y < 0. || x > w || y > h {
+                            return Err(WdError::new(
+                                500,
+                                "move target out of bounds",
+                                "Scroll origin outside viewport",
+                            ));
+                        }
+                        s.engine.scroll_at(x * s.scale, y * s.scale, dy * s.scale);
+                        s.engine.scroll_horizontal(dx * s.scale);
+                        // Commit the clamped viewport offset before the next tick.
+                        s.engine.render();
                         continue;
                     }
                     Action::Pointer(item) => item,
@@ -1567,10 +1649,32 @@ fn element_click(id: &str, eid: &str, sessions: &Mutex<Sessions>) -> WdResult {
             .parse::<usize>()
             .map_err(|_| WdError::no_such_element())?;
         let _ = s.engine.render();
-        let r = s
+        let mut r = s
             .engine
             .webdriver_rect_in(&s.frames, handle)
             .ok_or_else(WdError::no_such_element)?;
+        let w = s.rect.width as f32 / s.scale;
+        let h = s.rect.height as f32 / s.scale;
+        // Reveal a fully offscreen target before computing the click point.
+        // Re-read the rectangle after clamping and repositioning fixed boxes.
+        if r.width > 0.
+            && r.height > 0.
+            && (r.y >= h || r.y + r.height <= 0. || r.x >= w || r.x + r.width <= 0.)
+        {
+            if r.y >= h || r.y + r.height <= 0. {
+                s.engine.scroll_by((r.y + r.height - h) * s.scale);
+            }
+            if r.x >= w {
+                s.engine.scroll_horizontal((r.x + r.width - w) * s.scale);
+            } else if r.x + r.width <= 0. {
+                s.engine.scroll_horizontal(r.x * s.scale);
+            }
+            s.engine.render();
+            r = s
+                .engine
+                .webdriver_rect_in(&s.frames, handle)
+                .ok_or_else(WdError::no_such_element)?;
+        }
         // WebDriver's in-view center is based on the first client rectangle.
         let left = r.x.max(0.);
         let top = r.y.max(0.);
@@ -1962,6 +2066,37 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned()
+    }
+
+    #[test]
+    fn wheel_actions_and_offscreen_click_reach_the_footer() {
+        let sessions = Mutex::default();
+        let id = create_session(&sessions, r#"{"capabilities":{}}"#);
+        let run = |body| execute_sync(&id, body, &sessions).unwrap();
+        let el = run(
+            r#"{"script":"document.body.innerHTML='<div style=height:3000px></div><a href=about:blank>Contact us</a>';const link=document.querySelector('a');link.onclick=e=>{e.preventDefault();window.clicked=true};return link"}"#,
+        );
+        let scroll = r#"{"actions":[{"type":"wheel","id":"wheel","actions":[{"type":"scroll","x":20,"y":30,"deltaX":0,"deltaY":100}]}]}"#;
+        let y = || {
+            run(r#"{"script":"return window.scrollY"}"#)
+                .as_f64()
+                .unwrap()
+        };
+        assert!(perform_actions(&id, &scroll.replace("100", "1.5"), &sessions).is_err());
+        assert_eq!(y(), 0.);
+        perform_actions(&id, scroll, &sessions).unwrap();
+        assert_eq!(y(), 100.);
+        element_click(
+            &id,
+            el.get(ELEMENT_KEY).unwrap().as_str().unwrap(),
+            &sessions,
+        )
+        .unwrap();
+        assert!(y() > 100.);
+        assert!(matches!(
+            run(r#"{"script":"return window.clicked"}"#),
+            Json::Bool(true)
+        ));
     }
 
     #[test]

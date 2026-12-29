@@ -2696,6 +2696,34 @@ mod tests {
     }
 
     #[test]
+    fn wheel_limits_survive_script_layout_between_paints() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0;height:2000px">
+            <div id="box" style="width:200px;height:150px;overflow:auto">
+            <div style="height:500px"></div></div></body>"#,
+            "wheel_script_layout.html",
+            320,
+            240,
+        );
+        for (delta, expected) in [(100., "100,500"), (1000., "350,500"), (50., "350,500")] {
+            e.scroll_at(30., 30., delta);
+            e.render();
+            assert_eq!(
+                e.console_eval("[box.scrollTop,box.scrollHeight].join()"),
+                expected
+            );
+            e.tick();
+            assert_eq!(
+                e.console_eval("[box.scrollTop,box.scrollHeight].join()"),
+                expected
+            );
+            e.tick();
+            e.render();
+        }
+        assert_eq!(e.scroll_y, 50.);
+    }
+
+    #[test]
     fn element_scroll_ranges_survive_repeated_writes_and_paint() {
         let mut e = load_rendered(
             r#"<body style="margin:0">
