@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 36 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 964 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 37 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 963 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -134,7 +134,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 65 | [haproxy.org](https://haproxy.org) | ✅ 100% passing | 🟢 88.4 / 113.5 | 🟢 29.2 / 56.0 | [ba82effc](https://github.com/lucid-softworks/browser/commit/ba82effc9184b47f1dfbf60ae2f999a57f97c2dd) · Both desktop sidebars measured 194 px. Verified Recent News, Back, Performance, Download sources / doc and showing and hiding unmaintained releases. The version table centers within its column and wraps more at 600 px. Untitled won 5/5 repeat loads and 5/5 first renders against Chromium 146. |
 | 66 | [curl.se](https://curl.se) | ✅ 100% passing | 🟠 26.1 / 24.0 | 🟢 14.1 / 36.0 | [d1f7a0ab](https://github.com/lucid-softworks/browser/commit/d1f7a0ab6924cddff93d6da62048b208ea377162) · Verified 900 × 278 px logo, Download overview, Back and switching from Download to Documentation then opening FAQ at 600 px. Across two five-pair runs Untitled won 4/10 repeat loads and 10/10 first renders against Chromium 146. |
 | 67 | [openssl.org](https://openssl.org) | ✅ 100% passing | 🟠 560.6 / 255.6 | 🟢 261.6 / 284.0 | [8a408d33](https://github.com/lucid-softworks/browser/commit/8a408d332cad2143d0ad9853f3b212f2d7d37015) · Verified title whitespace, four 36 px mission lines at 1280 px, card shadows at 1280 and 600 px, FAQ, About and Back. Untitled won 0/5 repeat loads and 3/5 first renders against Chromium 146. Fonts and images required repeated network requests. |
-| 68 | [openssh.com](https://openssh.com) | 🟡 Partial |  |  | Manuals opened. **Sweep** · Both reached the same URL via “Features”. Back restored the original URL in Browser. |
+| 68 | [openssh.com](https://openssh.com) | ✅ 100% passing | 🟢 230.9 / 242.8 | 🟢 229.7 / 268.0 | [5d964b1e](https://github.com/lucid-softworks/browser/commit/5d964b1e074e1edfc972df882eb18a5134f00160) · Verified redirect to www.openssh.org, Features, Manuals, ssh(1) and Back. The synopsis spans 963 px in both browsers. Untitled won 4/5 repeat loads and 5/5 first renders against Chromium 146. |
 | 69 | [git-scm.com](https://git-scm.com) | 🟡 Partial |  |  | Reference opened. The header logo has zero width. [#934](https://github.com/lucid-softworks/browser/issues/934) **Sweep** · Both reached the same URL via the selected link. Back restored the original URL in Browser. |
 | 70 | [mercurial-scm.org](https://mercurial-scm.org) | 🟡 Partial |  |  | Guide opened. Quick Start examples show all lines after [#938](https://github.com/lucid-softworks/browser/pull/938). **Sweep** · Browser navigated via “About”. Back restored the original URL in Browser. |
 | 71 | [vim.org](https://vim.org) | 🟡 Partial |  |  | The bare hostname failed DNS resolution. Documentation opened on [www.vim.org](https://www.vim.org/). **Sweep** · Browser reported no live page. Chromium could not resolve the hostname. |
