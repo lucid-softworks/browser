@@ -1449,7 +1449,12 @@ pub(crate) fn presentational_hints(
             }
             if let Some(a) = attr("align").map(|a| a.to_ascii_lowercase()) {
                 if matches!(a.as_str(), "left" | "center" | "right") {
-                    out.push(("text-align".into(), a));
+                    let align = match a.as_str() {
+                        "center" => "-webkit-center",
+                        "right" => "-webkit-right",
+                        _ => "left",
+                    };
+                    out.push(("text-align".into(), align.into()));
                 }
             }
             if let Some(v) = attr("valign").map(|v| v.to_ascii_lowercase()) {
@@ -1819,6 +1824,7 @@ pub(crate) fn apply_declaration(
                 "left" => style.text_align = TextAlign::Left,
                 "center" => style.text_align = TextAlign::Center,
                 "-webkit-center" => style.text_align = TextAlign::LegacyCenter,
+                "-webkit-right" => style.text_align = TextAlign::LegacyRight,
                 "right" => style.text_align = TextAlign::Right,
                 _ => {}
             }

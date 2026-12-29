@@ -621,6 +621,7 @@ impl ComputedStyle {
                 TextAlign::End => "end",
                 TextAlign::Left => "left",
                 TextAlign::Center => "center",
+                TextAlign::LegacyRight => "-webkit-right",
                 TextAlign::LegacyCenter => "-webkit-center",
                 TextAlign::Right => "right",
             }

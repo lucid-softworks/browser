@@ -7925,38 +7925,48 @@ mod tests {
 
     #[test]
     fn table_column_reserves_only_non_shrinkable_image_width() {
-        for (rule, expected, margin) in [
-            ("", 160., 6.),
-            ("max-width:80px", 80., 6.),
-            ("max-width:100%", 0., 0.),
-        ] {
-            let mut doc = dom::Document::new();
-            let table = doc.append_element(doc.root(), "table");
-            set_attr(&mut doc, table, "style", "width:240px");
-            let tr = doc.append_element(table, "tr");
-            let cell = doc.append_element(tr, "td");
-            let link = doc.append_element(cell, "a");
-            let img = doc.append_element(link, "img");
-            set_attr(
-                &mut doc,
-                img,
-                "style",
-                &format!("margin-right:{margin}px;{rule}"),
-            );
-            let other = doc.append_element(tr, "td");
-            doc.append_child(other, dom::NodeData::Text("word ".repeat(40)));
-            let styles = style::cascade(&doc, &[]);
-            let images = HashMap::from([(img, (160., 90.))]);
-            let root = layout_document(&doc, &styles, 800., 600., &Stub, &images, None);
-            let image = rect_of(&root, img);
-            assert!(
-                image.x + image.width + margin <= rect_of(&root, other).x + 0.01,
-                "{rule}"
-            );
-            if expected > 0. {
-                assert_eq!(image.width, expected);
-            } else {
-                assert!(image.width < 160.);
+        for nested in [false, true] {
+            for (rule, expected, margin) in [
+                ("", 160., 6.),
+                ("max-width:80px", 80., 6.),
+                ("max-width:100%", 0., 0.),
+            ] {
+                let mut doc = dom::Document::new();
+                let table = doc.append_element(doc.root(), "table");
+                set_attr(&mut doc, table, "style", "width:240px");
+                let tr = doc.append_element(table, "tr");
+                let cell = doc.append_element(tr, "td");
+                let cell = if nested {
+                    let inner = doc.append_element(cell, "table");
+                    set_attr(&mut doc, inner, "style", "width:100%");
+                    let row = doc.append_element(inner, "tr");
+                    doc.append_element(row, "td")
+                } else {
+                    cell
+                };
+                let link = doc.append_element(cell, "a");
+                let img = doc.append_element(link, "img");
+                set_attr(
+                    &mut doc,
+                    img,
+                    "style",
+                    &format!("margin-right:{margin}px;{rule}"),
+                );
+                let other = doc.append_element(tr, "td");
+                doc.append_child(other, dom::NodeData::Text("word ".repeat(40)));
+                let styles = style::cascade(&doc, &[]);
+                let images = HashMap::from([(img, (160., 90.))]);
+                let root = layout_document(&doc, &styles, 800., 600., &Stub, &images, None);
+                let image = rect_of(&root, img);
+                assert!(
+                    image.x + image.width + margin <= rect_of(&root, other).x + 0.01,
+                    "{rule}"
+                );
+                if expected > 0. {
+                    assert_eq!(image.width, expected);
+                } else {
+                    assert!(image.width < 160.);
+                }
             }
         }
     }
@@ -8268,6 +8278,32 @@ mod tests {
                 assert!((actual - width).abs() < 0.01, "{actual} vs {width}");
             }
         }
+    }
+
+    #[test]
+    fn mixed_table_columns_align_nested_tables_within_their_share() {
+        let mut doc = dom::Document::new();
+        let table = doc.append_element(doc.root(), "table");
+        set_attr(&mut doc, table, "style", "width:100%;border-spacing:0");
+        set_attr(&mut doc, table, "cellpadding", "0");
+        let row = doc.append_element(table, "tr");
+        let left = doc.append_element(row, "td");
+        set_attr(&mut doc, left, "width", "55%");
+        set_attr(&mut doc, left, "align", "center");
+        let right = doc.append_element(row, "td");
+        set_attr(&mut doc, right, "align", "right");
+        for cell in [left, right] {
+            let nested = doc.append_element(cell, "table");
+            set_attr(&mut doc, nested, "style", "width:100px;border-spacing:0");
+            let tr = doc.append_element(nested, "tr");
+            let td = doc.append_element(tr, "td");
+            doc.append_child(td, dom::NodeData::Text("x".into()));
+        }
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 600., 400., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&root, left).width, 330.);
+        assert_eq!(rect_of(&root, doc.get(left).children[0]).x, 115.);
+        assert_eq!(rect_of(&root, doc.get(right).children[0]).x, 500.);
     }
 
     #[test]
