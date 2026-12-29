@@ -4444,6 +4444,43 @@ mod tests {
     }
 
     #[test]
+    fn body_margin_hints_follow_attribute_order_and_yield_to_css() {
+        let body = |attrs: &str, css: &str| {
+            cs_of(
+                &format!("<html><body {attrs}>text</body></html>"),
+                css,
+                |e| e.tag == "body",
+            )
+        };
+        let cs = body("leftmargin=7 topmargin=9 marginwidth=0 marginheight=0", "");
+        assert_eq!(
+            [
+                cs.margin.left,
+                cs.margin.right,
+                cs.margin.top,
+                cs.margin.bottom
+            ],
+            [0.; 4]
+        );
+        let cs = body(
+            "marginwidth=4 marginheight=6 leftmargin=7 topmargin=9",
+            "body {margin-left:3px}",
+        );
+        assert_eq!(
+            [
+                cs.margin.left,
+                cs.margin.right,
+                cs.margin.top,
+                cs.margin.bottom
+            ],
+            [3., 7., 9., 9.]
+        );
+        let cs = body("marginwidth=10% marginheight=12px topmargin=-1", "");
+        assert_eq!(cs.margin_pct, [None, Some(10.), None, Some(10.)]);
+        assert_eq!(cs.margin.bottom, 12.);
+    }
+
+    #[test]
     fn author_css_overrides_presentational_hint() {
         // bgcolor="red" but author CSS sets blue → CSS wins (hints are lowest precedence).
         let cs = cs_of(

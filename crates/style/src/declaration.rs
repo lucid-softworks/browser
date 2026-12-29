@@ -1313,6 +1313,26 @@ pub(crate) fn presentational_hints(
 ) -> Vec<(String, String)> {
     let tag = el.tag.to_ascii_lowercase();
     let mut out: Vec<(String, String)> = Vec::new();
+    // Body margin aliases set both sides of their axis. Preserve attribute
+    // order when more than one alias is present, just like the HTML parser.
+    if tag == "body"
+        && matches!(
+            el.namespace.as_deref(),
+            None | Some("http://www.w3.org/1999/xhtml")
+        )
+    {
+        for (name, value) in &el.attrs {
+            let (first, second) = match name.as_str() {
+                "marginwidth" | "leftmargin" => ("margin-left", "margin-right"),
+                "marginheight" | "topmargin" => ("margin-top", "margin-bottom"),
+                _ => continue,
+            };
+            if let Some(length) = html_dimension(value, false) {
+                out.push((first.into(), length.clone()));
+                out.push((second.into(), length));
+            }
+        }
+    }
     // Ordinary hidden elements generate no box by default. Author display
     // declarations can reveal them. The until-found state retains its box.
     if matches!(
