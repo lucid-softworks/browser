@@ -755,19 +755,23 @@ fn layout_block_children_with_floats(
             // A last block's margin can collapse out of its parent, but
             // the float following that block still starts below the margin.
             let start_y = floats.clear_to(clear, sibling_y);
-            layout_float_child(
+            let placed_y = layout_float_child(
                 child,
                 content,
                 start_y,
-                preceding_inline
-                    .take()
-                    .filter(|_| clear == style::Clear::None),
+                preceding_inline.filter(|_| clear == style::Clear::None),
                 float,
                 &mut floats,
                 ctx,
                 styles,
                 measurer,
             );
+            // Consecutive right floats may all fit beside the same inline
+            // content. The float band accounts for the space already taken.
+            // Once one wraps, later siblings cannot jump back above it.
+            preceding_inline = preceding_inline.filter(|&(top, _)| {
+                clear == style::Clear::None && float == style::Float::Right && placed_y == top
+            });
             // A float doesn't advance normal flow. Preserve clearance
             // for subsequent siblings without charging a folded margin twice.
             if start_y > sibling_y {
@@ -1215,7 +1219,7 @@ fn child_is_inline_level(
 /// Lay out and place one floated child within `content`, using spare inline space when possible.
 /// Sizes the float (explicit/percentage `width`, else shrink-to-fit), lays out its
 /// subtree, then positions its margin box via the [`FloatCtx`] (packing beside earlier floats and
-/// wrapping down when a row is full).
+/// wrapping down when a row is full). Returns the placed margin-box top.
 #[allow(clippy::too_many_arguments)]
 fn layout_float_child(
     child: &mut LayoutBox,
@@ -1227,7 +1231,7 @@ fn layout_float_child(
     ctx: Ctx,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
-) {
+) -> f32 {
     // Hand `layout_block` a containing rect whose width makes it resolve the float's used width
     // correctly, then reposition the result.
     //   * explicit / percentage `width`: pass the container's FULL content width so `layout_block`'s
@@ -1276,6 +1280,7 @@ fn layout_float_child(
     // Move from the tentative flow origin. The margin box already
     // includes relative offsets, which must survive float placement.
     shift_float(child, fx - size_rc.x, fy - size_rc.y, false, styles);
+    fy
 }
 
 /// Moving a static float does not move the containing block of a popup
