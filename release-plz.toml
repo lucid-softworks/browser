@@ -14,4 +14,4 @@ name = "engine"
 git_tag_enable = true
 changelog_update = true
 changelog_path = "CHANGELOG.md"
-changelog_include = ["browser-identity", "css", "dom", "browser-desktop", "ffi", "html", "js", "layout", "net", "paint", "style", "webdriver", "wurl"]
+# scripts/release-pr-config.sh appends changelog_include to this engine table.

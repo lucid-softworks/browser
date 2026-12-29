@@ -5,6 +5,9 @@ on:
     paths:
       - 'scripts/release-notes*.sh'
       - 'scripts/release-credits.py'
+      - 'scripts/release-pr-config*.sh'
+      - 'release-plz.toml'
+      - '.github/workflows/release-plz.yml'
       - '.github/workflows/release-notes.yml'
 
 permissions:
@@ -16,3 +19,4 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: bash scripts/release-notes.test.sh
+      - run: bash scripts/release-pr-config.test.sh
