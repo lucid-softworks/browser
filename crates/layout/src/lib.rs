@@ -4990,6 +4990,33 @@ mod tests {
     }
 
     #[test]
+    fn fractional_inline_advances_wrap_only_on_real_overflow() {
+        for (width, wraps) in [("30.3px", false), ("30.29px", true)] {
+            let mut doc = dom::Document::new();
+            let nav = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                nav,
+                "style",
+                &format!("width:{width};font-size:16px"),
+            );
+            for _ in 0..3 {
+                let link = doc.append_element(nav, "a");
+                set_attr(&mut doc, link, "style", "padding:0 0.25px");
+                doc.append_child(link, dom::NodeData::Text("x".into()));
+            }
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+            let words = collect_text_box_list(&tree);
+            assert_eq!(
+                words[2].dimensions.content.y > words[0].dimensions.content.y,
+                wraps,
+                "{width}"
+            );
+        }
+    }
+
+    #[test]
     fn nested_inline_margins_separate_adjacent_links() {
         let mut doc = dom::Document::new();
         let nav = doc.append_element(doc.root(), "div");

@@ -258,7 +258,10 @@ pub(crate) fn layout_inline_children(
                     Some((InlineItem::Word { text, .. }, _)) => text.ends_with([' ', '\t']),
                     _ => false,
                 });
-        if can_wrap && !cur.is_empty() && (move_word || cursor_x + space_w + w > line_avail) {
+        // Max-content sizing and line filling add fractional edges in different
+        // orders. Allow for floating-point roundoff at an exact fit.
+        let overflow = cursor_x + space_w + w - line_avail;
+        if can_wrap && !cur.is_empty() && (move_word || overflow > f32::EPSILON * line_avail) {
             lines.push(PlacedLine {
                 top: line_top,
                 items: std::mem::take(&mut cur),
