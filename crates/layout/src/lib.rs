@@ -8526,6 +8526,64 @@ mod tests {
     }
 
     #[test]
+    fn static_float_does_not_move_viewport_anchored_popups() {
+        for positioned in [false, true] {
+            let mut doc = dom::Document::new();
+            let sidebar = doc.append_element(doc.root(), "div");
+            let position = if positioned { "relative" } else { "static" };
+            set_attr(
+                &mut doc,
+                sidebar,
+                "style",
+                &format!("float:right;width:200px;position:{position}"),
+            );
+            let wrapper = doc.append_element(sidebar, "div");
+            let popup = doc.append_element(wrapper, "div");
+            set_attr(
+                &mut doc,
+                popup,
+                "style",
+                "position:absolute;left:10%;top:20px;width:60px;height:40px",
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, popup).x, if positioned { 620. } else { 80. });
+        }
+    }
+
+    #[test]
+    fn trailing_right_float_shares_a_line_only_when_it_fits() {
+        for width in [150, 250] {
+            let mut doc = dom::Document::new();
+            let row = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, row, "style", &format!("width:{width}px"));
+            let label = doc.append_element(row, "label");
+            set_attr(
+                &mut doc,
+                label,
+                "style",
+                "display:inline-block;width:80px;height:24px",
+            );
+            let field = doc.append_element(row, "input");
+            set_attr(
+                &mut doc,
+                field,
+                "style",
+                "float:right;width:100px;height:24px",
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let a = rect_of(&tree, label);
+            let b = rect_of(&tree, field);
+            if width == 250 {
+                assert_eq!(a.y, b.y);
+            } else {
+                assert!(b.y >= a.y + a.height);
+            }
+        }
+    }
+
+    #[test]
     fn two_left_floats_pack_side_by_side() {
         let mut doc = dom::Document::new();
         let root = doc.root();
