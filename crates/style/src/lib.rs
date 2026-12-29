@@ -1159,6 +1159,22 @@ mod tests {
     }
 
     #[test]
+    fn inherited_size_overrides_shorthand_before_resolving_em() {
+        for keyword in ["inherit", "unset"] {
+            let cs = cs_of(
+                "<div><i>x</i></div>",
+                &format!(
+                    "div {{font-size:42px}} i {{margin:1em;font:14px/1 serif;font-size:{keyword}}}"
+                ),
+                |e| e.tag == "i",
+            );
+            assert_eq!(cs.font_size, 42.);
+            assert_eq!(cs.line_height, Some(42.));
+            assert_eq!(cs.get_property("margin-top"), "42px");
+        }
+    }
+
+    #[test]
     fn font_shorthand_cascades_size_before_relative_properties() {
         for (decls, size, height) in [
             ("font:20px/2 serif; font-size:30px", 30.0, 60.0),

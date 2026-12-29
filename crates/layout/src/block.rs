@@ -170,7 +170,6 @@ pub(crate) fn collapse_block_edges(
         && d.padding.bottom == 0.
         && cs.height.is_none()
         && cs.height_pct.is_none()
-        && cs.min_height.is_none()
     {
         if let Some(child) = parent
             .children
@@ -179,7 +178,18 @@ pub(crate) fn collapse_block_edges(
             .find(in_flow)
             .filter(adjoining)
         {
-            fold(&mut d.margin.bottom, &mut child.dimensions.margin.bottom);
+            if cs.min_height.is_some()
+                && d.margin.bottom >= 0.
+                && child.dimensions.margin.bottom > 0.
+            {
+                // Measure content without the margin. A binding minimum separates
+                // the two bottom edges, otherwise the margin escapes the parent.
+                parent.pending_bottom_collapse =
+                    Some((d.margin.bottom, child.dimensions.margin.bottom));
+                child.dimensions.margin.bottom = 0.;
+            } else {
+                fold(&mut d.margin.bottom, &mut child.dimensions.margin.bottom);
+            }
         }
     }
 }
@@ -513,7 +523,15 @@ fn layout_block_beside_floats(
         final_height
     };
     // Clamp the used height to min-height / max-height (% against the containing block height).
-    let final_height = clamp_height(boxx, final_height, containing.height, styles);
+    let unclamped = final_height;
+    let final_height = clamp_height(boxx, unclamped, containing.height, styles);
+    if let Some((outer, inner)) = boxx.pending_bottom_collapse {
+        boxx.dimensions.margin.bottom = if final_height > unclamped {
+            outer
+        } else {
+            outer.max(inner)
+        };
+    }
     boxx.dimensions.content.height = final_height;
 
     // Position the list-item marker (if any) in the left padding, aligned with the first line.

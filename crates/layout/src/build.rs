@@ -1655,6 +1655,9 @@ pub(crate) fn nearest_element_style(
                 )
             {
                 clear_box_effects(&mut run);
+                // Vertical alignment positions the atomic box in its outer line.
+                // Its own text participates in a separate baseline group.
+                run.vertical_align = style::VerticalAlign::Baseline;
             }
             return run;
         }
