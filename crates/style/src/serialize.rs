@@ -25,40 +25,8 @@ pub fn is_reserved_font_family_word(body: &str) -> bool {
     )
 }
 
-// Validate token starts before decoding escapes. An escaped digit may begin
-// an identifier, but a literal leading digit would start a number or dimension.
 fn family_identifiers(chars: &[char]) -> Option<String> {
-    let mut words = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i].is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        let mut word = String::new();
-        let start = i;
-        while i < chars.len() && !chars[i].is_ascii_whitespace() {
-            let c = chars[i];
-            if c == '\\' {
-                word.push(crate::selector::consume_escape(chars, &mut i)?);
-            } else {
-                let digit_allowed = i > start && !(i == start + 1 && chars[start] == '-');
-                if c.is_ascii()
-                    && !(c.is_ascii_alphabetic()
-                        || matches!(c, '-' | '_')
-                        || digit_allowed && c.is_ascii_digit())
-                {
-                    return None;
-                }
-                word.push(c);
-                i += 1;
-            }
-        }
-        if chars[start..i] == ['-'] {
-            return None;
-        }
-        words.push(word);
-    }
+    let words = css::family_words(chars)?;
     let name = words.join(" ");
     if matches!(
         name.to_ascii_lowercase().as_str(),
@@ -116,7 +84,7 @@ pub fn serialize_font_family(val: &str) -> Option<String> {
             // Decode escapes to the literal string value before re-escaping, so serialization is
             // idempotent (`'\"x'` -> body `"x` -> `"\"x"` -> body `"x`). Without this, raw
             // backslashes are re-escaped and accumulate on every re-serialization.
-            let body = unescape_css_string(&chars[1..k]);
+            let body = css::decode_family_string(&chars[1..k])?;
             let words: Vec<&str> = body.split(' ').collect();
             let all_ident = !words.is_empty() && words.iter().all(|w| is_css_ident(w));
             let round_trips = all_ident && words.join(" ") == body;
@@ -133,43 +101,6 @@ pub fn serialize_font_family(val: &str) -> Option<String> {
         }
     }
     Some(out.join(", "))
-}
-
-/// Decode CSS string escapes in `chars` to their literal characters: `\<hex>` (1-6 hex digits, with
-/// an optional single trailing whitespace) -> the code point; `\c` for any other char -> `c`. Used
-/// to recover the actual string value of a quoted `<family-name>` body before re-serializing it.
-fn unescape_css_string(chars: &[char]) -> String {
-    let mut out = String::with_capacity(chars.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '\\' && i + 1 < chars.len() {
-            let nx = chars[i + 1];
-            if nx.is_ascii_hexdigit() {
-                let mut hex = String::new();
-                i += 1;
-                while i < chars.len() && hex.len() < 6 && chars[i].is_ascii_hexdigit() {
-                    hex.push(chars[i]);
-                    i += 1;
-                }
-                if i < chars.len() && chars[i].is_whitespace() {
-                    i += 1; // consume one trailing whitespace
-                }
-                let cp = u32::from_str_radix(&hex, 16).unwrap_or(0);
-                out.push(if cp == 0 {
-                    '\u{FFFD}'
-                } else {
-                    char::from_u32(cp).unwrap_or('\u{FFFD}')
-                });
-                continue;
-            }
-            out.push(nx);
-            i += 2;
-            continue;
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
 }
 
 /// Split a string on top-level commas (not inside parens or quotes).

@@ -4443,6 +4443,37 @@ mod tests {
     }
 
     #[test]
+    fn absolute_menu_respects_static_parent_and_nested_min_width() {
+        for (sizing, width) in [("border-box", 180.), ("content-box", 200.)] {
+            let mut doc = dom::Document::new();
+            let nav = doc.append_element(doc.root(), "div");
+            let trigger = doc.append_element(nav, "div");
+            let form = doc.append_element(nav, "form");
+            let menu = doc.append_element(form, "div");
+            let item = doc.append_element(menu, "div");
+            set_attr(&mut doc, nav, "style", "position:relative;width:50px");
+            set_attr(&mut doc, trigger, "style", "height:80px");
+            set_attr(
+                &mut doc,
+                menu,
+                "style",
+                "position:absolute;right:0;display:block",
+            );
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("box-sizing:{sizing};min-width:180px;padding:10px"),
+            );
+            doc.append_child(item, dom::NodeData::Text("One".into()));
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 600., 800., &Stub, &HashMap::new(), None);
+            let rect = rect_of(&root, menu);
+            assert_eq!((rect.x, rect.y, rect.width), (50. - width, 80., width));
+        }
+    }
+
+    #[test]
     fn absolute_auto_width_reserves_one_sided_insets_before_wrapping() {
         for (side, x) in [("left", 180.), ("right", 0.)] {
             let mut doc = dom::Document::new();

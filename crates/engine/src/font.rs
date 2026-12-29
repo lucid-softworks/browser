@@ -254,6 +254,7 @@ fn fallback_fonts() -> &'static [Face] {
 }
 
 struct Face {
+    sfnt_len: usize,
     base: std::sync::Arc<fontdue::Font>,
     variable: Option<std::sync::Arc<OutlineFont>>,
     outline: Option<std::sync::Arc<OutlineFont>>,
@@ -263,8 +264,10 @@ impl Face {
     fn load(bytes: Vec<u8>) -> Option<Self> {
         let base =
             fontdue::Font::from_bytes(bytes.as_slice(), fontdue::FontSettings::default()).ok()?;
+        let sfnt_len = bytes.len();
         let outline = OutlineFont::new(bytes).map(std::sync::Arc::new);
         Some(Self {
+            sfnt_len,
             outline: outline.clone(),
             base: std::sync::Arc::new(base),
             variable: outline.filter(|font| font.has_weight_axis()),
@@ -786,26 +789,67 @@ impl WebFontCache {
     }
 
     pub(crate) fn decode(&mut self, bytes: Vec<u8>) -> Option<SystemFont> {
-        // Bound retained input and face count. Larger fonts still decode normally.
-        if bytes.len() > 512 * 1024 {
+        // Share the previous 8 × 512 KiB input allowance across subsets.
+        // Charge decoded data too, with a floor for per-face overhead. This
+        // bounds retention, never the size or number of fonts a page can use.
+        const BUDGET: usize = 4 * 1024 * 1024;
+        let cost = |len: usize, face: &SystemFont| (len + face.font.sfnt_len).max(32 * 1024);
+        if bytes.len() > BUDGET {
             return SystemFont::from_bytes(bytes);
         }
         if let Some((_, face, used)) = self.entries.iter_mut().find(|(body, _, _)| *body == bytes) {
             *used = true;
             return Some(face.clone());
         }
-        if self.entries.len() == 8 {
-            let Some(i) = self.entries.iter().position(|(_, _, used)| !used) else {
-                return SystemFont::from_bytes(bytes);
-            };
-            let face = SystemFont::from_bytes(bytes.clone())?;
-            self.entries[i] = (bytes, face.clone(), true);
-            return Some(face);
-        }
         let face = SystemFont::from_bytes(bytes.clone())?;
+        let mut remaining = BUDGET;
+        for (body, cached, used) in &self.entries {
+            if *used {
+                remaining -= cost(body.len(), cached);
+            }
+        }
+        let Some(mut spare) = remaining.checked_sub(cost(bytes.len(), &face)) else {
+            return Some(face);
+        };
+        self.entries.retain(|(body, cached, used)| {
+            if *used {
+                return true;
+            }
+            if let Some(left) = spare.checked_sub(cost(body.len(), cached)) {
+                spare = left;
+                true
+            } else {
+                false
+            }
+        });
         self.entries.push((bytes, face.clone(), true));
         Some(face)
     }
+}
+
+#[test]
+fn web_font_cache_accounts_for_decoded_data_and_reclaims_stale_faces() {
+    let bytes = include_bytes!("../../desktop/assets/Inter-Regular.ttf");
+    let mut cache = WebFontCache::default();
+    let mut last = None;
+    for i in 0..6 {
+        let mut body = bytes.to_vec();
+        body.push(i);
+        last = Some(cache.decode(body).unwrap());
+    }
+    // Five copies of the 402 KiB SFNT and their inputs fit. The sixth
+    // still decodes, but cannot evict a face used during this navigation.
+    assert_eq!(cache.entries.len(), 5);
+    let mut body = bytes.to_vec();
+    body.push(5);
+    cache.begin_navigation();
+    let next = cache.decode(body.clone()).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&last.unwrap().font, &next.font));
+    assert_eq!(cache.entries.len(), 5);
+    assert!(std::sync::Arc::ptr_eq(
+        &next.font,
+        &cache.decode(body).unwrap().font
+    ));
 }
 
 #[test]
