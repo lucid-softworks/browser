@@ -6236,6 +6236,35 @@ mod tests {
     }
 
     #[test]
+    fn inline_image_recomputes_auto_height_before_applying_max_height() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, parent, "style", "width:300px");
+        let img = doc.append_element(parent, "img");
+        set_attr(&mut doc, img, "width", "800");
+        set_attr(&mut doc, img, "height", "400");
+        set_attr(
+            &mut doc,
+            img,
+            "style",
+            "max-width:80%;height:auto;max-height:200px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(
+            &doc,
+            &styles,
+            800.,
+            600.,
+            &Stub,
+            &HashMap::from([(img, (800., 400.))]),
+            None,
+        );
+        let image = rect_of(&tree, img);
+        assert_eq!(image.width, 240.);
+        assert!((image.height - 120.).abs() < 0.001);
+    }
+
+    #[test]
     fn image_box_css_width_preserves_intrinsic_aspect_ratio() {
         // CSS width:200, no height, intrinsic 100x50 (2:1) → height 100.
         let mut doc = dom::Document::new();
@@ -8438,6 +8467,64 @@ mod tests {
     // ---- Floats ----
 
     /// Two `float:left` blocks pack side by side on the same row.
+    #[test]
+    fn zero_basis_text_wraps_after_a_full_width_flex_item() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            row,
+            "style",
+            "display:flex;flex-wrap:wrap;width:500px",
+        );
+        let icon = doc.append_element(row, "div");
+        set_attr(
+            &mut doc,
+            icon,
+            "style",
+            "flex:1;flex-basis:100%;height:80px",
+        );
+        let label = doc.append_element(row, "div");
+        set_attr(
+            &mut doc,
+            label,
+            "style",
+            "display:flex;flex-direction:column;flex:4",
+        );
+        let heading = doc.append_element(label, "h2");
+        let link = doc.append_element(heading, "a");
+        doc.append_child(link, dom::NodeData::Text("People".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 600., 800., &Stub, &HashMap::new(), None);
+        let first = rect_of(&tree, icon);
+        let second = rect_of(&tree, label);
+        assert_eq!(first.x, second.x);
+        assert_eq!(first.width, second.width);
+        assert!(second.y >= first.y + first.height);
+    }
+
+    #[test]
+    fn floated_columns_keep_percentage_gap_and_ignore_auto_margin() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, row, "style", "width:800px;overflow:hidden");
+        let a = doc.append_element(row, "div");
+        let b = doc.append_element(row, "div");
+        set_attr(&mut doc, a, "style", "float:left;width:47.5%;height:80px");
+        set_attr(
+            &mut doc,
+            b,
+            "style",
+            "float:left;width:47.5%;height:80px;margin:auto;margin-left:5%",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let first = rect_of(&tree, a);
+        let second = rect_of(&tree, b);
+        assert_eq!(first.y, second.y);
+        assert_eq!(second.x - first.x, 420.);
+    }
+
     #[test]
     fn two_left_floats_pack_side_by_side() {
         let mut doc = dom::Document::new();

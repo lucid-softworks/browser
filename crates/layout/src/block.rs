@@ -93,7 +93,9 @@ pub(crate) fn resolve_block_margins(
     let margin_auto = style_of(boxx, styles)
         .map(|cs| cs.margin_auto)
         .unwrap_or([false; 4]);
-    if distribute_space {
+    // A float's auto margins resolve to zero. Reserving the remaining
+    // width here would force the float onto its own line.
+    if distribute_space && float_of(boxx, styles) == style::Float::None {
         let free = containing_width
             - content_width
             - border.left

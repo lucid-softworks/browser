@@ -500,6 +500,7 @@ pub fn rasterize_svg(
         out_h,
         font,
         styles.or(embedded.as_ref()),
+        styles.is_none(),
     )
 }
 
@@ -510,6 +511,7 @@ pub(crate) fn rasterize_with_ids(
     out_h: u32,
     font: Option<&SystemFont>,
     styles: Option<&StyleMap>,
+    standalone: bool,
 ) -> DecodedImage {
     let doc = ids.doc;
     let out_w = out_w.clamp(1, MAX_DIM);
@@ -537,7 +539,19 @@ pub(crate) fn rasterize_with_ids(
     };
 
     // Map the root SVG viewport to device pixels.
-    let base = viewbox_affine(el, out_w as f32, out_h as f32);
+    let base = if standalone && attr(el, "viewbox").is_none() {
+        // Sampling a large image into a bounded bitmap must preserve the
+        // drawing's coordinate space, including percentage geometry.
+        let scale = |axis, extent: u32| {
+            attr(el, axis)
+                .and_then(parse_len)
+                .filter(|v| *v > 0.)
+                .map_or(1., |v| extent as f32 / v)
+        };
+        Affine::scale(scale("width", out_w), scale("height", out_h))
+    } else {
+        viewbox_affine(el, out_w as f32, out_h as f32)
+    };
 
     let root_state = apply_paint(
         el,
@@ -1590,13 +1604,36 @@ fn draw_text(
     if text.trim().is_empty() {
         return;
     }
-    let x = num_attr(el, "x", 0.0);
-    let y = num_attr(el, "y", 0.0);
-    let size = attr(el, "font-size")
-        .and_then(parse_len)
-        .unwrap_or(16.0)
-        .max(1.0)
-        * m.mean_scale();
+    // The first nested span starts at its parent's text position.
+    // A wrapping tspan often supplies the coordinates and the outer text
+    // element supplies the font size.
+    let (mut x, mut y, mut size) = (None, None, None);
+    let mut current = node;
+    let mut at_start = true;
+    while let NodeData::Element(span) = &doc.get(current).data {
+        if !matches!(span.tag.as_str(), "text" | "tspan") {
+            break;
+        }
+        if at_start {
+            x = x.or_else(|| attr(span, "x").and_then(parse_len));
+            y = y.or_else(|| attr(span, "y").and_then(parse_len));
+        }
+        size = size.or_else(|| {
+            prop(span, "font-size", &attr(span, "style").map(str::to_owned))
+                .as_deref()
+                .and_then(parse_len)
+        });
+        let Some(parent) = doc.get(current).parent else {
+            break;
+        };
+        at_start &= doc.get(parent).children.first() == Some(&current);
+        current = parent;
+    }
+    let (x, y) = (x.unwrap_or(0.), y.unwrap_or(0.));
+    let size = size.unwrap_or(16.).max(1.) * m.mean_scale();
+    if !size.is_finite() || size > MAX_DIM as f32 {
+        return;
+    }
     let (dx, dy) = m.apply(x, y);
     let col = match state.fill_color() {
         Some(c) => c,

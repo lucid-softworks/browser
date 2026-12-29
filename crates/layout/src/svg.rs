@@ -57,8 +57,17 @@ pub fn attr<'a>(el: &'a dom::ElementData, name: &str) -> Option<&'a str> {
 
 pub fn parse_len(s: &str) -> Option<f32> {
     let s = s.trim();
-    let s = s.strip_suffix("px").unwrap_or(s);
-    s.trim().parse::<f32>().ok()
+    if let Ok(value) = s.strip_suffix("px").unwrap_or(s).trim().parse::<f32>() {
+        return value.is_finite().then_some(value);
+    }
+    // Only absolute CSS units have a basis-independent SVG viewport size.
+    let (_, unit) = style::math::numeric(s)?;
+    match unit.to_ascii_lowercase().as_str() {
+        "px" | "cm" | "mm" | "q" | "in" | "pt" | "pc" => {
+            style::math::Metrics::default().length(&s.to_ascii_lowercase(), None)
+        }
+        _ => None,
+    }
 }
 
 /// A pair of definite lengths takes precedence. If either is missing or

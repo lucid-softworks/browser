@@ -1333,6 +1333,7 @@ impl Engine {
                 pixels(h),
                 self.font.as_ref(),
                 Some(&cache.styles),
+                false,
             );
             self.svg_bitmaps.insert(id, bmp);
         }
@@ -1430,7 +1431,7 @@ impl Engine {
             if self.bg_sources.contains_key(&bg.url) {
                 continue;
             }
-            if let Some(src) = load_bg_source(&bg.url, &base) {
+            if let Some(src) = load_bg_source(&bg.url, &base, self.font.as_ref()) {
                 self.bg_sources.insert(bg.url.clone(), src);
             }
         }

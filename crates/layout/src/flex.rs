@@ -418,7 +418,20 @@ pub(crate) fn layout_flex_with_height(
             && ccs.width.is_none()
             && ccs.width_pct.is_none()
         {
-            row_minimum(child, styles, measurer)
+            let minimum = row_minimum(child, styles, measurer);
+            if cs.flex_wrap != style::FlexWrap::NoWrap
+                && base_content == 0.
+                && !ccs.contain_width
+                && !ccs.overflow_scrollport
+            {
+                // A zero flex basis does not make ordinary text zero-width
+                // when collecting items into lines. Keep explicit min-width:0
+                // and scrollable items shrinkable.
+                let edges = p.left + p.right + b.left + b.right;
+                minimum.max(crate::table::cell_min_content_width(child, styles, measurer) - edges)
+            } else {
+                minimum
+            }
         } else {
             0.
         };
