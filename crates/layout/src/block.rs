@@ -719,6 +719,7 @@ fn layout_block_children_with_floats(
     let mut pending_margin = CollapsingMargin::default();
     let mut cursor_y = collapse_anchor;
     let mut sibling_y = cursor_y;
+    let mut preceding_inline = None;
     // Floats placed by this container (its own block formatting context). Empty for the common
     // float-free page, in which case every helper below is a cheap no-op and the flow is unchanged.
     let mut floats = FloatCtx::new(content.x, content.x + content.width);
@@ -747,6 +748,9 @@ fn layout_block_children_with_floats(
                 child,
                 content,
                 start_y,
+                preceding_inline
+                    .take()
+                    .filter(|_| clear == style::Clear::None),
                 float,
                 &mut floats,
                 ctx,
@@ -894,6 +898,28 @@ fn layout_block_children_with_floats(
             cursor_y = collapse_anchor;
         }
         sibling_y = cursor_y + collapsed_bottom(child);
+        // A trailing right float can occupy the rest of an existing
+        // inline line, provided it does not cover any in-flow content.
+        preceding_inline = if matches!(child.content, BoxContent::Anonymous) {
+            child.children.last().map(|last| {
+                let rect = last.dimensions.margin_box();
+                let right = child
+                    .children
+                    .iter()
+                    .rev()
+                    .map(|item| item.dimensions.margin_box())
+                    .take_while(|item| item.y + item.height > rect.y)
+                    .fold(rect.x + rect.width, |end, item| {
+                        end.max(item.x + item.width)
+                    });
+                (rect.y, right)
+            })
+        } else if child_is_inline_level(child, styles) {
+            let rect = child.dimensions.margin_box();
+            Some((rect.y, rect.x + rect.width))
+        } else {
+            None
+        };
     }
     // at_start stays true across a chain of empty, adjoining blocks. Record
     // that result for the parent instead of walking the subtree again.
@@ -1161,8 +1187,8 @@ fn child_is_inline_level(
     )
 }
 
-/// Lay out and place one floated child within `content` (the container's content rect), no higher
-/// than `start_y`. Sizes the float (explicit/percentage `width`, else shrink-to-fit), lays out its
+/// Lay out and place one floated child within `content`, using spare inline space when possible.
+/// Sizes the float (explicit/percentage `width`, else shrink-to-fit), lays out its
 /// subtree, then positions its margin box via the [`FloatCtx`] (packing beside earlier floats and
 /// wrapping down when a row is full).
 #[allow(clippy::too_many_arguments)]
@@ -1170,6 +1196,7 @@ fn layout_float_child(
     child: &mut LayoutBox,
     content: Rect,
     start_y: f32,
+    preceding_inline: Option<(f32, f32)>,
     side: style::Float,
     floats: &mut FloatCtx,
     ctx: Ctx,
@@ -1210,10 +1237,61 @@ fn layout_float_child(
     grow_stack(|| layout_block(child, size_rc, ctx, styles, measurer));
     let mb = child.dimensions.margin_box();
     // Place the margin box and slide the whole subtree from its tentative origin to the slot.
-    let (fx, fy) = floats.place(mb.width, mb.height, start_y, side);
+    let slot_y = match preceding_inline {
+        Some((top, end))
+            if side == style::Float::Right
+                && top <= start_y
+                && end + mb.width <= floats.band(top, mb.height).1 =>
+        {
+            top
+        }
+        _ => start_y,
+    };
+    let (fx, fy) = floats.place(mb.width, mb.height, slot_y, side);
     // Move from the tentative flow origin. The margin box already
     // includes relative offsets, which must survive float placement.
-    shift_subtree(child, fx - size_rc.x, fy - size_rc.y);
+    shift_float(child, fx - size_rc.x, fy - size_rc.y, false, styles);
+}
+
+/// Moving a static float does not move the containing block of a popup
+/// anchored outside it. Auto insets still follow the static position.
+fn shift_float(
+    boxx: &mut LayoutBox,
+    mut dx: f32,
+    mut dy: f32,
+    inside_positioned: bool,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) {
+    let position = position_of(boxx, styles);
+    if position == style::Position::Fixed
+        || (position == style::Position::Absolute && !inside_positioned)
+    {
+        if let Some(cs) = style_of(boxx, styles) {
+            if cs.left.is_some()
+                || cs.right.is_some()
+                || cs.left_spec.resolve_px(0.).is_some()
+                || cs.right_spec.resolve_px(0.).is_some()
+            {
+                dx = 0.;
+            }
+            if cs.top.is_some()
+                || cs.bottom.is_some()
+                || cs.top_spec.resolve_px(0.).is_some()
+                || cs.bottom_spec.resolve_px(0.).is_some()
+            {
+                dy = 0.;
+            }
+        }
+    }
+    if dx == 0. && dy == 0. {
+        return;
+    }
+    boxx.dimensions.content.x += dx;
+    boxx.dimensions.content.y += dy;
+    let positioned = inside_positioned || position != style::Position::Static;
+    for child in &mut boxx.children {
+        shift_float(child, dx, dy, positioned, styles);
+    }
 }
 
 /// Resolve percentage dimensions for nested SVG, video poster and iframe viewports.

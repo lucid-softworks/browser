@@ -83,9 +83,9 @@ pub(super) fn canonical_redirect(url: &str, next: &str) -> bool {
         && next == format!("https://www.{host}/")
 }
 
-// A browser may also reuse explicitly fresh anonymous static assets
+// A browser may also reuse explicitly fresh anonymous responses
 // without "public". Leave private, no-cache and no-store to the network.
-fn explicit_lifetime(resp: &ureq::Response, asset: bool) -> Option<u64> {
+fn explicit_lifetime(resp: &ureq::Response, anonymous_variant: bool) -> Option<u64> {
     let mut public = false;
     let mut lifetime = None;
     for directive in resp.all("Cache-Control").iter().flat_map(|v| v.split(',')) {
@@ -104,7 +104,7 @@ fn explicit_lifetime(resp: &ureq::Response, asset: bool) -> Option<u64> {
             lifetime = Some(value.parse().ok()?);
         }
     }
-    if public || asset {
+    if public || anonymous_variant {
         lifetime
     } else {
         None
@@ -114,9 +114,9 @@ fn explicit_lifetime(resp: &ureq::Response, asset: bool) -> Option<u64> {
 // Without an explicit policy only reuse files unchanged for at least a day
 // or a permanent canonical redirect. Never retain an entry for over a minute.
 pub(super) fn expiry(resp: &ureq::Response) -> Option<Instant> {
-    // Only extend eligibility for direct, explicitly cacheable asset
+    // Only extend eligibility for direct, explicitly cacheable
     // responses. A valid max-age takes precedence over Expires.
-    let asset = resp.status() == 200
+    let anonymous_variant = resp.status() == 200
         && resp.has("Cache-Control")
         && resp.header("Content-Type").is_some_and(|value| {
             let mime = value
@@ -125,7 +125,17 @@ pub(super) fn expiry(resp: &ureq::Response) -> Option<Instant> {
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
-            mime == "text/css" || mime.starts_with("image/") || mime.starts_with("font/")
+            // For HTML require an explicit Cookie variant. Lookup checks
+            // both script and HTTP cookies before serving the anonymous one.
+            mime == "text/css"
+                || mime.starts_with("image/")
+                || mime.starts_with("font/")
+                || (mime == "text/html"
+                    && resp
+                        .all("Vary")
+                        .iter()
+                        .flat_map(|v| v.split(','))
+                        .any(|v| v.trim().eq_ignore_ascii_case("cookie")))
         });
     if [
         "Set-Cookie",
@@ -136,10 +146,10 @@ pub(super) fn expiry(resp: &ureq::Response) -> Option<Instant> {
     ]
     .iter()
     .any(|h| resp.has(h))
-        || (!asset && resp.has("Expires"))
+        || (!anonymous_variant && resp.has("Expires"))
         || resp.all("Vary").iter().flat_map(|v| v.split(',')).any(|v| {
             !(v.trim().eq_ignore_ascii_case("accept-encoding")
-                || asset && v.trim().eq_ignore_ascii_case("cookie"))
+                || anonymous_variant && v.trim().eq_ignore_ascii_case("cookie"))
         })
     {
         return None;
@@ -149,7 +159,7 @@ pub(super) fn expiry(resp: &ureq::Response) -> Option<Instant> {
         .saturating_sub(date)
         .max(resp.header("Age").unwrap_or("0").parse().ok()?);
     let ttl = match resp.status() {
-        200 if resp.has("Cache-Control") => explicit_lifetime(resp, asset)?,
+        200 if resp.has("Cache-Control") => explicit_lifetime(resp, anonymous_variant)?,
         _ if resp.has("Cache-Control") => return None,
         301 | 308 => 60,
         200 if date.saturating_sub(parse_cookie_date(resp.header("Last-Modified")?)?) >= 86400 => {
@@ -214,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn explicitly_fresh_assets_can_vary_on_anonymous_cookies() {
+    fn explicitly_fresh_responses_can_vary_on_anonymous_cookies() {
         let eligible = |mime: &str, policy: &str, vary: &str| {
             let response: ureq::Response = format!(
                 "HTTP/1.1 200 OK\r\nDate: Wed, 22 May 2097 15:24:50 GMT\r\n\
@@ -228,7 +238,11 @@ mod tests {
         let vary = "Accept-Encoding,cookie";
         assert!(eligible("text/css; charset=utf-8", "max-age=60", vary));
         assert!(eligible("image/svg+xml", "max-age=60", "Cookie"));
-        assert!(!eligible("text/html", "max-age=60", vary));
+        assert!(eligible("text/html; charset=utf-8", "max-age=60", vary));
+        assert!(!eligible("text/html", "max-age=60", "Accept-Encoding"));
+        assert!(!eligible("text/html", "max-age=60", "Cookie, Origin"));
+        assert!(!eligible("text/html", "max-age=60, private", vary));
+        assert!(!eligible("text/html", "max-age=10", vary));
         assert!(!eligible("text/css", "max-age=60", "Cookie, Origin"));
         assert!(!eligible("text/css", "max-age=60", "*"));
         for policy in ["max-age=10", "max-age=60, private", "no-store", "no-cache"] {
