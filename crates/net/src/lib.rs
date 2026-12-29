@@ -1258,6 +1258,18 @@ enum RequestKind<'a> {
     Navigation(Option<std::time::Instant>),
 }
 
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+// Subresource retries share the original request deadline. A navigation
+// has its own caller-supplied deadline and a media stream can outlive it.
+fn request_deadline(kind: RequestKind, start: std::time::Instant) -> Option<std::time::Instant> {
+    match kind {
+        RequestKind::Resource | RequestKind::Bounded(_) => Some(start + REQUEST_TIMEOUT),
+        RequestKind::Navigation(end) => end,
+        RequestKind::Media(_) => None,
+    }
+}
+
 // A subresource with an unresolved host should not hold the whole page
 // open for another backoff interval. Keep the retry for user navigations.
 fn retry_transport(kind: RequestKind, error: ureq::ErrorKind, has_body: bool) -> bool {
@@ -1576,15 +1588,13 @@ fn request_streaming_inner(
     // Retry policy is asymmetric, because retry cost differs hugely by failure type:
     //   * Retry rate limits (429) and server failures (5xx) with backoff. A 403
     //     denies access, so surface it without repeating the same request.
-    //   * A TRANSPORT error that is a stall hits the full read timeout first; retrying it 4×
-    //     would block a single dead sub-resource (image/script) for ~a minute and freeze the
-    //     page load. So transport errors get ONE quick retry (catches a transient reset) and a
-    //     modest timeout, never the multiply-the-timeout loop.
-    let remaining = || match kind {
-        RequestKind::Navigation(Some(end)) => {
+    //   * Retry a transient transport failure once, only if there is
+    //     still time for a new attempt after backoff.
+    let deadline = request_deadline(kind, std::time::Instant::now());
+    let remaining = || {
+        deadline.map_or(std::time::Duration::MAX, |end| {
             end.saturating_duration_since(std::time::Instant::now())
-        }
-        _ => std::time::Duration::MAX,
+        })
     };
     // Navigation is a plain GET. Follow each hop here so the shared jar sees
     // intermediate Set-Cookie fields and selects cookies for the new URL.
@@ -1599,12 +1609,17 @@ fn request_streaming_inner(
     let mut attempt = 0;
     let resp = loop {
         let url = destination.as_str();
-        let timeout = remaining().min(std::time::Duration::from_secs(8));
+        let timeout = remaining().min(REQUEST_TIMEOUT);
         if timeout.is_zero() {
             return Err(RequestFailure {
                 status: 0,
                 category: "timeout",
-                message: "navigation deadline exceeded".into(),
+                message: if navigation {
+                    "navigation deadline exceeded"
+                } else {
+                    "resource deadline exceeded"
+                }
+                .into(),
             });
         }
         let ag = if opts.follow_redirects && !navigation && conditional.is_none() {
@@ -1735,7 +1750,11 @@ fn request_streaming_inner(
                 if opts.allow_error_status || error_document {
                     break resp;
                 }
-                if !(navigation && has_body) && (code == 429 || code >= 500) && attempt < 3 {
+                if !(navigation && has_body)
+                    && (code == 429 || code >= 500)
+                    && attempt < 3
+                    && remaining() > backoff(attempt + 1)
+                {
                     attempt += 1;
                     std::thread::sleep(backoff(attempt).min(remaining()));
                     continue;
@@ -1749,7 +1768,10 @@ fn request_streaming_inner(
             // Transport/connection error (reset, timeout, DNS): a single quick retry only, so a
             // stalled resource can't multiply an 8s timeout into a minute-long page-load freeze.
             Err(e) => {
-                if attempt == 0 && retry_transport(kind, e.kind(), has_body) {
+                if attempt == 0
+                    && retry_transport(kind, e.kind(), has_body)
+                    && remaining() > backoff(1)
+                {
                     attempt += 1;
                     std::thread::sleep(backoff(attempt).min(remaining()));
                     continue;
@@ -2682,6 +2704,32 @@ mod tests {
             transport_category(ureq::ErrorKind::ConnectionFailed, Some(&plain)),
             "connection"
         );
+    }
+
+    #[test]
+    fn subresource_retries_share_the_original_timeout() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        for kind in [RequestKind::Resource, RequestKind::Bounded(64)] {
+            let end = request_deadline(kind, start).unwrap();
+            let after_reset = start + Duration::from_millis(250);
+            assert_eq!(
+                end.saturating_duration_since(after_reset),
+                REQUEST_TIMEOUT - Duration::from_millis(250)
+            );
+            assert_eq!(
+                end.saturating_duration_since(start + REQUEST_TIMEOUT),
+                Duration::ZERO
+            );
+        }
+        let navigation = start + Duration::from_secs(30);
+        assert_eq!(
+            request_deadline(RequestKind::Navigation(Some(navigation)), start),
+            Some(navigation)
+        );
+        assert_eq!(request_deadline(RequestKind::Navigation(None), start), None);
+        let reader = OnceLock::new();
+        assert_eq!(request_deadline(RequestKind::Media(&reader), start), None);
     }
 
     #[test]
