@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 33 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 967 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 34 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 966 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -131,7 +131,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 62 | [mariadb.org](https://mariadb.org) | ✅ 100% passing | 🟠 444.5 / 146.3 | 🟢 87.1 / 140.0 | [72a3b249](https://github.com/lucid-softworks/browser/commit/72a3b2496a4aac5cd0277da4cb1d0eadd7647547) · Verified consent rejection, theme switching, “replication” search, 600 px tabs, Documentation, Get Involved, Back and Download. Both debug and release populated the package selector. Verified Linux to Windows selection through the desktop engine API. Untitled won [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1599) and 5/5 first renders against Chromium 146. |
 | 63 | [redis.io](https://redis.io) | 🟡 Partial | 🟠 493.6 / 154.5 | 🟢 137.8 / 156.0 | [ec54d47a](https://github.com/lucid-softworks/browser/commit/ec54d47a3b4aaa0a6006e84b98eac037ea57e461) · Four 30-tick release runs completed without the prior 20 s timeout. Feature tabs and the 600 px menu responded. Deploy did not visibly expand, desktop labels wrap and some ticks still exceed 1 s. [#930](https://github.com/lucid-softworks/browser/issues/930) · Untitled won 1/5 repeat loads and 4/5 first renders against Chromium 146. |
 | 64 | [nginx.org](https://nginx.org) | ✅ 100% passing | 🟢 7.9 / 12.4 | 🟢 6.0 / 24.0 | [1e99307d](https://github.com/lucid-softworks/browser/commit/1e99307da73f9ae684337d14a9f62ab5d1cfd3e8) · Verified News, Documentation, Beginner’s Guide, Russian, Back and opening and closing the 600 px menu. Download now receives clicks above article text. Untitled won 5/5 repeat loads and 5/5 first renders against Chromium 146. |
-| 65 | [haproxy.org](https://haproxy.org) | 🟡 Partial |  |  | The collapsed sidebar blocks navigation. [#926](https://github.com/lucid-softworks/browser/issues/926) **Sweep** · Both reached the same URL via “English”. Back restored the original URL in Browser. |
+| 65 | [haproxy.org](https://haproxy.org) | ✅ 100% passing | 🟢 88.4 / 113.5 | 🟢 29.2 / 56.0 | [ba82effc](https://github.com/lucid-softworks/browser/commit/ba82effc9184b47f1dfbf60ae2f999a57f97c2dd) · Both desktop sidebars measured 194 px. Verified Recent News, Back, Performance, Download sources / doc and showing and hiding unmaintained releases. The version table centers within its column and wraps more at 600 px. Untitled won 5/5 repeat loads and 5/5 first renders against Chromium 146. |
 | 66 | [curl.se](https://curl.se) | 🟡 Partial |  |  | The logo reserves too much vertical space. [#927](https://github.com/lucid-softworks/browser/issues/927) **Sweep** · Links 80 / 80. The Chromium interaction check failed. |
 | 67 | [openssl.org](https://openssl.org) | 🟡 Partial |  |  | FAQ opened. The mission statement overflows. [#928](https://github.com/lucid-softworks/browser/issues/928) [#929](https://github.com/lucid-softworks/browser/issues/929) **Sweep** · The document title retained leading whitespace. [#1039](https://github.com/lucid-softworks/browser/issues/1039) |
 | 68 | [openssh.com](https://openssh.com) | 🟡 Partial |  |  | Manuals opened. **Sweep** · Both reached the same URL via “Features”. Back restored the original URL in Browser. |
