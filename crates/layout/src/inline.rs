@@ -637,9 +637,12 @@ fn align_inline_blocks(
             && !b.style.is_single_line_input
     };
     if line.len() < 2
-        || !line
-            .iter()
-            .any(|b| inline_block(b) && !b.children.is_empty())
+        || !line.iter().any(|b| {
+            (inline_block(b) && !b.children.is_empty())
+                || (matches!(b.content, BoxContent::Image(_))
+                    && display_of(b, styles) == style::Display::InlineBlock
+                    && b.style.vertical_align == style::VerticalAlign::Baseline)
+        })
     {
         return height;
     }

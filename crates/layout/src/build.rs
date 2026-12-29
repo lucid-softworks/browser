@@ -1350,7 +1350,10 @@ pub(crate) fn build_box(
                 && node.parent.and_then(|p| styles.get(&p)).is_some_and(|s| {
                     matches!(
                         s.display,
-                        style::Display::Block | style::Display::Inline | style::Display::TableCell
+                        style::Display::Block
+                            | style::Display::Inline
+                            | style::Display::TableCell
+                            | style::Display::TableRow
                     )
                 })
             {

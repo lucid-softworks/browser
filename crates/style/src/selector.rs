@@ -2626,9 +2626,9 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
     let (tr, tg, tb) = ua_default_text_color();
     let text = format!("#{tr:02x}{tg:02x}{tb:02x}");
     let sheet =
-        // Body inherits the root color unless the page supplies its own.
+        // Body inherits the root color and font size unless the page supplies its own.
         "html { color: {TEXT}; font-size: medium }
-         body { font-size: medium; margin: 8px }
+         body { margin: 8px }
          script, style, title { display: none }
          address, article, aside, blockquote, center, div, figure, figcaption, footer, form,
          h1, h2, h3, h4, h5, h6, header, hgroup, hr, legend, listing, main, nav, p, plaintext,
