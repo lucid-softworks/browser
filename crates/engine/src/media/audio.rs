@@ -14,51 +14,139 @@ use symphonia::{
     },
 };
 
-// Reuse the existing bounded playback window and output device. Never hold
-// the shared document lock during network I/O or packet parsing.
-pub(super) fn load_progressive(shared: &std::sync::Mutex<Stream>, url: &str) {
-    {
-        let s = shared.lock().unwrap();
-        if s.progressive_audio.is_none() || s.failed || !s.audio_samples.is_empty() {
+// Read and demux off the playback thread. A full channel suspends the
+// producer, so a paused player holds a bounded window even on a fast link.
+const QUEUED: usize = 64;
+const WINDOW: usize = 192;
+enum Message {
+    Duration(f64),
+    Packet(Sample),
+    End,
+}
+
+pub(super) struct Feed {
+    url: std::sync::Arc<str>,
+    rx: std::sync::mpsc::Receiver<Message>,
+}
+
+impl Feed {
+    pub fn new(url: std::sync::Arc<str>) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(QUEUED);
+        let source = url.clone();
+        // Dropping the receiver on navigation, replacement or rewind ends
+        // the sender at its next packet, including a blocked send.
+        let _ = std::thread::Builder::new()
+            .name("mp3-reader".into())
+            .spawn(move || {
+                let reader: Option<Box<dyn std::io::Read + Send + Sync>> =
+                    if source.starts_with("data:") {
+                        super::media_bytes(&source)
+                            .map(|bytes| Box::new(std::io::Cursor::new(bytes)) as _)
+                    } else {
+                        net::open_media(&source)
+                    };
+                if let Some(reader) = reader {
+                    pump(reader, |msg| tx.send(msg).ok());
+                }
+            });
+        Self { url, rx }
+    }
+
+    pub fn poll(&mut self, s: &mut Stream) {
+        use std::sync::mpsc::TryRecvError;
+        if s.failed {
             return;
         }
-    }
-    let packets = std::panic::catch_unwind(|| mp3_packets(super::media_bytes(url)?))
-        .ok()
-        .flatten();
-    let mut s = shared.lock().unwrap();
-    if let Some(samples) = packets {
-        s.audio_samples = samples;
-        s.rebuild_ranges();
-        s.ended = true;
-    } else {
-        s.failed = true;
+        if s.audio_samples
+            .front()
+            .is_some_and(|first| s.position < first.pts)
+        {
+            // Restart a sequential source if a seek or loop needs evicted data.
+            *self = Self::new(self.url.clone());
+            s.audio_samples.clear();
+            s.ended = false;
+            s.rebuild_ranges();
+        }
+        let previous = s.audio_samples.len();
+        while s.audio_samples.len() > 1 && s.audio_samples[1].pts <= s.position {
+            s.audio_samples.pop_front();
+        }
+        let mut changed = previous != s.audio_samples.len();
+        if !s.ended {
+            for _ in s.audio_samples.len()..WINDOW {
+                match self.rx.try_recv() {
+                    Ok(Message::Duration(duration)) => s.progressive_duration = Some(duration),
+                    Ok(Message::Packet(sample)) => {
+                        // Skip over packets before a forward seek without
+                        // dropping the last timestamp at the end of the file.
+                        if sample.pts <= s.position {
+                            s.audio_samples.clear();
+                        }
+                        s.audio_samples.push_back(sample);
+                        changed = true;
+                    }
+                    Ok(Message::End) => {
+                        s.ended = true;
+                        if let Some(last) = s.audio_samples.back() {
+                            let end = last.pts + last.duration;
+                            s.progressive_duration = Some(end);
+                            s.position = s.position.min(end);
+                        }
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        s.failed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if changed {
+            s.rebuild_ranges();
+        }
     }
 }
 
-fn mp3_packets(bytes: Vec<u8>) -> Option<std::collections::VecDeque<Sample>> {
-    let source = MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes)), Default::default());
+fn pump(
+    reader: impl std::io::Read + Send + Sync + 'static,
+    mut send: impl FnMut(Message) -> Option<()>,
+) -> Option<()> {
+    use symphonia::core::{errors::Error, io::ReadOnlySource};
+    let source = MediaSourceStream::new(Box::new(ReadOnlySource::new(reader)), Default::default());
     let mut reader = MpaReader::try_new(source, &Default::default()).ok()?;
     let params = &reader.default_track()?.codec_params;
     if params.codec != CODEC_TYPE_MP3 {
         return None;
     }
     let rate = f64::from(params.sample_rate?);
-    let mut samples = std::collections::VecDeque::new();
+    if let Some(frames) = params.n_frames {
+        send(Message::Duration(frames as f64 / rate))?;
+    }
     let config = std::sync::Arc::<[u8]>::default();
-    while let Ok(packet) = reader.next_packet() {
-        if samples.len() >= 65536 || packet.dur() == 0 {
+    let mut started = false;
+    loop {
+        let packet = match reader.next_packet() {
+            Ok(packet) => packet,
+            Err(Error::IoError(err))
+                if started && err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                return send(Message::End)
+            }
+            Err(_) => return None,
+        };
+        if packet.dur() == 0 {
             return None;
         }
-        samples.push_back(Sample {
+        send(Message::Packet(Sample {
             config: config.clone(),
             data: packet.buf().into(),
             pts: packet.ts() as f64 / rate,
             duration: packet.dur() as f64 / rate,
             sync: true,
-        });
+        }))?;
+        started = true;
     }
-    (!samples.is_empty()).then_some(samples)
 }
 
 /// One output per playing element. Dropping it stops queued sound.
@@ -271,9 +359,16 @@ fn silent_mp3_uses_the_audio_clock_and_output() {
     frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0]);
     let mut stream = Stream {
         progressive_audio: Some("silent.mp3".into()),
-        audio_samples: mp3_packets(frame.repeat(8)).unwrap(),
+
         ..Stream::default()
     };
+    pump(std::io::Cursor::new(frame.repeat(8)), |msg| {
+        if let Message::Packet(sample) = msg {
+            stream.audio_samples.push_back(sample);
+        }
+        Some(())
+    })
+    .unwrap();
     stream.rebuild_ranges();
     let mut audio = Audio::new(Some(|| Some(Box::new(Sink))));
     audio
@@ -283,5 +378,90 @@ fn silent_mp3_uses_the_audio_clock_and_output() {
     assert!(WRITTEN.load(Ordering::Relaxed) > 3000);
     audio.pause();
     assert!(!audio.active());
-    assert!(mp3_packets(vec![0; 100]).is_none());
+    assert!(pump(std::io::Cursor::new(vec![0; 100]), |_| Some(())).is_none());
+}
+
+#[test]
+fn streams_past_both_old_limits_before_the_server_finishes() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        sync::{mpsc, Arc, Mutex},
+        time::{Duration, Instant},
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url: Arc<str> = format!("http://{}/long.mp3", listener.local_addr().unwrap()).into();
+    let (resume, wait) = mpsc::channel();
+    const PACKETS: usize = 66_000;
+    let server = std::thread::spawn(move || {
+        let mut frame = [0u8; 417];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0]);
+        let batch = frame.repeat(100);
+        // A rewind after eviction must reopen a non-seekable stream.
+        for request in 0..2 {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", PACKETS * frame.len()).unwrap();
+            socket.write_all(&batch).unwrap();
+            if request == 1 {
+                break;
+            }
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            for _ in 1..PACKETS / 100 {
+                socket.write_all(&batch).unwrap();
+            }
+        }
+    });
+    let stream = Arc::new(Mutex::new(Stream {
+        progressive_audio: Some(url.clone()),
+        ..Stream::default()
+    }));
+    let mut live = super::Live::new(stream.clone(), None);
+    live.feed = Some(Feed::new(url));
+    let mut frames = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut sent = false;
+    loop {
+        live.advance(0.02, &mut frames);
+        let mut s = stream.lock().unwrap();
+        assert!(!s.failed);
+        assert!(Instant::now() < deadline, "stalled at {}", s.position);
+        assert!(s.audio_samples.len() <= WINDOW);
+        if !sent && s.position > 0. {
+            assert!(!s.ended);
+            assert!(live.audio.until.is_some());
+            resume.send(()).unwrap();
+            sent = true;
+        }
+        if s.ended {
+            assert!(s.audio_samples.front().unwrap().pts > 0.);
+            let duration = PACKETS as f64 * 1152. / 44100.;
+            assert!((s.progressive_duration.unwrap() - duration).abs() < 0.001);
+            s.position = 0.;
+            s.generation += 1;
+            break;
+        }
+        // Advance through the available data without waiting for wall time.
+        if let Some(last) = s.audio_samples.back() {
+            s.position = last.pts;
+        }
+        drop(s);
+        std::thread::yield_now();
+    }
+    loop {
+        live.advance(0.01, &mut frames);
+        let s = stream.lock().unwrap();
+        assert!(!s.failed && Instant::now() < deadline);
+        if s.position > 0. {
+            assert_eq!(s.audio_samples.front().unwrap().pts, 0.);
+            break;
+        }
+        drop(s);
+        std::thread::yield_now();
+    }
+    server.join().unwrap();
 }

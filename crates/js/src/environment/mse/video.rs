@@ -109,7 +109,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                     if let Some(s) = &shared {
                         let s = s.lock().unwrap();
                         if s.progressive_audio.is_some() {
-                            return Ok(Num(s.ranges.last().map_or(f64::NAN, |r| r.1)));
+                            return Ok(Num(s.progressive_duration.unwrap_or(f64::NAN)));
                         }
                     }
                     let record = get(ctx, &video)?;

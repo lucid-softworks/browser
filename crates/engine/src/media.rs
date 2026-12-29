@@ -199,8 +199,11 @@ impl Players {
             } else if playing {
                 // Remember failures until src changes, including across unrelated reflows.
                 let live = stream.map(|s| {
-                    audio::load_progressive(s, &url);
-                    Box::new(Live::new(s.clone(), open))
+                    let mut live = Box::new(Live::new(s.clone(), open));
+                    if s.lock().unwrap().progressive_audio.is_some() {
+                        live.feed = Some(audio::Feed::new(url.clone()));
+                    }
+                    live
                 });
                 let frames = if live.is_some() {
                     Vec::new()
