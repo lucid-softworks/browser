@@ -330,6 +330,8 @@ pub struct LayoutBox {
     pub(crate) split_inline_parent: Option<dom::NodeId>,
     /// Block layout found no in-flow content separating the vertical margins.
     pub(crate) children_collapse_through: bool,
+    /// Widest option label plus the dropdown indicator, in CSS pixels.
+    pub(crate) select_width: Option<f32>,
     /// Preferred character count and whether the input reserves search decoration space.
     pub(crate) input_size: Option<(u16, bool)>,
     /// Textarea columns and rows. Only the control itself has these, never its value or caret.
@@ -410,6 +412,7 @@ impl LayoutBox {
             sticky_travel: 0.,
             split_inline_parent: None,
             children_collapse_through: false,
+            select_width: None,
             input_size: None,
             textarea_grid: None,
             used_insets: None,

@@ -346,6 +346,15 @@ fn mutation_error(ctx: &mut Ctx, parent: NodeId, name: &str) -> Value {
         .unwrap_or_else(|| ctx.global_this());
     exception_in(ctx, &view, name)
 }
+pub(crate) fn insert_before(
+    ctx: &mut Ctx,
+    parent: NodeId,
+    child: Value,
+    reference: Value,
+) -> Js<()> {
+    modify(ctx, parent, "insertBefore", &[child, reference]).map(|_| ())
+}
+
 fn modify(ctx: &mut Ctx, p: NodeId, op: &str, args: &[Value]) -> Js {
     let child = arg(args, 0);
     let Some(n) = local(ctx, child)? else {

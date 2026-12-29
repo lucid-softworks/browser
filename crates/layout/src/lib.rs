@@ -6958,6 +6958,61 @@ mod tests {
     }
 
     #[test]
+    fn wrapping_inline_flex_fits_the_available_line_and_wraps_nested_links() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, parent, "style", "width:150px");
+        let row = doc.append_element(parent, "div");
+        let inner = doc.append_element(row, "p");
+        for node in [row, inner] {
+            set_attr(
+                &mut doc,
+                node,
+                "style",
+                "display:inline-flex;flex-wrap:wrap;margin:0",
+            );
+        }
+        let links = ["A", "B", "C", "D"].map(|text| {
+            let link = doc.append_element(inner, "a");
+            set_attr(&mut doc, link, "style", "min-width:50px;margin:0 5px");
+            doc.append_child(link, dom::NodeData::Text(text.into()));
+            link
+        });
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, row).width, 150.);
+        assert!(rect_of(&tree, links[3]).y > rect_of(&tree, links[0]).y);
+    }
+
+    #[test]
+    fn select_intrinsic_width_is_stable_across_selection_changes() {
+        let (mut doc, select, _) = build_select(&[(None, "A", true)], None);
+        let group = doc.append_element(select, "optgroup");
+        let option = doc.append_element(group, "option");
+        set_attr(&mut doc, option, "label", "A much wider option");
+        let width = |doc: &dom::Document| {
+            let styles = style::cascade(doc, &[]);
+            let root = layout_document(doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            find_box(&root, &|b| b.node == Some(select))
+                .unwrap()
+                .dimensions
+                .content
+                .width
+        };
+        let initial = width(&doc);
+        assert!(initial > 100., "{initial}");
+        doc.choose_option(select, Some(option));
+        assert_eq!(width(&doc), initial);
+        set_attr(
+            &mut doc,
+            select,
+            "style",
+            "width:60px;box-sizing:content-box",
+        );
+        assert_eq!(width(&doc), 60.);
+    }
+
+    #[test]
     fn select_renders_selected_option_as_dropdown() {
         // Three options, the 2nd is `selected`.
         let (doc, select, body) = build_select(
