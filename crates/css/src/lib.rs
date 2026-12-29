@@ -875,6 +875,16 @@ fn parse_rule_body(
     flush_decls!();
 }
 
+/// Extract the two color alternatives, preserving commas in functions.
+pub fn light_dark_arguments(value: &str) -> Option<[String; 2]> {
+    let args = value
+        .trim()
+        .strip_prefix("light-dark(")?
+        .strip_suffix(')')?;
+    let pair: [String; 2] = split_top_level_commas(args).try_into().ok()?;
+    pair.iter().all(|v| !v.trim().is_empty()).then_some(pair)
+}
+
 /// Evaluate vendor declaration tests without assuming support for arbitrary
 /// prefixed properties. Leave other conditions to the existing permissive
 /// fallback. A known false conjunct still rules out the entire condition.
@@ -897,6 +907,12 @@ fn supports_condition(prelude: &str) -> bool {
             let colon = rest.iter().position(|c| *c == ':')?;
             let name: String = rest[..colon].iter().collect();
             let name = name.trim();
+            if matches!(name, "color" | "background" | "background-color") {
+                let value = rest[colon + 1..].iter().collect::<String>();
+                if value.trim().starts_with("light-dark(") {
+                    return Some(light_dark_arguments(&value).is_some());
+                }
+            }
             if !name.starts_with('-') || name.starts_with("--") {
                 return None;
             }
