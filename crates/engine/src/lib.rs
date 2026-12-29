@@ -2531,6 +2531,33 @@ mod tests {
     }
 
     #[test]
+    fn fragment_change_scrolls_to_the_newly_visible_target() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0;height:1200px"><div style="height:350px"></div>
+            <div id="new panel" style="display:none">Panel</div>"#,
+            "fragment-scroll.html",
+            300,
+            200,
+        );
+        e.console_eval("document.getElementById('new panel').style.display='block'; location.hash='new%20panel'");
+        e.apply_pending_scroll();
+        e.render();
+        assert_eq!(e.console_eval("scrollY"), "350");
+        e.console_eval("location.hash='missing'");
+        e.apply_pending_scroll();
+        e.render();
+        assert_eq!(e.console_eval("scrollY"), "350");
+        e.console_eval("location.hash='top'");
+        e.apply_pending_scroll();
+        e.render();
+        assert_eq!(e.console_eval("scrollY"), "0");
+        e.console_eval("const panel=document.getElementById('new panel'); panel.style.display='none'; location.hash='new%20panel'; panel.style.display='block'");
+        e.tick();
+        e.render();
+        assert_eq!(e.console_eval("scrollY"), "350");
+    }
+
+    #[test]
     fn horizontal_viewport_scroll_moves_links_and_preserves_fixed_controls() {
         let mut e = load_rendered(
             r#"<!doctype html><body style="margin:0;height:600px">

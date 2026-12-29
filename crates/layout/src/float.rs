@@ -12,11 +12,8 @@ struct FloatRect {
 /// earlier ones (wrapping down when a row is full) and in-flow content can be narrowed to the gap
 /// the floats leave. Coordinates are absolute (the same space layout boxes use).
 ///
-/// This is a deliberately self-contained model: each block container that lays out its children
-/// owns its own context, so floats stay within their parent rather than escaping to an ancestor
-/// formatting context. That covers the dominant authoring pattern — self-contained float grids and
-/// "float beside text" inside a clearfix/`inline-block`/`overflow` wrapper — without the
-/// complexity of cross-container float propagation.
+/// Blocks can borrow an outer band and return local placements when their
+/// floats participate in the enclosing formatting context.
 #[derive(Default)]
 pub(crate) struct FloatCtx {
     /// Left content edge of the formatting context (floats can't go left of this).
@@ -48,6 +45,15 @@ impl FloatCtx {
         self.rights.extend_from_slice(&outer.rights);
         self.inherited_left = self.lefts.len();
         self.inherited_right = self.rights.len();
+    }
+
+    pub(crate) fn export_local_to(&self, parent: &mut Self) {
+        parent
+            .lefts
+            .extend_from_slice(&self.lefts[self.inherited_left..]);
+        parent
+            .rights
+            .extend_from_slice(&self.rights[self.inherited_right..]);
     }
 
     /// True if no floats have been placed (the common case — lets callers skip all float work).

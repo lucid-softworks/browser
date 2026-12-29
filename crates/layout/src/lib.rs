@@ -1637,7 +1637,13 @@ mod tests {
 
         let mut styles = HashMap::new();
         styles.insert(body, block_style(true));
-        styles.insert(wrap, block_style(true));
+        styles.insert(
+            wrap,
+            style::ComputedStyle {
+                display_detail: Some("flow-root"),
+                ..block_style(true)
+            },
+        );
         let fl = |w: f32| style::ComputedStyle {
             display: style::Display::Block,
             display_block: true,
@@ -1691,6 +1697,71 @@ mod tests {
         );
         // The wrapper grew to contain both float rows (2 × 50).
         assert!(wb.height >= 100.0 - 0.01, "wrapper height = {}", wb.height);
+    }
+
+    #[test]
+    fn direct_table_cells_form_an_anonymous_row() {
+        let mut doc = dom::Document::new();
+        let tabs = doc.append_element(doc.root(), "ul");
+        set_attr(
+            &mut doc,
+            tabs,
+            "style",
+            "display:block;width:300px;padding:0",
+        );
+        doc.append_element(tabs, "div");
+        let cells = ["Boot", "Stages", "Links"].map(|label| {
+            doc.append_child(tabs, dom::NodeData::Text("\n  ".into()));
+            let cell = doc.append_element(tabs, "li");
+            set_attr(
+                &mut doc,
+                cell,
+                "style",
+                "display:table-cell;width:1%;height:30px",
+            );
+            doc.append_child(cell, dom::NodeData::Text(label.into()));
+            cell
+        });
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 600., 600., &Stub, &HashMap::new(), None);
+        let [a, b, c] = cells.map(|cell| rect_of(&tree, cell));
+        assert_eq!((a.y, b.y), (c.y, c.y));
+        assert_eq!((a.width, b.width, c.width), (100., 100., 100.));
+        assert_eq!(c.x, a.x + 200.);
+    }
+
+    #[test]
+    fn float_only_paragraph_shares_its_band_unless_it_establishes_a_flow_root() {
+        for isolated in [false, true] {
+            let mut doc = dom::Document::new();
+            let body = doc.append_element(doc.root(), "body");
+            let wrapper = doc.append_element(body, "p");
+            let image = doc.append_element(wrapper, "a");
+            let para = doc.append_element(body, "p");
+            doc.append_child(para, dom::NodeData::Text("abc abc abc".into()));
+            let mut style = block_style(true);
+            if isolated {
+                style.display_detail = Some("flow-root");
+            }
+            let styles = HashMap::from([
+                (body, block_style(true)),
+                (wrapper, style),
+                (image, floated(60., 48., style::Float::Left)),
+                (para, block_style(true)),
+            ]);
+            let root = layout_document(&doc, &styles, 120., 600., &Stub, &HashMap::new(), None);
+            let w = find_box(&root, &|b| b.node == Some(wrapper)).unwrap();
+            let p = find_box(&root, &|b| b.node == Some(para)).unwrap();
+            assert_eq!(w.dimensions.content.height, if isolated { 48. } else { 0. });
+            assert_eq!(
+                p.dimensions.content.y,
+                w.dimensions.content.y + w.dimensions.content.height
+            );
+            assert_eq!(
+                p.children[0].dimensions.content.x,
+                if isolated { 0. } else { 60. }
+            );
+        }
     }
 
     #[test]

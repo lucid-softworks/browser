@@ -95,13 +95,20 @@ fn explicit_lifetime(resp: &ureq::Response, anonymous_variant: bool) -> Option<u
         } else if !directive.eq_ignore_ascii_case("must-revalidate") {
             let (name, value) = directive.split_once('=')?;
             let value = value.trim();
-            if lifetime.is_some()
-                || !name.trim().eq_ignore_ascii_case("max-age")
-                || !value.bytes().all(|b| b.is_ascii_digit())
+            if !value.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let seconds = value.parse::<u64>().ok()?;
+            // Shared-cache freshness never overrides browser freshness.
+            if name.trim().eq_ignore_ascii_case("s-maxage") {
+                continue;
+            }
+            if !name.trim().eq_ignore_ascii_case("max-age")
+                || lifetime.is_some_and(|old| old != seconds)
             {
                 return None;
             }
-            lifetime = Some(value.parse().ok()?);
+            lifetime = Some(seconds);
         }
     }
     if public || anonymous_variant {
@@ -146,7 +153,7 @@ pub(super) fn expiry(resp: &ureq::Response) -> Option<Instant> {
     ]
     .iter()
     .any(|h| resp.has(h))
-        || (!anonymous_variant && resp.has("Expires"))
+        || (!resp.has("Cache-Control") && resp.has("Expires"))
         || resp.all("Vary").iter().flat_map(|v| v.split(',')).any(|v| {
             !(v.trim().eq_ignore_ascii_case("accept-encoding")
                 || anonymous_variant && v.trim().eq_ignore_ascii_case("cookie"))
@@ -161,7 +168,9 @@ pub(super) fn expiry(resp: &ureq::Response) -> Option<Instant> {
     let ttl = match resp.status() {
         200 if resp.has("Cache-Control") => explicit_lifetime(resp, anonymous_variant)?,
         _ if resp.has("Cache-Control") => return None,
-        301 | 308 => 60,
+        // Permanent canonical redirects can already be hours old at a CDN.
+        // Allow a day of total age, still capped at one minute locally.
+        301 | 308 => 86400,
         200 if date.saturating_sub(parse_cookie_date(resp.header("Last-Modified")?)?) >= 86400 => {
             60
         }
@@ -209,6 +218,10 @@ mod tests {
             expiry(&response).is_some()
         };
         let public = "Public, max-age=14400, must-revalidate";
+        let repeated = "max-age=60, public, max-age=60, s-maxage=120";
+        assert!(eligible(repeated, 59));
+        assert!(!eligible(repeated, 60));
+        assert!(!eligible("public, s-maxage=60", 0));
         assert!(eligible(public, 120));
         assert!(!eligible(public, 14400));
         for policy in [
@@ -239,6 +252,11 @@ mod tests {
         assert!(eligible("text/css; charset=utf-8", "max-age=60", vary));
         assert!(eligible("image/svg+xml", "max-age=60", "Cookie"));
         assert!(eligible("text/html; charset=utf-8", "max-age=60", vary));
+        assert!(eligible(
+            "text/html",
+            "public, max-age=60",
+            "Accept-Encoding"
+        ));
         assert!(!eligible("text/html", "max-age=60", "Accept-Encoding"));
         assert!(!eligible("text/html", "max-age=60", "Cookie, Origin"));
         assert!(!eligible("text/html", "max-age=60, private", vary));
@@ -247,6 +265,21 @@ mod tests {
         assert!(!eligible("text/css", "max-age=60", "*"));
         for policy in ["max-age=10", "max-age=60, private", "no-store", "no-cache"] {
             assert!(!eligible("text/css", policy, vary));
+        }
+    }
+
+    #[test]
+    fn aged_permanent_redirects_have_bounded_local_freshness() {
+        for (age, extra, fresh) in [
+            (2400, "", true),
+            (86400, "", false),
+            (120, "Expires: 0", false),
+            (120, "Cache-Control: no-cache", false),
+        ] {
+            let response = format!("HTTP/1.1 301 Moved Permanently\r\nDate: Wed, 22 May 2097 15:24:50 GMT\r\nAge: {age}\r\n{extra}\r\n\r\n").parse().unwrap();
+            let expiry = expiry(&response);
+            assert_eq!(expiry.is_some(), fresh);
+            assert!(expiry.is_none_or(|t| t <= Instant::now() + Duration::from_secs(60)));
         }
     }
 

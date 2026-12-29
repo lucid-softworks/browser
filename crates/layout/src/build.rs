@@ -499,6 +499,45 @@ pub(crate) fn build_children(
         return items;
     }
 
+    // Adjacent cells outside a table need a shared anonymous table even
+    // when generated content or other siblings surround the run.
+    if parent_style.is_some_and(|s| s.display == style::Display::Block)
+        && flat
+            .iter()
+            .any(|b| display_of(b, styles) == style::Display::TableCell)
+        && !flat.iter().any(|b| {
+            matches!(
+                display_of(b, styles),
+                style::Display::TableRow
+                    | style::Display::TableRowGroup
+                    | style::Display::TableHeaderGroup
+                    | style::Display::TableFooterGroup
+                    | style::Display::TableCaption
+            )
+        })
+    {
+        let mut children = flat.into_iter().peekable();
+        flat = Vec::new();
+        while let Some(child) = children.next() {
+            if display_of(&child, styles) != style::Display::TableCell {
+                flat.push(child);
+                continue;
+            }
+            let mut table = LayoutBox::new(BoxContent::Block, PaintStyle::default(), None);
+            table.children.push(child);
+            let part_of_row = |b: &LayoutBox| {
+                display_of(b, styles) == style::Display::TableCell
+                    || matches!(&b.content, BoxContent::Text(t) if t.chars().all(|c| c.is_ascii_whitespace()))
+            };
+            while let Some(cell) = children.next_if(part_of_row) {
+                if display_of(&cell, styles) == style::Display::TableCell {
+                    table.children.push(cell);
+                }
+            }
+            flat.push(table);
+        }
+    }
+
     // Keep replaced boxes in sync with the block and flex layout dispatchers.
     // A positioned widget needs an anonymous wrapper around its inline siblings.
     let is_block_level = |b: &LayoutBox| match &b.content {
