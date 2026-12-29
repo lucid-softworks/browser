@@ -8167,6 +8167,38 @@ mod tests {
     }
 
     #[test]
+    fn table_cells_ignore_element_margins_and_fill_their_track() {
+        let mut doc = dom::Document::new();
+        let table = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            table,
+            "style",
+            "display:table;width:240px;border-spacing:0",
+        );
+        let [top, bottom] = ["nav", "figure"].map(|tag| {
+            let row = doc.append_element(table, "div");
+            set_attr(&mut doc, row, "style", "display:table-row");
+            let cell = doc.append_element(row, tag);
+            set_attr(
+                &mut doc,
+                cell,
+                "style",
+                if tag == "figure" {
+                    "display:table-cell;margin:16px 40px;height:40px"
+                } else {
+                    "display:table-cell;height:40px"
+                },
+            );
+            cell
+        });
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 500., 400., &Stub, &HashMap::new(), None);
+        let (a, b) = (rect_of(&root, top), rect_of(&root, bottom));
+        assert_eq!((b.x, b.y, b.width), (a.x, a.y + a.height, a.width));
+    }
+
+    #[test]
     fn block_table_with_column_group_keeps_cells_in_one_row() {
         let mut doc = dom::Document::new();
         let table = doc.append_element(doc.root(), "table");

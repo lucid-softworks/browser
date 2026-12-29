@@ -1588,9 +1588,14 @@ fn request_streaming_inner(
     };
     // Navigation is a plain GET. Follow each hop here so the shared jar sees
     // intermediate Set-Cookie fields and selects cookies for the new URL.
-    let mut destination = url.to_owned();
+    let mut conditional = memory_key
+        .filter(|_| anonymous)
+        .and_then(|key| revisit::conditional(key, url, navigation));
+    let mut destination = conditional
+        .as_ref()
+        .map_or_else(|| url.to_owned(), |(meta, _)| meta.final_url.clone());
     let mut redirect_expiry = None;
-    let mut redirects = 0;
+    let mut redirects = usize::from(destination != url);
     let mut attempt = 0;
     let resp = loop {
         let url = destination.as_str();
@@ -1602,7 +1607,7 @@ fn request_streaming_inner(
                 message: "navigation deadline exceeded".into(),
             });
         }
-        let ag = if opts.follow_redirects && !navigation {
+        let ag = if opts.follow_redirects && !navigation && conditional.is_none() {
             agent()
         } else {
             agent_no_redirect()
@@ -1612,6 +1617,11 @@ fn request_streaming_inner(
         // the only such header on the wire, not be shadowed or duplicated by our default.
         let has = |n: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(n));
         let mut req = ag.request(method, url);
+        if let Some((meta, _)) = &conditional {
+            if let Some((_, date)) = meta.headers.iter().find(|(k, _)| k == "last-modified") {
+                req = req.set("If-Modified-Since", date);
+            }
+        }
         // Media reads are paced by playback. Keep the agent's connect and
         // idle-read timeouts, but no deadline for the entire recording.
         if !matches!(kind, RequestKind::Media(_)) {
@@ -1647,6 +1657,22 @@ fn request_streaming_inner(
                 _ => 1000,
             })
         };
+        if let (Some((cached, bytes)), Ok(response)) = (&conditional, &result) {
+            if let Some(meta) = revisit::validated(cached.clone(), response) {
+                // Reading to EOF returns this connection to the pool.
+                if let Ok(resp) = result {
+                    let _ = resp.into_reader().read(&mut [0]);
+                }
+                on_chunk(bytes, Some((&meta.final_url, &meta.content_type)));
+                return Ok(meta);
+            }
+            revisit::invalidate(bytes);
+            conditional = None;
+            if (300..400).contains(&response.status()) {
+                // Retry unconditionally so no validator follows a redirect.
+                continue;
+            }
+        }
         match result {
             Ok(resp) if navigation && matches!(resp.status(), 301 | 302 | 303 | 307 | 308) => {
                 let Some(location) = resp.header("Location") else {
@@ -1829,6 +1855,22 @@ fn request_streaming_inner(
                 key.eq_ignore_ascii_case("no-store") || key.eq_ignore_ascii_case("no-cache")
             })
         });
+    let revalidate = memory_key
+        .filter(|_| {
+            !want_cache
+                && anonymous
+                && cookie_header.is_empty()
+                && final_url == destination
+                && revisit::validator(&resp)
+        })
+        .and_then(|key| {
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            match redirects {
+                0 if destination == url => Some((key, limit)),
+                1 => Some((key, limit.min(redirect_expiry?))),
+                _ => None,
+            }
+        });
     let mut memory_expiry = memory_key.and_then(|_| {
         if want_cache
             || !anonymous
@@ -1900,7 +1942,7 @@ fn request_streaming_inner(
         if cache_buf.len() + n > revisit::MAX_BYTES {
             memory_expiry = None;
         }
-        if want_cache || memory_expiry.is_some() {
+        if want_cache || memory_expiry.is_some() || revalidate.is_some() {
             cache_buf.extend_from_slice(&buf[..n]);
         }
         on_chunk(
@@ -1942,6 +1984,8 @@ fn request_streaming_inner(
     };
     if let (Some(key), Some(expiry)) = (memory_key, memory_expiry) {
         revisit::store(key, url, expiry, &meta, cache_buf);
+    } else if let Some((key, expiry)) = revalidate {
+        revisit::remember(key, url, expiry, &meta, cache_buf);
     }
     Ok(meta)
 }

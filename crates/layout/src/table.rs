@@ -437,7 +437,10 @@ fn position_cells(row_cells: Vec<TableRow>) -> (Vec<TableCell>, usize) {
     let mut col_count = 0usize;
     for (r, cells_in_row) in row_cells.into_iter().enumerate() {
         let mut c = 0usize;
-        for cell in cells_in_row.cells {
+        for mut cell in cells_in_row.cells {
+            // Margins do not apply to internal table cells, even when
+            // the element carries UA margins (for example, a figure).
+            cell.dimensions.margin = Default::default();
             // Skip columns already covered by a rowspan from an earlier row.
             while occupied.contains(&(r, c)) {
                 c += 1;
