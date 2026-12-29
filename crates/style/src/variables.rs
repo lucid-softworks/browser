@@ -119,7 +119,7 @@ impl<'a> Environment<'a> {
     }
 }
 
-pub(crate) fn resolve_declaration_value(
+pub fn resolve_declaration_value(
     prop: &str,
     value: &str,
     vars: &HashMap<String, String>,
@@ -211,7 +211,8 @@ fn resolve_vars_depth<'a>(
                 _ => {}
             }
         }
-        let args = &value[start..end.ok_or(active.len())?];
+        let end = end.ok_or(active.len())?;
+        let args = &value[start..end];
         let replacement = if conditional {
             conditional::choose(args, env, active, depth + 1)?
         } else {
@@ -221,6 +222,11 @@ fn resolve_vars_depth<'a>(
             out.push_str("/**/")
         }
         out.push_str(&replacement);
+        // Adjacent substitutions still represent distinct CSS tokens. Without
+        // a separator, two signed percentages can parse as one subtraction.
+        if value[end + 1..].starts_with("var(") {
+            out.push(' ');
+        }
     }
     Ok(out)
 }

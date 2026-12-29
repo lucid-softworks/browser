@@ -316,6 +316,8 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let map = ctx.construct_value(weak.clone(), &[])?;
     let deferred = ctx.construct_value(weak.clone(), &[])?;
     ctx.set_realm_value_for_host(&g, "collections.deferredMap", deferred);
+    let documents = ctx.construct_value(weak.clone(), &[])?;
+    ctx.set_realm_value_for_host(&g, "collections.documents", documents);
     let all = ctx.construct_value(weak, &[])?;
     ctx.set_realm_value_for_host(&g, "collections.all", all);
     let reflect = ctx.member_get(&g, "Reflect")?;

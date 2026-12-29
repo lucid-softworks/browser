@@ -519,6 +519,52 @@ fn invalidate(ctx: &mut Ctx, _: Value, _: &[Value]) -> Js {
     named.names.replace(names);
     Ok(Undefined)
 }
+/// Cache live lists per document, including DOMParser results. Only the
+/// document root ID is captured by the resolver, so moving a subtree
+/// between documents updates both collections without retaining the tree.
+pub(crate) fn install_document_lists(ctx: &mut Ctx, doc: &Value, id: NodeId) -> Js<()> {
+    let bag = ctx.new_object_with_proto(&Null);
+    ctx.member_set(&bag, "root", Num(id.0 as f64))?;
+    remember(ctx, "collections.documents", doc, &bag)?;
+    for name in [
+        "images",
+        "embeds",
+        "plugins",
+        "links",
+        "forms",
+        "scripts",
+        "anchors",
+        "applets",
+        "styleSheets",
+    ] {
+        let key = if name == "plugins" { "embeds" } else { name };
+        let getter = ctx.new_native_fn(
+            &format!("get {name}"),
+            0,
+            Rc::new(move |ctx, doc, _| {
+                let bag = record(ctx, "collections.documents", &doc)?;
+                let current = ctx.member_get(&bag, key)?;
+                if !matches!(current, Undefined) {
+                    return Ok(current);
+                }
+                let raw = ctx.member_get(&bag, "root")?;
+                let id = wrappers::node_id(ctx, &raw).ok_or(Undefined)?;
+                let resolver =
+                    ctx.new_native_fn(key, 0, Rc::new(move |ctx, _, _| legacy(ctx, key, id)));
+                let list = if key == "styleSheets" {
+                    make(ctx, "StyleSheetList", false, &[resolver, Bool(true)])?
+                } else {
+                    make(ctx, "HTMLCollection", true, &[resolver])?
+                };
+                ctx.member_set(&bag, key, list.clone())?;
+                Ok(list)
+            }),
+        );
+        ctx.define_accessor_value(doc, name, Some(getter), None, true);
+    }
+    Ok(())
+}
+
 pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let f = ctx.new_native_fn(
         "__installNamedGlobals",
@@ -544,38 +590,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         }),
     );
     wrappers::hidden(ctx, &doc, "getElementById", get)?;
-    for name in [
-        "images",
-        "embeds",
-        "plugins",
-        "links",
-        "forms",
-        "scripts",
-        "anchors",
-        "applets",
-        "styleSheets",
-    ] {
-        let key = if name == "plugins" { "embeds" } else { name };
-        if name != "plugins" {
-            let resolver = ctx.new_native_fn(
-                key,
-                0,
-                Rc::new(move |ctx, _, _| legacy(ctx, key, NodeId(0))),
-            );
-            let list = if name == "styleSheets" {
-                make(ctx, "StyleSheetList", false, &[resolver, Bool(true)])?
-            } else {
-                make(ctx, "HTMLCollection", true, &[resolver])?
-            };
-            ctx.set_realm_value_for_host(&g, key, list);
-        }
-        let getter = ctx.new_native_fn(
-            &format!("get {name}"),
-            0,
-            Rc::new(move |ctx, _, _| Ok(root(ctx, key))),
-        );
-        ctx.define_accessor_value(&doc, name, Some(getter), None, true);
-    }
+    install_document_lists(ctx, &doc, NodeId(0))?;
     ctx.set_realm_resource_for_host(&g, Rc::new(Named::default()));
     let f = ctx.new_native_fn("__documentNamedInvalidate", 0, Rc::new(invalidate));
     set_host_value(ctx, "__documentNamedInvalidate", f)?;
