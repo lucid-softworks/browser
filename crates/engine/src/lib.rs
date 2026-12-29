@@ -12464,6 +12464,27 @@ mod tests {
     }
 
     #[test]
+    fn drop_shadow_uses_the_opaque_card_silhouette_only() {
+        for (background, filter, visible) in [
+            ("white", "drop-shadow(8px 0 red)", true),
+            ("transparent", "drop-shadow(8px 0 red)", false),
+            ("white", "drop-shadow(8px 0 red) blur(2px)", false),
+        ] {
+            let html = format!("<style>body{{margin:0;background:black}}div{{width:40px;height:40px;background:{background};filter:{filter}}}</style><div></div>");
+            let fb = render_html(&html, 100, 80);
+            assert_eq!(
+                px_rgb(&fb, 44, 20),
+                if visible { [255, 0, 0] } else { [0, 0, 0] }
+            );
+        }
+        let fb = render_html("<style>body{margin:0;background:white}div{margin:20px;width:40px;height:40px;background:white;border-radius:8px;filter:drop-shadow(0 0 5px rgba(0,0,0,.25))}</style><div></div>",100,100);
+        let edge = px_rgb(&fb, 62, 40)[0];
+        assert!((190..255).contains(&edge));
+        assert_eq!(px_rgb(&fb, 40, 40), [255; 3]);
+        assert_eq!(px_rgb(&fb, 90, 40), [255; 3]);
+    }
+
+    #[test]
     fn box_shadow_paints_outside_the_box() {
         // A small box offset from the top-left with a box-shadow toward the bottom-right. Pixels
         // just outside the box's lower-right should be non-background (shadow), while the far

@@ -149,6 +149,35 @@ impl Context<'_> {
     }
 }
 
+impl crate::ComputedStyle {
+    /// An opaque background supplies a rounded border-box silhouette. Avoid
+    /// inventing a rectangular shadow for transparent images, masks or text.
+    pub fn opaque_drop_shadow(&self) -> Option<crate::BoxShadow> {
+        if self.background_color.is_none()
+            || self.background_alpha != 255
+            || self.mask_image.is_some()
+            || self.mask_gradient.is_some()
+            || self.clip_rect.is_some()
+            || !self.box_shadows.is_empty()
+        {
+            return None;
+        }
+        let value = self.extra_properties.get("filter")?;
+        let arg = value.strip_prefix("drop-shadow(")?.strip_suffix(')')?;
+        // Only a single filter can use this fast path. Computed values have
+        // a color followed by three px lengths, with no spread or inset.
+        if !arg.ends_with("px") {
+            return None;
+        }
+        let mut shadows =
+            crate::parse_props::parse_box_shadows(arg, self.color, self.color, self.font_size);
+        let mut shadow = shadows.pop()?;
+        // The filter takes a standard deviation, box-shadow a blur radius.
+        shadow.blur *= 2.;
+        Some(shadow)
+    }
+}
+
 pub fn serialize_filter(value: &str) -> Option<String> {
     Context {
         metrics: Metrics::current(16.),
