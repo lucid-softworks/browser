@@ -19,6 +19,9 @@ static ENTRIES: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
 pub(super) const MAX_BYTES: usize = 512 * 1024;
 
 pub(super) fn clear() {
+    if let Ok(mut entries) = VALIDATORS.lock() {
+        entries.clear();
+    }
     if let Ok(mut entries) = ENTRIES.lock() {
         entries.clear();
     }
@@ -64,6 +67,132 @@ pub(super) fn store(path: &Path, url: &str, expires: Instant, meta: &ResponseMet
             bytes: bytes.into(),
         });
     }
+}
+
+// A validator never supplies bytes to lookup() or cached_body(). Only a
+// successful conditional GET can authorize replay of a no-cache response.
+const VALIDATOR_BUDGET: usize = 32 * 1024 * 1024;
+static VALIDATORS: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
+
+pub(super) fn validator(resp: &ureq::Response) -> bool {
+    resp.status() == 200
+        && resp.all("Cache-Control").len() == 1
+        && resp
+            .header("Cache-Control")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("no-cache"))
+        && resp.all("Last-Modified").len() == 1
+        && resp
+            .header("Last-Modified")
+            .and_then(parse_cookie_date)
+            .is_some()
+        && ![
+            "Set-Cookie",
+            "Clear-Site-Data",
+            "Content-Range",
+            "WWW-Authenticate",
+            "ETag",
+        ]
+        .iter()
+        .any(|h| resp.has(h))
+        && resp
+            .all("Vary")
+            .iter()
+            .flat_map(|v| v.split(','))
+            .all(|v| v.trim().eq_ignore_ascii_case("accept-encoding"))
+        && resp
+            .header("Content-Length")
+            .and_then(|v| v.parse::<usize>().ok())
+            .is_some_and(|n| n > 0 && n <= VALIDATOR_BUDGET)
+        && !resp.has("Content-Encoding")
+}
+
+pub(super) fn remember(
+    path: &Path,
+    url: &str,
+    expires: Instant,
+    meta: &ResponseMeta,
+    bytes: Vec<u8>,
+) {
+    let Some(size) = meta
+        .headers
+        .iter()
+        .find(|(k, _)| k == "content-length")
+        .and_then(|(_, v)| v.parse::<usize>().ok())
+    else {
+        return;
+    };
+    if size != bytes.len() || size > VALIDATOR_BUDGET {
+        return;
+    }
+    if let Ok(mut entries) = VALIDATORS.lock() {
+        let now = Instant::now();
+        entries.retain(|e| e.expires > now && (e.path != path || e.url != url));
+        let mut used = entries.iter().map(|e| e.bytes.len()).sum::<usize>();
+        while entries.len() >= 64 || used + size > VALIDATOR_BUDGET {
+            let Some(old) = entries.pop_front() else {
+                break;
+            };
+            used -= old.bytes.len();
+        }
+        entries.push_back(Entry {
+            path: path.to_owned(),
+            url: url.to_owned(),
+            expires,
+            meta: meta.clone(),
+            bytes: bytes.into(),
+        });
+    }
+}
+
+pub(super) fn conditional(
+    path: &Path,
+    url: &str,
+    navigation: bool,
+) -> Option<(ResponseMeta, Arc<[u8]>)> {
+    let entries = VALIDATORS.lock().ok()?;
+    let e = entries
+        .iter()
+        .find(|e| e.path == path && e.url == url && e.expires > Instant::now())?;
+    if e.meta.final_url != url && (!navigation || !canonical_redirect(url, &e.meta.final_url)) {
+        return None;
+    }
+    let hit = (e.meta.clone(), e.bytes.clone());
+    drop(entries);
+    super::cookies_for_request(&hit.0.final_url)
+        .is_empty()
+        .then_some(hit)
+}
+
+pub(super) fn invalidate(bytes: &Arc<[u8]>) {
+    if let Ok(mut entries) = VALIDATORS.lock() {
+        entries.retain(|e| !Arc::ptr_eq(&e.bytes, bytes));
+    }
+}
+
+// Changed policy, representation or cookie headers require a normal fetch.
+// Refresh the age metadata without dropping the original representation headers.
+pub(super) fn validated(mut meta: ResponseMeta, resp: &ureq::Response) -> Option<ResponseMeta> {
+    if resp.status() != 304 || resp.get_url() != meta.final_url {
+        return None;
+    }
+    for name in resp.headers_names() {
+        let name = name.to_ascii_lowercase();
+        match name.as_str() {
+            "connection" | "keep-alive" | "transfer-encoding" => continue,
+            "date" | "age" | "expires" => {
+                meta.headers.retain(|(k, _)| k != &name);
+                let value = resp.header(&name)?.to_owned();
+                meta.headers.push((name, value));
+            }
+            _ => {
+                let value = resp.all(&name).join(", ");
+                if !meta.headers.iter().any(|(k, v)| k == &name && v == &value) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(meta)
 }
 
 // Restrict replay to a single canonicalization. Both URLs still have to
@@ -223,6 +352,63 @@ mod tests {
             "https://example.org/a",
             "https://www.example.org/a"
         ));
+    }
+
+    #[test]
+    fn no_cache_requires_revalidation_and_keeps_the_original_metadata() {
+        let _guard = crate::tests::COOKIE_TEST_LOCK.lock().unwrap();
+        let response = |status, extra: &str| -> ureq::Response {
+            format!("HTTP/1.1 {status} OK\r\nCache-Control: no-cache\r\nLast-Modified: Tue, 20 Oct 2026 01:04:31 GMT\r\nContent-Length: 3\r\n{extra}\r\n\r\n").parse().unwrap()
+        };
+        let original = response(200, "");
+        assert!(validator(&original));
+        assert!(expiry(&original).is_none());
+        for extra in [
+            "Vary: Cookie",
+            "Set-Cookie: id=1",
+            "Cache-Control: no-store",
+            "Content-Range: bytes 0-2/10",
+            "Content-Encoding: gzip",
+        ] {
+            assert!(!validator(&response(200, extra)));
+        }
+        let path = Path::new("cache-test/validator");
+        let url = "https://example.invalid/";
+        let meta = ResponseMeta {
+            status: 200,
+            status_text: "OK".into(),
+            content_type: "image/gif".into(),
+            final_url: "https://www.example.invalid/".into(),
+            headers: vec![
+                ("content-length".into(), "3".into()),
+                ("cache-control".into(), "no-cache".into()),
+                (
+                    "last-modified".into(),
+                    "Tue, 20 Oct 2026 01:04:31 GMT".into(),
+                ),
+            ],
+            cross_origin_isolated: false,
+            verified_ipfs: false,
+        };
+        let until = Instant::now() + Duration::from_secs(60);
+        remember(path, url, until, &meta, vec![1]);
+        assert!(conditional(path, url, true).is_none());
+        remember(path, url, until, &meta, vec![1, 2, 3]);
+        assert!(lookup(path, url).is_none());
+        assert!(conditional(path, url, false).is_none());
+        let (mut hit, bytes) = conditional(path, url, true).unwrap();
+        assert_eq!(&*bytes, &[1, 2, 3]);
+        let confirmation = response(304, "Date: Tue, 29 Dec 2026 01:00:00 GMT");
+        assert!(validated(hit.clone(), &confirmation).is_none());
+        hit.final_url = confirmation.get_url().to_owned();
+        assert!(validated(hit.clone(), &response(304, "Vary: Origin")).is_none());
+        assert!(validated(hit.clone(), &original).is_none());
+        let refreshed = validated(hit, &confirmation).unwrap();
+        assert_eq!(refreshed.status, 200);
+        assert_eq!(refreshed.content_type, "image/gif");
+        assert!(refreshed.headers.iter().any(|(k, _)| k == "date"));
+        invalidate(&bytes);
+        assert!(conditional(path, url, true).is_none());
     }
 
     #[test]
