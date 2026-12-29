@@ -1942,7 +1942,11 @@ fn parse_cache_header(bytes: &[u8]) -> Option<(String, String, usize)> {
 
 /// Read a previously cached subresource without opening a connection.
 pub fn cached_body(url: &str) -> Option<Vec<u8>> {
-    let mut bytes = std::fs::read(cache_path(url)?).ok()?;
+    let path = cache_path(url)?;
+    if let Some((_, bytes)) = revisit::lookup(&path, url) {
+        return Some(bytes.to_vec());
+    }
+    let mut bytes = std::fs::read(path).ok()?;
     let (_, _, offset) = parse_cache_header(&bytes)?;
     bytes.drain(..offset);
     Some(bytes)

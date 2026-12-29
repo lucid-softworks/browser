@@ -75,13 +75,39 @@ pub(super) fn canonical_redirect(url: &str, next: &str) -> bool {
         && next == format!("https://www.{host}/")
 }
 
-// Respect explicit policies by leaving them to the existing network path.
-// Only reuse files unchanged for at least a day, for at most a minute. A permanent canonical redirect is also
-// eligible for at most a minute, never longer than the final response.
+// Only accept an unambiguous public lifetime. Leave other directives,
+// including private, no-cache and no-store, to the network path.
+fn public_lifetime(resp: &ureq::Response) -> Option<u64> {
+    let mut public = false;
+    let mut lifetime = None;
+    for directive in resp.all("Cache-Control").iter().flat_map(|v| v.split(',')) {
+        let directive = directive.trim();
+        if directive.eq_ignore_ascii_case("public") {
+            public = true;
+        } else if !directive.eq_ignore_ascii_case("must-revalidate") {
+            let (name, value) = directive.split_once('=')?;
+            let value = value.trim();
+            if lifetime.is_some()
+                || !name.trim().eq_ignore_ascii_case("max-age")
+                || !value.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            lifetime = Some(value.parse().ok()?);
+        }
+    }
+    if public {
+        lifetime
+    } else {
+        None
+    }
+}
+
+// Without an explicit policy only reuse files unchanged for at least a day
+// or a permanent canonical redirect. Never retain an entry for over a minute.
 pub(super) fn expiry(resp: &ureq::Response) -> Option<Instant> {
     if [
         "Set-Cookie",
-        "Cache-Control",
         "Expires",
         "Pragma",
         "Content-Range",
@@ -102,13 +128,15 @@ pub(super) fn expiry(resp: &ureq::Response) -> Option<Instant> {
         .saturating_sub(date)
         .max(resp.header("Age").unwrap_or("0").parse().ok()?);
     let ttl = match resp.status() {
+        200 if resp.has("Cache-Control") => public_lifetime(resp)?,
+        _ if resp.has("Cache-Control") => return None,
         301 | 308 => 60,
         200 if date.saturating_sub(parse_cookie_date(resp.header("Last-Modified")?)?) >= 86400 => {
             60
         }
         _ => return None,
     };
-    (ttl > age).then(|| Instant::now() + Duration::from_secs(ttl - age))
+    (ttl > age).then(|| Instant::now() + Duration::from_secs((ttl - age).min(60)))
 }
 
 #[cfg(test)]
@@ -135,6 +163,33 @@ mod tests {
             "https://example.org/a",
             "https://www.example.org/a"
         ));
+    }
+
+    #[test]
+    fn public_assets_must_still_be_fresh() {
+        let eligible = |policy: &str, age: u64| {
+            let response: ureq::Response = format!(
+                "HTTP/1.1 200 OK\r\nDate: Wed, 22 May 2097 15:24:50 GMT\r\n\
+                 Referrer-Policy: strict-origin-when-cross-origin\r\nAge: {age}\r\n\
+                 Cache-Control: {policy}\r\n\r\n"
+            )
+            .parse()
+            .unwrap();
+            expiry(&response).is_some()
+        };
+        let public = "Public, max-age=14400, must-revalidate";
+        assert!(eligible(public, 120));
+        assert!(!eligible(public, 14400));
+        for policy in [
+            "public, max-age=0",
+            "max-age=60",
+            "public, max-age=60, max-age=30",
+            "public, max-age=60, no-cache",
+            "public, max-age=60, private",
+            "public, max-age=60\r\nCache-Control: no-store",
+        ] {
+            assert!(!eligible(policy, 0), "{policy}");
+        }
     }
 
     #[test]
