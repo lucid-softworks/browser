@@ -720,10 +720,20 @@ pub(crate) fn parse_margin_shorthand(val: &str, font_size: f32) -> (Edges, [bool
 /// CSS order: `all` / `vert horiz` / `top horiz bottom` / `top right bottom left`.
 /// Returns `None` if no token parsed (leaves the existing value untouched).
 pub(crate) fn parse_edges_shorthand(val: &str, font_size: f32) -> Option<Edges> {
-    let parts: Vec<f32> = val
-        .split_whitespace()
-        .map(|t| parse_edge_length(t, font_size).unwrap_or(0.0))
-        .collect();
+    let mut parts = Vec::with_capacity(4);
+    for token in val.split_whitespace() {
+        // A decimal point after a unit starts another CSS dimension even
+        // without whitespace, e.g. minified `.3em.3em 0` dropdown borders.
+        let mut start = 0;
+        for (i, bytes) in token.as_bytes().windows(3).enumerate() {
+            if bytes[0].is_ascii_alphabetic() && bytes[1] == b'.' && bytes[2].is_ascii_digit() {
+                let width = parse_edge_length(&token[start..=i], font_size)?;
+                parts.push(width);
+                start = i + 1;
+            }
+        }
+        parts.push(parse_edge_length(&token[start..], font_size).unwrap_or(0.0));
+    }
     match parts.len() {
         1 => Some(Edges::all(parts[0])),
         2 => Some(Edges {

@@ -7377,6 +7377,29 @@ mod tests {
     }
 
     #[test]
+    fn wrap_reverse_flips_lines_and_cross_start_without_reordering_items() {
+        let html = r#"<style>
+            body { margin:0 }
+            body { flex-wrap:wrap-reverse }
+            nav { display:flex; flex-wrap:inherit; align-items:flex-start;
+                  width:100px; gap:4px }
+            div { width:46px; height:20px; background:red }
+            div:first-child { height:10px; background:blue }
+            div:last-child { background:lime }
+            section { display:flex; flex-flow:column wrap-reverse; width:96px; height:30px; gap:4px }
+        </style><nav><div></div><div></div><div></div></nav>
+        <section><div></div><div></div></section>"#;
+        let e = load_rendered(html, "browser_wrap_reverse.html", 160, 120);
+        assert_eq!(px_at(&e, 10, 5), (0, 255, 0));
+        assert_eq!(px_at(&e, 10, 22), (255, 255, 255));
+        assert_eq!(px_at(&e, 10, 28), (255, 255, 255));
+        assert_eq!(px_at(&e, 60, 28), (255, 0, 0));
+        assert_eq!(px_at(&e, 10, 38), (0, 0, 255));
+        assert_eq!(px_at(&e, 60, 49), (0, 0, 255));
+        assert_eq!(px_at(&e, 10, 49), (0, 255, 0));
+    }
+
+    #[test]
     fn auto_columns_keep_odd_uniform_rows_whole() {
         let html = r#"<style>
             body { margin:0 } section { column-count:2; column-gap:20px }

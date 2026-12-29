@@ -2693,6 +2693,8 @@ pub(crate) fn apply_declaration(
             _ => {}
         },
         "flex-wrap" => match val.trim().to_ascii_lowercase().as_str() {
+            "inherit" => style.flex_wrap = parent.flex_wrap,
+            "initial" | "unset" => style.flex_wrap = FlexWrap::NoWrap,
             "nowrap" => style.flex_wrap = FlexWrap::NoWrap,
             "wrap" => style.flex_wrap = FlexWrap::Wrap,
             "wrap-reverse" => style.flex_wrap = FlexWrap::WrapReverse,

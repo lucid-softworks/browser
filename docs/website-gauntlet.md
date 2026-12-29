@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 14 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 986 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 15 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 985 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -92,7 +92,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 23 | [angelfire.com](https://angelfire.com) | 🟡 Partial |  |  | Untitled and standalone Chromium 146 could not reach the site. Public DNS returned no A or AAAA record for the apex and NXDOMAIN for www. No timing pairs. |
 | 24 | [tripod.com](https://tripod.com) | 🟡 Partial |  |  | Untitled and standalone Chromium 146 could not reach the site. Public DNS returned no A or AAAA record for the apex and NXDOMAIN for www. No timing pairs. |
 | 25 | [w3.org](https://w3.org) | 🟡 Partial |  |  | [1f664284](https://github.com/lucid-softworks/browser/commit/1f664284e0271b90c9925b6345d0cca5cfaccdf2) · Verified Japanese and Simplified Chinese pages, About, Back and search submission in Untitled. Compared the About menu at 1280 and 600 px on a saved homepage. [Menu styling differs](https://github.com/lucid-softworks/browser/issues/1524). Cloudflare challenged standalone Chromium 146 on all five live runs. DuckDuckGo challenged the search. No valid timing pairs. |
-| 26 | [ietf.org](https://ietf.org) | 🟡 Partial |  |  | A meeting page opened. **Sweep** · Both reached the same URL via “News & blog”. Back restored the original URL in Browser. |
+| 26 | [ietf.org](https://ietf.org) | ✅ 100% passing | 🟠 149.5 / 46.0 | 🟢 58.5 / 72.0 | [605c0184](https://github.com/lucid-softworks/browser/commit/605c01840caba606f1dd32e75bc2c453ec48be85) · Verified the header, About → Introduction, IETF 128, News & blog, Back, HTTP search results and the 600 px menu. Untitled won 5/5 repeat first renders and [0/5 loads](https://github.com/lucid-softworks/browser/issues/1526) against Chromium 146. |
 | 27 | [rfc-editor.org](https://rfc-editor.org) | 🟡 Partial |  |  | The homepage loaded. **Sweep** · Both reached the same URL via “About the RFC Editor”. |
 | 28 | [gnu.org](https://gnu.org) | 🟡 Partial |  |  | Software opened. **Sweep** · Browser reported no live page. Chromium reported a network change. |
 | 29 | [kernel.org](https://kernel.org) | 🟡 Partial |  |  | FAQ opened. **Sweep** · Links 97 / 97. |

@@ -2340,25 +2340,32 @@ fn cascade_pseudo(
         matches.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     let inherited_color = element_style.color;
-    for (_, _, _, decls, base) in sorted {
-        for (prop, val) in *decls {
-            if prop.starts_with("--") {
-                continue;
+    // As for element styles, strip the priority marker before parsing
+    // values, and let important declarations win over normal ones.
+    for important_pass in [false, true] {
+        for (_, _, _, decls, base) in &sorted {
+            for (prop, val) in *decls {
+                if prop.starts_with("--") {
+                    continue;
+                }
+                let (val, important) = split_importance(val);
+                if important != important_pass {
+                    continue;
+                }
+                let resolved = resolve_declaration_value(prop, val, vars);
+                let current_color = ps.color;
+                apply_declaration(
+                    &mut ps,
+                    prop,
+                    &resolved,
+                    element_style,
+                    current_color,
+                    inherited_color,
+                    *base,
+                );
             }
-            let resolved = resolve_declaration_value(prop, val, vars);
-            let current_color = ps.color;
-            apply_declaration(
-                &mut ps,
-                prop,
-                &resolved,
-                element_style,
-                current_color,
-                inherited_color,
-                *base,
-            );
         }
     }
-
     if let Some(el) = generated {
         let content = ps.content.take()?;
         ps.content = Some(resolve_content_attr(&content, el));

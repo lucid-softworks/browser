@@ -458,6 +458,18 @@ pub(crate) fn layout_flex_with_height(
     } else {
         content.x
     };
+    // Reverse cross-start after line breaking, preserving the main-axis
+    // order within each line. Auto-height rows have no known bottom yet,
+    // so place their last line first from the physical top instead.
+    let wrap_reverse = cs.flex_wrap == style::FlexWrap::WrapReverse;
+    let from_end = wrap_reverse && cross_container.is_some();
+    if wrap_reverse {
+        if let Some(extent) = cross_container {
+            cross_cursor += extent;
+        } else {
+            lines.reverse();
+        }
+    }
     let mut line_cross_sizes: Vec<f32> = Vec::new();
     // First pass to know total cross used (for container sizing); we position as we go.
     let main_start = if main_horizontal {
@@ -767,6 +779,10 @@ pub(crate) fn layout_flex_with_height(
             _ => content_cross,
         };
 
+        if from_end {
+            cross_cursor -= line_cross;
+        }
+
         // Column bases only estimate wrapped content. Distribute the remaining
         // height after measuring it, or a spacer can push the footer offscreen.
         if !main_horizontal && main_avail.is_finite() && free > 0. {
@@ -903,8 +919,14 @@ pub(crate) fn layout_flex_with_height(
                     }
                 }
             };
-            let cross_off = if matches!(align, style::AlignSelf::Stretch) {
-                0.0
+            let cross_off = if wrap_reverse
+                && matches!(
+                    align,
+                    style::AlignSelf::FlexStart
+                        | style::AlignSelf::FlexEnd
+                        | style::AlignSelf::Auto
+                ) {
+                line_cross - this_cross - cross_off
             } else {
                 cross_off
             };
@@ -1016,7 +1038,11 @@ pub(crate) fn layout_flex_with_height(
         let _ = pos;
 
         line_cross_sizes.push(line_cross);
-        cross_cursor += line_cross + cross_gap;
+        if from_end {
+            cross_cursor -= cross_gap;
+        } else {
+            cross_cursor += line_cross + cross_gap;
+        }
     }
 
     // Container cross size = explicit, else sum of line cross sizes + gaps.

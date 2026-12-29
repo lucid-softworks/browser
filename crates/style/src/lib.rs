@@ -1364,6 +1364,15 @@ mod tests {
     #[test]
     fn margin_shorthand_one_value() {
         assert_eq!(parse_edges_shorthand("10px", 16.0), Some(Edges::all(10.0)));
+        assert_eq!(
+            parse_edges_shorthand(".3em.3em 0", 20.),
+            Some(Edges {
+                top: 6.,
+                right: 6.,
+                bottom: 0.,
+                left: 6.
+            })
+        );
     }
 
     #[test]
@@ -3322,6 +3331,20 @@ mod tests {
         assert_eq!(letter.font_size, 36.);
         assert_eq!(div.color, (0, 0, 255));
         assert!(letter.content.is_none());
+    }
+
+    #[test]
+    fn generated_icon_font_obeys_declaration_priority() {
+        let sheet = css::parse(
+            r#".icon:before { font-family:icons!important; font-weight:400!important }
+            i.icon::before { content:"→"; font-family:serif; font-weight:700 }"#,
+        );
+        let doc = html::parse(r#"<i class="icon"></i>"#);
+        let map = cascade(&doc, &[sheet]);
+        let i = elem(&doc, |e| e.tag == "i");
+        let before = map[&i].before.as_ref().unwrap();
+        assert_eq!(before.font_family.as_deref(), Some("icons"));
+        assert_eq!(before.font_weight, 400.);
     }
 
     #[test]
