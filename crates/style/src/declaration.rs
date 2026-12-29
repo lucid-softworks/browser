@@ -1441,6 +1441,11 @@ pub(crate) fn presentational_hints(
             }
         }
         "table" => {
+            // HTML table alignment positions the table itself, not its cell text.
+            if attr("align").is_some_and(|a| a.eq_ignore_ascii_case("center")) {
+                out.push(("margin-left".into(), "auto".into()));
+                out.push(("margin-right".into(), "auto".into()));
+            }
             if let Some(b) = attr("border") {
                 // `border` (even `border=""` / `border="1"`) → a solid border of N px on the table.
                 let n: f32 = b.parse().unwrap_or(1.0);

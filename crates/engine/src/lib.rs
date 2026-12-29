@@ -14218,6 +14218,23 @@ mod tests {
     }
 
     #[test]
+    fn table_center_hint_positions_the_table_and_respects_author_margins() {
+        let mut e = load_rendered(
+            r#"<style>table {width:100px;border-spacing:0} #override {margin:0}</style>
+            <table align="CENTER"><tr><td>Left</td></tr></table>
+            <table align="center" id="override"><tr><td>Left</td></tr></table>"#,
+            "table-center-hint.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval("Array.from(document.querySelectorAll('table'), t=>t.getBoundingClientRect().x).join()"), "110,8");
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('td')).textAlign === 'center'"),
+            "false"
+        );
+    }
+
+    #[test]
     fn auto_tables_shrink_and_center_after_sizing_their_columns() {
         for (attrs, width, expected) in [
             ("", 320, "107,106,109"),
