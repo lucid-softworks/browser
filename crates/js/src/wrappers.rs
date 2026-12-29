@@ -537,7 +537,9 @@ pub(super) fn wrap(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Val
     if let Some(weak) = lumen::embed::WeakObject::new(&obj) {
         state.node_wrappers.borrow_mut().insert(id, weak);
     }
-    initialize(ctx, id, obj, element)
+    let obj = initialize(ctx, id, obj, element)?;
+    environment::elements::controls::attributes(ctx, &obj, id)?;
+    Ok(obj)
 }
 pub(super) fn initialize_deferred(
     ctx: &mut Ctx,
@@ -550,7 +552,10 @@ pub(super) fn initialize_deferred(
     anchor(ctx, &proxy)?;
     initialize(ctx, id, target.clone(), element)?;
     let owner = ctx.member_get(target, "__listeners")?;
-    events::handlers::register_target(ctx, &proxy, owner)
+    events::handlers::register_target(ctx, &proxy, owner)?;
+    // Handler slots are keyed by the receiver. Install them on the same
+    // proxy that script and event dispatch see, after it becomes a target.
+    environment::elements::controls::attributes(ctx, &proxy, id)
 }
 fn initialize(
     ctx: &mut Ctx,
@@ -576,7 +581,6 @@ fn initialize(
     }
     events::handlers::init_listeners(ctx, &obj)?;
     hidden(ctx, &obj, "__enriched", Value::Bool(true))?;
-    controls::attributes(ctx, &obj, id)?;
 
     Ok(obj)
 }
