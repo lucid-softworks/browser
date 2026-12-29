@@ -3325,6 +3325,20 @@ mod tests {
     }
 
     #[test]
+    fn generated_icon_font_obeys_declaration_priority() {
+        let sheet = css::parse(
+            r#".icon:before { font-family:icons!important; font-weight:400!important }
+            i.icon::before { content:"→"; font-family:serif; font-weight:700 }"#,
+        );
+        let doc = html::parse(r#"<i class="icon"></i>"#);
+        let map = cascade(&doc, &[sheet]);
+        let i = elem(&doc, |e| e.tag == "i");
+        let before = map[&i].before.as_ref().unwrap();
+        assert_eq!(before.font_family.as_deref(), Some("icons"));
+        assert_eq!(before.font_weight, 400.);
+    }
+
+    #[test]
     fn pseudo_element_before_generates_content() {
         let sheet = css::parse(r#".x::before { content: "→" } p { color: blue }"#);
         let doc = html::parse(r#"<html><body><div class="x">hi</div></body></html>"#);
