@@ -65,7 +65,7 @@ pub(super) fn fetch(
     let deadline = match kind {
         RequestKind::Navigation(d) => d,
         RequestKind::Resource => None,
-        RequestKind::Bounded(_) => return Err(failure()),
+        RequestKind::Bounded(_) | RequestKind::Media(_) => return Err(failure()),
     };
     let target = target(input)?;
     let url = wurl::Url::parse(&target).map_err(|_| failure())?;

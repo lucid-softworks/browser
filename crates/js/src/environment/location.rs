@@ -248,6 +248,20 @@ fn open(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
                 &format!("Unable to open a window with invalid URL '{s}'."),
             ));
         };
+        // A link handler can cancel the default action and explicitly open
+        // the same destination without an opener. Consume the click's single
+        // matching tab request instead of creating an invisible proxy realm.
+        if let (Some(target), Some(features)) = (args.get(1), args.get(2)) {
+            if ctx.coerce_string(target)?.eq_ignore_ascii_case("_blank")
+                && ctx
+                    .coerce_string(features)?
+                    .split(',')
+                    .any(|feature| feature.trim().eq_ignore_ascii_case("noopener"))
+                && crate::activate_blank_link(&u.href())
+            {
+                return Ok(Null);
+            }
+        }
         let win = call(ctx, "__makeOpenedWindow", &[Value::str(u.href())])?;
         if win.boolean_value(ctx) {
             return Ok(win);

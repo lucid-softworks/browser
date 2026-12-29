@@ -19,6 +19,9 @@ pub struct Input {
 
 #[derive(Debug, Default)]
 pub struct Stream {
+    /// Selected MP3 resource for ordinary audio elements, absent for MediaSource.
+    pub progressive_audio: Option<Arc<str>>,
+    pub progressive_duration: Option<f64>,
     pub video: Input,
     pub audio: Input,
     pub muxed: bool,

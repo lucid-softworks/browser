@@ -4040,6 +4040,29 @@ mod tests {
     }
 
     #[test]
+    fn delegated_noopener_click_opens_one_visible_tab() {
+        let mut e = load_rendered(
+            r#"<style>body{margin:0}a{display:block;height:40px}</style>
+            <div id="menu"><a href="https://example.org/join" target="_blank">Join</a></div>
+            <script>document.getElementById('menu').addEventListener('click', e => {
+                e.preventDefault();
+                document.title = String(window.open(e.target.closest('a').href, '_blank', 'noopener'));
+            });</script>"#,
+            "browser_noopener_link.html",
+            480,
+            360,
+        );
+        e.dispatch_click(10., 10.);
+        assert_eq!(
+            e.take_new_tab_request().as_deref(),
+            Some("https://example.org/join")
+        );
+        assert_eq!(e.title().as_deref(), Some("null"));
+        assert!(e.take_new_tab_request().is_none());
+        assert!(e.take_navigation_request().is_none());
+    }
+
+    #[test]
     fn blank_link_click_respects_base_override_and_cancellation() {
         for (attrs, tab, same) in [
             ("", true, false),

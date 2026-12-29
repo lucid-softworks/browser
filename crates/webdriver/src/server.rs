@@ -79,6 +79,9 @@ fn window_engine(width: u32, height: u32, scale: f32) -> Result<engine::Engine, 
             "No usable page font",
         ));
     }
+    // The server pumps live ticks like the desktop shell. Do not advance
+    // delayed page timers on the virtual clock during navigation.
+    engine.defer_startup_tasks();
     engine.track_history(0, 1);
     engine.set_viewport(width, height, scale);
     engine.load_url("about:blank");
@@ -2002,6 +2005,19 @@ mod tests {
             get_timeouts(&other, &sessions).unwrap(),
             Timeouts::default().json()
         );
+    }
+
+    #[test]
+    fn navigation_does_not_fast_forward_delayed_page_timers() {
+        let mut engine = window_engine(320, 200, 1.).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("webdriver-timer-{}.html", std::process::id()));
+        std::fs::write(&path, "<title>initial</title><script>setTimeout(() => document.title = 'early', 3000)</script>").unwrap();
+        let status = engine.load_url(&format!("file://{}", path.display()));
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(status, 0);
+        engine.tick();
+        assert_eq!(engine.title().as_deref(), Some("initial"));
     }
 
     #[test]

@@ -54,7 +54,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         );
         // Both audio and video follow the muted attribute until the first
         // assignment, even one that sets the same effective value.
-        let prototype = if key == "muted" { &media } else { &p };
+        let prototype = &media;
         ctx.define_accessor_value(prototype, key, Some(get), Some(set), true);
     }
     for key in [
@@ -106,6 +106,12 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                     return time_ranges(ctx, ranges);
                 }
                 if key == "duration" && shared.is_some() {
+                    if let Some(s) = &shared {
+                        let s = s.lock().unwrap();
+                        if s.progressive_audio.is_some() {
+                            return Ok(Num(s.progressive_duration.unwrap_or(f64::NAN)));
+                        }
+                    }
                     let record = get(ctx, &video)?;
                     let source = ctx.member_get(&record, "owner")?;
                     return ctx.member_get(&source, "duration");
@@ -153,7 +159,22 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                 }),
             )
         });
-        ctx.define_accessor_value(&p, key, Some(get), set, true);
+        let prototype = if matches!(
+            key,
+            "paused"
+                | "currentTime"
+                | "played"
+                | "buffered"
+                | "ended"
+                | "readyState"
+                | "seeking"
+                | "duration"
+        ) {
+            &media
+        } else {
+            &p
+        };
+        ctx.define_accessor_value(prototype, key, Some(get), set, true);
     }
     Ok(())
 }

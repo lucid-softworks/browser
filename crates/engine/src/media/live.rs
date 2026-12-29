@@ -8,6 +8,7 @@ use std::sync::Mutex;
 pub(super) struct Live {
     pub stream: Arc<Mutex<Stream>>,
     pub audio: audio::Audio,
+    pub feed: Option<audio::Feed>,
     codec: Option<(Decoder, SpsInfo, usize)>,
     config: Arc<[u8]>,
     next: usize,
@@ -20,6 +21,7 @@ impl Live {
         Self {
             stream,
             audio: audio::Audio::new(open),
+            feed: None,
             codec: None,
             config: Arc::default(),
             next: 0,
@@ -40,7 +42,10 @@ impl Live {
 
     pub fn advance(&mut self, delta: f64, frames: &mut Vec<Picture>) -> bool {
         let shared = self.stream.clone();
-        let stream = shared.lock().unwrap();
+        let mut stream = shared.lock().unwrap();
+        if let Some(feed) = &mut self.feed {
+            feed.poll(&mut stream);
+        }
         if stream.failed || stream.ranges.is_empty() {
             drop(stream);
             self.audio.reset();

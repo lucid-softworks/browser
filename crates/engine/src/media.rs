@@ -114,16 +114,21 @@ impl Videos {
             if root != doc.root() {
                 continue;
             }
-            let Some(src) = el
-                .attrs
-                .get("src")
-                .map(|s| s.trim())
+            let stream = doc.media_streams.get(&id);
+            let audio_src = if el.tag == "audio" {
+                stream.and_then(|s| s.lock().ok()?.progressive_audio.clone())
+            } else {
+                None
+            };
+            let Some(src) = audio_src
+                .as_deref()
+                .or_else(|| el.attrs.get("src").map(String::as_str))
+                .map(str::trim)
                 .filter(|s| s.len() <= MAX_BYTES * 2)
             else {
                 continue;
             };
-            let stream = doc.media_streams.get(&id);
-            let url = if stream.is_some() || src.starts_with("data:") {
+            let url = if (stream.is_some() && audio_src.is_none()) || src.starts_with("data:") {
                 src.to_owned()
             } else if let Some(url) = resolve_url(base, src) {
                 url
@@ -193,7 +198,13 @@ impl Players {
                 old
             } else if playing {
                 // Remember failures until src changes, including across unrelated reflows.
-                let live = stream.map(|s| Box::new(Live::new(s.clone(), open)));
+                let live = stream.map(|s| {
+                    let mut live = Box::new(Live::new(s.clone(), open));
+                    if s.lock().unwrap().progressive_audio.is_some() {
+                        live.feed = Some(audio::Feed::new(url.clone()));
+                    }
+                    live
+                });
                 let frames = if live.is_some() {
                     Vec::new()
                 } else {
@@ -275,7 +286,7 @@ impl Videos {
     }
 }
 
-fn load(url: &str, budget: u64) -> Option<Vec<Picture>> {
+fn media_bytes(url: &str) -> Option<Vec<u8>> {
     let bytes = if url.starts_with("data:") {
         data_payload(url)?.1
     } else {
@@ -284,6 +295,11 @@ fn load(url: &str, budget: u64) -> Option<Vec<Picture>> {
     if bytes.len() > MAX_BYTES {
         return None;
     }
+    Some(bytes)
+}
+
+fn load(url: &str, budget: u64) -> Option<Vec<Picture>> {
+    let bytes = media_bytes(url)?;
     std::panic::catch_unwind(|| decode(&bytes, budget)).ok()?
 }
 

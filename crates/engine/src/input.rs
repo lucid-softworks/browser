@@ -380,7 +380,7 @@ impl Engine {
             };
             return js::queue_stopped_link(url);
         }
-        // Only the uncancelled native link action may use this destination.
+        // Allow one matching link action during this click, including explicit noopener opens.
         js::set_blank_link(
             self.ordinary_link(node, true)
                 .filter(|s| s.starts_with("https://") || s.starts_with("http://")),

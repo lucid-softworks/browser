@@ -1248,8 +1248,11 @@ pub fn navigate_with_body(
     )
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum RequestKind {
+type MediaReader = Box<dyn Read + Send + Sync>;
+
+#[derive(Clone, Copy)]
+enum RequestKind<'a> {
+    Media(&'a OnceLock<MediaReader>),
     Resource,
     Bounded(usize),
     Navigation(Option<std::time::Instant>),
@@ -1262,6 +1265,26 @@ fn retry_transport(kind: RequestKind, error: ureq::ErrorKind, has_body: bool) ->
         RequestKind::Navigation(_) => !has_body,
         _ => !matches!(error, ureq::ErrorKind::Dns),
     }
+}
+
+/// Open an HTTP media body for incremental reads. The consumer owns the
+/// socket and can stop before EOF. Never cache a partially consumed body.
+pub fn open_media(url: &str) -> Option<Box<dyn Read + Send + Sync>> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return None;
+    }
+    let reader = OnceLock::new();
+    request_streaming_core(
+        "GET",
+        url,
+        None,
+        &[],
+        RequestKind::Media(&reader),
+        RequestOpts::default(),
+        &mut |_, _| {},
+    )
+    .ok()?;
+    reader.into_inner()
 }
 
 /// Read a small HTTP resource, stopping at the first byte over budget.
@@ -1499,7 +1522,7 @@ fn request_streaming_inner(
     } else {
         String::new()
     };
-    let cache_path = if !matches!(kind, RequestKind::Bounded(_))
+    let cache_path = if !matches!(kind, RequestKind::Bounded(_) | RequestKind::Media(_))
         && can_use_body_cache(&method_uc, headers, opts)
     {
         cache_path(url)
@@ -1588,11 +1611,12 @@ fn request_streaming_inner(
         // — an author-supplied `Accept` / `Accept-Language` (e.g. an XHR `setRequestHeader`) must be
         // the only such header on the wire, not be shadowed or duplicated by our default.
         let has = |n: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(n));
-        let mut req = ag
-            .request(method, url)
-            // Bound the whole request (DNS + connect + read) so one stalled connection can't
-            // hang the engine. Kept modest so a dead sub-resource fails fast.
-            .timeout(timeout);
+        let mut req = ag.request(method, url);
+        // Media reads are paced by playback. Keep the agent's connect and
+        // idle-read timeouts, but no deadline for the entire recording.
+        if !matches!(kind, RequestKind::Media(_)) {
+            req = req.timeout(timeout);
+        }
         if !has("User-Agent") {
             req = req.set("User-Agent", browser_identity::user_agent());
         }
@@ -1821,6 +1845,20 @@ fn request_streaming_inner(
             _ => None,
         }
     });
+    if let RequestKind::Media(reader) = kind {
+        if status == 200 {
+            let _ = reader.set(resp.into_reader());
+        }
+        return Ok(ResponseMeta {
+            status,
+            status_text,
+            content_type,
+            final_url,
+            headers: resp_headers,
+            cross_origin_isolated,
+            verified_ipfs: false,
+        });
+    }
     let mut cache_buf: Vec<u8> = Vec::new();
     // CORS preflight is decided from the status and headers. Do not wait
     // for a body that might never end, even on a rejected preflight.
@@ -1942,7 +1980,11 @@ fn parse_cache_header(bytes: &[u8]) -> Option<(String, String, usize)> {
 
 /// Read a previously cached subresource without opening a connection.
 pub fn cached_body(url: &str) -> Option<Vec<u8>> {
-    let mut bytes = std::fs::read(cache_path(url)?).ok()?;
+    let path = cache_path(url)?;
+    if let Some((_, bytes)) = revisit::lookup(&path, url) {
+        return Some(bytes.to_vec());
+    }
+    let mut bytes = std::fs::read(path).ok()?;
     let (_, _, offset) = parse_cache_header(&bytes)?;
     bytes.drain(..offset);
     Some(bytes)
