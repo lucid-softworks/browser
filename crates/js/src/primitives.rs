@@ -1153,11 +1153,12 @@ pub(crate) fn prim_detach_array_buffer(scope: &mut Ctx, args: NativeArgs, rv: &m
 
 /// CSSOM View measures scrollable overflow from the start of each flow
 /// axis. Flex reversals flip the main and cross axes independently.
-fn reversed_scroll_axes(style: &style::ComputedStyle) -> (bool, bool) {
+fn reversed_scroll_axes(style: &style::ComputedStyle) -> ((bool, bool), (bool, bool)) {
     use style::{Display, EdgeSide, FlexDirection, FlexWrap, WritingMode};
     let (block, inline) = style.writing_mode.start_edges(style.direction);
     let mut leftward = matches!(block, EdgeSide::Right) || matches!(inline, EdgeSide::Right);
     let mut upward = matches!(block, EdgeSide::Bottom) || matches!(inline, EdgeSide::Bottom);
+    let mut placed_from_end = (false, false);
     if matches!(style.display, Display::Flex | Display::InlineFlex) {
         let row = matches!(
             style.flex_direction,
@@ -1169,10 +1170,13 @@ fn reversed_scroll_axes(style: &style::ComputedStyle) -> (bool, bool) {
             FlexDirection::RowReverse | FlexDirection::ColumnReverse
         );
         let cross = style.flex_wrap == FlexWrap::WrapReverse;
+        // Layout already positions wrap-reverse lines from physical cross-end.
+        // Reflecting their offsets again would double-count overflowing lines.
+        placed_from_end = (cross && !horizontal, cross && horizontal);
         leftward ^= if horizontal { main } else { cross };
         upward ^= if horizontal { cross } else { main };
     }
-    (leftward, upward)
+    ((leftward, upward), placed_from_end)
 }
 
 /// `__elemMetrics(id) -> { ow, oh, ot, ol, op, sw, sh } | null`
@@ -1274,7 +1278,8 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                 .unwrap_or_default();
             with_cascade_map(&state, |doc, map| {
                 let container = map.get(&owner);
-                let (leftward, upward) = container.map(reversed_scroll_axes).unwrap_or_default();
+                let ((leftward, upward), (placed_right, placed_bottom)) =
+                    container.map(reversed_scroll_axes).unwrap_or_default();
                 // Vertical block layout already positions block children from the
                 // appropriate physical edges. Projecting again counts margins twice.
                 let vertical_blocks = container.is_some_and(|s| {
@@ -1307,11 +1312,11 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                                         )
                                 }) {
                                     let m = child_style.margin;
-                                    if leftward {
+                                    if leftward && !placed_right {
                                         let offset = rx - left - padding.left - m.left;
                                         start_x = rx + rw + offset + padding.right + m.right;
                                     }
-                                    if upward {
+                                    if upward && !placed_bottom {
                                         let offset = ry - top - padding.top - m.top;
                                         start_y = ry + rh + offset + padding.bottom + m.bottom;
                                     }
