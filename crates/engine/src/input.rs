@@ -993,7 +993,6 @@ impl Engine {
         let dw = ((self.vp_w as f32) * self.scale).round().max(1.0) as u32;
         let dh = ((self.vp_h as f32) * self.scale).round().max(1.0) as u32;
         if self.ensure_layout(dw, dh, 0.0) {
-            self.element_scroll_offsets.clear();
             self.push_layout_rects();
         }
         let Some(cache) = self.layout_cache.as_mut() else {

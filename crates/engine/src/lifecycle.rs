@@ -1205,6 +1205,10 @@ impl Engine {
         } else {
             None
         };
+        // A rebuilt tree starts in unscrolled coordinates, including when a
+        // script or resize requests layout before the next paint. Never pair its
+        // fresh rectangles with translations applied to the discarded tree.
+        self.element_scroll_offsets.clear();
         self.layout_cache = computed.map(
             |(root, content_h, root_scheme_dark, styles, viewport_scroll_hidden)| LayoutCache {
                 before_edits: None,
@@ -1736,10 +1740,6 @@ impl Engine {
             }
             changed
         });
-        if layout_changed {
-            // A rebuilt tree starts in unscrolled document coordinates.
-            self.element_scroll_offsets.clear();
-        }
         let element_scroll_changed = self.sync_element_scroll_offsets();
         if layout_changed || element_scroll_changed {
             self.push_layout_rects();
