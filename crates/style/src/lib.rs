@@ -64,8 +64,8 @@ pub(crate) use colors::*;
 pub(crate) use declaration::*;
 pub(crate) use parse_props::*;
 pub(crate) use queries::*;
-pub use variables::set_supports_declaration;
 pub(crate) use variables::*;
+pub use variables::{resolve_declaration_value, set_supports_declaration};
 
 #[cfg(test)]
 mod concurrency;
@@ -274,6 +274,14 @@ mod tests {
         assert_eq!(m[3], 2.0); // d (scale y)
         assert_eq!(m[4], 10.0); // e
         assert_eq!(m[5], 20.0); // f
+    }
+
+    #[test]
+    fn adjacent_variables_keep_separate_translation_axes() {
+        let doc = html::parse("<div style='--x:-50%;--y:-50%;translate:var(--x)var(--y)'></div>");
+        let map = cascade(&doc, &[]);
+        let div = elem(&doc, |e| e.tag == "div");
+        assert_eq!(map[&div].translate, Some([0., 0., -0.5, -0.5]));
     }
 
     #[test]

@@ -676,6 +676,9 @@ mod tests {
                     assert!(Instant::now() < until, "missing concurrent font request");
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            // Windows can inherit the listener's nonblocking mode.
+                            // Only accept should poll. Bound request reads by the timeout.
+                            stream.set_nonblocking(false).unwrap();
                             stream
                                 .set_read_timeout(Some(Duration::from_secs(5)))
                                 .unwrap();

@@ -365,6 +365,14 @@ fn apply_paint(
     mut st: PaintState,
 ) -> PaintState {
     let style = attr(el, "style").map(|s| s.to_string());
+    let paint = |name| {
+        let value = prop(el, name, &style)?;
+        Some(if let Some(cs) = cs.filter(|_| value.contains("var(")) {
+            style::resolve_declaration_value(name, &value, &cs.custom_props)
+        } else {
+            value
+        })
+    };
     // SVG `currentColor` resolves to the element's CSS `color` property. Inside a visited link, the
     // computed LinkText is mapped to VisitedText for painting (matching the painter's text mapping).
     let cur_rgb = cs.map(|c| {
@@ -378,14 +386,14 @@ fn apply_paint(
     // The `color` presentation attribute updates the inherited current color (the cascade doesn't
     // carry SVG presentation attributes). Track it through the PaintState so `currentColor` on this
     // element and its descendants resolves correctly.
-    if let Some(v) = prop(el, "color", &style) {
+    if let Some(v) = paint("color") {
         let base = st.current_color.or(cascade_current);
         if let Some(c) = resolve_paint(&v, base, base) {
             st.current_color = Some(c);
         }
     }
     let current = st.current_color.or(cascade_current);
-    if let Some(v) = prop(el, "fill", &style) {
+    if let Some(v) = paint("fill") {
         if let Some(id) = paint_url_id(&v) {
             // A `url(#id)` paint (gradient/pattern): remember the ref. If it doesn't resolve to a
             // gradient we support, use the explicit fallback paint when given (e.g.
@@ -402,7 +410,7 @@ fn apply_paint(
             st.fill = resolve_paint(&v, st.fill, current);
         }
     }
-    if let Some(v) = prop(el, "stroke", &style) {
+    if let Some(v) = paint("stroke") {
         st.stroke = resolve_paint(&v, st.stroke, current);
     }
     if let Some(v) = prop(el, "stroke-width", &style) {
@@ -2475,6 +2483,17 @@ mod tests {
             0,
             "the original defs rect is not drawn in place"
         );
+    }
+
+    #[test]
+    fn presentation_paint_resolves_inherited_variables_and_fallbacks() {
+        let doc = html::parse(
+            r#"<svg style="--ink:blue" width="20" height="10"><rect width="10" height="10" fill="var(--ink, red)"/><rect x="10" width="10" height="10" fill="var(--missing, white)"/></svg>"#,
+        );
+        let styles = style::cascade(&doc, &[]);
+        let img = rasterize_svg(&doc, svg_id(&doc), 20, 10, None, Some(&styles));
+        assert_eq!(px(&img, 5, 5), (0, 0, 255, 255));
+        assert_eq!(px(&img, 15, 5), (255, 255, 255, 255));
     }
 
     #[test]

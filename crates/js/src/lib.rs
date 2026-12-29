@@ -6858,6 +6858,23 @@ mod tests {
     }
 
     #[test]
+    fn parsed_document_has_independent_live_collections() {
+        let (doc, _) = doc_with_body("");
+        let (_,out) = run_with_dom(doc,vec![r#"
+            const page = new DOMParser().parseFromString('<html><head><script></script></head><body><a href="/">Home</a><img><form></form></body></html>', 'text/html');
+            const scripts = page.scripts;
+            const other = document.implementation.createHTMLDocument();
+            const links = other.links;
+            const result = [scripts === page.scripts, [...scripts].length, document.scripts.length, page.images.length, page.forms.length, page.plugins === page.embeds];
+            other.body.append(page.links[0]);
+            document.head.append(...page.head.children);
+            result.concat([links.length, page.links.length, scripts.length, document.scripts.length]).join('|')
+        "#.to_string()],"https://example.com/");
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("true|1|0|1|1|true|1|0|0|1"));
+    }
+
+    #[test]
     fn parsed_doctype_is_document_doctype() {
         // The parser produces a DocumentType node named "html" for `<!DOCTYPE html>`.
         let doc = html::parse("<!DOCTYPE html><html><head></head><body></body></html>");

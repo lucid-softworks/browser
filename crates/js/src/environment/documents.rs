@@ -223,6 +223,7 @@ pub(super) fn bare(ctx: &mut Ctx, mime: &str) -> Js {
         hidden(ctx, &doc, key, v)?;
     }
     call(ctx, "__cacheNode", &[raw, doc.clone()])?;
+    collections::queries::install_document_lists(ctx, &doc, id)?;
     navigation::install(ctx, &doc, id);
     accessors(ctx, &doc);
     for (k, v) in [
