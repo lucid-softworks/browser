@@ -357,7 +357,23 @@ pub(crate) enum GeneratedPseudo {
     After(dom::NodeId),
 }
 
+/// Distinguish generated boxes from their originating element in paint caches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BoxOrigin {
+    Element(dom::NodeId),
+    Before(dom::NodeId),
+    After(dom::NodeId),
+}
+
 impl LayoutBox {
+    pub fn origin(&self) -> Option<BoxOrigin> {
+        match self.generated_pseudo {
+            Some(GeneratedPseudo::Before(id)) => Some(BoxOrigin::Before(id)),
+            Some(GeneratedPseudo::After(id)) => Some(BoxOrigin::After(id)),
+            None => self.node.map(BoxOrigin::Element),
+        }
+    }
+
     /// Resolve CSS clip against the positioned box's border edges.
     pub fn clip_rect(&self) -> Option<Rect> {
         let [top, right, bottom, left] = self.style.extras.as_ref()?.clip_rect?;

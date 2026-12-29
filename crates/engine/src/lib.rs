@@ -292,7 +292,7 @@ pub struct Engine {
     bg_sources: HashMap<String, ImageSource>,
     /// Per-box composed `background-image` bitmaps (border-box device size, image placed per
     /// size/repeat/position), keyed by node id. Rebuilt each layout (`update_bg_image_bitmaps`).
-    bg_bitmaps: HashMap<dom::NodeId, DecodedImage>,
+    bg_bitmaps: HashMap<layout::BoxOrigin, DecodedImage>,
     /// The root/body `background-image` propagated to the viewport (CSS background propagation),
     /// composed at the full viewport size. Painted on the canvas after the background color; the
     /// originating box does not paint it. `None` when no root/body background image is set.
@@ -7997,6 +7997,44 @@ mod tests {
     }
 
     #[test]
+    fn positioned_ratio_resolves_border_box_and_percentage_children() {
+        let html = r#"<style>
+        body { margin:0 }
+        div { position:absolute;width:50%;aspect-ratio:1/1;box-sizing:border-box;
+              padding:10px;background:red }
+        section { height:100%;background:lime }
+        </style><div><section></section></div>"#;
+        let e = load_rendered(html, "positioned-ratio.html", 160, 120);
+        assert_eq!(px_at(&e, 40, 65), (0, 255, 0));
+        assert_eq!(px_at(&e, 40, 75), (255, 0, 0));
+        assert_eq!(px_at(&e, 40, 85), (255, 255, 255));
+    }
+
+    #[test]
+    fn generated_backgrounds_are_distinct_from_their_origin() {
+        let image = |color: &str| {
+            format!(
+                r#"url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Crect width='10' height='10' fill='{color}'/%3E%3C/svg%3E")"#
+            )
+        };
+        let html = format!(
+            r#"<style>body {{margin:0}}
+            div {{position:relative;width:90px;height:40px;background-image:{}}}
+            div::before,div::after {{content:'';position:absolute;top:0;width:30px;height:100%}}
+            div::before {{left:0;background-image:{}}}
+            div::after {{right:0;background-image:{}}}
+            </style><div></div>"#,
+            image("red"),
+            image("lime"),
+            image("blue")
+        );
+        let e = load_rendered(&html, "generated-backgrounds.html", 110, 70);
+        assert_eq!(px_at(&e, 15, 20), (0, 255, 0));
+        assert_eq!(px_at(&e, 45, 20), (255, 0, 0));
+        assert_eq!(px_at(&e, 75, 20), (0, 0, 255));
+    }
+
+    #[test]
     fn layered_url_backgrounds_keep_each_images_size_position_and_repeat() {
         let image = |color: &str| {
             format!(
@@ -10879,7 +10917,7 @@ mod tests {
             &no_canvas,
             &no_canvas,
             &no_canvas,
-            &no_canvas,
+            &HashMap::new(),
             None,
             &[],
             &mut 0,
@@ -10946,7 +10984,7 @@ mod tests {
                 &no_canvas,
                 &no_canvas,
                 &no_canvas,
-                &no_canvas,
+                &HashMap::new(),
                 None,
                 &[],
                 &mut 0,
@@ -11031,7 +11069,7 @@ mod tests {
             &no_canvas,
             &no_canvas,
             &no_canvas,
-            &no_canvas,
+            &HashMap::new(),
             None,
             &[],
             &mut 0,
