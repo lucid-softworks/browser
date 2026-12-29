@@ -520,23 +520,12 @@ impl Engine {
         let Some((_, fragment)) = url.split_once('#').filter(|(_, f)| !f.is_empty()) else {
             return;
         };
-        let bytes = percent_decode(fragment);
-        let decoded = String::from_utf8_lossy(&bytes);
-        let mut pending = vec![doc.root()];
-        let mut target = None;
-        while let Some(id) = pending.pop() {
-            let node = doc.get(id);
-            if let dom::NodeData::Element(el) = &node.data {
-                if el.id() == Some(fragment) {
-                    target = Some(id);
-                    break;
-                }
-                if target.is_none() && el.id() == Some(decoded.as_ref()) {
-                    target = Some(id);
-                }
+        let target = doc.find_fragment(fragment).or_else(|| {
+            if !fragment.contains('%') {
+                return None;
             }
-            pending.extend(node.children.iter().rev().copied());
-        }
+            doc.find_fragment(&String::from_utf8_lossy(&percent_decode(fragment)))
+        });
         if let Some(id) = target {
             self.align_fragment(id);
         }
