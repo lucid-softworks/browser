@@ -1891,6 +1891,26 @@ mod tests {
     }
 
     #[test]
+    fn explicit_gap_inheritance_preserves_computed_lengths_through_blocks() {
+        let doc = html::parse("<nav><div><ul></ul></div></nav>");
+        let list = elem(&doc, |e| e.tag == "ul");
+        let gaps = |decl: &str| {
+            let sheet = css::parse(&format!(
+                "nav {{font-size:20px; gap:1em 1.5em}} div {{font-size:10px; gap:inherit}}
+                 ul {{display:flex; gap:4px; {decl}}}"
+            ));
+            let map = cascade(&doc, &[sheet]);
+            (map[&list].row_gap, map[&list].column_gap)
+        };
+        assert_eq!(gaps("gap:inherit"), (20., 30.));
+        assert_eq!(gaps("grid-gap:Inherit; row-gap:initial"), (0., 30.));
+        assert_eq!(gaps("row-gap:inherit; grid-column-gap:inherit"), (20., 30.));
+        assert_eq!(gaps("grid-row-gap:inherit; column-gap:unset"), (20., 0.));
+        assert_eq!(gaps("gap:normal 2em; column-gap:-1px"), (0., 20.));
+        assert_eq!(gaps("gap:unset"), (0., 0.));
+    }
+
+    #[test]
     fn legacy_grid_gap_spellings_alias_the_modern_ones() {
         let doc = html::parse(r#"<html><body><div id="a"></div></body></html>"#);
         let gaps = |decl: &str| {
