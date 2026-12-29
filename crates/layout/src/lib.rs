@@ -1796,6 +1796,43 @@ mod tests {
     }
 
     #[test]
+    fn mixed_block_exports_protruding_float_to_following_siblings() {
+        for isolated in [false, true] {
+            let mut doc = dom::Document::new();
+            let root = doc.append_element(doc.root(), "div");
+            let wrap = doc.append_element(root, "div");
+            let icon = doc.append_element(wrap, "div");
+            let intro = doc.append_element(wrap, "div");
+            let next = doc.append_element(root, "div");
+            doc.append_child(next, dom::NodeData::Text("Text".into()));
+            let clear = doc.append_element(root, "div");
+            set_attr(
+                &mut doc,
+                wrap,
+                "style",
+                if isolated {
+                    "display:flow-root"
+                } else {
+                    "position:relative"
+                },
+            );
+            set_attr(&mut doc, icon, "style", "float:left;width:60px;height:90px");
+            set_attr(&mut doc, intro, "style", "height:25px");
+            set_attr(&mut doc, clear, "style", "clear:both;height:10px");
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 400., 300., &Stub, &HashMap::new(), None);
+            let height = if isolated { 90. } else { 25. };
+            assert_eq!(rect_of(&tree, wrap).height, height);
+            assert_eq!(rect_of(&tree, next).y, height);
+            assert_eq!(
+                collect_text_box_list(&tree)[0].dimensions.content.x,
+                if isolated { 0. } else { 60. }
+            );
+            assert!(rect_of(&tree, clear).y >= 90.);
+        }
+    }
+
+    #[test]
     fn float_only_paragraph_shares_its_band_unless_it_establishes_a_flow_root() {
         for isolated in [false, true] {
             let mut doc = dom::Document::new();
@@ -6074,6 +6111,30 @@ mod tests {
             sbox.dimensions.content.y,
             p_bottom
         );
+    }
+
+    #[test]
+    fn relative_inline_block_offsets_do_not_change_line_placement() {
+        let mut doc = dom::Document::new();
+        let root = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, root, "style", "width:200px");
+        let [first, next] = ["position:relative;top:30px;left:5%", ""].map(|extra| {
+            let b = doc.append_element(root, "span");
+            set_attr(
+                &mut doc,
+                b,
+                "style",
+                &format!("display:inline-block;width:60px;height:24px;{extra}"),
+            );
+            b
+        });
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let a = rect_of(&tree, first);
+        let b = rect_of(&tree, next);
+        assert_eq!((a.x, a.y), (10., 30.));
+        assert_eq!((b.x, b.y), (60., 0.));
+        assert_eq!(rect_of(&tree, root).height, 24.);
     }
 
     #[test]

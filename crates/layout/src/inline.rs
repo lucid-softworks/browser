@@ -570,15 +570,16 @@ pub(crate) fn layout_inline_children(
                     };
                     let dy = y + offset - mb.y;
                     shift_subtree(&mut ab, dx, dy);
-                    if matches!(ab.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
-                        apply_relative_offset(
-                            &mut ab,
-                            content,
-                            ctx.scrollport,
-                            styles,
-                            content.height > 0. || explicit_height(boxx, styles).is_some(),
-                        );
-                    }
+                    // Placing the margin box on the line cancels any tentative
+                    // relative offset from measuring an inline block. Apply it
+                    // at the final origin without advancing the line cursor.
+                    apply_relative_offset(
+                        &mut ab,
+                        content,
+                        ctx.scrollport,
+                        styles,
+                        content.height > 0. || explicit_height(boxx, styles).is_some(),
+                    );
                     new_children.push(ab);
                 }
             }

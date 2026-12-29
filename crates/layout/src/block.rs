@@ -867,7 +867,9 @@ fn layout_block_children_with_floats(
                     avoid_floats(child, &mut containing, &floats, styles);
                     cursor_y = containing.y;
                 }
-                let adjacent = (block && !independent).then_some(&mut floats);
+                // The document element establishes the initial formatting context.
+                let adjacent =
+                    (boxx.node.is_some() && block && !independent).then_some(&mut floats);
                 grow_stack(|| {
                     layout_block_beside_floats(
                         child, containing, ctx, styles, measurer, adjacent, basis,
@@ -967,23 +969,16 @@ fn layout_block_children_with_floats(
                 && !s.contain_height
                 && !s.contain_width
         });
-    // A block containing only floats has no in-flow height. Its floats
-    // still constrain subsequent siblings in the same formatting context.
-    if let Some(parent) = outer {
-        if !floats.is_empty()
-            && at_start
-            && cursor_y == content.y
-            && position_of(boxx, styles) == style::Position::Static
-            && boxx
-                .children
-                .iter()
-                .all(|c| float_of(c, styles) != style::Float::None)
-        {
-            floats.export_local_to(parent);
-            return 0.;
-        }
-    }
-    let height = floats.max_bottom(cursor_y) - content.y;
+    // Only a formatting context root grows to enclose its floats. In a
+    // normal block, later siblings wrap around any protruding floats even
+    // when the block also contains in-flow children.
+    let bottom = if let Some(parent) = outer {
+        floats.export_local_to(parent);
+        cursor_y
+    } else {
+        floats.max_bottom(cursor_y)
+    };
+    let height = bottom - content.y;
     // Match the vertical centering used for a button's inline contents.
     // Positioned decorations use the button's own containing block.
     if boxx.style.is_button && content.height > height {
