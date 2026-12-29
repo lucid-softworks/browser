@@ -311,6 +311,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         percent[0] += u;
         percent[3] += v;
     }
+    let drop_shadow = cs.opaque_drop_shadow();
     PaintStyle {
         color: cs.color,
         color_alpha: cs.color_alpha,
@@ -370,6 +371,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         // border-radius (all rare). border-radius lives here to keep the common PaintStyle small.
         extras: if cs.clip_rect.is_some()
             || cs.background_gradient.is_some()
+            || drop_shadow.is_some()
             || !cs.box_shadows.is_empty()
             || transform.is_some()
             || cs.border_radius != 0.0
@@ -398,7 +400,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                     _ => None,
                 },
                 background_gradient: cs.background_gradient.clone(),
-                box_shadows: cs.box_shadows.clone(),
+                box_shadows: drop_shadow.map_or_else(|| cs.box_shadows.clone(), |s| vec![s]),
                 transform,
                 transform_percent: percent,
                 transform_origin: cs.transform_origin,
