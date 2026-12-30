@@ -156,6 +156,7 @@ impl Default for ComputedStyle {
             content: None,
             placeholder_color: None,
             first_letter: None,
+            modal_backdrop: None,
             before: None,
             after: None,
             color_scheme: ColorScheme::Normal,

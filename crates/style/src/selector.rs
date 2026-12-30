@@ -2690,6 +2690,8 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          address { display: block }
          dialog { display: none; margin: auto; padding: 1em; border: 2px solid #767676; background-color: #ffffff; color: #000000 }
          dialog[open] { display: block }
+         dialog:modal { position: fixed; left: 0; right: 0; top: 0; bottom: 0 }
+         dialog:modal::backdrop { background-color: rgba(0,0,0,0.1) }
          [popover] { position: fixed; padding: 0.25em; border: 2px solid; margin: auto }
          [popover]:not(:popover-open) { display: none }
          [popover]:popover-open { display: block }

@@ -112,12 +112,12 @@ pub(crate) fn order_for_paint(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     doc: &dom::Document,
 ) {
-    // Showing popovers form independent stacking contexts above all author
+    // Modal dialogs and showing popovers form independent stacking contexts above all author
     // z-indices. Extract them before sorting so ancestor clips and transforms
     // do not apply, then append in opening order for both paint and input.
     let mut layer = Vec::new();
-    if !doc.open_popovers.is_empty() {
-        collect_popovers(root, doc, &mut layer);
+    if !doc.open_popovers.is_empty() || !doc.modal_dialogs.is_empty() {
+        collect_top_layer(root, doc, &mut layer);
         layer.sort_by_key(|(index, _)| *index);
     }
     order_context(root, styles);
@@ -127,18 +127,21 @@ pub(crate) fn order_for_paint(
     }
 }
 
-fn collect_popovers(
+fn collect_top_layer(
     parent: &mut LayoutBox,
     doc: &dom::Document,
     layer: &mut Vec<(usize, LayoutBox)>,
 ) {
     for i in (0..parent.children.len()).rev() {
         let child = &mut parent.children[i];
-        collect_popovers(child, doc, layer);
-        if let Some(index) = child
-            .node
-            .and_then(|id| doc.open_popovers.get_index_of(&id))
-        {
+        collect_top_layer(child, doc, layer);
+        if let Some(index) = child.node.and_then(|id| {
+            doc.open_popovers.get_index_of(&id).or_else(|| {
+                doc.modal_dialogs
+                    .get_index_of(&id)
+                    .map(|i| i + doc.open_popovers.len())
+            })
+        }) {
             layer.push((index, parent.children.remove(i)));
         }
     }

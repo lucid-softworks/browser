@@ -3250,6 +3250,31 @@ mod tests {
     }
 
     #[test]
+    fn modal_dialog_centers_above_content_and_intercepts_backdrop_clicks() {
+        let mut e = load_rendered(
+            r#"<style>
+            :root{--shade:rgba(0,0,0,.5)}
+            dialog{width:100%;max-width:100px;margin:20px auto;padding:0;border:none;background:red}
+            dialog::backdrop{background:var(--shade)}
+            a{position:fixed;inset:0;z-index:999;background:white}
+            </style><a href="/other"></a><dialog id="panel"><div style="height:40px"></div></dialog>
+            <script>document.querySelector("dialog").showModal()</script>"#,
+            "modal-backdrop.html",
+            300,
+            180,
+        );
+        assert_eq!(px_at(&e, 120, 30), (255, 0, 0));
+        assert_eq!(px_at(&e, 120, 65), px_at(&e, 10, 30));
+        let (r, g, b) = px_at(&e, 10, 30);
+        assert_eq!((r, g), (b, b));
+        assert!((127..=128).contains(&r));
+        assert_eq!(e.link_at(10., 30.), None);
+        e.console_eval("document.querySelector('dialog').close()");
+        e.render();
+        assert!(e.link_at(10., 30.).is_some());
+    }
+
+    #[test]
     fn popovers_receive_pointer_input_in_opening_order_above_positioned_content() {
         let mut e = load_rendered(
             r#"<style>

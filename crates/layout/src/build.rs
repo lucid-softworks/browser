@@ -401,6 +401,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             || cs.border_radius != 0.0
             || cs.border_radius_pct.is_some()
             || cs.mask_image.is_some()
+            || cs.modal_backdrop.is_some()
             || invert > 0.
             || backdrop_blur > 0.
             || cs.mask_gradient.is_some()
@@ -408,6 +409,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             || cs.extra_properties.contains_key("object-position")
         {
             Some(Box::new(PaintExtras {
+                modal_backdrop: cs.modal_backdrop,
                 clip_rect: if matches!(
                     cs.position,
                     style::Position::Absolute | style::Position::Fixed

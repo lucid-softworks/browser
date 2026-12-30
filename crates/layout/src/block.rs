@@ -1923,7 +1923,9 @@ fn layout_position_candidate(
     let explicit_h = explicit_h
         .or_else(|| boxx.textarea_height(measurer))
         .or_else(|| {
-            if replaced {
+            // The UA sizes a modal dialog to its contents even with both
+            // viewport insets specified. A definite author height still wins.
+            if replaced || cs.modal_backdrop.is_some() {
                 return None;
             }
             Some(
@@ -2115,6 +2117,30 @@ fn layout_position_candidate(
     };
     let final_height = clamp_height(boxx, final_height, cb.height, styles);
     boxx.dimensions.content.height = final_height;
+
+    // Resolve vertical auto margins once the content height is known.
+    if let (Some(top), Some(bottom)) = (inset_top, inset_bottom) {
+        if cs.margin_auto[0] || cs.margin_auto[2] {
+            let free = (cb.height
+                - top
+                - bottom
+                - own_v_edges
+                - final_height
+                - margin.top
+                - margin.bottom)
+                .max(0.);
+            let above = match (cs.margin_auto[0], cs.margin_auto[2]) {
+                (true, true) => free / 2.,
+                (true, false) => free,
+                _ => 0.,
+            };
+            margin.top += above;
+            margin.bottom += free - above;
+            boxx.dimensions.margin = margin;
+            boxx.used_margins = Some([margin.top, margin.right, margin.bottom, margin.left]);
+            shift_subtree(boxx, 0., above);
+        }
+    }
 
     // If positioned by `bottom` (no `top`), re-anchor now that height is known.
     if inset_top.is_none() {
