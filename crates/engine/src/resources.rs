@@ -1509,8 +1509,8 @@ impl ImageBudget {
                 .map_or(0, gif::Playback::frame_bytes)
     }
 
-    fn retain(&self, image: DecodedImage) -> Result<DecodedImage, String> {
-        let bytes = Self::bytes(&image);
+    fn retain<T: std::borrow::Borrow<DecodedImage>>(&self, image: T) -> Result<T, String> {
+        let bytes = Self::bytes(image.borrow());
         let mut left = self.0.lock().unwrap();
         *left = left
             .checked_sub(bytes)
@@ -1519,11 +1519,86 @@ impl ImageBudget {
     }
 }
 
+// Per-engine reuse of immutable parser images. Fetch first so freshness,
+// credentials and network observation stay with net. Compare the encoded
+// bytes too, since a URL can return different images on every navigation.
+#[derive(Default)]
+pub(crate) struct RasterCache(std::sync::Mutex<std::collections::VecDeque<CachedRaster>>);
+
+struct CachedRaster {
+    url: String,
+    encoded: Box<[u8]>,
+    image: std::sync::Arc<DecodedImage>,
+}
+
+impl CachedRaster {
+    fn bytes(&self) -> usize {
+        self.url.len() + self.encoded.len() + self.image.rgba.len()
+    }
+}
+
+impl RasterCache {
+    fn eligible(url: &str, headers: &[(String, String)]) -> bool {
+        (url.starts_with("https://") || url.starts_with("http://"))
+            && !headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("cache-control")
+                    && value.split(',').any(|v| {
+                        v.split('=')
+                            .next()
+                            .unwrap_or_default()
+                            .trim()
+                            .eq_ignore_ascii_case("no-store")
+                    })
+            })
+    }
+
+    fn decode(&self, url: &str, bytes: &[u8]) -> Option<std::sync::Arc<DecodedImage>> {
+        const LIMIT: usize = 32 * 1024 * 1024;
+        {
+            let mut entries = self.0.lock().unwrap();
+            if let Some(i) = entries.iter().position(|e| e.url == url) {
+                let entry = entries.remove(i).unwrap();
+                if &*entry.encoded == bytes {
+                    let hit = entry.image.clone();
+                    entries.push_back(entry);
+                    return Some(hit);
+                }
+            }
+        }
+        // Keep decoding outside the lock so parallel downloads stay independent.
+        let image = std::sync::Arc::new(decode_image(bytes)?);
+        if image.animation.is_none() && bytes.len() + image.rgba.len() + url.len() <= LIMIT {
+            let entry = CachedRaster {
+                url: url.to_owned(),
+                encoded: bytes.into(),
+                image: image.clone(),
+            };
+            let mut entries = self.0.lock().unwrap();
+            let mut total = entry.bytes() + entries.iter().map(CachedRaster::bytes).sum::<usize>();
+            while entries.len() >= 256 || total > LIMIT {
+                total -= entries.pop_front().unwrap().bytes();
+            }
+            entries.push_back(entry);
+        }
+        Some(image)
+    }
+}
+
 pub(crate) fn load_images(
+    batch: ImageBatch,
+    base: &str,
+    console: &mut Vec<String>,
+    images: &mut PageImages,
+) {
+    load_images_cached(batch, base, console, images, None);
+}
+
+pub(crate) fn load_images_cached(
     ImageBatch { targets, aliases }: ImageBatch,
     base: &str,
     console: &mut Vec<String>,
     images: &mut PageImages,
+    cache: Option<&RasterCache>,
 ) {
     if targets.is_empty() && aliases.is_empty() {
         return;
@@ -1536,17 +1611,25 @@ pub(crate) fn load_images(
         url: &str,
         is_object: bool,
         base: &str,
-    ) -> Option<DecodedImage> {
+        cache: Option<&RasterCache>,
+    ) -> Option<std::sync::Arc<DecodedImage>> {
         let ct = ctype.to_ascii_lowercase();
         let path = url
             .split(['?', '#'])
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
-        if is_object && is_svg_source(&ct, &path, bytes) {
-            decode_svg_object(bytes, base)
-        } else {
-            decode_any_image(bytes, ctype, url)
+        if is_svg_source(&ct, &path, bytes) {
+            return if is_object {
+                decode_svg_object(bytes, base)
+            } else {
+                decode_any_image(bytes, ctype, url)
+            }
+            .map(Into::into);
+        }
+        match cache {
+            Some(cache) => cache.decode(url, bytes),
+            None => decode_image(bytes).map(Into::into),
         }
     }
 
@@ -1556,13 +1639,14 @@ pub(crate) fn load_images(
         .into_iter()
         .partition(|(_, url, _)| url.starts_with("data:"));
 
-    let mut results: Vec<(dom::NodeId, String, Result<DecodedImage, String>)> = Vec::new();
+    let mut results = Vec::new();
     let budget = ImageBudget::new(images);
     for (node, url, is_object) in data_targets {
         let r = decode_data_url(&url)
             .ok_or_else(|| "malformed data: URL".to_string())
             .and_then(|b| {
-                decode_src(&b, "", &url, is_object, base).ok_or_else(|| "decode failed".to_string())
+                decode_src(&b, "", &url, is_object, base, None)
+                    .ok_or_else(|| "decode failed".to_string())
             });
         results.push((node, url, r.and_then(|image| budget.retain(image))));
     }
@@ -1587,6 +1671,8 @@ pub(crate) fn load_images(
                                         &url,
                                         is_object,
                                         base,
+                                        cache
+                                            .filter(|_| RasterCache::eligible(&url, &resp.headers)),
                                     )
                                     .ok_or_else(|| "decode failed".to_string())
                                 });
@@ -1605,7 +1691,7 @@ pub(crate) fn load_images(
     for (node, url, r) in results {
         match r {
             Ok(img) => {
-                images.insert(node, img.into());
+                images.insert(node, img);
             }
             Err(e) => {
                 let label = if url.starts_with("data:") {
@@ -2355,6 +2441,53 @@ pub(crate) fn draw_run_with_fill(
 #[cfg(test)]
 mod image_budget_tests {
     use super::*;
+
+    #[test]
+    fn cached_rasters_require_identical_bytes_and_count_toward_page_limit() {
+        let png = |color: u8| {
+            let mut data = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(1, 1, image::Rgba([color, 0, 0, 255]))
+                .write_to(&mut data, image::ImageFormat::Png)
+                .unwrap();
+            data.into_inner()
+        };
+        let cache = RasterCache::default();
+        let url = "https://example.org/image.png";
+        let red = png(255);
+        let first = cache.decode(url, &red).unwrap();
+        let hit = cache.decode(url, &red).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &hit));
+        assert!(ImageBudget(3.into()).retain(hit).is_err());
+        let changed = cache.decode(url, &png(0)).unwrap();
+        assert_eq!(changed.rgba[0], 0);
+        assert_eq!(first.rgba[0], 255);
+        assert!(cache.decode(url, b"broken").is_none());
+        assert!(RasterCache::eligible(url, &[]));
+        assert!(!RasterCache::eligible(
+            url,
+            &[("cache-control".into(), "private, NO-STORE".into())]
+        ));
+        assert!(!RasterCache::eligible("file:///photo.png", &[]));
+    }
+
+    #[test]
+    fn raster_cache_evicts_cold_entries_first() {
+        let mut data = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(1, 1)
+            .write_to(&mut data, image::ImageFormat::Png)
+            .unwrap();
+        let bytes = data.into_inner();
+        let cache = RasterCache::default();
+        for i in 0..256 {
+            cache.decode(&i.to_string(), &bytes).unwrap();
+        }
+        cache.decode("0", &bytes).unwrap();
+        cache.decode("256", &bytes).unwrap();
+        let entries = cache.0.lock().unwrap();
+        assert_eq!(entries.len(), 256);
+        assert!(entries.iter().any(|e| e.url == "0"));
+        assert!(!entries.iter().any(|e| e.url == "1"));
+    }
 
     #[test]
     fn catalog_admits_distinct_thumbnails_and_aliases_beyond_256() {
