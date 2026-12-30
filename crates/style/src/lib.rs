@@ -3736,6 +3736,34 @@ mod tests {
     }
 
     #[test]
+    fn generated_overlays_do_not_repaint_the_originating_image() {
+        let doc = html::parse("<section>Headline</section>");
+        let sheets = [css::parse(
+            r#"
+            section { position: relative; background-image: url(photo.png); background-size: cover }
+            section::before { content: ""; position: absolute; inset: 0; background-color: rgba(51,55,65,.7) }
+            section::after { content: ""; background-image: url(icon.png) }
+        "#,
+        )];
+        let id = elem(&doc, |el| el.tag == "section");
+        let styles = cascade(&doc, &sheets);
+        let host = &styles[&id];
+        let computed = compute_pseudo_style(&doc, &sheets, id, host, "before").unwrap();
+        for overlay in [host.before.as_deref().unwrap(), &computed] {
+            assert_eq!(overlay.get_property("background-image"), "none");
+            assert_eq!(overlay.background_color, Some((51, 55, 65)));
+            assert_eq!(overlay.background_size, BgSize::Auto);
+        }
+        assert!(host.get_property("background-image").contains("photo.png"));
+        assert!(host
+            .after
+            .as_ref()
+            .unwrap()
+            .get_property("background-image")
+            .contains("icon.png"));
+    }
+
+    #[test]
     fn compute_pseudo_style_cascades_pseudo_values() {
         let sheet = css::parse(
             r#"#x { color: rgb(0, 0, 1) }

@@ -2392,23 +2392,21 @@ pub(crate) fn compute_element_style<'a>(
     (style, vars)
 }
 
-/// Cascade a pseudo-element against its originating style. Only generated boxes
-/// (`::before` and `::after`) require a content value and an element for attr().
-fn cascade_pseudo(
-    element_style: &ComputedStyle,
-    generated: Option<&dom::ElementData>,
-    matches: &[(u8, u32, usize, &[(String, String)], Option<&str>)],
-    vars: &HashMap<String, String>,
-) -> Option<Box<ComputedStyle>> {
-    if matches.is_empty() {
-        return None;
-    }
-    // Start from values inherited from the originating element (a fresh element-style snapshot,
-    // already carrying the element's inherited typography/color), but reset the non-inherited
-    // box/content fields to initial.
+/// Generated boxes and CSSOM queries inherit the same typography and
+/// custom properties, but must not repaint the originating background.
+fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     let mut ps = element_style.clone();
     ps.background_color = None;
+    ps.background_alpha = 255;
+    ps.bg_is_currentcolor = false;
+    ps.bg_is_system = false;
     ps.background_gradient = None;
+    ps.background_image_url = None;
+    ps.background_size = BgSize::Auto;
+    ps.background_position = (BgLen::Pct(0.), BgLen::Pct(0.));
+    ps.background_repeat = BgRepeat::Repeat;
+    ps.extra_properties
+        .retain(|key, _| !key.starts_with("background-"));
     ps.mask_image = None;
     ps.box_shadows = Vec::new();
     ps.transform = None;
@@ -2458,6 +2456,21 @@ fn cascade_pseudo(
     ps.first_letter = None;
     ps.before = None;
     ps.after = None;
+    ps
+}
+
+/// Cascade a pseudo-element against its originating style. Only generated boxes
+/// (`::before` and `::after`) require a content value and an element for attr().
+fn cascade_pseudo(
+    element_style: &ComputedStyle,
+    generated: Option<&dom::ElementData>,
+    matches: &[(u8, u32, usize, &[(String, String)], Option<&str>)],
+    vars: &HashMap<String, String>,
+) -> Option<Box<ComputedStyle>> {
+    if matches.is_empty() {
+        return None;
+    }
+    let mut ps = initial_pseudo_style(element_style);
 
     // Apply matching rules in cascade order (origin, specificity, source order ascending → winner
     // last). The inheritance source for `currentColor`/`inherit` is the originating element.
@@ -2575,61 +2588,8 @@ pub fn compute_pseudo_style(
         ));
     }
 
-    // Inherit typography/color from the originating element, then reset the box / non-inherited
-    // fields to their initial values (same reset list as `cascade_pseudo`).
-    let mut ps = element_style.clone();
-    ps.background_color = None;
-    ps.background_gradient = None;
-    ps.mask_image = None;
-    ps.box_shadows = Vec::new();
-    ps.transform = None;
-    ps.transform_percent = [0.; 4];
-    ps.translate = None;
-    ps.transform_origin = (0.5, 0.5);
-    ps.margin = Edges::default();
-    ps.padding = Edges::default();
-    ps.padding_pct = Edges::default();
-    ps.float = Float::None;
-    ps.clear = Clear::None;
-    ps.border = Edges::default();
-    ps.border_color = element_style.color;
-    ps.width = None;
-    ps.width_pct = None;
-    ps.width_pct_offset = 0.;
-    ps.width_math = None;
-    ps.width_ch = None;
-    ps.max_width_ch = None;
-    ps.margin_ch = [0.; 4];
-    ps.margin_pct = [None; 4];
-    ps.margin_math = None;
-    ps.height = None;
-    ps.height_pct = None;
-    ps.height_pct_offset = 0.;
-    ps.min_width = None;
-    ps.max_width = None;
-    ps.min_height = None;
-    ps.max_height = None;
-    ps.position = Position::Static;
-    ps.top_spec = InsetValue::Auto;
-    ps.right_spec = InsetValue::Auto;
-    ps.bottom_spec = InsetValue::Auto;
-    ps.left_spec = InsetValue::Auto;
-    ps.top = None;
-    ps.right = None;
-    ps.bottom = None;
-    ps.left = None;
-    ps.z_index = None;
-    ps.opacity = 1.0;
-    ps.border_radius = 0.0;
-    ps.border_radius_pct = None;
-    ps.display = Display::Inline; // generated content is inline by default
-    ps.display_block = false;
+    let mut ps = initial_pseudo_style(element_style);
     ps.display_none = false;
-    ps.content = None;
-    ps.extra_properties.remove("content");
-    ps.first_letter = None;
-    ps.before = None;
-    ps.after = None;
 
     // The originating element's custom-property environment is inherited by its pseudos. Rebuild it
     // here from the element's matching declarations (the cascade doesn't expose the stored map).
