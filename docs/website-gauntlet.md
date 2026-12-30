@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 62 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 938 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 63 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 937 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -166,7 +166,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 97 | [webassembly.github.io/spec/core/](https://webassembly.github.io/spec/core/) | ✅ 100% passing | 🟠 184.3 / 56.7 | 🟢 5.3 / 76.0 | [fca5fd23](https://github.com/lucid-softworks/browser/commit/fca5fd239189e8792489655c5d618cd1e33faf5e) · Verified Introduction, Back, 600 px layout, fixed sidebar and 116 “memory” results through to the Memories section and its formulas. [Repeat loads with MathJax trail Chromium](https://github.com/lucid-softworks/browser/issues/1642). |
 | 98 | [unicode.org](https://unicode.org) | ✅ 100% passing | 🟢 122.9 / 326.7 | 🟢 45.8 / 92.0 | [8e0aa0dc](https://github.com/lucid-softworks/browser/commit/8e0aa0dc7bb3bb23e23dafd6bae83fb30391038f) · Verified “5 Myths of i18n”, Back, the 600 px menu and About submenu, and the video embed request on scroll. Timed the [HTTPS homepage](https://home.unicode.org/) directly because Untitled follows the HTTP refresh target and Chromium upgrades it. |
 | 99 | [iana.org](https://iana.org) | ✅ 100% passing | 🟠 178.6 / 79.3 | 🟢 29.2 / 36.0 | [9e7cc2ce](https://github.com/lucid-softworks/browser/commit/9e7cc2ce5dd7dc8d526e974cc2f7412e435e9841) · Verified Learn more, About sidebar, Back, Domain Names at 600 px, 1,603 TLD records, .aaa navigation and filtering to .aero. [Repeat loads](https://github.com/lucid-softworks/browser/issues/1646) and the [TLD database](https://github.com/lucid-softworks/browser/issues/1645) still trail Chromium. |
-| 100 | [en.wikipedia.org/wiki/Barack_Obama](https://en.wikipedia.org/wiki/Barack_Obama) | 🟡 Partial |  |  | **MINI-BOSS** Massive DOM, citations, infoboxes, tables, and complex CSS. **Sweep** · JavaScript stopped even on a minimal retry. [#704](https://github.com/lucid-softworks/browser/issues/704) |
+| 100 | [en.wikipedia.org/wiki/Barack_Obama](https://en.wikipedia.org/wiki/Barack_Obama) | ✅ 100% passing | 🟠 2238.0 / 383.6 | 🟢 28.4 / 188.0 | **MINI-BOSS** · [4eb3e1c0](https://github.com/lucid-softworks/browser/commit/4eb3e1c0c60cfb0ad33813a9f7c5b0ae9a5f4d93) · Verified 496 citations, 46 tables, portrait infobox, first note and backlink, section navigation, dark mode and 600 px wrapping. The earlier script stop did not recur. [Full loads trail Chromium](https://github.com/lucid-softworks/browser/issues/1648). |
 
 ## Tier 2
 

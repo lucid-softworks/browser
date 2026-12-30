@@ -3418,6 +3418,21 @@ mod tests {
     }
 
     #[test]
+    fn transparent_inline_text_hits_the_enclosing_link() {
+        let mut e = load_rendered(
+            r##"<body style="margin:0"><p style="margin:0"><sup><a id="note" href="#ref"><span style="pointer-events:none"><span>[</span>a<span>]</span></span></a></sup></p>
+            <script>document.addEventListener('click', e => { e.preventDefault(); document.body.dataset.hit = e.target.id; })</script>"##,
+            "browser_inline_pointer_parent.html",
+            300,
+            200,
+        );
+        assert_eq!(e.console_eval("document.elementFromPoint(3,6).id"), "note");
+        e.render();
+        assert!(e.dispatch_click(3., 6.));
+        assert_eq!(e.body_attr("data-hit").as_deref(), Some("note"));
+    }
+
+    #[test]
     fn pointer_events_none_skips_overlay_but_allows_descendant_opt_in() {
         let mut e = load_rendered(
             r#"<body style="margin:0">

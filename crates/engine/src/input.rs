@@ -191,7 +191,7 @@ impl Engine {
     pub(crate) fn mouse_target(&self, x: f32, y: f32) -> Option<dom::NodeId> {
         let root = &self.layout_cache.as_ref()?.root;
         let hit = deepest_box_at(root, x + self.scroll_x, y + self.scroll_y)?;
-        let mut id = hit.node?;
+        let mut id = hit.pointer_node()?;
         let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
             return None;
         };

@@ -2027,10 +2027,17 @@ impl HasCache {
     // In document order, each sibling list needs only two forward cursors:
     // the current anchor and the first matching element after that anchor.
     fn relative(&self, doc: &dom::Document, id: dom::NodeId, sel: &ComplexSelector) -> bool {
-        let [(_, next), (comb @ (Combinator::NextSibling | Combinator::SubsequentSibling), _)] =
+        let [prefix @ .., (_, next), (comb @ (Combinator::NextSibling | Combinator::SubsequentSibling), _)] =
             sel.parts.as_slice()
         else {
             return relative_matches(doc, id, &sel.parts);
+        };
+        // For chains such as :has(+ span + a), reuse the cursor for the
+        // first step but require the whole suffix to match at that sibling.
+        let matches = |n| {
+            compound_matches(doc, n, next, None)
+                && (prefix.is_empty()
+                    || relative_matches(doc, n, &sel.parts[..sel.parts.len() - 1]))
         };
         let Some(parent) = parent_of(doc, id) else {
             return false;
@@ -2066,12 +2073,12 @@ impl HasCache {
                 .iter()
                 .copied()
                 .find(|&n| el_of(doc, n).is_some())
-                .is_some_and(|n| compound_matches(doc, n, next, None));
+                .is_some_and(matches);
         }
         if cursor.next_match < start {
             cursor.next_match = children[start..]
                 .iter()
-                .position(|&n| compound_matches(doc, n, next, None))
+                .position(|&n| matches(n))
                 .map_or(children.len(), |offset| start + offset);
         }
         cursor.next_match < children.len()
@@ -2112,11 +2119,14 @@ fn sibling_prefix_matches_uncached_search_across_parents_and_backtracking() {
         "ol > b ~ li",
         "b ~ li ~ li",
         "li:not(b ~ li)",
+        "li:has(+ li + b)",
+        "li:has(~ li + b)",
+        "li:has(+ li + li)",
     ] {
         let compiled = compile_selector(source).unwrap();
         let cache = HasCache::default();
         for list in [&lists[0], &lists[1], &lists[0]] {
-            for i in [0, 4, 6, 8, 9, 20, 6, 8, 24, 1] {
+            for i in [0, 4, 5, 6, 8, 9, 20, 6, 8, 24, 1] {
                 let id = list[i];
                 assert_eq!(
                     match_selector(&doc, id, &compiled.selector, Some(&cache)),
