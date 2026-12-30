@@ -329,19 +329,22 @@ pub(crate) fn retire_children(scope: &mut Ctx, parent: &Value) {
     }
 }
 
-fn remove_frame(scope: &mut Ctx, node_id: u32, parent_addr: Option<usize>) {
+/// A frame is identified by its node within its parent realm. Creating a
+/// sibling leaves the registry intact and has no retired heap to collect.
+fn remove_frame(scope: &mut Ctx, node_id: u32, parent_addr: Option<usize>) -> bool {
     let retired = with_frames(scope, |r, scope| {
         let mut frames = r.borrow_mut();
-        let (retired, live): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut *frames).into_iter().partition(|f| {
-                f.node_id == node_id && scope.object_addr(&f.parent.global) == parent_addr
-            });
-        *frames = live;
-        retired
+        let index = frames.iter().position(|f| {
+            f.node_id == node_id && scope.object_addr(&f.parent.global) == parent_addr
+        })?;
+        Some(frames.remove(index))
     });
-    for frame in retired {
-        frame.context.retire(scope);
-    }
+    let Some(frame) = retired else {
+        return false;
+    };
+    // Retiring a realm can recursively remove children from this registry.
+    frame.context.retire(scope);
+    true
 }
 
 /// Discard browsing contexts removed with a DOM subtree, including cached parent-side facades.
@@ -849,7 +852,7 @@ fn build_browsing_context(
     }
 
     // Replace the old document and all of its descendant browsing contexts.
-    remove_frame(scope, node_id, parent_addr);
+    let replaced = remove_frame(scope, node_id, parent_addr);
     with_frames(scope, |r, _scope| {
         r.borrow_mut().push(FrameRealm {
             node_id,
@@ -868,7 +871,9 @@ fn build_browsing_context(
             host: frame_host,
         })
     });
-    scope.collect_garbage_for_host();
+    if replaced {
+        scope.collect_garbage_for_host();
+    }
     true
 }
 
@@ -1409,6 +1414,14 @@ mod retirement_tests {
                     .unwrap();
                 Rc::downgrade(&state)
             });
+            let (id, parent) = with_frames(ctx, |r, ctx| {
+                let frames = r.borrow();
+                let frame = frames.last().unwrap();
+                (frame.node_id, ctx.object_addr(&frame.parent.global))
+            });
+            assert!(!remove_frame(ctx, id + 1, parent));
+            assert!(!remove_frame(ctx, id, None));
+            assert!(old.upgrade().is_some());
             let replaced = eval_source(
                 ctx,
                 "hostTestBridge.__iframeLoad(f.__node, 'about:blank', '<body>second</body>');",
