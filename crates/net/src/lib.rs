@@ -1437,6 +1437,14 @@ pub struct RequestFailure {
 }
 
 impl RequestFailure {
+    fn http(status: u16, url: &str) -> Self {
+        Self {
+            status,
+            category: "http",
+            message: format!("HTTP error status {status} for {url}"),
+        }
+    }
+
     pub fn is_connection_error(&self) -> bool {
         // A server that presented an invalid certificate is reachable. Do not
         // fall back to cleartext HTTP when the user omitted the scheme.
@@ -1578,6 +1586,18 @@ fn request_streaming_inner(
                 verified_ipfs: false,
             });
         }
+    }
+
+    // Only an anonymous, cache-enabled plain subresource GET can reuse
+    // a missing response. Fetch/XHR and navigations need the actual body.
+    let missing_key = memory_key.filter(|_| {
+        anonymous
+            && matches!(kind, RequestKind::Resource)
+            && !url.contains('@')
+            && url.len() <= 4096
+    });
+    if missing_key.is_some_and(|key| revisit::missing(key, url)) {
+        return Err(RequestFailure::http(404, url));
     }
 
     // Whether this method carries a request body.
@@ -1789,11 +1809,10 @@ fn request_streaming_inner(
                     std::thread::sleep(backoff(attempt).min(remaining()));
                     continue;
                 }
-                return Err(RequestFailure {
-                    status: code,
-                    category: "http",
-                    message: format!("HTTP error status {code} for {url}"),
-                });
+                if let Some(key) = missing_key.filter(|_| conditional.is_none()) {
+                    revisit::remember_missing(key, url, &resp);
+                }
+                return Err(RequestFailure::http(code, url));
             }
             // Transport/connection error (reset, timeout, DNS): a single quick retry only, so a
             // stalled resource can't multiply an 8s timeout into a minute-long page-load freeze.
@@ -1827,6 +1846,10 @@ fn request_streaming_inner(
             u.to_string()
         }
     };
+
+    if (200..400).contains(&status) {
+        revisit::forget_missing(url);
+    }
 
     // Store any Set-Cookie headers from the final response into our shared jar so that
     // document.cookie can see them (and subsequent requests will send them). A non-credentialed
