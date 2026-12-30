@@ -1850,6 +1850,55 @@ mod tests {
     }
 
     #[test]
+    fn gradient_layers_show_the_backdrop_through_the_foreground() {
+        for prop in ["background", "background-image"] {
+            let html = format!(
+                "<!doctype html><style>body{{margin:0}}div{{width:100px;height:100px;
+                {prop}:radial-gradient(50% 50% at 50% 50%,rgba(255,0,0,.5) 20%,transparent 80%),
+                linear-gradient(blue,blue)}}</style><div></div>"
+            );
+            let mut e = load_rendered(&html, "gradient-layers.html", 100, 100);
+            let fb = e.render();
+            assert_eq!(&fb.pixels[..4], &[0, 0, 255, 255], "{prop}");
+            // Halfway to transparent, red still contributes a quarter.
+            let mid = 4 * (50 * 100 + 75);
+            assert!(
+                fb.pixels[mid].abs_diff(62) <= 2,
+                "{prop}: {}",
+                fb.pixels[mid]
+            );
+            let center = 4 * (50 * 100 + 50);
+            let pixel = &fb.pixels[center..center + 4];
+            assert!(
+                pixel[0].abs_diff(128) <= 1
+                    && pixel[1] == 0
+                    && pixel[2].abs_diff(128) <= 1
+                    && pixel[3] == 255,
+                "{prop}: {pixel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gradient_layers_share_the_overflow_clip_and_keep_their_original_size() {
+        let mut e = load_rendered(
+            "<!doctype html><style>body{margin:0;background:white}
+             div{width:50px;height:50px;overflow:hidden}
+             section{width:100px;height:100px;background:
+               radial-gradient(50% 50% at 50% 50%,red 50%,transparent 80%),
+               linear-gradient(blue,blue)}</style><div><section></section></div>",
+            "gradient-clip.html",
+            100,
+            100,
+        );
+        let fb = e.render();
+        let pixel = |x: usize, y: usize| &fb.pixels[(y * 100 + x) * 4..][..4];
+        assert_eq!(pixel(49, 49), &[255, 0, 0, 255]);
+        assert_eq!(pixel(51, 51), &[255; 4]);
+        assert_eq!(pixel(0, 0), &[0, 0, 255, 255]);
+    }
+
+    #[test]
     fn gradient_clips_to_descendant_glyphs_and_leaves_padding_clear() {
         for clip in ["background-clip", "-webkit-background-clip"] {
             let mut e = load_rendered(
