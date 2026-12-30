@@ -8234,6 +8234,26 @@ mod tests {
     }
 
     #[test]
+    fn static_clip_preserves_dropdown_order_inside_positioned_column() {
+        let html = r#"<style>
+          body {margin:0}
+          section {overflow:hidden;height:70px}
+          main,div {position:relative}
+          div {height:30px}
+          a {position:absolute;top:100%;left:0;width:80px;height:100px;z-index:10;background:lime}
+          aside {position:relative;height:100px;background:red}
+        </style><section><main><div><a href="https://example.org/platform"></a></div>
+        </main><aside></aside></section>"#;
+        let e = load_rendered(html, "dropdown_static_clip.html", 160, 140);
+        assert_eq!(px_at(&e, 20, 50), (0, 255, 0));
+        assert_eq!(
+            e.link_at(20., 50.),
+            Some("https://example.org/platform".into())
+        );
+        assert_eq!(e.link_at(20., 90.), None);
+    }
+
+    #[test]
     fn absolute_controls_stack_across_auto_wrappers_and_respect_clips() {
         for (name, wrapper, expected) in [
             ("auto", "", "control"),

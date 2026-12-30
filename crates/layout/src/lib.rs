@@ -7743,6 +7743,74 @@ mod tests {
     }
 
     #[test]
+    fn carousel_slide_uses_generated_padding_and_centers_oversized_image() {
+        let mut doc = dom::Document::new();
+        let track = doc.append_element(doc.root(), "div");
+        let slide = doc.append_element(track, "div");
+        let image = doc.append_element(slide, "img");
+        set_attr(&mut doc, track, "style", "width:1600px");
+        set_attr(
+            &mut doc,
+            slide,
+            "style",
+            "width:320px;height:100%;min-height:1px;float:left;position:relative;overflow:hidden",
+        );
+        set_attr(
+            &mut doc,
+            image,
+            "style",
+            "display:block;position:absolute;inset:0;margin:auto;max-width:100%;height:auto",
+        );
+        let mut styles = style::cascade(&doc, &[]);
+        let mut before = pseudo_style("");
+        before.display = style::Display::Block;
+        before.width_pct = Some(1.);
+        before.padding_pct.top = 0.5625;
+        styles.get_mut(&slide).unwrap().before = Some(Box::new(before));
+        let tree = layout_document(
+            &doc,
+            &styles,
+            800.,
+            600.,
+            &Stub,
+            &HashMap::from([(image, (640., 480.))]),
+            None,
+        );
+        let r = rect_of(&tree, image);
+        let b = rect_of(&tree, slide);
+        assert_eq!(
+            (b.height, r.width, r.height, r.y - b.y),
+            (180., 320., 240., -30.)
+        );
+    }
+
+    #[test]
+    fn carousel_inline_block_logo_respects_max_height() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let image = doc.append_element(parent, "img");
+        set_attr(&mut doc, parent, "style", "width:125px;text-align:center");
+        set_attr(
+            &mut doc,
+            image,
+            "style",
+            "display:inline-block;width:auto;max-height:36px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(
+            &doc,
+            &styles,
+            800.,
+            600.,
+            &Stub,
+            &HashMap::from([(image, (600., 180.))]),
+            None,
+        );
+        let r = rect_of(&tree, image);
+        assert_eq!((r.width, r.height), (120., 36.));
+    }
+
+    #[test]
     fn empty_generated_flex_item_retains_its_size_and_alignment() {
         let mut doc = dom::Document::new();
         let button = doc.append_element(doc.root(), "div");

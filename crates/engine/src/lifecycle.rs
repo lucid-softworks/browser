@@ -1668,19 +1668,14 @@ impl Engine {
             LoadState::Loaded { url, .. } => url.clone(),
             _ => String::new(),
         };
-        for bg in targets.iter().flat_map(|(_, _, layers)| layers) {
-            if self.bg_sources.contains_key(&bg.url) {
-                continue;
-            }
-            if let Some(src) = load_bg_source(&bg.url, &base, self.font.as_ref()) {
-                self.bg_sources.insert(bg.url.clone(), src);
-            }
-        }
-        let live: std::collections::HashSet<&String> = targets
+        let mut live = std::collections::HashSet::new();
+        let missing: Vec<_> = targets
             .iter()
             .flat_map(|(_, _, layers)| layers)
-            .map(|b| &b.url)
+            .map(|bg| &bg.url)
+            .filter(|&url| live.insert(url) && !self.bg_sources.contains_key(url))
             .collect();
+        load_bg_sources(&missing, &base, self.font.as_ref(), &mut self.bg_sources);
         self.bg_sources.retain(|k, _| live.contains(k));
 
         // CSS background propagation: the root (`<html>`) background image — or the `<body>`'s when

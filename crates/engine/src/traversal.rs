@@ -815,6 +815,97 @@ fn secure_backgrounds_upgrade_only_matching_origins() {
     );
 }
 
+/// Overlap independent network reads, keeping at most one image batch in
+/// flight. Decode on the calling thread, including SVG text and font access.
+pub(crate) fn load_bg_sources(
+    missing: &[&String],
+    base: &str,
+    font: Option<&SystemFont>,
+    sources: &mut HashMap<String, ImageSource>,
+) {
+    let mut requests = Vec::new();
+    for &url in missing {
+        if url.trim().starts_with("data:") || missing.len() == 1 {
+            if let Some(image) = load_bg_source(url, base, font) {
+                sources.insert(url.clone(), image);
+            }
+        } else if let Some(abs) = background_request_url(base, url.trim()) {
+            requests.push((url, abs));
+        }
+    }
+    for batch in requests.chunks(MAX_CONCURRENT_IMAGE_FETCHES) {
+        std::thread::scope(|scope| {
+            let pending: Vec<_> = batch
+                .iter()
+                .map(|&(url, ref abs)| {
+                    let observer = net::NetworkObserver::current();
+                    let request = scope.spawn(move || {
+                        let _guard = observer.enter();
+                        net::fetch(abs)
+                    });
+                    (url, abs, request)
+                })
+                .collect();
+            for (url, abs, request) in pending {
+                let Ok(Ok(response)) = request.join() else {
+                    continue;
+                };
+                if let Some(image) =
+                    decode_image_source_with_font(&response.body, &response.content_type, abs, font)
+                {
+                    sources.insert(url.clone(), image);
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn background_requests_overlap_before_either_response() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::time::{Duration, Instant};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let start = Instant::now();
+        let mut clients = Vec::new();
+        while clients.len() < 2 && start.elapsed() < Duration::from_secs(5) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                        line.clear();
+                    }
+                    clients.push(stream);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2"/></svg>"#;
+        for mut client in clients {
+            write!(client,"HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{svg}",svg.len()).unwrap();
+        }
+    });
+    let mut images = HashMap::new();
+    load_bg_sources(
+        &[&"a.svg".to_owned(), &"b.svg".to_owned()],
+        &base,
+        None,
+        &mut images,
+    );
+    server.join().unwrap();
+    assert_eq!(images.len(), 2);
+}
+
 /// Fetch + decode a `background-image` source `url` (resolved against `base`) into a decoded RGBA
 /// image at natural size. Handles `data:` URLs and http(s); SVG is rasterized at its intrinsic size
 /// with its unrounded intrinsic ratio retained for sizing. Returns `None` on fetch/decode failure.

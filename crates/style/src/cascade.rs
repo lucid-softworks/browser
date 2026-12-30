@@ -2370,6 +2370,9 @@ fn cascade_pseudo(
     ps.transform_origin = (0.5, 0.5);
     ps.margin = Edges::default();
     ps.padding = Edges::default();
+    ps.padding_pct = Edges::default();
+    ps.float = Float::None;
+    ps.clear = Clear::None;
     ps.border = Edges::default();
     ps.border_color = element_style.color;
     ps.width = None;
@@ -2538,6 +2541,9 @@ pub fn compute_pseudo_style(
     ps.transform_origin = (0.5, 0.5);
     ps.margin = Edges::default();
     ps.padding = Edges::default();
+    ps.padding_pct = Edges::default();
+    ps.float = Float::None;
+    ps.clear = Clear::None;
     ps.border = Edges::default();
     ps.border_color = element_style.color;
     ps.width = None;
