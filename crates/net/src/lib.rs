@@ -1545,14 +1545,15 @@ fn request_streaming_inner(
     let cache = cache_path
         .as_ref()
         .filter(|_| !navigation || cookie_header.is_empty());
-    // Only anonymous requests can populate the memory cache. Script-written
-    // cookies do not invalidate an anonymous static response unless the server
-    // varies on Cookie. Never reuse it with a server-issued session cookie.
+    // Credentialed document entries are memory-only and restricted to
+    // identical navigation cookies. Static resources use anonymous entries.
     let memory_key = cache_path
         .as_deref()
         .filter(|_| url.starts_with("https://") && !url.contains('?'));
     let anonymous = cookie_header.is_empty();
-    if let Some((meta, bytes)) = memory_key.and_then(|key| revisit::lookup(key, url)) {
+    if let Some((meta, bytes)) = memory_key.and_then(|key| {
+        revisit::lookup_for_request(key, url, navigation.then_some(cookie_header.as_str()))
+    }) {
         on_chunk(&bytes, Some((&meta.final_url, &meta.content_type)));
         return Ok(meta);
     }
@@ -1932,12 +1933,15 @@ fn request_streaming_inner(
             }
         });
     let mut memory_expiry = memory_key.and_then(|_| {
-        if want_cache
-            || !anonymous
-            || !cookie_header.is_empty()
-            || status != 200
-            || final_url != destination
-        {
+        if want_cache || status != 200 || final_url != destination {
+            return None;
+        }
+        if navigation && redirects == 0 && !anonymous {
+            let expiry = revisit::public_document_expiry(&resp)?;
+            // Do not cache across a login, logout or cookie rotation.
+            return (cookies_for_request(url) == cookie_header).then_some(expiry);
+        }
+        if !anonymous || !cookie_header.is_empty() {
             return None;
         }
         let expiry = revisit::expiry(&resp)?;
@@ -2046,7 +2050,14 @@ fn request_streaming_inner(
         verified_ipfs: false,
     };
     if let (Some(key), Some(expiry)) = (memory_key, memory_expiry) {
-        revisit::store(key, url, expiry, &meta, cache_buf);
+        revisit::store(
+            key,
+            url,
+            expiry,
+            &meta,
+            cache_buf,
+            (!anonymous).then_some(cookie_header),
+        );
     } else if let Some((key, expiry)) = revalidate {
         revisit::remember(
             key,
