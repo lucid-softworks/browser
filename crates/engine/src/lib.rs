@@ -11040,7 +11040,8 @@ mod tests {
         );
         let base = "https://example.com/";
         let (_, logs) = run_scripts(html::parse(&html), base);
-        let (_, _, live_logs) = start_session(html::parse(&html), base, base, None, None::<fn()>);
+        let (_, _, live_logs) =
+            start_session(html::parse(&html), base, base, None, None::<fn()>, None);
         std::fs::remove_file(path).unwrap();
         for lines in [logs, live_logs] {
             assert!(lines.iter().any(|s| s == "ready 110 109"), "{lines:?}");

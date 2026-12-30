@@ -17,17 +17,18 @@ pub enum ScriptSource {
 pub fn collect_script_sources(doc: &dom::Document, base: &str) -> Vec<ScriptSource> {
     collect_script_slots(doc, base)
         .into_iter()
-        .map(|(_, source)| source)
+        .map(|slot| slot.source)
         .collect()
 }
 
-fn collect_script_slots(doc: &dom::Document, base: &str) -> Vec<(dom::NodeId, ScriptSource)> {
-    fn walk(
-        doc: &dom::Document,
-        id: dom::NodeId,
-        base: &str,
-        out: &mut Vec<(dom::NodeId, ScriptSource)>,
-    ) {
+pub(crate) struct ClassicSlot {
+    node: dom::NodeId,
+    source: ScriptSource,
+    deferred_network: bool,
+}
+
+fn collect_script_slots(doc: &dom::Document, base: &str) -> Vec<ClassicSlot> {
+    fn walk(doc: &dom::Document, id: dom::NodeId, base: &str, out: &mut Vec<ClassicSlot>) {
         if let dom::NodeData::Element(e) = &doc.get(id).data {
             if e.tag == "script" {
                 if e.script_type() == dom::ScriptType::Classic {
@@ -50,7 +51,14 @@ fn collect_script_slots(doc: &dom::Document, base: &str) -> Vec<(dom::NodeId, Sc
                             resolve_url(base, src)
                         };
                         if let Some(abs) = url {
-                            out.push((id, ScriptSource::External(abs)));
+                            out.push(ClassicSlot {
+                                node: id,
+                                deferred_network: (abs.starts_with("https://")
+                                    || abs.starts_with("http://"))
+                                    && e.attrs.contains_key("defer")
+                                    && !e.attrs.contains_key("async"),
+                                source: ScriptSource::External(abs),
+                            });
                         }
                     } else {
                         // The script body is text (HTML) or a CDATA section (XML/SVG).
@@ -63,7 +71,11 @@ fn collect_script_slots(doc: &dom::Document, base: &str) -> Vec<(dom::NodeId, Sc
                                 _ => {}
                             }
                         }
-                        out.push((id, ScriptSource::Inline(source)));
+                        out.push(ClassicSlot {
+                            node: id,
+                            source: ScriptSource::Inline(source),
+                            deferred_network: false,
+                        });
                     }
                 }
                 // Don't descend into a script's children (its text body isn't markup).
@@ -845,25 +857,47 @@ pub fn run_scripts(doc: dom::Document, base: &str) -> (dom::Document, Vec<String
     (doc, out)
 }
 
-/// Gather the page's classic script sources (inline + external `<script src>`) and its ES-module
-/// graph, then start a persistent [`js::Session`] that runs them and stays alive for interactivity.
-/// Returns the session (None if the page has no scripts/modules), the initial DOM snapshot, and
-/// console/error/note lines. Mirrors the gathering in [`run_scripts`]/[`run_modules`] but hands the
-/// work to a long-lived runtime instead of a run-once worker.
-#[allow(clippy::type_complexity)]
-pub(crate) fn start_session(
-    doc: dom::Document,
-    document_url: &str,
+pub(crate) struct ClassicSources {
+    scripts: Vec<(Option<usize>, String)>,
+    notes: Vec<String>,
+}
+
+pub(crate) enum ClassicJob<'a> {
+    Local(Vec<ClassicSlot>),
+    Downloading(std::thread::ScopedJoinHandle<'a, ClassicSources>),
+}
+
+/// Overlap source acquisition with CSS and layout. Keep the document on
+/// the layout thread and run author code only when geometry is ready.
+pub(crate) fn start_classic_downloads<'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    doc: &dom::Document,
     base: &str,
-    initial_rects: Option<js::LayoutSnapshot>,
-    mut preview: Option<impl FnOnce()>,
-) -> (Option<js::Session>, dom::Document, Vec<String>) {
+) -> Option<ClassicJob<'scope>> {
+    let slots = collect_script_slots(doc, base);
+    if !slots.iter().any(|slot| {
+        matches!(&slot.source, ScriptSource::External(url)
+        if url.starts_with("https://") || url.starts_with("http://"))
+    }) {
+        return Some(ClassicJob::Local(slots));
+    }
+    let observer = net::NetworkObserver::current();
+    std::thread::Builder::new()
+        .spawn_scoped(scope, move || {
+            let _guard = observer.enter();
+            load_classics(slots, &mut None::<fn()>)
+        })
+        .ok()
+        .map(ClassicJob::Downloading)
+}
+
+fn load_classics(slots: Vec<ClassicSlot>, preview: &mut Option<impl FnOnce()>) -> ClassicSources {
     let mut notes: Vec<String> = Vec::new();
 
     // Classic scripts, in document order.
     let mut classic: Vec<(Option<usize>, String)> = Vec::new();
     let mut external = ExternalScripts::default();
-    let mut slots = collect_script_slots(&doc, base).into_iter();
+    let mut slots = slots.into_iter();
     while !slots.as_slice().is_empty() {
         let pending = slots.as_slice();
         // Only overlap adjacent deferred network scripts. Reserve enough
@@ -873,17 +907,7 @@ pub(crate) fn start_session(
         let count = pending
             .iter()
             .take(4.min(available))
-            .take_while(|(id, source)| {
-                let ScriptSource::External(url) = source else {
-                    return false;
-                };
-                let dom::NodeData::Element(el) = &doc.get(*id).data else {
-                    return false;
-                };
-                (url.starts_with("https://") || url.starts_with("http://"))
-                    && el.attrs.contains_key("defer")
-                    && !el.attrs.contains_key("async")
-            })
+            .take_while(|slot| slot.deferred_network)
             .count();
         if count > 1 {
             if let Some(paint) = preview.take() {
@@ -893,8 +917,8 @@ pub(crate) fn start_session(
             std::thread::scope(|scope| {
                 let jobs: Vec<_> = pending[..count]
                     .iter()
-                    .map(|(id, source)| {
-                        let ScriptSource::External(url) = source else {
+                    .map(|slot| {
+                        let ScriptSource::External(url) = &slot.source else {
                             unreachable!()
                         };
                         let observer = net::NetworkObserver::current();
@@ -902,7 +926,7 @@ pub(crate) fn start_session(
                             let _scope = observer.enter();
                             fetch_classic(url)
                         });
-                        (id, url, job)
+                        (slot.node, url, job)
                     })
                     .collect();
                 // Commit sources and errors in document order, regardless
@@ -921,8 +945,8 @@ pub(crate) fn start_session(
             slots.nth(count - 1);
             continue;
         }
-        let (node, item) = slots.next().unwrap();
-        match item {
+        let ClassicSlot { node, source, .. } = slots.next().unwrap();
+        match source {
             ScriptSource::Inline(src) => {
                 if src.len() > MAX_SCRIPT_BYTES {
                     notes.push(format!("[skipped large script: {} bytes]", src.len()));
@@ -943,6 +967,36 @@ pub(crate) fn start_session(
             }
         }
     }
+
+    ClassicSources {
+        scripts: classic,
+        notes,
+    }
+}
+
+/// Start a live session even when the page has no author scripts.
+#[allow(clippy::type_complexity)]
+pub(crate) fn start_session(
+    doc: dom::Document,
+    document_url: &str,
+    base: &str,
+    initial_rects: Option<js::LayoutSnapshot>,
+    mut preview: Option<impl FnOnce()>,
+    pending: Option<ClassicJob<'_>>,
+) -> (Option<js::Session>, dom::Document, Vec<String>) {
+    let ClassicSources {
+        scripts: classic,
+        mut notes,
+    } = match pending {
+        Some(ClassicJob::Downloading(job)) => {
+            if let Some(paint) = preview.take() {
+                paint();
+            }
+            job.join().unwrap()
+        }
+        Some(ClassicJob::Local(slots)) => load_classics(slots, &mut preview),
+        None => load_classics(collect_script_slots(&doc, base), &mut preview),
+    };
 
     // ES module graph.
     if preview.is_some() && !collect_module_entries(&doc, base).is_empty() {
@@ -1256,8 +1310,67 @@ fn deferred_scripts_download_together_and_run_in_document_order() {
     let doc = html::parse(
         "<title>Start</title><script defer src='a.js'></script><script defer src='b.js'></script>",
     );
-    let (_, doc, _) = start_session(doc, &base, &base, None, None::<fn()>);
+    let (_, doc, _) = start_session(doc, &base, &base, None, None::<fn()>, None);
     server.join().unwrap();
     let title = doc.get(doc.title_element().unwrap());
     assert!(matches!(&doc.get(title.children[0]).data, dom::NodeData::Text(text) if text == "AB"));
+}
+
+#[test]
+fn classic_download_overlaps_css_but_execution_sees_styled_geometry() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::time::{Duration, Instant};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let reply = |mut stream: std::net::TcpStream, mime: &str, body: &str| {
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+        };
+        let mut requests = HashMap::new();
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while requests.len() < 2 && Instant::now() < deadline {
+            let stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+            let request = lines.next().unwrap();
+            lines.take_while(|line| !line.is_empty()).for_each(drop);
+            let path = request.split_whitespace().nth(1).unwrap();
+            if path == "/" {
+                reply(stream, "text/html", "<!doctype html><link rel=stylesheet href=/style.css><body><div id=box>Box</div><script src=/measure.js></script><script>document.title += '!'</script>");
+            } else {
+                requests.insert(path.to_owned(), stream);
+            }
+        }
+        assert_eq!(
+            requests.len(),
+            2,
+            "both requests should start before either response"
+        );
+        reply(
+            requests.remove("/measure.js").unwrap(),
+            "text/javascript",
+            "document.title = String(document.getElementById('box').getBoundingClientRect().width)",
+        );
+        reply(
+            requests.remove("/style.css").unwrap(),
+            "text/css",
+            "#box { width: 137px }",
+        );
+    });
+    let mut engine = Engine::new();
+    engine.set_viewport(320, 180, 1.);
+    assert_eq!(engine.load_page(&base, |_| {}), 0);
+    server.join().unwrap();
+    assert_eq!(engine.console_eval("document.title"), "137!");
 }

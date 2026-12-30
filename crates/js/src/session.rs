@@ -21,6 +21,8 @@ pub enum WebDriverClearError {
 
 /// Geometry from one layout pass, shared by initial script execution and later renders.
 pub struct LayoutSnapshot {
+    /// Navigation stylesheet responses for the initial script cascade.
+    pub linked_styles: Vec<(dom::NodeId, String, String, std::sync::Arc<str>)>,
     /// Image constructor requests processed by this render, including failures.
     pub image_requests: Vec<(dom::NodeId, u64)>,
     pub grid_tracks: HashMap<usize, [Vec<f32>; 2]>,
@@ -49,6 +51,12 @@ pub struct LayoutSnapshot {
 }
 impl LayoutSnapshot {
     fn install(self, state: &HostState) {
+        for (node, url, mime, text) in self.linked_styles {
+            state
+                .linked_css
+                .borrow_mut()
+                .seed_link(node, url, &mime, &text);
+        }
         *state.inline_fragments.borrow_mut() = self.inline_fragments;
         *state.grid_tracks.borrow_mut() = self.grid_tracks;
         *state.hit_regions.borrow_mut() = self.hit_regions;

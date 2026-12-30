@@ -2146,14 +2146,19 @@ fn deliver_cached_body(
 
 /// Read a previously cached subresource without opening a connection.
 pub fn cached_body(url: &str) -> Option<Vec<u8>> {
+    cached_body_with_type(url).map(|(body, _)| body)
+}
+
+/// Preserve the media type when a caller will reuse a cached response for CSSOM.
+pub fn cached_body_with_type(url: &str) -> Option<(Vec<u8>, String)> {
     let path = cache_path(url)?;
-    if let Some((_, bytes)) = revisit::lookup(&path, url) {
-        return Some(bytes.to_vec());
+    if let Some((meta, bytes)) = revisit::lookup(&path, url) {
+        return Some((bytes.to_vec(), meta.content_type));
     }
     let mut bytes = std::fs::read(path).ok()?;
-    let (_, _, offset) = parse_cache_header(&bytes)?;
+    let (_, content_type, offset) = parse_cache_header(&bytes)?;
     bytes.drain(..offset);
-    Some(bytes)
+    Some((bytes, content_type))
 }
 
 /// Disk-cache file path for `url` (a stable hash of the URL under [`cache_dir`]), or `None` when the

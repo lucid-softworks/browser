@@ -583,6 +583,7 @@ pub(crate) struct NavigationCss {
     sources: Vec<StyleSource>,
     base: String,
     bodies: HashMap<String, std::sync::Arc<str>>,
+    css_types: HashMap<String, String>,
     // Match parsed external sheets to their decoded source, even when a
     // script inserts a style before them and changes their cascade order.
     external_slots: Vec<(usize, String)>,
@@ -618,7 +619,8 @@ type ParseJob = Box<dyn FnOnce() + Send>;
 
 struct SheetParsers<'scope, 'env> {
     scope: &'scope std::thread::Scope<'scope, 'env>,
-    downloads: HashMap<String, std::thread::ScopedJoinHandle<'scope, Result<Vec<u8>, String>>>,
+    downloads:
+        HashMap<String, std::thread::ScopedJoinHandle<'scope, Result<net::Response, String>>>,
     limit: usize,
     workers: Vec<std::sync::mpsc::SyncSender<ParseJob>>,
     sheets: Vec<css::Stylesheet>,
@@ -665,7 +667,7 @@ impl<'scope, 'env> SheetParsers<'scope, 'env> {
             let target = url.to_owned();
             if let Ok(job) = std::thread::Builder::new().spawn_scoped(self.scope, move || {
                 let _guard = observer.enter();
-                net::fetch(&target).map(|response| response.body)
+                net::fetch(&target)
             }) {
                 self.downloads.insert(url.to_owned(), job);
             }
@@ -798,6 +800,18 @@ impl NavigationCss {
         sources
     }
 
+    // Seed only links from this navigation. The script session checks the
+    // element identity, resolved URL and MIME type before using the body.
+    pub(crate) fn seed_links(&self, snapshot: &mut js::LayoutSnapshot) {
+        for (id, _, url) in &self.pending {
+            if let (Some(text), Some(mime)) = (self.bodies.get(url), self.css_types.get(url)) {
+                snapshot
+                    .linked_styles
+                    .push((*id, url.clone(), mime.clone(), text.clone()));
+            }
+        }
+    }
+
     pub(crate) fn take_events(&mut self) -> Vec<(usize, String, bool)> {
         self.pending
             .drain(..)
@@ -852,6 +866,8 @@ impl NavigationCss {
         self.base = base.to_owned();
         self.bodies
             .retain(|url, _| visits.seen.iter().any(|key| &key.url == url));
+        self.css_types
+            .retain(|url, _| self.bodies.contains_key(url));
         (sheets, console)
     }
 
@@ -938,8 +954,8 @@ impl NavigationCss {
         let text = if let Some(text) = self.bodies.get(url) {
             std::sync::Arc::clone(text)
         } else {
-            let body = if self.cache_only {
-                let Some(body) = net::cached_body(url) else {
+            let (body, mime) = if self.cache_only {
+                let Some(body) = net::cached_body_with_type(url) else {
                     console.push(format!("[uncached stylesheet: {url}]"));
                     return;
                 };
@@ -947,16 +963,17 @@ impl NavigationCss {
             } else {
                 let result = match download {
                     Some(job) => job.join().expect("stylesheet download stopped"),
-                    None => net::fetch(url).map(|resp| resp.body),
+                    None => net::fetch(url),
                 };
                 match result {
-                    Ok(body) => body,
+                    Ok(resp) => (resp.body, resp.content_type),
                     Err(e) => {
                         console.push(format!("[failed to load stylesheet: {url} — {e}]"));
                         return;
                     }
                 }
             };
+            self.css_types.insert(url.to_owned(), mime);
             let text = decode_stylesheet(&body);
             self.bodies.insert(url.to_owned(), text.clone());
             text
