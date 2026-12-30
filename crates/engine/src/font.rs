@@ -1,6 +1,7 @@
 //! Font matching, metrics and rasterization. Keep both font libraries behind
 //! the same GlyphRasterizer boundary so layout and painting agree on advances.
 
+mod bundled;
 pub(crate) mod emoji;
 mod metrics;
 pub(crate) mod script;
@@ -250,14 +251,6 @@ fn fallback_fonts() -> &'static [Face] {
             .filter_map(|path| std::fs::read(path).ok())
             .filter_map(Face::load)
             .collect()
-    })
-}
-
-fn myanmar_face() -> &'static Face {
-    static FACE: std::sync::OnceLock<Face> = std::sync::OnceLock::new();
-    FACE.get_or_init(|| {
-        Face::load(include_bytes!("../assets/noto-myanmar/NotoSansMyanmar-Regular.ttf").to_vec())
-            .expect("bundled Noto Sans Myanmar")
     })
 }
 
@@ -537,12 +530,7 @@ impl SystemFont {
                 return f;
             }
         }
-        if matches!(ch, '\u{1000}'..='\u{109f}' | '\u{a9e0}'..='\u{a9ff}' | '\u{aa60}'..='\u{aa7f}')
-            && myanmar_face().base.has_glyph(ch)
-        {
-            return myanmar_face();
-        }
-        &self.font
+        bundled::lookup(ch).unwrap_or(&self.font)
     }
 }
 

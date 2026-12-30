@@ -1,4 +1,4 @@
-//! Shape Arabic and Myanmar text runs after line breaking, keeping DOM text logical.
+//! Shape single-script text runs after line breaking, keeping DOM text logical.
 use super::{GlyphBitmap, SystemFont};
 use std::cell::RefCell;
 use swash::{
@@ -17,11 +17,37 @@ pub(super) fn shape(
     if text.is_ascii() {
         return None;
     }
-    let first = text
-        .chars()
-        .find(|ch| matches!(ch.script(), Script::Arabic | Script::Myanmar))?;
+    let first = text.chars().find(|ch| {
+        matches!(
+            ch.script(),
+            Script::Arabic
+                | Script::Myanmar
+                | Script::Bengali
+                | Script::Devanagari
+                | Script::Gujarati
+                | Script::Gurmukhi
+                | Script::Kannada
+                | Script::Khmer
+                | Script::Lao
+                | Script::Malayalam
+                | Script::Oriya
+                | Script::Sinhala
+                | Script::Tamil
+                | Script::Telugu
+                | Script::Thai
+                | Script::Tibetan
+                | Script::Syriac
+                | Script::Thaana
+                | Script::Nko
+                | Script::MeeteiMayek
+                | Script::SylotiNagri
+        )
+    })?;
     let script = first.script();
-    let rtl = script == Script::Arabic;
+    let rtl = matches!(
+        script,
+        Script::Arabic | Script::Syriac | Script::Thaana | Script::Nko
+    );
     let face = family.font_for(first);
     let source = face.outline.as_ref()?;
     // Leave mixed-direction and multi-face runs to the ordinary path.
@@ -119,7 +145,7 @@ mod tests {
     #[test]
     fn bundled_shan_label_shapes_left_to_right_with_matching_advances() {
         let label = "ၽႃႇသႃႇတႆး";
-        let face = super::super::myanmar_face();
+        let face = super::super::bundled::lookup('ၽ').unwrap();
         assert!("ၽႃႇသႃႇတႆးၼႃႈလိၵ်ႈ".chars().all(|ch| face.base.has_glyph(ch)));
         let font = SystemFont::from_bytes(
             include_bytes!("../../../desktop/assets/Inter-Regular.ttf").to_vec(),
@@ -140,6 +166,37 @@ mod tests {
             .unwrap();
         assert!(width > 0. && pos.len() > 2 && pos.first() < pos.last());
         assert_eq!(font.shape_run(label, 24., 400., 0., None), Some(width));
+    }
+
+    #[test]
+    fn indic_labels_measure_and_paint_with_the_same_advances() {
+        for (label, bytes) in [
+            (
+                "हिन्दी",
+                include_bytes!("../../assets/noto-scripts/NotoSansDevanagari-Regular.ttf")
+                    .as_slice(),
+            ),
+            (
+                "বাংলা",
+                include_bytes!("../../assets/noto-scripts/NotoSansBengali-Regular.ttf").as_slice(),
+            ),
+        ] {
+            let font = SystemFont::from_bytes(bytes.to_vec()).unwrap();
+            let mut ink = false;
+            let width = font
+                .shape_run(
+                    label,
+                    24.,
+                    400.,
+                    0.,
+                    Some(&mut |_, _, glyph| {
+                        ink |= glyph.coverage.iter().any(|v| *v > 0);
+                    }),
+                )
+                .unwrap();
+            assert!(ink && width > 0.);
+            assert_eq!(font.shape_run(label, 24., 400., 0., None), Some(width));
+        }
     }
 
     #[test]
