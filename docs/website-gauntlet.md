@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 50 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 950 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 51 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 949 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -153,7 +153,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 84 | [wikisource.org](https://wikisource.org) | ✅ 100% passing | 🟠 179.0 / 132.1 | 🟢 38.7 / 140.0 | [3d05726e](https://github.com/lucid-softworks/browser/commit/3d05726e2214a3aaa0da237d7758c09424f4608e) · Verified menu, night/day wordmarks, language directory at 1280 and 600 px, Ancient Egyptian link and Back, “Antigone” search and opening the same first text. Some scripts lacked glyphs in both browsers. Untitled won 5/5 repeat first renders and 0/5 loads. Fresh medians were 249.4 / 792.0 ms for first render and 357.4 / 846.6 ms for load (3/3 wins each). |
 | 85 | [wiktionary.org](https://wiktionary.org) | ✅ 100% passing | 🟢 64.6 / 179.2 | 🟢 34.0 / 200.0 | [44b7226d](https://github.com/lucid-softworks/browser/commit/44b7226dafc33faf3a4b5adeace54fda941f8278) · Verified language menu at 1280 and 600 px, French dictionary and Back, typing “serendipity”, search submission and first suggestion opening the matching English entry. Untitled won both metrics in 5/5 repeat and 3/3 fresh pairs. Fresh medians were 184.5 / 775.7 ms for load and 109.5 / 772.0 ms for first render. |
 | 86 | [wikibooks.org](https://wikibooks.org) | ✅ 100% passing | 🟢 49.7 / 91.3 | 🟢 29.3 / 100.0 | [466667db](https://github.com/lucid-softworks/browser/commit/466667db1c636548e84eb6c36c2c482c04a3fe63) · Verified the language menu at 1280 and 600 px, Shan lettering, dark portal, typed Python Programming suggestion, Overview and Back with scroll restored. Searching this book for “loops” returned the same 26 matches and first result. The results field is narrower. |
-| 87 | [wikiquote.org](https://wikiquote.org) | 🟡 Partial |  |  | Links 98 / 98. |
+| 87 | [wikiquote.org](https://wikiquote.org) | ✅ 100% passing | 🟢 50.9 / 88.7 | 🟢 30.9 / 96.0 | [2836b79a](https://github.com/lucid-softworks/browser/commit/2836b79acea7c7a950a90c88a3151d60498a378d) · Verified the language menu, dark portal, typed Ada Lovelace suggestion, wrapped portrait captions at 1280 and 600 px, Quotes jump, Back and Forward with exact scroll restoration, Mathematics link and Back. |
 | 88 | [wikiversity.org](https://wikiversity.org) | 🟡 Partial |  |  | Links 44 / 44. |
 | 89 | [wikivoyage.org](https://wikivoyage.org) | 🟡 Partial |  |  | Links 54 / 54. |
 | 90 | [mediawiki.org](https://mediawiki.org) | 🟡 Partial |  |  | Links 193 / 194. The Chromium interaction check failed. |
