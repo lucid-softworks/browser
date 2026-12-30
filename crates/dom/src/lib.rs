@@ -161,13 +161,13 @@ impl ElementData {
             .filter(|href| !href.trim().is_empty())
             .map(|href| (href, alternate))
     }
-    /// Whitespace-separated class list.
+    /// HTML class tokens are separated only by ASCII whitespace.
     pub fn classes(&self) -> impl Iterator<Item = &str> {
         self.attrs
             .get("class")
             .map(String::as_str)
             .unwrap_or("")
-            .split_whitespace()
+            .split_ascii_whitespace()
     }
 }
 
@@ -485,6 +485,17 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn class_tokens_preserve_non_breaking_spaces() {
+        let mut doc = Document::new();
+        let id = doc.append_element(doc.root(), "div");
+        let NodeData::Element(el) = &mut doc.get_mut(id).data else {
+            unreachable!()
+        };
+        el.attrs.insert("class".into(), " a\u{a0}b\x0cc\td ".into());
+        assert_eq!(el.classes().collect::<Vec<_>>(), ["a\u{a0}b", "c", "d"]);
+    }
 
     #[test]
     fn snapshots_share_unchanged_pages_and_isolate_mutations() {

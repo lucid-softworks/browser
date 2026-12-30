@@ -2348,6 +2348,7 @@ pub(crate) fn apply_declaration(
         "box-sizing" => {
             style.box_sizing = match val.trim().to_ascii_lowercase().as_str() {
                 "border-box" => BoxSizing::BorderBox,
+                "inherit" => parent.box_sizing,
                 _ => BoxSizing::ContentBox,
             }
         }
@@ -3393,7 +3394,10 @@ pub(crate) fn apply_declaration(
             style.width_min_content = val.trim().eq_ignore_ascii_case("min-content");
             style.width_max_content = val.trim().eq_ignore_ascii_case("max-content");
             style.width_math = (val.contains('%')
-                && (val.contains("min(") || val.contains("max(") || val.contains("clamp("))
+                && (val.contains("min(")
+                    || val.contains("max(")
+                    || val.contains("clamp(")
+                    || val.contains("round("))
                 && math::Metrics::current(style.font_size)
                     .length(val, Some(100.))
                     .is_some())

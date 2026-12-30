@@ -369,10 +369,34 @@ pub(crate) fn layout_flex_with_height(
         } else {
             content_width()
         };
+        // Transfer a definite column item width to its auto flex basis
+        // before measuring descendants (which may themselves be 100% tall).
+        let ratio_height = if !main_horizontal
+            && ccs.aspect_ratio.is_some()
+            && ccs.height.is_none()
+            && ccs.height_pct.zip(definite_height).is_none()
+            && basis.is_none()
+            && ccs
+                .flex_basis_pct
+                .filter(|_| main_avail.is_finite())
+                .is_none()
+            && resolved_width(child, styles, content.width).is_some()
+        {
+            ratio_content_height(
+                &ccs,
+                clamp_width(child, cross_content, content.width, styles),
+                p.left + p.right + b.left + b.right,
+                p.top + p.bottom + b.top + b.bottom,
+            )
+        } else {
+            None
+        };
         // A scrollable column item is constrained to its allocated height
         // in the final pass. For an auto basis measure the content first,
         // so shrink distributes the overflow instead of sizing it to padding.
-        let base_content = if !main_horizontal
+        let base_content = if let Some(height) = ratio_height {
+            height
+        } else if !main_horizontal
             && main_avail.is_finite()
             && ccs.overflow_scrollport
             && basis.is_none()

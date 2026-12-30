@@ -1600,6 +1600,37 @@ mod tests {
     }
 
     #[test]
+    fn flex_cards_resolve_rounded_width_and_transfer_media_ratio() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        let card = doc.append_element(row, "div");
+        let link = doc.append_element(card, "a");
+        let media = doc.append_element(link, "div");
+        set_attr(&mut doc,row,"style","display:flex;box-sizing:border-box;width:100%;padding:0 32px;--count:4;--gap:16px;--card:calc((100% - (var(--count)*var(--gap)))/(var(--count) + .2))");
+        set_attr(&mut doc,card,"style","display:flex;flex:none;flex-direction:column;box-sizing:inherit;width:round(down,var(--card),1px);border:1px solid");
+        set_attr(
+            &mut doc,
+            link,
+            "style",
+            "display:flex;flex-direction:column;min-width:0",
+        );
+        set_attr(
+            &mut doc,
+            media,
+            "style",
+            "display:flex;width:100%;aspect-ratio:16/9;overflow:hidden;flex-shrink:0",
+        );
+        let styles = style::cascade(&doc, &[]);
+        assert_eq!(styles[&card].get_property("box-sizing"), "border-box");
+        for (width, expected) in [(1265., 270.), (1280., 274.)] {
+            let tree = layout_document(&doc, &styles, width, 800., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, row).width, width);
+            assert_eq!(rect_of(&tree, card).width, expected);
+            assert_eq!(rect_of(&tree, media).height, (expected - 2.) * 9. / 16.);
+        }
+    }
+
+    #[test]
     fn aspect_ratio_derives_auto_height_from_width() {
         let mut doc = dom::Document::new();
         let root = doc.root();
