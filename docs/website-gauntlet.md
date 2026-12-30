@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 56 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 944 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 57 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 943 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -160,7 +160,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 91 | [wikipedia.org](https://wikipedia.org) | ✅ 100% passing | 🟢 108.1 / 259.3 | 🟢 41.9 / 264.0 | [511d1d28](https://github.com/lucid-softworks/browser/commit/511d1d28922afb1dab0d0e2cd33a1c2c375a8b11) · Verified 386 portal links, language menu at 1280 and 600 px, banner dismissal, dark portal, six London suggestions, London Eye photo and map, and Back. |
 | 92 | [en.wikipedia.org/wiki/List_of_Unicode_characters](https://en.wikipedia.org/wiki/List_of_Unicode_characters) | ✅ 100% passing | 🟠 3671.7 / 1080.2 | 🟢 156.7 / 224.0 | [4274429c](https://github.com/lucid-softworks/browser/commit/4274429c16986e9c2059f6de2acde16f4e745ffd) · Verified 147 tables, all 18 sorters initialized, Decimal ascending and descending, Control codes, European scripts, Back, dark mode and 600 px layout. [Full load remains slow](https://github.com/lucid-softworks/browser/issues/1633). |
 | 93 | [html.spec.whatwg.org](https://html.spec.whatwg.org) | ✅ 100% passing | 🟠 23525.5 / 6064.8 | 🟢 97.5 / 440.0 | [bfec34ed](https://github.com/lucid-softworks/browser/commit/bfec34ed200402a49d9304b5360ed3f2ea70fe47) · Verified 69,623 links, both Introduction jumps, the SVG photo and rotated labels, Back, dark mode and 600 px layout. [Full loads and cold first paint still trail Chromium](https://github.com/lucid-softworks/browser/issues/1635). |
-| 94 | [html.spec.whatwg.org/multipage/](https://html.spec.whatwg.org/multipage/) | 🟡 Partial |  |  | WebDriver failed during the click or follow-up check. |
+| 94 | [html.spec.whatwg.org/multipage/](https://html.spec.whatwg.org/multipage/) | ✅ 100% passing | 🟠 134.9 / 59.3 | 🟢 20.8 / 72.0 | [6769c0ef](https://github.com/lucid-softworks/browser/commit/6769c0ef820bba72b89f7e2315bb4ef3258080a5) · Verified 1,274 links, contents and Introduction jumps, the diagram, both Back steps, dark mode and 600 px navigation. [Full loads and fresh first render trail Chromium](https://github.com/lucid-softworks/browser/issues/1637). |
 | 95 | [csswg.org](https://csswg.org) | 🟡 Partial |  |  | Both reached the same URL via “About”. Back restored the original URL in Browser. |
 | 96 | [tc39.es/ecma262/](https://tc39.es/ecma262/) | 🟡 Partial |  |  | The script deadline stopped JavaScript on the single-page specification. [#1042](https://github.com/lucid-softworks/browser/issues/1042) |
 | 97 | [webassembly.github.io/spec/core/](https://webassembly.github.io/spec/core/) | 🟡 Partial |  |  | Both reached the same URL via “Introduction”. Back restored the original URL in Browser. |
