@@ -590,7 +590,20 @@ pub(crate) fn layout_inline_children(
             }
         }
         flush(&mut run, &mut new_children);
-        let lh = align_inline_blocks(&mut new_children[first_child..], lh, styles);
+        let placed = &mut new_children[first_child..];
+        let lh = align_inline_blocks(placed, lh, styles);
+        // A named anchor next to a tall image sits on the text baseline.
+        // A line containing only an empty anchor must not push later content down.
+        let only_anchors = !placed.is_empty() && placed.iter().all(|b| b.empty_anchor);
+        for anchor in placed.iter_mut().filter(|b| b.empty_anchor) {
+            anchor.dimensions.content.height = anchor.style.font_size;
+            anchor.dimensions.content.y = y + if only_anchors {
+                0.
+            } else {
+                (lh - anchor.style.font_size).max(0.)
+            };
+        }
+        let lh = if only_anchors { 0. } else { lh };
         y += lh;
         total_h += lh;
     }
@@ -1155,7 +1168,10 @@ pub(crate) fn collect_inline_items(
                     // An empty inline creates a line only if it has inline-axis
                     // edges. Vertical decorations paint outside the line box.
                     let d = &mut child.dimensions;
-                    if d.margin_box().width != 0. {
+                    if child.empty_anchor {
+                        // Keep the insertion point without contributing line height or width.
+                        out.push(InlineItem::Atomic(Box::new(child)));
+                    } else if d.margin_box().width != 0. {
                         d.content.height = child.style.line_height.unwrap_or_else(|| {
                             measurer.line_height(
                                 child.style.font_size,

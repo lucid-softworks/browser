@@ -329,6 +329,7 @@ pub struct LayoutBox {
     pub may_overflow_vertically: bool,
     /// Preserve flex/grid item stack levels when moved to an ancestor paint context.
     pub(crate) stacked_item: bool,
+    pub(crate) empty_anchor: bool,
     /// A collapsed separator after an atomic inline, consumed only if another item follows on the line.
     pub(crate) trailing_space: bool,
     /// CSS pixels available below a sticky box in its original containing block.
@@ -418,6 +419,7 @@ impl LayoutBox {
             children: Vec::new(),
             may_overflow_vertically: false,
             stacked_item: false,
+            empty_anchor: false,
             trailing_space: false,
             sticky_travel: 0.,
             split_inline_parent: None,

@@ -112,6 +112,7 @@ impl Default for ComputedStyle {
             order: 0,
             row_gap: 0.0,
             column_gap: 0.0,
+            column_width: None,
             column_count: None,
             break_before_column: false,
             break_after_column: false,
@@ -626,6 +627,7 @@ impl ComputedStyle {
             "font-variant-emoji" if crate::forced_colors_active() => {
                 if self.font_variant_emoji_emoji { "emoji" } else { "text" }.to_string()
             }
+            "column-width" => self.column_width.map_or_else(|| "auto".into(), |w| format!("{w}px")),
             "column-count" => self.column_count.map_or_else(|| "auto".into(), |n| n.to_string()),
             "translate" => self.translate.map_or_else(|| "none".into(), serialize_translate),
             "transform" => self.transform.map_or_else(String::new, |m| format!("matrix({})", m.map(num).join(", "))),

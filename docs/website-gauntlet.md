@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 46 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 954 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 47 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 953 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -149,7 +149,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 80 | [audacityteam.org](https://audacityteam.org) | ✅ 100% passing | 🟠 184.1 / 78.6 | 🟢 48.0 / 68.0 | [aa1de790](https://github.com/lucid-softworks/browser/commit/aa1de7908be6320a840795b737e97febab0751fb) · Verified cookie rejection, release thumbnail, Features, Cut Audio, Back, Downloads and Features through the 600 px menu. Untitled won 5/5 repeat first renders and 0/5 repeat loads. Parallel imports reduced median fresh load from 3499.8 to 1955.7 ms across three pairs per build. |
 | 81 | [videolan.org](https://videolan.org) | ✅ 100% passing | 🟠 178.0 / 51.0 | 🟢 8.6 / 48.0 | [d36b9e0e](https://github.com/lucid-softworks/browser/commit/d36b9e0e42e80103ee25dc9e956612297b4237b0) · VideoLAN toggles a menu on the homepage. Verified Team & Organization, Back, carousel advance, sponsor sizing, all eight platform menu targets, Download VLC landing at the visible Downloads heading and 600 px navigation. Untitled won 5/5 repeat first renders and 0/5 repeat loads. Fresh medians were 213.8 / 824.0 ms for first render and 548.6 / 1188.5 ms for load. |
 | 82 | [archive.org](https://archive.org) | 🟡 Partial | 🟠 815.6 / 54.4 | 🟠 820.2 / 64.0 | [9e79f3a4](https://github.com/lucid-softworks/browser/commit/9e79f3a4924d9b5f3039351dc118bc4b430e85db) · Verified desktop category links, one row of nine icons, “alice in wonderland” results and Back. Untitled won 0/5 repeats and 0/3 fresh runs on both metrics. Fresh load 8655.8 / 2132.9 ms, first render 8660.4 / 2140.0 ms. Donation banner overflow, narrow controls and late first render remain [#1621](https://github.com/lucid-softworks/browser/issues/1621). |
-| 83 | [gutenberg.org](https://gutenberg.org) | 🟡 Partial |  |  | Both reached the same URL via “Search Options”. Back restored the original URL in Browser. |
+| 83 | [gutenberg.org](https://gutenberg.org) | ✅ 100% passing | 🟠 29.9 / 29.5 | 🟢 11.6 / 44.0 | [63494634](https://github.com/lucid-softworks/browser/commit/63494634d042db3f6f1f10e05bcc09d6efdd4b9e) · Verified About, Search Options and Back, 600 px navigation, “Pride and Prejudice” search, 11 results in three columns, book details, online reader and Chapter I jump. On www.gutenberg.org Untitled won 5/5 repeat first renders and 2/5 loads. Fresh medians were 46.3 / 648.0 ms for first render and 56.3 / 628.4 ms for load (3/3 wins each). |
 | 84 | [wikisource.org](https://wikisource.org) | 🟡 Partial |  |  | Links 572 / 572. The Chromium interaction check failed. |
 | 85 | [wiktionary.org](https://wiktionary.org) | 🟡 Partial |  |  | Links 200 / 200. |
 | 86 | [wikibooks.org](https://wikibooks.org) | 🟡 Partial |  |  | Links 93 / 93. |

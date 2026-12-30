@@ -574,6 +574,7 @@ pub struct ComputedStyle {
     // --- Multi-column layout ---
     /// `column-count` (from `column-count` or the `columns` shorthand). `None` = `auto`.
     pub column_count: Option<u32>,
+    pub column_width: Option<f32>,
     /// `break-before: column` — this box starts a new column.
     pub break_before_column: bool,
     /// `break-after: column` — the next sibling starts a new column.
