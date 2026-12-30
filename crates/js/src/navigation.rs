@@ -20,8 +20,13 @@ pub(super) fn related(
     if node.is_shadow_root && !matches!(relation, Child(_)) {
         return None;
     }
-    let accept =
-        |n: &dom::NodeId| !elements || matches!(doc.get(*n).data, dom::NodeData::Element(_));
+    // Shadow roots have an element backing node but are DocumentFragments.
+    // Their direct children expose the root via parentNode only.
+    let accept = |n: &dom::NodeId| {
+        !elements
+            || (!doc.get(*n).is_shadow_root
+                && matches!(doc.get(*n).data, dom::NodeData::Element(_)))
+    };
     let (slice, reverse) = match relation {
         Parent => return node.parent.filter(accept),
         Child(last) => (node.children.as_slice(), last),
