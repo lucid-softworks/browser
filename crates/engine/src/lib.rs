@@ -2767,6 +2767,17 @@ mod tests {
     }
 
     #[test]
+    fn clipped_label_keeps_its_rect_without_adding_document_scrollbars() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0"><span id="label" style="position:absolute;left:2100px;top:1800px;clip:rect(1px,1px,1px,1px);width:1px;height:1px">Hidden label</span><div style="width:650px;height:550px"></div>"#,
+            "clipped-label.html",
+            500,
+            300,
+        );
+        assert_eq!(e.console_eval("[label.getBoundingClientRect().x,document.documentElement.scrollWidth,document.documentElement.scrollHeight].join()"),"2100,650,550");
+    }
+
+    #[test]
     fn empty_chapter_anchor_aligns_with_illustration_baseline() {
         let mut e = load_rendered(
             r#"<!doctype html><body style="margin:0;height:1600px;font:20px/20px serif"><div style="height:350px"></div><a name="empty"></a><div><a id="chapter"></a><img width="100" height="300" alt=""></div>"#,
@@ -7640,6 +7651,20 @@ mod tests {
         assert_eq!((r, g), (0, 255));
         assert!((127..=128).contains(&b));
         assert_eq!(px_at(&e, 30, 5), (0, 255, 0));
+    }
+
+    #[test]
+    fn inline_wrapper_filters_apply_after_nested_image_filters() {
+        let red = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let e = load_rendered(
+            &format!(
+                r#"<body style="margin:0;background:green"><span style="filter:invert(100%) hue-rotate(180deg)"><a href="/"><img style="width:20px;height:20px;filter:brightness(0)" src="{red}"></a></span>"#
+            ),
+            "nested_image_filter.html",
+            64,
+            64,
+        );
+        assert_eq!(px_at(&e, 8, 8), (255, 255, 255));
     }
 
     #[test]

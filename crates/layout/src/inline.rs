@@ -52,7 +52,13 @@ pub(crate) fn layout_inline_children(
     // We move children out so atomic boxes can be re-emitted into the new child list.
     let original_children = std::mem::take(&mut boxx.children);
     let mut items: Vec<InlineItem> = Vec::new();
-    let mut decorations = HashMap::new();
+    let mut spans = InlineSpans {
+        wrapping: !matches!(
+            boxx.style.white_space,
+            style::WhiteSpace::Pre | style::WhiteSpace::Nowrap
+        ),
+        ..Default::default()
+    };
     collect_inline_items(
         original_children,
         ctx,
@@ -60,7 +66,7 @@ pub(crate) fn layout_inline_children(
         styles,
         measurer,
         &mut items,
-        &mut decorations,
+        &mut spans,
     );
 
     // Floats constrain line boxes, not the block or percentage sizing of its children.
@@ -132,9 +138,10 @@ pub(crate) fn layout_inline_children(
         )
     };
     let mut last_break = (0, 0., 0., 0.);
-    for (item, first_piece) in items
+    for (index, (item, first_piece)) in items
         .into_iter()
-        .flat_map(|item| emergency_breaks(item, avail, measurer))
+        .enumerate()
+        .flat_map(|(i, item)| emergency_breaks(item, avail, measurer).map(move |piece| (i, piece)))
     {
         // A single line beyond the limit proves the clamp is necessary.
         if lines.len() > limit {
@@ -216,38 +223,44 @@ pub(crate) fn layout_inline_children(
         };
         // Preserved spaces hang at the end of a pre-wrap line. Only
         // break after the space run, even across inline element boundaries.
-        let can_wrap = match &item {
-            // The enclosing line determines whether an atomic box can start a new line.
-            InlineItem::Atomic(_)
-                if matches!(
-                    boxx.style.white_space,
-                    style::WhiteSpace::Nowrap | style::WhiteSpace::Pre
-                ) =>
-            {
-                false
-            }
-            InlineItem::Atomic(b)
-                if matches!(b.content, BoxContent::Caret)
-                    && b.style.white_space == style::WhiteSpace::Pre =>
-            {
-                false
-            }
-            InlineItem::Word { text, style, .. }
-                if style.white_space == style::WhiteSpace::PreWrap =>
-            {
-                !text.starts_with([' ', '\t'])
-                    && (style.emergency_wrap
-                        || match cur.last() {
-                            Some((InlineItem::Word { text, .. }, _)) => text.ends_with([' ', '\t']),
-                            _ => true,
-                        })
-            }
-            InlineItem::Word { style, .. } => !matches!(
-                style.white_space,
-                style::WhiteSpace::Pre | style::WhiteSpace::Nowrap
-            ),
-            _ => true,
-        };
+        // The separating space belongs to the wrapping parent. Test the full
+        // span at this boundary, then place each descendant with its own style.
+        let group = spans.nowrap_widths.get(&index);
+        let can_wrap = group.is_some()
+            || match &item {
+                // The enclosing line determines whether an atomic box can start a new line.
+                InlineItem::Atomic(_)
+                    if matches!(
+                        boxx.style.white_space,
+                        style::WhiteSpace::Nowrap | style::WhiteSpace::Pre
+                    ) =>
+                {
+                    false
+                }
+                InlineItem::Atomic(b)
+                    if matches!(b.content, BoxContent::Caret)
+                        && b.style.white_space == style::WhiteSpace::Pre =>
+                {
+                    false
+                }
+                InlineItem::Word { text, style, .. }
+                    if style.white_space == style::WhiteSpace::PreWrap =>
+                {
+                    !text.starts_with([' ', '\t'])
+                        && (style.emergency_wrap
+                            || match cur.last() {
+                                Some((InlineItem::Word { text, .. }, _)) => {
+                                    text.ends_with([' ', '\t'])
+                                }
+                                _ => true,
+                            })
+                }
+                InlineItem::Word { style, .. } => !matches!(
+                    style.white_space,
+                    style::WhiteSpace::Pre | style::WhiteSpace::Nowrap
+                ),
+                _ => true,
+            };
         if lines.len() + 1 == limit && can_wrap && cursor_x + ellipsis_width <= line_avail {
             last_break = (cur.len(), cursor_x, line_h, max_fs);
         }
@@ -262,7 +275,7 @@ pub(crate) fn layout_inline_children(
                 });
         // Max-content sizing and line filling add fractional edges in different
         // orders. Allow for floating-point roundoff at an exact fit.
-        let overflow = cursor_x + space_w + w - line_avail;
+        let overflow = cursor_x + space_w + group.copied().unwrap_or(w) - line_avail;
         if can_wrap && !cur.is_empty() && (move_word || overflow > f32::EPSILON * line_avail) {
             lines.push(PlacedLine {
                 top: line_top,
@@ -611,6 +624,7 @@ pub(crate) fn layout_inline_children(
     // Apply after line sizing: horizontal edges already advanced the pen
     // and vertical decorations must not increase the line height. Slice
     // the inline at wraps, keeping only its outermost left/right edges.
+    let decorations = spans.decorations;
     if !decorations.is_empty() {
         for runs in new_children.chunk_by_mut(|a, b| a.node == b.node) {
             let Some(&(padding, border)) = runs[0].node.and_then(|id| decorations.get(&id)) else {
@@ -944,17 +958,55 @@ pub(crate) enum TextAlignLocal {
     Right,
 }
 
+#[derive(Default)]
+struct InlineSpans {
+    decorations: HashMap<dom::NodeId, (Edges, Edges)>,
+    nowrap_widths: HashMap<usize, f32>,
+    wrapping: bool,
+}
+
+fn nowrap_width(items: &[InlineItem], measurer: &dyn TextMeasurer) -> Option<f32> {
+    let mut width = 0.;
+    for (i, item) in items.iter().enumerate() {
+        let InlineItem::Word {
+            style,
+            leads_space,
+            leading,
+            trailing,
+            ..
+        } = item
+        else {
+            return None;
+        };
+        if style.white_space != style::WhiteSpace::Nowrap || (i == 0 && !leads_space) {
+            return None;
+        }
+        if i > 0 && *leads_space {
+            width += run_width(
+                measurer,
+                " ",
+                style.font_size,
+                style.font_weight,
+                style.letter_spacing,
+                style.font_family.as_deref(),
+            );
+        }
+        width += item.metrics(measurer).0 + leading + trailing;
+    }
+    Some(width)
+}
+
 /// Recursively collect inline items from an inline subtree (consuming the boxes). Text boxes
 /// contribute words; inline elements recurse; inline-block / inline-flex / inline-grid boxes
 /// become atomic items (already laid out at a tentative origin by `make_atomic`).
-pub(crate) fn collect_inline_items(
+fn collect_inline_items(
     children: Vec<LayoutBox>,
     ctx: Ctx,
     containing_size: (f32, f32),
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
     out: &mut Vec<InlineItem>,
-    decorations: &mut HashMap<dom::NodeId, (Edges, Edges)>,
+    spans: &mut InlineSpans,
 ) {
     let (cb_width, cb_height) = containing_size;
     for mut child in children {
@@ -1150,11 +1202,16 @@ pub(crate) fn collect_inline_items(
                 if d.padding != Edges::default() || d.border != Edges::default() {
                     if let [text] = child.children.as_slice() {
                         if let (BoxContent::Text(_), Some(id)) = (&text.content, text.node) {
-                            decorations.insert(id, (d.padding, d.border));
+                            spans.decorations.insert(id, (d.padding, d.border));
                         }
                     }
                 }
                 let start = out.len();
+                let parent_wraps = spans.wrapping;
+                spans.wrapping = !matches!(
+                    child.style.white_space,
+                    style::WhiteSpace::Nowrap | style::WhiteSpace::Pre
+                );
                 collect_inline_items(
                     std::mem::take(&mut child.children),
                     ctx,
@@ -1162,8 +1219,9 @@ pub(crate) fn collect_inline_items(
                     styles,
                     measurer,
                     out,
-                    decorations,
+                    spans,
                 );
+                spans.wrapping = parent_wraps;
                 if out.len() == start {
                     // An empty inline creates a line only if it has inline-axis
                     // edges. Vertical decorations paint outside the line box.
@@ -1199,6 +1257,11 @@ pub(crate) fn collect_inline_items(
                     Some(InlineItem::Word { trailing, .. }) => *trailing += right,
                     Some(InlineItem::Atomic(b)) => b.dimensions.margin.right += right,
                     _ => {}
+                }
+                if parent_wraps && child.style.white_space == style::WhiteSpace::Nowrap {
+                    if let Some(width) = nowrap_width(&out[start..], measurer) {
+                        spans.nowrap_widths.insert(start, width);
+                    }
                 }
             }
             BoxContent::Image(_) => {

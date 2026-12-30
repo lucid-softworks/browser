@@ -381,6 +381,13 @@ pub fn document_scroll_width(
         if style.is_some_and(|s| s.position == style::Position::Fixed) {
             continue;
         }
+        // A fully clipped positioned label has geometry for DOM queries,
+        // but neither it nor its descendants extend the document scroll area.
+        if b.clip_rect()
+            .is_some_and(|clip| clip.width == 0. || clip.height == 0.)
+        {
+            continue;
+        }
         let rect = b.dimensions.border_box();
         right = right.max(rect.x + rect.width);
         if !b.style.clips_overflow
@@ -412,6 +419,13 @@ pub fn document_scroll_height(
     while let Some(b) = pending.pop() {
         let style = crate::style_of(b, styles);
         if style.is_some_and(|s| s.position == style::Position::Fixed) {
+            continue;
+        }
+        // A fully clipped positioned label has geometry for DOM queries,
+        // but neither it nor its descendants extend the document scroll area.
+        if b.clip_rect()
+            .is_some_and(|clip| clip.width == 0. || clip.height == 0.)
+        {
             continue;
         }
         let rect = b.dimensions.border_box();

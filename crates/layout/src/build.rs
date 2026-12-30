@@ -1473,6 +1473,40 @@ pub(crate) fn build_box(
                     ps.clips_overflow = false;
                 }
             }
+            // A transparent wrapper can disappear during inline flattening. When
+            // its only paint is a single image, apply the wrapper's color operations
+            // after the image's own filters without creating an offscreen layer.
+            if ps.background_color.is_none() && cs.border == style::Edges::default() {
+                if let Some(filters) = cs.image_filters() {
+                    let mut chain = children.as_mut_slice();
+                    while let [child] = chain {
+                        if matches!(child.content, BoxContent::Image(_)) {
+                            let mut combined = child
+                                .style
+                                .image_filters
+                                .take()
+                                .unwrap_or_default()
+                                .into_vec();
+                            combined.extend_from_slice(&filters);
+                            child.style.image_filters = Some(combined.into_boxed_slice());
+                            if let Some(extras) = ps.extras.as_mut() {
+                                extras.invert = 0.;
+                            }
+                            break;
+                        }
+                        if !matches!(
+                            child.content,
+                            BoxContent::Inline | BoxContent::Block | BoxContent::Anonymous
+                        ) || child.style.background_color.is_some()
+                            || child.dimensions.border != Edges::default()
+                            || child.style.extras.as_ref().is_some_and(|e| e.invert > 0.)
+                        {
+                            break;
+                        }
+                        chain = child.children.as_mut_slice();
+                    }
+                }
+            }
             ps.is_button = el.tag.eq_ignore_ascii_case("button");
             let empty_anchor = el.tag == "a"
                 && children.is_empty()
