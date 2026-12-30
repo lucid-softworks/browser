@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 43 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 957 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 44 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 956 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -145,7 +145,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 76 | [imagemagick.org](https://imagemagick.org) | ✅ 100% passing | 🟠 541.5 / 254.7 | 🟢 55.4 / 108.0 | [30998e9c](https://github.com/lucid-softworks/browser/commit/30998e9cf8fa68f6957b4bfdd265ca1cd048db97) · Verified Tools ([#942](https://github.com/lucid-softworks/browser/issues/942)), Back, both themes, the 600 px menu, sticky sidebar, two matches for “blur” and Back to Top. Untitled won 5/5 repeat first renders and 0/5 repeat loads. Chromium added the search fragment `#gsc.tab=0` before sampling. The document URL and title matched. |
 | 77 | [blender.org](https://blender.org) | 🟡 Partial |  |  | Retested at [8b4d561f](https://github.com/lucid-softworks/browser/commit/8b4d561f31887148de46022997006a3483886e35). Untitled received HTTP 403 with an empty verification panel. Chromium 146 showed a human verification checkbox. Neither reached the homepage, so timings are excluded. |
 | 78 | [gimp.org](https://gimp.org) | ✅ 100% passing | 🟠 119.1 / 31.0 | 🟢 31.8 / 68.0 | [7e25ea09](https://github.com/lucid-softworks/browser/commit/7e25ea0990fcfd7968081fbffd1c2bfef2c30244) · Verified the tagline clears navigation ([#947](https://github.com/lucid-softworks/browser/issues/947)), side-by-side buttons at 1280 and 600 px, Downloads, Release Notes, News, Docs, Back and the narrow menu. Untitled won 5/5 repeat first renders and 0/5 repeat loads. |
-| 79 | [inkscape.org](https://inkscape.org) | 🟡 Partial |  |  | About opened. The banner overlaps the navigation. [#946](https://github.com/lucid-softworks/browser/issues/946) **Sweep** · The Browser URL stayed unchanged after clicking “About”. |
+| 79 | [inkscape.org](https://inkscape.org) | ✅ 100% passing | 🟠 125.3 / 29.7 | 🟢 11.5 / 56.0 | [fe25b86f](https://github.com/lucid-softworks/browser/commit/fe25b86fd26628c989380a1d601cba145cd2acb5) · Verified banner clearance and card layout ([#946](https://github.com/lucid-softworks/browser/issues/946)), About dropdown and page, Back, Download, Features, Gallery, Learn, 600 px layout and 390 px menu. Untitled won 5/5 repeat first renders and 0/5 repeat loads. |
 | 80 | [audacityteam.org](https://audacityteam.org) | 🟡 Partial |  |  | Features opened in a local build with the stacking fix. [#944](https://github.com/lucid-softworks/browser/pull/944) **Sweep** · Both reached the same URL via “Features”. Back restored the original URL in Browser. |
 | 81 | [videolan.org](https://videolan.org) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “VideoLAN”. |
 | 82 | [archive.org](https://archive.org) | 🟡 Partial |  |  | The homepage stayed blank with a zero-height application root. [#1041](https://github.com/lucid-softworks/browser/issues/1041) |
