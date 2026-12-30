@@ -551,40 +551,12 @@ fn layout_block_beside_floats(
     } else {
         child_ctx
     };
-    if child_ctx.positioned.height != resolve_ctx.positioned.height {
-        // Direct children use the final padding box below. Descendants inside static
-        // wrappers already resolved their percentage top against the provisional height.
-        let mut pending: Vec<_> = boxx
-            .children
-            .iter_mut()
-            .filter(|child| position_of(child, styles) == style::Position::Static)
-            .collect();
-        while let Some(wrapper) = pending.pop() {
-            for child in &mut wrapper.children {
-                match position_of(child, styles) {
-                    style::Position::Static => pending.push(child),
-                    style::Position::Absolute => {
-                        let Some(cs) = style_of(child, styles) else {
-                            continue;
-                        };
-                        if cs.bottom.is_some() || cs.bottom_spec.resolve_px(0.).is_some() {
-                            continue;
-                        }
-                        if let (Some(old), Some(new)) = (
-                            cs.top_spec.resolve_px(child_ctx.positioned.height),
-                            cs.top_spec.resolve_px(resolve_ctx.positioned.height),
-                        ) {
-                            if old == new {
-                                continue;
-                            }
-                            translate_layout_subtree(child, 0., new - old);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
+    reanchor_nested_absolutes(
+        boxx,
+        child_ctx.positioned.height,
+        resolve_ctx.positioned.height,
+        styles,
+    );
     resolve_out_of_flow(boxx, resolve_ctx, styles, measurer);
 
     // Apply a `position: relative` offset (after normal flow, without affecting siblings).
@@ -871,7 +843,9 @@ fn layout_block_children_with_floats(
         }
         match &child.content {
             BoxContent::Block => {
-                let block = display_of(child, styles) == style::Display::Block;
+                let display = display_of(child, styles);
+                let block = display == style::Display::Block;
+                let flex_or_grid = matches!(display, style::Display::Flex | style::Display::Grid);
                 let independent = child.style.clips_overflow
                     || style_of(child, styles).is_some_and(|s| {
                         matches!(s.display_detail, Some("flow-root" | "flow-root list-item"))
@@ -883,7 +857,7 @@ fn layout_block_children_with_floats(
                     definite_height: definite_cb_height,
                 };
                 let mut containing = containing;
-                if block && independent && !floats.is_empty() {
+                if (flex_or_grid || (block && independent)) && !floats.is_empty() {
                     avoid_floats(child, &mut containing, &floats, styles);
                     cursor_y = containing.y;
                 }
@@ -1292,6 +1266,54 @@ pub(crate) fn layout_multicol(
     let bottom = close_set(&mut boxx.children, set_start, col_top, col, &col_y);
     resolve_out_of_flow(boxx, ctx, styles, measurer);
     (bottom - content.y).max(0.)
+}
+
+fn reanchor_nested_absolutes(
+    boxx: &mut LayoutBox,
+    old_height: f32,
+    new_height: f32,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) {
+    if old_height != new_height {
+        // Direct children use the final padding box below. Descendants inside static
+        // wrappers already resolved their vertical insets against the provisional height.
+        let mut pending: Vec<_> = boxx
+            .children
+            .iter_mut()
+            .filter(|child| position_of(child, styles) == style::Position::Static)
+            .collect();
+        while let Some(wrapper) = pending.pop() {
+            for child in &mut wrapper.children {
+                match position_of(child, styles) {
+                    style::Position::Static => pending.push(child),
+                    style::Position::Absolute => {
+                        let Some(cs) = style_of(child, styles) else {
+                            continue;
+                        };
+                        let offset = |height| {
+                            cs.top_spec.resolve_px(height).or(cs.top).or_else(|| {
+                                cs.bottom_spec
+                                    .resolve_px(height)
+                                    .or(cs.bottom)
+                                    .map(|b| height - b)
+                            })
+                        };
+                        if let (Some(old), Some(new)) = (offset(old_height), offset(new_height)) {
+                            let dy = new - old;
+                            if let Some([top, _, bottom, _]) = &mut child.used_insets {
+                                *top += dy;
+                                *bottom += new_height - old_height - dy;
+                            }
+                            if dy != 0. {
+                                translate_layout_subtree(child, 0., dy);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 /// An independent formatting context excludes floats from its entire
@@ -2189,6 +2211,13 @@ fn layout_position_candidate(
     };
     let final_height = clamp_height(boxx, final_height, cb.height, styles);
     boxx.dimensions.content.height = final_height;
+
+    reanchor_nested_absolutes(
+        boxx,
+        child_ctx.positioned.height,
+        boxx.dimensions.padding_box().height,
+        styles,
+    );
 
     // Resolve vertical auto margins once the content height is known.
     if let (Some(top), Some(bottom)) = (inset_top, inset_bottom) {

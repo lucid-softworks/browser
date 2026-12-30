@@ -1827,9 +1827,35 @@ mod tests {
     }
 
     #[test]
+    fn nested_absolute_uses_final_height_through_static_flex_item() {
+        for position in ["absolute", "relative"] {
+            let mut doc = dom::Document::new();
+            let root = doc.append_element(doc.root(), "div");
+            let menu = doc.append_element(root, "div");
+            set_attr(&mut doc, menu, "style", &format!("position:{position};display:flex;flex-direction:column;width:200px;padding-bottom:20px"));
+            let list = doc.append_element(menu, "div");
+            set_attr(&mut doc, list, "style", "height:100px");
+            let footer = doc.append_element(list, "div");
+            set_attr(
+                &mut doc,
+                footer,
+                "style",
+                "position:absolute;bottom:0;height:20px;width:100%",
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, footer).y, 100., "{position}");
+        }
+    }
+
+    #[test]
     fn independent_blocks_avoid_floats_without_rebasing_percentage_widths() {
         for (css, x, y, width) in [
             ("overflow:hidden", 60., 0., 260.),
+            ("display:flex;flex-wrap:wrap", 60., 0., 260.),
+            ("display:grid", 60., 0., 260.),
+            ("display:flex;width:50%", 60., 0., 200.),
+            ("display:grid;min-width:75%", 60., 40., 340.),
             ("display:flow-root;width:50%", 60., 0., 200.),
             ("overflow:auto;min-width:75%", 60., 40., 340.),
             ("overflow:hidden;width:100%", 0., 60., 400.),
