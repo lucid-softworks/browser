@@ -2738,7 +2738,8 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          q::before { content: \"\\201C\" }
          q::after { content: \"\\201D\" }
          input, textarea, select, button { display: inline-block; border: 1px solid #767676; color: #000000; background-color: #ffffff; padding: 1px 2px }
-         button { text-align: center }
+         input, textarea, select { text-align: start }
+         input[type=submit i], input[type=reset i], input[type=button i], button { text-align: center }
          input::placeholder, textarea::placeholder { color: #757575 }
          input[type=submit], input[type=reset], input[type=button], button { background-color: #efefef; padding: 2px 8px }
          input[type=file] { background-color: #efefef; padding: 1px 2px }

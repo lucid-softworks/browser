@@ -1730,7 +1730,12 @@ pub(crate) fn resolve_out_of_flow(
                         // in-flow parent, even when a higher ancestor positions it.
                         block_cursor.or(Some((parent_content.x, parent_content.y)))
                     } else {
-                        inline_cursor.or(block_cursor)
+                        // An inline-level popup can be the first child of a
+                        // static wrapper below its positioned ancestor. Use
+                        // the wrapper's origin on axes with both insets auto.
+                        inline_cursor
+                            .or(block_cursor)
+                            .or_else(|| block_flow.then_some((parent_content.x, parent_content.y)))
                     },
                     fa,
                     anchors,
