@@ -315,6 +315,12 @@ pub(crate) fn layout_grid(
         |track| matches!(track, style::TrackSize::Fr(f) | style::TrackSize::MinFr(_, f) if *f > 0.),
     );
     let stretch = !flexible && matches!(cs.justify_content_css.as_str(), "normal" | "stretch");
+    // Auto maxima grow to content before any remaining space stretches
+    // them. Keep fixed minima independent of the item's min-content size.
+    let sized_auto = col_tracks
+        .iter()
+        .any(|t| matches!(t, style::TrackSize::MinAuto(_)));
+    let mut stretch_cols = Vec::new();
     // Collect each item's contribution once, after placement has created
     // implicit tracks. An intrinsic minimum may exceed a fixed maximum.
     for p in placed
@@ -328,6 +334,7 @@ pub(crate) fn layout_grid(
             Auto | AutoCapped(_)
                 | MinContent
                 | MaxContent
+                | MinAuto(_)
                 | MinIntrinsic(_)
                 | MaxIntrinsic(_)
                 | MinContentCapped(_)
@@ -368,8 +375,10 @@ pub(crate) fn layout_grid(
         };
         let min = min.max(floor);
         minima[p.col] = minima[p.col].max(min + edges);
-        if matches!(track, MaxContent | MaxIntrinsic(_) | MaxContentCapped(_))
-            || track == Auto && !stretch
+        if matches!(
+            track,
+            MaxContent | MaxIntrinsic(_) | MaxContentCapped(_) | MinAuto(_)
+        ) || track == Auto && (!stretch || sized_auto)
         {
             let max = if definite {
                 min
@@ -380,14 +389,30 @@ pub(crate) fn layout_grid(
         }
     }
     for (i, track) in col_tracks.iter_mut().enumerate() {
+        if sized_auto
+            && stretch
+            && matches!(track, style::TrackSize::Auto | style::TrackSize::MinAuto(_))
+        {
+            stretch_cols.push(i);
+        }
         *track = match *track {
-            style::TrackSize::Auto if !stretch => {
+            style::TrackSize::Auto if !stretch || sized_auto => {
                 style::TrackSize::FixedRange(minima[i], maxima[i].max(minima[i]))
             }
             other => measured_track(other, minima[i], maxima[i]),
         };
     }
-    let col_widths = resolve_tracks(&col_tracks, content.width, cs.column_gap, &minima);
+    let mut col_widths = resolve_tracks(&col_tracks, content.width, cs.column_gap, &minima);
+    if !stretch_cols.is_empty() {
+        let spare = (content.width
+            - cs.column_gap * gap_count(&col_tracks) as f32
+            - col_widths.iter().sum::<f32>())
+        .max(0.);
+        let share = spare / stretch_cols.len() as f32;
+        for col in stretch_cols {
+            col_widths[col] += share;
+        }
+    }
     // Placement phase order must not change painting/source order.
     placed.sort_by_key(|p| p.idx);
 
@@ -534,7 +559,7 @@ pub(crate) fn layout_grid(
     if matches!(cs.align_content_css.as_str(), "normal" | "stretch") {
         let auto = row_tmpl
             .iter()
-            .filter(|t| matches!(t, style::TrackSize::Auto))
+            .filter(|t| matches!(t, style::TrackSize::Auto | style::TrackSize::MinAuto(_)))
             .count();
         if auto > 0 {
             let spare = (total_h
@@ -542,7 +567,7 @@ pub(crate) fn layout_grid(
                 - cs.row_gap * gap_count(&row_tmpl) as f32)
                 .max(0.);
             for (track, size) in row_tmpl.iter().zip(row_heights.iter_mut()) {
-                if matches!(track, style::TrackSize::Auto) {
+                if matches!(track, style::TrackSize::Auto | style::TrackSize::MinAuto(_)) {
                     *size += spare / auto as f32;
                 }
             }
@@ -800,7 +825,7 @@ fn measured_track(track: style::TrackSize, min: f32, max: f32) -> style::TrackSi
         MinContent => Px(min),
         MaxContent => Px(max),
         MinIntrinsic(floor) => FixedRange(floor, min.max(floor)),
-        MaxIntrinsic(floor) => FixedRange(floor, max.max(floor)),
+        MinAuto(floor) | MaxIntrinsic(floor) => FixedRange(floor, max.max(floor)),
         MinContentCapped(limit) => FixedRange(min, limit.max(min)),
         MaxContentCapped(limit) => FixedRange(max, limit.max(max)),
         other => other,
@@ -829,7 +854,14 @@ pub fn resolve_unmeasured_grid_tracks(
             *t = style::TrackSize::Auto;
         }
     }
-    resolve_tracks(&tracks, avail, gap, &vec![0.; tracks.len()])
+    let mut minima = vec![0.; tracks.len()];
+    for (track, min) in tracks.iter_mut().zip(&mut minima) {
+        if let style::TrackSize::MinAuto(floor) = track {
+            *min = *floor;
+            *track = style::TrackSize::Auto;
+        }
+    }
+    resolve_tracks(&tracks, avail, gap, &minima)
 }
 
 /// Resolve a track list into pixel sizes within `avail`, accounting for `gap` between tracks.
@@ -873,6 +905,7 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
             }
             style::TrackSize::MinContent
             | style::TrackSize::MaxContent
+            | style::TrackSize::MinAuto(_)
             | style::TrackSize::MinIntrinsic(_)
             | style::TrackSize::MaxIntrinsic(_)
             | style::TrackSize::MinContentCapped(_)
@@ -930,6 +963,7 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
             style::TrackSize::FixedRange(min, max) => (min + share).min(*max),
             style::TrackSize::MinContent
             | style::TrackSize::MaxContent
+            | style::TrackSize::MinAuto(_)
             | style::TrackSize::MinIntrinsic(_)
             | style::TrackSize::MaxIntrinsic(_)
             | style::TrackSize::MinContentCapped(_)
@@ -1009,7 +1043,10 @@ pub(crate) fn resolve_row_heights(
     // and gutters already take up space. Prefer growing flexible rows when
     // present so a sidebar cannot stretch a heading above a long article.
     for (size, track) in content_rows.iter_mut().zip(tracks) {
-        if let style::TrackSize::MinIntrinsic(min) | style::TrackSize::MaxIntrinsic(min) = track {
+        if let style::TrackSize::MinAuto(min)
+        | style::TrackSize::MinIntrinsic(min)
+        | style::TrackSize::MaxIntrinsic(min) = track
+        {
             *size = size.max(*min);
         }
     }
@@ -1029,7 +1066,7 @@ pub(crate) fn resolve_row_heights(
         let mut deficit = height - gap * (span - 1) as f32;
         let weight = |track: &style::TrackSize| match track {
             Fr(f) | MinFr(_, f) if flex => f.max(0.),
-            Auto | MinContent | MaxContent if !flex => 1.,
+            Auto | MinAuto(_) | MinContent | MaxContent if !flex => 1.,
             Pct(_) if !flex && container_h.is_none() => 1.,
             _ => 0.,
         };
@@ -1081,6 +1118,7 @@ pub(crate) fn resolve_row_heights(
                 style::TrackSize::Auto
                 | style::TrackSize::MinContent
                 | style::TrackSize::MaxContent
+                | style::TrackSize::MinAuto(_)
                 | style::TrackSize::MinIntrinsic(_)
                 | style::TrackSize::MaxIntrinsic(_) => content_rows[i],
                 style::TrackSize::MinContentCapped(limit)

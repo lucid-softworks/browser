@@ -3,6 +3,7 @@ use crate::*;
 // A memory cache hit can arrive in a single callback. Bound speculative
 // parsing and layout to the same prefix used for a streamed response.
 const PREVIEW_PREFIX_BYTES: usize = 32 * 1024;
+const HEAD_RETRY_BYTES: usize = 2 * PREVIEW_PREFIX_BYTES;
 const FULL_PREVIEW_BYTES: usize = 512 * 1024;
 
 type PrefixStyles = (NavigationCss, Vec<css::Stylesheet>);
@@ -15,6 +16,17 @@ enum PrefixCss {
 
 fn preview_document(bytes: &[u8], mime: &str) -> Option<dom::Document> {
     let prefix = &bytes[..bytes.len().min(PREVIEW_PREFIX_BYTES)];
+    // Only extend a head-only prefix. Once a body is available the CSS
+    // worker and the painter must keep using the same bytes, even at EOF.
+    parse_preview(prefix, mime).or_else(|| {
+        if bytes.len() < HEAD_RETRY_BYTES {
+            return None;
+        }
+        parse_preview(&bytes[..HEAD_RETRY_BYTES], mime)
+    })
+}
+
+fn parse_preview(prefix: &[u8], mime: &str) -> Option<dom::Document> {
     let doc = html::parse_bytes(prefix, mime);
     // A large head may span multiple chunks. Leave the previous page's
     // parsed styles intact until there is a body to paint.
@@ -742,13 +754,14 @@ impl Engine {
             let mut parser = html::StreamParser::new();
             let mut last_paint: Option<Instant> = None;
             let result = net::navigate_with_body(&target, deadline, body, &mut |chunk, hint| {
-                // Try an early screen of text, then retry once for large heads. The full
+                // Try an early screen of text, then retry at bounded prefix boundaries. The full
                 // parse will check the base URL and stylesheet list again.
                 let before = parser.bytes().len();
                 parser.feed(chunk);
                 if preview.is_some()
                     && prefix_styles.is_none()
-                    && [12 * 1024, PREVIEW_PREFIX_BYTES]
+                    && pending_css.is_none()
+                    && [12 * 1024, PREVIEW_PREFIX_BYTES, HEAD_RETRY_BYTES]
                         .into_iter()
                         .any(|limit| before < limit && parser.bytes().len() >= limit)
                 {
@@ -772,7 +785,10 @@ impl Engine {
                 // is stable. The full-document clone budget is unrelated.
                 if prefix_styles.is_none() && parser.bytes().len() >= PREVIEW_PREFIX_BYTES {
                     if let (Some(paint), Some((url, mime))) = (preview.as_deref_mut(), hint) {
-                        if before < PREVIEW_PREFIX_BYTES
+                        if pending_css.is_none()
+                            && (before < PREVIEW_PREFIX_BYTES
+                                || (before < HEAD_RETRY_BYTES
+                                    && parser.bytes().len() >= HEAD_RETRY_BYTES))
                             && (url.starts_with("https://") || url.starts_with("http://"))
                             && mime
                                 .split(';')
@@ -2706,6 +2722,26 @@ fn highlight_styles(
 
 #[cfg(test)]
 #[test]
+fn preview_retries_a_head_only_prefix_without_parsing_the_tail() {
+    let html = format!(
+        "<!doctype html><head><!--{}--></head><body>Lead{}<p>Tail</p>",
+        " ".repeat(PREVIEW_PREFIX_BYTES),
+        " ".repeat(PREVIEW_PREFIX_BYTES)
+    );
+    let bytes = html.as_bytes();
+    assert!(preview_document(&bytes[..PREVIEW_PREFIX_BYTES], "text/html").is_none());
+    let doc = preview_document(bytes, "text/html").unwrap();
+    let text = (0..doc.len())
+        .filter_map(|i| match &doc.get(dom::NodeId(i)).data {
+            dom::NodeData::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+    assert_eq!(text.trim(), "Lead");
+}
+
+#[test]
+#[cfg(test)]
 fn single_chunk_preview_limits_work_without_consuming_the_tail() {
     let mut engine = Engine::new();
     engine.set_viewport(200, 100, 1.);
