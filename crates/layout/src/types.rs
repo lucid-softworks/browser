@@ -334,7 +334,8 @@ pub struct LayoutBox {
     pub(crate) trailing_space: bool,
     /// CSS pixels available below a sticky box in its original containing block.
     pub(crate) sticky_travel: f32,
-    /// The inline whose anonymous block contains this in-flow block. Its
+    /// The eligible inline behind pointer-transparent text, or the
+    /// inline whose anonymous block contains this in-flow block. Its
     /// margins still hit the inline even though the boxes are laid out as siblings.
     pub(crate) split_inline_parent: Option<dom::NodeId>,
     /// Block layout found no in-flow content separating the vertical margins.
@@ -382,6 +383,18 @@ pub enum BoxOrigin {
 }
 
 impl LayoutBox {
+    /// Text inside a pointer-transparent span can still hit the enclosing
+    /// inline. Split block margins are handled separately by HitRegions.
+    pub fn pointer_node(&self) -> Option<dom::NodeId> {
+        if self.style.accepts_pointer_events() {
+            self.node
+        } else if matches!(self.content, BoxContent::Text(_)) {
+            self.split_inline_parent
+        } else {
+            None
+        }
+    }
+
     pub fn origin(&self) -> Option<BoxOrigin> {
         match self.generated_pseudo {
             Some(GeneratedPseudo::Before(id)) => Some(BoxOrigin::Before(id)),

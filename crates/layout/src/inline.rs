@@ -644,6 +644,15 @@ pub(crate) fn layout_inline_children(
     // Apply after line sizing: horizontal edges already advanced the pen
     // and vertical decorations must not increase the line height. Slice
     // the inline at wraps, keeping only its outermost left/right edges.
+    // Flattening removes the inline boxes. Preserve the nearest eligible
+    // inline on each fragment without changing its text node for selection.
+    if !spans.pointer_targets.is_empty() {
+        for run in &mut new_children {
+            if let Some(parent) = run.node.and_then(|n| spans.pointer_targets.get(&n)) {
+                run.split_inline_parent = Some(*parent);
+            }
+        }
+    }
     let decorations = spans.decorations;
     if !decorations.is_empty() {
         for runs in new_children.chunk_by_mut(|a, b| a.node == b.node) {
@@ -980,6 +989,8 @@ pub(crate) enum TextAlignLocal {
 
 #[derive(Default)]
 struct InlineSpans {
+    pointer_parent: Option<dom::NodeId>,
+    pointer_targets: HashMap<dom::NodeId, dom::NodeId>,
     decorations: HashMap<dom::NodeId, (Edges, Edges)>,
     wrap_groups: HashMap<usize, (f32, usize)>,
     wrapping: bool,
@@ -1155,6 +1166,11 @@ fn collect_inline_items(
         }
         match &child.content {
             BoxContent::Text(text) => {
+                if child.style.pointer_events_none {
+                    if let (Some(node), Some(parent)) = (child.node, spans.pointer_parent) {
+                        spans.pointer_targets.insert(node, parent);
+                    }
+                }
                 // Carry the source text box's DOM node onto each word so emitted line `Text`
                 // boxes can be traced back to their element for hit-testing.
                 let node = child.node;
@@ -1268,6 +1284,10 @@ fn collect_inline_items(
                     }
                 }
                 let start = out.len();
+                let outer = spans.pointer_parent;
+                if child.style.accepts_pointer_events() && child.node.is_some() {
+                    spans.pointer_parent = child.node;
+                }
                 let parent_wraps = spans.wrapping;
                 spans.wrapping = !matches!(
                     child.style.white_space,
@@ -1282,6 +1302,7 @@ fn collect_inline_items(
                     out,
                     spans,
                 );
+                spans.pointer_parent = outer;
                 spans.wrapping = parent_wraps;
                 if out.len() == start {
                     // An empty inline creates a line only if it has inline-axis
