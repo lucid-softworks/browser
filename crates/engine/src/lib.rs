@@ -14196,6 +14196,15 @@ mod tests {
 
     #[test]
     fn cold_stylesheet_can_paint_while_large_html_is_still_streaming() {
+        check_streaming_stylesheet(600 * 1024);
+    }
+
+    #[test]
+    fn cold_stylesheet_can_paint_before_the_full_preview_budget() {
+        check_streaming_stylesheet(40 * 1024);
+    }
+
+    fn check_streaming_stylesheet(padding: usize) {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -14212,7 +14221,7 @@ mod tests {
             read(&html);
             let body = format!(
                 "<!doctype html><link rel=stylesheet href=/style.css><body>Visible{}",
-                " ".repeat(600 * 1024)
+                " ".repeat(padding)
             );
             write!(
                 html,
@@ -14233,7 +14242,7 @@ mod tests {
                     early = true;
                     break;
                 }
-                html.write_all(&[b' '; 8192]).unwrap();
+                html.write_all(&[b' '; 2048]).unwrap();
             }
             html.write_all(b"<p>Tail</p>").unwrap();
             drop(html);
