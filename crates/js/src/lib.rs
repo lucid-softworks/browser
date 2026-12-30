@@ -1226,6 +1226,29 @@ mod tests {
     }
 
     #[test]
+    fn direct_shadow_children_have_no_parent_element() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                ["open", "closed"].every(mode => {
+                    const host = document.body.appendChild(document.createElement("div"));
+                    const root = host.attachShadow({mode});
+                    const child = root.appendChild(document.createElement("div"));
+                    const text = root.appendChild(document.createTextNode("text"));
+                    const inner = child.appendChild(document.createElement("span"));
+                    return child.parentNode === root && child.parentElement === null &&
+                           text.parentNode === root && text.parentElement === null &&
+                           inner.parentElement === child && root.firstElementChild === child;
+                })
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].value.as_deref(), Some("true"), "{out:?}");
+    }
+
+    #[test]
     fn selectors_do_not_cross_shadow_roots() {
         let (doc, _) = doc_with_body("");
         let (_, out) = run_with_dom(
