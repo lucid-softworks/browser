@@ -9,10 +9,8 @@ browser-identity = { path = "../identity" }
 browser-ipfs = { path = "../ipfs" }
 cid = "0.11.3"
 ureq = "2"
-# Same rustls (0.23) / webpki-roots backend ureq uses, so adding the WPT test CA to the trust store
-# (gated behind `WPT_CA_FILE`, used only by wpt-runner) doesn't pull a second TLS stack. `ring` is
-# pinned so a process-default CryptoProvider always exists and building a ClientConfig can't panic.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Share rustls's default AWS-LC provider and TLS versions with ureq and tungstenite.
+rustls = "0.23.41"
 rustls-pemfile = "2"
 webpki-roots = "1.0"
 # Pure-Rust WebSocket client (handles ws:// and wss://). rustls TLS to match ureq's backend

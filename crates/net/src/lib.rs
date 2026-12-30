@@ -582,11 +582,9 @@ fn agent_no_redirect() -> &'static ureq::Agent {
     })
 }
 
-// Keep the explicitly configured ring backend even when another dependency
-// enables a second rustls provider. Ring lacks post-quantum key exchange.
+// Select AWS-LC explicitly even if another dependency enables a second provider.
 fn tls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
-    #[allow(deprecated)]
-    std::sync::Arc::new(rustls::crypto::ring::default_provider())
+    std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// A test-only rustls client config, or `None` to use normal browser verification.
@@ -2468,6 +2466,18 @@ fn set_ws_nonblocking(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn https_offers_hybrid_and_classical_key_exchange() {
+        let config = issuers::config().expect("browser TLS configuration");
+        let groups = &config.crypto_provider().kx_groups;
+        for name in [
+            rustls::NamedGroup::X25519MLKEM768,
+            rustls::NamedGroup::X25519,
+        ] {
+            assert!(groups.iter().any(|group| group.name() == name), "{name:?}");
+        }
+    }
 
     #[test]
     fn insecure_tls_requires_explicit_opt_in() {

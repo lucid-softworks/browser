@@ -154,15 +154,8 @@ optional = true
 version = "1"
 
 [dependencies.rustls]
-version = "0.23.19"
-features = [
-    "ring",
-    "logging",
-    "std",
-    "tls12",
-]
+version = "0.23.41"
 optional = true
-default-features = false
 
 [dependencies.rustls-native-certs]
 version = "0.7"
@@ -197,12 +190,7 @@ features = ["humantime"]
 default-features = false
 
 [dev-dependencies.rustls]
-version = "0.23.5"
-features = [
-    "std",
-    "ring",
-]
-default-features = false
+version = "0.23.41"
 
 [dev-dependencies.rustls-pemfile]
 version = "2.0"
