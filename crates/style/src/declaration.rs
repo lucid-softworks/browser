@@ -2187,13 +2187,14 @@ pub(crate) fn apply_declaration(
                 style.color_alpha = 255;
                 style.color_is_system = false;
                 style.color_explicit = false;
-            } else if let Some((c, text)) = if trimmed.starts_with("color(") {
-                let value = resolve_sign_cqw(&trimmed, parent.width, style.font_size);
-                crate::absolute_color::compute(&value, style.font_size)
-            } else {
-                crate::relative_rgb::compute(&trimmed, current_color, inherited_color)
-            }
-            .or_else(|| crate::color_mix::compute(&trimmed, inherited_color))
+            } else if let Some((c, text)) =
+                if trimmed.starts_with("color(") || trimmed.starts_with("lab(") {
+                    let value = resolve_sign_cqw(&trimmed, parent.width, style.font_size);
+                    crate::absolute_color::compute(&value, style.font_size)
+                } else {
+                    crate::relative_rgb::compute(&trimmed, current_color, inherited_color)
+                }
+                .or_else(|| crate::color_mix::compute(&trimmed, inherited_color))
             {
                 style.extra_properties.insert("color".into(), text);
                 style.color = (c.r, c.g, c.b);

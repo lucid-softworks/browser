@@ -2,7 +2,7 @@ use crate::*;
 
 /// Parse a color to opaque `(r, g, b)`. Supports hex (`#rgb`/`#rgba`/`#rrggbb`/`#rrggbbaa`),
 /// named colors, and the functional forms `rgb()`/`rgba()`, `hsl()`/`hsla()`, `oklch()`, and
-/// `oklab()`. Alpha is parsed but dropped (treated as opaque). Returns `None` if unrecognized.
+/// `oklab()` and `lab()`. Alpha is parsed but dropped (treated as opaque). Returns `None` if unrecognized.
 ///
 /// `current` supplies the value of `currentColor`; `inherited` supplies the value used for
 /// `inherit`. Keywords `transparent`/`initial` return `None` (caller treats as "no change /
@@ -17,6 +17,10 @@ pub(crate) fn parse_color_ctx(
 
     if lower.starts_with("color-mix(") {
         let (c, _) = crate::color_mix::compute(&lower, current)?;
+        return Some((c.r, c.g, c.b));
+    }
+    if lower.starts_with("lab(") {
+        let (c, _) = crate::absolute_color::compute(&lower, crate::cascade::root_em())?;
         return Some((c.r, c.g, c.b));
     }
     // Keywords.
@@ -59,6 +63,9 @@ pub fn parse_rgba_ctx(val: &str, current: (u8, u8, u8), inherited: (u8, u8, u8))
     let lower = v.to_ascii_lowercase();
     if lower.starts_with("color-mix(") {
         return crate::color_mix::compute(&lower, current).map(|(c, _)| c);
+    }
+    if lower.starts_with("lab(") {
+        return crate::absolute_color::compute(&lower, crate::cascade::root_em()).map(|(c, _)| c);
     }
     match lower.as_str() {
         "currentcolor" => {

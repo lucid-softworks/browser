@@ -1,4 +1,4 @@
-//! Absolute color() components stay in their declared space for CSSOM.
+//! Absolute lab() and color() components stay in their declared space for CSSOM.
 //! Only the eight-bit paint value goes through linear sRGB and gamut clipping.
 use crate::{
     lengths::eval_color_channel, parse_percent_or_unit, srgb_encode, tokenize_paren_aware, Rgba,
@@ -16,6 +16,22 @@ struct Color {
 fn paint(space: &str, components: [Option<f32>; 4]) -> Rgba {
     let [r, g, b, alpha] = components.map(Option::unwrap_or_default);
     let byte = |n: f32| (n.clamp(0., 1.) * 255.).round() as u8;
+    if space == "lab" {
+        // CSS Color 4 Lab uses the D50 white point. Reuse the adapted
+        // XYZ matrix below so conversion and clipping only happen for paint.
+        let fy = (r + 16.) / 116.;
+        let inverse = |t: f32| {
+            if t > 6. / 29. {
+                t * t * t
+            } else {
+                (116. * t - 16.) * 27. / 24389.
+            }
+        };
+        let x = inverse(fy + g / 500.) * (0.3457 / 0.3585);
+        let y = inverse(fy);
+        let z = inverse(fy - b / 200.) * (0.2958 / 0.3585);
+        return paint("xyz-d50", [Some(x), Some(y), Some(z), Some(alpha)]);
+    }
     let linear = [r, g, b].map(|v| {
         let x = v.abs();
         v.signum()
@@ -100,20 +116,29 @@ fn specified_calc(token: &str) -> Option<String> {
 }
 
 fn parse(value: &str, em: Option<f32>) -> Option<Color> {
-    let body = value.strip_prefix("color(")?.strip_suffix(')')?;
+    let (function, body) = value.strip_suffix(')')?.split_once('(')?;
     let (main, alpha) = crate::relative_rgb::split_alpha(body)?;
     let mut tokens = tokenize_paren_aware(main).into_iter();
-    let space = match tokens.next()?.as_str() {
-        "xyz" => "xyz-d65".to_owned(),
-        s @ ("srgb" | "srgb-linear" | "display-p3" | "display-p3-linear" | "a98-rgb"
-        | "prophoto-rgb" | "rec2020" | "xyz-d50" | "xyz-d65") => s.to_owned(),
+    let space = match function {
+        "lab" => "lab".to_owned(),
+        "color" => match tokens.next()?.as_str() {
+            "xyz" => "xyz-d65".to_owned(),
+            s @ ("srgb" | "srgb-linear" | "display-p3" | "display-p3-linear" | "a98-rgb"
+            | "prophoto-rgb" | "rec2020" | "xyz-d50" | "xyz-d65") => s.to_owned(),
+            _ => return None,
+        },
         _ => return None,
     };
     if tokens.len() != 3 {
         return None;
     }
     let mut values = [None; 4];
-    let mut text = format!("color({space}");
+    let lab = space == "lab";
+    let mut text = if lab {
+        "lab(".to_owned()
+    } else {
+        format!("color({space}")
+    };
     for (i, token) in tokens
         .chain([alpha.unwrap_or_else(|| "1".into())])
         .enumerate()
@@ -124,24 +149,48 @@ fn parse(value: &str, em: Option<f32>) -> Option<Color> {
         } else if calc && em.is_none() {
             specified_calc(&token)?
         } else {
+            let basis = match (lab, i) {
+                (true, 0) => 100.,
+                (true, 1 | 2) => 125.,
+                _ => 1.,
+            };
             let n = if calc {
-                let result = eval_color_channel(&token, em?, 1.)?;
+                let result = eval_color_channel(&token, em?, basis)?;
                 if result.is_nan() {
                     0.
                 } else {
                     result.clamp(f32::MIN, f32::MAX)
                 }
             } else {
-                parse_percent_or_unit(&token).filter(|n| n.is_finite())?
+                let raw = token.strip_suffix('%').unwrap_or(&token);
+                if lab && (raw.ends_with('.') || raw.trim_end() != raw) {
+                    return None;
+                }
+                let n = if lab && i < 3 && token.ends_with('%') {
+                    raw.parse::<f32>().ok()? * (basis / 100.)
+                } else {
+                    parse_percent_or_unit(&token)?
+                };
+                if !n.is_finite() {
+                    return None;
+                }
+                n
             };
-            let n = if i == 3 { n.clamp(0., 1.) } else { n };
+            let n = match i {
+                3 => n.clamp(0., 1.),
+                0 if lab => n.clamp(0., 100.),
+                _ => n,
+            };
+            let n = if n == 0. { 0. } else { n };
             values[i] = Some(n);
             if i == 3 && n == 1. {
                 break;
             }
             n.to_string()
         };
-        text.push_str(if i == 3 { " / " } else { " " });
+        if !lab || i != 0 {
+            text.push_str(if i == 3 { " / " } else { " " });
+        }
         text.push_str(&word);
     }
     text.push(')');
@@ -174,4 +223,20 @@ fn absolute_color_paint_converts_linear_channels_and_preserves_cssom_precision()
     let (rgba, text) = compute("color(display-p3 120% -10% 0)", 16.).unwrap();
     assert_eq!([rgba.r, rgba.g, rgba.b, rgba.a], [255, 0, 0, 255]);
     assert_eq!(text, "color(display-p3 1.2 -0.1 0)");
+}
+
+#[test]
+fn lab_preserves_coordinates_and_alpha_until_paint() {
+    let (rgba, text) = compute("lab(50% 0% -0 / 50%)", 16.).unwrap();
+    assert_eq!(text, "lab(50 0 0 / 0.5)");
+    assert_eq!([rgba.r, rgba.g, rgba.b, rgba.a], [119, 119, 119, 128]);
+    for invalid in [
+        "lab(0 0 0 /)",
+        "lab(0 0 0 / 1 / 2)",
+        "lab(0 NaN 0)",
+        "lab(0 0 0 / 2 %)",
+        "lab(0 💚 0)",
+    ] {
+        assert_eq!(serialize_absolute_color(invalid), None);
+    }
 }

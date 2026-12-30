@@ -176,6 +176,14 @@ pub(super) fn value(name: &str, v: &str) -> String {
     if name == "color" && substitutions(v) {
         return v.trim().to_owned();
     }
+    if (name == "color" || name.ends_with("-color"))
+        && !substitutions(v)
+        && v.trim()
+            .get(..4)
+            .is_some_and(|f| f.eq_ignore_ascii_case("lab("))
+    {
+        return style::serialize_absolute_color(v.trim()).unwrap_or_default();
+    }
     let s = normalize(v);
     if wide(&s) || substitutions(&s) {
         return s;

@@ -47,10 +47,10 @@ fn plain_color(v: &str) -> bool {
             matches!(x.len(), 3 | 4 | 6 | 8) && x.bytes().all(|b| b.is_ascii_hexdigit())
         })
         || v.split_once('(').is_some_and(|(f, _)| {
-            one(
-                "rgb rgba hsl hsla hwb lab lch oklab oklch color",
-                f.trim_end(),
-            )
+            if f.trim_end().eq_ignore_ascii_case("lab") {
+                return style::serialize_absolute_color(v).is_some();
+            }
+            one("rgb rgba hsl hsla hwb lch oklab oklch color", f.trim_end())
         })
 }
 fn align(name: &str, v: &str) -> bool {
