@@ -1291,12 +1291,7 @@ impl Engine {
         }
         let (mut snapshot, lines) = session.stylesheet_events(&events);
         snapshot.prune_invalid();
-        if let LoadState::Loaded { doc, console, .. } = &mut self.state {
-            *doc = Some(snapshot);
-            console.extend(lines);
-            self.layout_cache = None;
-        }
-        true
+        self.adopt_frame_snapshot(snapshot, lines)
     }
 
     /// Recompute the cascade + layout for the current viewport into `layout_cache`, unless a
@@ -1312,6 +1307,10 @@ impl Engine {
             Some(cache),
             LoadState::Loaded {
                 image_sources: Some(sources),
+                doc: Some(doc),
+                url,
+                console,
+                images,
                 ..
             },
         ) = (&self.layout_cache, &mut self.state)
@@ -1322,7 +1321,18 @@ impl Engine {
                 cache.clamp_scroll_y(self.scroll_y),
                 changed,
             ) {
-                // Refresh selected sources and intrinsic sizes once per batch.
+                // No script or viewport change intervenes between the two passes.
+                // New intrinsic sizes require layout but leave the cascade intact.
+                if self.animations.is_empty() {
+                    refresh_images(doc, &base_url(doc, url), console, sources, images);
+                    let cache = self.layout_cache.take().unwrap();
+                    return self.rebuild_boxes(
+                        dw,
+                        dh,
+                        header_h,
+                        Some((cache.styles, cache.root_scheme_dark)),
+                    );
+                }
                 self.layout_cache = None;
                 return self.layout_pass(dw, dh, header_h);
             }
@@ -1397,6 +1407,16 @@ impl Engine {
             self.videos
                 .sync(doc, &base, self.open_audio, self.background_media);
         }
+        self.rebuild_boxes(dw, dh, header_h, patched)
+    }
+
+    fn rebuild_boxes(
+        &mut self,
+        dw: u32,
+        dh: u32,
+        header_h: f32,
+        patched: Option<(HashMap<dom::NodeId, style::ComputedStyle>, bool)>,
+    ) -> bool {
         // Compute into owned values first so the `&self.state` borrow ends before we assign.
         let computed = if let (
             Some(font),

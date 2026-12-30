@@ -14691,6 +14691,37 @@ mod tests {
     }
 
     #[test]
+    fn live_table_collections_follow_section_and_cell_moves() {
+        let doc = html::parse("<body><table id=t><tfoot><tr></tr></tfoot><tbody><tr><th>A</th><td>B</td></tr></tbody><thead><tr></tr></thead></table>");
+        let script = r#"
+            const t = document.getElementById('t'), bodies = t.tBodies, rows = t.rows;
+            const b = bodies[0], r = b.rows[0], cells = r.cells, cell = cells[1];
+            const a = [bodies === t.tBodies, rows instanceof HTMLCollection, rows.length,
+                rows[0] === t.tHead.rows[0], rows[2] === t.tFoot.rows[0],
+                r.rowIndex, r.sectionRowIndex, cell.cellIndex];
+            r.insertCell(0);
+            a.push(cells.length, cell.cellIndex);
+            t.tHead.appendChild(r);
+            a.push(b.rows.length, r.sectionRowIndex, rows[1] === r);
+            t.tHead = null;
+            a.push(rows.length, r.rowIndex, r.sectionRowIndex);
+            t.tHead = document.createElement('thead');
+            t.tHead.insertRow();
+            a.push(rows.length, t.firstElementChild === t.tHead);
+            try { t.tFoot = b } catch(e) { a.push(e.name) }
+            b.remove();
+            a.push(bodies.length);
+            a.join('|')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|true|3|true|true|1|0|1|3|2|0|1|true|1|-1|1|2|true|HierarchyRequestError|0"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn table_insertions_use_section_order_and_ignore_non_cells() {
         let doc = html::parse("<body><table id=t><tfoot><tr></tr></tfoot><tbody></tbody><thead><tr></tr></thead></table>");
         let script = r#"

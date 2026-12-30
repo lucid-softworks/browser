@@ -1126,7 +1126,11 @@ impl Engine {
     // touching a connected node. Keep their logs and detached DOM changes
     // without discarding the layout. A focused text control can move its
     // caret without changing any attribute.
-    fn adopt_frame_snapshot(&mut self, snapshot: dom::Document, console: Vec<String>) -> bool {
+    pub(crate) fn adopt_frame_snapshot(
+        &mut self,
+        snapshot: dom::Document,
+        console: Vec<String>,
+    ) -> bool {
         let LoadState::Loaded {
             doc,
             console: lines,
