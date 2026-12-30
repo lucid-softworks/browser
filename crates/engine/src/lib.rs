@@ -5115,6 +5115,30 @@ mod tests {
     }
 
     #[test]
+    fn contenteditable_controls_edit_their_value_before_enter() {
+        let mut e = load_rendered(
+            "<input contenteditable><textarea contenteditable=true></textarea>",
+            "editable-controls.html",
+            320,
+            200,
+        );
+        for selector in ["input", "textarea"] {
+            e.console_eval(&format!(
+                "var field=document.querySelector('{selector}');field.focus();
+                 field.onkeydown=event=>{{if(event.key==='Enter'){{field.title=field.value;event.preventDefault()}}}}"
+            ));
+            e.dispatch_key("1", "Digit1");
+            e.dispatch_key("2", "Digit2");
+            e.dispatch_key("Backspace", "Backspace");
+            e.dispatch_key("Enter", "Enter");
+            assert_eq!(
+                e.console_eval("[field.title,field.value,field.textContent].join('|')"),
+                "1|1|"
+            );
+        }
+    }
+
+    #[test]
     fn user_edits_enable_length_constraints_until_script_assigns_the_value() {
         let mut e = load_rendered(
             "<input minlength=2 maxlength=2><textarea minlength=3 maxlength=3></textarea>",
