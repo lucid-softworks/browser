@@ -755,6 +755,34 @@ mod tests {
     }
 
     #[test]
+    fn stylesheet_inserted_after_load_registers_its_embedded_face() {
+        let mut data = String::from("data:font/ttf;base64,");
+        append_base64(
+            include_bytes!("../../desktop/assets/Inter-Regular.ttf"),
+            &mut data,
+        );
+        let mut engine = load_rendered(
+            &format!(
+                r#"<script type="text/plain" id="rules">
+                @font-face {{font-family: Late; src: url('{data}')}}
+                .icon::before {{font-family: Late; content: 'x'}}
+                </script><span class="icon"></span>"#
+            ),
+            "late-embedded-face.html",
+            320,
+            200,
+        );
+        assert!(!engine.font_faces.contains_key("late"));
+        engine.console_eval(
+            "const sheet=document.createElement('style');
+            sheet.textContent=document.querySelector('#rules').textContent;
+            document.head.appendChild(sheet)",
+        );
+        let _ = engine.render();
+        assert!(engine.font_faces.contains_key("late"));
+    }
+
+    #[test]
     fn font_feature_values_rules_parse_and_round_trip() {
         let doc = html::parse(
             r#"<script>

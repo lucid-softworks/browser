@@ -1237,6 +1237,24 @@ impl Engine {
         doc_base: &str,
         doc: &dom::Document,
     ) {
+        if Self::load_font_faces(
+            &mut self.font_faces,
+            &mut self.web_font_cache,
+            styles,
+            doc_base,
+            doc,
+        ) {
+            self.sync_page_measurer();
+        }
+    }
+
+    fn load_font_faces(
+        font_faces: &mut HashMap<String, SystemFont>,
+        web_font_cache: &mut font::WebFontCache,
+        styles: &[css::Stylesheet],
+        doc_base: &str,
+        doc: &dom::Document,
+    ) -> bool {
         let mut changed = false;
         // Avoid fetching every script subset on pages that use only one alphabet.
         let codepoints = std::cell::OnceCell::new();
@@ -1296,8 +1314,7 @@ impl Engine {
                 }) {
                     break;
                 }
-                if self
-                    .font_faces
+                if font_faces
                     .get(key)
                     .and_then(|f| f.variant(*weight))
                     .is_some_and(|f| f.has_subset(&ff.unicode_ranges))
@@ -1307,8 +1324,7 @@ impl Engine {
                 }
                 batch.push(pending.next().unwrap());
             }
-            let mut bodies =
-                fetch_independent_fonts(&batch, doc_base, &self.web_font_cache.failed_urls);
+            let mut bodies = fetch_independent_fonts(&batch, doc_base, &web_font_cache.failed_urls);
             for (key, weight, ff) in batch {
                 let sheet_base = ff.base_url.as_deref().unwrap_or(doc_base);
                 for src in &ff.src {
@@ -1321,7 +1337,7 @@ impl Engine {
                         let Some(url) = resolve_url(sheet_base, src) else {
                             continue;
                         };
-                        if self.web_font_cache.failed_urls.contains(&url) {
+                        if web_font_cache.failed_urls.contains(&url) {
                             continue;
                         }
                         let body = bodies
@@ -1330,29 +1346,27 @@ impl Engine {
                         if body.is_none()
                             && (url.starts_with("https://") || url.starts_with("http://"))
                         {
-                            self.web_font_cache.failed_urls.insert(url);
+                            web_font_cache.failed_urls.insert(url);
                         }
                         body
                     };
-                    let Some(face) = bytes.and_then(|body| self.web_font_cache.decode(body)) else {
+                    let Some(face) = bytes.and_then(|body| web_font_cache.decode(body)) else {
                         continue;
                     };
                     changed = true;
                     let face = face
                         .with_ranges(ff.unicode_ranges.clone())
                         .with_weight(weight);
-                    if let Some(family) = self.font_faces.get_mut(&key) {
+                    if let Some(family) = font_faces.get_mut(&key) {
                         family.insert_variant(face);
                     } else {
-                        self.font_faces.insert(key.clone(), face);
+                        font_faces.insert(key.clone(), face);
                     }
                     break;
                 }
             }
         }
-        if changed {
-            self.sync_page_measurer();
-        }
+        changed
     }
 
     fn sync_page_measurer(&self) {
@@ -1494,6 +1508,7 @@ impl Engine {
             }
         }
         let mut patched = None;
+        let mut fonts_changed = false;
         // Both CSSOM edits and new image sources can arrive in a later DOM snapshot.
         if let LoadState::Loaded {
             doc: Some(doc),
@@ -1507,7 +1522,17 @@ impl Engine {
             let base = base_url(doc, url);
             if let Some(css) = &mut self.navigation_css {
                 let sheets_changed = css.refresh(doc, &base, styles, console);
-                if !sheets_changed && self.animations.is_empty() {
+                if sheets_changed {
+                    // Sheets inserted after load can introduce faces needed by
+                    // this very layout, including generated icon content.
+                    fonts_changed = Self::load_font_faces(
+                        &mut self.font_faces,
+                        &mut self.web_font_cache,
+                        styles,
+                        &base,
+                        doc,
+                    );
+                } else if self.animations.is_empty() {
                     if let (Some(old), Some(cache)) = (previous, self.layout_cache.as_mut()) {
                         style::set_color_scheme_dark(self.is_dark);
                         match style::restyle_edits(doc, &old, styles, &mut cache.styles) {
@@ -1527,6 +1552,10 @@ impl Engine {
             sources.sprites.refresh(doc, &base, url);
             self.videos
                 .sync(doc, &base, self.open_audio, self.background_media);
+        }
+        if fonts_changed {
+            self.sync_page_measurer();
+            self.active_fonts = self.script_fonts.take_changed();
         }
         self.rebuild_boxes(dw, dh, header_h, patched)
     }
