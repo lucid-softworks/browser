@@ -28,7 +28,7 @@ pub(super) fn show_picker(ctx: &mut Ctx, el: Value, _: &[Value]) -> Js {
             );
         (
             kind,
-            readonly || doc.control_disabled(id) || clear::disabled_by_fieldset(&doc, id),
+            readonly || doc.control_disabled(id) || doc.disabled_by_fieldset(id),
         )
     };
     if immutable {

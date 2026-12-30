@@ -397,6 +397,19 @@ mod tests {
     }
 
     #[test]
+    fn logical_border_edges_follow_writing_mode_and_direction() {
+        let doc = html::parse(
+            r#"<div style="direction:rtl;border-block-end:solid 1px red;border-inline-start:2px solid green"></div>
+            <section style="writing-mode:vertical-rl;border-block-end:3px solid blue"></section>"#,
+        );
+        let styles = cascade(&doc, &[]);
+        let div = &styles[&elem(&doc, |e| e.tag == "div")];
+        assert_eq!(div.border.bottom, 1.);
+        assert_eq!(div.border.right, 2.);
+        assert_eq!(styles[&elem(&doc, |e| e.tag == "section")].border.left, 3.);
+    }
+
+    #[test]
     fn logical_padding_preserves_math_arguments() {
         let doc = html::parse(
             r#"<div style="font-size:20px;padding-block:clamp(48px, 56px, 80px);padding-inline:calc(1em + 4px) 8px;padding-block:10px invalid;padding-inline:1px 2px 3px"></div>"#,

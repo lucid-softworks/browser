@@ -255,9 +255,7 @@ pub struct Engine {
     /// dropped → its thread stops) on each navigation; `None` for pages without scripts.
     session: Option<js::Session>,
     retiring: Option<js::RetiredSession>,
-    /// The currently focused editable text field (`<input>` text-like / `<textarea>`), if any.
-    /// Set when a click lands on such a control; key events are routed here. Cleared on navigation
-    /// and when a click lands elsewhere.
+    /// The currently focused node for keyboard input, cleared on navigation.
     focused_node: Option<dom::NodeId>,
     /// The `value` of `focused_node` captured when it was focused, used to detect a change on blur
     /// (HTML `change` fires when an editable field loses focus and its value differs).
@@ -5584,6 +5582,38 @@ mod tests {
             e.console_eval("document.querySelector('nav button').closest('nav').textContent");
         for item in ["Features", "Agents", "Sandboxes", "Templates"] {
             assert!(menu.contains(item), "{menu}");
+        }
+    }
+
+    #[test]
+    fn pressing_a_button_focuses_before_click_unless_canceled_or_disabled() {
+        for (extra, expected) in [
+            ("", "focus,click:b"),
+            ("onmousedown='event.preventDefault()'", "click:"),
+            ("disabled", ""),
+        ] {
+            let html = format!("<style>body{{margin:0}}button,span{{display:block;width:90px;height:40px}}button{{padding:0;border:none}}button:focus{{background:yellow}}</style>
+                <button id=b {extra}><span>Open</span></button><script>let log=[];let btn=document.querySelector('button');btn.onfocus=()=>log.push('focus');btn.onclick=()=>log.push('click:'+document.activeElement.id)</script>");
+            let mut e = load_rendered(&html, "button-press-focus.html", 240, 140);
+            e.dispatch_mouse("mousedown", 20., 20.);
+            assert_eq!(
+                e.console_eval("document.querySelector('button').matches(':focus')"),
+                if extra.is_empty() { "true" } else { "false" }
+            );
+            assert_eq!(
+                e.console_eval("document.activeElement.id"),
+                if extra.is_empty() { "b" } else { "" }
+            );
+            e.dispatch_mouse("mouseup", 20., 20.);
+            e.dispatch_click(20., 20.);
+            if extra != "disabled" {
+                assert_eq!(e.console_eval("log.join(',')"), expected);
+            }
+            assert!(!e.has_text_focus());
+            assert_eq!(
+                e.console_eval("document.activeElement.id"),
+                if extra.is_empty() { "b" } else { "" }
+            );
         }
     }
 

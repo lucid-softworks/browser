@@ -138,7 +138,7 @@ pub(crate) enum SessionCmd {
         kind: String,
         x: f64,
         y: f64,
-        reply: std::sync::mpsc::Sender<(dom::Document, Vec<String>)>,
+        reply: std::sync::mpsc::Sender<(dom::Document, Vec<String>, bool)>,
     },
     /// Deliver a key press to a node (keydown → value mutation + input → keyup), drain the loop,
     /// reply with snapshot + console.
@@ -350,21 +350,6 @@ impl Session {
     }
     fn remember(&self, doc: &dom::Document) {
         *self.last_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = doc.clone();
-    }
-    fn receive_snapshot(
-        &self,
-        receiver: std::sync::mpsc::Receiver<(dom::Document, Vec<String>)>,
-    ) -> (dom::Document, Vec<String>) {
-        match self.receive(&receiver, 2) {
-            Ok((doc, console)) => {
-                self.remember(&doc);
-                (doc, console)
-            }
-            Err(_) => {
-                self.execution.cancel();
-                (self.snapshot(), vec![EXECUTION_STOPPED.to_string()])
-            }
-        }
     }
     fn stopped_output(&self) -> (EvalOutput, dom::Document, Vec<String>) {
         (
@@ -603,7 +588,21 @@ impl Session {
         client_x: f64,
         client_y: f64,
     ) -> (dom::Document, Vec<String>) {
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel::<(dom::Document, Vec<String>)>();
+        let (doc, lines, _) =
+            self.dispatch_mouse_with_default(frame, node_id, kind, client_x, client_y);
+        (doc, lines)
+    }
+
+    /// The final flag indicates whether the mouse default action may run.
+    pub fn dispatch_mouse_with_default(
+        &self,
+        frame: Option<u64>,
+        node_id: usize,
+        kind: &str,
+        client_x: f64,
+        client_y: f64,
+    ) -> (dom::Document, Vec<String>, bool) {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         let cmd = SessionCmd::Dispatch {
             frame,
             node_id,
@@ -612,10 +611,14 @@ impl Session {
             y: client_y,
             reply: reply_tx,
         };
-        if self.tx.send(cmd).is_err() {
-            return (self.snapshot(), vec![EXECUTION_STOPPED.to_string()]);
+        if self.tx.send(cmd).is_ok() {
+            if let Ok(result) = self.receive(&reply_rx, 2) {
+                self.remember(&result.0);
+                return result;
+            }
+            self.execution.cancel();
         }
-        self.receive_snapshot(reply_rx)
+        (self.snapshot(), vec![EXECUTION_STOPPED.to_string()], false)
     }
 
     /// Deliver a key press to `node_id`: fires `keydown`, mutates the focused text field's value
@@ -1283,6 +1286,7 @@ pub(crate) fn session_thread_main(
         }
         let _operation = bounded.then(|| execution.enter(execution_budget()));
         let __cmd_t0 = std::time::Instant::now();
+        crate::host_context::sync_interaction_state();
         match cmd {
             SessionCmd::Dispatch {
                 frame,
@@ -1294,6 +1298,7 @@ pub(crate) fn session_thread_main(
             } => {
                 let scope = engine.ctx();
                 let dispatch = move |scope: &mut Ctx| {
+                    let mut allowed = false;
                     let result = run_operation(scope, |ctx| {
                         host_state(ctx).pip_activation.set(kind == "click");
                         let props = object(
@@ -1305,16 +1310,18 @@ pub(crate) fn session_thread_main(
                             ],
                         )?;
                         let name = js_str(ctx, &kind);
-                        call(
+                        let result = call(
                             ctx,
                             "__dispatchSyntheticEvent",
                             &[Num(node_id as f64), name, props],
-                        )
+                        )?;
+                        allowed = matches!(result, Value::Bool(true));
+                        Ok(result)
                     });
                     host_state(scope).pip_activation.set(false);
-                    result
+                    (result, allowed)
                 };
-                let output = if let Some(generation) = frame {
+                let (output, allowed) = if let Some(generation) = frame {
                     crate::iframe::frame_for_input(scope, generation)
                         .and_then(|(realm, host)| {
                             with_realm(scope, &realm, move |ctx| {
@@ -1330,7 +1337,7 @@ pub(crate) fn session_thread_main(
                 let mut results = vec![output];
                 drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx));
                 let console = results.into_iter().flat_map(|r| r.console).collect();
-                let _ = reply.send((shared.borrow().clone(), console));
+                let _ = reply.send((shared.borrow().clone(), console, allowed));
             }
             SessionCmd::Key {
                 node_id,

@@ -1,6 +1,26 @@
 use crate::*;
 mod image_map;
 
+fn button_ancestor(doc: &dom::Document, mut node: dom::NodeId) -> Option<dom::NodeId> {
+    let mut button = None;
+    while node.0 < doc.len() {
+        let current = doc.get(node);
+        if let dom::NodeData::Element(el) = &current.data {
+            if el.attrs.contains_key("inert") {
+                return None;
+            }
+            if el.tag == "button" && button.is_none() {
+                button = Some(node);
+            }
+        }
+        if node == doc.root() {
+            return button;
+        }
+        node = current.parent?;
+    }
+    None
+}
+
 impl Engine {
     /// Receive ordered pushState and replaceState edits for the host's session history.
     pub fn track_history(&self, index: usize, length: usize) {
@@ -319,8 +339,8 @@ impl Engine {
     }
 
     /// Dispatch a raw mouse event of `kind` (e.g. "mousedown", "mouseup", "dblclick",
-    /// "contextmenu") to the node under `(x, y)` (device px), with bubbling — no focus/toggle/submit
-    /// side effects (those are `dispatch_click`'s job). Returns whether a re-render is warranted.
+    /// "contextmenu") to the node under `(x, y)` (device px), with bubbling. An uncanceled press
+    /// focuses the enclosing button before mouseup and click. Returns whether a re-render is warranted.
     pub fn dispatch_mouse(&mut self, kind: &str, x: f32, y: f32) -> bool {
         if self.layout_cache.is_none() && self.session.is_some() {
             self.render();
@@ -351,12 +371,22 @@ impl Engine {
         let Some(session) = &self.session else {
             return false;
         };
-        let (mut snapshot, lines) = session.dispatch_mouse_in(frame, node.0, kind, cx, cy);
+        let (mut snapshot, lines, allowed) =
+            session.dispatch_mouse_with_default(frame, node.0, kind, cx, cy);
+        let button = if frame.is_none() && allowed && kind == "mousedown" {
+            button_ancestor(&snapshot, node)
+                .filter(|&id| !snapshot.control_disabled(id) && !snapshot.disabled_by_fieldset(id))
+        } else {
+            None
+        };
         snapshot.prune_invalid();
         if let LoadState::Loaded { doc, console, .. } = &mut self.state {
             *doc = Some(snapshot);
             console.extend(lines);
             self.layout_cache = None;
+            if let Some(button) = button {
+                self.focus_control(button);
+            }
             return true;
         }
         false
@@ -422,6 +452,9 @@ impl Engine {
         let new_focus = if script_focus != self.focused_node {
             self.focused_node = script_focus;
             self.focus_value = script_focus.and_then(|id| node_value(&snapshot, id));
+            script_focus
+        } else if button_ancestor(&snapshot, node).is_some() {
+            // Mousedown already handled focus, including preventDefault.
             script_focus
         } else {
             editable_text_ancestor(&snapshot, node)
@@ -766,12 +799,17 @@ impl Engine {
     /// Focus an editable text field without generating a pointer click. Used by keyboard
     /// automation; subsequent keys follow the same path as the native desktop shell.
     pub fn focus_text_field(&mut self, node_id: usize) -> bool {
-        self.sync_script_focus();
-        let _host = self.js_context.enter();
         let node = dom::NodeId(node_id);
         let valid = matches!(&self.state, LoadState::Loaded { doc: Some(d), .. }
             if node_id < d.len() && is_editable_text_field(d, node));
-        if !valid || self.session.is_none() {
+        valid && self.focus_control(node)
+    }
+
+    fn focus_control(&mut self, node: dom::NodeId) -> bool {
+        self.sync_script_focus();
+        let _host = self.js_context.enter();
+        let node_id = node.0;
+        if self.session.is_none() {
             return false;
         }
         if self.focused_node == Some(node) {
@@ -795,7 +833,9 @@ impl Engine {
             console.extend(lines);
         }
         self.focused_node = Some(node);
-        self.focus_value = node_value(&snapshot, node);
+        self.focus_value = is_editable_text_field(&snapshot, node)
+            .then(|| node_value(&snapshot, node))
+            .flatten();
         js::set_interaction_state(self.hovered_node.map(|n| n.0), Some(node_id));
         let (_, lines) = session.fire_event_nonbubbling(node_id, "focus");
         console.extend(lines);

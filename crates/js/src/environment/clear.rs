@@ -3,24 +3,6 @@ use super::*;
 use activation::{attr, control_type, has, tag};
 use WebDriverClearError::*;
 
-pub(super) fn disabled_by_fieldset(doc: &dom::Document, mut id: dom::NodeId) -> bool {
-    while let Some(parent) = doc.get(id).parent {
-        let node = doc.get(parent);
-        if matches!(&node.data, dom::NodeData::Element(e) if e.tag == "fieldset" && e.attrs.contains_key("disabled"))
-        {
-            // Only descendants of the fieldset's first legend are exempt.
-            let legend = node.children.iter().find(
-                |&&n| matches!(&doc.get(n).data, dom::NodeData::Element(e) if e.tag == "legend"),
-            );
-            if legend != Some(&id) {
-                return true;
-            }
-        }
-        id = parent;
-    }
-    false
-}
-
 fn range_default(ctx: &mut Ctx, el: &Value) -> Js<String> {
     let numeric = |ctx: &mut Ctx, name: &str, default: f64| -> Js<f64> {
         Ok(match attr(ctx, el, name)? {
@@ -109,7 +91,7 @@ pub(crate) fn clear(ctx: &mut Ctx, handle: Option<usize>) -> Js<Result<(), WebDr
     if control {
         if has(ctx, &el, "readonly")
             || has(ctx, &el, "disabled")
-            || disabled_by_fieldset(&host_state(ctx).doc.borrow(), id)
+            || host_state(ctx).doc.borrow().disabled_by_fieldset(id)
             || matches!(
                 kind.as_str(),
                 "checkbox" | "radio" | "hidden" | "submit" | "reset" | "button" | "image"
