@@ -10085,6 +10085,48 @@ mod tests {
     }
 
     #[test]
+    fn inline_svg_images_use_page_resources_and_clip_to_the_viewport() {
+        let dir = std::env::temp_dir().join(format!("svg-photo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        image::RgbaImage::from_pixel(4, 2, image::Rgba([200, 40, 40, 255]))
+            .save(dir.join("photo.png"))
+            .unwrap();
+        let path = dir.join("index.html");
+        std::fs::write(&path, r#"<body style="margin:0;background:white"><svg width="60" height="30">
+            <image xlink:href="photo.png" x="5" y="5" width="20" height="20"/>
+            <image href="photo.png" transform="translate(35 5)" width="20" height="20" preserveAspectRatio="xMinYMin slice"/>
+        </svg>"#).unwrap();
+        let mut e = Engine::new();
+        e.set_viewport(60, 40, 1.);
+        assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
+        let f = e.render();
+        let pixel = |x: usize, y: usize| {
+            let offset = (y * 60 + x) * 4;
+            &f.pixels[offset..offset + 3]
+        };
+        assert_eq!(pixel(12, 15), [200, 40, 40]);
+        assert_eq!(pixel(12, 7), [255, 255, 255]);
+        assert_eq!(pixel(42, 7), [200, 40, 40]);
+        assert_eq!(pixel(57, 7), [255, 255, 255]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn svg_text_anchor_centers_a_rotated_label() {
+        let mut e = load_rendered(
+            r#"<style>body{margin:0;background:white}text{text-anchor:middle;font-size:18px}</style><svg width="100" height="140"><text transform="translate(40 70) rotate(-90)">MMMM</text></svg>"#,
+            "rotated-label.html",
+            100,
+            140,
+        );
+        let frame = e.render();
+        let ink = |start: usize, end: usize| {
+            (start..end).any(|y| (20..42).any(|x| frame.pixels[(y * 100 + x) * 4] < 128))
+        };
+        assert!(ink(38, 60) && ink(80, 102));
+    }
+
+    #[test]
     fn data_url_png_image_decodes() {
         // Generate a 3x2 PNG, base64-encode it into a data URL, and decode it back.
         let mut img = image::RgbaImage::new(3, 2);
@@ -14150,6 +14192,66 @@ mod tests {
     #[test]
     fn large_document_paints_a_styled_prefix_on_a_cold_cache() {
         check_linked_preview(600 * 1024);
+    }
+
+    #[test]
+    fn cold_stylesheet_can_paint_while_large_html_is_still_streaming() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut html, _) = listener.accept().unwrap();
+            let read = |stream: &std::net::TcpStream| {
+                BufReader::new(stream)
+                    .lines()
+                    .map_while(Result::ok)
+                    .take_while(|l| !l.is_empty())
+                    .for_each(drop);
+            };
+            read(&html);
+            let body = format!(
+                "<!doctype html><link rel=stylesheet href=/style.css><body>Visible{}",
+                " ".repeat(600 * 1024)
+            );
+            write!(
+                html,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n{body}"
+            )
+            .unwrap();
+            let css = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                read(&stream);
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nConnection: close\r\n\r\nbody {{ background:red }}").unwrap();
+            });
+            let mut early = false;
+            for _ in 0..100 {
+                if rx
+                    .recv_timeout(std::time::Duration::from_millis(30))
+                    .is_ok()
+                {
+                    early = true;
+                    break;
+                }
+                html.write_all(&[b' '; 8192]).unwrap();
+            }
+            html.write_all(b"<p>Tail</p>").unwrap();
+            drop(html);
+            css.join().unwrap();
+            early
+        });
+        let mut engine = Engine::new();
+        engine.set_viewport(160, 100, 1.);
+        assert_eq!(
+            engine.load_page(&format!("http://{addr}/"), |frame| {
+                if frame.pixels[..3] == [255, 0, 0] {
+                    let _ = tx.send(());
+                }
+            }),
+            0
+        );
+        assert!(server.join().unwrap());
+        assert!(engine.visible_text().contains("Tail"));
     }
 
     fn check_linked_preview(padding: usize) {

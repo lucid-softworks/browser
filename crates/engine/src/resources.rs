@@ -1143,6 +1143,15 @@ pub(crate) fn prepare_images(
             // an image, loads its external resources — tracked by the `is_object` flag).
             let (attr_url, is_object) = if e.tag.eq_ignore_ascii_case("img") {
                 (style::selected_image_source(doc, id), false)
+            } else if e.tag == "image"
+                && e.namespace.as_deref() == Some("http://www.w3.org/2000/svg")
+            {
+                // Inline SVG images use the document image loader. External SVG
+                // documents remain inert and cannot start nested requests.
+                (
+                    layout::svg::attr(e, "href").or_else(|| layout::svg::attr(e, "xlink:href")),
+                    false,
+                )
             } else if e.is_image_input() {
                 (
                     e.attrs
