@@ -5,10 +5,8 @@ use collections::root;
 mod broadcast;
 
 fn message(ctx: &mut Ctx, obj: &Value, data: Value, ports: Value) -> Js {
-    let e = event(
+    let init = object(
         ctx,
-        "MessageEvent",
-        "message",
         &[
             ("data", data),
             ("ports", ports),
@@ -17,7 +15,7 @@ fn message(ctx: &mut Ctx, obj: &Value, data: Value, ports: Value) -> Js {
             ("source", Null),
         ],
     )?;
-    invoke(ctx, obj, "dispatchEvent", &[e])?;
+    events::dispatch::message(ctx, obj, &init)?;
     Ok(Undefined)
 }
 fn deliver(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
