@@ -11833,6 +11833,25 @@ mod tests {
     }
 
     #[test]
+    fn initial_blank_frame_and_detached_documents_are_complete() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const frame = document.body.appendChild(document.createElement("iframe"));
+            [frame.contentDocument, frame.contentWindow.document,
+             document.implementation.createHTMLDocument(),
+             document.implementation.createDocument(null, "root", null)]
+                .map(doc => doc.readyState).join(",");
+            "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("complete,complete,complete,complete"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn srcless_iframe_has_window_and_location_throws_on_invalid() {
         // A srcless <iframe> still has an about:blank browsing context: contentWindow exposes the
         // frame realm's globals (e.g. DOMException), and assigning contentWindow.location an invalid

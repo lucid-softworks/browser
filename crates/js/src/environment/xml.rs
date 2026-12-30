@@ -49,7 +49,6 @@ fn parse_string(ctx: &mut Ctx, parser: Value, args: &[Value]) -> Js {
     for key in ["URL", "documentURI", "baseURI"] {
         wrappers::getter(ctx, &doc, key, url.clone());
     }
-    wrappers::getter(ctx, &doc, "readyState", Value::str("complete"));
     Ok(doc)
 }
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
