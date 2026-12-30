@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 45 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 955 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 46 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 954 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -147,7 +147,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 78 | [gimp.org](https://gimp.org) | ✅ 100% passing | 🟠 119.1 / 31.0 | 🟢 31.8 / 68.0 | [7e25ea09](https://github.com/lucid-softworks/browser/commit/7e25ea0990fcfd7968081fbffd1c2bfef2c30244) · Verified the tagline clears navigation ([#947](https://github.com/lucid-softworks/browser/issues/947)), side-by-side buttons at 1280 and 600 px, Downloads, Release Notes, News, Docs, Back and the narrow menu. Untitled won 5/5 repeat first renders and 0/5 repeat loads. |
 | 79 | [inkscape.org](https://inkscape.org) | ✅ 100% passing | 🟠 125.3 / 29.7 | 🟢 11.5 / 56.0 | [fe25b86f](https://github.com/lucid-softworks/browser/commit/fe25b86fd26628c989380a1d601cba145cd2acb5) · Verified banner clearance and card layout ([#946](https://github.com/lucid-softworks/browser/issues/946)), About dropdown and page, Back, Download, Features, Gallery, Learn, 600 px layout and 390 px menu. Untitled won 5/5 repeat first renders and 0/5 repeat loads. |
 | 80 | [audacityteam.org](https://audacityteam.org) | ✅ 100% passing | 🟠 184.1 / 78.6 | 🟢 48.0 / 68.0 | [aa1de790](https://github.com/lucid-softworks/browser/commit/aa1de7908be6320a840795b737e97febab0751fb) · Verified cookie rejection, release thumbnail, Features, Cut Audio, Back, Downloads and Features through the 600 px menu. Untitled won 5/5 repeat first renders and 0/5 repeat loads. Parallel imports reduced median fresh load from 3499.8 to 1955.7 ms across three pairs per build. |
-| 81 | [videolan.org](https://videolan.org) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “VideoLAN”. |
+| 81 | [videolan.org](https://videolan.org) | ✅ 100% passing | 🟠 178.0 / 51.0 | 🟢 8.6 / 48.0 | [d36b9e0e](https://github.com/lucid-softworks/browser/commit/d36b9e0e42e80103ee25dc9e956612297b4237b0) · VideoLAN toggles a menu on the homepage. Verified Team & Organization, Back, carousel advance, sponsor sizing, all eight platform menu targets, Download VLC landing at the visible Downloads heading and 600 px navigation. Untitled won 5/5 repeat first renders and 0/5 repeat loads. Fresh medians were 213.8 / 824.0 ms for first render and 548.6 / 1188.5 ms for load. |
 | 82 | [archive.org](https://archive.org) | 🟡 Partial |  |  | The homepage stayed blank with a zero-height application root. [#1041](https://github.com/lucid-softworks/browser/issues/1041) |
 | 83 | [gutenberg.org](https://gutenberg.org) | 🟡 Partial |  |  | Both reached the same URL via “Search Options”. Back restored the original URL in Browser. |
 | 84 | [wikisource.org](https://wikisource.org) | 🟡 Partial |  |  | Links 572 / 572. The Chromium interaction check failed. |
