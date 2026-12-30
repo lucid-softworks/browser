@@ -279,10 +279,7 @@ fn prepare_document<'a>(doc: &dom::Document, sheets: &'a [css::Stylesheet]) -> S
     // duplicate names, matching the cascade-order "last registration wins" behaviour).
     {
         let mut reg: Vec<css::PropertyRule> = Vec::new();
-        for sheet in sheets
-            .iter()
-            .filter(|s| media_applies(s.owner_media.as_deref()))
-        {
+        for sheet in sheets.iter().filter(|s| sheet_applies(s)) {
             for pr in sheet
                 .property_rules
                 .iter()
@@ -302,10 +299,7 @@ fn prepare_document<'a>(doc: &dom::Document, sheets: &'a [css::Stylesheet]) -> S
     // prefix / default).
     {
         let mut env = NamespaceEnv::default();
-        for sheet in sheets
-            .iter()
-            .filter(|s| media_applies(s.owner_media.as_deref()))
-        {
+        for sheet in sheets.iter().filter(|s| sheet_applies(s)) {
             for ns in &sheet.namespace_rules {
                 if ns.prefix.is_empty() {
                     env.default_ns = Some(ns.uri.clone());
@@ -337,6 +331,7 @@ fn prepare_document<'a>(doc: &dom::Document, sheets: &'a [css::Stylesheet]) -> S
     let font_sensitive = std::cell::LazyCell::new(|| {
         std::iter::once(ua).chain(sheets).any(|sheet| {
             sheet.owner_media.as_deref().is_some_and(has_math_func)
+                || sheet.import_media.iter().any(|q| has_math_func(q))
                 || sheet.rules.iter().any(|r| {
                     r.media.as_deref().is_some_and(has_math_func)
                         || r.container.as_deref().is_some_and(has_math_func)
@@ -609,10 +604,7 @@ pub fn cascade_subtree(
     // @property registrations from this document's sheets (last wins on duplicate names).
     {
         let mut reg: Vec<css::PropertyRule> = Vec::new();
-        for sheet in sheets
-            .iter()
-            .filter(|s| media_applies(s.owner_media.as_deref()))
-        {
+        for sheet in sheets.iter().filter(|s| sheet_applies(s)) {
             for pr in sheet
                 .property_rules
                 .iter()
@@ -627,10 +619,7 @@ pub fn cascade_subtree(
     // @namespace bindings from this document's sheets.
     {
         let mut env = NamespaceEnv::default();
-        for sheet in sheets
-            .iter()
-            .filter(|s| media_applies(s.owner_media.as_deref()))
-        {
+        for sheet in sheets.iter().filter(|s| sheet_applies(s)) {
             for ns in &sheet.namespace_rules {
                 if ns.prefix.is_empty() {
                     env.default_ns = Some(ns.uri.clone());
@@ -1089,7 +1078,7 @@ impl<'a> SelectorIndex<'a> {
         let scoped = author.iter().any(|s| s.shadow_root.is_some());
         let mut counts = Vec::with_capacity(rules.capacity());
         for (i, sheet) in std::iter::once(ua).chain(author).enumerate() {
-            let enabled = i == 0 || media_applies(sheet.owner_media.as_deref());
+            let enabled = i == 0 || sheet_applies(sheet);
             if enabled && i != 0 {
                 for rule in &sheet.position_try_rules {
                     position_tries.insert(rule.name.as_str(), rule);

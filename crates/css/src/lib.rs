@@ -61,6 +61,8 @@ pub struct Stylesheet {
     pub shadow_root: Option<usize>,
     /// Media list on the owning HTML style or link element, independent of nested @media.
     pub owner_media: Option<String>,
+    /// Media lists on the import path. Each list must match independently.
+    pub import_media: Vec<std::sync::Arc<str>>,
     pub rules: Vec<Rule>,
     /// Keyframe selectors are offsets, never selectors in the document cascade.
     pub keyframes: Vec<(String, Vec<Rule>)>,
@@ -1252,6 +1254,14 @@ fn combine_one(parent: &str, child: &str) -> String {
 /// trailing media query (`@import "x" screen;`) — only the URL is returned. `@import` rules inside
 /// any `{ … }` block are ignored (only top level / not inside another at-rule's block).
 pub fn extract_imports(css: &str) -> Vec<String> {
+    stylesheet_imports(css)
+        .into_iter()
+        .map(|(url, _)| url)
+        .collect()
+}
+
+/// URLs and optional media lists in top-level import order.
+pub fn stylesheet_imports(css: &str) -> Vec<(String, Option<String>)> {
     // Large dynamic pages repeatedly inspect sheets containing @media or
     // @font-face but no imports. Avoid tokenizing the whole sheet in that
     // case. Comments immediately following @ can disappear during stripping.
@@ -1293,8 +1303,7 @@ pub fn extract_imports(css: &str) -> Vec<String> {
                 .to_ascii_lowercase();
             let prelude_end = scan_to_block_or_semi(bytes, i, end);
             if name == "import" && prelude_end < end && bytes[prelude_end] == ';' {
-                let prelude: String = bytes[i..prelude_end].iter().collect();
-                if let Some(u) = parse_import_specifier(&prelude) {
+                if let Some(u) = parse_import_specifier(&bytes[i..prelude_end]) {
                     out.push(u);
                 }
             }
@@ -1335,26 +1344,62 @@ pub fn extract_imports(css: &str) -> Vec<String> {
     out
 }
 
-/// Parse the prelude of an `@import` rule (everything after `@import`, before the `;`) into its
-/// URL string. Accepts `"url"`, `'url'`, `url("url")`, `url('url')`, `url(bare)`, with optional
-/// trailing media query (ignored). Returns `None` if no URL is found.
-fn parse_import_specifier(prelude: &str) -> Option<String> {
-    let s = prelude.trim();
-    let lower = s.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("url(") {
-        // Find the matching `)` in the original (case-preserving) string.
-        let open = s.len() - rest.len() - 1 + 1; // index just past `url(`
-        let close_rel = s[open..].find(')')?;
-        let inner = s[open..open + close_rel].trim();
-        Some(unquote(inner))
-    } else if s.starts_with('"') || s.starts_with('\'') {
-        let quote = s.chars().next().unwrap();
-        let rest = &s[1..];
-        let close = rest.find(quote)?;
-        Some(rest[..close].to_string())
-    } else {
-        None
+fn parse_import_specifier(chars: &[char]) -> Option<(String, Option<String>)> {
+    let skip_space = |mut pos: usize| {
+        while chars.get(pos).is_some_and(|c| c.is_whitespace()) {
+            pos += 1;
+        }
+        pos
+    };
+    let keyword = |pos: usize, name: &str| {
+        chars.get(pos..pos + name.len()).is_some_and(|s| {
+            s.iter()
+                .zip(name.chars())
+                .all(|(a, b)| a.eq_ignore_ascii_case(&b))
+        })
+    };
+    let start = skip_space(0);
+    let (url, mut pos) = match chars.get(start)? {
+        quote @ ('\'' | '"') => {
+            let end = skip_string(chars, start, chars.len(), *quote);
+            if end < start + 2 || chars[end - 1] != *quote {
+                return None;
+            }
+            (chars[start + 1..end - 1].iter().collect(), end)
+        }
+        _ if keyword(start, "url(") => {
+            let end = skip_balanced(chars, start + 3, chars.len(), '(', ')');
+            if chars[end - 1] != ')' {
+                return None;
+            }
+            (
+                unquote(&chars[start + 4..end - 1].iter().collect::<String>()),
+                end,
+            )
+        }
+        _ => return None,
+    };
+    // Keep layer and supports modifiers separate from the media list.
+    for name in ["layer", "supports"] {
+        pos = skip_space(pos);
+        if keyword(pos, name) {
+            let next = pos + name.len();
+            if chars.get(next) == Some(&'(') {
+                pos = skip_balanced(chars, next, chars.len(), '(', ')');
+            } else if name == "layer" && chars.get(next).is_none_or(|c| c.is_whitespace()) {
+                pos = next;
+            }
+        }
     }
+    pos = skip_space(pos);
+    let media = (pos < chars.len()).then(|| {
+        chars[pos..]
+            .iter()
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    });
+    Some((url, media))
 }
 
 /// Strip surrounding matching quotes from a string, if present.
@@ -2036,6 +2081,22 @@ mod tests {
     }
 
     // --- @import extraction -----------------------------------------------------------------
+
+    #[test]
+    fn imports_keep_media_lists_after_urls_and_modifiers() {
+        assert_eq!(
+            stylesheet_imports(
+                r#"@import URL("a)b.css") layer(theme) supports(display:grid) screen, print;
+            @import 'b.css' layer (prefers-color-scheme: dark);
+            @import url(c.css);"#
+            ),
+            vec![
+                ("a)b.css".into(), Some("screen, print".into())),
+                ("b.css".into(), Some("(prefers-color-scheme: dark)".into())),
+                ("c.css".into(), None),
+            ]
+        );
+    }
 
     #[test]
     fn extract_imports_manifest_forms() {
