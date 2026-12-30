@@ -678,7 +678,7 @@ pub(super) fn install_html(ctx: &mut Ctx, interfaces: &Interfaces) -> Result<(),
 
 // CSSOM View uses the viewport for the document element in standards
 // mode and the body in quirks mode. Neither depends on the page layout.
-fn uses_viewport_client_size(doc: &dom::Document, id: dom::NodeId) -> bool {
+pub(crate) fn uses_viewport_client_size(doc: &dom::Document, id: dom::NodeId) -> bool {
     let Some(root) = navigation::related(doc, doc.root(), navigation::Relation::Child(false), true)
     else {
         return false;
