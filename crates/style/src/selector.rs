@@ -2002,6 +2002,7 @@ fn relative_matches(
 #[derive(Default)]
 pub(crate) struct HasCache {
     single_compounds: bool,
+    positions: std::cell::RefCell<std::collections::HashMap<dom::NodeId, ElementPositions>>,
     preceding: std::cell::RefCell<std::collections::HashMap<*const Compound, PrefixMatch>>,
     last: std::cell::RefCell<std::collections::HashMap<*const Pseudo, (dom::NodeId, bool)>>,
     siblings: std::cell::RefCell<std::collections::HashMap<*const ComplexSelector, SiblingMatches>>,
@@ -2437,6 +2438,7 @@ fn pseudo_matches(
     p: &Pseudo,
     cache: Option<&HasCache>,
 ) -> bool {
+    let position = || sibling_position(doc, id, cache);
     match p {
         Pseudo::Root => doc.get(id).parent.is_some_and(|parent| {
             matches!(doc.get(parent).data, dom::NodeData::Document)
@@ -2451,15 +2453,13 @@ fn pseudo_matches(
         Pseudo::Scope(node) => *node == Some(id),
         Pseudo::Heading(levels) => heading_level(doc, id, el)
             .is_some_and(|level| levels.as_ref().is_none_or(|list| list.contains(&level))),
-        Pseudo::FirstChild => element_index(doc, id).map(|(i, _)| i == 0).unwrap_or(false),
-        Pseudo::LastChild => element_index(doc, id)
-            .map(|(i, t)| i + 1 == t)
-            .unwrap_or(false),
-        Pseudo::OnlyChild => element_index(doc, id).map(|(_, t)| t == 1).unwrap_or(false),
-        Pseudo::NthChild(n) => element_index(doc, id)
+        Pseudo::FirstChild => position().map(|(i, _)| i == 0).unwrap_or(false),
+        Pseudo::LastChild => position().map(|(i, t)| i + 1 == t).unwrap_or(false),
+        Pseudo::OnlyChild => position().map(|(_, t)| t == 1).unwrap_or(false),
+        Pseudo::NthChild(n) => position()
             .map(|(i, _)| n.matches(i as i32 + 1))
             .unwrap_or(false),
-        Pseudo::NthLastChild(n) => element_index(doc, id)
+        Pseudo::NthLastChild(n) => position()
             .map(|(i, t)| n.matches((t - i) as i32))
             .unwrap_or(false),
         Pseudo::FirstOfType => type_index(doc, id, &el.tag)
@@ -2590,15 +2590,52 @@ pub(crate) fn is_ancestor(
 
 /// (index-among-element-siblings, total-element-siblings) for `id`.
 pub(crate) fn element_index(doc: &dom::Document, id: dom::NodeId) -> Option<(usize, usize)> {
+    sibling_position(doc, id, None)
+}
+
+type ElementPositions = std::collections::HashMap<dom::NodeId, usize>;
+
+fn sibling_position(
+    doc: &dom::Document,
+    id: dom::NodeId,
+    cache: Option<&HasCache>,
+) -> Option<(usize, usize)> {
     let parent = parent_of(doc, id)?;
     let kids = &doc.get(parent).children;
-    let elems: Vec<dom::NodeId> = kids
-        .iter()
-        .copied()
-        .filter(|&c| el_of(doc, c).is_some())
-        .collect();
-    let pos = elems.iter().position(|&c| c == id)?;
-    Some((pos, elems.len()))
+    let elements = kids.iter().copied().filter(|&c| el_of(doc, c).is_some());
+    // Wide tables can test :nth-child for every row. Index the parent once
+    // per immutable selector pass. Short lists are cheaper to scan directly.
+    if let Some(cache) = cache.filter(|_| kids.len() > 16) {
+        let mut parents = cache.positions.borrow_mut();
+        let positions = parents
+            .entry(parent)
+            .or_insert_with(|| elements.enumerate().map(|(i, n)| (n, i)).collect());
+        return Some((*positions.get(&id)?, positions.len()));
+    }
+    let mut elements = elements;
+    let pos = elements.position(|n| n == id)?;
+    Some((pos, pos + 1 + elements.count()))
+}
+
+#[test]
+fn child_positions_ignore_text_and_follow_each_parent_in_document_order() {
+    let mut doc = dom::Document::new();
+    let cache = HasCache::default();
+    for count in [3, 40, 25] {
+        let list = doc.append_element(doc.root(), "ul");
+        let mut items = Vec::new();
+        for _ in 0..count {
+            doc.append_child(list, dom::NodeData::Text(" ".into()));
+            items.push(doc.append_element(list, "li"));
+        }
+        for (index, &id) in items.iter().enumerate().rev() {
+            assert_eq!(
+                sibling_position(&doc, id, Some(&cache)),
+                Some((index, count))
+            );
+            assert_eq!(element_index(&doc, id), Some((index, count)));
+        }
+    }
 }
 
 /// (index-among-same-type-siblings, total-same-type-siblings) for `id`.
