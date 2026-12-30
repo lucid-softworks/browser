@@ -1061,7 +1061,7 @@ pub(crate) fn prepare_images(
             // Selected image candidates, and `<object data>` / `<embed src>` (an SVG document context that, unlike
             // an image, loads its external resources — tracked by the `is_object` flag).
             let (attr_url, is_object) = if e.tag.eq_ignore_ascii_case("img") {
-                (html::image_source(e, style::viewport_metrics()), false)
+                (style::selected_image_source(doc, id), false)
             } else if e.is_image_input() {
                 (
                     e.attrs
@@ -1112,10 +1112,7 @@ pub(crate) fn prepare_images(
         if sources.connected_revision.get(&id) == Some(&revision) {
             continue;
         }
-        let dom::NodeData::Element(el) = &doc.get(id).data else {
-            continue;
-        };
-        let Some(src) = html::image_source(el, style::viewport_metrics()) else {
+        let Some(src) = style::selected_image_source(doc, id) else {
             continue;
         };
         if src.starts_with("data:") {

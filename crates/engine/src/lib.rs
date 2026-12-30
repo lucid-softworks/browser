@@ -9672,6 +9672,24 @@ mod tests {
     }
 
     #[test]
+    fn picture_candidate_matches_loaded_image_and_dimension_hints() {
+        let mut e = load_rendered(
+            r#"<picture>
+            <source media="(min-width:900px)" srcset="large.png">
+            <source type="image/unsupported" srcset="unsupported.png">
+            <source src="ignored.png" srcset="invalid.png 2x 3x">
+            <source media="(min-width:500px)" width="84" height="29"
+                srcset="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='84'%20height='29'/%3E">
+            <img id="badge" width="25" height="25" src="fallback.png">
+            </picture>"#,
+            "picture-badge.html",
+            800,
+            400,
+        );
+        assert_eq!(e.console_eval("[badge.currentSrc.startsWith('data:image/svg+xml'),badge.naturalWidth,badge.offsetWidth].join()"), "true,84,84");
+    }
+
+    #[test]
     fn image_current_src_tracks_valid_candidates_and_resolves_the_document_base() {
         let doc = html::parse(
             r#"<base href="/assets/"><img srcset=""><script>
@@ -14986,6 +15004,20 @@ mod tests {
             "182"
         );
         assert_eq!(e.console_eval("portrait.getBoundingClientRect().left > 300 && intro.getBoundingClientRect().top < 30 && document.querySelector('figcaption').offsetHeight > 30"), "true");
+    }
+
+    #[test]
+    fn wrapped_float_receives_clicks_over_following_paragraph() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0"><div><div style="float:right;width:120px">
+            <input type="checkbox" id="choice" style="margin:0;width:24px;height:24px"></div></div>
+            <p style="margin:0;height:100px">Lesson text</p>"#,
+            "wrapped-floating-control.html",
+            320,
+            200,
+        );
+        e.dispatch_click(212., 12.);
+        assert_eq!(e.console_eval("choice.checked"), "true");
     }
 
     #[test]

@@ -1234,7 +1234,37 @@ fn html_dimension(value: &str, ignore_zero: bool) -> Option<String> {
     (n.is_finite() && (!ignore_zero || n != 0.)).then(|| format!("{n}{unit}"))
 }
 
-fn picture_source(doc: &dom::Document, id: dom::NodeId) -> Option<&dom::ElementData> {
+/// Use the same responsive candidate for fetching, currentSrc and dimension hints.
+pub fn selected_image_source(doc: &dom::Document, id: dom::NodeId) -> Option<&str> {
+    let dom::NodeData::Element(img) = &doc.get(id).data else {
+        return None;
+    };
+    picture_source(doc, id)
+        .map(|(_, url)| url)
+        .or_else(|| html::image_source(img, viewport_metrics()))
+}
+
+fn supported_picture_type(value: &str) -> bool {
+    let mime = value.split(';').next().unwrap_or_default().trim();
+    value.is_empty()
+        || matches!(
+            mime.to_ascii_lowercase().as_str(),
+            "image/png"
+                | "image/apng"
+                | "image/jpeg"
+                | "image/gif"
+                | "image/svg+xml"
+                | "image/webp"
+                | "image/avif"
+                | "image/jxl"
+                | "image/bmp"
+                | "image/tiff"
+                | "image/x-icon"
+                | "image/vnd.microsoft.icon"
+        )
+}
+
+fn picture_source(doc: &dom::Document, id: dom::NodeId) -> Option<(&dom::ElementData, &str)> {
     let parent = doc.get(doc.get(id).parent?);
     if !matches!(&parent.data,dom::NodeData::Element(el) if el.tag.eq_ignore_ascii_case("picture"))
     {
@@ -1254,9 +1284,11 @@ fn picture_source(doc: &dom::Document, id: dom::NodeId) -> Option<&dom::ElementD
                 && source
                     .attrs
                     .get("type")
-                    .is_none_or(|t| t.is_empty() || t.to_ascii_lowercase().starts_with("image/"))
+                    .is_none_or(|t| supported_picture_type(t))
             {
-                return Some(source);
+                if let Some(url) = html::image_source(source, viewport_metrics()) {
+                    return Some((source, url));
+                }
             }
         }
     }
@@ -1280,6 +1312,7 @@ fn dimension_hints(
     let both = spacing || cell || matches!(tag, "iframe" | "video" | "table");
     let dimensions = if tag == "img" {
         picture_source(doc, id)
+            .map(|(source, _)| source)
             .filter(|s| s.attrs.contains_key("width") || s.attrs.contains_key("height"))
             .unwrap_or(el)
     } else {

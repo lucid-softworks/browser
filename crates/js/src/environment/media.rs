@@ -11,7 +11,11 @@ fn current_src(ctx: &mut Ctx, img: Value, _: &[Value]) -> Js {
     let raw = ctx.member_get(&img, "__node")?;
     let id = wrappers::node_id(ctx, &raw)
         .ok_or_else(|| ctx.make_error("TypeError", "Expected an image"))?;
+    let _host = enter_host(ctx);
     let state = host_state(ctx);
+    // currentSrc can run before a style query has installed this window's
+    // viewport and color preference on the script thread.
+    crate::host_context::sync_style_context(&state);
     let page = host_get(ctx, "__pageURL").to_rust_string_lossy(ctx);
     let doc = state.doc.borrow();
     let dom::NodeData::Element(el) = &doc.get(id).data else {
@@ -20,7 +24,7 @@ fn current_src(ctx: &mut Ctx, img: Value, _: &[Value]) -> Js {
     if el.tag != "img" {
         return Err(ctx.make_error("TypeError", "Expected an image"));
     }
-    let Some(source) = html::image_source(el, style::viewport_metrics()) else {
+    let Some(source) = style::selected_image_source(&doc, id) else {
         return Ok(Value::str(""));
     };
     let base = primitives::document_base_url(&doc, &page);

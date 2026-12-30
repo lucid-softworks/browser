@@ -358,9 +358,17 @@ fn order_subtree(
                 || child.style.extras.as_ref().is_some_and(|e| e.invert > 0.)
             {
                 (2, 0)
-            } else if !item_parent && cs.float != style::Float::None {
-                // A following in-flow block can extend behind a float. Paint
-                // the float above that block so its controls receive clicks.
+            } else if !item_parent
+                && (cs.float != style::Float::None
+                    || (cs.display == Display::Block
+                        && child.dimensions.border_box().height == 0.
+                        && !child.style.clips_overflow
+                        && child.children.iter().any(|descendant| {
+                            crate::float_of(descendant, styles) != style::Float::None
+                        })))
+            {
+                // A float can protrude from an otherwise empty wrapper.
+                // Keep it above following block backgrounds for hit testing.
                 (1, 1)
             } else {
                 (1, 0)

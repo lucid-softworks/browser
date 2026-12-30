@@ -7,10 +7,8 @@ license.workspace = true
 [dependencies]
 dom = { path = "../dom" }
 css = { path = "../css" }
-wurl = { path = "../wurl" }
-
-[dev-dependencies]
 html = { path = "../html" }
+wurl = { path = "../wurl" }
 
 [lints]
 workspace = true

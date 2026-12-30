@@ -57,9 +57,9 @@ fn source_size(img: &ElementData, viewport: f64) -> f64 {
 /// Select the smallest density meeting the device scale, or the largest
 /// available below it. Equal densities retain the first candidate.
 pub fn image_source(img: &ElementData, viewport: (f32, f32, f32)) -> Option<&str> {
-    let src = img
-        .attrs
-        .get("src")
+    let src = (img.tag != "source")
+        .then_some(&img.attrs)
+        .and_then(|attrs| attrs.get("src"))
         .map(|s| s.trim_ascii())
         .filter(|s| !s.is_empty());
     let Some(mut input) = img.attrs.get("srcset").map(String::as_str) else {
