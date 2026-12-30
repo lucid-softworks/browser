@@ -232,6 +232,7 @@ pub(super) fn bare(ctx: &mut Ctx, mime: &str) -> Js {
         ("charset", "UTF-8"),
         ("inputEncoding", "UTF-8"),
         ("compatMode", "CSS1Compat"),
+        ("readyState", "complete"),
         ("URL", "about:blank"),
         ("documentURI", "about:blank"),
         ("baseURI", "about:blank"),
