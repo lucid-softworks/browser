@@ -14945,6 +14945,25 @@ mod tests {
     }
 
     #[test]
+    fn floating_table_caption_wraps_below_the_image() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0"><figure style="display:table;float:right;margin:0;border:1px solid">
+            <div id="portrait" style="width:180px;height:100px"></div>
+            <figcaption style="display:table-caption;caption-side:bottom;padding:4px">
+            Several words and <a>an inline link</a> should wrap without widening the portrait or pushing the article off screen.
+            </figcaption></figure><p id="intro" style="margin:0">Introduction</p>"#,
+            "floating-caption.html",
+            500,
+            400,
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('figure').offsetWidth"),
+            "182"
+        );
+        assert_eq!(e.console_eval("portrait.getBoundingClientRect().left > 300 && intro.getBoundingClientRect().top < 30 && document.querySelector('figcaption').offsetHeight > 30"), "true");
+    }
+
+    #[test]
     fn floating_control_receives_clicks_over_following_block() {
         let mut e = load_rendered(
             r#"<body style="margin:0"><div style="float:right;width:120px">
