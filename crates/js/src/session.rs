@@ -326,6 +326,11 @@ impl Session {
         self.receive(&rx, 0).unwrap_or_default()
     }
 
+    /// Read the lifecycle phase without running page code or taking a DOM snapshot.
+    pub fn document_ready_state(&self) -> String {
+        self.inspect(environment::lifecycle::document_ready_state)
+    }
+
     pub fn execution_stopped(&self) -> bool {
         self.execution.is_cancelled()
     }

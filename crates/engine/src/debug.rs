@@ -1,6 +1,10 @@
 use crate::*;
 
 impl Engine {
+    /// Read the native document lifecycle without invalidating layout.
+    pub fn document_ready_state(&self) -> Option<String> {
+        self.session.as_ref().map(js::Session::document_ready_state)
+    }
     /// Whether the current page's JavaScript was stopped by a deadline or host cancellation.
     pub fn script_execution_stopped(&self) -> bool {
         self.session

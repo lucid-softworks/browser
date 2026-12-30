@@ -24,6 +24,7 @@ fn loop_time(ctx: &mut Ctx, queue: &RefCell<Clock>) -> f64 {
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     HostTask,
+    DocumentLoad,
     Media,
     PostedMessage,
     Timeout,
@@ -47,6 +48,7 @@ struct Clock {
     next_id: u64,
     last_posted: bool,
     last_media: bool,
+    last_load: bool,
     tasks: Vec<Task>,
     free: Vec<usize>,
     virtual_ms: f64,
@@ -87,16 +89,24 @@ impl Clock {
         let priority = |task: &Task| {
             if phase != "task" || task.when > now {
                 0
-            } else if task.kind == Kind::Media {
-                if self.last_media {
+            } else if task.kind == Kind::DocumentLoad {
+                // A backlog of page timers must not hold up document load.
+                // Leave every other turn available to the other task sources.
+                if self.last_load {
                     1
                 } else {
-                    4
+                    6
+                }
+            } else if task.kind == Kind::Media {
+                if self.last_media {
+                    2
+                } else {
+                    5
                 }
             } else if (task.kind == Kind::PostedMessage) != self.last_posted {
-                3
+                4
             } else {
-                2
+                3
             }
         };
         let (index, task) = self
@@ -131,6 +141,9 @@ impl Clock {
             self.virtual_ms = now.max(task.when);
         }
         if phase == "task" {
+            self.last_load = task.kind == Kind::DocumentLoad;
+        }
+        if phase == "task" && !self.last_load {
             self.last_media = task.kind == Kind::Media;
             if !self.last_media {
                 self.last_posted = task.kind == Kind::PostedMessage;
@@ -193,10 +206,14 @@ pub(super) fn queue_task(ctx: &mut Ctx, callback: Value) -> Result<(), Value> {
 
 /// Root the script wrapper and source arguments in the native task queue.
 /// Page timers can be overridden or cancelled independently of script loads.
-pub(super) fn queue_script(ctx: &mut Ctx, callback: Value, args: &[Value]) -> Result<(), Value> {
+pub(super) fn queue_document_load(
+    ctx: &mut Ctx,
+    callback: Value,
+    args: &[Value],
+) -> Result<(), Value> {
     let mut values = vec![callback, Value::Num(0.)];
     values.extend_from_slice(args);
-    schedule(ctx, Kind::HostTask, &values).map(|_| ())
+    schedule(ctx, Kind::DocumentLoad, &values).map(|_| ())
 }
 
 pub(super) fn queue_media(ctx: &mut Ctx, callback: Value) -> Result<(), Value> {
@@ -265,7 +282,7 @@ fn clear(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
         if let Some(i) = q.tasks.iter().position(|task| {
             !matches!(
                 task.kind,
-                Kind::HostTask | Kind::Media | Kind::PostedMessage
+                Kind::HostTask | Kind::DocumentLoad | Kind::Media | Kind::PostedMessage
             ) && task.id as f64 == id
         }) {
             let task = q.tasks.swap_remove(i);
@@ -480,6 +497,29 @@ mod tests {
                     Kind::Timeout
                 } else {
                     Kind::PostedMessage
+                },
+                delay: 0.,
+                when: id as f64,
+                fired: false,
+            });
+        }
+        let order: Vec<_> = (0..6).map(|_| clock.due("task", 10.).unwrap().id).collect();
+        assert_eq!(order, [4, 1, 5, 2, 6, 3]);
+    }
+
+    #[test]
+    fn document_loads_progress_through_backlogs_without_starving_timers() {
+        let mut clock = Clock::default();
+        clock.enter_realtime(0.);
+        for id in 1..=6 {
+            clock.tasks.push(Task {
+                id,
+                slot: id as usize,
+                argc: 0,
+                kind: if id <= 3 {
+                    Kind::Timeout
+                } else {
+                    Kind::DocumentLoad
                 },
                 delay: 0.,
                 when: id as f64,
