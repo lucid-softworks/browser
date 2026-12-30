@@ -14945,6 +14945,31 @@ mod tests {
     }
 
     #[test]
+    fn fragment_traversal_restores_the_reading_position_in_each_direction() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0"><div style="height:600px"></div><h2 id="quotes" style="margin:0;height:900px">Quotes</h2>"#,
+            "fragment-reading.html",
+            500,
+            300,
+        );
+        let base = e.console_eval("location.href");
+        e.scroll_by(80.);
+        e.render();
+        e.console_eval("location.hash='quotes'");
+        e.apply_pending_scroll();
+        e.render();
+        assert_eq!(e.console_eval("scrollY"), "600");
+        e.scroll_by(70.);
+        e.render();
+        assert!(e.traverse_history_entry(&base, -1));
+        e.render();
+        assert_eq!(e.console_eval("scrollY"), "80");
+        assert!(e.traverse_history_entry(&format!("{base}#quotes"), 1));
+        e.render();
+        assert_eq!(e.console_eval("scrollY"), "670");
+    }
+
+    #[test]
     fn floating_table_caption_wraps_below_the_image() {
         let mut e = load_rendered(
             r#"<body style="margin:0"><figure style="display:table;float:right;margin:0;border:1px solid">

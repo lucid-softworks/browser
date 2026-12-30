@@ -607,10 +607,10 @@ impl Tab {
         }
     }
 
-    fn traverse_history_url(&mut self, url: String) {
+    fn traverse_history_url(&mut self, url: String, delta: isize) {
         let gateway = engine::GatewayAddress::from_input(&url);
         let target = gateway.as_ref().map_or(url.as_str(), |g| g.target.as_str());
-        if self.engine.traverse_same_document_history(target) {
+        if self.engine.traverse_history_entry(target, delta) {
             self.snapshot.gateway = gateway;
             self.snapshot.url = url;
             self.publish(true);
@@ -689,14 +689,14 @@ impl Tab {
             Command::Back => {
                 self.history.remember_scroll(&self.engine);
                 if let Some(url) = self.history.back() {
-                    self.traverse_history_url(url);
+                    self.traverse_history_url(url, -1);
                 }
                 return;
             }
             Command::Forward => {
                 self.history.remember_scroll(&self.engine);
                 if let Some(url) = self.history.forward() {
-                    self.traverse_history_url(url);
+                    self.traverse_history_url(url, 1);
                 }
                 return;
             }

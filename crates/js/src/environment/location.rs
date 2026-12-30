@@ -3,11 +3,24 @@
 use super::*;
 use wurl::Url;
 
+struct Entry {
+    href: String,
+    scroll: Option<(f32, f32)>,
+}
+
+impl Entry {
+    fn remember_scroll(&mut self, ctx: &mut Ctx) {
+        let state = host_state(ctx);
+        self.scroll = (!crate::manual_scroll_restoration())
+            .then(|| (state.viewport_scroll_x.get(), state.viewport_scroll_y.get()));
+    }
+}
+
 #[derive(Default)]
 struct Location {
     current: RefCell<Option<Url>>,
     initial: RefCell<String>,
-    entries: RefCell<Vec<String>>,
+    entries: RefCell<Vec<Entry>>,
     index: std::cell::Cell<usize>,
     offset: std::cell::Cell<usize>,
     detached: Option<lumen::embed::WeakObject>,
@@ -137,12 +150,22 @@ pub(crate) fn traverse_history_entry(ctx: &mut Ctx, target: &str, delta: isize) 
     };
     let href = url.href();
     let next = location.index.get().checked_add_signed(delta);
-    if let Some(i) = next.filter(|&i| delta != 0 && location.entries.borrow().get(i) == Some(&href))
-    {
+    let mut restore = None;
+    if let Some(i) = next.filter(|&i| {
+        delta != 0
+            && location
+                .entries
+                .borrow()
+                .get(i)
+                .is_some_and(|entry| entry.href == href)
+    }) {
         let states = collections::root(ctx, "history.states");
         let state = ctx.member_get(&states, &i.to_string())?;
         let history = collections::root(ctx, "window.history");
         ctx.member_set(&history, "state", state)?;
+        let mut entries = location.entries.borrow_mut();
+        entries[location.index.get()].remember_scroll(ctx);
+        restore = entries[i].scroll;
         location.index.set(i);
     } else if !fragment_change(&old, &href) {
         return Ok(Bool(false));
@@ -151,6 +174,11 @@ pub(crate) fn traverse_history_entry(ctx: &mut Ctx, target: &str, delta: isize) 
     let doc = global(ctx, "document")?;
     update_doc(ctx, &doc, &href)?;
     notify(ctx, &old, &href)?;
+    // A saved reading position takes precedence over the fragment target.
+    if let Some((x, y)) = restore.filter(|_| !crate::manual_scroll_restoration()) {
+        crate::set_pending_scroll_x(x);
+        set_pending_scroll(y);
+    }
     Ok(Bool(true))
 }
 fn update_doc(ctx: &mut Ctx, doc: &Value, href: &str) -> Js<()> {
@@ -165,10 +193,14 @@ impl Location {
         let len = {
             let mut entries = self.entries.borrow_mut();
             if replace {
-                entries[i] = href.to_owned();
+                entries[i].href = href.to_owned();
             } else {
                 entries.truncate(i);
-                entries.push(href.to_owned());
+                entries[self.index.get()].remember_scroll(ctx);
+                entries.push(Entry {
+                    href: href.to_owned(),
+                    scroll: None,
+                });
             }
             entries.len()
         };
@@ -413,7 +445,10 @@ pub(crate) fn bind_page(ctx: &mut Ctx) -> Js<()> {
     let href = loc.href();
     let doc = global(ctx, "document")?;
     update_doc(ctx, &doc, &href)?;
-    loc.entries.replace(vec![href.clone()]);
+    loc.entries.replace(vec![Entry {
+        href: href.clone(),
+        scroll: None,
+    }]);
     loc.index.set(0);
     let (offset, length) = initial_history_position();
     loc.offset.set(offset);
