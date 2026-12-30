@@ -2704,6 +2704,23 @@ mod tests {
     }
 
     #[test]
+    fn named_fragment_includes_generated_block_above_inline_text() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0;height:1600px}a[name]:before{display:block;content:"";margin-top:-75px;height:75px;visibility:hidden}</style>
+            <div style="height:350px"></div><h1 style="margin:0"><a name="download">Downloads</a></h1>"#,
+            "named-fragment-spacer.html",
+            300,
+            200,
+        );
+        if let LoadState::Loaded { url, .. } = &mut e.state {
+            url.push_str("#download");
+        }
+        e.scroll_to_initial_fragment();
+        e.render();
+        assert_eq!(e.console_eval("scrollY"), "275");
+    }
+
+    #[test]
     fn initial_fragment_tracks_layout_shifts_until_user_scroll() {
         let mut e = load_rendered(
             r#"<!doctype html><body style="margin:0;height:1400px"><div id="space" style="height:300px"></div>

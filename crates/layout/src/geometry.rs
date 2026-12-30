@@ -592,6 +592,17 @@ fn collect_rects(
         if matches!(boxx.content, crate::BoxContent::Marker(_)) {
             return;
         }
+        // A generated block splits its inline origin into continuations.
+        // Include the intervening in-flow fragment even when visibility:hidden
+        // suppresses its ink (e.g. a spacer above a named fragment target).
+        if let Some(id) = boxx.split_inline_parent {
+            if boxx.generated_pseudo.is_some()
+                && !crate::is_out_of_flow(boxx, styles)
+                && crate::float_of(boxx, styles) == style::Float::None
+            {
+                add(out, fragments, id, boxx.dimensions.border_box());
+            }
+        }
         if let Some(node) = boxx.node {
             let rect = boxx.dimensions.border_box();
             let out_of_flow = |id| {
