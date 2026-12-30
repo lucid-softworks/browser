@@ -2704,6 +2704,23 @@ mod tests {
     }
 
     #[test]
+    fn named_fragment_includes_generated_block_above_inline_text() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0;height:1600px}a[name]:before{display:block;content:"";margin-top:-75px;height:75px;visibility:hidden}</style>
+            <div style="height:350px"></div><h1 style="margin:0"><a name="download">Downloads</a></h1>"#,
+            "named-fragment-spacer.html",
+            300,
+            200,
+        );
+        if let LoadState::Loaded { url, .. } = &mut e.state {
+            url.push_str("#download");
+        }
+        e.scroll_to_initial_fragment();
+        e.render();
+        assert_eq!(e.console_eval("scrollY"), "275");
+    }
+
+    #[test]
     fn initial_fragment_tracks_layout_shifts_until_user_scroll() {
         let mut e = load_rendered(
             r#"<!doctype html><body style="margin:0;height:1400px"><div id="space" style="height:300px"></div>
@@ -8231,6 +8248,26 @@ mod tests {
             );
         }
         assert_eq!(px_at(&e, 248, 85), (255, 0, 0));
+    }
+
+    #[test]
+    fn static_clip_preserves_dropdown_order_inside_positioned_column() {
+        let html = r#"<style>
+          body {margin:0}
+          section {overflow:hidden;height:70px}
+          main,div {position:relative}
+          div {height:30px}
+          a {position:absolute;top:100%;left:0;width:80px;height:100px;z-index:10;background:lime}
+          aside {position:relative;height:100px;background:red}
+        </style><section><main><div><a href="https://example.org/platform"></a></div>
+        </main><aside></aside></section>"#;
+        let e = load_rendered(html, "dropdown_static_clip.html", 160, 140);
+        assert_eq!(px_at(&e, 20, 50), (0, 255, 0));
+        assert_eq!(
+            e.link_at(20., 50.),
+            Some("https://example.org/platform".into())
+        );
+        assert_eq!(e.link_at(20., 90.), None);
     }
 
     #[test]

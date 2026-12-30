@@ -1918,6 +1918,17 @@ fn layout_position_candidate(
         }
     }
 
+    if matches!(boxx.content, BoxContent::Image(_)) && !boxx.style.is_iframe {
+        let mut size = Rect {
+            width: replaced_w,
+            height: replaced_h,
+            ..Default::default()
+        };
+        limit_image_size(&mut size, cs, boxx.max_width(cs), cb.width, cb.height);
+        replaced_w = size.width;
+        replaced_h = size.height;
+    }
+
     // Opposing definite insets give a non-replaced auto-height box
     // a definite height before percentage descendants are laid out.
     let explicit_h = explicit_h
@@ -2121,14 +2132,9 @@ fn layout_position_candidate(
     // Resolve vertical auto margins once the content height is known.
     if let (Some(top), Some(bottom)) = (inset_top, inset_bottom) {
         if cs.margin_auto[0] || cs.margin_auto[2] {
-            let free = (cb.height
-                - top
-                - bottom
-                - own_v_edges
-                - final_height
-                - margin.top
-                - margin.bottom)
-                .max(0.);
+            let free =
+                cb.height - top - bottom - own_v_edges - final_height - margin.top - margin.bottom;
+            // Opposing auto margins also split negative vertical space.
             let above = match (cs.margin_auto[0], cs.margin_auto[2]) {
                 (true, true) => free / 2.,
                 (true, false) => free,

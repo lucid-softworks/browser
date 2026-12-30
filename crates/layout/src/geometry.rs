@@ -153,7 +153,7 @@ fn order_context(root: &mut LayoutBox, styles: &HashMap<dom::NodeId, style::Comp
         styles,
         true,
         OverflowClips::default(),
-        &mut Vec::new(),
+        (&mut Vec::new(), &mut Vec::new()),
         None,
         (0., 0.),
     );
@@ -164,7 +164,7 @@ fn order_subtree(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     is_context: bool,
     clips: OverflowClips,
-    overlays: &mut Vec<LayoutBox>,
+    (overlays, clipped): (&mut Vec<LayoutBox>, &mut Vec<LayoutBox>),
     mut escape: Option<&mut Vec<LayoutBox>>,
     (mut dx, mut dy): (f32, f32),
 ) {
@@ -242,12 +242,23 @@ fn order_subtree(
             None
         };
         let mut lifted = Vec::new();
+        // Keep a separate destination at the innermost overflow clip.
+        // An absolute overlay whose containing block is inside the clip
+        // can stack above later sections, but must stay under that clip.
+        let mut local = Vec::new();
         order_subtree(
             child,
             styles,
             boundary,
             descendant_clips,
-            if collect_here { &mut lifted } else { overlays },
+            (
+                if collect_here { &mut lifted } else { overlays },
+                if boxx.style.clips_overflow || is_context {
+                    &mut local
+                } else {
+                    clipped
+                },
+            ),
             child_escape,
             (dx, dy),
         );
@@ -268,6 +279,15 @@ fn order_subtree(
                     escaped.push(overlay);
                 }
             }
+        }
+        lifted.append(&mut local);
+        if !collect_here
+            && position == Position::Absolute
+            && clips.absolute
+            && style.is_some_and(|s| s.z_index.unwrap_or(0) > 0)
+        {
+            clipped.push(boxx.children.remove(index));
+            continue;
         }
         if !is_context
             && style.is_some_and(|s| {
@@ -571,6 +591,17 @@ fn collect_rects(
         // their ink is not a fragment of the item's CSS border box.
         if matches!(boxx.content, crate::BoxContent::Marker(_)) {
             return;
+        }
+        // A generated block splits its inline origin into continuations.
+        // Include the intervening in-flow fragment even when visibility:hidden
+        // suppresses its ink (e.g. a spacer above a named fragment target).
+        if let Some(id) = boxx.split_inline_parent {
+            if boxx.generated_pseudo.is_some()
+                && !crate::is_out_of_flow(boxx, styles)
+                && crate::float_of(boxx, styles) == style::Float::None
+            {
+                add(out, fragments, id, boxx.dimensions.border_box());
+            }
         }
         if let Some(node) = boxx.node {
             let rect = boxx.dimensions.border_box();

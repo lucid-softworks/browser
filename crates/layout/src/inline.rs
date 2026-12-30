@@ -957,7 +957,10 @@ pub(crate) fn collect_inline_items(
                 crate::block::resolve_margin_percentages(&mut child, cs, cb_width, measurer);
             }
         }
+        // Replaced images are already atomic. Keep them on the image path
+        // so both size constraints use the line container as their basis.
         let is_atomic = is_element_box
+            && !matches!(child.content, BoxContent::Image(_))
             && matches!(
                 display_of(&child, styles),
                 style::Display::InlineBlock

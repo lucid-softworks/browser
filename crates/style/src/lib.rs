@@ -3547,6 +3547,21 @@ mod tests {
     }
 
     #[test]
+    fn generated_ratio_spacer_does_not_inherit_float_or_padding() {
+        let sheet = css::parse(
+            r#"div{float:left;clear:both;padding:10%}div:before{display:block;content:"";width:100%;padding-top:56.25%}"#,
+        );
+        let doc = html::parse("<div></div>");
+        let map = cascade(&doc, &[sheet]);
+        let d = elem(&doc, |e| e.tag == "div");
+        let before = map[&d].before.as_ref().unwrap();
+        assert_eq!(before.float, Float::None);
+        assert_eq!(before.clear, Clear::None);
+        assert_eq!(before.padding_pct.top, 0.5625);
+        assert_eq!(before.padding_pct.bottom, 0.);
+    }
+
+    #[test]
     fn pseudo_element_before_generates_content() {
         let sheet = css::parse(r#".x::before { content: "→" } p { color: blue }"#);
         let doc = html::parse(r#"<html><body><div class="x">hi</div></body></html>"#);
