@@ -930,8 +930,12 @@ impl Engine {
         // …) which are served from the engine-pushed `layout_rects`. Headless drivers (e.g. the WPT
         // runner) never call `render()`, so without this the rect table would stay empty and those
         // reads return 0/null. Cheap when the cache is already valid (`ensure_layout` → false, no push).
+        let animating = self.animations.running();
+        if animating {
+            self.layout_cache = None;
+        }
         self.prepare_script_layout();
-        let mut dirty = self.advance_videos(Instant::now());
+        let mut dirty = self.advance_videos(Instant::now()) || animating;
         dirty |= self.deliver_stylesheet_events();
         let session = match &self.session {
             Some(s) => s,

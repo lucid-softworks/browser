@@ -62,6 +62,8 @@ pub struct Stylesheet {
     /// Media list on the owning HTML style or link element, independent of nested @media.
     pub owner_media: Option<String>,
     pub rules: Vec<Rule>,
+    /// Keyframe selectors are offsets, never selectors in the document cascade.
+    pub keyframes: Vec<(String, Vec<Rule>)>,
     /// `@property --name { … }` registrations, in source order.
     pub property_rules: Vec<PropertyRule>,
     /// Named descriptors for position-try-fallbacks, in source order.
@@ -234,6 +236,11 @@ fn extract_top_level_at_rules(bytes: &[char], sheet: &mut Stylesheet) {
                             declarations,
                         });
                     }
+                } else if name == "keyframes" {
+                    let prelude: String = bytes[i..prelude_end].iter().collect();
+                    let mut frames = Vec::new();
+                    parse_rules(bytes, body_start, body_end, None, None, &mut frames);
+                    sheet.keyframes.push((prelude.trim().to_owned(), frames));
                 } else if name == "font-face" {
                     let body: String = bytes[body_start..body_end].iter().collect();
                     if let Some(ff) = parse_font_face_body(&body) {
