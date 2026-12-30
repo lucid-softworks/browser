@@ -274,7 +274,7 @@ impl Dispatch<'_> {
     }
 }
 
-fn path(ctx: &mut Ctx, target: &Value) -> Js<Vec<Value>> {
+fn path(ctx: &mut Ctx, target: &Value, kind: &str) -> Js<Vec<Value>> {
     let mut path = vec![target.clone()];
     let global = ctx.global_this();
     let document = root(ctx, "events.document");
@@ -293,7 +293,10 @@ fn path(ctx: &mut Ctx, target: &Value) -> Js<Vec<Value>> {
             break;
         }
         if ctx.values_strict_equal(&current, &document) {
-            path.push(global);
+            // The DOM parent of a Document is null for load events, even during capture.
+            if kind != "load" {
+                path.push(global);
+            }
             break;
         }
         let parent = ctx.member_get(&current, "parentNode")?;
@@ -337,7 +340,7 @@ fn dispatch_with_trust(ctx: &mut Ctx, target: &Value, event: &Value, trusted: bo
     s.trusted.set(trusted);
     let result = (|| {
         let kind = ctx.member_get(&bag, "type")?.to_rust_string_lossy(ctx);
-        let path = path(ctx, target)?;
+        let path = path(ctx, target, &kind)?;
         let array = ctx.make_array(path.clone());
         let activation = if kind == "click" {
             activation::prepare(ctx, &path)?
