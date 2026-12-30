@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 54 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 946 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 55 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 945 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -158,7 +158,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 89 | [wikivoyage.org](https://wikivoyage.org) | ✅ 100% passing | 🟢 47.3 / 58.0 | 🟢 29.1 / 64.0 | [39d60b74](https://github.com/lucid-softworks/browser/commit/39d60b743ce7c0095aa5eded7ccfa78051f49dbc) · Verified language menu, dark portal, London autocomplete, 180 px banner, Get in and See with nearby images, Back and the Go next banner link. London guide repeat medians in ms were 🟠 1323.7 / 275.3 load and 🟢 65.6 / 144.0 first render. |
 | 90 | [mediawiki.org](https://mediawiki.org) | 🟡 Partial | 🟠 157.0 / 83.0 | 🟢 41.6 / 84.0 | [c17076b9](https://github.com/lucid-softworks/browser/commit/c17076b9e7b2f31a36f8845a1eb54630af1813c1) · Verified cards beside the photo, 600 px layout, Dark and Light, Download, Back and Help:Editing autocomplete. [Language lists wrap unevenly and lack progress icons](https://github.com/lucid-softworks/browser/issues/1630). |
 | 91 | [wikipedia.org](https://wikipedia.org) | ✅ 100% passing | 🟢 108.1 / 259.3 | 🟢 41.9 / 264.0 | [511d1d28](https://github.com/lucid-softworks/browser/commit/511d1d28922afb1dab0d0e2cd33a1c2c375a8b11) · Verified 386 portal links, language menu at 1280 and 600 px, banner dismissal, dark portal, six London suggestions, London Eye photo and map, and Back. |
-| 92 | [en.wikipedia.org/wiki/List_of_Unicode_characters](https://en.wikipedia.org/wiki/List_of_Unicode_characters) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 92 | [en.wikipedia.org/wiki/List_of_Unicode_characters](https://en.wikipedia.org/wiki/List_of_Unicode_characters) | ✅ 100% passing | 🟠 3671.7 / 1080.2 | 🟢 156.7 / 224.0 | [4274429c](https://github.com/lucid-softworks/browser/commit/4274429c16986e9c2059f6de2acde16f4e745ffd) · Verified 147 tables, all 18 sorters initialized, Decimal ascending and descending, Control codes, European scripts, Back, dark mode and 600 px layout. [Full load remains slow](https://github.com/lucid-softworks/browser/issues/1633). |
 | 93 | [html.spec.whatwg.org](https://html.spec.whatwg.org) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
 | 94 | [html.spec.whatwg.org/multipage/](https://html.spec.whatwg.org/multipage/) | 🟡 Partial |  |  | WebDriver failed during the click or follow-up check. |
 | 95 | [csswg.org](https://csswg.org) | 🟡 Partial |  |  | Both reached the same URL via “About”. Back restored the original URL in Browser. |
