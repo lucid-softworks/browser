@@ -124,6 +124,13 @@ struct ReadyState {
     waiting_for_scripts: Cell<bool>,
 }
 
+pub(crate) fn document_ready_state(ctx: &mut Ctx) -> Js {
+    let state = ctx.realm_resource_for_host::<ReadyState>(&ctx.global_this());
+    Ok(Value::str(
+        state.map_or("complete", |ready| ready.phase.get()),
+    ))
+}
+
 pub(crate) fn interactive(ctx: &mut Ctx) -> Js<()> {
     let Some(ready) = ctx.realm_resource_for_host::<ReadyState>(&ctx.global_this()) else {
         return Ok(());
@@ -177,7 +184,7 @@ pub(crate) fn script_finished(ctx: &mut Ctx) -> Js<()> {
             0,
             Rc::new(move |ctx, _, _| complete(ctx, &ready)),
         );
-        timers::queue_task(ctx, callback)?;
+        timers::queue_document_load(ctx, callback, &[])?;
     }
     Ok(())
 }

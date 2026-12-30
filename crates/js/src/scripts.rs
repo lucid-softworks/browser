@@ -316,7 +316,7 @@ fn inserted(ctx: &mut Ctx, ids: Vec<NodeId>) -> Result<(), Value> {
                     result
                 }),
             );
-            if let Err(error) = timers::queue_script(ctx, callback, &args) {
+            if let Err(error) = timers::queue_document_load(ctx, callback, &args) {
                 scripts.queued_documents.borrow_mut().remove(&id);
                 return Err(error);
             }

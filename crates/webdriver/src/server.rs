@@ -987,13 +987,10 @@ fn load_and_wait_with_body(
         && start.elapsed() < timeout
         && !session.engine.script_execution_stopped()
     {
-        for _ in 0..5 {
-            session.engine.tick();
-        }
-        let ready = session.engine.console_eval("document.readyState");
-        if ready == "complete"
-            || ready == "(no live page)"
-            || (session.page_load_strategy == "eager" && ready == "interactive")
+        session.engine.tick();
+        let ready = session.engine.document_ready_state();
+        if matches!(ready.as_deref(), None | Some("complete"))
+            || (session.page_load_strategy == "eager" && ready.as_deref() == Some("interactive"))
         {
             break;
         }
@@ -1015,15 +1012,19 @@ fn load_and_wait_with_body(
 }
 
 fn settle_initial_content(engine: &mut engine::Engine, start: Instant, timeout: Duration) {
-    // A script-only shell can reach readyState complete before its first
-    // content. After the usual settling turns, drain active startup work
-    // only until the first content, an idle turn or the navigation deadline.
+    // The server pumps frames between commands. Once a complete document
+    // has content, leave subsequent animation frames to that loop.
+    // Empty app shells still get startup turns, including initially idle
+    // turns while a timer or network request is pending.
     for turn in 1.. {
-        if engine.script_execution_stopped() || start.elapsed() >= timeout {
+        if engine.has_layout_content()
+            || engine.script_execution_stopped()
+            || start.elapsed() >= timeout
+        {
             break;
         }
         let active = engine.tick();
-        if turn >= 10 && (!active || engine.has_layout_content()) {
+        if turn >= 10 && !active {
             break;
         }
     }
@@ -2259,6 +2260,26 @@ mod tests {
             execute_sync(&id, &request.to_string(), &sessions).unwrap(),
             Json::Bool(true)
         );
+    }
+
+    #[test]
+    fn completed_content_leaves_pending_timers_for_the_server_loop() {
+        let mut engine = window_engine(320, 240, 1.).unwrap();
+        engine.console_eval(
+            r#"let turns = 0; function step() {
+            document.body.textContent = String(++turns);
+            if (turns < 25) setTimeout(step, 0);
+        } step();"#,
+        );
+        engine.render();
+        let initial = engine.visible_text();
+        assert_ne!(initial.trim(), "25");
+        assert_eq!(engine.document_ready_state().as_deref(), Some("complete"));
+        assert!(engine.has_layout_content());
+        settle_initial_content(&mut engine, Instant::now(), Duration::from_secs(5));
+        assert_eq!(engine.visible_text(), initial);
+        engine.tick();
+        assert_ne!(engine.visible_text(), initial);
     }
 
     #[test]
