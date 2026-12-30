@@ -596,7 +596,9 @@ impl CollapsingMargin {
 
 fn margin_collapses_through(boxx: &LayoutBox) -> bool {
     let d = boxx.dimensions;
-    d.content.height.abs() <= f32::EPSILON
+    // A scroll container establishes an independent formatting context even when empty.
+    !boxx.style.clips_overflow
+        && d.content.height.abs() <= f32::EPSILON
         && [
             d.padding.top,
             d.padding.bottom,

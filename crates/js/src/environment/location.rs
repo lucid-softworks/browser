@@ -169,6 +169,10 @@ pub(crate) fn traverse_history_entry(ctx: &mut Ctx, target: &str, delta: isize) 
         location.index.set(i);
     } else if !fragment_change(&old, &href) {
         return Ok(Bool(false));
+    } else if delta != 0 && !href.contains('#') {
+        // Returning from another document can recreate the realm at a
+        // fragment. With no local entry or target, start at the origin.
+        restore = Some((0., 0.));
     }
     location.current.replace(Some(url));
     let doc = global(ctx, "document")?;

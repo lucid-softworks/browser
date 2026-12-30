@@ -15127,6 +15127,26 @@ mod tests {
     }
 
     #[test]
+    fn back_from_reloaded_fragment_without_local_history_starts_at_top() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0"><div style="height:600px"></div><h2 id="intro" style="margin:0;height:900px">Introduction</h2>"#,
+            "fragment-reloaded.html",
+            500,
+            300,
+        );
+        let base = e.console_eval("location.href");
+        for (mode, expected) in [("manual", "600"), ("auto", "0")] {
+            e.console_eval(&format!("history.scrollRestoration='{mode}'"));
+            assert!(e.traverse_same_document_history(&format!("{base}#intro")));
+            e.render();
+            assert_eq!(e.console_eval("scrollY"), "600");
+            assert!(e.traverse_history_entry(&base, -1));
+            e.render();
+            assert_eq!(e.console_eval("scrollY"), expected);
+        }
+    }
+
+    #[test]
     fn fragment_traversal_restores_the_reading_position_in_each_direction() {
         let mut e = load_rendered(
             r#"<body style="margin:0"><div style="height:600px"></div><h2 id="quotes" style="margin:0;height:900px">Quotes</h2>"#,
