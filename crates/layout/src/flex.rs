@@ -1776,6 +1776,7 @@ fn layout_item_contents_with_height(
     let child_ctx = if !matches!(position_of(boxx, styles), style::Position::Static) {
         Ctx {
             positioned: boxx.dimensions.padding_box(),
+            defer_stretch: false,
             ..ctx
         }
     } else {
