@@ -425,6 +425,9 @@ pub(super) fn expiry(resp: &ureq::Response) -> Option<Instant> {
         .max(resp.header("Age").unwrap_or("0").parse().ok()?);
     let ttl = match resp.status() {
         200 if resp.has("Cache-Control") => explicit_lifetime(resp, anonymous_variant)?,
+        // An explicit max-age also governs anonymous permanent moves.
+        // Vary, cookies and the destination's own freshness are checked separately.
+        301 | 308 if resp.has("Cache-Control") => explicit_lifetime(resp, true)?,
         _ if resp.has("Cache-Control") => return None,
         // Permanent canonical redirects can already be hours old at a CDN.
         // Allow a day of total age, still capped at one minute locally.
@@ -692,6 +695,12 @@ mod tests {
         for (status, header, allowed) in [
             (301, "", true),
             (308, "", true),
+            (301, "Cache-Control: max-age=345600", true),
+            (308, "Cache-Control: public, max-age=60", true),
+            (302, "Cache-Control: max-age=60", false),
+            (301, "Cache-Control: private, max-age=60", false),
+            (301, "Cache-Control: max-age=60\r\nAge: 60", false),
+            (308, "Cache-Control: max-age=60\r\nVary: Cookie", false),
             (302, "", false),
             (307, "", false),
             (301, "Cache-Control: no-store", false),
