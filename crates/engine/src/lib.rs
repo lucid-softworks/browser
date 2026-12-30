@@ -2778,6 +2778,32 @@ mod tests {
     }
 
     #[test]
+    fn empty_inline_fragment_ids_preserve_the_heading_position() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0;height:1600px"><div style="height:350px"></div>
+            <section><span id="syntax"></span><span id="entry"></span><h2 style="margin:0">Memories</h2></section>"#,
+            "inline-fragment-ids.html",
+            500,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('h2').getBoundingClientRect().top"),
+            "350"
+        );
+        if let LoadState::Loaded { url, .. } = &mut e.state {
+            url.push_str("#entry");
+        }
+        e.render();
+        e.scroll_to_initial_fragment();
+        e.render();
+        assert_eq!(e.console_eval("scrollY"), "350");
+        assert_eq!(
+            e.console_eval("document.getElementById('syntax').getBoundingClientRect().top"),
+            "0"
+        );
+    }
+
+    #[test]
     fn empty_chapter_anchor_aligns_with_illustration_baseline() {
         let mut e = load_rendered(
             r#"<!doctype html><body style="margin:0;height:1600px;font:20px/20px serif"><div style="height:350px"></div><a name="empty"></a><div><a id="chapter"></a><img width="100" height="300" alt=""></div>"#,

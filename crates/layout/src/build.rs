@@ -1511,10 +1511,10 @@ pub(crate) fn build_box(
                 }
             }
             ps.is_button = el.tag.eq_ignore_ascii_case("button");
-            let empty_anchor = el.tag == "a"
-                && children.is_empty()
+            let empty_anchor = children.is_empty()
                 && cs.display == style::Display::Inline
-                && (el.attrs.contains_key("id") || el.attrs.contains_key("name"))
+                && (el.attrs.contains_key("id")
+                    || (el.tag == "a" && el.attrs.contains_key("name")))
                 && cs.margin == style::Edges::default()
                 && cs.padding == style::Edges::default()
                 && cs.border == style::Edges::default();

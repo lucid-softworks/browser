@@ -1104,7 +1104,10 @@ fn collect_inline_items(
             // A textarea resolves its own auto size from its grid. Keep the real
             // containing block for percentage constraints on that intrinsic size.
             let textarea = child.textarea_grid.is_some();
-            let width = if textarea || resolved_width(&child, styles, cb_width).is_some() {
+            // Table layout computes its own preferred width across all columns.
+            let table =
+                style_of(&child, styles).is_some_and(|s| s.display_detail == Some("inline-table"));
+            let width = if textarea || table || resolved_width(&child, styles, cb_width).is_some() {
                 cb_width
             } else {
                 let preferred = intrinsic_width(&child, styles, measurer) + m.left + m.right;

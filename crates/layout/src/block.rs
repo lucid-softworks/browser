@@ -399,8 +399,14 @@ fn layout_block_beside_floats(
         child_ctx.scrollport = Some(boxx.dimensions.content);
     }
 
-    // Dispatch on the display mode of this box.
-    let display = display_of(boxx, styles);
+    // An inline table is atomic in its parent's line, but establishes
+    // the same internal formatting context as a block-level table.
+    let display =
+        if style_of(boxx, styles).is_some_and(|s| s.display_detail == Some("inline-table")) {
+            style::Display::Table
+        } else {
+            display_of(boxx, styles)
+        };
     let content_hidden = style_of(boxx, styles).is_some_and(|cs| {
         cs.extra_properties
             .get("content-visibility")
@@ -517,7 +523,7 @@ fn layout_block_beside_floats(
             .unwrap_or(content_height)
     });
     // A table height is a minimum. Rows may require more than the percentage allocation.
-    let final_height = if display_of(boxx, styles) == style::Display::Table {
+    let final_height = if display == style::Display::Table {
         final_height.max(content_height)
     } else {
         final_height
@@ -1730,14 +1736,20 @@ pub(crate) fn resolve_out_of_flow(
             };
         }
         match position_of(&boxx.children[i], styles) {
-            style::Position::Absolute => {
+            position @ (style::Position::Absolute | style::Position::Fixed) => {
                 let fa = flex_align_for(&boxx.children[i]);
-                let grid_cb = is_grid_parent
+                let grid_cb = (is_grid_parent && position == style::Position::Absolute)
                     .then(|| {
                         crate::grid::abspos_grid_containing_block(boxx, &boxx.children[i], styles)
                     })
                     .flatten();
-                let cb = grid_cb.unwrap_or(ctx.positioned);
+                // Fixed boxes resolve explicit insets against the viewport,
+                // but auto inset pairs still use their normal-flow position.
+                let cb = if position == style::Position::Fixed {
+                    ctx.viewport
+                } else {
+                    grid_cb.unwrap_or(ctx.positioned)
+                };
                 let static_rect = grid_cb.unwrap_or(parent_content);
                 let anchors = anchors.get_or_insert_with(|| anchors::Anchors::new(boxx, styles));
                 let child = &mut boxx.children[i];
@@ -1761,23 +1773,6 @@ pub(crate) fn resolve_out_of_flow(
                             .or(block_cursor)
                             .or_else(|| block_flow.then_some((parent_content.x, parent_content.y)))
                     },
-                    fa,
-                    anchors,
-                    ctx,
-                    styles,
-                    measurer,
-                );
-                anchors.add(child, styles);
-            }
-            style::Position::Fixed => {
-                let fa = flex_align_for(&boxx.children[i]);
-                let anchors = anchors.get_or_insert_with(|| anchors::Anchors::new(boxx, styles));
-                let child = &mut boxx.children[i];
-                layout_out_of_flow(
-                    child,
-                    ctx.viewport,
-                    parent_content,
-                    inline_cursor,
                     fa,
                     anchors,
                     ctx,
