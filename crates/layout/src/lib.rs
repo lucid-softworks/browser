@@ -5115,6 +5115,31 @@ mod tests {
     }
 
     #[test]
+    fn wrapping_keeps_inline_abbreviations_with_their_punctuation() {
+        let mut doc = dom::Document::new();
+        let root = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, root, "style", "font-size:10px");
+        doc.append_child(root, dom::NodeData::Text("See (".into()));
+        let abbr = doc.append_element(root, "abbr");
+        let label = doc.append_child(abbr, dom::NodeData::Text("CSS".into()));
+        doc.append_child(root, dom::NodeData::Text(").".into()));
+        let styles = style::cascade(&doc, &[]);
+        for (width, lines) in [(60., 1.), (54., 2.), (30., 2.)] {
+            let tree = layout_document(&doc, &styles, width, 200., &Stub, &HashMap::new(), None);
+            let words = collect_text_box_list(&tree);
+            assert_eq!(rect_of(&tree, root).height, lines * 13.);
+            assert_eq!(
+                words.last().unwrap().dimensions.content.y,
+                rect_of(&tree, label).y
+            );
+            if lines == 2. {
+                assert_eq!(words[1].dimensions.content.x, 0.);
+                assert_eq!(words[1].dimensions.content.y, 13.);
+            }
+        }
+    }
+
+    #[test]
     fn fractional_inline_advances_wrap_only_on_real_overflow() {
         for (width, wraps) in [("30.3px", false), ("30.29px", true)] {
             let mut doc = dom::Document::new();

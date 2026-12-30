@@ -81,7 +81,12 @@ fn forbidden_at_line_end(c: char) -> bool {
 ///
 /// The pair prohibitions are checked first because they hold regardless of `word-break`: even
 /// `break-all` must not strand a closing bracket or a full stop at the start of a line.
-fn can_break_between(before: Option<char>, prev: char, next: char, mode: style::WordBreak) -> bool {
+pub(crate) fn can_break_between(
+    before: Option<char>,
+    prev: char,
+    next: char,
+    mode: style::WordBreak,
+) -> bool {
     if matches!(prev, '\u{a0}' | '\u{202f}' | '\u{2060}' | '\u{feff}')
         || matches!(next, '\u{a0}' | '\u{202f}' | '\u{2060}' | '\u{feff}')
         || forbidden_at_line_start(next)
