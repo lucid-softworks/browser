@@ -14093,17 +14093,51 @@ mod tests {
 
     #[test]
     fn sibling_dynamic_imports_start_before_waiting_for_sources() {
-        use std::sync::{Arc, Condvar, Mutex};
         let entry = "https://x/start.js".to_owned();
-        let mut modules = ModuleSources::from(std::collections::HashMap::from([(
+        let modules = ModuleSources::from(std::collections::HashMap::from([(
             entry.clone(), r#"
                 const [a,b,c] = await Promise.all([import('./a.js'), import('./b.js'), import('./a.js')]);
                 console.log(a.name+','+b.name+','+(a===c));
             "#.to_owned(),
         )]));
+        assert_parallel_imports(entry, modules, "https://x/a.js,https://x/b.js,true");
+    }
+
+    #[test]
+    fn runtime_module_starts_static_siblings_before_linking() {
+        let entry = "https://x/start.js".to_owned();
+        let mut modules = ModuleSources::from(std::collections::HashMap::from([(
+            entry.clone(),
+            r#"
+                const {a,b,c} = await import('./dir/parent.js');
+                console.log(a.name+','+b.name+','+(a===c));
+            "#
+            .to_owned(),
+        )]));
+        modules.static_dependencies = Some(|source| {
+            if source.starts_with("import") {
+                vec![
+                    "./a.js".into(),
+                    "./b.js".into(),
+                    "./a.js".into(),
+                    "https://other.test/c.js".into(),
+                ]
+            } else {
+                vec![]
+            }
+        });
+        assert_parallel_imports(entry, modules, "https://x/dir/a.js,https://x/dir/b.js,true");
+    }
+
+    fn assert_parallel_imports(entry: String, mut modules: ModuleSources, expected: &str) {
+        use std::sync::{Arc, Condvar, Mutex};
+        // Neither sibling can finish until the other starts.
         let gate = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
         let log = gate.clone();
         modules.preload = Some(Arc::new(move |url| {
+            if url == "https://x/dir/parent.js" {
+                return Some("import * as a from './a.js'; import * as b from './b.js'; export {a,b,a as c};".into());
+            }
             let (calls, wake) = &*log;
             let mut guard = calls.lock().unwrap();
             guard.push(url.to_owned());
@@ -14124,11 +14158,7 @@ mod tests {
             noop_cookie_get(),
             noop_cookie_set(),
         );
-        assert_eq!(
-            all_console(&out),
-            ["https://x/a.js,https://x/b.js,true"],
-            "{out:?}"
-        );
+        assert_eq!(all_console(&out), [expected], "{out:?}");
         assert_eq!(gate.0.lock().unwrap().len(), 2);
     }
 
