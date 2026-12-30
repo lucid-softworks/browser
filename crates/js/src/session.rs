@@ -1773,6 +1773,12 @@ mod session_tests {
         );
         assert_eq!(out[0].error, None);
         assert_eq!(out[0].console, ["script,load,promise"]);
+        // The engine reports stylesheet results before the first live frame.
+        let (_, log) = session.stylesheet_events(&[]);
+        assert!(
+            log.is_empty(),
+            "stylesheet delivery ran a queued task: {log:?}"
+        );
         let (_, log) = session.tick().expect("deferred timer");
         assert_eq!(log, ["timer"]);
         release.send(()).unwrap();
