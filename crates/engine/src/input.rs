@@ -26,6 +26,12 @@ impl Engine {
         from != to && from.split('#').next() == to.split('#').next()
     }
 
+    /// Whether the host should process a navigation before pumping more page tasks.
+    pub fn has_pending_navigation(&self) -> bool {
+        matches!(self.state, LoadState::Failed { retry: true, .. })
+            || self.js_context.has_pending_navigation()
+    }
+
     /// Take a navigation requested by page script or an uncancelled link/form activation.
     /// The host owns its history and loads the destination after the event has completed.
     pub fn take_navigation_request(&mut self) -> Option<(String, bool)> {
