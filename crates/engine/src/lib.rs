@@ -6260,6 +6260,24 @@ mod tests {
     }
 
     #[test]
+    fn inline_button_keeps_its_box_and_editors_default_to_start_alignment() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0;text-align:center">
+            <div><button id="languages" style="display:inline;position:relative;z-index:1;padding:6px 12px;border:1px solid;line-height:22px"><span>Languages</span></button></div>
+            <input type="search"><textarea></textarea><select></select><input type="submit"><input style="text-align:right">
+            "#,
+            "inline-language-button.html",
+            800,
+            400,
+        );
+        assert_eq!(
+            e.console_eval("[languages.offsetHeight,languages.parentElement.offsetHeight].join()"),
+            "36,36"
+        );
+        assert_eq!(e.console_eval("Array.from(document.querySelectorAll('button,input,textarea,select'),e=>getComputedStyle(e).textAlign).join()"),"center,start,start,start,center,right");
+    }
+
+    #[test]
     fn button_centers_block_children_without_moving_absolute_decoration() {
         let mut e = load_rendered(
             r#"<!doctype html><style>

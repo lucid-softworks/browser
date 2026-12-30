@@ -188,6 +188,10 @@ pub(crate) fn display_of(
             } else if cs.display == style::Display::Inline && cs.display_block {
                 // Legacy flag set without the enum being updated.
                 style::Display::Block
+            } else if boxx.style.is_button && cs.display == style::Display::Inline {
+                // An inline button keeps its own formatting context and control
+                // chrome instead of flattening into the surrounding text.
+                style::Display::InlineBlock
             } else if boxx.style.is_single_line_input {
                 // The outer display participates in its parent's formatting
                 // context. The editor itself always lays out one inline line.
