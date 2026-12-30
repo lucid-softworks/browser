@@ -2089,6 +2089,11 @@ pub(crate) fn apply_declaration(
                 .extra_properties
                 .insert("content-visibility".to_string(), lower);
         }
+        "text-anchor" if matches!(val.trim(), "start" | "middle" | "end") => {
+            style
+                .extra_properties
+                .insert(prop.into(), val.trim().into());
+        }
         "font-variant-emoji" => {
             style.font_variant_emoji_emoji = val.trim().eq_ignore_ascii_case("emoji");
         }

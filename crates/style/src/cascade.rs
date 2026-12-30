@@ -48,7 +48,20 @@ pub(crate) fn cascade_document(
         set_color_scheme_dark(dark);
     }
     let index = prepare_document(doc, sheets);
+    // Each map entry holds a full computed style. On large documents avoid
+    // repeatedly moving hundreds of MiB as the table grows. Count only the
+    // reachable elements that cascade_node visits, excluding detached trees.
     let mut out = HashMap::new();
+    if doc.len() >= 4096 {
+        let mut pending = vec![doc.root()];
+        let mut elements = 0;
+        while let Some(id) = pending.pop() {
+            let node = doc.get(id);
+            elements += usize::from(matches!(node.data, dom::NodeData::Element(_)));
+            pending.extend(node.children.iter().copied().filter(|id| id.0 < doc.len()));
+        }
+        out.reserve(elements);
+    }
     if let Some(classes) = classes {
         *classes = index.class_dependencies();
     }

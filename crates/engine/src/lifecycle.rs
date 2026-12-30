@@ -5,6 +5,54 @@ use crate::*;
 const PREVIEW_PREFIX_BYTES: usize = 32 * 1024;
 const FULL_PREVIEW_BYTES: usize = 512 * 1024;
 
+type PrefixStyles = (NavigationCss, Vec<css::Stylesheet>);
+
+enum PrefixCss {
+    Cached,
+    Fetch,
+    Ready(Box<PrefixStyles>),
+}
+
+fn preview_document(bytes: &[u8], mime: &str) -> Option<dom::Document> {
+    let prefix = &bytes[..bytes.len().min(PREVIEW_PREFIX_BYTES)];
+    let doc = html::parse_bytes(prefix, mime);
+    // A large head may span multiple chunks. Leave the previous page's
+    // parsed styles intact until there is a body to paint.
+    if !(0..doc.len()).any(|i| {
+        let node = doc.get(dom::NodeId(i));
+        !node.children.is_empty()
+            && matches!(&node.data, dom::NodeData::Element(el) if el.tag == "body")
+    }) {
+        return None;
+    }
+    Some(doc)
+}
+
+// Fetch only sheets discovered in the same bounded, stable prefix used for
+// painting. Never join the worker inside a response callback until it finishes:
+// a single-threaded server may need to finish sending HTML before serving CSS.
+fn start_prefix_css(
+    bytes: &[u8],
+    url: &str,
+    mime: &str,
+) -> Option<std::thread::JoinHandle<PrefixStyles>> {
+    let doc = preview_document(bytes, mime)?;
+    let base = base_url(&doc, url);
+    let sources = collect_style_sources(&doc, &base);
+    if sources.is_empty() {
+        return None;
+    }
+    let observer = net::NetworkObserver::current();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _guard = observer.enter();
+            let mut css = NavigationCss::default();
+            let (sheets, _) = css.collect(sources, &base);
+            (css, sheets)
+        })
+        .ok()
+}
+
 type PendingFace<'a> = (String, (u16, u16), &'a css::FontFaceRule);
 
 // Only the first source can be requested before earlier candidates are
@@ -486,6 +534,25 @@ impl Engine {
         // heap to be released in parallel. Join it by the next load or close.
         self.retiring = self.session.take().map(js::Session::retire);
         self.prepare_navigation();
+        // A large tree can take longer to destroy than the next page takes
+        // to paint. Release it alongside navigation, retaining the stylesheet
+        // data for reuse. Join before returning so retired trees cannot pile up.
+        let large = self.layout_cache.as_ref().is_some_and(|cache| {
+            cache.styles.len() * std::mem::size_of::<style::ComputedStyle>() >= 16 * 1024 * 1024
+        });
+        if large {
+            let layout = self.layout_cache.take();
+            let previous = match &mut self.state {
+                LoadState::Loaded { doc, .. } => doc.take(),
+                _ => None,
+            };
+            return std::thread::scope(|scope| {
+                let _ = std::thread::Builder::new()
+                    .name("layout-cleanup".into())
+                    .spawn_scoped(scope, move || drop((layout, previous)));
+                self.load_url_inner(url, false, Some(&mut preview), None, body)
+            });
+        }
         self.load_url_inner(url, false, Some(&mut preview), None, body)
     }
 
@@ -494,20 +561,10 @@ impl Engine {
         bytes: &[u8],
         url: &str,
         mime: &str,
-        receiving: bool,
+        mode: PrefixCss,
         paint: &mut dyn FnMut(Framebuffer),
-    ) -> Option<(NavigationCss, Vec<css::Stylesheet>)> {
-        let prefix = &bytes[..bytes.len().min(PREVIEW_PREFIX_BYTES)];
-        let doc = html::parse_bytes(prefix, mime);
-        // A large head may span multiple chunks. Leave the previous page's
-        // parsed styles intact until there is a body to paint.
-        if !(0..doc.len()).any(|i| {
-            let node = doc.get(dom::NodeId(i));
-            !node.children.is_empty()
-                && matches!(&node.data, dom::NodeData::Element(el) if el.tag == "body")
-        }) {
-            return None;
-        }
+    ) -> Option<PrefixStyles> {
+        let doc = preview_document(bytes, mime)?;
         let base = base_url(&doc, url);
         let mut next = NavigationCss::default();
         if let (Some(mut old), LoadState::Loaded { styles, .. }) =
@@ -516,13 +573,13 @@ impl Engine {
             old.recycle(styles);
             next = old.for_navigation();
         }
-        let (css, styles) = if receiving {
-            next.preview(&doc, &base)?
-        } else {
-            // The response is complete, so a linked sheet can no longer
-            // block the document stream. Reuse it for the full cascade.
-            let (styles, _) = next.collect(collect_style_sources(&doc, &base), &base);
-            (next, styles)
+        let (css, styles) = match mode {
+            PrefixCss::Cached => next.preview(&doc, &base)?,
+            PrefixCss::Ready(styles) => *styles,
+            PrefixCss::Fetch => {
+                let (styles, _) = next.collect(collect_style_sources(&doc, &base), &base);
+                (next, styles)
+            }
         };
         self.state = LoadState::Loaded {
             url: url.to_owned(),
@@ -676,6 +733,7 @@ impl Engine {
         // is NOT a fallback trigger. Each attempt streams into a fresh parser.
         let mut target = fixup.url;
         let mut prefix_styles = None;
+        let mut pending_css: Option<std::thread::JoinHandle<PrefixStyles>> = None;
         let (parser, result) = loop {
             let mut parser = html::StreamParser::new();
             let mut last_paint: Option<Instant> = None;
@@ -696,8 +754,37 @@ impl Engine {
                             .next()
                             .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/html"))
                         {
-                            prefix_styles =
-                                self.paint_html_prefix(parser.bytes(), url, mime, true, paint);
+                            prefix_styles = self.paint_html_prefix(
+                                parser.bytes(),
+                                url,
+                                mime,
+                                PrefixCss::Cached,
+                                paint,
+                            );
+                        }
+                    }
+                }
+                if prefix_styles.is_none() && parser.bytes().len() > FULL_PREVIEW_BYTES {
+                    if let (Some(paint), Some((url, mime))) = (preview.as_deref_mut(), hint) {
+                        if before <= FULL_PREVIEW_BYTES
+                            && (url.starts_with("https://") || url.starts_with("http://"))
+                            && mime
+                                .split(';')
+                                .next()
+                                .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/html"))
+                        {
+                            pending_css = start_prefix_css(parser.bytes(), url, mime);
+                        }
+                        if let Some(job) = pending_css.take_if(|job| job.is_finished()) {
+                            if let Ok(styles) = job.join() {
+                                prefix_styles = self.paint_html_prefix(
+                                    parser.bytes(),
+                                    url,
+                                    mime,
+                                    PrefixCss::Ready(Box::new(styles)),
+                                    paint,
+                                );
+                            }
                         }
                     }
                 }
@@ -778,7 +865,10 @@ impl Engine {
                             parser.bytes(),
                             &meta.final_url,
                             &ct,
-                            false,
+                            pending_css
+                                .take()
+                                .and_then(|job| job.join().ok())
+                                .map_or(PrefixCss::Fetch, |s| PrefixCss::Ready(Box::new(s))),
                             paint,
                         );
                     }
@@ -1616,6 +1706,7 @@ impl Engine {
             LoadState::Loaded {
                 doc: Some(doc),
                 image_sources,
+                images,
                 ..
             },
             Some(cache),
@@ -1626,6 +1717,7 @@ impl Engine {
         let mut rects = HashMap::new();
         collect_content_rects(&cache.root, &mut rects);
         let mut ids = svg::SvgIds::new(doc);
+        ids.images = Some(images);
         if let Some(sources) = image_sources {
             ids.attach_sprites(&sources.sprites);
         }
@@ -2609,7 +2701,7 @@ fn single_chunk_preview_limits_work_without_consuming_the_tail() {
             b"<!doctype html><head><title>Head</title>",
             "https://example.test/",
             "text/html",
-            true,
+            PrefixCss::Cached,
             &mut |_| panic!("empty frame")
         )
         .is_none());
@@ -2620,7 +2712,7 @@ fn single_chunk_preview_limits_work_without_consuming_the_tail() {
             html.as_bytes(),
             "https://example.test/",
             "text/html",
-            true,
+            PrefixCss::Cached,
             &mut |frame| {
                 assert_eq!(&frame.pixels[0..3], &[255, 0, 0]);
                 painted = true;

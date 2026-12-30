@@ -757,6 +757,7 @@ impl SpriteSheets {
 /// Share one lazy fragment index across the SVGs in a layout pass. Borrowing
 /// the document prevents retaining stale entries across DOM mutations.
 pub(crate) struct SvgIds<'a> {
+    pub(crate) images: Option<&'a crate::PageImages>,
     doc: &'a Document,
     sheets: HashMap<&'a str, SvgIds<'a>>,
     uses: Option<&'a HashMap<NodeId, String>>,
@@ -767,6 +768,7 @@ impl<'a> SvgIds<'a> {
     pub(crate) fn new(doc: &'a Document) -> Self {
         Self {
             doc,
+            images: None,
             sheets: HashMap::new(),
             uses: None,
             index: Default::default(),
@@ -1317,7 +1319,7 @@ fn render_element_body(
                     context.pattern_pixels = nested.pattern_pixels;
                 }
             }
-            "rect" => {
+            "rect" | "image" => {
                 let length = |name, extent: f32| {
                     attr(el, name)
                         .and_then(|s| match s.trim().strip_suffix('%') {
@@ -1332,6 +1334,23 @@ fn render_element_body(
                 let w = length("width", vw);
                 let h = length("height", vh);
                 if w <= 0.0 || h <= 0.0 {
+                    return;
+                }
+                if tag == "image" {
+                    if !context.clipping {
+                        if let Some(image) =
+                            context.ids.images.and_then(|images| images.get(&child))
+                        {
+                            draw_image(
+                                surf,
+                                image,
+                                child_m.then(Affine::translate(x, y)),
+                                (w, h),
+                                attr(el, "preserveaspectratio").unwrap_or("xMidYMid meet"),
+                                child_state.opacity,
+                            );
+                        }
+                    }
                     return;
                 }
                 let mut rx = attr(el, "rx").and_then(parse_len);
@@ -1405,7 +1424,16 @@ fn render_element_body(
             }
             "text" | "tspan" => {
                 if let Some(font) = context.font {
-                    draw_text(doc, child, el, &child_m, &child_state, surf, font);
+                    draw_text(
+                        doc,
+                        child,
+                        el,
+                        &child_m,
+                        &child_state,
+                        surf,
+                        font,
+                        context.styles.and_then(|map| map.get(&child)),
+                    );
                 }
                 // Recurse for nested tspans.
                 render_children(doc, child, child_m, &child_state, surf, context, depth + 1);
@@ -1416,6 +1444,74 @@ fn render_element_body(
             }
         }
     }
+}
+
+// Map device pixel centers back into the image viewport. The transformed
+// rectangle clips slice-mode images and bounds work to the visible surface.
+fn draw_image(
+    surf: &mut Surface,
+    image: &DecodedImage,
+    m: Affine,
+    (w, h): (f32, f32),
+    aspect: &str,
+    opacity: f32,
+) {
+    let det = m.a * m.d - m.b * m.c;
+    if !det.is_finite() || det == 0. || image.w == 0 || image.h == 0 {
+        return;
+    }
+    let mut parts = aspect.split_ascii_whitespace();
+    let align = parts.next().unwrap_or("xMidYMid");
+    let (mut sx, mut sy) = (w / image.w as f32, h / image.h as f32);
+    if align != "none" {
+        sx = if parts.next() == Some("slice") {
+            sx.max(sy)
+        } else {
+            sx.min(sy)
+        };
+        sy = sx;
+    }
+    let offset = |space: f32, min: &str, max: &str| {
+        if align.contains(min) {
+            0.
+        } else if align.contains(max) {
+            space
+        } else {
+            space / 2.
+        }
+    };
+    let ox = offset(w - sx * image.w as f32, "xMin", "xMax");
+    let oy = offset(h - sy * image.h as f32, "YMin", "YMax");
+    let rect = vec![
+        m.apply(0., 0.),
+        m.apply(w, 0.),
+        m.apply(w, h),
+        m.apply(0., h),
+    ];
+    fill_sampled(surf, &[rect], false, |x, y| {
+        let (x, y) = (x as f32 + 0.5 - m.e, y as f32 + 0.5 - m.f);
+        let u = ((m.d * x - m.c * y) / det - ox) / sx;
+        let v = ((m.a * y - m.b * x) / det - oy) / sy;
+        if !(0. ..image.w as f32).contains(&u) || !(0. ..image.h as f32).contains(&v) {
+            return Color {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
+            };
+        }
+        let i = (v as usize * image.w as usize + u as usize) * 4;
+        let px = &image.rgba[i..i + 4];
+        apply_alpha(
+            Color {
+                r: px[0],
+                g: px[1],
+                b: px[2],
+                a: px[3],
+            },
+            opacity,
+        )
+    });
 }
 
 /// Extract the fallback paint after a `url(...)` reference (e.g. the `currentColor` in
@@ -1916,6 +2012,7 @@ fn draw_text(
     state: &PaintState,
     surf: &mut Surface,
     font: &SystemFont,
+    style: Option<&style::ComputedStyle>,
 ) {
     let text = collect_text(doc, node);
     if text.trim().is_empty() {
@@ -1947,7 +2044,12 @@ fn draw_text(
         current = parent;
     }
     let (x, y) = (x.unwrap_or(0.), y.unwrap_or(0.));
-    let size = size.unwrap_or(16.).max(1.) * m.mean_scale();
+    let scale = m.mean_scale();
+    let size = size
+        .or_else(|| style.map(|s| s.font_size))
+        .unwrap_or(16.)
+        .max(1.)
+        * scale;
     if !size.is_finite() || size > MAX_DIM as f32 {
         return;
     }
@@ -1961,12 +2063,24 @@ fn draw_text(
             a: 255,
         },
     };
-    let advance: f32 = text.chars().map(|ch| font.advance(ch, size)).sum();
-    let anchor = attr(el, "text-anchor").unwrap_or("start");
+    let css = |name: &str| {
+        style
+            .and_then(|s| s.extra_properties.get(name))
+            .map(String::as_str)
+    };
+    let spacing = css("word-spacing").and_then(parse_len).unwrap_or_default() * scale;
+    let gap = |ch: char| if ch == ' ' { spacing } else { 0. };
+    let advance: f32 = text
+        .chars()
+        .map(|ch| font.advance(ch, size) + gap(ch))
+        .sum();
+    let anchor = css("text-anchor")
+        .or_else(|| attr(el, "text-anchor"))
+        .unwrap_or("start");
     let mut pen = match anchor {
-        "middle" => dx - advance / 2.0,
-        "end" => dx - advance,
-        _ => dx,
+        "middle" => -advance / 2.0,
+        "end" => -advance,
+        _ => 0.,
     };
     for ch in text.chars() {
         if let Some(g) = font.rasterize(ch, size) {
@@ -1976,8 +2090,12 @@ fn draw_text(
                     if cov == 0 {
                         continue;
                     }
-                    let gx = pen as i32 + g.left + col_i as i32;
-                    let gy = dy as i32 + g.top + row as i32;
+                    // Rasterization already applied the mean scale. Carry the
+                    // remaining transform through to each glyph pixel.
+                    let u = (pen + (g.left + col_i as i32) as f32 + 0.5) / scale;
+                    let v = ((g.top + row as i32) as f32 + 0.5) / scale;
+                    let gx = (dx + m.a * u + m.c * v).floor() as i32;
+                    let gy = (dy + m.b * u + m.d * v).floor() as i32;
                     let cc = Color {
                         a: ((col.a as u16 * cov as u16) / 255) as u8,
                         ..col
@@ -1989,6 +2107,7 @@ fn draw_text(
         } else {
             pen += font.advance(ch, size);
         }
+        pen += gap(ch);
     }
 }
 
