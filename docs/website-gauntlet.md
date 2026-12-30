@@ -177,7 +177,7 @@ Third-party JS execution, nested iframes, layout thrashing, sticky positioning, 
 | # | Website | Status | Load (ms) | First render (ms) | Notes |
 | ---: | --- | --- | ---: | ---: | --- |
 | 101 | [cnn.com](https://cnn.com) | 🟡 Partial |  |  | Scripts responded and Reject All worked. Four streaming cards fit at 1280 px and the wrapper fits at 600 px. [Video playback](https://github.com/lucid-softworks/browser/issues/1650) and [header overlap](https://github.com/lucid-softworks/browser/issues/1651) remain. Live Chromium returned only “Unknown Error”, so timings are unpaired. |
-| 102 | [foxnews.com](https://foxnews.com) | 🟡 Partial |  |  | After navigation, even a script returning a constant failed. [#1043](https://github.com/lucid-softworks/browser/issues/1043) |
+| 102 | [foxnews.com](https://foxnews.com) | 🟡 Partial | 🟠 1185.8 / 966.8 | 🟢 51.6 / 180.0 | Verified the 520 × 293 lead image, headline, article link and Back. [More and Search remain blocked](https://github.com/lucid-softworks/browser/issues/1653). First render led in all eight pairs. Repeat loads trailed in all five. |
 | 103 | [msnbc.com](https://msnbc.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
 | 104 | [nbcnews.com](https://nbcnews.com) | 🟡 Partial |  |  | After navigation, even a script returning a constant failed. [#1043](https://github.com/lucid-softworks/browser/issues/1043) |
 | 105 | [abcnews.go.com](https://abcnews.go.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |

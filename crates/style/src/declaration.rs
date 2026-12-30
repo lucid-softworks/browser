@@ -1005,6 +1005,9 @@ fn parse_track_size_fs(tok: &str, font_size: f32) -> Option<TrackSize> {
         if !min.is_finite() || min < 0. {
             return None;
         }
+        if max.trim().eq_ignore_ascii_case("auto") {
+            return Some(TrackSize::MinAuto(min));
+        }
         if max.trim() == "max-content" {
             return Some(TrackSize::MaxIntrinsic(min));
         }

@@ -5679,6 +5679,22 @@ mod tests {
     }
 
     #[test]
+    fn fixed_grid_minima_grow_to_content_before_auto_stretch() {
+        let grid = "display:grid;grid-template-columns:[photo] minmax(520px,auto) [headline] minmax(355px,auto)";
+        for (width, expected) in [(800, 355.), (899, 379.)] {
+            let rects = grid_item_rects(
+                &format!("{grid};width:{width}px"),
+                &[("", ""), ("", &"word ".repeat(40))],
+            );
+            assert_eq!(rects[0].width, 520.);
+            assert_eq!(rects[1].width, expected);
+        }
+        let rects = grid_item_rects(&format!("{grid};width:899px"), &[("", ""), ("", "")]);
+        assert_eq!(rects[0].width, 532.);
+        assert_eq!(rects[1].width, 367.);
+    }
+
+    #[test]
     fn grid_flexible_auto_repeat_wraps_and_collapses_unused_gutters() {
         let items = [("height:20px", ""); 3];
         for (width, mode, expected) in [
