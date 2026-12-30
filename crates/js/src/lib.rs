@@ -8387,6 +8387,51 @@ mod tests {
     }
 
     #[test]
+    fn only_native_message_delivery_sets_trust() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const channel = new MessageChannel();
+                const NativeMessage = MessageEvent;
+                const sink = new EventTarget();
+                sink.addEventListener("message", e => {
+                    document.body.setAttribute("data-" + e.data, String(e.isTrusted));
+                });
+                sink.dispatchEvent(new MessageEvent("message", { data: "synthetic" }));
+                function record(e) {
+                    document.body.setAttribute("data-" + e.data + "-original",
+                        String(e instanceof NativeMessage && e.isTrusted));
+                    setTimeout(() => sink.dispatchEvent(e), 0);
+                }
+                channel.port1.onmessage = record;
+                window.onmessage = record;
+                window.MessageEvent = function() { throw Error("page constructor"); };
+                channel.port1.dispatchEvent = () => { throw Error("page dispatch"); };
+                channel.port2.postMessage("port-copy");
+                window.postMessage("window-copy", "*");
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+        for name in ["data-port-copy-original", "data-window-copy-original"] {
+            assert_eq!(
+                attr_of(&doc, body, name).as_deref(),
+                Some("true"),
+                "{out:?}"
+            );
+        }
+        for name in ["data-synthetic", "data-port-copy", "data-window-copy"] {
+            assert_eq!(
+                attr_of(&doc, body, name).as_deref(),
+                Some("false"),
+                "{out:?}"
+            );
+        }
+    }
+
+    #[test]
     fn message_channel_entangled_ports_deliver_both_ways() {
         // A MessageChannel's two ports are entangled: postMessage on one delivers a `message` event
         // on the other (after the event-loop turn), in both directions. Assigning onmessage starts

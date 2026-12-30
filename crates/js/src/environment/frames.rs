@@ -158,10 +158,8 @@ pub(crate) fn deliver_to_parent(ctx: &mut Ctx, id: Value, value: Value, origin: 
         0,
         Rc::new(|ctx, _, args| {
             let ports = ctx.make_array(vec![]);
-            let ev = event(
+            let init = object(
                 ctx,
-                "MessageEvent",
-                "message",
                 &[
                     ("data", args[0].clone()),
                     ("origin", args[2].clone()),
@@ -170,10 +168,11 @@ pub(crate) fn deliver_to_parent(ctx: &mut Ctx, id: Value, value: Value, origin: 
                     ("ports", ports),
                 ],
             )?;
-            call(ctx, "dispatchEvent", &[ev])
+            events::dispatch::message(ctx, &ctx.global_this(), &init)
         }),
     );
-    schedule(ctx, dispatch, &[Undefined, data, src, origin])
+    let task = bind(ctx, dispatch, &[Undefined, data, src, origin])?;
+    timers::queue_message(ctx, task)
 }
 
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {

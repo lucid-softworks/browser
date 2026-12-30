@@ -220,14 +220,10 @@ fn post(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     let f = ctx.new_native_fn(
         "",
         0,
-        Rc::new(|ctx, init, _| {
-            let ctor = global(ctx, "MessageEvent")?;
-            let ev = ctx.construct_value(ctor, &[Value::str("message"), init])?;
-            call(ctx, "__dispatchEventObject", &[ctx.global_this(), ev])
-        }),
+        Rc::new(|ctx, init, _| events::dispatch::message(ctx, &ctx.global_this(), &init)),
     );
     let task = bind(ctx, f, &[init])?;
-    call(ctx, "setTimeout", &[task, Num(0.)])?;
+    timers::queue_message(ctx, task)?;
     Ok(Undefined)
 }
 fn set_cookie(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {

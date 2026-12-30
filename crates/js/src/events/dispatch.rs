@@ -319,6 +319,13 @@ pub(crate) fn viewport_scroll(ctx: &mut Ctx) -> Js {
     dispatch_with_trust(ctx, &document, &event, true)
 }
 
+/// Construct the event with the realm's intrinsic prototype. A page's
+/// MessageEvent constructor must never supply an event for trusted delivery.
+pub(crate) fn message(ctx: &mut Ctx, target: &Value, init: &Value) -> Js {
+    let event = construct(ctx, "MessageEvent", "message", init)?;
+    dispatch_with_trust(ctx, target, &event, true)
+}
+
 pub(crate) fn command(ctx: &mut Ctx, target: &Value, init: &Value) -> Js {
     let event = construct(ctx, "CommandEvent", "command", init)?;
     dispatch_with_trust(ctx, target, &event, true)

@@ -119,20 +119,7 @@ pub(super) fn install(ctx: &mut Ctx, id: u32, endpoint: Endpoint) -> Result<(), 
             ] {
                 ctx.member_set(&options, key, value)?;
             }
-            let ctor = ctx.member_get(&global, "MessageEvent")?;
-            let event = match ctx.construct_value(ctor, &[Value::str("message"), options.clone()]) {
-                Ok(event) => event,
-                Err(_) if worker => {
-                    ctx.member_set(&options, "type", Value::str("message"))?;
-                    options
-                }
-                Err(err) => return Err(err),
-            };
-            let dispatch = ctx.member_get(&global, "dispatchEvent")?;
-            let result = ctx.invoke(dispatch, global, &[event]);
-            if !worker {
-                result?;
-            }
+            events::dispatch::message(ctx, &global, &options)?;
             Ok(Value::Undefined)
         }),
     );
