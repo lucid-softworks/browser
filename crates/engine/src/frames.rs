@@ -409,6 +409,19 @@ mod tests {
         assert!(e.frame_renderers.is_empty());
     }
     #[test]
+    fn written_blank_frame_paints_on_close_and_discards_superseded_writes() {
+        let mut e = page(
+            r#"<body style="margin:0"><iframe id=f style="width:80px;height:60px;border:0"></iframe>"#,
+        );
+        e.console_eval(r#"var d=f.contentDocument; d.open(); d.write('<style>body{background:lime}</style>'); d.writeln('<body>'); d.close()"#);
+        assert_eq!(pixel(e.render(), 30, 30), [0, 255, 0]);
+        e.console_eval(r#"d.open(); d.write('<body style="background:red">'); d.open(); d.write('<body style="background:blue">'); d.close()"#);
+        assert_eq!(pixel(e.render(), 30, 30), [0, 0, 255]);
+        e.console_eval(r#"d.open(); d.write('<body style="background:red">'); f.srcdoc='<body style="background:lime">'; d.close()"#);
+        assert_eq!(pixel(e.render(), 30, 30), [0, 255, 0]);
+    }
+
+    #[test]
     fn iframe_resizes_navigates_and_renders_nested_documents() {
         let inner = "<body style='margin:0;background:lime'></body>";
         let child = format!("<body style='margin:0;background:red'><iframe style='width:30px;height:20px;border:0' srcdoc=\"{}\"></iframe></body>", escape(inner));
