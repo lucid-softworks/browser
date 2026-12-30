@@ -436,6 +436,11 @@ pub(crate) struct LinkedCss {
 }
 
 impl LinkedCss {
+    pub(crate) fn seed_link(&mut self, node: dom::NodeId, url: String, mime: &str, text: &str) {
+        self.links
+            .insert(node, (url, css_mime(mime).then(|| Rc::from(text))));
+    }
+
     /// Index possible references once per parsed sheet set. Overcounting is
     /// safe: selectors, generated content and typed attr() must all invalidate.
     pub(crate) fn references_attribute(&self, name: &str) -> bool {
@@ -721,13 +726,12 @@ fn fetch_link_response(
     let (body, ctype) = fetcher(href)?;
     // A linked stylesheet whose response declares a non-`text/css` type isn't a CSS resource and
     // must not be applied (HTML "obtain a CSS style sheet" / CORB). An absent type stays lenient.
-    let essence = ctype
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    Some((essence.is_empty() || essence == "text/css").then_some(body))
+    Some(css_mime(&ctype).then_some(body))
+}
+
+fn css_mime(ctype: &str) -> bool {
+    let essence = ctype.split(';').next().unwrap_or("").trim();
+    essence.is_empty() || essence.eq_ignore_ascii_case("text/css")
 }
 
 /// Minimal percent-decoding for `data:` URL bodies (`%XX` → byte; other chars pass through).

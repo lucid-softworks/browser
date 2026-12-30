@@ -1002,6 +1002,11 @@ impl Engine {
                                 dom::NodeData::Element(el) if matches!(el.tag.as_str(), "script" | "iframe" | "frame" | "object" | "embed")
                                     || el.attrs.keys().any(|name| name.starts_with("on")))
                         });
+                        let pending_scripts = if previewed && !static_page {
+                            start_classic_downloads(scope, &final_doc, &base)
+                        } else {
+                            None
+                        };
                         let initial_rects = if previewed {
                             navigation_css.refresh(
                                 &final_doc,
@@ -1064,7 +1069,11 @@ impl Engine {
                                         }
                                     }
                                 }
-                                self.layout_snapshot()
+                                let mut snapshot = self.layout_snapshot();
+                                if let Some(layout) = &mut snapshot {
+                                    navigation_css.seed_links(layout);
+                                }
+                                snapshot
                             }
                         } else {
                             navigation_css.recycle(&mut early_styles);
@@ -1108,6 +1117,7 @@ impl Engine {
                             &base,
                             initial_rects,
                             preview.map(|paint| || paint(self.render_owned())),
+                            pending_scripts,
                         )
                     });
                     console.extend(image_log);
@@ -2170,6 +2180,7 @@ impl Engine {
             _ => Vec::new(),
         };
         Some(js::LayoutSnapshot {
+            linked_styles: Vec::new(),
             inline_fragments: geometry.fragments,
             image_requests,
             rects: list,
