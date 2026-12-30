@@ -420,7 +420,16 @@ pub(crate) fn cell_min_content_width(
             if matches!(child.content, BoxContent::Block) {
                 max_word = max_word.max(crate::intrinsic::definite_min_border_width(child, styles));
             }
-            if matches!(child.content, BoxContent::Block) && explicit_width(child, styles).is_some()
+            // An atomic inline with a specified width cannot wrap below it,
+            // even when nested in an anonymous caption wrapper.
+            if explicit_width(child, styles).is_some()
+                && (matches!(child.content, BoxContent::Block)
+                    || matches!(
+                        display_of(child, styles),
+                        style::Display::InlineBlock
+                            | style::Display::InlineFlex
+                            | style::Display::InlineGrid
+                    ))
             {
                 max_word = max_word.max(intrinsic_width(child, styles, measurer));
             } else if !child.children.is_empty() {
@@ -432,21 +441,6 @@ pub(crate) fn cell_min_content_width(
     let p = boxx.dimensions.padding;
     let b = boxx.dimensions.border;
     max_word + p.left + p.right + b.left + b.right
-}
-
-/// Maximum intrinsic width contributed anywhere in a caption subtree. Caption contents commonly
-/// sit inside an anonymous inline wrapper, so looking only at the caption's direct intrinsic width
-/// can miss an explicit-width inline-block descendant.
-fn caption_subtree_width(
-    boxx: &LayoutBox,
-    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
-    measurer: &dyn TextMeasurer,
-) -> f32 {
-    boxx.children
-        .iter()
-        .fold(intrinsic_width(boxx, styles, measurer), |width, child| {
-            width.max(caption_subtree_width(child, styles, measurer))
-        })
 }
 
 fn position_cells(row_cells: Vec<TableRow>) -> (Vec<TableCell>, usize) {
@@ -653,7 +647,10 @@ pub(crate) fn layout_table(
     // padding and borders before storing the enlarged content width.
     let caption_min = captions
         .iter()
-        .map(|caption| caption_subtree_width(caption, styles, measurer))
+        .map(|caption| {
+            cell_min_content_width(caption, styles, measurer)
+                .max(crate::intrinsic::definite_min_border_width(caption, styles))
+        })
         .fold(0.0f32, f32::max);
     if caption_min > 0.0 {
         let padding = boxx.dimensions.padding;

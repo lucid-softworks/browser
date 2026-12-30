@@ -53,6 +53,7 @@ impl Engine {
             return false;
         };
         let (changed, snapshot, console) = session.traverse_history_entry(url, delta);
+        self.apply_pending_scroll();
         self.adopt_session_result(snapshot, console);
         if !changed {
             return false;
