@@ -2654,6 +2654,46 @@ mod tests {
     }
 
     #[test]
+    fn zero_basis_sidebar_reserves_its_content_up_to_the_specified_width() {
+        for (width, extra, expected) in [
+            (250, "", 250.),
+            (300, "", 252.),
+            (250, "min-width:0", 0.),
+            (250, "overflow:auto", 0.),
+        ] {
+            let mut doc = dom::Document::new();
+            let row = doc.append_element(doc.root(), "div");
+            let main = doc.append_element(row, "main");
+            let nav = doc.append_element(row, "nav");
+            let panel = doc.append_element(nav, "div");
+            set_attr(
+                &mut doc,
+                row,
+                "style",
+                "display:flex;flex-direction:row-reverse",
+            );
+            set_attr(&mut doc, main, "style", "flex:1 1 0;min-width:0");
+            set_attr(
+                &mut doc,
+                nav,
+                "style",
+                &format!("flex-basis:0;width:{width}px;{extra}"),
+            );
+            set_attr(
+                &mut doc,
+                panel,
+                "style",
+                "width:225px;border:1px solid;margin-right:25px",
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 1100., 800., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, nav).width, expected);
+            assert_eq!(rect_of(&tree, main).x, expected);
+            assert_eq!(rect_of(&tree, main).width, 1100. - expected);
+        }
+    }
+
+    #[test]
     fn flex_intrinsic_text_width_includes_every_fractional_advance() {
         let mut doc = dom::Document::new();
         let row = doc.append_element(doc.root(), "div");
