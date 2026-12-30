@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 60 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 940 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 61 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 939 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -566,7 +566,7 @@ Strict CSP/CORS, OAuth2/SAML redirects, massive client-side routing, virtualized
 | 461 | [console.aws.amazon.com](https://console.aws.amazon.com) | 🟡 Partial |  |  | Links 0 / 8. |
 | 462 | [portal.azure.com](https://portal.azure.com) | 🟡 Partial |  |  | Links 5 / 0. |
 | 463 | [console.cloud.google.com](https://console.cloud.google.com) | 🟡 Partial |  |  | Links 4 / 4. |
-| 464 | [cloudflare.com](https://cloudflare.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 464 | [cloudflare.com](https://cloudflare.com) | ✅ 100% passing | 🟠 3,343.4 / 662.5 | 🟢 212.4 / 384.0 | [d0780932](https://github.com/lucid-softworks/browser/commit/d07809327232cb0a8d30f26123a55516ba135175) · Verified the desktop header, Reject All, Pricing, all four plan cards, Compute & Storage, Workers pricing and Back. Header links and cookie controls can appear after load. Untitled won [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1695) and 5/5 first renders against Chromium 146. |
 | 465 | [dash.cloudflare.com](https://dash.cloudflare.com) | 🟡 Partial |  |  | The dashboard stalled before sign-in. [#1056](https://github.com/lucid-softworks/browser/issues/1056) |
 | 466 | [digitalocean.com](https://digitalocean.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Browse all products”. |
 | 467 | [linode.com](https://linode.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
