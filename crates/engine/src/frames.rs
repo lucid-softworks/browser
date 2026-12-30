@@ -446,6 +446,42 @@ mod tests {
         );
     }
     #[test]
+    fn lazy_iframe_waits_for_scroll_then_loads_once() {
+        let mut e = page(
+            r#"<body style="margin:0"><div style="height:900px"></div>
+            <iframe loading="LaZy" style="width:80px;height:60px;border:0" srcdoc="<body style='margin:0;background:lime'>"
+                onload="document.body.setAttribute('data-loaded', (document.body.getAttribute('data-loaded') || '') + 'x')"></iframe>"#,
+        );
+        e.render();
+        e.tick();
+        assert_eq!(e.body_attr("data-loaded"), None);
+        e.scroll_by(900.);
+        for _ in 0..4 {
+            e.render();
+            e.tick();
+        }
+        assert_eq!(e.body_attr("data-loaded").as_deref(), Some("x"));
+        assert_eq!(pixel(e.render(), 30, 130), [0, 255, 0]);
+    }
+
+    #[test]
+    fn lazy_iframe_switching_to_eager_loads_the_latest_source_offscreen() {
+        let mut e = page(
+            r#"<body><div style="height:900px"></div>
+            <iframe loading="lazy" srcdoc="old"></iframe>
+            <script>
+            const f = document.querySelector('iframe');
+            f.onload = () => document.body.setAttribute('data-loaded', f.contentDocument.body.textContent);
+            f.srcdoc = '<body>new</body>';
+            f.loading = 'eager';
+            </script>"#,
+        );
+        e.render();
+        e.tick();
+        assert_eq!(e.body_attr("data-loaded").as_deref(), Some("new"));
+    }
+
+    #[test]
     fn iframe_lazy_image_loads_once_after_intersection() {
         let child = r#"<body style="margin:0;background:red">
             <img id="photo" width="10" height="10">

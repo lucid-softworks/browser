@@ -283,8 +283,8 @@ pub(super) fn install_attributes(
                 if name == "type" {
                     environment::input::selection(ctx, &obj)?;
                 }
-                if name == "srcdoc" {
-                    attributes::srcdoc_changed(ctx, &obj, id)?;
+                if matches!(name.as_str(), "srcdoc" | "loading") {
+                    attributes::frame_attribute_changed(ctx, &obj, id)?;
                 }
                 if name == "src" {
                     environment::mse::attach(ctx, &obj, id, &value)?;

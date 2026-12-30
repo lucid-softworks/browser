@@ -4,6 +4,11 @@ use activation::attr;
 mod navigation;
 mod proxy;
 
+pub(super) fn resume(ctx: &mut Ctx, el: &Value) -> Js<()> {
+    let _host = enter_host(ctx);
+    navigation::load_inner(ctx, el, "navigate", false, false)
+}
+
 fn by_tag(ctx: &mut Ctx, doc: &Value, tag: &str) -> Js<Vec<Value>> {
     let list = invoke(ctx, doc, "getElementsByTagName", &[Value::str(tag)])?;
     items(ctx, &list)
@@ -68,6 +73,9 @@ fn operation(ctx: &mut Ctx, _: Value, op: &'static str, args: &[Value]) -> Js {
     let id = arg(args, 0);
     match op {
         "__frameDisconnected" => {
+            if let Some(node) = wrappers::node_id(ctx, id) {
+                observers::cancel_frame(ctx, node)?;
+            }
             let el = call(ctx, "__cachedNode", std::slice::from_ref(id))?;
             if el.as_obj().is_some() {
                 for key in ["__frameLoadedKey", "__cdocWrap", "__cwinReal"] {

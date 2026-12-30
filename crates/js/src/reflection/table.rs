@@ -380,6 +380,11 @@ pub(super) fn attributes(tag: &str) -> &'static [Attr] {
         ],
         "iframe" => &[
             Attr("src", "src", FrameUrl),
+            Attr(
+                "loading",
+                "loading",
+                Keywords(&["lazy", "eager"], Some("eager"), Some("eager")),
+            ),
             Attr("srcdoc", "srcdoc", FrameDoc),
             Attr("name", "name", Text),
             Attr("allowFullscreen", "allowfullscreen", Flag),
