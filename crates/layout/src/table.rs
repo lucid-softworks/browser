@@ -407,6 +407,12 @@ pub(crate) fn cell_min_content_width(
                 max_word = max_word.max(nested_table_floor(child, styles, measurer));
                 continue;
             }
+            if child.style.is_single_line_input
+                && style_of(child, styles).is_some_and(|s| s.width_pct.is_none())
+            {
+                max_word = max_word.max(intrinsic_width(child, styles, measurer));
+                continue;
+            }
             if matches!(child.content, BoxContent::Image(_)) {
                 max_word = max_word.max(image_floor(child, styles));
                 continue;
@@ -487,10 +493,17 @@ fn column_widths(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) -> (Vec<f32>, Vec<f32>) {
-    // A definite cell width (including an HTML width hint) is a minimum in
-    // automatic table layout. Let the table overflow before shrinking below it.
+    // In a fully constrained row the requested widths compete for the
+    // available space. They set preferred widths, while content still sets
+    // the floor. Keep fixed cells reserved alongside auto-sized neighbors.
+    let constrained = cells
+        .iter()
+        .all(|cell| cell.colspan == 1 && explicit_width(&cell.boxx, styles).is_some());
     let minimum = |cell: &LayoutBox| {
         let content = cell_min_content_width(cell, styles, measurer);
+        if constrained {
+            return content.max(crate::intrinsic::definite_min_border_width(cell, styles));
+        }
         let Some(width) = explicit_width(cell, styles) else {
             return content;
         };

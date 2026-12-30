@@ -1062,7 +1062,10 @@ pub(crate) fn build_replaced_or_control(
     if let Some(label) = input_display_text(el, &textarea_default) {
         let text_field = is_caret_field(el);
         let caret = focused == Some(id) && text_field;
-        let single_line = is_input && text_field;
+        // A submit control's value is one label, even when author styles
+        // make its outer box inline-flex. Only editors have a size attribute.
+        let single_line =
+            is_input && (text_field || matches!(input_ty.as_str(), "submit" | "button" | "reset"));
         let mut ps = ps;
         if single_line {
             // The field paints its decoration once for both the text and caret.
@@ -1071,7 +1074,7 @@ pub(crate) fn build_replaced_or_control(
             ps.white_space = style::WhiteSpace::Pre;
             bx.style.clips_overflow = true;
             bx.style.is_single_line_input = true;
-            if input_ty != "number" {
+            if text_field && input_ty != "number" {
                 bx.input_size = Some((control_count(el, "size", 20), input_ty == "search"));
             }
         }
