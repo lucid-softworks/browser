@@ -146,6 +146,9 @@ pub(crate) struct RenderTurns;
 /// Script evaluation and input commands retain a single task boundary.
 pub(crate) struct HostTick;
 
+/// Startup can include several host callbacks before the first live turn.
+struct AwaitingFirstTick;
+
 /// The first live drain shares its operation deadline with all page scripts.
 pub(crate) struct LoadStart(pub(crate) std::time::Instant);
 
@@ -238,7 +241,14 @@ pub(crate) fn drain_event_loop(
     let load = scope.op_state().take::<LoadStart>();
     // Interactive hosts have their own frame clock. Leave all queued tasks
     // and network completions pending until the first live rendering turn.
-    let defer_tasks = load.is_some() && crate::HostContext::current().startup_tasks_deferred();
+    // Stylesheet and observer delivery can re-enter the drain after the load
+    // snapshot. They still belong to startup, even though LoadStart was taken.
+    if tick {
+        scope.op_state().take::<AwaitingFirstTick>();
+    } else if load.is_some() && crate::HostContext::current().startup_tasks_deferred() {
+        scope.op_state().put(AwaitingFirstTick);
+    }
+    let defer_tasks = scope.op_state().has::<AwaitingFirstTick>();
     let start = load
         .as_ref()
         .map_or_else(std::time::Instant::now, |load| load.0);
@@ -389,7 +399,7 @@ pub(crate) fn drain_event_loop(
 
     // Even when a live load yields before its first timer, finish promise
     // jobs queued by lifecycle listeners or the last task.
-    if load.is_some() {
+    if load.is_some() || defer_tasks {
         microtask_checkpoint(scope);
     }
 
