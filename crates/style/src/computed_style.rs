@@ -745,6 +745,7 @@ impl ComputedStyle {
             .to_string(),
 
             // --- sizing ---
+            "box-sizing" => if self.box_sizing == BoxSizing::BorderBox { "border-box".into() } else { "content-box".into() },
             "width" => size_value(self.width, self.width_pct, self.width_pct_offset),
             "height" => size_value(self.height, self.height_pct, self.height_pct_offset),
             "min-width" => self.min_width.map(size_constraint_str).unwrap_or_else(|| "auto".to_string()),

@@ -14227,12 +14227,17 @@ mod tests {
 
     #[test]
     fn desktop_preview_uses_linked_css_and_refreshes_after_script_changes() {
-        check_linked_preview(0);
+        check_linked_preview(0, 0);
     }
 
     #[test]
     fn large_document_paints_a_styled_prefix_on_a_cold_cache() {
-        check_linked_preview(600 * 1024);
+        check_linked_preview(0, 600 * 1024);
+    }
+
+    #[test]
+    fn large_head_paints_styled_body_before_inline_script() {
+        check_linked_preview(600 * 1024, 0);
     }
 
     #[test]
@@ -14304,7 +14309,7 @@ mod tests {
         assert!(engine.visible_text().contains("Tail"));
     }
 
-    fn check_linked_preview(padding: usize) {
+    fn check_linked_preview(head: usize, padding: usize) {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -14330,7 +14335,11 @@ mod tests {
                     )
                 };
                 let tail = if mime == "text/html" { padding } else { 0 };
-                let body = format!("{body}{}", " ".repeat(tail));
+                let body = if mime == "text/html" && head > 0 {
+                    body.replace("<div>", &format!("<!--{}--><div>", " ".repeat(head)))
+                } else {
+                    format!("{body}{}", " ".repeat(tail))
+                };
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
             }
         });

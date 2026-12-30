@@ -605,6 +605,10 @@ impl Engine {
         let dw = (self.vp_w as f32 * self.scale).round().max(1.) as u32;
         let dh = (self.vp_h as f32 * self.scale).round().max(1.) as u32;
         self.ensure_layout(dw, dh, 0.);
+        self.paint_prepared_preview(paint)
+    }
+
+    fn paint_prepared_preview(&mut self, paint: &mut dyn FnMut(Framebuffer)) -> bool {
         if !self.has_layout_content() {
             return false;
         }
@@ -853,7 +857,7 @@ impl Engine {
                     .is_some_and(|t| t.trim() == "text/plain");
                 // Reuse in-flight styles even if the response ended before
                 // the worker. Large documents also need the prefix fallback
-                // because they skip the full preview clone.
+                // to avoid a second full layout when the prefix is usable.
                 if (pending_css.is_some() || body_size > FULL_PREVIEW_BYTES)
                     && prefix_styles.is_none()
                     && ct
@@ -904,13 +908,14 @@ impl Engine {
                     meta.final_url.clone()
                 };
 
-                // Bound the extra snapshot for desktop previews. Use the sheets
-                // collected for font discovery so linked CSS is ready before paint.
+                // Large heads can push the entire body past the streaming prefix.
+                // In that case paint the shared DOM snapshot used for script geometry
+                // even for large documents, without parsing a longer prefix.
                 let mut preview = preview.filter(|_| {
                     looks_html
                         && !is_image
                         && !is_xml
-                        && body_size <= FULL_PREVIEW_BYTES
+                        && (body_size <= FULL_PREVIEW_BYTES || prefix_styles.is_none())
                         && (meta.final_url.starts_with("https://")
                             || meta.final_url.starts_with("http://"))
                 });
@@ -1012,6 +1017,13 @@ impl Engine {
                             // per-node bitmaps from the previous document.
                             self.bg_bitmaps.clear();
                             self.canvas_bg = None;
+                            if !painted_prefix && !fallback {
+                                if let Some(paint) = preview.as_deref_mut() {
+                                    if self.paint_prepared_preview(paint) {
+                                        preview = None;
+                                    }
+                                }
+                            }
                             self.layout_snapshot()
                         } else {
                             navigation_css.recycle(&mut early_styles);
