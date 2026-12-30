@@ -69,6 +69,20 @@ pub(crate) fn layout_inline_children(
         &mut spans,
     );
 
+    // A style boundary inside a word is not a line break. Measure the
+    // whole group before placing its first run, but paint each run separately.
+    if spans.wrapping {
+        let mut start = 0;
+        for group in items.chunk_by(joins_inline_word) {
+            let end = start + group.len();
+            if group.len() > 1 {
+                let width = group.iter().map(|item| item.metrics(measurer).0).sum();
+                spans.wrap_groups.insert(start, (width, end));
+            }
+            start = end;
+        }
+    }
+
     // Floats constrain line boxes, not the block or percentage sizing of its children.
     let floats = floats.filter(|_| !vertical);
     let band = |y: f32| {
@@ -137,6 +151,7 @@ pub(crate) fn layout_inline_children(
             s.font_family.as_deref(),
         )
     };
+    let mut group_end = 0;
     let mut last_break = (0, 0., 0., 0.);
     for (index, (item, first_piece)) in items
         .into_iter()
@@ -225,7 +240,11 @@ pub(crate) fn layout_inline_children(
         // break after the space run, even across inline element boundaries.
         // The separating space belongs to the wrapping parent. Test the full
         // span at this boundary, then place each descendant with its own style.
-        let group = spans.nowrap_widths.get(&index);
+        let group = spans.wrap_groups.get(&index);
+        let continuation = index < group_end;
+        if let Some(&(_, end)) = group {
+            group_end = end;
+        }
         let can_wrap = group.is_some()
             || match &item {
                 // The enclosing line determines whether an atomic box can start a new line.
@@ -261,6 +280,7 @@ pub(crate) fn layout_inline_children(
                 ),
                 _ => true,
             };
+        let can_wrap = can_wrap && !continuation;
         if lines.len() + 1 == limit && can_wrap && cursor_x + ellipsis_width <= line_avail {
             last_break = (cur.len(), cursor_x, line_h, max_fs);
         }
@@ -275,7 +295,7 @@ pub(crate) fn layout_inline_children(
                 });
         // Max-content sizing and line filling add fractional edges in different
         // orders. Allow for floating-point roundoff at an exact fit.
-        let overflow = cursor_x + space_w + group.copied().unwrap_or(w) - line_avail;
+        let overflow = cursor_x + space_w + group.map_or(w, |&(width, _)| width) - line_avail;
         if can_wrap && !cur.is_empty() && (move_word || overflow > f32::EPSILON * line_avail) {
             lines.push(PlacedLine {
                 top: line_top,
@@ -961,8 +981,46 @@ pub(crate) enum TextAlignLocal {
 #[derive(Default)]
 struct InlineSpans {
     decorations: HashMap<dom::NodeId, (Edges, Edges)>,
-    nowrap_widths: HashMap<usize, f32>,
+    wrap_groups: HashMap<usize, (f32, usize)>,
     wrapping: bool,
+}
+
+fn joins_inline_word(left: &InlineItem, right: &InlineItem) -> bool {
+    let (
+        InlineItem::Word {
+            text: a,
+            style: l,
+            node: first,
+            ends_space: false,
+            leading: 0.,
+            trailing: 0.,
+            ..
+        },
+        InlineItem::Word {
+            text: b,
+            style: r,
+            node: second,
+            leads_space: false,
+            leading: 0.,
+            trailing: 0.,
+            ..
+        },
+    ) = (left, right)
+    else {
+        return false;
+    };
+    if first == second
+        || [l, r]
+            .iter()
+            .any(|s| s.white_space != style::WhiteSpace::Normal || s.emergency_wrap)
+    {
+        return false;
+    }
+    let mut chars = a.chars().rev();
+    let (Some(prev), Some(next)) = (chars.next(), b.chars().next()) else {
+        return false;
+    };
+    !crate::linebreak::can_break_between(chars.next(), prev, next, r.word_break)
 }
 
 fn nowrap_width(items: &[InlineItem], measurer: &dyn TextMeasurer) -> Option<f32> {
@@ -1260,7 +1318,7 @@ fn collect_inline_items(
                 }
                 if parent_wraps && child.style.white_space == style::WhiteSpace::Nowrap {
                     if let Some(width) = nowrap_width(&out[start..], measurer) {
-                        spans.nowrap_widths.insert(start, width);
+                        spans.wrap_groups.insert(start, (width, out.len()));
                     }
                 }
             }
