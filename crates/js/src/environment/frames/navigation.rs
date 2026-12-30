@@ -19,13 +19,23 @@ pub(super) fn begin_load(ctx: &mut Ctx, el: &Value) -> Js<f64> {
 }
 
 pub(super) fn load(ctx: &mut Ctx, el: &Value, nav: &str, sync: bool) -> Js<()> {
+    load_inner(ctx, el, nav, sync, true)
+}
+
+pub(super) fn load_inner(
+    ctx: &mut Ctx,
+    el: &Value,
+    nav: &str,
+    sync: bool,
+    allow_lazy: bool,
+) -> Js<()> {
     if el.as_obj().is_none() {
         return Ok(());
     }
     let id = ctx.member_get(el, "__node")?;
-    if wrappers::node_id(ctx, &id).is_none() {
+    let Some(node) = wrappers::node_id(ctx, &id) else {
         return Ok(());
-    }
+    };
     let srcdoc = attr(ctx, el, "srcdoc")?;
     let mut raw = attr(ctx, el, "src")?;
     if matches!(raw, Null | Undefined) {
@@ -46,8 +56,25 @@ pub(super) fn load(ctx: &mut Ctx, el: &Value, nav: &str, sync: bool) -> Js<()> {
     };
     let prev = ctx.member_get(el, "__frameLoadedKey")?;
     if nav != "reload" && ctx.values_strict_equal(&key, &prev) {
+        observers::cancel_frame(ctx, node)?;
         return Ok(());
     }
+    if allow_lazy
+        && nav == "navigate"
+        && (!matches!(&url, Value::Str(s) if s.as_ref() == "about:blank")
+            || !matches!(srcdoc, Null | Undefined))
+        && matches!(attr(ctx, el, "loading")?, Value::Str(s) if s.eq_ignore_ascii_case("lazy"))
+        && matches!(&host_state(ctx).doc.borrow().get(node).data, dom::NodeData::Element(e) if e.tag == "iframe")
+    {
+        // Keep the initial empty browsing context accessible and let normal
+        // subtree removal discard the pending observation with the frame.
+        if !flag(ctx, el, "__history")? {
+            proxy::content(ctx, el, "contentWindow")?;
+        }
+        begin_load(ctx, el)?;
+        return observers::defer_frame(ctx, el, node);
+    }
+    observers::cancel_frame(ctx, node)?;
     hidden(ctx, el, "__frameLoadedKey", key.clone())?;
     hidden(ctx, el, "__cdocWrap", Undefined)?;
     let generation = begin_load(ctx, el)?;

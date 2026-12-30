@@ -1048,7 +1048,10 @@ fn parse_track_size_fs(tok: &str, font_size: f32) -> Option<TrackSize> {
         if !fr.is_finite() || fr < 0. {
             return None;
         }
-        return Some(if min == 0. {
+        return Some(if fr == 0. {
+            // Unlike bare 0fr, minmax() has an explicit minimum.
+            TrackSize::Px(min)
+        } else if min == 0. {
             TrackSize::Fr(fr)
         } else {
             TrackSize::MinFr(min, fr)

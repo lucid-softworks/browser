@@ -110,7 +110,7 @@ fn free_key(ctx: &mut Ctx, id: NodeId, name: &str) -> String {
     }
     key
 }
-pub(super) fn srcdoc_changed(ctx: &mut Ctx, el: &Value, id: NodeId) -> Js<()> {
+pub(super) fn frame_attribute_changed(ctx: &mut Ctx, el: &Value, id: NodeId) -> Js<()> {
     let frame = matches!(&host_state(ctx).doc.borrow().get(id).data,
         dom::NodeData::Element(e) if e.tag == "iframe");
     if frame && ctx.member_get(el, "isConnected")?.boolean_value(ctx) {
@@ -135,8 +135,8 @@ fn remove(ctx: &mut Ctx, el: &Value, id: NodeId, key: &str) -> Js<()> {
     if let Some(names) = state.attribute_names.borrow_mut().get_mut(&id) {
         names.remove(key);
     }
-    if key == "srcdoc" {
-        srcdoc_changed(ctx, el, id)?;
+    if matches!(key, "srcdoc" | "loading") {
+        frame_attribute_changed(ctx, el, id)?;
     }
     Ok(())
 }

@@ -12,12 +12,55 @@ mod mutation;
 struct Registry {
     next: Cell<usize>,
     pending: Cell<bool>,
+    lazy_frames: RefCell<BTreeMap<usize, usize>>,
     mutations: RefCell<indexmap::IndexMap<usize, Vec<mutation::Target>>>,
     geometry: RefCell<BTreeMap<usize, geometry::Observation>>,
 }
 fn registry(ctx: &Ctx) -> Rc<Registry> {
     ctx.realm_resource_for_host(&ctx.global_this()).unwrap()
 }
+// Use the same layout observations as page scripts, with a fresh observer
+// ID per navigation so a previous intersection cannot suppress delivery.
+pub(super) fn defer_frame(ctx: &mut Ctx, el: &Value, node: NodeId) -> Js<()> {
+    let reg = registry(ctx);
+    if reg.lazy_frames.borrow().contains_key(&node.0) {
+        return Ok(());
+    }
+    let id = reg.next.get() + 1;
+    reg.next.set(id);
+    let obj = ctx.new_object_with_proto(&Null);
+    let callback = ctx.new_native_fn(
+        "resumeFrame",
+        1,
+        Rc::new(move |ctx, _, args| {
+            for entry in items(ctx, arg(args, 0))? {
+                if flag(ctx, &entry, "isIntersecting")? {
+                    let el = ctx.member_get(&entry, "target")?;
+                    if cancel_frame(ctx, node)? && flag(ctx, &el, "isConnected")? {
+                        frames::resume(ctx, &el)?;
+                    }
+                }
+            }
+            Ok(Undefined)
+        }),
+    );
+    ctx.member_set(&obj, "callback", callback)?;
+    geometry::init(ctx, &obj, &Undefined)?;
+    geometry::operation(ctx, obj, id, true, "observe", std::slice::from_ref(el))?;
+    reg.lazy_frames.borrow_mut().insert(node.0, id);
+    Ok(())
+}
+
+pub(super) fn cancel_frame(ctx: &mut Ctx, node: NodeId) -> Js<bool> {
+    let reg = registry(ctx);
+    let Some(id) = reg.lazy_frames.borrow_mut().remove(&node.0) else {
+        return Ok(false);
+    };
+    reg.geometry.borrow_mut().remove(&id);
+    retain(ctx, id, Undefined)?;
+    Ok(true)
+}
+
 fn retain(ctx: &mut Ctx, id: usize, obj: Value) -> Js<()> {
     let all = root(ctx, "observers.active");
     if matches!(obj, Undefined) {

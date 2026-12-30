@@ -440,7 +440,10 @@ fn set(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, class: &str, v: 
         );
     }
     style_query::set_dom_attribute(&state, id, attr.into(), value);
-    if matches!(kind, FrameUrl | FrameDoc) {
+    if matches!(kind, FrameUrl | FrameDoc)
+        || (attr == "loading"
+            && matches!(&state.doc.borrow().get(id).data,dom::NodeData::Element(e) if e.tag=="iframe"))
+    {
         let global = ctx.global_this();
         let load = host_get(ctx, "__loadFrameEl");
         if load.is_callable() {

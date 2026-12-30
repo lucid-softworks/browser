@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 60 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 940 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 61 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 939 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -164,7 +164,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 95 | [csswg.org](https://csswg.org) | ✅ 100% passing | 🟢 151.4 / 156.6 | 🟢 143.8 / 164.0 | [6b6387f9](https://github.com/lucid-softworks/browser/commit/6b6387f9e501ff1907622a953f82a1e33f5637f4) · Verified the wiki redirect, About, Back, 600 px menu, dark mode and “grid” search through to CSS3 Grid Layout. Both browsers returned 53 results. Untitled won 4/5 repeat loads and 5/5 first renders. |
 | 96 | [tc39.es/ecma262/](https://tc39.es/ecma262/) | ✅ 100% passing | 🟠 13125.1 / 3805.0 | 🟢 36.5 / 244.0 | [db169712](https://github.com/lucid-softworks/browser/commit/db1697123804d112153db64b52d528dd6e171421) · Verified [startup scripts](https://github.com/lucid-softworks/browser/issues/1042), 34,666 links, 50 “Array” results, ArrayCreate, Back, dark mode and the 600 px menu. The sidebar paints first. [Full loads and interactions are slow](https://github.com/lucid-softworks/browser/issues/1640). |
 | 97 | [webassembly.github.io/spec/core/](https://webassembly.github.io/spec/core/) | ✅ 100% passing | 🟠 184.3 / 56.7 | 🟢 5.3 / 76.0 | [fca5fd23](https://github.com/lucid-softworks/browser/commit/fca5fd239189e8792489655c5d618cd1e33faf5e) · Verified Introduction, Back, 600 px layout, fixed sidebar and 116 “memory” results through to the Memories section and its formulas. [Repeat loads with MathJax trail Chromium](https://github.com/lucid-softworks/browser/issues/1642). |
-| 98 | [unicode.org](https://unicode.org) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “5 Myths of i18n”. Chromium navigated. |
+| 98 | [unicode.org](https://unicode.org) | ✅ 100% passing | 🟢 122.9 / 326.7 | 🟢 45.8 / 92.0 | [8e0aa0dc](https://github.com/lucid-softworks/browser/commit/8e0aa0dc7bb3bb23e23dafd6bae83fb30391038f) · Verified “5 Myths of i18n”, Back, the 600 px menu and About submenu, and the video embed request on scroll. Timed the [HTTPS homepage](https://home.unicode.org/) directly because Untitled follows the HTTP refresh target and Chromium upgrades it. |
 | 99 | [iana.org](https://iana.org) | 🟡 Partial |  |  | Both reached the same URL via “Learn more.”. Back restored the original URL in Browser. |
 | 100 | [en.wikipedia.org/wiki/Barack_Obama](https://en.wikipedia.org/wiki/Barack_Obama) | 🟡 Partial |  |  | **MINI-BOSS** Massive DOM, citations, infoboxes, tables, and complex CSS. **Sweep** · JavaScript stopped even on a minimal retry. [#704](https://github.com/lucid-softworks/browser/issues/704) |
 
