@@ -353,6 +353,20 @@ pub(crate) fn layout_grid(
         } else {
             crate::table::cell_min_content_width(child, styles, measurer)
         };
+        // A definite minimum can exceed the intrinsic width of the icon
+        // inside a control. Reserve its border box before sharing free space.
+        let floor = match style_of(child, styles).and_then(|s| s.min_width) {
+            Some(style::SizeConstraint::Px(_)) => {
+                let d = &child.dimensions;
+                clamp_width(child, 0., 0., styles)
+                    + d.padding.left
+                    + d.padding.right
+                    + d.border.left
+                    + d.border.right
+            }
+            _ => 0.,
+        };
+        let min = min.max(floor);
         minima[p.col] = minima[p.col].max(min + edges);
         if matches!(track, MaxContent | MaxIntrinsic(_) | MaxContentCapped(_))
             || track == Auto && !stretch
@@ -362,7 +376,7 @@ pub(crate) fn layout_grid(
             } else {
                 intrinsic_width(child, styles, measurer)
             };
-            maxima[p.col] = maxima[p.col].max(max + edges);
+            maxima[p.col] = maxima[p.col].max(max.max(floor) + edges);
         }
     }
     for (i, track) in col_tracks.iter_mut().enumerate() {
@@ -968,8 +982,21 @@ pub(crate) fn resolve_row_heights(
             };
             // Resolve absolute constraints before distributing the row across
             // fragments. A percentage has no definite row basis here.
-            let h = clamp_height(child, est.max(measured), 0., styles) + v_edges;
             let span = span.min(num - r);
+            // A zero flex factor receives no share of the content height.
+            // Its automatic track minimum still includes the item's minimum
+            // contribution and edges. Scrollable overflow removes the
+            // content-based automatic minimum used by ordinary grid items.
+            let contribution = if span == 1
+                && matches!(tracks[r], style::TrackSize::Fr(0.))
+                && style_of(child, styles).is_some_and(|cs| {
+                    cs.height.is_none() && (cs.min_height.is_some() || cs.overflow_scrollport)
+                }) {
+                0.
+            } else {
+                est.max(measured)
+            };
+            let h = clamp_height(child, contribution, 0., styles) + v_edges;
             if span > 1 {
                 spanning.push((span, r, h));
             } else {
@@ -1027,7 +1054,9 @@ pub(crate) fn resolve_row_heights(
             .iter()
             .enumerate()
             .map(|(i, t)| match t {
-                style::TrackSize::Auto => style::TrackSize::Px(content_rows[i]),
+                style::TrackSize::Auto | style::TrackSize::Fr(0.) => {
+                    style::TrackSize::Px(content_rows[i])
+                }
                 // Percentages use the full content box, before subtracting gaps.
                 style::TrackSize::Pct(p) => style::TrackSize::Px(ch * p / 100.),
                 other => measured_track(*other, content_rows[i], content_rows[i]),

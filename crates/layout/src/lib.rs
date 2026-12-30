@@ -6176,6 +6176,64 @@ mod tests {
     }
 
     #[test]
+    fn auto_grid_column_reserves_a_controls_minimum_width() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        let _logo = doc.append_element(grid, "div");
+        let button = doc.append_element(grid, "div");
+        let icon = doc.append_element(button, "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;grid-template-columns:1fr auto",
+        );
+        set_attr(&mut doc, icon, "style", "width:22px;height:22px");
+        for (sizing, expected) in [("border-box", 44.), ("content-box", 52.)] {
+            set_attr(
+                &mut doc,
+                button,
+                "style",
+                &format!("display:flex;min-width:44px;padding:4px;box-sizing:{sizing}"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 600., 800., &Stub, &HashMap::new(), None);
+            let rect = rect_of(&tree, button);
+            assert_eq!(rect.width, expected);
+            assert_eq!(rect.x + rect.width, 600.);
+        }
+    }
+
+    #[test]
+    fn zero_fraction_grid_rows_keep_only_the_minimum_contribution() {
+        let mut doc = dom::Document::new();
+        doc.quirks_mode = false;
+        let grid = doc.append_element(doc.root(), "div");
+        let panel = doc.append_element(grid, "div");
+        let content = doc.append_element(panel, "div");
+        set_attr(&mut doc, content, "style", "height:120px");
+        for (track, rule, expected) in [
+            ("0fr", "overflow:hidden", 0.),
+            ("0fr", "min-height:0;padding-top:4px", 4.),
+            ("0fr", "min-height:16px;overflow:auto", 16.),
+            ("0fr", "overflow:visible", 120.),
+            ("minmax(0px,0fr)", "overflow:visible", 0.),
+            ("1fr", "min-height:0;overflow:hidden", 120.),
+        ] {
+            set_attr(
+                &mut doc,
+                grid,
+                "style",
+                &format!("display:grid;grid-template-rows:{track}"),
+            );
+            set_attr(&mut doc, panel, "style", rule);
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 600., 800., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, grid).height, expected, "{track} {rule}");
+        }
+    }
+
+    #[test]
     fn auto_grid_row_honours_the_items_line_height() {
         // An auto row takes the greater of the single-line intrinsic estimate and the item's
         // laid-out height. The estimate came from the font metric alone, so a `line-height` shorter
