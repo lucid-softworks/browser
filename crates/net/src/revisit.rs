@@ -68,11 +68,25 @@ pub(super) fn clear() {
 }
 
 pub(super) fn lookup(path: &Path, url: &str) -> Option<(ResponseMeta, Arc<[u8]>)> {
+    lookup_for_request(path, url, None)
+}
+
+pub(super) fn lookup_for_request(
+    path: &Path,
+    url: &str,
+    navigation_cookie: Option<&str>,
+) -> Option<(ResponseMeta, Arc<[u8]>)> {
     let entries = ENTRIES.lock().ok()?;
     let entry = entries
         .iter()
         .rev()
         .find(|e| e.path == path && e.url == url && e.expires > Instant::now())?;
+    // Cookie-bound documents are never exposed to subresources, cached_body
+    // or a navigation with different credentials.
+    if let Some(cookie) = &entry.navigation_cookie {
+        return (Some(cookie.as_str()) == navigation_cookie)
+            .then(|| (entry.meta.clone(), entry.bytes.clone()));
+    }
     let hit = (entry.meta.clone(), entry.bytes.clone());
     drop(entries);
     // Only the empty Cookie variant is stored. A script cookie also
@@ -104,7 +118,19 @@ pub(super) fn lookup(path: &Path, url: &str) -> Option<(ResponseMeta, Arc<[u8]>)
     Some(hit)
 }
 
-pub(super) fn store(path: &Path, url: &str, expires: Instant, meta: &ResponseMeta, bytes: Vec<u8>) {
+pub(super) fn store(
+    path: &Path,
+    url: &str,
+    expires: Instant,
+    meta: &ResponseMeta,
+    bytes: Vec<u8>,
+    navigation_cookie: Option<String>,
+) {
+    let mut meta = meta.clone();
+    // Set-Cookie was applied once by the network request. Never retain
+    // or replay it when navigating back to a fresh representation.
+    meta.headers
+        .retain(|(key, _)| !key.eq_ignore_ascii_case("set-cookie"));
     if let Ok(mut entries) = ENTRIES.lock() {
         let now = Instant::now();
         entries.retain(|e| e.expires > now && (e.path != path || e.url != url));
@@ -115,9 +141,9 @@ pub(super) fn store(path: &Path, url: &str, expires: Instant, meta: &ResponseMet
             path: path.to_owned(),
             url: url.to_owned(),
             expires,
-            meta: meta.clone(),
+            meta,
             bytes: bytes.into(),
-            navigation_cookie: None,
+            navigation_cookie,
         });
     }
 }
@@ -382,6 +408,29 @@ fn explicit_lifetime(resp: &ureq::Response, anonymous_variant: bool) -> Option<u
 // Without an explicit policy only reuse files unchanged for at least a day
 // or a permanent canonical redirect. Never retain an entry for over a minute.
 pub(super) fn expiry(resp: &ureq::Response) -> Option<Instant> {
+    response_expiry(resp, false)
+}
+
+// A direct HTML navigation can refresh cookies while explicitly allowing
+// reuse. Require public max-age and all the ordinary freshness checks.
+pub(super) fn public_document_expiry(resp: &ureq::Response) -> Option<Instant> {
+    if resp.status() != 200
+        || !resp
+            .header("Content-Type")?
+            .split(';')
+            .next()?
+            .trim()
+            .eq_ignore_ascii_case("text/html")
+    {
+        return None;
+    }
+    if !resp.has("Cache-Control") {
+        return None;
+    }
+    response_expiry(resp, true)
+}
+
+fn response_expiry(resp: &ureq::Response, public_document: bool) -> Option<Instant> {
     // Only extend eligibility for direct, explicitly cacheable
     // responses. A valid max-age takes precedence over Expires.
     let anonymous_variant = resp.status() == 200
@@ -399,15 +448,15 @@ pub(super) fn expiry(resp: &ureq::Response) -> Option<Instant> {
                 || mime.starts_with("image/")
                 || mime.starts_with("font/")
         });
-    if [
-        "Set-Cookie",
-        "Pragma",
-        "Content-Range",
-        "Clear-Site-Data",
-        "WWW-Authenticate",
-    ]
-    .iter()
-    .any(|h| resp.has(h))
+    if (!public_document && resp.has("Set-Cookie"))
+        || [
+            "Pragma",
+            "Content-Range",
+            "Clear-Site-Data",
+            "WWW-Authenticate",
+        ]
+        .iter()
+        .any(|h| resp.has(h))
         || (!resp.has("Cache-Control") && resp.has("Expires"))
         || resp.all("Vary").iter().flat_map(|v| v.split(',')).any(|v| {
             !(v.trim().eq_ignore_ascii_case("accept-encoding")
@@ -424,7 +473,9 @@ pub(super) fn expiry(resp: &ureq::Response) -> Option<Instant> {
         .saturating_sub(date)
         .max(resp.header("Age").unwrap_or("0").parse().ok()?);
     let ttl = match resp.status() {
-        200 if resp.has("Cache-Control") => explicit_lifetime(resp, anonymous_variant)?,
+        200 if resp.has("Cache-Control") => {
+            explicit_lifetime(resp, anonymous_variant && !public_document)?
+        }
         // An explicit max-age also governs anonymous permanent moves.
         // Vary, cookies and the destination's own freshness are checked separately.
         301 | 308 if resp.has("Cache-Control") => explicit_lifetime(resp, true)?,
@@ -799,6 +850,61 @@ mod tests {
     }
 
     #[test]
+    fn public_html_refresh_is_isolated_to_the_same_navigation_cookie() {
+        let response = |policy: &str, extra: &str| -> ureq::Response {
+            format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nSet-Cookie: region=uk\r\nCache-Control: {policy}\r\n{extra}\r\n").parse().unwrap()
+        };
+        let public = "max-age=60, public";
+        let resp = response(public, "Vary: Accept-Encoding\r\n");
+        assert!(expiry(&resp).is_none());
+        let expires = public_document_expiry(&resp).unwrap();
+        for policy in [
+            "private, max-age=60",
+            "max-age=60",
+            "public, no-store, max-age=60",
+            "public, max-age=0",
+        ] {
+            assert!(public_document_expiry(&response(policy, "")).is_none());
+        }
+        for extra in [
+            "Age: 61",
+            "Vary: User-Agent",
+            "Clear-Site-Data: *",
+            "Content-Range: bytes 0-1/3",
+        ] {
+            assert!(public_document_expiry(&response(public, &format!("{extra}\r\n"))).is_none());
+        }
+        let path = Path::new("cache-test/cookie-navigation");
+        let url = "https://news.invalid/region";
+        let meta = ResponseMeta {
+            status: 200,
+            status_text: "OK".into(),
+            content_type: "text/html".into(),
+            final_url: url.into(),
+            headers: vec![
+                ("set-cookie".into(), "region=uk".into()),
+                ("referrer-policy".into(), "no-referrer".into()),
+            ],
+            cross_origin_isolated: false,
+            verified_ipfs: false,
+        };
+        store(
+            path,
+            url,
+            expires,
+            &meta,
+            vec![42],
+            Some("region=uk".into()),
+        );
+        for cookie in [None, Some(""), Some("region=us")] {
+            assert!(lookup_for_request(path, url, cookie).is_none());
+        }
+        let (hit, bytes) = lookup_for_request(path, url, Some("region=uk")).unwrap();
+        assert_eq!(hit.headers, meta.headers[1..]);
+        assert_eq!(&*bytes, &[42]);
+    }
+
+    #[test]
     fn replay_keeps_policy_and_redirect_destination_and_checks_expiry() {
         let _guard = crate::tests::COOKIE_TEST_LOCK.lock().unwrap();
         let path = Path::new("cache-test/replay");
@@ -813,7 +919,14 @@ mod tests {
             verified_ipfs: false,
         };
         let now = Instant::now();
-        store(path, url, now + Duration::from_secs(60), &meta, vec![42]);
+        store(
+            path,
+            url,
+            now + Duration::from_secs(60),
+            &meta,
+            vec![42],
+            None,
+        );
         let (hit, bytes) = lookup(path, url).unwrap();
         crate::set_cookie(url, "script=one; Path=/");
         assert!(lookup(path, url).is_some());
@@ -821,13 +934,27 @@ mod tests {
         fresh
             .headers
             .push(("cache-control".into(), "max-age=60".into()));
-        store(path, url, now + Duration::from_secs(60), &fresh, vec![42]);
+        store(
+            path,
+            url,
+            now + Duration::from_secs(60),
+            &fresh,
+            vec![42],
+            None,
+        );
         assert!(lookup(path, url).is_none());
         let mut varied = meta.clone();
         varied
             .headers
             .push(("Vary".into(), "Accept-Encoding, Cookie".into()));
-        store(path, url, now + Duration::from_secs(60), &varied, vec![42]);
+        store(
+            path,
+            url,
+            now + Duration::from_secs(60),
+            &varied,
+            vec![42],
+            None,
+        );
         assert!(lookup(path, url).is_none());
         crate::set_cookie(url, "script=; Path=/; Max-Age=0");
         assert!(lookup(path, url).is_some());
@@ -841,7 +968,7 @@ mod tests {
         assert_eq!(&*bytes, &[42]);
         assert!(lookup(path, "https://other.invalid/archive").is_none());
         assert!(lookup(Path::new("other-profile"), url).is_none());
-        store(path, url, now, &meta, vec![42]);
+        store(path, url, now, &meta, vec![42], None);
         assert!(lookup(path, url).is_none());
     }
 }
