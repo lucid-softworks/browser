@@ -9694,6 +9694,31 @@ mod tests {
     }
 
     #[test]
+    fn constructed_fragment_owns_nodes_and_transfers_children() {
+        let (_, out) = run_with_dom(
+            html::parse("<main></main>"),
+            vec![r#"
+                const f = new DocumentFragment();
+                const child = document.createElement('span');
+                f.appendChild(child);
+                const log = [f.nodeType, f.nodeName, f.ownerDocument === document,
+                    f instanceof Node, f instanceof DocumentFragment,
+                    child.parentNode === f, f.querySelector('span') === child];
+                document.querySelector('main').appendChild(f);
+                log.push(f.childNodes.length, child.parentNode === document.querySelector('main'));
+                try { DocumentFragment(); } catch (e) { log.push(e.name); }
+                log.join('|')
+            "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("11|#document-fragment|true|true|true|true|true|0|true|TypeError")
+        );
+    }
+
+    #[test]
     fn create_text_node_and_fragment_present() {
         let out = env_eval(
             "https://example.com/",

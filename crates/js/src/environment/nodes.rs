@@ -281,6 +281,20 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         hidden(ctx, &g, name, ctor)?;
         api.install(ctx, name, Some("CharacterData"), false)?;
     }
+    let fragment = ctx.new_native_fn(
+        "DocumentFragment",
+        0,
+        Rc::new(|ctx, _, _| {
+            if !ctx.is_constructing() {
+                return Err(ctx.make_error("TypeError", "Expected new DocumentFragment()"));
+            }
+            let id = call(ctx, "__createDocumentFragment", &[])?;
+            call(ctx, "__nodeFor", &[id])
+        }),
+    );
+    let proto = Value::Obj(ctx.new_object());
+    ctx.set_constructor_prototype(&fragment, &proto);
+    hidden(ctx, &g, "DocumentFragment", fragment)?;
     for (name, parent) in [
         ("CDATASection", "Text"),
         ("ProcessingInstruction", "CharacterData"),
