@@ -582,13 +582,19 @@ fn agent_no_redirect() -> &'static ureq::Agent {
     })
 }
 
+// Keep the explicitly configured ring backend even when another dependency
+// enables a second rustls provider. Ring lacks post-quantum key exchange.
+fn tls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    #[allow(deprecated)]
+    std::sync::Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// A test-only rustls client config, or `None` to use normal browser verification.
 /// `WPT_INSECURE_TLS=1` disables certificate verification entirely; otherwise `WPT_CA_FILE` adds an
 /// extra trusted CA on top of the usual webpki roots. A missing/unparseable `WPT_CA_FILE` degrades
 /// gracefully to `None`.
 fn wpt_tls_config() -> Option<rustls::ClientConfig> {
-    // `ring` is a hard dependency, so the provider is always present — no default-provider panic.
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let provider = tls_provider();
 
     if insecure_tls_enabled(std::env::var("WPT_INSECURE_TLS").ok().as_deref()) {
         return rustls::ClientConfig::builder_with_provider(provider.clone())
