@@ -4341,6 +4341,33 @@ mod tests {
     }
 
     #[test]
+    fn load_path_stops_at_document_without_hiding_window_load_or_image_error() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            let img = document.createElement("img"), log = [];
+            document.body.appendChild(img);
+            window.addEventListener("load", () => log.push("window"), true);
+            document.addEventListener("load", e => {
+                log.push(e.target === img ? "image" : "document",
+                         e.composedPath().at(-1) === document);
+            }, true);
+            window.addEventListener("error", () => log.push("error"), true);
+            img.dispatchEvent(new Event("load"));
+            document.dispatchEvent(new Event("load", {bubbles: true}));
+            window.dispatchEvent(new Event("load"));
+            img.dispatchEvent(new Event("error"));
+            log.join("|")
+        "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(
+            out.value.as_deref(),
+            Some("image|true|document|true|window|error")
+        );
+    }
+
+    #[test]
     fn detached_event_path_is_scoped_snapshotted_and_cleared() {
         let out = env_eval(
             "https://example.test/",
