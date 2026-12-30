@@ -161,6 +161,7 @@ pub struct PaintStyle {
 /// so unstyled boxes (the overwhelming majority) carry only a null pointer and never allocate.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaintExtras {
+    pub modal_backdrop: Option<style::Rgba>,
     pub clip_rect: Option<[Option<f32>; 4]>,
     /// Position of fitted image content within the content box. Defaults to center.
     pub object_position: Option<(style::BgLen, style::BgLen)>,

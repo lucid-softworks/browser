@@ -428,6 +428,18 @@ pub(crate) fn paint_box_opacity(
     let radius = b.style.border_radius_for(border.width, border.height);
     let extras = b.style.extras.as_deref();
 
+    // The backdrop covers the viewport before the dialog's own clips apply.
+    if let Some(style::Rgba { r, g, b, a }) = extras.and_then(|e| e.modal_backdrop) {
+        fb.fill_rect(
+            Rect {
+                x: 0,
+                y: 0,
+                w: fb.width as i32,
+                h: fb.height as i32,
+            },
+            Color { r, g, b, a },
+        );
+    }
     // Fast-path: the common no-transform box keeps the incoming affine. A CSS `transform` composes
     // an extra affine pivoted at the transform-origin (in this box's border-box space), so the box
     // *and its whole subtree* are remapped by that affine (translate/scale exactly; rotate/skew via

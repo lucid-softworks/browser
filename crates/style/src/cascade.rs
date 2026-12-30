@@ -1677,6 +1677,7 @@ pub(crate) fn compute_element_style<'a>(
         content: None,
         placeholder_color: None,
         first_letter: None,
+        modal_backdrop: None,
         before: None,
         after: None,
         // `color-scheme` inherits (initial `Normal`).
@@ -1792,6 +1793,7 @@ pub(crate) fn compute_element_style<'a>(
         Vec::new();
     let mut after_matches: Vec<(u8, u32, usize, &'a [(String, String)], Option<&'a str>)> =
         Vec::new();
+    let mut backdrop_matches = Vec::new();
     let mut placeholder_matches = Vec::new();
     let mut first_letter_matches = Vec::new();
     ancestors.include(el);
@@ -1809,6 +1811,7 @@ pub(crate) fn compute_element_style<'a>(
         );
         match &entry.compiled.pseudo_element {
             Some(PseudoElement::Before) => before_matches.push(rule),
+            Some(PseudoElement::Other(key)) if key == "backdrop" => backdrop_matches.push(rule),
             Some(PseudoElement::After) => after_matches.push(rule),
             Some(PseudoElement::Other(key)) if key == "placeholder" => {
                 placeholder_matches.push(rule)
@@ -2314,6 +2317,25 @@ pub(crate) fn compute_element_style<'a>(
         Display::Block | Display::InlineBlock | Display::TableCell
     ) {
         style.first_letter = cascade_pseudo(&style, None, &first_letter_matches, &vars);
+    }
+
+    if doc.modal_dialogs.contains(&node_id) {
+        let backdrop = cascade_pseudo(&style, None, &backdrop_matches, &vars);
+        let color = backdrop.and_then(|s| {
+            let (r, g, b) = s.background_color?;
+            Some(Rgba {
+                r,
+                g,
+                b,
+                a: s.background_alpha,
+            })
+        });
+        style.modal_backdrop = Some(color.unwrap_or(Rgba {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 0,
+        }));
     }
 
     // Expose the resolved custom-property environment for CSSOM reads. Custom props inherit, so

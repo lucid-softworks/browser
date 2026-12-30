@@ -218,6 +218,14 @@ pub(crate) fn deepest_box_at(b: &layout::LayoutBox, x: f32, y: f32) -> Option<&l
         if let Some(n) = deepest_box_at(c, x, y) {
             return Some(n);
         }
+        // The modal backdrop intercepts clicks outside the panel.
+        if c.style
+            .extras
+            .as_ref()
+            .is_some_and(|e| e.modal_backdrop.is_some())
+        {
+            return Some(c);
+        }
     }
     let r = b.dimensions.border_box();
     let inside = x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;

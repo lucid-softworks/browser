@@ -3537,28 +3537,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "lucid-url"
+version = "0.1.0"
+source = "git+https://github.com/lucid-softworks/url?rev=306938dd9ae4da7ad3ffed4926e6006e425be1ba#306938dd9ae4da7ad3ffed4926e6006e425be1ba"
+
+[[package]]
 name = "lumen"
-version = "0.1.22"
-source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.22#731b57a2339c8e0c56d01f1a888977542a4df7e8"
+version = "0.1.25"
+source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.25#c793ce2ab34664d059e997f69f7d7972ca34b7ef"
 
 [[package]]
 name = "lumen-host"
-version = "0.1.22"
-source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.22#731b57a2339c8e0c56d01f1a888977542a4df7e8"
+version = "0.1.25"
+source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.25#c793ce2ab34664d059e997f69f7d7972ca34b7ef"
 dependencies = [
  "lumen",
 ]
 
 [[package]]
 name = "lumen-tls"
-version = "0.1.22"
-source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.22#731b57a2339c8e0c56d01f1a888977542a4df7e8"
+version = "0.1.25"
+source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.25#c793ce2ab34664d059e997f69f7d7972ca34b7ef"
 
 [[package]]
 name = "lumen-web"
-version = "0.1.22"
-source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.22#731b57a2339c8e0c56d01f1a888977542a4df7e8"
+version = "0.1.25"
+source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.25#c793ce2ab34664d059e997f69f7d7972ca34b7ef"
 dependencies = [
+ "lucid-url",
  "lumen",
  "lumen-host",
  "lumen-tls",

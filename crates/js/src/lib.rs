@@ -12729,6 +12729,31 @@ mod tests {
     }
 
     #[test]
+    fn worker_initializes_exported_wasm_externrefs() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const src = `
+                    // (module (table (export "t") 1 5 externref))
+                    const bytes = Uint8Array.of(0,97,115,109,1,0,0,0,
+                        4,5,1,111,1,1,5, 7,5,1,1,116,1,0);
+                    const {t} = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+                    const offset = t.grow(4);
+                    const values = [undefined, null, true, false];
+                    values.forEach((value, i) => t.set(offset + i, value));
+                    postMessage(offset === 1 && values.every((value, i) => t.get(offset + i) === value));
+                `;
+                const worker = new Worker(URL.createObjectURL(new Blob([src], {type:'text/javascript'})));
+                worker.onmessage = e => document.body.setAttribute('data-reply', String(e.data));
+            "#.into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(attr_of(&doc, body, "data-reply").as_deref(), Some("true"));
+    }
+
+    #[test]
     fn worker_wasm_import_can_reenter_a_branching_table_function() {
         let (doc, body) = doc_with_body("");
         let (doc, out) = run_with_dom(
