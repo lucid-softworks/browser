@@ -176,7 +176,7 @@ Third-party JS execution, nested iframes, layout thrashing, sticky positioning, 
 
 | # | Website | Status | Load (ms) | First render (ms) | Notes |
 | ---: | --- | --- | ---: | ---: | --- |
-| 101 | [cnn.com](https://cnn.com) | 🟡 Partial |  |  | After navigation, even a script returning a constant failed. [#1043](https://github.com/lucid-softworks/browser/issues/1043) |
+| 101 | [cnn.com](https://cnn.com) | 🟡 Partial |  |  | Scripts responded and Reject All worked. Four streaming cards fit at 1280 px and the wrapper fits at 600 px. [Video playback](https://github.com/lucid-softworks/browser/issues/1650) and [header overlap](https://github.com/lucid-softworks/browser/issues/1651) remain. Live Chromium returned only “Unknown Error”, so timings are unpaired. |
 | 102 | [foxnews.com](https://foxnews.com) | 🟡 Partial |  |  | After navigation, even a script returning a constant failed. [#1043](https://github.com/lucid-softworks/browser/issues/1043) |
 | 103 | [msnbc.com](https://msnbc.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
 | 104 | [nbcnews.com](https://nbcnews.com) | 🟡 Partial |  |  | After navigation, even a script returning a constant failed. [#1043](https://github.com/lucid-softworks/browser/issues/1043) |
