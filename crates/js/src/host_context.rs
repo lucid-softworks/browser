@@ -46,6 +46,9 @@ struct HostData {
     metrics: (u32, u32, f32),
     window_position: Arc<Mutex<(i32, i32)>>,
     dark: bool,
+    reduced_motion: bool,
+    contrast: style::ContrastPreference,
+    forced_colors: bool,
     isolated: bool,
     response_size: u32,
     selection: Option<(usize, u32, usize, u32)>,
@@ -75,6 +78,9 @@ impl Default for HostContext {
             metrics: (1200, 780, 2.0),
             window_position: Arc::default(),
             dark: false,
+            reduced_motion: false,
+            contrast: style::ContrastPreference::NoPreference,
+            forced_colors: false,
             isolated: false,
             response_size: 0,
             selection: None,
@@ -193,6 +199,9 @@ impl HostContext {
             data.metrics = (width.max(1), height.max(1), parent.metrics.2);
             data.window_position = parent.window_position.clone();
             data.dark = parent.dark;
+            data.reduced_motion = parent.reduced_motion;
+            data.contrast = parent.contrast;
+            data.forced_colors = parent.forced_colors;
             data.isolated = parent.isolated;
             data.font = parent.font.clone();
         }
@@ -411,6 +420,47 @@ pub fn set_color_scheme_dark(dark: bool) {
 pub(crate) fn color_scheme_dark() -> bool {
     with_data(|d| d.dark)
 }
+pub fn set_prefers_reduced_motion(reduced: bool) {
+    with_data(|d| {
+        if d.reduced_motion != reduced {
+            d.reduced_motion = reduced;
+            d.revision += 1;
+        }
+    });
+}
+pub(crate) fn prefers_reduced_motion() -> bool {
+    with_data(|d| d.reduced_motion)
+}
+pub fn set_prefers_contrast(contrast: style::ContrastPreference) {
+    with_data(|d| {
+        if d.contrast != contrast {
+            d.contrast = contrast;
+            d.revision += 1;
+        }
+    });
+}
+pub(crate) fn prefers_contrast() -> style::ContrastPreference {
+    with_data(|d| {
+        if d.contrast != style::ContrastPreference::NoPreference {
+            d.contrast
+        } else if d.forced_colors {
+            style::ContrastPreference::Custom
+        } else {
+            style::ContrastPreference::NoPreference
+        }
+    })
+}
+pub fn set_forced_colors(active: bool) {
+    with_data(|d| {
+        if d.forced_colors != active {
+            d.forced_colors = active;
+            d.revision += 1;
+        }
+    });
+}
+pub(crate) fn forced_colors() -> bool {
+    with_data(|d| d.forced_colors)
+}
 pub fn set_interaction_state(hover: Option<usize>, focus: Option<usize>) {
     with_data(|d| {
         if d.interaction != (hover, focus) {
@@ -467,8 +517,18 @@ pub(crate) fn style_context_current(state: &crate::HostState) -> bool {
 /// Install session settings on the JS thread before computing styles or geometry. A settings
 /// change invalidates caches even when the DOM itself has not changed.
 pub(crate) fn sync_style_context(state: &crate::HostState) {
-    let (metrics, dark, interaction, revision) =
-        with_data(|d| (d.metrics, d.dark, d.interaction, d.revision));
+    let (metrics, dark, reduced_motion, contrast, forced_colors, interaction, revision) =
+        with_data(|d| {
+            (
+                d.metrics,
+                d.dark,
+                d.reduced_motion,
+                d.contrast,
+                d.forced_colors,
+                d.interaction,
+                d.revision,
+            )
+        });
     style::set_viewport_metrics(metrics.0 as f32, metrics.1 as f32, metrics.2);
     style::set_font_unit_resolver(|cs, unit| {
         let metrics = page_measurer()?;
@@ -480,6 +540,9 @@ pub(crate) fn sync_style_context(state: &crate::HostState) {
         })
     });
     style::set_color_scheme_dark(dark);
+    style::set_prefers_reduced_motion(reduced_motion);
+    style::set_prefers_contrast(contrast);
+    style::set_forced_colors(forced_colors);
     style::set_interaction_state(interaction.0, interaction.1);
     style::set_supports_declaration(crate::environment::cssom::supports_declaration);
     style::set_document_base_url(Some(&state.page_url.borrow()));

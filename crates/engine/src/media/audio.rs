@@ -157,20 +157,21 @@ pub trait AudioOutput: Send {
 }
 
 pub type OpenAudio = fn() -> Option<Box<dyn AudioOutput>>;
+pub type AudioFactory = std::sync::Arc<dyn Fn() -> Option<Box<dyn AudioOutput>> + Send + Sync>;
 
 #[derive(Default)]
 pub(super) struct Audio {
     mp3: Option<Box<MpaDecoder>>,
     decoder: Option<(std::sync::Arc<[u8]>, Box<AacDecoder>)>,
     output: Option<Box<dyn AudioOutput>>,
-    open: Option<OpenAudio>,
+    open: Option<AudioFactory>,
     attempted: bool,
     until: Option<f64>,
     generation: u64,
 }
 
 impl Audio {
-    pub fn new(open: Option<OpenAudio>) -> Self {
+    pub fn new(open: Option<AudioFactory>) -> Self {
         Self {
             open,
             ..Self::default()
@@ -253,7 +254,7 @@ impl Audio {
             }
             if !self.attempted {
                 self.attempted = true;
-                self.output = self.open.and_then(|open| open())
+                self.output = self.open.as_ref().and_then(|open| open())
             }
             let rate = self.output.as_ref().map_or(48000, |o| o.sample_rate());
             let frames = self.decode(
@@ -370,7 +371,9 @@ fn silent_mp3_uses_the_audio_clock_and_output() {
     })
     .unwrap();
     stream.rebuild_ranges();
-    let mut audio = Audio::new(Some(|| Some(Box::new(Sink))));
+    let mut audio = Audio::new(Some(std::sync::Arc::new(|| {
+        Some(Box::new(Sink) as Box<dyn AudioOutput>)
+    })));
     audio
         .advance(&audio.window(&stream), stream.ranges[0].1)
         .unwrap();

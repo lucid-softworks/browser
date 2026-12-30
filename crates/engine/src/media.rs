@@ -65,6 +65,11 @@ impl crate::Engine {
 
     /// Install a lazy device factory before starting playback.
     pub fn set_audio_output(&mut self, open: audio::OpenAudio) {
+        self.open_audio = Some(std::sync::Arc::new(open));
+    }
+
+    /// Install a closure-based audio sink factory before starting playback.
+    pub fn set_audio_output_factory(&mut self, open: audio::AudioFactory) {
         self.open_audio = Some(open);
     }
 
@@ -90,7 +95,7 @@ impl Videos {
         &mut self,
         doc: &Document,
         base: &str,
-        open: Option<audio::OpenAudio>,
+        open: Option<audio::AudioFactory>,
         background: bool,
     ) {
         let mut sources = Vec::new();
@@ -176,7 +181,7 @@ impl Videos {
 }
 
 impl Players {
-    fn sync(&mut self, sources: Vec<Source>, open: Option<audio::OpenAudio>) {
+    fn sync(&mut self, sources: Vec<Source>, open: Option<audio::AudioFactory>) {
         let mut next = HashMap::new();
         let mut remaining = PAGE_PIXELS;
         for Source {
@@ -199,7 +204,7 @@ impl Players {
             } else if playing {
                 // Remember failures until src changes, including across unrelated reflows.
                 let live = stream.map(|s| {
-                    let mut live = Box::new(Live::new(s.clone(), open));
+                    let mut live = Box::new(Live::new(s.clone(), open.clone()));
                     if s.lock().unwrap().progressive_audio.is_some() {
                         live.feed = Some(audio::Feed::new(url.clone()));
                     }

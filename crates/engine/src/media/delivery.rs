@@ -21,7 +21,7 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub(super) fn new(open: Option<audio::OpenAudio>) -> Option<Self> {
+    pub(super) fn new(open: Option<audio::AudioFactory>) -> Option<Self> {
         let (wake, events) = mpsc::sync_channel(1);
         let exchange = Arc::new(Mutex::new(Exchange::default()));
         let shared = exchange.clone();
@@ -106,7 +106,11 @@ impl Worker {
 
 // The sender belongs only to the page. Navigation drops it without waiting
 // for an outstanding fetch. No page or decoder lock is held during decoding.
-fn run(events: mpsc::Receiver<()>, exchange: Arc<Mutex<Exchange>>, open: Option<audio::OpenAudio>) {
+fn run(
+    events: mpsc::Receiver<()>,
+    exchange: Arc<Mutex<Exchange>>,
+    open: Option<audio::AudioFactory>,
+) {
     let mut players = Players::default();
     let mut playing = false;
     let mut last = Instant::now();
@@ -131,7 +135,7 @@ fn run(events: mpsc::Receiver<()>, exchange: Arc<Mutex<Exchange>>, open: Option<
         let request = exchange.lock().unwrap().request.take();
         let sync = request.is_some();
         if let Some(sources) = request {
-            players.sync(sources, open);
+            players.sync(sources, open.clone());
         }
         let changed = players.advance(Instant::now());
         playing = players

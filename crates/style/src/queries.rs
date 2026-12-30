@@ -160,8 +160,19 @@ fn media_conjunction_matches(lower: &str) -> bool {
                         }
                     }
                     "prefers-contrast" => {
-                        let expected = if forced_colors_active() {
-                            "custom"
+                        let expected = match prefers_contrast() {
+                            ContrastPreference::NoPreference => "no-preference",
+                            ContrastPreference::More => "more",
+                            ContrastPreference::Less => "less",
+                            ContrastPreference::Custom => "custom",
+                        };
+                        if value != expected {
+                            return false;
+                        }
+                    }
+                    "prefers-reduced-motion" => {
+                        let expected = if prefers_reduced_motion() {
+                            "reduce"
                         } else {
                             "no-preference"
                         };
@@ -180,8 +191,16 @@ fn media_conjunction_matches(lower: &str) -> bool {
                 }
             } else if inner.trim() == "-ms-high-contrast" {
                 return false;
-            } else if matches!(inner.trim(), "forced-colors" | "prefers-contrast") {
+            } else if inner.trim() == "forced-colors" {
                 if !forced_colors_active() {
+                    return false;
+                }
+            } else if inner.trim() == "prefers-contrast" {
+                if prefers_contrast() == ContrastPreference::NoPreference {
+                    return false;
+                }
+            } else if inner.trim() == "prefers-reduced-motion" {
+                if !prefers_reduced_motion() {
                     return false;
                 }
             } else if viewport_range_matches(inner) == Some(false) {

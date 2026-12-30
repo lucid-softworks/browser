@@ -12,8 +12,9 @@ mod font;
 mod frames;
 mod gif;
 mod media;
-pub use media::audio::{AudioOutput, OpenAudio};
+pub use media::audio::{AudioFactory, AudioOutput, OpenAudio};
 pub use media::{PictureInPictureFrame, VideoLayer};
+pub use style::ContrastPreference;
 mod svg;
 mod woff;
 mod woff2;
@@ -241,6 +242,9 @@ pub struct Engine {
     /// every Light/Dark toggle; surfaced to page JS (`matchMedia('(prefers-color-scheme: dark)')`)
     /// and the CSS cascade (`@media (prefers-color-scheme)`).
     is_dark: bool,
+    reduced_motion: bool,
+    contrast: style::ContrastPreference,
+    forced_colors: bool,
     /// Cached layout tree so scrolling only re-paints (no re-cascade / re-layout).
     layout_cache: Option<LayoutCache>,
     /// Element scroll offsets already applied to the cached layout tree, in device pixels.
@@ -314,7 +318,7 @@ pub struct Engine {
     videos: media::Videos,
     video_waker: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     background_media: bool,
-    open_audio: Option<OpenAudio>,
+    open_audio: Option<AudioFactory>,
     picture_in_picture_enabled: bool,
     frame_renderers: HashMap<dom::NodeId, frames::FrameRenderer>,
     frame_snapshots: Option<Vec<js::FrameSnapshot>>,

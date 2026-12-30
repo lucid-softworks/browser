@@ -96,7 +96,35 @@ impl Viewport {
             "prefers-color-scheme" => {
                 val.is_empty() || val == if color_scheme_dark() { "dark" } else { "light" }
             }
-            "prefers-reduced-motion" | "prefers-contrast" => matches!(val, "" | "no-preference"),
+            "prefers-reduced-motion" => {
+                let reduced = prefers_reduced_motion();
+                if val.is_empty() {
+                    reduced
+                } else {
+                    val == if reduced { "reduce" } else { "no-preference" }
+                }
+            }
+            "prefers-contrast" => {
+                let pref = prefers_contrast();
+                if val.is_empty() {
+                    pref != style::ContrastPreference::NoPreference
+                } else {
+                    val == match pref {
+                        style::ContrastPreference::NoPreference => "no-preference",
+                        style::ContrastPreference::More => "more",
+                        style::ContrastPreference::Less => "less",
+                        style::ContrastPreference::Custom => "custom",
+                    }
+                }
+            }
+            "forced-colors" => {
+                let active = forced_colors();
+                if val.is_empty() {
+                    active
+                } else {
+                    val == if active { "active" } else { "none" }
+                }
+            }
             "hover" | "any-hover" => matches!(val, "" | "hover"),
             "pointer" | "any-pointer" => matches!(val, "" | "fine"),
             "display-mode" => val == "browser",

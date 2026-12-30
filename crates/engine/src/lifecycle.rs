@@ -308,6 +308,9 @@ impl Engine {
             scroll_y: 0.0,
             fragment_anchor: None,
             is_dark: false,
+            reduced_motion: false,
+            contrast: style::ContrastPreference::NoPreference,
+            forced_colors: false,
             layout_cache: None,
             element_scroll_offsets: HashMap::new(),
             framebuffer: None,
@@ -451,6 +454,44 @@ impl Engine {
     ///     existing `MediaQueryList`s, and
     ///   - the CSS cascade: `@media (prefers-color-scheme: dark|light)` rules,
     /// then invalidates the layout cache so the next `render` re-cascades with the new appearance.
+    /// Updates `@media (prefers-reduced-motion)`, `@media (prefers-contrast)`, and
+    /// `@media (forced-colors)` for both the CSS cascade and JS `matchMedia`.
+    pub fn set_media_preferences(
+        &mut self,
+        reduced_motion: bool,
+        contrast: style::ContrastPreference,
+        forced_colors: bool,
+    ) {
+        let _host = self.js_context.enter();
+        if self.reduced_motion == reduced_motion
+            && self.contrast == contrast
+            && self.forced_colors == forced_colors
+        {
+            return;
+        }
+        self.reduced_motion = reduced_motion;
+        self.contrast = contrast;
+        self.forced_colors = forced_colors;
+        js::set_prefers_reduced_motion(reduced_motion);
+        js::set_prefers_contrast(contrast);
+        js::set_forced_colors(forced_colors);
+        style::set_prefers_reduced_motion(reduced_motion);
+        style::set_prefers_contrast(contrast);
+        style::set_forced_colors(forced_colors);
+        self.layout_cache = None;
+        if let Some(session) = &self.session {
+            let (mut snapshot, console) = session.notify_color_scheme_changed();
+            snapshot.prune_invalid();
+            if let LoadState::Loaded {
+                doc, console: c, ..
+            } = &mut self.state
+            {
+                *doc = Some(snapshot);
+                c.extend(console);
+            }
+        }
+    }
+
     pub fn set_color_scheme(&mut self, is_dark: bool) {
         let _host = self.js_context.enter();
         if self.is_dark == is_dark {
@@ -1673,6 +1714,9 @@ impl Engine {
                 } else if self.animations.is_empty() {
                     if let (Some(old), Some(cache)) = (previous, self.layout_cache.as_mut()) {
                         style::set_color_scheme_dark(self.is_dark);
+                        style::set_prefers_reduced_motion(self.reduced_motion);
+                        style::set_prefers_contrast(self.contrast);
+                        style::set_forced_colors(self.forced_colors);
                         match style::restyle_edits(doc, &old, styles, &mut cache.styles) {
                             Some(false) => return false,
                             Some(true) => {
@@ -1696,7 +1740,7 @@ impl Engine {
             );
             sources.sprites.refresh(doc, &base, url);
             self.videos
-                .sync(doc, &base, self.open_audio, self.background_media);
+                .sync(doc, &base, self.open_audio.clone(), self.background_media);
         }
         if fonts_changed {
             self.sync_page_measurer();
@@ -1765,6 +1809,9 @@ impl Engine {
             // canvas branch reads attrs directly too, but seeding this keeps aspect-ratio scaling
             // (one CSS dimension set) consistent with how <img> is handled.
             collect_canvas_intrinsics(d, &mut intrinsic_sizes);
+            style::set_prefers_reduced_motion(self.reduced_motion);
+            style::set_prefers_contrast(self.contrast);
+            style::set_forced_colors(self.forced_colors);
             let (mut computed, root_scheme_dark) =
                 patched.unwrap_or_else(|| style::cascade_with_root_scheme(d, styles, self.is_dark));
             self.animations
@@ -3015,4 +3062,41 @@ fn single_chunk_preview_limits_work_without_consuming_the_tail() {
     let full = html::parse(&html);
     assert!(css.refresh(&full, "https://example.test/", &mut styles, &mut vec![]));
     assert_eq!(styles.len(), 2);
+}
+
+#[test]
+fn media_preferences_propagate_to_css_and_match_media() {
+    let mut engine = Engine::new();
+    engine.set_viewport(800, 600, 1.0);
+    engine.set_media_preferences(true, style::ContrastPreference::More, true);
+
+    let html = r#"<!doctype html><html><head><style>
+        #box { color: rgb(1, 2, 3); }
+        @media (prefers-reduced-motion: reduce) and (prefers-contrast: more) and (forced-colors: active) {
+            #box { opacity: 0.5; }
+        }
+    </style></head><body><div id="box">hi</div></body></html>"#;
+    let mut path = std::env::temp_dir();
+    path.push(format!("untitled_media_prefs_{}.html", std::process::id()));
+    std::fs::write(&path, html).unwrap();
+    assert_eq!(engine.load_url(&format!("file://{}", path.display())), 0);
+    let _ = engine.render();
+
+    assert_eq!(
+        engine.console_eval("String(matchMedia('(prefers-reduced-motion: reduce)').matches)"),
+        "true"
+    );
+    assert_eq!(
+        engine.console_eval("String(matchMedia('(prefers-contrast: more)').matches)"),
+        "true"
+    );
+    assert_eq!(
+        engine.console_eval("String(matchMedia('(forced-colors: active)').matches)"),
+        "true"
+    );
+    assert_eq!(
+        engine.console_eval("getComputedStyle(document.getElementById('box')).opacity"),
+        "0.5"
+    );
+    let _ = std::fs::remove_file(&path);
 }
