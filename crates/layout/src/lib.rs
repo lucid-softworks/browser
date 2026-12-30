@@ -8494,6 +8494,24 @@ mod tests {
     }
 
     #[test]
+    fn table_cell_percentage_child_uses_the_final_row_height() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        let table = doc.append_element(body, "table");
+        let mut styles = HashMap::new();
+        styles.insert(body, disp(style::Display::Block));
+        styles.insert(table, disp(style::Display::Table));
+        let cells = build_row(&mut doc, &mut styles, table, "td", &["", ""]);
+        styles.get_mut(&cells[0]).unwrap().height = Some(80.);
+        let child = doc.append_element(cells[1], "div");
+        let mut block = disp(style::Display::Block);
+        block.height_pct = Some(0.5);
+        styles.insert(child, block);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&root, child).height, 40.);
+    }
+
+    #[test]
     fn nested_table_preserves_rows_through_cell_measurement() {
         for parent_display in [
             style::Display::Block,
@@ -8507,6 +8525,7 @@ mod tests {
             let mut styles = HashMap::new();
             styles.insert(body, disp(parent_display));
             styles.insert(outer, disp(style::Display::Table));
+            let header = build_row(&mut doc, &mut styles, outer, "td", &["Header"]);
             let outer_cells = build_row(&mut doc, &mut styles, outer, "td", &[""]);
             let inner = doc.append_element(outer_cells[0], "table");
             styles.insert(inner, disp(style::Display::Table));
@@ -8525,6 +8544,8 @@ mod tests {
                 let r = rects.get(&node.0).expect("nested table cell retained");
                 assert!(r.width > 0.0 && r.height > 0.0, "{node:?}: {r:?}");
             }
+            let top = rects[&header[0].0];
+            assert!(rects[&first[0].0].y >= top.y + top.height);
             assert!(rects[&second[0].0].y > rects[&first[0].0].y);
             assert!(collect_text_boxes(&root_box).iter().any(|b| {
                 matches!(&b.content, BoxContent::Text(text) if text.contains("comments"))
