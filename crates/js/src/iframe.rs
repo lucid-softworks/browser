@@ -1155,7 +1155,7 @@ fn parse_frame_response(env: &str) -> Option<(dom::Document, Option<String>)> {
     doc.referrer_policy = response["headers"].as_array().and_then(|headers| {
         headers.iter().find_map(|pair| {
             if pair[0].as_str()?.eq_ignore_ascii_case("referrer-policy") {
-                return pair[1].as_str().map(str::to_owned);
+                return pair[1].as_str().map(Into::into);
             }
             None
         })

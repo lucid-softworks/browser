@@ -193,12 +193,14 @@ pub mod stream;
 /// An arena of nodes. Node 0 is always the [`NodeData::Document`] root.
 #[derive(Debug, Clone, Default)]
 pub struct Document {
+    /// Script registrations take precedence over author @property rules.
+    pub registered_properties: Arc<Vec<css::PropertyRule>>,
     /// Set by the HTML parser. Editing the doctype later cannot change the mode.
     pub quirks_mode: bool,
     /// Encoding selected when parsing a byte stream, independent of later meta edits.
     pub source_encoding: Option<&'static str>,
     /// Referrer policy supplied by the navigation response.
-    pub referrer_policy: Option<String>,
+    pub referrer_policy: Option<Arc<str>>,
     /// Image constructor nodes can request a resource before insertion. The
     /// revision distinguishes consecutive assignments, even to the same URL.
     pub constructed_images: Arc<IndexMap<NodeId, u64>>,
@@ -307,6 +309,7 @@ impl Document {
 
     fn same_document_state(&self, other: &Self) -> bool {
         self.fragment_target == other.fragment_target
+            && Arc::ptr_eq(&self.registered_properties, &other.registered_properties)
             && Arc::ptr_eq(&self.open_popovers, &other.open_popovers)
             && Arc::ptr_eq(&self.modal_dialogs, &other.modal_dialogs)
             && self.quirks_mode == other.quirks_mode

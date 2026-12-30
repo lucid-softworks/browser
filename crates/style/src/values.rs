@@ -1082,6 +1082,12 @@ pub enum SizeConstraint {
     Pct(f32),
     /// Mixed length and percentage, resolved against the containing block.
     Calc { fraction: f32, px: f32 },
+    /// Compare a length with a percentage once the basis is known.
+    Compare {
+        minimum: bool,
+        fraction: f32,
+        length: f32,
+    },
 }
 
 impl SizeConstraint {
@@ -1091,6 +1097,19 @@ impl SizeConstraint {
             SizeConstraint::Px(v) => *v,
             SizeConstraint::Pct(p) => basis * p,
             SizeConstraint::Calc { fraction, px } => (basis * fraction + px).max(0.),
+            SizeConstraint::Compare {
+                minimum,
+                fraction,
+                length,
+            } => {
+                let pct = basis * fraction;
+                if *minimum {
+                    pct.min(*length)
+                } else {
+                    pct.max(*length)
+                }
+                .max(0.)
+            }
         }
     }
 }

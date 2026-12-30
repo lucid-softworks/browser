@@ -253,6 +253,7 @@ impl Engine {
             child.frame_snapshots = Some(snapshot.children);
             let frame = child.render();
             let bitmap = DecodedImage {
+                vector_ratio: None,
                 animation: None,
                 w: frame.width,
                 h: frame.height,

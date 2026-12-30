@@ -67,6 +67,9 @@ impl HistoryEntry {
 /// A decoded raster image ready to blit: straight-alpha RGBA8 pixels plus dimensions.
 #[derive(Clone)]
 struct DecodedImage {
+    /// SVG with a viewBox but neither intrinsic dimension. The sampled
+    /// bitmap size must not become its natural CSS width and height.
+    vector_ratio: Option<f32>,
     animation: Option<gif::Playback>,
     rgba: Vec<u8>,
     w: u32,
@@ -81,6 +84,13 @@ struct CanvasBackground {
 }
 
 type PageImages = HashMap<dom::NodeId, std::sync::Arc<DecodedImage>>;
+
+fn vector_image_ratios(images: &PageImages) -> HashMap<dom::NodeId, f32> {
+    images
+        .iter()
+        .filter_map(|(&id, image)| image.vector_ratio.map(|ratio| (id, ratio)))
+        .collect()
+}
 
 /// Bound external requests separately from independent inline and embedded decodes.
 const MAX_EXTERNAL_IMAGES: usize = 256;
@@ -6674,6 +6684,88 @@ mod tests {
     }
 
     #[test]
+    fn shadow_slots_forward_named_children_and_keep_unassigned_fallback() {
+        let e = load_rendered(
+            r#"<body style="margin:0"><div id="host"><div slot="tools" style="height:20px;background:lime"></div><div style="height:20px;background:red"></div></div>
+        <script>
+        const outer=document.getElementById("host").attachShadow({mode:"open"});
+        outer.innerHTML='<div><slot name="tools" slot="inner"></slot></div><slot name="tools"><div style="height:20px;background:blue"></div></slot>';
+        outer.querySelector("div").attachShadow({mode:"open"}).innerHTML='<div style="padding-top:10px"><slot name="inner"><div style="height:20px;background:red"></div></slot></div>';
+        </script>"#,
+            "forwarded_slots.html",
+            200,
+            100,
+        );
+        assert_eq!(px_at(&e, 10, 5), (255, 255, 255));
+        assert_eq!(px_at(&e, 10, 15), (0, 255, 0));
+        assert_eq!(px_at(&e, 10, 35), (0, 0, 255));
+        assert_eq!(px_at(&e, 10, 55), (255, 255, 255));
+    }
+
+    #[test]
+    fn registered_lengths_inherit_computed_units_across_zero_sized_text() {
+        let mut e = load_rendered(
+            r#"<!doctype html>
+        <div style="font-size:32px;--unit:calc(1em / 16)">
+        <div style="font-size:0"><div id="nav" style="width:calc(40 * var(--unit))">Menu</div></div></div>
+        <script>CSS.registerProperty({name:"--unit",syntax:"<length>",inherits:true,initialValue:"1px"})</script>"#,
+            "registered_lengths.html",
+            800,
+            400,
+        );
+        assert_eq!(
+            e.console_eval("document.getElementById('nav').offsetWidth"),
+            "80"
+        );
+    }
+
+    #[test]
+    fn nested_adopted_sheets_keep_outer_link_rules_out_of_inner_component() {
+        let mut e = load_rendered(
+            r#"<!doctype html><div id="host"></div><a id="outside" href="/">Outside</a><script>
+            const outer=document.getElementById("host").attachShadow({mode:"open"});
+            outer.innerHTML='<div id="child"></div><a href="/">Outer</a>';
+            const inner=outer.querySelector("div").attachShadow({mode:"open"});
+            inner.innerHTML='<a class="item" href="/">Inner</a>';
+            const sheet=new CSSStyleSheet();
+            sheet.replaceSync("a:link {display:block} @media (min-width:1px){a{font-weight:700}}");
+            outer.adoptedStyleSheets=[sheet];
+            const items=new CSSStyleSheet();
+            items.replaceSync(".item{display:inline-block}");
+            inner.adoptedStyleSheets=[items];
+        </script>"#,
+            "nested_adopted_links.html",
+            800,
+            400,
+        );
+        assert_eq!(
+            e.console_eval("getComputedStyle(inner.querySelector('a')).display"),
+            "inline-block"
+        );
+        assert_eq!(
+            e.console_eval("getComputedStyle(outer.querySelector('a')).display"),
+            "block"
+        );
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.getElementById('outside')).fontWeight"),
+            "400"
+        );
+    }
+
+    #[test]
+    fn svg_image_without_dimensions_fits_inline_container() {
+        let mut e = load_rendered(
+            r#"<!doctype html><div style="width:42px">
+            <img id="icon" src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%20200%20100'%3E%3Crect%20width='200'%20height='100'/%3E%3C/svg%3E">
+            </div>"#,
+            "ratio_only_image.html",
+            800,
+            600,
+        );
+        assert_eq!(e.console_eval("let r=document.getElementById('icon').getBoundingClientRect(); r.width+'x'+r.height"),"42x21");
+    }
+
+    #[test]
     fn shadow_sheet_reset_does_not_change_document_rem_sizes() {
         let mut e = load_rendered(
             r#"<!doctype html><style>html {font-size:62.5%} body {margin:0}
@@ -7492,6 +7584,20 @@ mod tests {
         assert_eq!((r, g), (0, 255));
         assert!((127..=128).contains(&b));
         assert_eq!(px_at(&e, 30, 5), (0, 255, 0));
+    }
+
+    #[test]
+    fn image_filter_chain_preserves_order_and_clamps_between_operations() {
+        let red = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let e = load_rendered(
+            &format!(
+                r#"<body style="margin:0"><img style="width:20px;height:20px;filter:brightness(2) invert(100%) contrast(50%)" src="{red}">"#
+            ),
+            "image_filter_chain.html",
+            64,
+            64,
+        );
+        assert_eq!(px_at(&e, 8, 8), (64, 191, 191));
     }
 
     #[test]

@@ -569,7 +569,7 @@ pub(crate) fn parse_inset_value(val: &str, font_size: f32) -> InsetValue {
 /// into an [`InsetValue::Calc`]. The length part is absolutized to px. Terms may appear in either
 /// order. Returns `None` if the expression isn't this shape (caller falls back).
 pub(crate) fn parse_calc_percent(val: &str, font_size: f32) -> Option<InsetValue> {
-    if val.contains("progress(") && val.contains('%') {
+    if (val.contains("progress(") || val.starts_with("calc(")) && val.contains('%') {
         if let Some(math::Quantity::Length(px, pct)) =
             math::parse(val, math::Metrics::current(font_size))
         {

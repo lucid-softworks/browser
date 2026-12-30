@@ -54,6 +54,12 @@ pub(crate) use sizing::*;
 pub(crate) use table::*;
 pub use types::*;
 
+/// Sample dimensions and the natural ratios of dimensionless SVG images.
+pub struct ImageMetrics<'a> {
+    pub sizes: &'a HashMap<dom::NodeId, (f32, f32)>,
+    pub vector_ratios: &'a HashMap<dom::NodeId, f32>,
+}
+
 /// Lay out `doc` (with its computed `styles`) into a tree of positioned boxes that fits a
 /// viewport `viewport_width` pixels wide. Height is driven by content. The returned root box
 /// is positioned at (0, 0); the painter walks it.
@@ -64,6 +70,29 @@ pub fn layout_document(
     viewport_height: f32,
     measurer: &dyn TextMeasurer,
     intrinsic_sizes: &HashMap<dom::NodeId, (f32, f32)>,
+    focused: Option<dom::NodeId>,
+) -> LayoutBox {
+    layout_document_with_images(
+        doc,
+        styles,
+        viewport_width,
+        viewport_height,
+        measurer,
+        ImageMetrics {
+            sizes: intrinsic_sizes,
+            vector_ratios: &HashMap::new(),
+        },
+        focused,
+    )
+}
+
+pub fn layout_document_with_images(
+    doc: &dom::Document,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    viewport_width: f32,
+    viewport_height: f32,
+    measurer: &dyn TextMeasurer,
+    images: ImageMetrics<'_>,
     focused: Option<dom::NodeId>,
 ) -> LayoutBox {
     if let Some(root) = frameset::layout(doc, styles, viewport_width, viewport_height) {
@@ -78,9 +107,11 @@ pub fn layout_document(
     capture_table_spans(doc);
     let mut root = LayoutBox::new(BoxContent::Block, PaintStyle::default(), None);
     let bx_ctx = BuildCtx {
+        slots: Default::default(),
         measurer,
         styles,
-        intrinsic_sizes,
+        intrinsic_sizes: images.sizes,
+        vector_ratios: images.vector_ratios,
         focused,
     };
     root.children = build_children(doc, doc.root(), &bx_ctx);

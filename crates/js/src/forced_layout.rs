@@ -186,14 +186,17 @@ fn measure(
         fonts: font_cache(),
     };
     let page = crate::host_context::page_measurer();
-    layout::layout_document(
+    layout::layout_document_with_images(
         doc,
         styles,
         vw as f32,
         vh as f32,
         page.as_deref()
             .map_or(&measurer as &dyn layout::TextMeasurer, |m| m),
-        &intrinsics,
+        layout::ImageMetrics {
+            sizes: &intrinsics,
+            vector_ratios: &state.vector_ratios.borrow(),
+        },
         None,
     )
 }

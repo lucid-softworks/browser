@@ -279,6 +279,10 @@ fn prepare_document<'a>(doc: &dom::Document, sheets: &'a [css::Stylesheet]) -> S
                 reg.push(pr);
             }
         }
+        for rule in doc.registered_properties.iter() {
+            reg.retain(|r| r.name != rule.name);
+            reg.push(rule.clone());
+        }
         REGISTERED_PROPERTIES.with(|c| *c.borrow_mut() = reg);
     }
     // Collect `@namespace` bindings from all author sheets (later declarations win on duplicate
@@ -1054,7 +1058,8 @@ impl<'a> SelectorIndex<'a> {
         {
             return false;
         }
-        match_selector(doc, id, &entry.compiled.selector, Some(&self.has_cache))
+        entry.compiled.in_adopted_scope(doc, id)
+            && match_selector(doc, id, &entry.compiled.selector, Some(&self.has_cache))
     }
 
     pub(crate) fn build(
@@ -2046,6 +2051,31 @@ pub(crate) fn compute_element_style<'a>(
         } else {
             16.
         };
+    }
+    // Registered lengths inherit their computed value. Resolve em here, before
+    // a descendant with a different font size substitutes the custom property.
+    if !declared_here.is_empty() {
+        let (vw, vh, _) = viewport_metrics();
+        let metrics = crate::math::Metrics {
+            fs: style.font_size.into(),
+            rfs: root_em().into(),
+            vw: vw.into(),
+            vh: vh.into(),
+            ch: None,
+        };
+        REGISTERED_PROPERTIES.with(|c| {
+            for rule in c.borrow().iter() {
+                if rule.syntax.trim() != "<length>" || !declared_here.contains(rule.name.as_str()) {
+                    continue;
+                }
+                if let Some(px) = vars
+                    .get(&rule.name)
+                    .and_then(|value| metrics.length(value, None))
+                {
+                    update_custom_property(&mut vars, &rule.name, Some(&format!("{px}px")));
+                }
+            }
+        });
     }
     if let Some(ratio) = style.line_height_ratio {
         style.line_height = Some(ratio * style.font_size);

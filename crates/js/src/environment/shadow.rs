@@ -282,6 +282,9 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     Ok(())
 }
 fn scoped(css: &str, host: &str) -> String {
+    scoped_group(css, host, 0)
+}
+fn scoped_group(css: &str, host: &str, level: usize) -> String {
     let mut result = String::new();
     let mut rest = css;
     while let Some(i) = rest.find('{') {
@@ -317,6 +320,21 @@ fn scoped(css: &str, host: &str) -> String {
                 }
                 _ => {}
             }
+        }
+        if ["@media", "@supports", "@container", "@layer"]
+            .iter()
+            .any(|at| selector.starts_with(at))
+            && rest[..end].ends_with('}')
+        {
+            result.push_str(selector);
+            result.push('{');
+            // Avoid recursing without bound on deeply nested grouping rules.
+            if level < 64 {
+                result.push_str(&scoped_group(&rest[i + 1..end - 1], host, level + 1));
+            }
+            result.push_str("}\n");
+            rest = &rest[end..];
+            continue;
         }
         if selector.starts_with('@') {
             result.push_str(selector)

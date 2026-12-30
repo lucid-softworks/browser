@@ -21,7 +21,7 @@ mod declaration;
 mod display;
 pub use display::display_value;
 mod filters;
-pub use filters::serialize_filter;
+pub use filters::{serialize_filter, ColorMatrix};
 mod font_face;
 pub use font_face::font_face_range;
 mod gradient;
@@ -2817,6 +2817,20 @@ mod tests {
             "got {}",
             map[&p].font_size
         );
+    }
+
+    #[test]
+    fn nested_percentage_math_waits_for_container_width() {
+        let sheet = css::parse(
+            "div{width:calc((100% / 9) - (8px));max-width:min(970px,90%);min-width:max(5%,10px)}",
+        );
+        let doc = html::parse("<div></div>");
+        let map = cascade(&doc, &[sheet]);
+        let d = &map[&elem(&doc, |e| e.tag == "div")];
+        assert!((d.resolve_width(450.).unwrap() - 42.).abs() < 0.001);
+        assert_eq!(d.max_width.unwrap().resolve(500.), 450.);
+        assert_eq!(d.max_width.unwrap().resolve(1400.), 970.);
+        assert_eq!(d.min_width.unwrap().resolve(100.), 10.);
     }
 
     #[test]
