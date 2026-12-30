@@ -953,7 +953,9 @@ impl Engine {
                     // Start parser-discovered images before stylesheet loading and initial
                     // layout. Only the layout thread selects responsive candidates.
                     let mut image_log = Vec::new();
+
                     let (session, mut snapshot, sess_console) = std::thread::scope(|scope| {
+                        let mut image_job = None;
                         if previewed {
                             let batch = prepare_images(
                                 &final_doc,
@@ -973,10 +975,10 @@ impl Engine {
                             if !batch.is_empty() {
                                 let observer = net::NetworkObserver::current();
                                 let (base, log, bitmaps) = (&base, &mut image_log, &mut images);
-                                scope.spawn(move || {
+                                image_job = Some(scope.spawn(move || {
                                     let _guard = observer.enter();
                                     load_images(batch, base, log, bitmaps);
-                                });
+                                }));
                             }
                         }
                         // Pre-layout the parsed document (inline-CSS only, no network) so the JS session
@@ -987,6 +989,11 @@ impl Engine {
                         // Load @font-face web fonts before scripts so the seed layout measures text in
                         // the right font (the inline cascade below names the family; the face is loaded
                         // here from the page's stylesheets, including external ones like WPT's ahem.css).
+                        let static_page = previewed && !(0..final_doc.len()).any(|i| {
+                            matches!(&final_doc.get(dom::NodeId(i)).data,
+                                dom::NodeData::Element(el) if matches!(el.tag.as_str(), "script" | "iframe" | "frame" | "object" | "embed")
+                                    || el.attrs.keys().any(|name| name.starts_with("on")))
+                        });
                         let initial_rects = if previewed {
                             navigation_css.refresh(
                                 &final_doc,
@@ -1011,11 +1018,10 @@ impl Engine {
                                 images: HashMap::new(),
                                 image_sources: None,
                             };
-                            if fallback {
-                                if let Some(paint) = preview.as_deref_mut() {
-                                    self.paint_text_preview(paint);
-                                }
-                            }
+                            let painted_fallback = fallback
+                                && preview
+                                    .as_deref_mut()
+                                    .is_some_and(|paint| self.paint_text_preview(paint));
                             let LoadState::Loaded { styles, .. } = &mut self.state else {
                                 unreachable!()
                             };
@@ -1025,22 +1031,33 @@ impl Engine {
                                 unreachable!()
                             };
                             *styles = sheets;
-                            self.layout_cache = None;
-                            let dw = ((self.vp_w as f32) * self.scale).round().max(1.) as u32;
-                            let dh = ((self.vp_h as f32) * self.scale).round().max(1.) as u32;
-                            self.ensure_layout(dw, dh, 0.);
-                            // The early frame has no background images yet. Never reuse
-                            // per-node bitmaps from the previous document.
-                            self.bg_bitmaps.clear();
-                            self.canvas_bg = None;
-                            if !painted_prefix && !fallback {
-                                if let Some(paint) = preview.as_deref_mut() {
-                                    if self.paint_prepared_preview(paint) {
-                                        preview = None;
+                            // With a frame already visible and no author code to
+                            // read geometry, the final layout can seed the live JS
+                            // session. Only a full fallback tree can supply early
+                            // backgrounds, since a prefix may omit later rules.
+                            if static_page && (painted_prefix || painted_fallback) {
+                                if painted_prefix {
+                                    self.layout_cache = None;
+                                }
+                                None
+                            } else {
+                                self.layout_cache = None;
+                                let dw = ((self.vp_w as f32) * self.scale).round().max(1.) as u32;
+                                let dh = ((self.vp_h as f32) * self.scale).round().max(1.) as u32;
+                                self.ensure_layout(dw, dh, 0.);
+                                // The early frame has no background images yet. Never reuse
+                                // per-node bitmaps from the previous document.
+                                self.bg_bitmaps.clear();
+                                self.canvas_bg = None;
+                                if !painted_prefix && !fallback {
+                                    if let Some(paint) = preview.as_deref_mut() {
+                                        if self.paint_prepared_preview(paint) {
+                                            preview = None;
+                                        }
                                     }
                                 }
+                                self.layout_snapshot()
                             }
-                            self.layout_snapshot()
                         } else {
                             navigation_css.recycle(&mut early_styles);
                             self.load_web_fonts_early(&final_doc, &base, &mut navigation_css);
@@ -1058,6 +1075,13 @@ impl Engine {
                                 self.is_dark,
                             )
                         };
+                        // The styled preview already knows which backgrounds are in
+                        // the box tree. On static pages overlap one batch with the
+                        // remaining parser images, after delivering the first frame.
+                        // Scripts may remove or replace these URLs before first layout.
+                        if static_page && image_job.as_ref().is_some_and(|job| !job.is_finished()) {
+                            self.load_preview_backgrounds(&meta.final_url);
+                        }
                         // Start a persistent JS runtime: runs classic scripts + ES modules and stays
                         // alive so event handlers/timers keep working. Returns the initial snapshot.
                         final_doc.picture_in_picture_enabled = self.picture_in_picture_enabled
@@ -1900,6 +1924,27 @@ impl Engine {
             next.insert(id, cov);
         }
         self.mask_bitmaps = next;
+    }
+
+    fn load_preview_backgrounds(&mut self, base: &str) {
+        let Some(cache) = &self.layout_cache else {
+            return;
+        };
+        let mut targets = Vec::new();
+        collect_bg_targets(&cache.root, &mut targets);
+        let mut seen = std::collections::HashSet::new();
+        let missing: Vec<_> = targets
+            .iter()
+            .flat_map(|(_, _, layers)| layers)
+            .map(|bg| &bg.url)
+            .filter(|&url| {
+                !url.trim().starts_with("data:")
+                    && seen.insert(url)
+                    && !self.bg_sources.contains_key(url)
+            })
+            .take(MAX_CONCURRENT_IMAGE_FETCHES)
+            .collect();
+        load_bg_sources(&missing, base, self.font.as_ref(), &mut self.bg_sources);
     }
 
     /// Build a per-box `background-image` bitmap for every box with `extras.background_images`: fetch

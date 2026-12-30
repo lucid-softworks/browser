@@ -871,6 +871,18 @@ pub(crate) fn load_bg_sources(
 
 #[test]
 fn background_requests_overlap_before_either_response() {
+    check_image_overlap(None);
+}
+
+#[test]
+fn static_preview_overlaps_background_and_parser_image_requests() {
+    check_image_overlap(Some(
+        "<!doctype html><body style='background-image:url(a.svg)'>Hello<img src=b.svg>",
+    ));
+}
+
+#[cfg(test)]
+fn check_image_overlap(page: Option<&'static str>) {
     use std::io::{BufRead, BufReader, Write};
     use std::time::{Duration, Instant};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -879,6 +891,8 @@ fn background_requests_overlap_before_either_response() {
     let server = std::thread::spawn(move || {
         let start = Instant::now();
         let mut clients = Vec::new();
+        let mut served_page = false;
+        let mut paths = Vec::new();
         while clients.len() < 2 && start.elapsed() < Duration::from_secs(5) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
@@ -888,10 +902,19 @@ fn background_requests_overlap_before_either_response() {
                         .unwrap();
                     let mut reader = BufReader::new(&mut stream);
                     let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let path = line.split_whitespace().nth(1).unwrap().to_owned();
+                    line.clear();
                     while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
                         line.clear();
                     }
-                    clients.push(stream);
+                    if let Some(body) = page.filter(|_| !served_page) {
+                        served_page = true;
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    } else {
+                        paths.push(path);
+                        clients.push(stream);
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(5))
@@ -900,10 +923,26 @@ fn background_requests_overlap_before_either_response() {
             }
         }
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2"/></svg>"#;
+        assert_eq!(
+            clients.len(),
+            2,
+            "both images must be requested before either response"
+        );
+        paths.sort();
+        assert_eq!(paths, ["/a.svg", "/b.svg"]);
         for mut client in clients {
             write!(client,"HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{svg}",svg.len()).unwrap();
         }
     });
+    if page.is_some() {
+        let mut engine = Engine::new();
+        engine.set_viewport(160, 100, 1.);
+        assert_eq!(engine.load_page(&base, |_| {}), 0);
+        server.join().unwrap();
+        assert_eq!(engine.bg_sources.len(), 1);
+        assert!(engine.canvas_bg.is_some());
+        return;
+    }
     let mut images = HashMap::new();
     load_bg_sources(
         &[&"a.svg".to_owned(), &"b.svg".to_owned()],

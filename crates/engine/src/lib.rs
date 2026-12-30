@@ -14413,7 +14413,8 @@ mod tests {
                 }
                 html.write_all(&[b' '; 2048]).unwrap();
             }
-            html.write_all(b"<p>Tail</p>").unwrap();
+            html.write_all(b"<p id=tail style='width:93px'>Tail</p>")
+                .unwrap();
             drop(html);
             css.join().unwrap();
             early
@@ -14430,6 +14431,12 @@ mod tests {
         );
         assert!(server.join().unwrap());
         assert!(engine.visible_text().contains("Tail"));
+        // The preview did not include this element. The scriptless page's
+        // live session must still receive its final geometry.
+        assert_eq!(
+            engine.console_eval("document.getElementById('tail').getBoundingClientRect().width"),
+            "93"
+        );
     }
 
     fn check_linked_preview(head: usize, padding: usize) {
