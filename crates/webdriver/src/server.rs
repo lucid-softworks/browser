@@ -1701,6 +1701,11 @@ fn element_click(id: &str, eid: &str, sessions: &Mutex<Sessions>) -> WdResult {
         // dispatch_click takes device px; rect is CSS px, so multiply by scale.
         s.engine.dispatch_click(cx * s.scale, cy * s.scale);
         for _ in 0..5 {
+            // with_session follows this request on return. Do not let timers on
+            // the outgoing document delay or replace the click destination.
+            if s.engine.has_pending_navigation() {
+                break;
+            }
             s.engine.tick();
         }
         Ok(Json::Null)
@@ -2068,6 +2073,27 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned()
+    }
+
+    #[test]
+    fn link_click_precedes_later_navigation_from_outgoing_page() {
+        let sessions = Mutex::default();
+        let id = create_session(&sessions, r#"{"capabilities":{}}"#);
+        let el = execute_sync(
+            &id,
+            r#"{"script":"const a = document.createElement('a'); a.textContent = 'Open'; a.href = 'data:text/html,Destination'; a.onclick = () => setTimeout(() => setTimeout(() => location.href = 'data:text/html,Later', 0), 0); document.body.appendChild(a); return a;"}"#,
+            &sessions,
+        ).unwrap();
+        element_click(
+            &id,
+            el.get(ELEMENT_KEY).unwrap().as_str().unwrap(),
+            &sessions,
+        )
+        .unwrap();
+        assert_eq!(
+            get_url(&id, &sessions).unwrap().as_str(),
+            Some("data:text/html,Destination")
+        );
     }
 
     #[test]

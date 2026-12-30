@@ -108,6 +108,14 @@ pub struct HostContextGuard {
 }
 
 impl HostContext {
+    pub fn has_pending_navigation(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .navigation
+            .is_some()
+    }
+
     pub fn set_script_prompt(&self, prompt: crate::ScriptPrompt) {
         self.0
             .lock()
