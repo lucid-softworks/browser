@@ -277,6 +277,7 @@ pub(crate) fn snapshot_frames(scope: &mut Ctx) -> Vec<FrameSnapshot> {
 
 /// One live iframe browsing context, keyed by the host `<iframe>` element's node id (page side).
 struct FrameRealm {
+    writer: Option<String>,
     node_id: u32,
     context: Realm,
     parent: Realm,
@@ -306,6 +307,56 @@ fn with_frames<T>(
 ) -> T {
     let registry = frame_registry(scope);
     callback(&registry, scope)
+}
+
+pub(crate) enum FrameWrite<'a> {
+    Open,
+    Append(&'a str),
+    Close,
+}
+
+/// The initial about:blank document exposes parent-arena wrappers for adoption.
+/// Keep the parser input on the live frame so navigation discards partial writes.
+/// Publish the joined markup to the child renderer without executing scripts twice.
+pub(crate) fn write_blank_frame(scope: &mut Ctx, id: dom::NodeId, action: FrameWrite<'_>) {
+    let parent = scope.object_addr(&scope.global_this());
+    with_frames(scope, |frames, scope| {
+        let mut frames = frames.borrow_mut();
+        let Some(frame) = frames.iter_mut().find(|f| {
+            f.alive
+                && !f.is_aux
+                && f.same_origin_parent
+                && f.node_id as usize == id.0
+                && scope.object_addr(&f.parent.global) == parent
+        }) else {
+            return;
+        };
+        let Some(state) = scope.realm_resource_for_host::<HostState>(&frame.context.global) else {
+            return;
+        };
+        if state.page_url.borrow().as_str() != "about:blank" {
+            return;
+        }
+        match action {
+            FrameWrite::Open => {
+                frame.writer = Some(String::new());
+                state.doc.replace(dom::Document::new());
+            }
+            FrameWrite::Append(text) => {
+                if let Some(writer) = frame.writer.as_mut() {
+                    writer.push_str(text);
+                }
+                return;
+            }
+            FrameWrite::Close => {
+                let Some(text) = frame.writer.take() else {
+                    return;
+                };
+                state.doc.replace(parse_frame_text(&text));
+            }
+        }
+        state.bump_dom_version();
+    });
 }
 
 /// Drop all frame realms (called on session teardown, before the interpreter).
@@ -855,6 +906,7 @@ fn build_browsing_context(
     let replaced = remove_frame(scope, node_id, parent_addr);
     with_frames(scope, |r, _scope| {
         r.borrow_mut().push(FrameRealm {
+            writer: None,
             node_id,
             context: ctx_global,
             parent,

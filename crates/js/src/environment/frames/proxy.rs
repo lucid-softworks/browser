@@ -1,4 +1,5 @@
 use super::*;
+use crate::iframe::{write_blank_frame, FrameWrite};
 type Trap = fn(&mut Ctx, Value, &str, &[Value]) -> Js;
 fn proxy(ctx: &mut Ctx, target: Value, owner: &Value, trap: Trap, set: bool) -> Js {
     let handler = Value::Obj(ctx.new_object());
@@ -188,7 +189,12 @@ fn write(ctx: &mut Ctx, doc: Value, op: &'static str, args: &[Value]) -> Js {
         if !ctx.values_strict_equal(&current, &doc) {
             return Ok(if op == "open" { doc } else { Undefined });
         }
+        let id = ctx.member_get(&el, "__node")?;
+        let node = wrappers::node_id(ctx, &id);
         if op == "open" {
+            if let Some(node) = node {
+                write_blank_frame(ctx, node, FrameWrite::Open);
+            }
             let generation = navigation::begin_load(ctx, &el)?;
             hidden(ctx, &doc, "__writeGeneration", Num(generation))?;
             let body = ctx.member_get(&doc, "body")?;
@@ -200,6 +206,11 @@ fn write(ctx: &mut Ctx, doc: Value, op: &'static str, args: &[Value]) -> Js {
         // open supersedes it, even if its load task is already queued.
         if let Num(generation) = ctx.member_get(&doc, "__writeGeneration")? {
             hidden(ctx, &doc, "__writeGeneration", Undefined)?;
+            if number(ctx, &el, "__frameLoadGeneration")? == generation {
+                if let Some(node) = node {
+                    write_blank_frame(ctx, node, FrameWrite::Close);
+                }
+            }
             navigation::finish_load(ctx, &el, generation, true, false)?;
         }
         return Ok(Undefined);
@@ -213,6 +224,19 @@ fn write(ctx: &mut Ctx, doc: Value, op: &'static str, args: &[Value]) -> Js {
     }
     if op == "writeln" {
         html.push('\n')
+    }
+    if let Num(generation) = ctx.member_get(&doc, "__writeGeneration")? {
+        let view = ctx.member_get(&doc, "defaultView")?;
+        let el = ctx.member_get(&view, "frameElement")?;
+        let current = ctx.member_get(&el, "__cdocWrap")?;
+        if ctx.values_strict_equal(&current, &doc)
+            && number(ctx, &el, "__frameLoadGeneration")? == generation
+        {
+            let id = ctx.member_get(&el, "__node")?;
+            if let Some(node) = wrappers::node_id(ctx, &id) {
+                write_blank_frame(ctx, node, FrameWrite::Append(&html));
+            }
+        }
     }
     let tmp = invoke(ctx, &doc, "createElement", &[Value::str("div")])?;
     ctx.member_set(&tmp, "innerHTML", Value::str(html))?;
