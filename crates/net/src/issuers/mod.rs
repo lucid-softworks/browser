@@ -27,7 +27,7 @@ impl WithIssuers {
 }
 
 pub(super) fn config() -> Option<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::tls_provider();
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
         .build()
@@ -97,12 +97,9 @@ mod tests {
         let name = ServerName::try_from("www.suzannecollinsbooks.com").unwrap();
         let verifier = |roots| {
             WithIssuers::new(
-                WebPkiServerVerifier::builder_with_provider(
-                    Arc::new(roots),
-                    Arc::new(rustls::crypto::ring::default_provider()),
-                )
-                .build()
-                .unwrap(),
+                WebPkiServerVerifier::builder_with_provider(Arc::new(roots), crate::tls_provider())
+                    .build()
+                    .unwrap(),
             )
         };
         let v = verifier(rustls::RootCertStore::from_iter(
