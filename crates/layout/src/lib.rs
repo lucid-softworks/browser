@@ -3292,6 +3292,40 @@ mod tests {
     }
 
     #[test]
+    fn measured_column_header_leaves_remaining_height_for_scrollports() {
+        let mut doc = dom::Document::new();
+        let column = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            column,
+            "style",
+            "display:flex;flex-direction:column;height:200px",
+        );
+        let header = doc.append_element(column, "div");
+        set_attr(
+            &mut doc,
+            header,
+            "style",
+            "display:flex;flex-direction:column;flex-shrink:0;max-height:100px",
+        );
+        let label = doc.append_element(header, "div");
+        set_attr(&mut doc, label, "style", "height:30px;flex-shrink:0");
+        let results = doc.append_element(header, "div");
+        let contents = doc.append_element(column, "div");
+        for id in [results, contents] {
+            set_attr(&mut doc, id, "style", "overflow:auto;flex-grow:1");
+            let list = doc.append_element(id, "div");
+            set_attr(&mut doc, list, "style", "height:500px");
+        }
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, header).height, 100.);
+        assert_eq!(rect_of(&tree, results).height, 70.);
+        assert_eq!(rect_of(&tree, contents).y, 100.);
+        assert_eq!(rect_of(&tree, contents).height, 100.);
+    }
+
+    #[test]
     fn column_scrollport_counts_preserved_lines_before_flex_shrink() {
         for (text, height, expected) in [
             ("one\ntwo\nthree\n", 100, 60.),

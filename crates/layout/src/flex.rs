@@ -849,10 +849,54 @@ pub(crate) fn layout_flex_with_height(
 
         // Column bases only estimate wrapped content. Distribute the remaining
         // height after measuring it, or a spacer can push the footer offscreen.
-        if !main_horizontal && main_avail.is_finite() && free > 0. {
+        if !main_horizontal && main_avail.is_finite() {
             let total_grow: f32 = line.iter().map(|&mi| metas[mi].grow).sum();
             let remaining = main_box - total_gap - line.iter().map(|&mi| extents[mi]).sum::<f32>();
-            if total_grow > 0. && remaining > 0. {
+            if remaining < 0. {
+                // An auto-sized sibling may have grown to its content minimum
+                // during measurement. Scrollports can absorb the extra deficit.
+                // Freeze each at its minimum before sharing the rest.
+                let mut candidates = Vec::new();
+                for &mi in line {
+                    let meta = &metas[mi];
+                    let child = &boxx.children[meta.idx];
+                    let weight = meta.shrink * (meta.base_main - meta.main_edges).max(0.);
+                    if weight > 0. && child.style.clips_overflow {
+                        let min = flex_outer_height(
+                            child,
+                            styles,
+                            meta.main_edges,
+                            definite_height,
+                            false,
+                        );
+                        if extents[mi] > min {
+                            candidates.push((mi, weight, min));
+                        }
+                    }
+                }
+                let mut deficit = -remaining;
+                while !candidates.is_empty() && deficit > 0. {
+                    let total: f32 = candidates.iter().map(|&(_, weight, _)| weight).sum();
+                    let share = deficit / total;
+                    let count = candidates.len();
+                    candidates.retain(|&(mi, weight, min)| {
+                        let target = extents[mi] - share * weight;
+                        if target <= min {
+                            deficit -= extents[mi] - min;
+                            extents[mi] = min;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if count == candidates.len() {
+                        for &(mi, weight, _) in &candidates {
+                            extents[mi] -= share * weight;
+                        }
+                        break;
+                    }
+                }
+            } else if free > 0. && total_grow > 0. && remaining > 0. {
                 for &mi in line {
                     let meta = &metas[mi];
                     let grown = extents[mi] + remaining * meta.grow / total_grow;
