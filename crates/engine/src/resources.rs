@@ -1055,6 +1055,57 @@ struct LazyImages {
     pending: std::collections::HashSet<dom::NodeId>,
     started: std::collections::HashSet<dom::NodeId>,
     last_view: Option<(f32, f32)>,
+    downloads: Option<LazyDownloads>,
+}
+
+// Workers hold the queue only while taking a URL. Dropping a document
+// cancels the remaining queue and disconnects its private result channel.
+struct LazyDownloads {
+    _queue: std::sync::Arc<std::sync::Mutex<std::vec::IntoIter<String>>>,
+    results: std::sync::mpsc::Receiver<(String, Result<DecodedImage, String>)>,
+}
+
+impl LazyDownloads {
+    fn start(batch: &ImageBatch, images: &PageImages) -> Option<Self> {
+        use std::sync::{mpsc, Arc, Mutex};
+        let urls: Vec<_> = batch
+            .targets
+            .iter()
+            .map(|(_, url, _)| url.clone())
+            .collect();
+        let count = urls.len().min(MAX_CONCURRENT_IMAGE_FETCHES);
+        let queue = Arc::new(Mutex::new(urls.into_iter()));
+        let budget = Arc::new(ImageBudget::new(images));
+        let (send, results) = mpsc::channel();
+        let mut started = false;
+        for _ in 0..count {
+            let queue = Arc::downgrade(&queue);
+            let send = send.clone();
+            let budget = budget.clone();
+            let observer = net::NetworkObserver::current();
+            let worker = std::thread::Builder::new()
+                .name("lazy-image".into())
+                .spawn(move || {
+                    let _guard = observer.enter();
+                    while let Some(url) = queue.upgrade().and_then(|q| q.lock().ok()?.next()) {
+                        let result = net::fetch(&url)
+                            .and_then(|response| {
+                                decode_any_image(&response.body, &response.content_type, &url)
+                                    .ok_or_else(|| "decode failed".to_owned())
+                            })
+                            .and_then(|image| budget.retain(image));
+                        if send.send((url, result)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            started |= worker.is_ok();
+        }
+        started.then_some(Self {
+            _queue: queue,
+            results,
+        })
+    }
 }
 
 impl LazyImages {
@@ -1091,6 +1142,92 @@ impl ImageSources {
         }
     }
 
+    // Only the viewport pass calls this, after the ordinary eager batch.
+    // Local images and aliases of ready resources can still resolve inline.
+    pub(crate) fn start_nearby(
+        &mut self,
+        doc: &dom::Document,
+        base: &str,
+        console: &mut Vec<String>,
+        images: &mut PageImages,
+    ) -> bool {
+        let batch = prepare_images(doc, base, console, self, images);
+        if let Some(lazy) = &mut self.lazy {
+            if !batch.targets.is_empty()
+                && batch.targets.iter().all(|(id, url, object)| {
+                    !object
+                        && lazy.started.contains(id)
+                        && (url.starts_with("https://") || url.starts_with("http://"))
+                })
+            {
+                if let Some(downloads) = LazyDownloads::start(&batch, images) {
+                    lazy.downloads = Some(downloads);
+                    let mut needs_layout = false;
+                    for (id, owner) in batch.aliases {
+                        if let Some(bitmap) = images.get(&owner).cloned() {
+                            images.insert(id, bitmap);
+                            needs_layout = true;
+                        }
+                    }
+                    return !needs_layout;
+                }
+            }
+        }
+        load_images(batch, base, console, images);
+        false
+    }
+
+    pub(crate) fn poll_lazy(&mut self, console: &mut Vec<String>, images: &mut PageImages) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let Some(lazy) = &mut self.lazy else {
+            return false;
+        };
+        let Some(downloads) = &lazy.downloads else {
+            return false;
+        };
+        let mut changed = false;
+        let mut budget = None;
+        loop {
+            let (url, result) = match downloads.results.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    lazy.downloads = None;
+                    lazy.last_view = None;
+                    break;
+                }
+            };
+            // A script may have replaced the candidate or removed the node.
+            // Match the current request, including any new aliases, and
+            // account for other bitmaps added while the download ran.
+            let mut nodes = self
+                .active
+                .iter()
+                .filter_map(|(&id, (current, object))| (!object && current == &url).then_some(id))
+                .peekable();
+            if nodes.peek().is_none() {
+                continue;
+            }
+            match result.and_then(|image| {
+                budget
+                    .get_or_insert_with(|| ImageBudget::new(images))
+                    .retain(image)
+            }) {
+                Ok(image) => {
+                    let bitmap = std::sync::Arc::new(image);
+                    for id in nodes {
+                        if let std::collections::hash_map::Entry::Vacant(entry) = images.entry(id) {
+                            entry.insert(bitmap.clone());
+                            changed = true;
+                        }
+                    }
+                }
+                Err(error) => console.push(format!("[failed to load image: {url} — {error}]")),
+            }
+        }
+        changed
+    }
+
     pub(crate) fn admit_nearby(
         &mut self,
         root: &layout::LayoutBox,
@@ -1101,7 +1238,10 @@ impl ImageSources {
         let Some(lazy) = &mut self.lazy else {
             return false;
         };
-        if lazy.pending.is_empty() || (!resized && lazy.last_view == Some((x, y))) {
+        if lazy.downloads.is_some()
+            || lazy.pending.is_empty()
+            || (!resized && lazy.last_view == Some((x, y)))
+        {
             return false;
         }
         lazy.last_view = Some((x, y));

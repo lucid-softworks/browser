@@ -1135,12 +1135,17 @@ impl Engine {
                 {
                     let dw = ((self.vp_w as f32) * self.scale).round().max(1.0) as u32;
                     let dh = ((self.vp_h as f32) * self.scale).round().max(1.0) as u32;
-                    if self.ensure_layout(dw, dh, 0.0) {
+                    let changed = self.layout_pass(dw, dh, 0.);
+                    // Give initial CSS backgrounds access to pooled connections
+                    // before starting the lower-priority lazy image queue.
+                    self.update_bg_image_bitmaps();
+                    let resized = self.layout_nearby_images(dw, dh, 0., changed);
+                    if resized {
+                        self.update_bg_image_bitmaps();
+                    }
+                    if changed || resized {
                         self.push_layout_rects();
                     }
-                    // Compose background-image bitmaps now so the first paint shows them (render's
-                    // own ensure_layout sees a valid cache and won't recompose them).
-                    self.update_bg_image_bitmaps();
                 }
                 self.scroll_to_initial_fragment();
                 // The sheet is now applied and handlers can measure the updated layout.
@@ -1429,6 +1434,23 @@ impl Engine {
         self.adopt_frame_snapshot(snapshot, lines)
     }
 
+    pub(crate) fn poll_lazy_images(&mut self) -> bool {
+        let LoadState::Loaded {
+            image_sources: Some(sources),
+            images,
+            console,
+            ..
+        } = &mut self.state
+        else {
+            return false;
+        };
+        let changed = sources.poll_lazy(console, images);
+        if changed {
+            self.layout_cache = None;
+        }
+        changed
+    }
+
     /// Recompute the cascade + layout for the current viewport into `layout_cache`, unless a
     /// cached tree for this exact device size is already present. This is the expensive part of
     /// rendering; keeping it out of the scroll path makes scrolling cheap (paint-only).
@@ -1438,6 +1460,11 @@ impl Engine {
     /// layout was reused unchanged.
     pub(crate) fn ensure_layout(&mut self, dw: u32, dh: u32, header_h: f32) -> bool {
         let changed = self.layout_pass(dw, dh, header_h);
+        self.layout_nearby_images(dw, dh, header_h, changed) || changed
+    }
+
+    // Return true only if an immediately available image required another layout.
+    fn layout_nearby_images(&mut self, dw: u32, dh: u32, header_h: f32, changed: bool) -> bool {
         if let (
             Some(cache),
             LoadState::Loaded {
@@ -1456,10 +1483,13 @@ impl Engine {
                 cache.clamp_scroll_y(self.scroll_y),
                 changed,
             ) {
+                let deferred = sources.start_nearby(doc, &base_url(doc, url), console, images);
+                if deferred {
+                    return false;
+                }
                 // No script or viewport change intervenes between the two passes.
                 // New intrinsic sizes require layout but leave the cascade intact.
                 if self.animations.is_empty() {
-                    refresh_images(doc, &base_url(doc, url), console, sources, images);
                     let cache = self.layout_cache.take().unwrap();
                     return self.rebuild_boxes(
                         dw,
@@ -1472,7 +1502,7 @@ impl Engine {
                 return self.layout_pass(dw, dh, header_h);
             }
         }
-        changed
+        false
     }
 
     fn layout_pass(&mut self, dw: u32, dh: u32, header_h: f32) -> bool {
@@ -2178,6 +2208,7 @@ impl Engine {
 
     /// Render into pixel storage returned by a previous shell frame.
     pub fn render_reusing(&mut self, pixels: Vec<u8>) -> Framebuffer {
+        self.poll_lazy_images();
         self.framebuffer = None;
         let _host = self.js_context.enter();
         let dw = ((self.vp_w as f32) * self.scale).round().max(1.0) as u32;

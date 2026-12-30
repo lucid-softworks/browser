@@ -9897,6 +9897,55 @@ mod tests {
     }
 
     #[test]
+    fn nearby_lazy_downloads_finish_after_navigation_and_respect_source_changes() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::time::{Duration, Instant};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            BufReader::new(&stream)
+                .lines()
+                .map_while(Result::ok)
+                .take_while(|line| !line.is_empty())
+                .for_each(drop);
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="17" height="9"></svg>"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{svg}", svg.len()).unwrap();
+        });
+        let mut engine = load_rendered(
+            &format!(
+                r#"<body>
+            <img id="changed" loading="lazy" width="50" height="50" src="http://{addr}/image">
+            <img id="peer" loading="lazy" width="50" height="50" src="http://{addr}/image">
+            <img id="alias" loading="lazy" width="50" height="50" src="http://{addr}/image">"#
+            ),
+            "delayed-lazy-image.html",
+            400,
+            300,
+        );
+        assert_eq!(engine.console_eval("peer.naturalWidth"), "0");
+        engine.console_eval("changed.src='data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%227%22%20height=%223%22%3E%3C/svg%3E'");
+        engine.render();
+        release.send(()).unwrap();
+        server.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if engine.tick() && engine.console_eval("peer.naturalWidth") == "17" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "lazy image did not repaint");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            engine
+                .console_eval("[changed.naturalWidth,peer.naturalWidth,alias.naturalWidth].join()"),
+            "7,17,17"
+        );
+    }
+
+    #[test]
     fn sized_lazy_images_load_on_scroll_and_remain_available() {
         let dir = std::env::temp_dir().join(format!("lazy-image-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
