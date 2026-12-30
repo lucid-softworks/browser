@@ -279,6 +279,7 @@ pub struct Engine {
     reduced_motion: bool,
     contrast: style::ContrastPreference,
     forced_colors: bool,
+    last_navigation_was_download: bool,
     /// Cached layout tree so scrolling only re-paints (no re-cascade / re-layout).
     layout_cache: Option<LayoutCache>,
     skipped_content: HashMap<dom::NodeId, (f32, f32)>,

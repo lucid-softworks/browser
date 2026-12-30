@@ -450,6 +450,7 @@ impl Engine {
             reduced_motion: false,
             contrast: style::ContrastPreference::NoPreference,
             forced_colors: false,
+            last_navigation_was_download: false,
             layout_cache: None,
             skipped_content: HashMap::new(),
             element_scroll_offsets: HashMap::new(),
@@ -742,12 +743,24 @@ impl Engine {
     pub fn load_page(&mut self, url: &str, preview: impl FnMut(Framebuffer)) -> i32 {
         self.load_page_with_body(url, None, preview)
     }
+    /// Returns `true` if the most recent navigation handed off its response to the active
+    /// `net::DownloadHandler` instead of replacing the current document.
+    pub fn last_navigation_was_download(&self) -> bool {
+        self.last_navigation_was_download
+    }
+
     pub fn load_page_with_body(
         &mut self,
         url: &str,
         body: Option<&str>,
         mut preview: impl FnMut(Framebuffer),
     ) -> i32 {
+        // When a download handler is active, preserve the current document and session until the
+        // response commits body chunks so attachment downloads leave the active page intact.
+        if net::has_download_handler() {
+            self.prepare_navigation();
+            return self.load_url_inner(url, false, Some(&mut preview), None, body);
+        }
         // Wait for author code and child realms to stop, but allow one old
         // heap to be released in parallel. Join it by the next load or close.
         self.retiring = self.session.take().map(js::Session::retire);
@@ -908,15 +921,7 @@ impl Engine {
         }
     }
 
-    fn load_url_inner(
-        &mut self,
-        url: &str,
-        fetch_icon: bool,
-        mut preview: Option<&mut dyn FnMut(Framebuffer)>,
-        deadline: Option<Instant>,
-        body: Option<&str>,
-    ) -> i32 {
-        let _host = self.js_context.enter();
+    fn reset_for_navigation(&mut self) {
         self.font_faces.clear();
         self.animations = Default::default();
         self.web_font_cache.begin_navigation();
@@ -943,7 +948,7 @@ impl Engine {
         self.frame_snapshots = None;
         self.frame_canvas_lists = None;
         self.frame_scroll_offsets = None;
-        self.session = None; // drop the previous page's runtime (stops its thread)
+        self.retiring = self.session.take().map(js::Session::retire);
         self.selection = None; // a new page starts with nothing selected
         js::set_active_selection(None); // and no programmatic (::selection) selection
         self.js_context.set_pointer_focus(false);
@@ -957,12 +962,27 @@ impl Engine {
         self.verified_ipfs = false;
         self.favicon = None; // and no site icon until this page's loads
         net::clear_network_log(); // devtools Network tab tracks this navigation's requests
+    }
+
+    fn load_url_inner(
+        &mut self,
+        url: &str,
+        fetch_icon: bool,
+        mut preview: Option<&mut dyn FnMut(Framebuffer)>,
+        deadline: Option<Instant>,
+        body: Option<&str>,
+    ) -> i32 {
+        let _host = self.js_context.enter();
+        self.last_navigation_was_download = false;
 
         // URL fixup (shared with every other shell via `net::fixup_url`): a schemeless address-bar
         // entry becomes `https://…`; authority-less schemes (`about:blank`, `data:…`) pass through.
         let fixup = match net::navigation_target(url) {
             Ok(fixup) => fixup,
-            Err(error) => return self.navigation_failed(url.to_owned(), error),
+            Err(error) => {
+                self.reset_for_navigation();
+                return self.navigation_failed(url.to_owned(), error);
+            }
         };
         let streaming = self.frame_cb.is_some();
 
@@ -977,10 +997,15 @@ impl Engine {
         let mut prefix_styles = None;
         let mut pending_css: Option<PendingCss> = None;
         let navigation_start = Instant::now();
+        let mut reset_done = false;
         let (parser, result) = loop {
             let mut parser = html::StreamParser::new();
             let mut last_paint: Option<Instant> = None;
             let result = net::navigate_with_body(&target, deadline, body, &mut |chunk, hint| {
+                if !reset_done {
+                    self.reset_for_navigation();
+                    reset_done = true;
+                }
                 // Try an early screen of text, then retry at bounded prefix boundaries. The full
                 // parse will check the base URL and stylesheet list again.
                 let before = parser.bytes().len();
@@ -1070,6 +1095,15 @@ impl Engine {
             break (parser, result);
         };
 
+        if let Err(ref e) = result {
+            if e.category == net::DOWNLOAD_HANDOFF_CATEGORY {
+                self.last_navigation_was_download = true;
+                return 0;
+            }
+        }
+        if !reset_done {
+            self.reset_for_navigation();
+        }
         // Small documents can reach EOF before a prefix paint. Give
         // them the same source-validated stylesheet reuse as a preview.
         let next_css = self.take_navigation_css();
