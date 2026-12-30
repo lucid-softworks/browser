@@ -549,6 +549,34 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_nowrap_citations_move_with_the_last_word() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            row,
+            "style",
+            "width:72px;font-size:10px;line-height:12px",
+        );
+        doc.append_child(row, dom::NodeData::Text("first word.".into()));
+        for citation in ["1", "2"] {
+            let marker = doc.append_element(row, "span");
+            set_attr(&mut doc, marker, "style", "white-space:nowrap");
+            for part in ["[", citation, "]"] {
+                let span = doc.append_element(marker, "span");
+                doc.append_child(span, dom::NodeData::Text(part.into()));
+            }
+        }
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 200., 100., &Stub, &HashMap::new(), None);
+        let runs = collect_text_box_list(&tree);
+        assert_eq!(runs.len(), 8);
+        assert_eq!(runs[1].dimensions.content.x, 0.);
+        assert_eq!(runs[1].dimensions.content.y, 12.);
+        assert_eq!(runs[7].dimensions.content.x, 60.);
+    }
+
+    #[test]
     fn wrapping_parent_moves_a_whole_nowrap_label_across_nested_styles() {
         let mut doc = dom::Document::new();
         let row = doc.append_element(doc.root(), "div");

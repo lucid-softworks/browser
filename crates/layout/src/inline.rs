@@ -81,6 +81,29 @@ pub(crate) fn layout_inline_children(
             }
             start = end;
         }
+        // An adjacent nowrap span (for example a footnote marker) can
+        // belong to the preceding word. Measure the entire sequence at
+        // its first break opportunity, including consecutive markers.
+        if spans.has_nowrap {
+            let mut start = 0;
+            while start < items.len() {
+                let mut end = spans.wrap_groups.get(&start).map_or(start + 1, |g| g.1);
+                while let Some(&(suffix_width, next)) = spans.wrap_groups.get(&end) {
+                    if !joins_word_boundary(&items[end - 1], &items[end], true) {
+                        break;
+                    }
+                    let head = spans
+                        .wrap_groups
+                        .entry(start)
+                        .or_insert_with(|| (items[start].metrics(measurer).0, end));
+                    head.0 += suffix_width;
+                    head.1 = next;
+                    spans.wrap_groups.remove(&end);
+                    end = next;
+                }
+                start = end;
+            }
+        }
     }
 
     // Floats constrain line boxes, not the block or percentage sizing of its children.
@@ -989,6 +1012,7 @@ pub(crate) enum TextAlignLocal {
 
 #[derive(Default)]
 struct InlineSpans {
+    has_nowrap: bool,
     pointer_parent: Option<dom::NodeId>,
     pointer_targets: HashMap<dom::NodeId, dom::NodeId>,
     decorations: HashMap<dom::NodeId, (Edges, Edges)>,
@@ -997,6 +1021,10 @@ struct InlineSpans {
 }
 
 fn joins_inline_word(left: &InlineItem, right: &InlineItem) -> bool {
+    joins_word_boundary(left, right, false)
+}
+
+fn joins_word_boundary(left: &InlineItem, right: &InlineItem, nowrap_suffix: bool) -> bool {
     let (
         InlineItem::Word {
             text: a,
@@ -1020,7 +1048,11 @@ fn joins_inline_word(left: &InlineItem, right: &InlineItem) -> bool {
     else {
         return false;
     };
-    if first == second
+    if nowrap_suffix {
+        if r.white_space != style::WhiteSpace::Nowrap {
+            return false;
+        }
+    } else if first == second
         || [l, r]
             .iter()
             .any(|s| s.white_space != style::WhiteSpace::Normal || s.emergency_wrap)
@@ -1047,7 +1079,7 @@ fn nowrap_width(items: &[InlineItem], measurer: &dyn TextMeasurer) -> Option<f32
         else {
             return None;
         };
-        if style.white_space != style::WhiteSpace::Nowrap || (i == 0 && !leads_space) {
+        if style.white_space != style::WhiteSpace::Nowrap {
             return None;
         }
         if i > 0 && *leads_space {
@@ -1342,6 +1374,7 @@ fn collect_inline_items(
                 }
                 if parent_wraps && child.style.white_space == style::WhiteSpace::Nowrap {
                     if let Some(width) = nowrap_width(&out[start..], measurer) {
+                        spans.has_nowrap = true;
                         spans.wrap_groups.insert(start, (width, out.len()));
                     }
                 }
