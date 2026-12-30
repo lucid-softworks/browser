@@ -4691,6 +4691,39 @@ mod tests {
     }
 
     #[test]
+    fn fixed_sidebar_uses_static_position_after_a_float() {
+        let mut doc = dom::Document::new();
+        doc.quirks_mode = false;
+        let root = doc.append_element(doc.root(), "div");
+        let page = doc.append_element(root, "div");
+        set_attr(&mut doc, page, "style", "width:600px;margin:30px auto 0");
+        let article = doc.append_element(page, "div");
+        set_attr(
+            &mut doc,
+            article,
+            "style",
+            "float:left;width:100%;height:800px",
+        );
+        let sidebar = doc.append_element(page, "div");
+        for (inset, x, y) in [
+            ("", 100., 0.),
+            ("left:12px", 12., 0.),
+            ("top:50px", 100., 20.),
+        ] {
+            set_attr(
+                &mut doc,
+                sidebar,
+                "style",
+                &format!("position:fixed;width:100px;height:100px;margin-top:-30px;{inset}"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let rect = rect_of(&tree, sidebar);
+            assert_eq!((rect.x, rect.y), (x, y), "{inset}");
+        }
+    }
+
+    #[test]
     fn fixed_child_anchors_to_viewport() {
         let mut doc = dom::Document::new();
         let root = doc.root();
@@ -8104,6 +8137,38 @@ mod tests {
             cells.push(cell);
         }
         cells
+    }
+
+    #[test]
+    fn inline_table_keeps_columns_and_stays_on_the_text_line() {
+        let mut doc = dom::Document::new();
+        let root = doc.append_element(doc.root(), "div");
+        let prefix = doc.append_child(root, dom::NodeData::Text("before ".into()));
+        let table = doc.append_element(root, "span");
+        set_attr(
+            &mut doc,
+            table,
+            "style",
+            "display:inline-table;height:1px;border-spacing:0",
+        );
+        let row = doc.append_element(table, "span");
+        set_attr(&mut doc, row, "style", "display:table-row");
+        let [left, right] = ["left", "right"].map(|word| {
+            let cell = doc.append_element(row, "span");
+            set_attr(&mut doc, cell, "style", "display:table-cell");
+            doc.append_child(cell, dom::NodeData::Text(word.into()));
+            cell
+        });
+        let suffix = doc.append_child(root, dom::NodeData::Text(" after".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let [before, a, b, after] = [prefix, left, right, suffix].map(|id| rect_of(&tree, id));
+        assert_eq!(a.y, b.y);
+        assert!(a.x >= before.x + before.width);
+        assert!(b.x >= a.x + a.width);
+        assert!(after.x >= b.x + b.width);
+        assert_eq!(before.y, after.y);
+        assert!(rect_of(&tree, table).height >= a.height);
     }
 
     #[test]
