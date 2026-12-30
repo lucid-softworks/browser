@@ -587,6 +587,29 @@ pub(crate) fn row_group_width(
     min.into_iter().zip(pref).map(|(a, b)| a.max(b)).sum()
 }
 
+// At final placement the column width is unchanged. Static content can
+// move with the row unless it uses the final height as a sizing basis.
+// Check the original tree before inline fragmentation or table flattening.
+fn can_move_cell_contents(
+    item: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> bool {
+    if style_of(item, styles).is_some_and(|cs| {
+        cs.position != style::Position::Static
+            || cs.height_pct.is_some()
+            || cs.min_height.is_some()
+            || cs.max_height.is_some()
+            || cs.extra_properties.contains_key("container-type")
+            || cs.column_count.is_some()
+            || cs.column_width.is_some()
+    }) {
+        return false;
+    }
+    item.children
+        .iter()
+        .all(|child| can_move_cell_contents(child, styles))
+}
+
 /// Lay out a `display: table` box as a grid of cells. The box's content rect (x/y/width) is already
 /// positioned by `layout_block`; this fills in cell geometry and returns the table's content height.
 ///
@@ -850,8 +873,8 @@ pub(crate) fn layout_table(
 
     // --- 4. Measure each cell's content height at its column width. ---
     // A cell's content box width = sum of its spanned columns minus the cell's own h-edges.
-    let mut measured_h: Vec<f32> = vec![0.0; cells.len()];
-    for (i, cell) in cells.iter_mut().enumerate() {
+    let mut measurements = Vec::with_capacity(cells.len());
+    for cell in &mut cells {
         let start = cell.col;
         let end = (start + cell.colspan).min(col_count);
         // A spanning cell also covers the inter-column spacing between the columns it spans.
@@ -865,16 +888,18 @@ pub(crate) fn layout_table(
         cell.boxx.dimensions.content.x = content.x + col_x[start] + m.left + b.left + p.left;
         cell.boxx.dimensions.content.y = grid_top + m.top + b.top + p.top;
         cell.boxx.dimensions.content.width = cw;
-        // Measurement must not consume the structural children used by final placement.
-        // In particular, nested tables flatten their row wrappers during layout; laying out
-        // that already-flattened subtree a second time would discard every nested cell.
-        let mut probe = cell.boxx.clone();
-        let laid = layout_flex_item_contents(&mut probe, ctx, styles, measurer);
+        let reusable = can_move_cell_contents(&cell.boxx, styles);
+        let laid = if reusable {
+            layout_flex_item_contents(&mut cell.boxx, ctx, styles, measurer)
+        } else {
+            // Keep structural children intact for the height-dependent pass.
+            layout_flex_item_contents(&mut cell.boxx.clone(), ctx, styles, measurer)
+        };
         // Honor an explicit cell height as a floor.
         let explicit_h = style_of(&cell.boxx, styles)
             .and_then(|cs| cs.height)
             .unwrap_or(0.0);
-        measured_h[i] = laid.max(explicit_h);
+        measurements.push((laid.max(explicit_h), reusable.then_some(laid)));
     }
 
     // --- Row heights = max cell (border-box) height; rowspan distributes to the last covered row. ---
@@ -884,7 +909,7 @@ pub(crate) fn layout_table(
         let p = cell.boxx.dimensions.padding;
         let m = cell.boxx.dimensions.margin;
         let v_edges = m.top + m.bottom + b.top + b.bottom + p.top + p.bottom;
-        let total = measured_h[i] + v_edges;
+        let total = measurements[i].0 + v_edges;
         if cell.rowspan <= 1 {
             let r = cell.row.min(num_rows.saturating_sub(1));
             row_h[r] = row_h[r].max(total);
@@ -926,7 +951,7 @@ pub(crate) fn layout_table(
     let grid_h: f32 = y; // includes leading + trailing + inter-row spacing
 
     // --- Final placement: each cell fills its spanned column/row rect. ---
-    for cell in &mut cells {
+    for (cell, (_, measured)) in cells.iter_mut().zip(measurements) {
         let start_c = cell.col;
         let end_c = (start_c + cell.colspan).min(col_count);
         let start_r = cell.row.min(num_rows.saturating_sub(1));
@@ -945,6 +970,7 @@ pub(crate) fn layout_table(
         let ch = (cell_border_h - v_edges).max(0.0);
         let cx = content.x + col_x[start_c] + m.left + b.left + p.left;
         let cy = grid_top + row_y[start_r] + m.top + b.top + p.top;
+        let dy = cy - cell.boxx.dimensions.content.y;
         cell.boxx.dimensions.content = Rect {
             x: cx,
             y: cy,
@@ -953,17 +979,23 @@ pub(crate) fn layout_table(
         };
         // Align the contents within the final row allocation. The cell's
         // border, background and hit area still span the whole track.
-        let laid = layout_flex_item_contents(&mut cell.boxx, ctx, styles, measurer);
+        let laid = measured
+            .unwrap_or_else(|| layout_flex_item_contents(&mut cell.boxx, ctx, styles, measurer));
         let spare = (ch - laid).max(0.);
         let offset = match cell.boxx.style.vertical_align {
             style::VerticalAlign::Middle => spare / 2.,
             style::VerticalAlign::Bottom => spare,
             _ => 0.,
         };
-        if offset > 0. {
+        let offset = if measured.is_some() {
+            dy + offset
+        } else {
+            offset
+        };
+        if offset != 0. {
             for child in &mut cell.boxx.children {
                 if !is_out_of_flow(child, styles) {
-                    shift_subtree(child, 0., offset);
+                    translate_layout_subtree(child, 0., offset);
                 }
             }
         }
