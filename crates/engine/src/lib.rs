@@ -703,7 +703,7 @@ mod tests {
             }
         });
         let sheets = [css::parse(
-            "@font-face{font-family:A;src:url(a)} @font-face{font-family:B;src:url(b)}",
+            "@font-face{font-family:A;src:url(a)} @font-face{font-family:B;src:url(b)} @font-face{font-family:Unused;src:url(unused)} p{font-family:A,B}",
         )];
         let mut engine = Engine::new();
         let doc = html::parse("<p>test");
@@ -732,7 +732,7 @@ mod tests {
             &mut data,
         );
         let sheet = css::parse(&format!(
-            "@font-face {{font-family: Embedded; src: url('data:;base64,X'), url('data:,bad'), url('{data}#face')}}"
+            "@font-face {{font-family: Embedded; src: url('data:;base64,X'), url('data:,bad'), url('{data}#face')}} p{{font-family:Embedded}}"
         ));
         let mut engine = Engine::new();
         engine.load_web_fonts(
@@ -7387,6 +7387,68 @@ mod tests {
         };
         assert!((0..30).any(has_red), "fallback should remain visible");
         assert!(!(30..180).any(has_red), "fallback overlaps the label");
+    }
+
+    #[test]
+    fn centered_inline_block_preserves_external_absolute_anchor() {
+        let e = load_rendered(
+            r#"<style>body{margin:0;position:relative;text-align:center}
+            span{display:inline-block;width:40px;height:20px}
+            b{position:absolute;top:24px;left:4px;right:4px;height:12px;background:red}</style>
+            <span><b></b></span>"#,
+            "browser_centered_inline_anchor.html",
+            160,
+            100,
+        );
+        assert_eq!(px_at(&e, 5, 28), (255, 0, 0));
+        assert_eq!(px_at(&e, 158, 28), (255, 255, 255));
+    }
+
+    #[test]
+    fn inline_block_heading_sits_beside_a_linked_float() {
+        let e = load_rendered(
+            r#"<style>body{margin:0}section{display:inline-block;width:120px;vertical-align:top}
+            img{float:left;width:40px;height:40px}h1{margin:0 0 0 44px;height:20px;background:red}</style>
+            <section><a href="/"><img alt=""></a><h1></h1></section>"#,
+            "browser_linked_float.html",
+            160,
+            100,
+        );
+        assert_eq!(px_at(&e, 60, 10), (255, 0, 0));
+    }
+
+    #[test]
+    fn scaled_links_hit_at_their_painted_position() {
+        let e = load_rendered(
+            r#"<style>body{margin:0}section{width:100px;margin-left:50px;transform:scale(2);transform-origin:top center;overflow:hidden}
+            a{display:block;width:40px;height:20px;background:red}</style>
+            <section><a href="https://example.org/"></a></section><div style="height:30px;background:blue"></div>"#,
+            "browser_scaled_link.html",
+            240,
+            100,
+        );
+        assert_eq!(px_at(&e, 10, 32), (255, 0, 0));
+        assert_eq!(e.link_at(10., 32.).as_deref(), Some("https://example.org/"));
+        assert_eq!(e.link_at(85., 10.), None);
+    }
+
+    #[test]
+    fn invert_group_preserves_backdrop_and_includes_overflow() {
+        let e = load_rendered(
+            r#"<style>body{margin:0;background:lime}section{filter:invert(1);width:12px}
+            div{background:red;width:24px;height:10px}</style>
+            <section><div></div><div style="filter:invert(1)"></div>
+            <div style="background:rgba(255,0,0,.5)"></div></section>"#,
+            "browser_invert_group.html",
+            64,
+            64,
+        );
+        assert_eq!(px_at(&e, 18, 5), (0, 255, 255));
+        assert_eq!(px_at(&e, 5, 15), (255, 0, 0));
+        let (r, g, b) = px_at(&e, 5, 25);
+        assert_eq!((r, g), (0, 255));
+        assert!((127..=128).contains(&b));
+        assert_eq!(px_at(&e, 30, 5), (0, 255, 0));
     }
 
     #[test]

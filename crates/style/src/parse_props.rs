@@ -1424,7 +1424,7 @@ pub(crate) fn parse_transform_origin(val: &str) -> (f32, f32) {
             let (a, b) = (&toks[0], &toks[1]);
             let a_vert = a == "top" || a == "bottom";
             let b_horiz = b == "left" || b == "right";
-            if a_vert && b_horiz {
+            if (a_vert && (b_horiz || b == "center")) || (a == "center" && b_horiz) {
                 if let Some(v) = resolve(a, false) {
                     y = v;
                 }

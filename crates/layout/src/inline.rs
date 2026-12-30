@@ -574,7 +574,7 @@ pub(crate) fn layout_inline_children(
                         _ => 0.,
                     };
                     let dy = y + offset - mb.y;
-                    shift_subtree(&mut ab, dx, dy);
+                    shift_in_flow_box(&mut ab, dx, dy, false, styles);
                     // Placing the margin box on the line cancels any tentative
                     // relative offset from measuring an inline block. Apply it
                     // at the final origin without advancing the line cursor.
@@ -671,7 +671,7 @@ fn align_inline_blocks(
         aligned.push((b, baseline));
     }
     for (b, baseline) in aligned {
-        shift_subtree(b, 0., ascent - baseline);
+        shift_in_flow_box(b, 0., ascent - baseline, false, styles);
     }
     height.max(ascent + descent)
 }

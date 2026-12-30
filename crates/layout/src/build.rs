@@ -301,6 +301,13 @@ pub(crate) fn is_caret_field(el: &dom::ElementData) -> bool {
 
 /// Build the paint style for an element from its computed style.
 pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
+    // Computed percentages are already normalized to a scalar. Leave
+    // compound filters intact until we can render the entire chain.
+    let invert = cs
+        .extra_properties
+        .get("filter")
+        .and_then(|s| s.strip_prefix("invert(")?.strip_suffix(')')?.parse().ok())
+        .unwrap_or(0.);
     // Only apply a single blur. Applying part of a filter chain changes its meaning.
     let backdrop_blur = cs
         .extra_properties
@@ -394,6 +401,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             || cs.border_radius != 0.0
             || cs.border_radius_pct.is_some()
             || cs.mask_image.is_some()
+            || invert > 0.
             || backdrop_blur > 0.
             || cs.mask_gradient.is_some()
             || cs.background_image_url.is_some()
@@ -429,6 +437,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                 border_radius: cs.border_radius,
                 border_radius_pct: cs.border_radius_pct,
                 mask_image: cs.mask_image.clone(),
+                invert,
                 backdrop_blur,
                 mask_gradient: cs.mask_gradient.clone(),
                 background_images: cs.background_images(),
@@ -883,13 +892,10 @@ pub(crate) fn build_replaced_or_control(
         }
         let mut bx = LayoutBox::new(BoxContent::Image(id), paint_style_of(cs), Some(id));
         bx.style.is_iframe = is_frame;
-        // Computed percentages are already normalized to a scalar. Leave
-        // compound filters intact until we can render the entire chain.
-        bx.style.image_invert = cs
-            .extra_properties
-            .get("filter")
-            .and_then(|s| s.strip_prefix("invert(")?.strip_suffix(')')?.parse().ok())
-            .unwrap_or(0.);
+        // Filter replaced pixels directly to avoid allocating a layer per icon.
+        if let Some(extras) = bx.style.extras.as_mut() {
+            bx.style.image_invert = std::mem::take(&mut extras.invert);
+        }
         if is_img && !is_frame {
             bx.style.image_fit = match cs.extra_properties.get("object-fit").map(String::as_str) {
                 Some("cover") => Some(ImageFit::Cover),
@@ -1352,6 +1358,7 @@ pub(crate) fn build_box(
                         s.display,
                         style::Display::Block
                             | style::Display::Inline
+                            | style::Display::InlineBlock
                             | style::Display::TableCell
                             | style::Display::TableRow
                     )

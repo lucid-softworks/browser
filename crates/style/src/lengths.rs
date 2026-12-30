@@ -916,8 +916,8 @@ pub(crate) fn parse_font_size(val: &str, parent_px: f32) -> Option<f32> {
     let v = val.trim().to_ascii_lowercase();
     // Relative keywords resolve against the parent font size (CSS uses ~1.2× steps).
     match v.as_str() {
-        "smaller" => return Some(parent_px / 1.2).filter(|n| *n > 0.0),
-        "larger" => return Some(parent_px * 1.2).filter(|n| *n > 0.0),
+        "smaller" => return Some(parent_px / 1.2).filter(|n| *n >= 0.0),
+        "larger" => return Some(parent_px * 1.2).filter(|n| *n >= 0.0),
         _ => {}
     }
     if let Some(px) = absolute_font_size(&v) {
@@ -942,8 +942,8 @@ pub(crate) fn parse_font_size(val: &str, parent_px: f32) -> Option<f32> {
     } else if let Some(pct) = num("%") {
         // Percentage font-size is relative to the PARENT's computed font size (e.g. `500%` on the
         // big browserscore.dev score number → 5× its parent).
-        Some(pct / 100.0 * parent_px).filter(|n| *n > 0.0)
+        Some(pct / 100.0 * parent_px).filter(|n| *n >= 0.0)
     } else {
-        v.parse::<f32>().ok().filter(|n| *n > 0.0)
+        v.parse::<f32>().ok().filter(|n| *n >= 0.0)
     }
 }

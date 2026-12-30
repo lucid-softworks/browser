@@ -221,6 +221,7 @@ fn order_subtree(
                 || s.opacity < 1.0
                 || s.transform.is_some()
                 || s.translate.is_some()
+                || child.style.extras.as_ref().is_some_and(|e| e.invert > 0.)
                 || s.mask_image.is_some()
         });
         // A static scrollport between an absolute box and its containing
@@ -327,7 +328,16 @@ fn order_subtree(
         // An explicit stack level applies to flex and grid items even
         // when they are statically positioned.
         if cs.position == Position::Static && !child.stacked_item {
-            (1, 0)
+            // A transformed or filtered element paints at stack level zero,
+            // above ordinary flow. Static non-items still ignore z-index.
+            if cs.transform.is_some()
+                || cs.translate.is_some()
+                || child.style.extras.as_ref().is_some_and(|e| e.invert > 0.)
+            {
+                (2, 0)
+            } else {
+                (1, 0)
+            }
         } else {
             let z = cs.z_index.unwrap_or(0);
             (if z < 0 { 0 } else { 2 }, z)

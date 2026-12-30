@@ -1356,13 +1356,13 @@ fn layout_float_child(
     let (fx, fy) = floats.place(mb.width, mb.height, slot_y, side);
     // Move from the tentative flow origin. The margin box already
     // includes relative offsets, which must survive float placement.
-    shift_float(child, fx - size_rc.x, fy - size_rc.y, false, styles);
+    shift_in_flow_box(child, fx - size_rc.x, fy - size_rc.y, false, styles);
     fy
 }
 
-/// Moving a static float does not move the containing block of a popup
+/// Placing a static float or inline block does not move the containing block of a popup
 /// anchored outside it. Auto insets still follow the static position.
-fn shift_float(
+pub(crate) fn shift_in_flow_box(
     boxx: &mut LayoutBox,
     mut dx: f32,
     mut dy: f32,
@@ -1397,7 +1397,7 @@ fn shift_float(
     boxx.dimensions.content.y += dy;
     let positioned = inside_positioned || position != style::Position::Static;
     for child in &mut boxx.children {
-        shift_float(child, dx, dy, positioned, styles);
+        shift_in_flow_box(child, dx, dy, positioned, styles);
     }
 }
 
