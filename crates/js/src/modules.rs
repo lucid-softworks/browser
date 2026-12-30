@@ -8,6 +8,7 @@ type Job = (String, mpsc::Sender<Option<String>>);
 /// registry disconnects the workers and discards any unstarted requests.
 struct Preloads {
     fetch: Preload,
+    static_dependencies: Option<fn(&str) -> Vec<String>>,
     active: Arc<()>,
     queue: std::cell::OnceCell<mpsc::Sender<Job>>,
     pending: RefCell<HashMap<String, mpsc::Receiver<Option<String>>>>,
@@ -69,6 +70,7 @@ pub(crate) const MODULE_CAP: usize = 800;
 pub struct ModuleSources {
     pub sources: HashMap<String, String>,
     pub preload: Option<Preload>,
+    pub static_dependencies: Option<fn(&str) -> Vec<String>>,
     pub resolve_import: Option<ImportResolver>,
 }
 
@@ -79,6 +81,7 @@ impl From<HashMap<String, String>> for ModuleSources {
         Self {
             sources,
             preload: None,
+            static_dependencies: None,
             resolve_import: None,
         }
     }
@@ -177,6 +180,18 @@ impl ModuleRegistry {
         self.sources
             .borrow_mut()
             .insert(url.to_string(), source.clone());
+        // Lumen asks for dependencies synchronously while linking. Start
+        // sibling downloads before returning the parent, leaving evaluation
+        // and any missed or failed fetches to the normal loader.
+        if let Some(pool) = &self.preloads {
+            if let Some(scan) = pool.static_dependencies {
+                for name in scan(&source) {
+                    if let Some(child) = self.resolve(&name, url) {
+                        self.queue(pool, child);
+                    }
+                }
+            }
+        }
         Some(source)
     }
 
@@ -282,6 +297,7 @@ pub(crate) fn install_module_loader(
             .unwrap_or_default(),
         preloads: modules.preload.map(|fetch| Preloads {
             fetch,
+            static_dependencies: modules.static_dependencies,
             active: Default::default(),
             queue: Default::default(),
             pending: Default::default(),

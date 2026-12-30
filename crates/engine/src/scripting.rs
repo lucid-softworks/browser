@@ -237,6 +237,18 @@ pub(crate) struct SpecifierRef {
 /// `from` / bare-import / `import(` patterns. Only static string literals are returned;
 /// computed dynamic imports (`import(expr)`) are ignored. Never panics.
 pub(crate) fn extract_specifiers(src: &str) -> Vec<SpecifierRef> {
+    scan_specifiers(src, true)
+}
+
+fn static_dependencies(src: &str) -> Vec<String> {
+    scan_specifiers(src, false)
+        .into_iter()
+        .map(|item| item.spec)
+        .filter(|name| !is_bare_specifier(name))
+        .collect()
+}
+
+fn scan_specifiers(src: &str, include_dynamic: bool) -> Vec<SpecifierRef> {
     let b = src.as_bytes();
     let n = b.len();
     let mut out = Vec::new();
@@ -342,6 +354,10 @@ pub(crate) fn extract_specifiers(src: &str) -> Vec<SpecifierRef> {
                         k += 1;
                     }
                     if k < n && b[k] == b'(' {
+                        if !include_dynamic {
+                            i = k + 1;
+                            continue;
+                        }
                         k += 1;
                         while k < n && b[k].is_ascii_whitespace() {
                             k += 1;
@@ -1006,6 +1022,7 @@ pub(crate) fn start_session(
     }
     let (entries, mut module_sources, mod_notes) = build_module_graph(&doc, base);
     let preload_observer = net::NetworkObserver::current();
+    module_sources.static_dependencies = Some(static_dependencies);
     module_sources.preload = Some(std::sync::Arc::new(move |url| {
         let _scope = preload_observer.enter();
         let r = net::fetch(url).ok()?;
@@ -1176,6 +1193,13 @@ mod import_map_tests {
             resolve("./local.js", &entries[0]).as_deref(),
             Some("https://site.test/app/local.js")
         );
+    }
+
+    #[test]
+    fn runtime_hints_only_include_static_url_dependencies() {
+        let source = r#"import{a}from"./a.js";import "./b.js";export * from "../c.js";
+            import "bare"; if(false) import("./lazy.js"); /* import "./comment.js" */"#;
+        assert_eq!(static_dependencies(source), ["./a.js", "./b.js", "../c.js"]);
     }
 
     #[test]
