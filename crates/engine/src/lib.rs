@@ -6260,6 +6260,17 @@ mod tests {
     }
 
     #[test]
+    fn inline_search_popup_uses_static_wrapper_below_field() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0"><div style="position:relative;width:300px"><div style="height:44px"></div><div style="margin-left:12px"><div id="popup" style="display:inline-block;position:absolute;left:0;width:100%;height:70px">Suggestion</div></div></div>"#,
+            "search-popup.html",
+            800,
+            400,
+        );
+        assert_eq!(e.console_eval("[popup.getBoundingClientRect().x,popup.getBoundingClientRect().y,getComputedStyle(popup).top].join()"),"0,44,44px");
+    }
+
+    #[test]
     fn inline_button_keeps_its_box_and_editors_default_to_start_alignment() {
         let mut e = load_rendered(
             r#"<!doctype html><body style="margin:0;text-align:center">
