@@ -14945,6 +14945,42 @@ mod tests {
     }
 
     #[test]
+    fn floating_control_receives_clicks_over_following_block() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0"><div style="float:right;width:120px">
+            <input type="checkbox" id="choice" style="margin:0;width:24px;height:24px"></div>
+            <div style="height:100px">Chapter list</div>"#,
+            "floating-control.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(212,12).id"),
+            "choice"
+        );
+        e.dispatch_click(212., 12.);
+        assert_eq!(e.console_eval("choice.checked"), "true");
+    }
+
+    #[test]
+    fn book_search_table_shrinks_requested_columns_around_single_line_controls() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0"><div style="width:250px"><table><tr><td style="width:50px"></td><td style="width:385px"><form style="text-align:center"><input size=13><br><input id="find" type="submit" style="display:inline-flex;justify-content:center" value="Search this book"></form></td></tr></table></div>"#,
+            "book-search-table.html",
+            800,
+            400,
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('table').offsetWidth"),
+            "250"
+        );
+        assert_eq!(
+            e.console_eval("find.getBoundingClientRect().right <= 250 && find.offsetWidth > 60"),
+            "true"
+        );
+    }
+
+    #[test]
     fn fixed_navigation_cell_survives_a_wide_neighbor() {
         let mut e = load_rendered(
             r#"<!doctype html>

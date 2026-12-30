@@ -1,4 +1,4 @@
-//! Shape a single Arabic text run after line breaking, keeping DOM text logical.
+//! Shape Arabic and Myanmar text runs after line breaking, keeping DOM text logical.
 use super::{GlyphBitmap, SystemFont};
 use std::cell::RefCell;
 use swash::{
@@ -17,15 +17,17 @@ pub(super) fn shape(
     if text.is_ascii() {
         return None;
     }
-    let first = text.chars().find(|ch| ch.script() == Script::Arabic)?;
+    let first = text
+        .chars()
+        .find(|ch| matches!(ch.script(), Script::Arabic | Script::Myanmar))?;
+    let script = first.script();
+    let rtl = script == Script::Arabic;
     let face = family.font_for(first);
     let source = face.outline.as_ref()?;
     // Leave mixed-direction and multi-face runs to the ordinary path.
     if !text.chars().all(|ch| {
-        matches!(
-            ch.script(),
-            Script::Arabic | Script::Inherited | Script::Common
-        ) && !ch.is_numeric()
+        (ch.script() == script || matches!(ch.script(), Script::Inherited | Script::Common))
+            && !(rtl && ch.is_numeric())
             && face.base.has_glyph(ch)
     }) {
         return None;
@@ -39,19 +41,24 @@ pub(super) fn shape(
     CONTEXT.with_borrow_mut(|ctx| {
         let mut shaper = ctx
             .builder(font)
-            .script(Script::Arabic)
-            .direction(Direction::RightToLeft)
+            .script(script)
+            .direction(if rtl {
+                Direction::RightToLeft
+            } else {
+                Direction::LeftToRight
+            })
             .size(px)
             .variations([("wght", weight)])
             .build();
         shaper.add_str(text);
         shaper.shape_with(|cluster| {
             let gap = spacing * text[cluster.source.to_range()].chars().count() as f32;
+            let start = width;
             width += cluster.advance() + gap;
             if paint.is_some() {
-                // Swash emits logical clusters. Place each from the right edge,
+                // Swash emits logical clusters. Only RTL runs advance from the right,
                 // retaining the internal order of base glyphs and their marks.
-                let mut x = -width;
+                let mut x = if rtl { -width } else { start };
                 for glyph in cluster.glyphs {
                     glyphs.push((glyph.id, x + glyph.x, -glyph.y));
                     x += glyph.advance;
@@ -63,7 +70,7 @@ pub(super) fn shape(
         let coords = Default::default();
         for (id, x, y) in glyphs {
             if let Some(bitmap) = source.rasterize(id, px, weight, &coords) {
-                draw(width + x, y, bitmap);
+                draw(if rtl { width + x } else { x }, y, bitmap);
             }
         }
     }
@@ -107,6 +114,32 @@ mod tests {
         assert!(ink[0] != ink[2], "expected distinct contextual forms");
         let spaced = font.shape_run(text, 24., 400., 1., None).unwrap();
         assert!((spaced - painted - 3.).abs() < 0.01);
+    }
+
+    #[test]
+    fn bundled_shan_label_shapes_left_to_right_with_matching_advances() {
+        let label = "ၽႃႇသႃႇတႆး";
+        let face = super::super::myanmar_face();
+        assert!("ၽႃႇသႃႇတႆးၼႃႈလိၵ်ႈ".chars().all(|ch| face.base.has_glyph(ch)));
+        let font = SystemFont::from_bytes(
+            include_bytes!("../../../desktop/assets/Inter-Regular.ttf").to_vec(),
+        )
+        .unwrap();
+        let mut pos = Vec::new();
+        let width = font
+            .shape_run(
+                label,
+                24.,
+                400.,
+                0.,
+                Some(&mut |x, _, glyph| {
+                    assert!(glyph.coverage.iter().any(|v| *v > 0));
+                    pos.push(x);
+                }),
+            )
+            .unwrap();
+        assert!(width > 0. && pos.len() > 2 && pos.first() < pos.last());
+        assert_eq!(font.shape_run(label, 24., 400., 0., None), Some(width));
     }
 
     #[test]

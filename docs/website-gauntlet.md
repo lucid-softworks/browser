@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 49 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 951 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 50 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 950 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -152,7 +152,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 83 | [gutenberg.org](https://gutenberg.org) | ✅ 100% passing | 🟠 29.9 / 29.5 | 🟢 11.6 / 44.0 | [63494634](https://github.com/lucid-softworks/browser/commit/63494634d042db3f6f1f10e05bcc09d6efdd4b9e) · Verified About, Search Options and Back, 600 px navigation, “Pride and Prejudice” search, 11 results in three columns, book details, online reader and Chapter I jump. On www.gutenberg.org Untitled won 5/5 repeat first renders and 2/5 loads. Fresh medians were 46.3 / 648.0 ms for first render and 56.3 / 628.4 ms for load (3/3 wins each). |
 | 84 | [wikisource.org](https://wikisource.org) | ✅ 100% passing | 🟠 179.0 / 132.1 | 🟢 38.7 / 140.0 | [3d05726e](https://github.com/lucid-softworks/browser/commit/3d05726e2214a3aaa0da237d7758c09424f4608e) · Verified menu, night/day wordmarks, language directory at 1280 and 600 px, Ancient Egyptian link and Back, “Antigone” search and opening the same first text. Some scripts lacked glyphs in both browsers. Untitled won 5/5 repeat first renders and 0/5 loads. Fresh medians were 249.4 / 792.0 ms for first render and 357.4 / 846.6 ms for load (3/3 wins each). |
 | 85 | [wiktionary.org](https://wiktionary.org) | ✅ 100% passing | 🟢 64.6 / 179.2 | 🟢 34.0 / 200.0 | [44b7226d](https://github.com/lucid-softworks/browser/commit/44b7226dafc33faf3a4b5adeace54fda941f8278) · Verified language menu at 1280 and 600 px, French dictionary and Back, typing “serendipity”, search submission and first suggestion opening the matching English entry. Untitled won both metrics in 5/5 repeat and 3/3 fresh pairs. Fresh medians were 184.5 / 775.7 ms for load and 109.5 / 772.0 ms for first render. |
-| 86 | [wikibooks.org](https://wikibooks.org) | 🟡 Partial |  |  | Links 93 / 93. |
+| 86 | [wikibooks.org](https://wikibooks.org) | ✅ 100% passing | 🟢 49.7 / 91.3 | 🟢 29.3 / 100.0 | [466667db](https://github.com/lucid-softworks/browser/commit/466667db1c636548e84eb6c36c2c482c04a3fe63) · Verified the language menu at 1280 and 600 px, Shan lettering, dark portal, typed Python Programming suggestion, Overview and Back with scroll restored. Searching this book for “loops” returned the same 26 matches and first result. The results field is narrower. |
 | 87 | [wikiquote.org](https://wikiquote.org) | 🟡 Partial |  |  | Links 98 / 98. |
 | 88 | [wikiversity.org](https://wikiversity.org) | 🟡 Partial |  |  | Links 44 / 44. |
 | 89 | [wikivoyage.org](https://wikivoyage.org) | 🟡 Partial |  |  | Links 54 / 54. |
