@@ -3,6 +3,7 @@ use crate::*;
 // A memory cache hit can arrive in a single callback. Bound speculative
 // parsing and layout to the same prefix used for a streamed response.
 const PREVIEW_PREFIX_BYTES: usize = 32 * 1024;
+const FULL_PREVIEW_BYTES: usize = 512 * 1024;
 
 type PendingFace<'a> = (String, (u16, u16), &'a css::FontFaceRule);
 
@@ -493,6 +494,7 @@ impl Engine {
         bytes: &[u8],
         url: &str,
         mime: &str,
+        receiving: bool,
         paint: &mut dyn FnMut(Framebuffer),
     ) -> Option<(NavigationCss, Vec<css::Stylesheet>)> {
         let prefix = &bytes[..bytes.len().min(PREVIEW_PREFIX_BYTES)];
@@ -514,7 +516,14 @@ impl Engine {
             old.recycle(styles);
             next = old.for_navigation();
         }
-        let (css, styles) = next.preview(&doc, &base)?;
+        let (css, styles) = if receiving {
+            next.preview(&doc, &base)?
+        } else {
+            // The response is complete, so a linked sheet can no longer
+            // block the document stream. Reuse it for the full cascade.
+            let (styles, _) = next.collect(collect_style_sources(&doc, &base), &base);
+            (next, styles)
+        };
         self.state = LoadState::Loaded {
             url: url.to_owned(),
             doc: Some(doc),
@@ -688,7 +697,7 @@ impl Engine {
                             .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/html"))
                         {
                             prefix_styles =
-                                self.paint_html_prefix(parser.bytes(), url, mime, paint);
+                                self.paint_html_prefix(parser.bytes(), url, mime, true, paint);
                         }
                     }
                 }
@@ -753,6 +762,27 @@ impl Engine {
                     .split(';')
                     .next()
                     .is_some_and(|t| t.trim() == "text/plain");
+                // Large documents skip the full preview clone. Retry a cold
+                // stylesheet miss on the bounded prefix before parsing the tail.
+                if body_size > FULL_PREVIEW_BYTES
+                    && prefix_styles.is_none()
+                    && ct
+                        .split(';')
+                        .next()
+                        .is_some_and(|m| m.trim() == "text/html")
+                    && (meta.final_url.starts_with("https://")
+                        || meta.final_url.starts_with("http://"))
+                {
+                    if let Some(paint) = preview.as_deref_mut() {
+                        prefix_styles = self.paint_html_prefix(
+                            parser.bytes(),
+                            &meta.final_url,
+                            &ct,
+                            false,
+                            paint,
+                        );
+                    }
+                }
                 let mut final_doc = if plain {
                     plain_text_document(parser.bytes())
                 } else if is_image {
@@ -787,7 +817,7 @@ impl Engine {
                     looks_html
                         && !is_image
                         && !is_xml
-                        && body_size <= 512 * 1024
+                        && body_size <= FULL_PREVIEW_BYTES
                         && (meta.final_url.starts_with("https://")
                             || meta.final_url.starts_with("http://"))
                 });
@@ -804,7 +834,7 @@ impl Engine {
                 let painted_prefix = prefix_styles.is_some();
                 let (mut navigation_css, mut early_styles) = prefix_styles.unwrap_or_default();
                 let mut images = HashMap::new();
-                let mut sources = ImageSources::new();
+                let mut sources = ImageSources::for_viewport();
                 let doc = if scriptable {
                     // Start parser-discovered images before stylesheet loading and initial
                     // layout. Only the layout thread selects responsive candidates.
@@ -891,6 +921,7 @@ impl Engine {
                             self.canvas_bg = None;
                             self.layout_snapshot()
                         } else {
+                            navigation_css.recycle(&mut early_styles);
                             self.load_web_fonts_early(&final_doc, &base, &mut navigation_css);
                             let inline_styles = collect_inline_stylesheets(&final_doc, &base);
                             let no_images: PageImages = HashMap::new();
@@ -1276,6 +1307,30 @@ impl Engine {
     /// shipping 21k rects on every idle tick — see [`push_layout_rects`]); `false` when the cached
     /// layout was reused unchanged.
     pub(crate) fn ensure_layout(&mut self, dw: u32, dh: u32, header_h: f32) -> bool {
+        let changed = self.layout_pass(dw, dh, header_h);
+        if let (
+            Some(cache),
+            LoadState::Loaded {
+                image_sources: Some(sources),
+                ..
+            },
+        ) = (&self.layout_cache, &mut self.state)
+        {
+            if sources.admit_nearby(
+                &cache.root,
+                cache.clamp_scroll_x(self.scroll_x),
+                cache.clamp_scroll_y(self.scroll_y),
+                changed,
+            ) {
+                // Refresh selected sources and intrinsic sizes once per batch.
+                self.layout_cache = None;
+                return self.layout_pass(dw, dh, header_h);
+            }
+        }
+        changed
+    }
+
+    fn layout_pass(&mut self, dw: u32, dh: u32, header_h: f32) -> bool {
         // Feed the real logical viewport + scale to the cascade so @media (width/height/resolution),
         // @container, and vw/vh units evaluate against the true window — and, since this runs on
         // every viewport change, they re-evaluate on resize.
@@ -2534,6 +2589,7 @@ fn single_chunk_preview_limits_work_without_consuming_the_tail() {
             b"<!doctype html><head><title>Head</title>",
             "https://example.test/",
             "text/html",
+            true,
             &mut |_| panic!("empty frame")
         )
         .is_none());
@@ -2544,6 +2600,7 @@ fn single_chunk_preview_limits_work_without_consuming_the_tail() {
             html.as_bytes(),
             "https://example.test/",
             "text/html",
+            true,
             &mut |frame| {
                 assert_eq!(&frame.pixels[0..3], &[255, 0, 0]);
                 painted = true;

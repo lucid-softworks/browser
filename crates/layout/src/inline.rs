@@ -1299,6 +1299,12 @@ fn collect_inline_items(
                             cb_width,
                             cb_height,
                         );
+                        child.dimensions.content.height = crate::clamp_height(
+                            &child,
+                            child.dimensions.content.height,
+                            cb_height,
+                            styles,
+                        );
                     }
                 }
                 layout_image_box(&mut child, containing);

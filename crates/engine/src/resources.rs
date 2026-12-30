@@ -989,8 +989,8 @@ pub(crate) fn document_looks_like_html(doc: &dom::Document) -> bool {
 }
 
 /// Walk the DOM in document order collecting `<img>` elements with a resolvable `src`, then
-/// fetch + decode each into a [`DecodedImage`] keyed by its DOM node. Caps the number fetched
-/// ([`MAX_IMAGES`] and [`MAX_EXTERNAL_IMAGES`]) and skips oversized decodes ([`MAX_IMAGE_PIXELS`]). Decode/fetch failures
+/// fetch + decode each into a [`DecodedImage`] keyed by its DOM node. External images share
+/// a bounded worker pool and decoded byte budget. Decode/fetch failures
 /// are skipped (with a console note) and never panic. `data:` URLs are decoded inline (base64
 /// or percent-encoded); SVG payloads decode but don't raster (`image` has no SVG support).
 pub(crate) fn collect_images(
@@ -1007,12 +1007,93 @@ pub(crate) fn collect_images(
 pub(crate) struct ImageSources {
     pub(crate) sprites: crate::svg::SpriteSheets,
     active: HashMap<dom::NodeId, (String, bool)>,
+    lazy: Option<LazyImages>,
     // Once a request has participated in the document walk, removing its
     // element must release the bitmap. A new src can start a detached load.
     connected_revision: HashMap<dom::NodeId, u64>,
 }
 
+#[derive(Default)]
+struct LazyImages {
+    pending: std::collections::HashSet<dom::NodeId>,
+    started: std::collections::HashSet<dom::NodeId>,
+    last_view: Option<(f32, f32)>,
+}
+
+impl LazyImages {
+    fn admit(&mut self, doc: &dom::Document, id: dom::NodeId) -> bool {
+        let dom::NodeData::Element(el) = &doc.get(id).data else {
+            return true;
+        };
+        // Without a reserved box there may be no geometry to observe.
+        if el.tag == "img"
+            && el
+                .attrs
+                .get("loading")
+                .is_some_and(|s| s.eq_ignore_ascii_case("lazy"))
+            && ["width", "height"].iter().all(|key| {
+                el.attrs
+                    .get(*key)
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .is_some_and(|n| n > 0)
+            })
+            && !self.started.contains(&id)
+        {
+            self.pending.insert(id);
+            return false;
+        }
+        true
+    }
+}
+
 impl ImageSources {
+    pub(crate) fn for_viewport() -> Self {
+        Self {
+            lazy: Some(LazyImages::default()),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn admit_nearby(
+        &mut self,
+        root: &layout::LayoutBox,
+        x: f32,
+        y: f32,
+        resized: bool,
+    ) -> bool {
+        let Some(lazy) = &mut self.lazy else {
+            return false;
+        };
+        if lazy.pending.is_empty() || (!resized && lazy.last_view == Some((x, y))) {
+            return false;
+        }
+        lazy.last_view = Some((x, y));
+        // Prefetch a viewport ahead in either direction. Once started an
+        // image stays available when the user scrolls away and back.
+        let (w, h, scale) = style::viewport_metrics();
+        let (w, h) = (w * scale, h * scale);
+        let mut changed = false;
+        let mut stack = vec![root];
+        while let Some(b) = stack.pop() {
+            stack.extend(&b.children);
+            let Some(id) = b.node else { continue };
+            if !lazy.pending.contains(&id) {
+                continue;
+            }
+            let r = b.dimensions.border_box();
+            if r.x + r.width >= x - w
+                && r.x <= x + 2. * w
+                && r.y + r.height >= y - h
+                && r.y <= y + 2. * h
+            {
+                lazy.pending.remove(&id);
+                lazy.started.insert(id);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub(crate) fn new() -> Self {
         Self::default()
     }
@@ -1121,6 +1202,15 @@ pub(crate) fn prepare_images(
             targets.push((id, url, false));
         }
     }
+    if let Some(lazy) = &mut sources.lazy {
+        lazy.pending.clear();
+        targets.retain(|(id, url, object)| {
+            *object
+                || url.starts_with("data:")
+                || sources.active.contains_key(id)
+                || lazy.admit(doc, *id)
+        });
+    }
     // Within each priority, keep unchanged decoded requests ahead of new ones.
     // Otherwise inserting images earlier in the DOM can erase visible bitmaps.
     // Stable sorting preserves document order among equally ranked requests.
@@ -1145,29 +1235,20 @@ pub(crate) fn prepare_images(
     // Multiple img elements can share one external resource, even when a
     // duplicate occurs after the budget fills. Inline data and embedded
     // document contexts retain their independent decode slots.
-    let mut selected = std::collections::HashSet::new();
     let mut slots = 0;
     targets.retain(|(_, url, object)| {
-        let shared = !object && !url.starts_with("data:");
-        if shared && selected.contains(url) {
+        if !object && !url.starts_with("data:") {
             return true;
         }
-        let (used, limit) = if shared {
-            (selected.len(), MAX_EXTERNAL_IMAGES)
-        } else {
-            (slots, MAX_IMAGES)
-        };
-        if used == limit {
+        if slots == MAX_IMAGES {
             if sources.is_empty() {
-                console.push(format!("[skipped image (limit {limit} reached): {url}]"));
+                console.push(format!(
+                    "[skipped image (limit {MAX_IMAGES} reached): {url}]"
+                ));
             }
             return false;
         }
-        if shared {
-            selected.insert(url.clone());
-        } else {
-            slots += 1;
-        }
+        slots += 1;
         true
     });
     if targets.len() == sources.len()
@@ -2090,9 +2171,9 @@ mod image_budget_tests {
     use super::*;
 
     #[test]
-    fn catalog_admits_distinct_thumbnails_and_aliases_at_capacity() {
+    fn catalog_admits_distinct_thumbnails_and_aliases_beyond_256() {
         let mut html = String::from("<body>");
-        for i in 0..=MAX_EXTERNAL_IMAGES {
+        for i in 0..300 {
             html.push_str(&format!("<img src='{i}.png'>"));
         }
         html.push_str("<img src='0.png'>");
@@ -2105,11 +2186,10 @@ mod image_budget_tests {
             &mut ImageSources::new(),
             &mut PageImages::new(),
         );
-        assert!(batch.targets.len() >= 200);
-        assert_eq!(batch.targets.len(), MAX_EXTERNAL_IMAGES);
+        assert_eq!(batch.targets.len(), 300);
         assert_eq!(batch.aliases.len(), 1);
         assert_eq!(batch.aliases[0].1, batch.targets[0].0);
-        assert_eq!(log.len(), 1);
+        assert!(log.is_empty());
     }
 
     #[test]

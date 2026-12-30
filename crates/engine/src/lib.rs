@@ -92,8 +92,8 @@ fn vector_image_ratios(images: &PageImages) -> HashMap<dom::NodeId, f32> {
         .collect()
 }
 
-/// Bound external requests separately from independent inline and embedded decodes.
-const MAX_EXTERNAL_IMAGES: usize = 256;
+/// Bound external SVG sprite documents independently of raster storage.
+const MAX_SPRITE_SHEETS: usize = 256;
 const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_IMAGES: usize = 24;
 /// Maximum images fetched concurrently. Kept low so a page's image burst doesn't trip a CDN's
@@ -9804,6 +9804,53 @@ mod tests {
     }
 
     #[test]
+    fn sized_lazy_images_load_on_scroll_and_remain_available() {
+        let dir = std::env::temp_dir().join(format!("lazy-image-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["first.png", "last.png"] {
+            image::RgbaImage::new(7, 2).save(dir.join(name)).unwrap();
+        }
+        let page = dir.join("index.html");
+        std::fs::write(
+            &page,
+            r#"<body style="margin:0">
+            <img id="near" loading="lazy" src="first.png" width="70" height="20">
+            <div style="height:3000px"></div>
+            <img id="far" loading="lazy" src="last.png" width="70" height="20">"#,
+        )
+        .unwrap();
+        let mut e = Engine::new();
+        e.set_viewport(400, 300, 1.);
+        assert_eq!(e.load_url(&format!("file://{}", page.display())), 0);
+        e.render();
+        assert_eq!(
+            e.console_eval("[near.naturalWidth,far.naturalWidth].join()"),
+            "7,0"
+        );
+        e.scroll_by(2800.);
+        e.render();
+        assert_eq!(
+            e.console_eval("[near.naturalWidth,far.naturalWidth].join()"),
+            "7,7"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn responsive_banner_keeps_its_minimum_height() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0"><img id="banner" width="1280" height="183" style="width:100%;height:auto;min-height:180px;object-fit:cover">"#,
+            "minimum-banner-height.html",
+            750,
+            400,
+        );
+        assert_eq!(
+            e.console_eval("[banner.offsetWidth,banner.offsetHeight].join()"),
+            "750,180"
+        );
+    }
+
+    #[test]
     fn earlier_image_requests_do_not_evict_loaded_peers() {
         let src = "data:image/svg+xml,%3Csvg%20width=%227%22%20height=%223%22%20xmlns=%22http://www.w3.org/2000/svg%22%3E%3C/svg%3E";
         let html = format!(
@@ -14097,6 +14144,15 @@ mod tests {
 
     #[test]
     fn desktop_preview_uses_linked_css_and_refreshes_after_script_changes() {
+        check_linked_preview(0);
+    }
+
+    #[test]
+    fn large_document_paints_a_styled_prefix_on_a_cold_cache() {
+        check_linked_preview(600 * 1024);
+    }
+
+    fn check_linked_preview(padding: usize) {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -14113,7 +14169,7 @@ mod tests {
                 } else {
                     (
                         "text/html",
-                        r#"<!doctype html><link rel="stylesheet" href="/style.css"><div></div>
+                        r#"<!doctype html><link rel="stylesheet" href="/style.css"><div></div>Preview
                         <script>
                         const rule = document.createElement('style');
                         rule.textContent = 'div { background:blue }';
@@ -14121,6 +14177,8 @@ mod tests {
                         </script>"#,
                     )
                 };
+                let tail = if mime == "text/html" { padding } else { 0 };
+                let body = format!("{body}{}", " ".repeat(tail));
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
             }
         });
