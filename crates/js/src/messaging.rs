@@ -6,6 +6,7 @@ pub(super) enum Endpoint {
     Frame {
         auxiliary: bool,
         same_origin_parent: Option<Value>,
+        parent_origin: String,
     },
     Worker,
 }
@@ -41,10 +42,11 @@ pub(super) fn install(ctx: &mut Ctx, id: u32, endpoint: Endpoint) -> Result<(), 
             Ok(Value::Undefined)
         }),
     );
-    let source = match endpoint {
+    let (source, sender_origin) = match endpoint {
         Endpoint::Frame {
             auxiliary,
             same_origin_parent,
+            parent_origin,
         } => {
             let cross_origin = !auxiliary
                 && same_origin_parent.as_ref().is_none_or(|parent| {
@@ -75,7 +77,7 @@ pub(super) fn install(ctx: &mut Ctx, id: u32, endpoint: Endpoint) -> Result<(), 
             if auxiliary {
                 interfaces.builtin(ctx, &global, "opener", page.clone())?;
             }
-            page
+            (page, parent_origin)
         }
         Endpoint::Worker => {
             ctx.member_set(&global, "postMessage", post)?;
@@ -89,7 +91,7 @@ pub(super) fn install(ctx: &mut Ctx, id: u32, endpoint: Endpoint) -> Result<(), 
                 }),
             );
             ctx.member_set(&global, "close", close)?;
-            Value::Null
+            (Value::Null, String::new())
         }
     };
     ctx.set_realm_value_for_host(&global, "browser.messageSource", source);
@@ -110,7 +112,7 @@ pub(super) fn install(ctx: &mut Ctx, id: u32, endpoint: Endpoint) -> Result<(), 
             let ports = ctx.make_array(Vec::new());
             for (key, value) in [
                 ("data", data),
-                ("origin", Value::str("")),
+                ("origin", Value::str(sender_origin.clone())),
                 ("lastEventId", Value::str("")),
                 ("source", source),
                 ("ports", ports),
