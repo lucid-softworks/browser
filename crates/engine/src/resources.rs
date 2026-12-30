@@ -1727,7 +1727,28 @@ pub(crate) fn load_images_cached(
     }
 }
 
-/// Decode raster image bytes into straight-alpha RGBA8. Returns `None` on decode failure or if
+/// Keep a PNG's intrinsic size if its metadata is valid but the frame cannot be decoded.
+fn decode_png(bytes: &[u8]) -> Option<image::DynamicImage> {
+    use image::{ImageDecoder, ImageError};
+
+    let reader =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+    let decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
+        return None;
+    }
+    match image::DynamicImage::from_decoder(decoder) {
+        Ok(image) => Some(image),
+        Err(ImageError::Decoding(_)) => Some(image::DynamicImage::new_rgba8(w, h)),
+        Err(ImageError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            Some(image::DynamicImage::new_rgba8(w, h))
+        }
+        Err(_) => None,
+    }
+}
+
+/// Decode raster image bytes into straight-alpha RGBA8. Returns `None` on unrecoverable failure or if
 /// the decoded image would exceed [`MAX_IMAGE_PIXELS`]. Never panics.
 pub(crate) fn decode_image(bytes: &[u8]) -> Option<DecodedImage> {
     if bytes.get(4..12) == Some(b"ftypavif") {
@@ -1740,13 +1761,17 @@ pub(crate) fn decode_image(bytes: &[u8]) -> Option<DecodedImage> {
     if bytes.starts_with(b"GIF89a") || bytes.starts_with(b"GIF87a") {
         return crate::gif::decode(bytes);
     }
-    let dynimg = image::load_from_memory(bytes).ok()?;
+    let dynimg = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        decode_png(bytes)?
+    } else {
+        image::load_from_memory(bytes).ok()?
+    };
     let w = dynimg.width();
     let h = dynimg.height();
     if (w as u64) * (h as u64) > MAX_IMAGE_PIXELS {
         return None;
     }
-    let rgba = dynimg.to_rgba8();
+    let rgba = dynimg.into_rgba8();
     Some(DecodedImage {
         vector_ratio: None,
         animation: None,
