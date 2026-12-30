@@ -5642,6 +5642,31 @@ mod tests {
         );
     }
     #[test]
+    fn grid_max_content_flex_tracks_freeze_at_intrinsic_width() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            main {display:grid; width:500px; gap:10px;
+              grid-template-columns:minmax(max-content,1fr) auto minmax(max-content,1fr)}
+            </style><main><div style="width:80px"></div><div style="width:100px"></div><div style="width:220px"></div></main>"#,
+            "grid-max-content-flex.html",
+            800,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(() => {
+            const grid = document.querySelector('main');
+            const tracks = () => getComputedStyle(grid).gridTemplateColumns;
+            const narrow = tracks();
+            grid.style.width = '720px';
+            return narrow + '|' + tracks();
+        })()"#
+            ),
+            "160px 100px 220px|300px 100px 300px"
+        );
+    }
+
+    #[test]
     fn grid_tracks_update_after_inserting_and_removing_an_overlapping_item() {
         let mut e = load_rendered(
             r#"<!doctype html><style>

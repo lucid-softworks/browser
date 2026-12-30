@@ -994,6 +994,11 @@ fn parse_track_size_fs(tok: &str, font_size: f32) -> Option<TrackSize> {
     if let Some(inner) = t.strip_prefix("minmax(").and_then(|v| v.strip_suffix(')')) {
         let (min, max) = inner.split_once(',')?;
         if matches!(min.trim(), "auto" | "min-content" | "max-content") {
+            if let ("max-content", Some(factor)) = (min.trim(), max.trim().strip_suffix("fr")) {
+                let factor = factor.parse::<f32>().ok()?;
+                return (factor.is_finite() && factor >= 0.)
+                    .then_some(TrackSize::MaxContentFr(factor));
+            }
             let limit = parse_length_fs(max.trim(), font_size)?;
             return (limit.is_finite() && limit >= 0.).then_some(match min.trim() {
                 "min-content" => TrackSize::MinContentCapped(limit),
