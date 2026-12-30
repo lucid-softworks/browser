@@ -358,6 +358,10 @@ fn order_subtree(
                 || child.style.extras.as_ref().is_some_and(|e| e.invert > 0.)
             {
                 (2, 0)
+            } else if !item_parent && cs.float != style::Float::None {
+                // A following in-flow block can extend behind a float. Paint
+                // the float above that block so its controls receive clicks.
+                (1, 1)
             } else {
                 (1, 0)
             }
