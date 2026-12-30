@@ -549,6 +549,34 @@ mod tests {
     }
 
     #[test]
+    fn wrapping_parent_moves_a_whole_nowrap_label_across_nested_styles() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            row,
+            "style",
+            "width:60px;font-size:10px;line-height:12px",
+        );
+        for name in ["one", "two", "six"] {
+            let span = doc.append_element(row, "span");
+            set_attr(&mut doc, span, "style", "white-space:nowrap");
+            doc.append_child(span, dom::NodeData::Text(name.into()));
+            let code = doc.append_element(span, "span");
+            doc.append_child(code, dom::NodeData::Text(" abc".into()));
+            doc.append_child(row, dom::NodeData::Text("\n".into()));
+        }
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 200., 100., &Stub, &HashMap::new(), None);
+        let runs = collect_text_box_list(&tree);
+        let top = runs[0].dimensions.content.y;
+        assert_eq!(runs.len(), 6);
+        for (i, run) in runs.iter().enumerate() {
+            assert_eq!(run.dimensions.content.y, top + (i / 2) as f32 * 12.);
+        }
+    }
+
+    #[test]
     fn nowrap_collapses_spaces_and_only_breaks_at_br() {
         let mut doc = dom::Document::new();
         let label = doc.append_element(doc.root(), "div");
