@@ -6,16 +6,70 @@
 //! gracefully (including any balanced `{ … }` block) without emitting bogus rules, and
 //! malformed input never panics.
 
+/// Only these properties are descriptors in a named `@position-try` block.
+pub fn position_try_descriptor(name: &str) -> bool {
+    matches!(
+        name,
+        "margin"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
+            | "margin-block"
+            | "margin-block-start"
+            | "margin-block-end"
+            | "margin-inline"
+            | "margin-inline-start"
+            | "margin-inline-end"
+            | "inset"
+            | "top"
+            | "right"
+            | "bottom"
+            | "left"
+            | "inset-block"
+            | "inset-block-start"
+            | "inset-block-end"
+            | "inset-inline"
+            | "inset-inline-start"
+            | "inset-inline-end"
+            | "width"
+            | "height"
+            | "min-width"
+            | "max-width"
+            | "min-height"
+            | "max-height"
+            | "block-size"
+            | "min-block-size"
+            | "max-block-size"
+            | "inline-size"
+            | "min-inline-size"
+            | "max-inline-size"
+            | "place-self"
+            | "align-self"
+            | "justify-self"
+            | "position-anchor"
+            | "position-area"
+    )
+}
+
 /// A parsed CSS stylesheet: an ordered list of rules, plus the structured at-rules the cascade
 /// needs (registered custom properties from `@property`, and namespace prefix bindings from
 /// `@namespace`).
 #[derive(Debug, Clone, Default)]
 pub struct Stylesheet {
+    /// Owning shadow tree, or None for a document sheet.
+    pub shadow_root: Option<usize>,
     /// Media list on the owning HTML style or link element, independent of nested @media.
     pub owner_media: Option<String>,
+    /// Media lists on the import path. Each list must match independently.
+    pub import_media: Vec<std::sync::Arc<str>>,
     pub rules: Vec<Rule>,
+    /// Keyframe selectors are offsets, never selectors in the document cascade.
+    pub keyframes: Vec<(String, Vec<Rule>)>,
     /// `@property --name { … }` registrations, in source order.
     pub property_rules: Vec<PropertyRule>,
+    /// Named descriptors for position-try-fallbacks, in source order.
+    pub position_try_rules: Vec<PositionTryRule>,
     /// `@namespace [prefix] url(...)` bindings, in source order. An empty `prefix` is the default
     /// namespace.
     pub namespace_rules: Vec<NamespaceRule>,
@@ -43,6 +97,12 @@ pub struct FontFaceRule {
     pub base_url: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct PositionTryRule {
+    pub name: String,
+    pub declarations: Vec<(String, String)>,
+}
+
 /// A registered custom property from an `@property` rule.
 #[derive(Debug, Clone, Default)]
 pub struct PropertyRule {
@@ -50,9 +110,9 @@ pub struct PropertyRule {
     pub name: String,
     /// The declared `syntax` string with surrounding quotes stripped (e.g. `<length>`, `*`).
     pub syntax: String,
-    /// The `inherits` flag (defaults to false if absent / unparseable).
+    /// The `inherits` flag (defaults to true if absent / unparseable).
     pub inherits: bool,
-    /// The `initial-value`, if declared. `None` when omitted (only valid for the `*` syntax).
+    /// The `initial-value`, if declared. `None` when omitted.
     pub initial_value: Option<String>,
 }
 
@@ -109,29 +169,20 @@ fn parse_inner(css: &str, base_url: Option<&str>) -> Stylesheet {
             rule.base_url = Some(base.to_string());
         }
     }
-    let (property_rules, namespace_rules, mut font_face_rules) = extract_top_level_at_rules(&bytes);
-    for ff in &mut font_face_rules {
+    let mut sheet = Stylesheet {
+        rules,
+        ..Default::default()
+    };
+    extract_top_level_at_rules(&bytes, &mut sheet);
+    for ff in &mut sheet.font_face_rules {
         ff.base_url = base_url.map(|b| b.to_string());
     }
-    Stylesheet {
-        owner_media: None,
-        rules,
-        property_rules,
-        namespace_rules,
-        font_face_rules,
-    }
+    sheet
 }
 
-/// Scan the (comment-stripped) source for the `@property` and `@namespace` at-rules the cascade
-/// needs. These are top-level (not nested in `@media`/etc.) in practice; a flat scan is sufficient
-/// for the CSSOM tests. Returns `(property_rules, namespace_rules)` in source order.
-fn extract_top_level_at_rules(
-    bytes: &[char],
-) -> (Vec<PropertyRule>, Vec<NamespaceRule>, Vec<FontFaceRule>) {
+/// Scan the comment-stripped source for structured top-level at-rules.
+fn extract_top_level_at_rules(bytes: &[char], sheet: &mut Stylesheet) {
     let end = bytes.len();
-    let mut props = Vec::new();
-    let mut namespaces = Vec::new();
-    let mut font_faces = Vec::new();
     let mut pos = 0usize;
     while pos < end {
         match bytes[pos] {
@@ -152,7 +203,7 @@ fn extract_top_level_at_rules(
                 if name == "namespace" && bytes[prelude_end] == ';' {
                     let prelude: String = bytes[i..prelude_end].iter().collect();
                     if let Some(ns) = parse_namespace_prelude(prelude.trim()) {
-                        namespaces.push(ns);
+                        sheet.namespace_rules.push(ns);
                     }
                     pos = prelude_end + 1;
                     continue;
@@ -169,12 +220,33 @@ fn extract_top_level_at_rules(
                     let pname = prelude.trim().to_string();
                     if pname.starts_with("--") {
                         let body: String = bytes[body_start..body_end].iter().collect();
-                        props.push(parse_property_body(&pname, &body));
+                        sheet
+                            .property_rules
+                            .push(parse_property_body(&pname, &body));
                     }
+                } else if name == "position-try" {
+                    let prelude: String = bytes[i..prelude_end].iter().collect();
+                    let name = prelude.trim();
+                    if name.starts_with("--") && name.len() > 2 {
+                        let body: String = bytes[body_start..body_end].iter().collect();
+                        let declarations = parse_declarations(&body)
+                            .into_iter()
+                            .filter(|(prop, _)| position_try_descriptor(prop))
+                            .collect();
+                        sheet.position_try_rules.push(PositionTryRule {
+                            name: name.to_string(),
+                            declarations,
+                        });
+                    }
+                } else if name == "keyframes" {
+                    let prelude: String = bytes[i..prelude_end].iter().collect();
+                    let mut frames = Vec::new();
+                    parse_rules(bytes, body_start, body_end, None, None, &mut frames);
+                    sheet.keyframes.push((prelude.trim().to_owned(), frames));
                 } else if name == "font-face" {
                     let body: String = bytes[body_start..body_end].iter().collect();
                     if let Some(ff) = parse_font_face_body(&body) {
-                        font_faces.push(ff);
+                        sheet.font_face_rules.push(ff);
                     }
                 }
                 pos = if body_end < end {
@@ -190,7 +262,6 @@ fn extract_top_level_at_rules(
             _ => pos += 1,
         }
     }
-    (props, namespaces, font_faces)
 }
 
 fn unicode_range(value: &str) -> Option<(u32, u32)> {
@@ -216,7 +287,35 @@ fn unicode_range(value: &str) -> Option<(u32, u32)> {
     (lo <= hi && hi <= 0x10ffff).then_some((lo, hi))
 }
 
-fn face_weight(value: &str) -> Option<(u16, u16)> {
+fn unicode_ranges(value: &str) -> Option<Vec<(u32, u32)>> {
+    // Comments may separate the tokens of a range. Literal whitespace
+    // within a range is invalid and must survive comment removal.
+    strip_comments_inner(value, true)
+        .split(',')
+        .map(unicode_range)
+        .collect()
+}
+
+/// CSSOM serialization of an entire @font-face unicode-range descriptor.
+/// Reject the declaration atomically if any interval is malformed.
+pub fn serialize_unicode_ranges(value: &str) -> Option<String> {
+    let ranges = unicode_ranges(value)?;
+    Some(
+        ranges
+            .into_iter()
+            .map(|(lo, hi)| {
+                if lo == hi {
+                    format!("U+{lo:X}")
+                } else {
+                    format!("U+{lo:X}-{hi:X}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
+pub fn face_weight(value: &str) -> Option<(u16, u16)> {
     let parse = |word: &str| match word.to_ascii_lowercase().as_str() {
         "normal" => Some(400),
         "bold" => Some(700),
@@ -244,6 +343,17 @@ fn font_face_weight_descriptors() {
 }
 
 #[test]
+fn font_face_uses_last_source_list() {
+    let face = parse_font_face_body(
+        "font-family: Demo; src: url(old.eot); src: local(Demo), url(new.woff), url(new.ttf); src: invalid",
+    ).unwrap();
+    assert_eq!(face.src, ["new.woff", "new.ttf"]);
+    assert!(
+        parse_font_face_body("font-family: Demo; src: url(old.eot); src: local(Demo)").is_none()
+    );
+}
+
+#[test]
 fn font_face_unicode_intervals() {
     let f =
         parse_font_face_body("font-family:test;src:url(a);unicode-range:U+??, u+2000-206F,U+FFFD")
@@ -254,9 +364,187 @@ fn font_face_unicode_intervals() {
     }
 }
 
-/// Parse an `@font-face` descriptor body into a [`FontFaceRule`]. Requires a `font-family` and at
-/// least one `url(...)` in `src`; returns `None` otherwise. `local(...)` and `format(...)` parts of
-/// `src` are ignored — only the fetchable `url(...)` sources are kept, in declared order.
+/// Ordered URL candidates shared by @font-face and the FontFace constructor.
+pub fn font_sources(v: &str) -> Vec<String> {
+    font_source_list(v).unwrap_or_default()
+}
+
+// Distinguish a valid list with no usable URLs from an invalid descriptor.
+// The former still supersedes an earlier src declaration.
+fn font_source_list(v: &str) -> Option<Vec<String>> {
+    let mut src = Vec::new();
+    let mut valid = false;
+    for part in split_top_level_commas(v) {
+        let part = part.trim();
+        if part
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("local("))
+        {
+            valid |= part.contains(')');
+            continue;
+        }
+        let Some(rest) = part.strip_prefix("url(") else {
+            continue;
+        };
+        let Some((url, tail)) = rest.split_once(')') else {
+            continue;
+        };
+        let Some(u) = strip_url_or_string(&format!("url({url})")).filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        valid = true;
+        let tail = tail.trim_start();
+        if tail
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("format("))
+        {
+            if let Some((hint, _)) = tail[7..].split_once(')') {
+                // The font loader cannot decode EOT or SVG font containers.
+                // Without a hint, try the bytes regardless of file extension.
+                let format = hint.trim().trim_matches(['\'', '"']);
+                if format.eq_ignore_ascii_case("embedded-opentype")
+                    || format.eq_ignore_ascii_case("svg")
+                {
+                    continue;
+                }
+            }
+        }
+        src.push(u);
+    }
+    valid.then_some(src)
+}
+
+#[test]
+fn unsupported_font_formats_skip_only_marked_candidates() {
+    assert_eq!(
+        font_sources(
+            r#"url(legacy) format("embedded-opentype"), url(a) FORMAT('WOFF'), url(b) format(SVG), url(c.eot)"#
+        ),
+        ["a", "c.eot"]
+    );
+    assert!(parse_font_face_body(
+        "font-family: Demo; src: url(old.ttf); src: url(legacy) format('embedded-opentype')"
+    )
+    .is_none());
+}
+
+/// Parse a family and its usable URL sources in fallback order.
+/// Consume one escape, including the optional whitespace terminating a hex escape.
+pub fn consume_escape(chars: &[char], i: &mut usize) -> Option<char> {
+    *i += 1;
+    let first = *chars.get(*i)?;
+    if !first.is_ascii_hexdigit() {
+        *i += 1;
+        return match first {
+            '\n' | '\r' | '\x0c' => None,
+            '\0' => Some(char::REPLACEMENT_CHARACTER),
+            c => Some(c),
+        };
+    }
+    let mut code = 0;
+    for _ in 0..6 {
+        let Some(digit) = chars.get(*i).and_then(|c| c.to_digit(16)) else {
+            break;
+        };
+        code = code * 16 + digit;
+        *i += 1;
+    }
+    if chars.get(*i..*i + 2) == Some(&['\r', '\n']) {
+        *i += 2;
+    } else if chars.get(*i).is_some_and(char::is_ascii_whitespace) {
+        *i += 1;
+    }
+    Some(
+        char::from_u32(code)
+            .filter(|&c| c != '\0')
+            .unwrap_or(char::REPLACEMENT_CHARACTER),
+    )
+}
+
+// Validate token starts before decoding escapes. An escaped digit may begin
+// an identifier, but a literal leading digit would start a number or dimension.
+pub fn family_words(chars: &[char]) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let mut word = String::new();
+        let start = i;
+        while i < chars.len() && !chars[i].is_ascii_whitespace() {
+            let c = chars[i];
+            if c == '\\' {
+                word.push(consume_escape(chars, &mut i)?);
+            } else {
+                let digit_allowed = i > start && !(i == start + 1 && chars[start] == '-');
+                if c.is_ascii()
+                    && !(c.is_ascii_alphabetic()
+                        || matches!(c, '-' | '_')
+                        || digit_allowed && c.is_ascii_digit())
+                {
+                    return None;
+                }
+                word.push(c);
+                i += 1;
+            }
+        }
+        if chars[start..i] == ['-'] {
+            return None;
+        }
+        words.push(word);
+    }
+    Some(words)
+}
+
+/// Decode the interior of a quoted family name, preserving literal spaces.
+pub fn decode_family_string(chars: &[char]) -> Option<String> {
+    let mut name = String::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' {
+            if matches!(chars.get(i + 1), Some('\n' | '\r' | '\x0c')) {
+                i += if chars[i + 1..].starts_with(&['\r', '\n']) {
+                    3
+                } else {
+                    2
+                };
+            } else {
+                name.push(consume_escape(chars, &mut i)?);
+            }
+        } else {
+            name.push(chars[i]);
+            i += 1;
+        }
+    }
+    Some(name)
+}
+
+fn face_family(value: &str) -> Option<String> {
+    let chars: Vec<_> = value.trim().chars().collect();
+    let name = match chars.as_slice() {
+        [quote @ ('\'' | '"'), body @ .., end] if quote == end => decode_family_string(body)?,
+        _ => family_words(&chars)?.join(" "),
+    };
+    (!name.is_empty()).then_some(name)
+}
+
+#[test]
+fn face_families_match_decoded_css_names() {
+    for (value, expected) in [
+        (r"Icon   Family\ 7 Free", "Icon Family 7 Free"),
+        (r"Source Sans\20 3", "Source Sans 3"),
+        (r#" "A  B\20 C" "#, "A  B C"),
+        (r"\31 23", "123"),
+    ] {
+        let sheet = parse(&format!(
+            "@font-face {{font-family:{value};src:url(face.woff2)}}"
+        ));
+        assert_eq!(sheet.font_face_rules[0].family, expected);
+    }
+}
+
 fn parse_font_face_body(body: &str) -> Option<FontFaceRule> {
     let mut family: Option<String> = None;
     let mut weight = None;
@@ -277,36 +565,20 @@ fn parse_font_face_body(body: &str) -> Option<FontFaceRule> {
                 );
             }
             "unicode-range" => {
-                if let Some(ranges) = v.split(',').map(unicode_range).collect::<Option<Vec<_>>>() {
+                if let Some(ranges) = self::unicode_ranges(&v) {
                     unicode_ranges = ranges;
                 }
             }
             "font-family" => {
-                // Strip one layer of surrounding quotes; keep the raw family name otherwise.
-                let t = v.trim();
-                let unq = t
-                    .strip_prefix('"')
-                    .and_then(|r| r.strip_suffix('"'))
-                    .or_else(|| t.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')))
-                    .unwrap_or(t);
-                if !unq.is_empty() {
-                    family = Some(unq.to_string());
+                if let Some(name) = face_family(&v) {
+                    family = Some(name);
                 }
             }
             "src" => {
-                // Split the comma-separated source list and keep each `url(...)`'s target.
-                for part in split_top_level_commas(&v) {
-                    let part = part.trim();
-                    if let Some(rest) = part.strip_prefix("url(") {
-                        if let Some(idx) = rest.find(')') {
-                            if let Some(u) = strip_url_or_string(&format!("url({}", &rest[..=idx]))
-                            {
-                                if !u.is_empty() {
-                                    src.push(u);
-                                }
-                            }
-                        }
-                    }
+                // A later source list replaces the legacy descriptor. Only
+                // candidates within that list are fallbacks for one another.
+                if let Some(candidates) = font_source_list(&v) {
+                    src = candidates;
                 }
             }
             _ => {}
@@ -324,6 +596,75 @@ fn parse_font_face_body(body: &str) -> Option<FontFaceRule> {
         src,
         base_url: None,
     })
+}
+
+/// Check the outer grammar of one media query. A parenthesized condition
+/// may be unknown without making the whole query syntactically invalid.
+pub fn valid_media_query_structure(query: &str) -> bool {
+    let normalized = query
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['\r', '\n', '\t', '\x0c'], " ")
+        .replace(")and ", ") and ")
+        .replace(")or ", ") or ");
+    let words = split_top_level(&normalized, ' ');
+    let mut tokens = words.iter().map(String::as_str).filter(|s| !s.is_empty());
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    let modifier = matches!(first, "not" | "only");
+    let head = if modifier {
+        tokens.next().unwrap_or_default()
+    } else {
+        first
+    };
+    let condition = |s: &str| s.contains('(') && s.ends_with(')');
+    let typed = !condition(head);
+    if typed {
+        if head.is_empty()
+            || matches!(head, "only" | "not" | "and" | "or")
+            || !head.starts_with(|c: char| c.is_alphabetic() || matches!(c, '-' | '_' | '\\'))
+        {
+            return false;
+        }
+    } else if modifier {
+        // "not (condition)" is a complete media condition. "only" requires a type.
+        return first == "not" && tokens.next().is_none();
+    }
+    let mut join = typed.then_some("and");
+    while let Some(op) = tokens.next() {
+        if !matches!(op, "and" | "or") || join.is_some_and(|j| j != op) {
+            return false;
+        }
+        let mut term = tokens.next().unwrap_or_default();
+        if typed && term == "not" {
+            term = tokens.next().unwrap_or_default();
+            return condition(term) && tokens.next().is_none();
+        }
+        if !condition(term) {
+            return false;
+        }
+        join = Some(op);
+    }
+    true
+}
+
+/// Invalid members of a media list recover independently as the never-matching query.
+pub fn recover_media_query_list(input: &str) -> String {
+    if input.trim().is_empty() {
+        return input.to_owned();
+    }
+    split_top_level(input, ',')
+        .into_iter()
+        .map(|part| {
+            if valid_media_query_structure(&part) {
+                part
+            } else {
+                "not all".into()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Split a declaration value on top-level commas (ignoring commas inside `(...)` or strings).
@@ -409,23 +750,25 @@ fn strip_url_or_string(s: &str) -> Option<String> {
 }
 
 /// Parse the descriptor body of an `@property --x { … }` rule.
-fn parse_property_body(name: &str, body: &str) -> PropertyRule {
+pub fn parse_property_body(name: &str, body: &str) -> PropertyRule {
     let mut rule = PropertyRule {
         name: name.to_string(),
-        ..Default::default()
+        inherits: true,
+        syntax: "*".into(),
+        initial_value: None,
     };
     for (k, v) in parse_declarations(body) {
         match k.as_str() {
             "syntax" => {
                 let v = v.trim();
-                let v = v
-                    .strip_prefix('"')
-                    .and_then(|r| r.strip_suffix('"'))
-                    .or_else(|| v.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')))
-                    .unwrap_or(v);
-                rule.syntax = v.trim().to_string();
+                if let Some(q) = v.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+                    if let Some(s) = v[1..].strip_suffix(q) {
+                        rule.syntax = s.into();
+                    }
+                }
             }
-            "inherits" => rule.inherits = v.trim().eq_ignore_ascii_case("true"),
+            "inherits" if v.eq_ignore_ascii_case("true") => rule.inherits = true,
+            "inherits" if v.eq_ignore_ascii_case("false") => rule.inherits = false,
             "initial-value" => rule.initial_value = Some(v.trim().to_string()),
             _ => {}
         }
@@ -650,6 +993,16 @@ fn parse_rule_body(
     flush_decls!();
 }
 
+/// Extract the two color alternatives, preserving commas in functions.
+pub fn light_dark_arguments(value: &str) -> Option<[String; 2]> {
+    let args = value
+        .trim()
+        .strip_prefix("light-dark(")?
+        .strip_suffix(')')?;
+    let pair: [String; 2] = split_top_level_commas(args).try_into().ok()?;
+    pair.iter().all(|v| !v.trim().is_empty()).then_some(pair)
+}
+
 /// Evaluate vendor declaration tests without assuming support for arbitrary
 /// prefixed properties. Leave other conditions to the existing permissive
 /// fallback. A known false conjunct still rules out the entire condition.
@@ -672,12 +1025,20 @@ fn supports_condition(prelude: &str) -> bool {
             let colon = rest.iter().position(|c| *c == ':')?;
             let name: String = rest[..colon].iter().collect();
             let name = name.trim();
+            if matches!(name, "color" | "background" | "background-color") {
+                let value = rest[colon + 1..].iter().collect::<String>();
+                if value.trim().starts_with("light-dark(") {
+                    return Some(light_dark_arguments(&value).is_some());
+                }
+            }
             if !name.starts_with('-') || name.starts_with("--") {
                 return None;
             }
             return Some(matches!(
                 name,
                 "-webkit-line-clamp"
+                    | "-webkit-text-fill-color"
+                    | "-webkit-background-clip"
                     | "-webkit-mask"
                     | "-webkit-mask-image"
                     | "-webkit-tap-highlight-color"
@@ -893,6 +1254,26 @@ fn combine_one(parent: &str, child: &str) -> String {
 /// trailing media query (`@import "x" screen;`) — only the URL is returned. `@import` rules inside
 /// any `{ … }` block are ignored (only top level / not inside another at-rule's block).
 pub fn extract_imports(css: &str) -> Vec<String> {
+    stylesheet_imports(css)
+        .into_iter()
+        .map(|(url, _)| url)
+        .collect()
+}
+
+/// URLs and optional media lists in top-level import order.
+pub fn stylesheet_imports(css: &str) -> Vec<(String, Option<String>)> {
+    // Large dynamic pages repeatedly inspect sheets containing @media or
+    // @font-face but no imports. Avoid tokenizing the whole sheet in that
+    // case. Comments immediately following @ can disappear during stripping.
+    if !css.match_indices('@').any(|(at, _)| {
+        let tail = &css.as_bytes()[at + 1..];
+        tail.starts_with(b"/*")
+            || tail
+                .get(..6)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"import"))
+    }) {
+        return Vec::new();
+    }
     let stripped = strip_comments(css);
     let chars: Vec<char> = stripped.chars().collect();
     let bytes: &[char] = &chars;
@@ -922,8 +1303,7 @@ pub fn extract_imports(css: &str) -> Vec<String> {
                 .to_ascii_lowercase();
             let prelude_end = scan_to_block_or_semi(bytes, i, end);
             if name == "import" && prelude_end < end && bytes[prelude_end] == ';' {
-                let prelude: String = bytes[i..prelude_end].iter().collect();
-                if let Some(u) = parse_import_specifier(&prelude) {
+                if let Some(u) = parse_import_specifier(&bytes[i..prelude_end]) {
                     out.push(u);
                 }
             }
@@ -964,26 +1344,62 @@ pub fn extract_imports(css: &str) -> Vec<String> {
     out
 }
 
-/// Parse the prelude of an `@import` rule (everything after `@import`, before the `;`) into its
-/// URL string. Accepts `"url"`, `'url'`, `url("url")`, `url('url')`, `url(bare)`, with optional
-/// trailing media query (ignored). Returns `None` if no URL is found.
-fn parse_import_specifier(prelude: &str) -> Option<String> {
-    let s = prelude.trim();
-    let lower = s.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("url(") {
-        // Find the matching `)` in the original (case-preserving) string.
-        let open = s.len() - rest.len() - 1 + 1; // index just past `url(`
-        let close_rel = s[open..].find(')')?;
-        let inner = s[open..open + close_rel].trim();
-        Some(unquote(inner))
-    } else if s.starts_with('"') || s.starts_with('\'') {
-        let quote = s.chars().next().unwrap();
-        let rest = &s[1..];
-        let close = rest.find(quote)?;
-        Some(rest[..close].to_string())
-    } else {
-        None
+fn parse_import_specifier(chars: &[char]) -> Option<(String, Option<String>)> {
+    let skip_space = |mut pos: usize| {
+        while chars.get(pos).is_some_and(|c| c.is_whitespace()) {
+            pos += 1;
+        }
+        pos
+    };
+    let keyword = |pos: usize, name: &str| {
+        chars.get(pos..pos + name.len()).is_some_and(|s| {
+            s.iter()
+                .zip(name.chars())
+                .all(|(a, b)| a.eq_ignore_ascii_case(&b))
+        })
+    };
+    let start = skip_space(0);
+    let (url, mut pos) = match chars.get(start)? {
+        quote @ ('\'' | '"') => {
+            let end = skip_string(chars, start, chars.len(), *quote);
+            if end < start + 2 || chars[end - 1] != *quote {
+                return None;
+            }
+            (chars[start + 1..end - 1].iter().collect(), end)
+        }
+        _ if keyword(start, "url(") => {
+            let end = skip_balanced(chars, start + 3, chars.len(), '(', ')');
+            if chars[end - 1] != ')' {
+                return None;
+            }
+            (
+                unquote(&chars[start + 4..end - 1].iter().collect::<String>()),
+                end,
+            )
+        }
+        _ => return None,
+    };
+    // Keep layer and supports modifiers separate from the media list.
+    for name in ["layer", "supports"] {
+        pos = skip_space(pos);
+        if keyword(pos, name) {
+            let next = pos + name.len();
+            if chars.get(next) == Some(&'(') {
+                pos = skip_balanced(chars, next, chars.len(), '(', ')');
+            } else if name == "layer" && chars.get(next).is_none_or(|c| c.is_whitespace()) {
+                pos = next;
+            }
+        }
     }
+    pos = skip_space(pos);
+    let media = (pos < chars.len()).then(|| {
+        chars[pos..]
+            .iter()
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    });
+    Some((url, media))
 }
 
 /// Strip surrounding matching quotes from a string, if present.
@@ -1159,7 +1575,7 @@ fn skip_string(bytes: &[char], pos: usize, end: usize, quote: char) -> usize {
             return i;
         }
         if c == '\\' {
-            i += 2;
+            i = (i + 2).min(end);
             continue;
         }
         if c == quote {
@@ -1200,7 +1616,7 @@ pub fn parse_declarations(s: &str) -> Vec<(String, String)> {
 }
 
 /// Split `s` on top-level occurrences of `sep` (not inside `(…)`, `[…]`, or string literals).
-fn split_top_level(s: &str, sep: char) -> Vec<String> {
+pub fn split_top_level(s: &str, sep: char) -> Vec<String> {
     let chars: Vec<char> = s.chars().collect();
     let mut parts = Vec::new();
     let mut start = 0usize;
@@ -1241,7 +1657,7 @@ fn split_top_level(s: &str, sep: char) -> Vec<String> {
 }
 
 /// Find the index (in chars-as-bytes terms via char_indices) of the first top-level `sep`.
-fn find_top_level(s: &str, sep: char) -> Option<usize> {
+pub fn find_top_level(s: &str, sep: char) -> Option<usize> {
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
     let mut prev_backslash = false;
@@ -1281,30 +1697,76 @@ fn parse_selector_list(s: &str) -> Vec<String> {
 }
 
 /// Strip `/* ... */` comments. Unterminated comments swallow the rest of the input.
-fn strip_comments(css: &str) -> String {
-    let chars: Vec<char> = css.chars().collect();
-    let mut out = String::with_capacity(css.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
-            // Find the terminating `*/`.
-            i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                i += 1;
-            }
-            // Skip the closing `*/` if present.
-            i = (i + 2).min(chars.len());
-        } else {
-            out.push(chars[i]);
-            i += 1;
-        }
+pub fn strip_comments(css: &str) -> std::borrow::Cow<'_, str> {
+    strip_comments_inner(css, false)
+}
+
+fn strip_comments_inner(css: &str, unicode_range: bool) -> std::borrow::Cow<'_, str> {
+    if !css.contains("/*") {
+        return std::borrow::Cow::Borrowed(css);
     }
-    out
+    let mut out = String::with_capacity(css.len());
+    let mut quote = None;
+    let mut chars = css.chars().peekable();
+    let mut brackets = 0usize;
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            out.push(c);
+            out.extend(chars.next());
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else {
+            match c {
+                '"' | '\'' => quote = Some(c),
+                '[' => brackets += 1,
+                ']' => brackets = brackets.saturating_sub(1),
+                '/' if chars.next_if_eq(&'*').is_some() => {
+                    while let Some(ch) = chars.next() {
+                        if ch == '*' && chars.next_if_eq(&'/').is_some() {
+                            break;
+                        }
+                    }
+                    // Comments separate adjacent identifiers, e.g. trans/**/parent.
+                    // Preserve that boundary without adding a descendant combinator
+                    // between a selector and an adjacent class or pseudo-class.
+                    let ident = |ch: char| {
+                        ch.is_alphanumeric() || matches!(ch, '-' | '_' | '\\') || !ch.is_ascii()
+                    };
+                    if brackets > 0
+                        || (out.ends_with(ident)
+                            && chars.peek().copied().is_some_and(ident)
+                            && !(unicode_range && chars.peek() == Some(&'-')))
+                    {
+                        out.push(' ');
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(c);
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trailing_backslash_at_eof_preserves_unterminated_declarations() {
+        for value in [r"ident\", r#""text\"#, r"'text\"] {
+            let sheet = parse(&format!("a {{ content: {value}"));
+            assert_eq!(
+                sheet.rules[0].declarations,
+                [("content".into(), value.into())]
+            );
+        }
+    }
 
     #[test]
     fn escaped_delimiters_do_not_swallow_later_utility_rules() {
@@ -1523,7 +1985,7 @@ mod tests {
     fn unsupported_prefixed_declarations_gate_nested_and_top_level_rules() {
         let sheet = parse(
             r#"
-        @supports ((-webkit-text-fill-color:transparent) and ((-webkit-background-clip:text) or (background-clip:text))) { .no {color:red} }
+        @supports ((-webkit-text-fill-color:transparent) and ((-webkit-background-clip:text) or (background-clip:text))) { .gradient {color:red} }
         .input { @supports (-unknown-x: on) {color:red} }
         @supports not (-unknown-x: on) { .fallback {color:green} }
         @supports (-unknown-x: on) or (display:grid) { .grid {display:grid} }
@@ -1535,7 +1997,7 @@ mod tests {
             .iter()
             .flat_map(|r| r.selectors.iter().map(String::as_str))
             .collect();
-        assert_eq!(selectors, [".fallback", ".grid", ".clamp"]);
+        assert_eq!(selectors, [".gradient", ".fallback", ".grid", ".clamp"]);
     }
 
     #[test]
@@ -1621,7 +2083,25 @@ mod tests {
     // --- @import extraction -----------------------------------------------------------------
 
     #[test]
+    fn imports_keep_media_lists_after_urls_and_modifiers() {
+        assert_eq!(
+            stylesheet_imports(
+                r#"@import URL("a)b.css") layer(theme) supports(display:grid) screen, print;
+            @import 'b.css' layer (prefers-color-scheme: dark);
+            @import url(c.css);"#
+            ),
+            vec![
+                ("a)b.css".into(), Some("screen, print".into())),
+                ("b.css".into(), Some("(prefers-color-scheme: dark)".into())),
+                ("c.css".into(), None),
+            ]
+        );
+    }
+
+    #[test]
     fn extract_imports_manifest_forms() {
+        assert_eq!(extract_imports("@/**/IMPORT 'upper.css';"), ["upper.css"]);
+        assert_eq!(extract_imports("@ImPoRt 'mixed.css';"), ["mixed.css"]);
         let css = r#"
             @import "tokens.css";
             @import 'icons.css';

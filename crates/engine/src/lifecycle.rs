@@ -1,8 +1,194 @@
 use crate::*;
 
+// A memory cache hit can arrive in a single callback. Bound speculative
+// parsing and layout to the same prefix used for a streamed response.
+const PREVIEW_PREFIX_BYTES: usize = 32 * 1024;
+const HEAD_RETRY_BYTES: usize = 2 * PREVIEW_PREFIX_BYTES;
+const FULL_PREVIEW_BYTES: usize = 512 * 1024;
+
+type PrefixStyles = (NavigationCss, Vec<css::Stylesheet>);
+
+enum PrefixCss {
+    Cached,
+    Fetch,
+    Ready(Box<PrefixStyles>),
+}
+
+fn preview_document(bytes: &[u8], mime: &str) -> Option<dom::Document> {
+    let prefix = &bytes[..bytes.len().min(PREVIEW_PREFIX_BYTES)];
+    // Only extend a head-only prefix. Once a body is available the CSS
+    // worker and the painter must keep using the same bytes, even at EOF.
+    parse_preview(prefix, mime).or_else(|| {
+        if bytes.len() < HEAD_RETRY_BYTES {
+            return None;
+        }
+        parse_preview(&bytes[..HEAD_RETRY_BYTES], mime)
+    })
+}
+
+fn parse_preview(prefix: &[u8], mime: &str) -> Option<dom::Document> {
+    let doc = html::parse_bytes(prefix, mime);
+    // A large head may span multiple chunks. Leave the previous page's
+    // parsed styles intact until there is a body to paint.
+    if !(0..doc.len()).any(|i| {
+        let node = doc.get(dom::NodeId(i));
+        !node.children.is_empty()
+            && matches!(&node.data, dom::NodeData::Element(el) if el.tag == "body")
+    }) {
+        return None;
+    }
+    Some(doc)
+}
+
+// Fetch only sheets discovered in the same bounded, stable prefix used for
+// painting. Never join the worker inside a response callback until it finishes:
+// a single-threaded server may need to finish sending HTML before serving CSS.
+fn start_prefix_css(
+    bytes: &[u8],
+    url: &str,
+    mime: &str,
+) -> Option<std::thread::JoinHandle<PrefixStyles>> {
+    let doc = preview_document(bytes, mime)?;
+    let base = base_url(&doc, url);
+    let sources = collect_style_sources(&doc, &base);
+    if sources.is_empty() {
+        return None;
+    }
+    let observer = net::NetworkObserver::current();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _guard = observer.enter();
+            let mut css = NavigationCss::default();
+            let (sheets, _) = css.collect(sources, &base);
+            (css, sheets)
+        })
+        .ok()
+}
+
+type PendingFace<'a> = (String, (u16, u16), &'a css::FontFaceRule);
+
+// Only the first source can be requested before earlier candidates are
+// decoded. Keep decoding and face registration on the layout thread.
+fn fetch_independent_fonts(
+    batch: &[PendingFace],
+    doc_base: &str,
+    failed: &std::collections::HashSet<String>,
+) -> HashMap<String, Option<Vec<u8>>> {
+    if batch.len() < 2 {
+        return HashMap::new();
+    }
+    std::thread::scope(|scope| {
+        let mut jobs = HashMap::new();
+        for (_, _, ff) in batch {
+            let Some(src) = ff.src.first() else { continue };
+            if src
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+            {
+                continue;
+            }
+            let Some(url) = resolve_url(ff.base_url.as_deref().unwrap_or(doc_base), src) else {
+                continue;
+            };
+            if failed.contains(&url) || !(url.starts_with("https://") || url.starts_with("http://"))
+            {
+                continue;
+            }
+            jobs.entry(url).or_insert_with_key(|url| {
+                let observer = net::NetworkObserver::current();
+                let url = url.clone();
+                scope.spawn(move || {
+                    let _guard = observer.enter();
+                    net::fetch(&url).ok().map(|resp| resp.body)
+                })
+            });
+        }
+        jobs.into_iter()
+            .map(|(url, job)| (url, job.join().unwrap()))
+            .collect::<HashMap<_, _>>()
+    })
+}
+
+// A font-face declaration alone does not request a font. Recheck after
+// scripts run. Keep unknown selectors and canvas font selection eager.
+fn unused_web_font(styles: &[css::Stylesheet], doc: &dom::Document, family: &str) -> bool {
+    let mut classes = Vec::new();
+    for rule in styles.iter().flat_map(|sheet| &sheet.rules) {
+        if !rule.declarations.iter().any(|(name, value)| {
+            (matches!(name.as_str(), "font" | "font-family") || name.starts_with("--"))
+                && value.to_ascii_lowercase().contains(family)
+        }) {
+            continue;
+        }
+        for selector in &rule.selectors {
+            let Some(rest) = selector.strip_prefix('.') else {
+                return false;
+            };
+            let class = rest.split_once(':').map_or(rest, |(name, _)| name);
+            if class.is_empty()
+                || !class
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return false;
+            }
+            classes.push(class);
+        }
+    }
+    !(0..doc.len()).any(|i| {
+        let dom::NodeData::Element(el) = &doc.get(dom::NodeId(i)).data else {
+            return false;
+        };
+        el.tag == "canvas"
+            || el
+                .classes()
+                .any(|name| classes.iter().any(|class| class.eq_ignore_ascii_case(name)))
+            || ["style", "face", "font-family"].iter().any(|attr| {
+                el.attrs
+                    .get(*attr)
+                    .is_some_and(|v| v.to_ascii_lowercase().contains(family))
+            })
+    })
+}
+
+#[test]
+fn font_declarations_need_a_consumer() {
+    let sheets = [css::parse("@font-face{font-family:Demo;src:url(demo.ttf)}")];
+    assert!(unused_web_font(&sheets, &html::parse("<p>Text"), "demo"));
+    for markup in [
+        "<font face=Demo>",
+        "<svg><text font-family='Demo'>x</text></svg>",
+        "<canvas>",
+        "<p style='font:12px Demo'>",
+    ] {
+        assert!(!unused_web_font(&sheets, &html::parse(markup), "demo"));
+    }
+}
+
+#[test]
+fn class_font_checks_pseudo_elements_and_inline_overrides() {
+    let sheets = [css::parse(
+        ".icon{font:14px Icons}.alert:before{font-family:Icons}",
+    )];
+    assert!(unused_web_font(&sheets, &html::parse("<p>text"), "icons"));
+    for markup in [
+        "<i class=icon>",
+        "<p class='other alert'>",
+        "<p style='font-family:Icons'>",
+    ] {
+        assert!(!unused_web_font(&sheets, &html::parse(markup), "icons"));
+    }
+    assert!(!unused_web_font(
+        &[css::parse("body{font-family:Icons}")],
+        &html::parse("<p>"),
+        "icons"
+    ));
+}
+
 /// CSS Overflow §3.3 propagates body overflow to the viewport only when
 /// both axes on the HTML root are visible. A viewport clip acts as hidden.
 fn viewport_scroll_hidden(
+    axis: &str,
     doc: &dom::Document,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> bool {
@@ -25,29 +211,44 @@ fn viewport_scroll_hidden(
     } else {
         root
     };
-    matches!(
-        source.get_property("overflow-y").as_str(),
-        "hidden" | "clip"
-    )
+    matches!(source.get_property(axis).as_str(), "hidden" | "clip")
 }
 
 impl LayoutCache {
-    fn clamp_scroll_y(&self, y: f32) -> f32 {
+    fn clamp_scroll_x(&self, x: f32) -> f32 {
+        x.clamp(0., (self.content_w - self.dw as f32).max(0.))
+    }
+    pub(crate) fn clamp_scroll_y(&self, y: f32) -> f32 {
         y.min((self.content_h - self.dh as f32).max(0.))
     }
 }
 
 impl Engine {
-    /// Whether the current layout contains text, replaced content or a control.
+    /// Whether the document has reachable text, replaced content or a control.
     /// Used by headless navigation to distinguish empty app shells from content.
     pub fn has_layout_content(&self) -> bool {
         fn contains_content(b: &layout::LayoutBox) -> bool {
             use layout::BoxContent;
-            match &b.content {
-                BoxContent::Text(text) if !text.trim().is_empty() => true,
-                BoxContent::Image(_) | BoxContent::Widget(_) => true,
-                _ => b.children.iter().any(contains_content),
+            if b.style.opacity <= 0. {
+                return false;
             }
+            let r = b.dimensions.content;
+            // Skip links are often parked above or left of the scroll origin
+            // until focused. Content below the fold still counts, and children
+            // can escape their parent's bounds or restore visibility.
+            let reachable = b.style.visible
+                && r.width > 0.
+                && r.height > 0.
+                && r.x + r.width > 0.
+                && r.y + r.height > 0.;
+            if reachable {
+                match &b.content {
+                    BoxContent::Text(text) if !text.trim().is_empty() => return true,
+                    BoxContent::Image(_) | BoxContent::Widget(_) => return true,
+                    _ => {}
+                }
+            }
+            b.children.iter().any(contains_content)
         }
         self.layout_cache
             .as_ref()
@@ -57,6 +258,12 @@ impl Engine {
     /// Prepare one single-use, blank script environment while the tab is idle.
     pub fn prepare_navigation(&self) {
         self.js_context.prepare_navigation();
+    }
+
+    /// For hosts with a regular tick loop, return from navigation after the
+    /// lifecycle checkpoint and leave queued work for subsequent ticks.
+    pub fn defer_startup_tasks(&self) {
+        self.js_context.defer_startup_tasks();
     }
 
     pub fn interrupt_handle(&self) -> InterruptHandle {
@@ -91,7 +298,13 @@ impl Engine {
             state: LoadState::Empty,
             font,
             font_faces: HashMap::new(),
+            animations: Default::default(),
+            web_font_cache: Default::default(),
+            script_fonts: Default::default(),
+            active_fonts: None,
+            scroll_x: 0.,
             scroll_y: 0.0,
+            fragment_anchor: None,
             is_dark: false,
             layout_cache: None,
             element_scroll_offsets: HashMap::new(),
@@ -111,11 +324,14 @@ impl Engine {
             mask_sources: HashMap::new(),
             mask_bitmaps: HashMap::new(),
             favicon: None,
+            verified_ipfs: false,
             bg_sources: HashMap::new(),
             bg_bitmaps: HashMap::new(),
             canvas_bg: None,
             navigation_css: None,
             videos: media::Videos::default(),
+            video_waker: None,
+            background_media: false,
             open_audio: None,
             picture_in_picture_enabled: false,
             frame_renderers: HashMap::new(),
@@ -168,8 +384,15 @@ impl Engine {
             .as_ref()
             .is_some_and(|c| c.viewport_scroll_hidden)
         {
+            self.fragment_anchor = None;
             self.scroll_y = (self.scroll_y + dy).max(0.0);
         }
+    }
+
+    /// Move the window in screen CSS pixels without resizing its viewport.
+    pub fn set_window_position(&self, x: i32, y: i32) {
+        let _host = self.js_context.enter();
+        js::set_window_position(x, y);
     }
 
     pub fn set_viewport(&mut self, w: u32, h: u32, scale: f32) {
@@ -280,6 +503,11 @@ impl Engine {
         }
     }
 
+    /// True only for a document committed by the CID-verifying transport.
+    pub fn verified_ipfs(&self) -> bool {
+        self.verified_ipfs
+    }
+
     /// The current page's decoded favicon as straight-alpha RGBA8 `(pixels, width, height)`, or
     /// `None` if the page has no (loadable) icon. The shell renders it in the tab + address bar.
     pub fn favicon(&self) -> Option<(&[u8], u32, u32)> {
@@ -287,29 +515,199 @@ impl Engine {
     }
 
     pub fn load_url(&mut self, url: &str) -> i32 {
-        self.load_url_inner(url, true, None)
+        self.load_url_until(url, None)
+    }
+
+    /// Limit the top-level network request to the caller's remaining navigation budget.
+    pub fn load_url_until(&mut self, url: &str, deadline: Option<Instant>) -> i32 {
+        self.load_url_inner(url, true, None, deadline, None)
+    }
+    pub fn load_form_until(
+        &mut self,
+        url: &str,
+        deadline: Option<Instant>,
+        body: Option<&str>,
+    ) -> i32 {
+        self.load_url_inner(url, true, None, deadline, body)
     }
 
     /// For shells with their own tab badges. Offer an early paint while scripts
     /// and other resources are still pending, and skip the unused icon request.
-    pub fn load_page(&mut self, url: &str, mut preview: impl FnMut(Framebuffer)) -> i32 {
+    pub fn load_page(&mut self, url: &str, preview: impl FnMut(Framebuffer)) -> i32 {
+        self.load_page_with_body(url, None, preview)
+    }
+    pub fn load_page_with_body(
+        &mut self,
+        url: &str,
+        body: Option<&str>,
+        mut preview: impl FnMut(Framebuffer),
+    ) -> i32 {
         // Wait for author code and child realms to stop, but allow one old
         // heap to be released in parallel. Join it by the next load or close.
         self.retiring = self.session.take().map(js::Session::retire);
         self.prepare_navigation();
-        self.load_url_inner(url, false, Some(&mut preview))
+        // A large tree can take longer to destroy than the next page takes
+        // to paint. Release it alongside navigation, retaining the stylesheet
+        // data for reuse. Join before returning so retired trees cannot pile up.
+        let large = self.layout_cache.as_ref().is_some_and(|cache| {
+            cache.styles.len() * std::mem::size_of::<style::ComputedStyle>() >= 16 * 1024 * 1024
+        });
+        if large {
+            let layout = self.layout_cache.take();
+            let previous = match &mut self.state {
+                LoadState::Loaded { doc, .. } => doc.take(),
+                _ => None,
+            };
+            return std::thread::scope(|scope| {
+                let _ = std::thread::Builder::new()
+                    .name("layout-cleanup".into())
+                    .spawn_scoped(scope, move || drop((layout, previous)));
+                self.load_url_inner(url, false, Some(&mut preview), None, body)
+            });
+        }
+        self.load_url_inner(url, false, Some(&mut preview), None, body)
+    }
+
+    fn paint_html_prefix(
+        &mut self,
+        bytes: &[u8],
+        url: &str,
+        mime: &str,
+        mode: PrefixCss,
+        paint: &mut dyn FnMut(Framebuffer),
+    ) -> Option<PrefixStyles> {
+        let doc = preview_document(bytes, mime)?;
+        let base = base_url(&doc, url);
+        let mut next = NavigationCss::default();
+        if let (Some(mut old), LoadState::Loaded { styles, .. }) =
+            (self.navigation_css.take(), &mut self.state)
+        {
+            old.recycle(styles);
+            next = old.for_navigation();
+        }
+        let (css, styles) = match mode {
+            PrefixCss::Cached => next.preview(&doc, &base)?,
+            PrefixCss::Ready(styles) => *styles,
+            PrefixCss::Fetch => {
+                let (styles, _) = next.collect(collect_style_sources(&doc, &base), &base);
+                (next, styles)
+            }
+        };
+        self.state = LoadState::Loaded {
+            url: url.to_owned(),
+            doc: Some(doc),
+            styles,
+            console: Vec::new(),
+            images: HashMap::new(),
+            image_sources: None,
+        };
+        if !self.paint_text_preview(paint) {
+            return None;
+        }
+        let LoadState::Loaded { styles, .. } = &mut self.state else {
+            return None;
+        };
+        Some((css, std::mem::take(styles)))
+    }
+
+    fn paint_text_preview(&mut self, paint: &mut dyn FnMut(Framebuffer)) -> bool {
+        self.layout_cache = None;
+        self.bg_bitmaps.clear();
+        self.canvas_bg = None;
+        let dw = (self.vp_w as f32 * self.scale).round().max(1.) as u32;
+        let dh = (self.vp_h as f32 * self.scale).round().max(1.) as u32;
+        self.ensure_layout(dw, dh, 0.);
+        self.paint_prepared_preview(paint)
+    }
+
+    fn paint_prepared_preview(&mut self, paint: &mut dyn FnMut(Framebuffer)) -> bool {
+        if !self.has_layout_content() {
+            return false;
+        }
+        // Skip mask and SVG resource loading for this text-only frame.
+        self.mask_bitmaps.clear();
+        if let Some(cache) = self.layout_cache.as_mut() {
+            cache.bitmaps_ready = true;
+        }
+        paint(self.render_owned());
+        true
+    }
+
+    pub(crate) fn scroll_to_initial_fragment(&mut self) {
+        let LoadState::Loaded {
+            url,
+            doc: Some(doc),
+            ..
+        } = &self.state
+        else {
+            return;
+        };
+        let Some((_, fragment)) = url.split_once('#').filter(|(_, f)| !f.is_empty()) else {
+            return;
+        };
+        let target = doc.find_fragment(fragment).or_else(|| {
+            if !fragment.contains('%') {
+                return None;
+            }
+            doc.find_fragment(&String::from_utf8_lossy(&percent_decode(fragment)))
+        });
+        if let Some(id) = target {
+            self.align_fragment(id);
+        }
+    }
+
+    fn align_fragment(&mut self, id: dom::NodeId) {
+        let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
+            return;
+        };
+        if let Some(cache) = self.layout_cache.as_mut() {
+            let rects = cache
+                .observer_rects
+                .get_or_insert_with(|| layout::node_rects(&cache.root, doc, &cache.styles));
+            if let Some(rect) = rects.get(&id.0).copied() {
+                let padding = doc
+                    .get(doc.root())
+                    .children
+                    .iter()
+                    .find_map(|node| cache.styles.get(node))
+                    .and_then(|s| {
+                        let value = s.extra_properties.get("scroll-padding-top")?;
+                        style::math::Metrics::current(s.font_size)
+                            .length(value, Some(self.vp_h as f32))
+                    })
+                    .unwrap_or(0.);
+                let margin = cache
+                    .styles
+                    .get(&id)
+                    .map_or(0., style::ComputedStyle::scroll_margin_top);
+                self.scroll_y =
+                    cache.clamp_scroll_y((rect.y - (padding + margin) * self.scale).max(0.));
+                if doc.fragment_target() == Some(id) {
+                    self.fragment_anchor = Some((id, self.scroll_y));
+                }
+            }
+        }
     }
 
     fn load_url_inner(
         &mut self,
         url: &str,
         fetch_icon: bool,
-        preview: Option<&mut dyn FnMut(Framebuffer)>,
+        mut preview: Option<&mut dyn FnMut(Framebuffer)>,
+        deadline: Option<Instant>,
+        body: Option<&str>,
     ) -> i32 {
         let _host = self.js_context.enter();
         self.font_faces.clear();
+        self.animations = Default::default();
+        self.web_font_cache.begin_navigation();
+        self.script_fonts = Default::default();
+        self.active_fonts = None;
         // Forced layout needs the same system fallback chain even before any web fonts load.
         self.sync_page_measurer();
+        js::set_manual_scroll_restoration(false);
+        self.scroll_x = 0.;
+        self.fragment_anchor = None;
         self.scroll_y = 0.0; // new navigation starts at the top
         self.element_scroll_offsets.clear();
         self.layout_cache = None; // invalidate cached layout for the previous page
@@ -318,7 +716,6 @@ impl Engine {
         self.hovered_node = None; // and nothing is hovered
         self.prev_intersecting.clear(); // observer change-tracking is per-page
         self.prev_size.clear();
-        self.navigation_css = None;
         self.frame_renderers.clear();
         self.videos = media::Videos::default();
         self.frame_snapshots = None;
@@ -334,12 +731,16 @@ impl Engine {
         js::set_response_body_size(0);
         js::clear_active_highlights(); // and no CSS Custom Highlight registrations
         self.inspect_node = None; // and nothing highlighted in the Elements inspector
+        self.verified_ipfs = false;
         self.favicon = None; // and no site icon until this page's loads
         net::clear_network_log(); // devtools Network tab tracks this navigation's requests
 
         // URL fixup (shared with every other shell via `net::fixup_url`): a schemeless address-bar
         // entry becomes `https://…`; authority-less schemes (`about:blank`, `data:…`) pass through.
-        let fixup = net::fixup_url(url);
+        let fixup = match net::navigation_target(url) {
+            Ok(fixup) => fixup,
+            Err(error) => return self.navigation_failed(url.to_owned(), error),
+        };
         let streaming = self.frame_cb.is_some();
 
         // Keep one byte buffer for partial frames, content sniffing and final decoding.
@@ -347,11 +748,68 @@ impl Engine {
         // (some sites are http-only), unless HSTS pins the host to https. A real HTTP error status
         // is NOT a fallback trigger. Each attempt streams into a fresh parser.
         let mut target = fixup.url;
+        let mut prefix_styles = None;
+        let mut pending_css: Option<std::thread::JoinHandle<PrefixStyles>> = None;
         let (parser, result) = loop {
             let mut parser = html::StreamParser::new();
             let mut last_paint: Option<Instant> = None;
-            let result = net::fetch_navigation(&target, &mut |chunk| {
+            let result = net::navigate_with_body(&target, deadline, body, &mut |chunk, hint| {
+                // Try an early screen of text, then retry at bounded prefix boundaries. The full
+                // parse will check the base URL and stylesheet list again.
+                let before = parser.bytes().len();
                 parser.feed(chunk);
+                if preview.is_some()
+                    && prefix_styles.is_none()
+                    && pending_css.is_none()
+                    && [12 * 1024, PREVIEW_PREFIX_BYTES, HEAD_RETRY_BYTES]
+                        .into_iter()
+                        .any(|limit| before < limit && parser.bytes().len() >= limit)
+                {
+                    if let (Some(paint), Some((url, mime))) = (preview.as_deref_mut(), hint) {
+                        if mime
+                            .split(';')
+                            .next()
+                            .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/html"))
+                        {
+                            prefix_styles = self.paint_html_prefix(
+                                parser.bytes(),
+                                url,
+                                mime,
+                                PrefixCss::Cached,
+                                paint,
+                            );
+                        }
+                    }
+                }
+                // Once the bounded prefix is complete its stylesheet list
+                // is stable. The full-document clone budget is unrelated.
+                if prefix_styles.is_none() && parser.bytes().len() >= PREVIEW_PREFIX_BYTES {
+                    if let (Some(paint), Some((url, mime))) = (preview.as_deref_mut(), hint) {
+                        if pending_css.is_none()
+                            && (before < PREVIEW_PREFIX_BYTES
+                                || (before < HEAD_RETRY_BYTES
+                                    && parser.bytes().len() >= HEAD_RETRY_BYTES))
+                            && (url.starts_with("https://") || url.starts_with("http://"))
+                            && mime
+                                .split(';')
+                                .next()
+                                .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/html"))
+                        {
+                            pending_css = start_prefix_css(parser.bytes(), url, mime);
+                        }
+                        if let Some(job) = pending_css.take_if(|job| job.is_finished()) {
+                            if let Ok(styles) = job.join() {
+                                prefix_styles = self.paint_html_prefix(
+                                    parser.bytes(),
+                                    url,
+                                    mime,
+                                    PrefixCss::Ready(Box::new(styles)),
+                                    paint,
+                                );
+                            }
+                        }
+                    }
+                }
                 // Partial frames are pure cost when nobody is listening — only paint when a frame
                 // callback is installed.
                 if !streaming {
@@ -384,6 +842,7 @@ impl Engine {
             break (parser, result);
         };
 
+        self.navigation_css = None;
         match result {
             Ok(meta) => {
                 // Cross-origin isolation (COOP+COEP on this navigation) drives self.crossOriginIsolated
@@ -412,6 +871,31 @@ impl Engine {
                     .split(';')
                     .next()
                     .is_some_and(|t| t.trim() == "text/plain");
+                // Reuse in-flight styles even if the response ended before
+                // the worker. Large documents also need the prefix fallback
+                // to avoid a second full layout when the prefix is usable.
+                if (pending_css.is_some() || body_size > FULL_PREVIEW_BYTES)
+                    && prefix_styles.is_none()
+                    && ct
+                        .split(';')
+                        .next()
+                        .is_some_and(|m| m.trim() == "text/html")
+                    && (meta.final_url.starts_with("https://")
+                        || meta.final_url.starts_with("http://"))
+                {
+                    if let Some(paint) = preview.as_deref_mut() {
+                        prefix_styles = self.paint_html_prefix(
+                            parser.bytes(),
+                            &meta.final_url,
+                            &ct,
+                            pending_css
+                                .take()
+                                .and_then(|job| job.join().ok())
+                                .map_or(PrefixCss::Fetch, |s| PrefixCss::Ready(Box::new(s))),
+                            paint,
+                        );
+                    }
+                }
                 let mut final_doc = if plain {
                     plain_text_document(parser.bytes())
                 } else if is_image {
@@ -421,6 +905,11 @@ impl Engine {
                 } else {
                     parser.finish_with_content_type(&ct)
                 };
+                final_doc.referrer_policy = meta
+                    .headers
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("referrer-policy"))
+                    .map(|(_, value)| value.as_str().into());
                 let looks_html = is_image
                     || ct.contains("html")
                     || (ct.is_empty() || ct == "application/octet-stream")
@@ -435,30 +924,18 @@ impl Engine {
                     meta.final_url.clone()
                 };
 
-                // Limit the extra DOM copy and layout to small, self-styled pages.
-                // Avoid flashing unstyled content before external stylesheets.
-                let preview = preview.filter(|_| {
+                // Large heads can push the entire body past the streaming prefix.
+                // In that case paint the shared DOM snapshot used for script geometry
+                // even for large documents, without parsing a longer prefix.
+                let mut preview = preview.filter(|_| {
                     looks_html
                         && !is_image
                         && !is_xml
-                        && body_size <= 64 * 1024
+                        && (body_size <= FULL_PREVIEW_BYTES || prefix_styles.is_none())
                         && (meta.final_url.starts_with("https://")
                             || meta.final_url.starts_with("http://"))
-                        && collect_style_sources(&final_doc, &base)
-                            .iter()
-                            .all(|source| {
-                                matches!(source, StyleSource::Inline(css, _)
-                                if !css.contains("@import") && !css.contains("@font-face"))
-                            })
                 });
-                if preview.is_some() {
-                    self.install_partial(final_doc.clone(), &meta.final_url);
-                    let dw = ((self.vp_w as f32) * self.scale).round().max(1.) as u32;
-                    let dh = ((self.vp_h as f32) * self.scale).round().max(1.) as u32;
-                    self.ensure_layout(dw, dh, 0.);
-                    self.update_bg_image_bitmaps();
-                }
-
+                let previewed = preview.is_some();
                 let mut console: Vec<String> = Vec::new();
                 // Resolve the favicon URL from the parsed document (pre-script `<link rel=icon>` /
                 // origin fallback) before `final_doc` is moved into the JS session; it's fetched +
@@ -468,53 +945,140 @@ impl Engine {
                 } else {
                     None
                 };
-                let mut navigation_css = NavigationCss::default();
+                let painted_prefix = prefix_styles.is_some();
+                let (mut navigation_css, mut early_styles) = prefix_styles.unwrap_or_default();
+                let mut images = HashMap::new();
+                let mut sources = ImageSources::for_viewport();
                 let doc = if scriptable {
-                    // Pre-layout the parsed document (inline-CSS only, no network) so the JS session
-                    // can seed `layout_rects` BEFORE its scripts run. Synchronous layout-dependent
-                    // reads during load (getBoundingClientRect / elementFromPoint / caret*FromPoint)
-                    // then see real geometry instead of 0/null. Best-effort: external CSS/images
-                    // aren't loaded yet, and the engine re-lays-out + re-pushes authoritatively after.
-                    // Load @font-face web fonts before scripts so the seed layout measures text in
-                    // the right font (the inline cascade below names the family; the face is loaded
-                    // here from the page's stylesheets, including external ones like WPT's ahem.css).
-                    self.load_web_fonts_early(&final_doc, &base, &mut navigation_css);
-                    let initial_rects = if preview.is_some() {
-                        self.layout_snapshot()
-                    } else {
-                        let inline_styles = collect_inline_stylesheets(&final_doc, &base);
-                        let no_images: PageImages = HashMap::new();
-                        compute_initial_rects(
-                            &final_doc,
-                            &inline_styles,
-                            &no_images,
-                            self.font.as_ref(),
-                            &self.font_faces,
-                            self.vp_w,
-                            self.vp_h,
-                            self.scale,
-                            self.is_dark,
-                        )
-                    };
-                    // Start a persistent JS runtime: runs classic scripts + ES modules and stays
-                    // alive so event handlers/timers keep working. Returns the initial snapshot.
-                    final_doc.picture_in_picture_enabled = self.picture_in_picture_enabled
-                        && !meta.headers.iter().any(|(name, value)| {
-                            name == "permissions-policy"
-                                && value.split(',').any(|directive| {
-                                    directive.split_once('=').is_some_and(|(key, list)| {
-                                        key.trim() == "picture-in-picture"
-                                            && !matches!(list.trim(), "*" | "(self)")
+                    // Start parser-discovered images before stylesheet loading and initial
+                    // layout. Only the layout thread selects responsive candidates.
+                    let mut image_log = Vec::new();
+                    let (session, mut snapshot, sess_console) = std::thread::scope(|scope| {
+                        if previewed {
+                            let batch = prepare_images(
+                                &final_doc,
+                                &base,
+                                &mut image_log,
+                                &mut sources,
+                                &mut images,
+                            );
+                            if sources.sprites.discover(&final_doc, &base, &meta.final_url) {
+                                let observer = net::NetworkObserver::current();
+                                let sprites = &mut sources.sprites;
+                                scope.spawn(move || {
+                                    let _guard = observer.enter();
+                                    sprites.load_pending();
+                                });
+                            }
+                            if !batch.is_empty() {
+                                let observer = net::NetworkObserver::current();
+                                let (base, log, bitmaps) = (&base, &mut image_log, &mut images);
+                                scope.spawn(move || {
+                                    let _guard = observer.enter();
+                                    load_images(batch, base, log, bitmaps);
+                                });
+                            }
+                        }
+                        // Pre-layout the parsed document (inline-CSS only, no network) so the JS session
+                        // can seed `layout_rects` BEFORE its scripts run. Synchronous layout-dependent
+                        // reads during load (getBoundingClientRect / elementFromPoint / caret*FromPoint)
+                        // then see real geometry instead of 0/null. Best-effort: external CSS/images
+                        // aren't loaded yet, and the engine re-lays-out + re-pushes authoritatively after.
+                        // Load @font-face web fonts before scripts so the seed layout measures text in
+                        // the right font (the inline cascade below names the family; the face is loaded
+                        // here from the page's stylesheets, including external ones like WPT's ahem.css).
+                        let initial_rects = if previewed {
+                            navigation_css.refresh(
+                                &final_doc,
+                                &base,
+                                &mut early_styles,
+                                &mut console,
+                            );
+                            // A cold stylesheet miss prevented the streaming frame.
+                            // Show styled text with fallback faces while web fonts load,
+                            // then measure with the actual faces before starting scripts.
+                            let fallback = !painted_prefix
+                                && early_styles.iter().any(|sheet| {
+                                    sheet.font_face_rules.iter().any(|face| {
+                                        face.src.iter().any(|src| !src.starts_with("data:"))
                                     })
-                                })
-                        });
-                    let (session, mut snapshot, sess_console) = start_session(
-                        final_doc,
-                        &meta.final_url,
-                        &base,
-                        initial_rects,
-                        preview.map(|paint| || paint(self.render_owned())),
-                    );
+                                });
+                            self.state = LoadState::Loaded {
+                                url: meta.final_url.clone(),
+                                doc: Some(final_doc.clone()),
+                                styles: early_styles,
+                                console: Vec::new(),
+                                images: HashMap::new(),
+                                image_sources: None,
+                            };
+                            if fallback {
+                                if let Some(paint) = preview.as_deref_mut() {
+                                    self.paint_text_preview(paint);
+                                }
+                            }
+                            let LoadState::Loaded { styles, .. } = &mut self.state else {
+                                unreachable!()
+                            };
+                            let sheets = std::mem::take(styles);
+                            self.load_web_fonts(&sheets, &base, &final_doc);
+                            let LoadState::Loaded { styles, .. } = &mut self.state else {
+                                unreachable!()
+                            };
+                            *styles = sheets;
+                            self.layout_cache = None;
+                            let dw = ((self.vp_w as f32) * self.scale).round().max(1.) as u32;
+                            let dh = ((self.vp_h as f32) * self.scale).round().max(1.) as u32;
+                            self.ensure_layout(dw, dh, 0.);
+                            // The early frame has no background images yet. Never reuse
+                            // per-node bitmaps from the previous document.
+                            self.bg_bitmaps.clear();
+                            self.canvas_bg = None;
+                            if !painted_prefix && !fallback {
+                                if let Some(paint) = preview.as_deref_mut() {
+                                    if self.paint_prepared_preview(paint) {
+                                        preview = None;
+                                    }
+                                }
+                            }
+                            self.layout_snapshot()
+                        } else {
+                            navigation_css.recycle(&mut early_styles);
+                            self.load_web_fonts_early(&final_doc, &base, &mut navigation_css);
+                            let inline_styles = collect_inline_stylesheets(&final_doc, &base);
+                            let no_images: PageImages = HashMap::new();
+                            compute_initial_rects(
+                                &final_doc,
+                                &inline_styles,
+                                &no_images,
+                                self.font.as_ref(),
+                                &self.font_faces,
+                                self.vp_w,
+                                self.vp_h,
+                                self.scale,
+                                self.is_dark,
+                            )
+                        };
+                        // Start a persistent JS runtime: runs classic scripts + ES modules and stays
+                        // alive so event handlers/timers keep working. Returns the initial snapshot.
+                        final_doc.picture_in_picture_enabled = self.picture_in_picture_enabled
+                            && !meta.headers.iter().any(|(name, value)| {
+                                name == "permissions-policy"
+                                    && value.split(',').any(|directive| {
+                                        directive.split_once('=').is_some_and(|(key, list)| {
+                                            key.trim() == "picture-in-picture"
+                                                && !matches!(list.trim(), "*" | "(self)")
+                                        })
+                                    })
+                            });
+                        start_session(
+                            final_doc,
+                            &meta.final_url,
+                            &base,
+                            initial_rects,
+                            preview.map(|paint| || paint(self.render_owned())),
+                        )
+                    });
+                    console.extend(image_log);
                     console.extend(sess_console);
                     // Page JS can leave stale node ids; drop any out of the arena.
                     snapshot.prune_invalid();
@@ -528,16 +1092,24 @@ impl Engine {
                 // images after that (script-inserted/mutated `src` are seen). Reuse CSS fetched for font discovery.
                 let mut styles = Vec::new();
                 if let Some(d) = &doc {
-                    let sources = navigation_css.layout_sources(d, &base);
-                    let (sheets, messages) = navigation_css.collect(sources, &base);
-                    styles = sheets;
-                    console.extend(messages);
+                    if previewed {
+                        if let LoadState::Loaded { styles: early, .. } = &mut self.state {
+                            styles = std::mem::take(early);
+                        }
+                        navigation_css.refresh(d, &base, &mut styles, &mut console);
+                    } else {
+                        let sources = navigation_css.layout_sources(d, &base);
+                        let (sheets, messages) = navigation_css.collect(sources, &base);
+                        styles = sheets;
+                        console.extend(messages);
+                    }
                 }
                 self.navigation_css = Some(navigation_css);
-                let mut images = HashMap::new();
-                let mut sources = ImageSources::new();
+                // Reconcile removals, changed candidates and script-created images
+                // without fetching unchanged sources a second time.
                 if let Some(d) = &doc {
                     refresh_images(d, &base, &mut console, &mut sources, &mut images);
+                    sources.sprites.refresh(d, &base, &meta.final_url);
                 }
 
                 // Pick up any @font-face declared in runtime-injected stylesheets (most are already
@@ -548,6 +1120,7 @@ impl Engine {
                 // Fetch + decode the site favicon (best-effort; the page is already painted via the
                 // streaming/final frame, so this only gates the shell's icon update).
                 self.favicon = favicon_url.and_then(|u| fetch_favicon(&u, self.font.as_ref()));
+                self.verified_ipfs = meta.verified_ipfs;
                 self.state = LoadState::Loaded {
                     url: meta.final_url,
                     doc,
@@ -562,13 +1135,19 @@ impl Engine {
                 {
                     let dw = ((self.vp_w as f32) * self.scale).round().max(1.0) as u32;
                     let dh = ((self.vp_h as f32) * self.scale).round().max(1.0) as u32;
-                    if self.ensure_layout(dw, dh, 0.0) {
+                    let changed = self.layout_pass(dw, dh, 0.);
+                    // Give initial CSS backgrounds access to pooled connections
+                    // before starting the lower-priority lazy image queue.
+                    self.update_bg_image_bitmaps();
+                    let resized = self.layout_nearby_images(dw, dh, 0., changed);
+                    if resized {
+                        self.update_bg_image_bitmaps();
+                    }
+                    if changed || resized {
                         self.push_layout_rects();
                     }
-                    // Compose background-image bitmaps now so the first paint shows them (render's
-                    // own ensure_layout sees a valid cache and won't recompose them).
-                    self.update_bg_image_bitmaps();
                 }
+                self.scroll_to_initial_fragment();
                 // The sheet is now applied and handlers can measure the updated layout.
                 self.deliver_stylesheet_events();
                 // Fire the initial IntersectionObserver/ResizeObserver observations.
@@ -591,20 +1170,22 @@ impl Engine {
                 }
                 0
             }
-            Err(e) => {
-                self.state = LoadState::Failed {
-                    url: target,
-                    error: e,
-                    retry: false,
-                    focused: false,
-                };
-                self.layout_cache = None;
-                if self.frame_cb.is_some() {
-                    self.emit_final_frame();
-                }
-                -1
-            }
+            Err(e) => self.navigation_failed(target, e),
         }
+    }
+
+    fn navigation_failed(&mut self, url: String, error: net::RequestFailure) -> i32 {
+        self.state = LoadState::Failed {
+            url,
+            error,
+            retry: false,
+            focused: false,
+        };
+        self.layout_cache = None;
+        if self.frame_cb.is_some() {
+            self.emit_final_frame();
+        }
+        -1
     }
 
     /// Install `doc` as a PARTIAL loaded state for progressive rendering: inline `<style>`-only
@@ -638,10 +1219,10 @@ impl Engine {
         let sources = collect_style_sources(doc, base);
         let has_external = sources
             .iter()
-            .any(|s| matches!(s, StyleSource::External(_, _)));
+            .any(|s| matches!(s, StyleSource::External(_, _, _)));
         let inline_font_face = sources
             .iter()
-            .any(|s| matches!(s, StyleSource::Inline(t, _) if t.contains("@font-face")));
+            .any(|s| matches!(s, StyleSource::Inline(t, _,_) if t.contains("@font-face")));
         if !has_external && !inline_font_face {
             return;
         }
@@ -661,6 +1242,24 @@ impl Engine {
         doc_base: &str,
         doc: &dom::Document,
     ) {
+        if Self::load_font_faces(
+            &mut self.font_faces,
+            &mut self.web_font_cache,
+            styles,
+            doc_base,
+            doc,
+        ) {
+            self.sync_page_measurer();
+        }
+    }
+
+    fn load_font_faces(
+        font_faces: &mut HashMap<String, SystemFont>,
+        web_font_cache: &mut font::WebFontCache,
+        styles: &[css::Stylesheet],
+        doc_base: &str,
+        doc: &dom::Document,
+    ) -> bool {
         let mut changed = false;
         // Avoid fetching every script subset on pages that use only one alphabet.
         let codepoints = std::cell::OnceCell::new();
@@ -679,64 +1278,106 @@ impl Engine {
         // The current text API requests upright faces. Try those before
         // slanted fallbacks, irrespective of stylesheet declaration order.
         rules.sort_by_key(|rule| rule.slanted);
-        for ff in rules {
-            let weight = ff.weight.unwrap_or((400, 400));
-            let key = ff.family.to_ascii_lowercase();
-            if self
-                .font_faces
-                .get(&key)
-                .and_then(|f| f.variant(weight))
-                .is_some_and(|f| f.has_subset(&ff.unicode_ranges))
-                || (!ff.unicode_ranges.is_empty()
+        let mut unused = HashMap::new();
+        let mut pending = rules
+            .into_iter()
+            .filter_map(|ff| {
+                let weight = ff.weight.unwrap_or((400, 400));
+                let key = ff.family.to_ascii_lowercase();
+                if !ff.unicode_ranges.is_empty()
                     && !ff.unicode_ranges.iter().any(|&(a, b)| {
                         codepoints
                             .get_or_init(document_chars)
                             .range(a..=b)
                             .next()
                             .is_some()
-                    }))
-            {
-                continue;
-            }
-            let sheet_base = ff.base_url.as_deref().unwrap_or(doc_base);
-            for src in &ff.src {
-                let bytes = if src
-                    .get(..5)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+                    })
                 {
-                    data_payload(src).map(|(_, bytes)| bytes)
-                } else {
-                    resolve_url(sheet_base, src)
-                        .and_then(|url| net::fetch(&url).ok())
-                        .map(|resp| resp.body)
-                };
-                let Some(face) = bytes.and_then(SystemFont::from_bytes) else {
-                    continue;
-                };
-                changed = true;
-                let face = face
-                    .with_ranges(ff.unicode_ranges.clone())
-                    .with_weight(weight);
-                if let Some(family) = self.font_faces.get_mut(&key) {
-                    family.insert_variant(face);
-                } else {
-                    self.font_faces.insert(key.clone(), face);
+                    return None;
                 }
-                break;
+                if *unused
+                    .entry(key.clone())
+                    .or_insert_with(|| unused_web_font(styles, doc, &key))
+                {
+                    return None;
+                }
+                Some((key, weight, ff))
+            })
+            .peekable();
+
+        // Overlap independent requests, bounding both threads and outstanding
+        // bodies. Preserve declaration order and never speculate past a source
+        // that might satisfy the same face.
+        while pending.peek().is_some() {
+            let mut batch: Vec<PendingFace> = Vec::new();
+            while batch.len() < 6 {
+                let Some((key, weight, ff)) = pending.peek() else {
+                    break;
+                };
+                if batch.iter().any(|(k, w, f)| {
+                    k == key && w == weight && f.unicode_ranges == ff.unicode_ranges
+                }) {
+                    break;
+                }
+                if font_faces
+                    .get(key)
+                    .and_then(|f| f.variant(*weight))
+                    .is_some_and(|f| f.has_subset(&ff.unicode_ranges))
+                {
+                    pending.next();
+                    continue;
+                }
+                batch.push(pending.next().unwrap());
+            }
+            let mut bodies = fetch_independent_fonts(&batch, doc_base, &web_font_cache.failed_urls);
+            for (key, weight, ff) in batch {
+                let sheet_base = ff.base_url.as_deref().unwrap_or(doc_base);
+                for src in &ff.src {
+                    let bytes = if src
+                        .get(..5)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+                    {
+                        data_payload(src).map(|(_, bytes)| bytes)
+                    } else {
+                        let Some(url) = resolve_url(sheet_base, src) else {
+                            continue;
+                        };
+                        if web_font_cache.failed_urls.contains(&url) {
+                            continue;
+                        }
+                        let body = bodies
+                            .remove(&url)
+                            .unwrap_or_else(|| net::fetch(&url).ok().map(|resp| resp.body));
+                        if body.is_none()
+                            && (url.starts_with("https://") || url.starts_with("http://"))
+                        {
+                            web_font_cache.failed_urls.insert(url);
+                        }
+                        body
+                    };
+                    let Some(face) = bytes.and_then(|body| web_font_cache.decode(body)) else {
+                        continue;
+                    };
+                    changed = true;
+                    let face = face
+                        .with_ranges(ff.unicode_ranges.clone())
+                        .with_weight(weight);
+                    if let Some(family) = font_faces.get_mut(&key) {
+                        family.insert_variant(face);
+                    } else {
+                        font_faces.insert(key.clone(), face);
+                    }
+                    break;
+                }
             }
         }
-        if changed {
-            self.sync_page_measurer();
-        }
+        changed
     }
 
     fn sync_page_measurer(&self) {
         if let Some(font) = &self.font {
-            self.js_context
-                .set_page_measurer(Some(std::sync::Arc::new(PageMeasurer {
-                    font: font.clone(),
-                    faces: self.font_faces.clone(),
-                })));
+            self.script_fonts
+                .install(&self.js_context, font, &self.font_faces);
         }
     }
 
@@ -790,12 +1431,24 @@ impl Engine {
         }
         let (mut snapshot, lines) = session.stylesheet_events(&events);
         snapshot.prune_invalid();
-        if let LoadState::Loaded { doc, console, .. } = &mut self.state {
-            *doc = Some(snapshot);
-            console.extend(lines);
+        self.adopt_frame_snapshot(snapshot, lines)
+    }
+
+    pub(crate) fn poll_lazy_images(&mut self) -> bool {
+        let LoadState::Loaded {
+            image_sources: Some(sources),
+            images,
+            console,
+            ..
+        } = &mut self.state
+        else {
+            return false;
+        };
+        let changed = sources.poll_lazy(console, images);
+        if changed {
             self.layout_cache = None;
         }
-        true
+        changed
     }
 
     /// Recompute the cascade + layout for the current viewport into `layout_cache`, unless a
@@ -806,6 +1459,53 @@ impl Engine {
     /// shipping 21k rects on every idle tick — see [`push_layout_rects`]); `false` when the cached
     /// layout was reused unchanged.
     pub(crate) fn ensure_layout(&mut self, dw: u32, dh: u32, header_h: f32) -> bool {
+        let changed = self.layout_pass(dw, dh, header_h);
+        self.layout_nearby_images(dw, dh, header_h, changed) || changed
+    }
+
+    // Return true only if an immediately available image required another layout.
+    fn layout_nearby_images(&mut self, dw: u32, dh: u32, header_h: f32, changed: bool) -> bool {
+        if let (
+            Some(cache),
+            LoadState::Loaded {
+                image_sources: Some(sources),
+                doc: Some(doc),
+                url,
+                console,
+                images,
+                ..
+            },
+        ) = (&self.layout_cache, &mut self.state)
+        {
+            if sources.admit_nearby(
+                &cache.root,
+                cache.clamp_scroll_x(self.scroll_x),
+                cache.clamp_scroll_y(self.scroll_y),
+                changed,
+            ) {
+                let deferred = sources.start_nearby(doc, &base_url(doc, url), console, images);
+                if deferred {
+                    return false;
+                }
+                // No script or viewport change intervenes between the two passes.
+                // New intrinsic sizes require layout but leave the cascade intact.
+                if self.animations.is_empty() {
+                    let cache = self.layout_cache.take().unwrap();
+                    return self.rebuild_boxes(
+                        dw,
+                        dh,
+                        header_h,
+                        Some((cache.styles, cache.root_scheme_dark)),
+                    );
+                }
+                self.layout_cache = None;
+                return self.layout_pass(dw, dh, header_h);
+            }
+        }
+        false
+    }
+
+    fn layout_pass(&mut self, dw: u32, dh: u32, header_h: f32) -> bool {
         // Feed the real logical viewport + scale to the cascade so @media (width/height/resolution),
         // @container, and vw/vh units evaluate against the true window — and, since this runs on
         // every viewport change, they re-evaluate on resize.
@@ -814,15 +1514,31 @@ impl Engine {
         // is fed to the cascade via `cascade_with_root_scheme(.., self.is_dark)` below — set there
         // under the cascade lock so it's atomic with the cascade (no separate global write here,
         // which would race a concurrent cascade reading the flag).
+        if let Some(faces) = self.script_fonts.take_changed() {
+            self.active_fonts = Some(faces);
+            self.layout_cache = None;
+        }
         self.sync_script_focus();
         // Feed pointer/keyboard interaction state to the cascade so `:hover`/`:focus`/… match.
         style::set_interaction_state(
             self.hovered_node.map(|n| n.0),
             self.focused_node.map(|n| n.0),
         );
-        if matches!(&self.layout_cache, Some(c) if c.dw == dw && c.dh == dh) {
-            return false;
+        let mut previous = None;
+        if !self.videos.resized() {
+            if let Some(cache) = self
+                .layout_cache
+                .as_mut()
+                .filter(|c| c.dw == dw && c.dh == dh)
+            {
+                let Some(old) = cache.before_edits.take() else {
+                    return false;
+                };
+                previous = Some(old);
+            }
         }
+        let mut patched = None;
+        let mut fonts_changed = false;
         // Both CSSOM edits and new image sources can arrive in a later DOM snapshot.
         if let LoadState::Loaded {
             doc: Some(doc),
@@ -835,11 +1551,52 @@ impl Engine {
         {
             let base = base_url(doc, url);
             if let Some(css) = &mut self.navigation_css {
-                css.refresh(doc, &base, styles, console);
+                let sheets_changed = css.refresh(doc, &base, styles, console);
+                if sheets_changed {
+                    // Sheets inserted after load can introduce faces needed by
+                    // this very layout, including generated icon content.
+                    fonts_changed = Self::load_font_faces(
+                        &mut self.font_faces,
+                        &mut self.web_font_cache,
+                        styles,
+                        &base,
+                        doc,
+                    );
+                } else if self.animations.is_empty() {
+                    if let (Some(old), Some(cache)) = (previous, self.layout_cache.as_mut()) {
+                        style::set_color_scheme_dark(self.is_dark);
+                        match style::restyle_edits(doc, &old, styles, &mut cache.styles) {
+                            Some(false) => return false,
+                            Some(true) => {
+                                patched = Some((
+                                    std::mem::take(&mut cache.styles),
+                                    cache.root_scheme_dark,
+                                ))
+                            }
+                            None => {}
+                        }
+                    }
+                }
             }
             refresh_images(doc, &base, console, sources, images);
-            self.videos.sync(doc, &base, self.open_audio);
+            sources.sprites.refresh(doc, &base, url);
+            self.videos
+                .sync(doc, &base, self.open_audio, self.background_media);
         }
+        if fonts_changed {
+            self.sync_page_measurer();
+            self.active_fonts = self.script_fonts.take_changed();
+        }
+        self.rebuild_boxes(dw, dh, header_h, patched)
+    }
+
+    fn rebuild_boxes(
+        &mut self,
+        dw: u32,
+        dh: u32,
+        header_h: f32,
+        patched: Option<(HashMap<dom::NodeId, style::ComputedStyle>, bool)>,
+    ) -> bool {
         // Compute into owned values first so the `&self.state` borrow ends before we assign.
         let computed = if let (
             Some(font),
@@ -864,14 +1621,28 @@ impl Engine {
             // size at line ~315 — consistent with the layout viewport.
             let vw = (dw as f32 / self.scale).max(1.0);
             let vh = ((page_max_y - header_h) / self.scale).max(1.0);
-            let measurer = FontMeasurer {
+            let page = self.js_context.page_measurer();
+            let fallback = FontMeasurer {
                 font,
-                faces: &self.font_faces,
+                faces: self.active_fonts.as_ref().unwrap_or(&self.font_faces),
+            };
+            let measurer: &dyn layout::TextMeasurer = match page.as_deref() {
+                Some(m) => m,
+                None => &fallback,
             };
             let mut intrinsic_sizes: HashMap<dom::NodeId, (f32, f32)> = images
                 .iter()
                 .map(|(&id, img)| (id, (img.w as f32, img.h as f32)))
                 .collect();
+            // Keep a replaced box while the decoder prepares its first frame.
+            // Reflow when intrinsic dimensions arrive, not on every picture.
+            if self.background_media {
+                for (&id, &playing) in d.media_playing.iter() {
+                    if playing {
+                        intrinsic_sizes.entry(id).or_insert((300., 150.));
+                    }
+                }
+            }
             for (id, frame) in self.videos.frames() {
                 intrinsic_sizes.insert(id, (frame.w as f32, frame.h as f32));
             }
@@ -879,15 +1650,21 @@ impl Engine {
             // canvas branch reads attrs directly too, but seeding this keeps aspect-ratio scaling
             // (one CSS dimension set) consistent with how <img> is handled.
             collect_canvas_intrinsics(d, &mut intrinsic_sizes);
-            let (computed, root_scheme_dark) =
-                style::cascade_with_root_scheme(d, styles, self.is_dark);
-            let mut root = layout::layout_document(
+            let (mut computed, root_scheme_dark) =
+                patched.unwrap_or_else(|| style::cascade_with_root_scheme(d, styles, self.is_dark));
+            self.animations
+                .sample(styles, &mut computed, Instant::now());
+            let vector_ratios = vector_image_ratios(images);
+            let mut root = layout::layout_document_with_images(
                 d,
                 &computed,
                 vw,
                 vh,
-                &measurer,
-                &intrinsic_sizes,
+                measurer,
+                layout::ImageMetrics {
+                    sizes: &intrinsic_sizes,
+                    vector_ratios: &vector_ratios,
+                },
                 self.focused_node,
             );
             if let Some(id) = self
@@ -895,7 +1672,7 @@ impl Engine {
                 .filter(|id| id.0 < d.len() && is_editable_text_field(d, *id))
             {
                 if let Some(offset) = self.session.as_ref().and_then(|s| s.caret_offset(id)) {
-                    layout::position_control_caret(&mut root, d, id, offset, &measurer);
+                    layout::position_control_caret(&mut root, d, id, offset, measurer);
                 }
             }
             // CSS px → device px: bake the backing scale into the box tree so every downstream
@@ -903,17 +1680,38 @@ impl Engine {
             // device-px cursor, `getBoundingClientRect` divides back to CSS px).
             scale_layout_tree(&mut root, self.scale);
             let content_h = layout::document_scroll_height(&root, &computed);
-            let hidden = viewport_scroll_hidden(d, &computed);
+            let hidden = (
+                viewport_scroll_hidden("overflow-x", d, &computed),
+                viewport_scroll_hidden("overflow-y", d, &computed),
+            );
             Some((root, content_h, root_scheme_dark, computed, hidden))
         } else {
             None
         };
+        // A rebuilt tree starts in unscrolled coordinates, including when a
+        // script or resize requests layout before the next paint. Never pair its
+        // fresh rectangles with translations applied to the discarded tree.
+        self.element_scroll_offsets.clear();
         self.layout_cache = computed.map(
             |(root, content_h, root_scheme_dark, styles, viewport_scroll_hidden)| LayoutCache {
-                viewport_scroll_hidden,
+                before_edits: None,
+                bitmaps_ready: false,
+                observer_rects: None,
+                viewport_x_hidden: viewport_scroll_hidden.0,
+                viewport_scroll_hidden: viewport_scroll_hidden.1,
+                content_w: layout::document_scroll_width(&root, &styles),
+                script_scroll_x: 0.,
+                fixed_scroll_x: 0.,
                 script_scroll_y: 0.,
                 fixed_scroll_y: 0.,
+                fixed_geometry: Default::default(),
                 fixed_paths: layout::viewport_fixed_paths(&root, &styles),
+                sticky_paths: layout::viewport_sticky_paths(
+                    &root,
+                    &styles,
+                    dh as f32 / self.scale,
+                    self.scale,
+                ),
                 dw,
                 dh,
                 root,
@@ -922,6 +1720,15 @@ impl Engine {
                 styles,
             },
         );
+        // A late script or font can change the target's document position.
+        // Only realign if neither the viewport nor the target has changed.
+        if let Some((id, y)) = self.fragment_anchor.take() {
+            if self.scroll_y == y
+                && matches!(&self.state, LoadState::Loaded { doc: Some(doc), .. } if doc.fragment_target() == Some(id))
+            {
+                self.align_fragment(id);
+            }
+        }
         true
     }
 
@@ -969,8 +1776,8 @@ impl Engine {
             let bmp = canvas::rasterize_canvas(&cv, font, &sources);
             next.insert(dom::NodeId(cv.id), bmp);
         }
-        // Push the freshly-rasterized pixels back to the JS Session so getImageData reads real RGBA
-        // (one-render lag — the next getImageData call sees these). Fire-and-forget.
+        // Synchronous getImageData can start with these pixels and replay
+        // only commands recorded since the frame was submitted.
         let pixels: Vec<(usize, u32, u32, Vec<u8>)> = next
             .iter()
             .map(|(id, img)| (id.0, img.w, img.h, img.rgba.clone()))
@@ -981,61 +1788,57 @@ impl Engine {
         self.canvas_bitmaps = next;
     }
 
-    /// Rebuild [`Self::svg_bitmaps`] by walking each inline `<svg>` DOM subtree and rasterizing it
-    /// into an RGBA bitmap (composited below exactly like a decoded `<img>` / canvas). Rasterizes at
-    /// the laid-out content-box's device size (so the SVG is crisp at any scale), falling back to the
-    /// element's intrinsic size when no layout box exists yet. Guarded: pages with no `<svg>` clear
-    /// the cache and pay nothing. Call AFTER `ensure_layout` so box rects are available.
+    /// Only replaced boxes consume SVG bitmaps. Nested shapes, definitions
+    /// and hidden icons need no independent rasterization.
     pub(crate) fn update_svg_bitmaps(&mut self) {
-        let doc = match &self.state {
-            LoadState::Loaded { doc: Some(d), .. } => d,
-            _ => {
-                if !self.svg_bitmaps.is_empty() {
-                    self.svg_bitmaps.clear();
-                }
-                return;
-            }
-        };
-        // Collect every <svg> element's node id (top-level svgs only render once; nested ones are
-        // drawn by their ancestor's walk, but rasterizing them standalone is harmless).
-        let svg_ids: Vec<dom::NodeId> = (0..doc.len())
-            .map(dom::NodeId)
-            .filter(|&id| {
-                matches!(&doc.get(id).data,
-                dom::NodeData::Element(e) if e.tag.eq_ignore_ascii_case("svg"))
-            })
-            .collect();
-        if svg_ids.is_empty() {
-            if !self.svg_bitmaps.is_empty() {
-                self.svg_bitmaps.clear();
-            }
+        self.svg_bitmaps.clear();
+        let (
+            LoadState::Loaded {
+                doc: Some(doc),
+                image_sources,
+                images,
+                ..
+            },
+            Some(cache),
+        ) = (&self.state, &self.layout_cache)
+        else {
             return;
+        };
+        let mut rects = HashMap::new();
+        collect_content_rects(&cache.root, &mut rects);
+        let mut ids = svg::SvgIds::new(doc);
+        ids.images = Some(images);
+        if let Some(sources) = image_sources {
+            ids.attach_sprites(&sources.sprites);
         }
-        // Laid-out content-box pixel sizes (device px) keyed by node id, for crisp rasterization.
-        let mut rects: HashMap<usize, layout::Rect> = HashMap::new();
-        if let Some(cache) = &self.layout_cache {
-            collect_content_rects(&cache.root, &mut rects);
-        }
-        let font = self.font.as_ref();
-        let svg_styles = self.layout_cache.as_ref().map(|c| &c.styles);
-        let mut next: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
-        for id in svg_ids {
-            let el = match &doc.get(id).data {
-                dom::NodeData::Element(e) => e,
-                _ => continue,
+        for (node, r) in rects {
+            let id = dom::NodeId(node);
+            let dom::NodeData::Element(el) = &doc.get(id).data else {
+                continue;
             };
-            let (iw, ih) = svg::intrinsic_size(el);
-            let (mut w, mut h) = match rects.get(&id.0) {
-                Some(r) if r.width >= 1.0 && r.height >= 1.0 => (r.width, r.height),
-                // No box yet: rasterize at intrinsic size × scale.
-                _ => (iw * self.scale, ih * self.scale),
+            if !el.tag.eq_ignore_ascii_case("svg") {
+                continue;
+            }
+            let (w, h) = if r.width >= 1.0 && r.height >= 1.0 {
+                (r.width, r.height)
+            } else {
+                let (iw, ih) = svg::intrinsic_size(el);
+                (iw * self.scale, ih * self.scale)
             };
-            w = w.round().clamp(1.0, 4096.0);
-            h = h.round().clamp(1.0, 4096.0);
-            let bmp = svg::rasterize_svg(doc, id, w as u32, h as u32, font, svg_styles);
-            next.insert(id, bmp);
+            // Clamp both axes by the same factor. Independent limits change
+            // the viewport aspect ratio and expose empty bands around viewBox art.
+            let scale = (4096.0 / w.max(h)).min(1.);
+            let pixels = |axis: f32| (axis * scale).round().clamp(1., 4096.) as u32;
+            let bmp = svg::rasterize_with_ids(
+                &ids,
+                id,
+                svg::RasterRegion::full(pixels(w), pixels(h)),
+                self.font.as_ref(),
+                Some(&cache.styles),
+                false,
+            );
+            self.svg_bitmaps.insert(id, bmp);
         }
-        self.svg_bitmaps = next;
     }
 
     /// Build a per-box `mask-image` coverage bitmap for every masked element (the icon technique:
@@ -1046,8 +1849,8 @@ impl Engine {
     /// mask coverage the painter multiplies the background by. Guarded: mask-free pages clear the
     /// caches and pay nothing. Call AFTER `ensure_layout`.
     pub(crate) fn update_mask_bitmaps(&mut self) {
-        // Gather (node, border-box device rect, MaskImage) for every masked box in the layout tree.
-        let mut targets: Vec<(dom::NodeId, layout::Rect, style::MaskImage)> = Vec::new();
+        // Gather (box origin, border-box device rect, MaskImage) for every masked box in the layout tree.
+        let mut targets: Vec<(layout::BoxOrigin, layout::Rect, style::MaskImage)> = Vec::new();
         if let Some(cache) = &self.layout_cache {
             collect_mask_targets(&cache.root, &mut targets);
         }
@@ -1085,7 +1888,7 @@ impl Engine {
         self.mask_sources.retain(|k, _| live.contains(k));
 
         let font = self.font.as_ref();
-        let mut next: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
+        let mut next: HashMap<layout::BoxOrigin, DecodedImage> = HashMap::new();
         for (id, rect, mask) in targets {
             let src = match self.mask_sources.get(&mask.url) {
                 Some(s) => s,
@@ -1099,13 +1902,13 @@ impl Engine {
         self.mask_bitmaps = next;
     }
 
-    /// Build a per-box `background-image` bitmap for every box with `extras.background_image`: fetch
+    /// Build a per-box `background-image` bitmap for every box with `extras.background_images`: fetch
     /// + decode each distinct source once (cached in `self.bg_sources` keyed by url), then compose it
     /// into the box's border-box device size honoring `background-size`/`-repeat`/`-position`. The
     /// painter blits the result (source-over) atop the box's background color. Background-free pages
     /// clear the caches and pay nothing. Call AFTER `ensure_layout`.
     pub(crate) fn update_bg_image_bitmaps(&mut self) {
-        let mut targets: Vec<(dom::NodeId, layout::Rect, style::BgImage)> = Vec::new();
+        let mut targets = Vec::new();
         if let Some(cache) = &self.layout_cache {
             collect_bg_targets(&cache.root, &mut targets);
         }
@@ -1126,16 +1929,14 @@ impl Engine {
             LoadState::Loaded { url, .. } => url.clone(),
             _ => String::new(),
         };
-        for (_, _, bg) in &targets {
-            if self.bg_sources.contains_key(&bg.url) {
-                continue;
-            }
-            if let Some(src) = load_bg_source(&bg.url, &base) {
-                self.bg_sources.insert(bg.url.clone(), src);
-            }
-        }
-        let live: std::collections::HashSet<&String> =
-            targets.iter().map(|(_, _, b)| &b.url).collect();
+        let mut live = std::collections::HashSet::new();
+        let missing: Vec<_> = targets
+            .iter()
+            .flat_map(|(_, _, layers)| layers)
+            .map(|bg| &bg.url)
+            .filter(|&url| live.insert(url) && !self.bg_sources.contains_key(url))
+            .collect();
+        load_bg_sources(&missing, &base, self.font.as_ref(), &mut self.bg_sources);
         self.bg_sources.retain(|k, _| live.contains(k));
 
         // CSS background propagation: the root (`<html>`) background image — or the `<body>`'s when
@@ -1148,7 +1949,10 @@ impl Engine {
             let mut node = &cache.root;
             for _ in 0..3 {
                 if let Some(nid) = node.node {
-                    if targets.iter().any(|(n, _, _)| *n == nid) {
+                    if targets
+                        .iter()
+                        .any(|(n, _, _)| *n == layout::BoxOrigin::Element(nid))
+                    {
                         return Some((nid, cache.content_h));
                     }
                 }
@@ -1160,27 +1964,77 @@ impl Engine {
             None
         });
         if let Some((pid, content_h)) = prop {
-            if let Some(pos) = targets.iter().position(|(n, _, _)| *n == pid) {
+            if let Some(pos) = targets
+                .iter()
+                .position(|(n, _, _)| *n == layout::BoxOrigin::Element(pid))
+            {
                 let (_, _, bg) = targets.remove(pos);
                 let vw = (self.vp_w as f32 * self.scale).round().clamp(1.0, 8192.0) as u32;
                 let vh = ((self.vp_h as f32 * self.scale).max(content_h))
                     .round()
                     .clamp(1.0, 8192.0) as u32;
-                if let Some(src) = self.bg_sources.get(&bg.url) {
-                    self.canvas_bg = Some((pid, compose_background(src, vw, vh, &bg)));
-                }
+                // Cache whole tiles on each repeating axis. A minimum strip size
+                // keeps tiny tiles cheap to paint. Percentage positioning needs
+                // the original extent, so leave that axis at its full size.
+                let strip = |tile: u32, extent: u32, position: style::BgLen, repeat: bool| {
+                    let independent = matches!(
+                        position,
+                        style::BgLen::Auto
+                            | style::BgLen::Px(_)
+                            | style::BgLen::Pct(0.)
+                            | style::BgLen::Calc(0., _)
+                    );
+                    (repeat && independent && tile > 0 && tile <= extent)
+                        .then(|| 128u32.div_ceil(tile) * tile)
+                };
+                let (x, y) = match bg.as_slice() {
+                    [layer] if matches!(layer.size, style::BgSize::Auto) => self
+                        .bg_sources
+                        .get(&layer.url)
+                        .map(|src| {
+                            use style::BgRepeat::*;
+                            (
+                                strip(
+                                    src.bitmap.w,
+                                    vw,
+                                    layer.position.0,
+                                    matches!(layer.repeat, Repeat | RepeatX),
+                                ),
+                                strip(
+                                    src.bitmap.h,
+                                    vh,
+                                    layer.position.1,
+                                    matches!(layer.repeat, Repeat | RepeatY),
+                                ),
+                            )
+                        })
+                        .unwrap_or_default(),
+                    _ => (None, None),
+                };
+                self.canvas_bg = compose_layers(
+                    &self.bg_sources,
+                    x.unwrap_or(vw),
+                    y.unwrap_or(vh),
+                    layout::Edges::default(),
+                    &bg,
+                )
+                .map(|bitmap| CanvasBackground {
+                    node: pid,
+                    bitmap,
+                    repeat_x: x.is_some(),
+                    repeat_y: y.is_some(),
+                });
             }
         }
 
-        let mut next: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
-        for (id, rect, bg) in targets {
-            let src = match self.bg_sources.get(&bg.url) {
-                Some(s) => s,
-                None => continue, // fetch/decode failed
-            };
+        let mut next = HashMap::new();
+        for (id, dimensions, bg) in targets {
+            let rect = dimensions.border_box();
             let w = rect.width.round().clamp(1.0, 8192.0) as u32;
             let h = rect.height.round().clamp(1.0, 8192.0) as u32;
-            next.insert(id, compose_background(src, w, h, &bg));
+            if let Some(image) = compose_layers(&self.bg_sources, w, h, dimensions.border, &bg) {
+                next.insert(id, image);
+            }
         }
         self.bg_bitmaps = next;
     }
@@ -1191,9 +2045,8 @@ impl Engine {
     /// fires them at the Session worker (fire-and-forget — no reply). Callers gate this on
     /// "layout was actually rebuilt this frame" to avoid shipping the whole rect table every tick.
     ///
-    /// Coordinate contract (all CSS px): rects are document-absolute top-origin; `scroll_y_css` is
-    /// the vertical scroll offset; `doc_height_css` is the full content height. The Session makes
-    /// `getBoundingClientRect` viewport-relative by subtracting `scroll_y_css` itself.
+    /// Rectangles use document coordinates in CSS pixels. The session subtracts
+    /// both viewport offsets to obtain client coordinates.
     pub(crate) fn push_layout_rects(&mut self) {
         if self.session.is_some() {
             if let Some(snapshot) = self.layout_snapshot() {
@@ -1220,6 +2073,11 @@ impl Engine {
             .iter()
             .map(|(&id, r)| (id, r.x, r.y, r.width, r.height))
             .collect();
+        // At unit scale the CSSOM already collected precisely the bounds
+        // used by observers. Retain the map instead of walking the tree again.
+        if inv == 1.0 {
+            cache.observer_rects = Some(geometry.bounds);
+        }
         // Decoded intrinsic size of each <img>, for img.naturalWidth/naturalHeight. The decoded
         // bitmap's w/h are stored in CSS px (the same values layout seeds into intrinsic_sizes).
         let naturals: Vec<(usize, f32, f32)> = match &self.state {
@@ -1245,6 +2103,7 @@ impl Engine {
             .iter()
             .map(|(&id, v)| (id, v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv))
             .collect();
+        cache.script_scroll_x = cache.clamp_scroll_x(self.scroll_x) / self.scale;
         let scroll_y_css = cache.clamp_scroll_y(self.scroll_y) / self.scale;
         cache.script_scroll_y = scroll_y_css;
         let doc_height_css = cache.content_h * inv;
@@ -1267,9 +2126,15 @@ impl Engine {
                 .map(|(id, &(x, y))| (id.0, (x * inv, y * inv)))
                 .collect(),
             naturals,
+            vector_ratios: match &self.state {
+                LoadState::Loaded { images, .. } => vector_image_ratios(images),
+                _ => HashMap::new(),
+            },
             insets: inset_list,
             margins: margin_list,
             grid_tracks,
+            scroll_x_css: cache.script_scroll_x,
+            doc_width_css: cache.content_w * inv,
             scroll_y_css,
             doc_height_css,
             hit_regions: layout::HitRegions::from_layout(&cache.root, inv),
@@ -1320,6 +2185,8 @@ impl Engine {
             if (dx.abs() > f32::EPSILON || dy.abs() > f32::EPSILON)
                 && translate_scroll_descendants(&mut cache.root, node, dx, dy)
             {
+                cache.observer_rects = None;
+                cache.fixed_geometry = Default::default();
                 changed = true;
             }
         }
@@ -1341,6 +2208,7 @@ impl Engine {
 
     /// Render into pixel storage returned by a previous shell frame.
     pub fn render_reusing(&mut self, pixels: Vec<u8>) -> Framebuffer {
+        self.poll_lazy_images();
         self.framebuffer = None;
         let _host = self.js_context.enter();
         let dw = ((self.vp_w as f32) * self.scale).round().max(1.0) as u32;
@@ -1351,30 +2219,61 @@ impl Engine {
         // Expensive: cascade + layout (cached across scrolls / repeated renders at this size).
         // When the layout was actually (re)built (first paint, viewport resize, or a DOM mutation
         // invalidated the cache), push the fresh rects to the JS Session so element-geometry reads
-        // stay current. Scroll-only repaints need new rects only when fixed boxes moved in document space.
+        // stay current. Scroll-only repaints need new rects only when viewport-positioned boxes moved in document space.
         let layout_changed = self.ensure_layout(dw, dh, header_h);
         // The painter and hit tester use document coordinates. Compensate for viewport
         // scroll once per fixed subtree, including on a rebuild at a nonzero offset.
-        let fixed_changed = self.layout_cache.as_mut().is_some_and(|cache| {
+        let positioned_changed = self.layout_cache.as_mut().is_some_and(|cache| {
+            self.scroll_x = cache.clamp_scroll_x(self.scroll_x);
+            let dx = self.scroll_x - cache.fixed_scroll_x;
             let y = cache.clamp_scroll_y(self.scroll_y);
             let dy = y - cache.fixed_scroll_y;
-            if dy == 0. || cache.fixed_paths.is_empty() {
+            if dx == 0. && dy == 0. {
                 return false;
             }
+            cache.fixed_scroll_x = self.scroll_x;
             cache.fixed_scroll_y = y;
-            layout::offset_fixed_boxes(&mut cache.root, &cache.fixed_paths, dy);
-            true
-        });
-        if layout_changed || fixed_changed {
-            if layout_changed {
-                // A rebuilt tree is in unscrolled document geometry; reapply every live CSSOM offset.
-                self.element_scroll_offsets.clear();
+            layout::offset_fixed_boxes(&mut cache.root, &cache.fixed_paths, dx, dy);
+            let moved = layout::offset_sticky_boxes(
+                &mut cache.root,
+                &mut cache.sticky_paths,
+                &cache.styles,
+                y,
+            );
+            if moved {
+                cache.fixed_geometry = Default::default();
             }
-            self.push_layout_rects();
-        }
+            let changed = moved || !cache.fixed_paths.is_empty();
+            if changed {
+                cache.observer_rects = None;
+            }
+            changed
+        });
         let element_scroll_changed = self.sync_element_scroll_offsets();
-        if element_scroll_changed {
+        if layout_changed || element_scroll_changed {
             self.push_layout_rects();
+        } else if positioned_changed {
+            if let (Some(session), Some(cache), LoadState::Loaded { doc: Some(doc), .. }) =
+                (&self.session, &mut self.layout_cache, &self.state)
+            {
+                let inv = 1. / self.scale;
+                cache.script_scroll_y = cache.clamp_scroll_y(self.scroll_y) / self.scale;
+                let geometry = cache.fixed_geometry.snapshot(
+                    &cache.root,
+                    doc,
+                    &cache.styles,
+                    &cache.fixed_paths,
+                    inv,
+                );
+                if inv == 1. {
+                    cache.observer_rects = Some(geometry.bounds.clone());
+                }
+                session.set_scroll_rects(
+                    geometry,
+                    layout::HitRegions::from_layout(&cache.root, inv),
+                    cache.script_scroll_y,
+                );
+            }
         }
 
         // Pull each <canvas>'s JS display list and rasterize it into a bitmap (composited below
@@ -1382,10 +2281,17 @@ impl Engine {
         self.update_canvas_bitmaps();
         // Rasterize each inline <svg> subtree to a bitmap (also composited like a decoded <img>).
         // After ensure_layout so each SVG's content-box device size is known for crisp output.
-        self.update_svg_bitmaps();
-        // Build per-box mask coverage bitmaps (the `mask-image` icon technique). After ensure_layout
-        // so each masked box's border-box device size is known for the contain/cover fit.
-        self.update_mask_bitmaps();
+        if !self
+            .layout_cache
+            .as_ref()
+            .is_some_and(|cache| cache.bitmaps_ready)
+        {
+            self.update_svg_bitmaps();
+            self.update_mask_bitmaps();
+            if let Some(cache) = self.layout_cache.as_mut() {
+                cache.bitmaps_ready = true;
+            }
+        }
         // Compose per-box `background-image` bitmaps. Only when layout was (re)built — these can be
         // large (full-page backgrounds), so we don't recompose on every scroll repaint.
         if layout_changed {
@@ -1394,6 +2300,7 @@ impl Engine {
 
         self.update_frame_bitmaps();
 
+        let mut video = self.videos.capture(self.video_waker.as_ref());
         let mut fb;
         let mut scroll_y = self.scroll_y;
 
@@ -1409,14 +2316,33 @@ impl Engine {
                 );
                 // Then the propagated root/body background image (CSS background propagation), at the
                 // canvas origin, scrolled with the page.
-                if let Some((_, bg)) = &self.canvas_bg {
-                    let dst = Rect {
-                        x: 0,
-                        y: -(self.scroll_y.round() as i32),
-                        w: bg.w as i32,
-                        h: bg.h as i32,
+                if let Some(canvas) = &self.canvas_bg {
+                    let bg = &canvas.bitmap;
+                    let (w, h) = (bg.w as i32, bg.h as i32);
+                    let origin = |offset: f32, size: i32, repeat: bool| {
+                        let offset = offset.round() as i32;
+                        if repeat {
+                            -(offset % size)
+                        } else {
+                            -offset
+                        }
                     };
-                    fb.blit_rgba(dst, &bg.rgba, bg.w, bg.h);
+                    let left = origin(self.scroll_x, w, canvas.repeat_x);
+                    let mut y = origin(self.scroll_y, h, canvas.repeat_y);
+                    while y < dh as i32 {
+                        let mut x = left;
+                        while x < dw as i32 {
+                            fb.blit_rgba(Rect { x, y, w, h }, &bg.rgba, bg.w, bg.h);
+                            if !canvas.repeat_x {
+                                break;
+                            }
+                            x += w;
+                        }
+                        if !canvas.repeat_y {
+                            break;
+                        }
+                        y += h;
+                    }
                 }
             }
             _ => {
@@ -1455,7 +2381,7 @@ impl Engine {
                     styles: sheets,
                     ..
                 } => {
-                    let left = 0.0;
+                    let left = -self.scroll_x;
                     let page_max_y = dh as f32;
                     let viewport_height = (page_max_y - header_h).max(1.0);
 
@@ -1521,7 +2447,7 @@ impl Engine {
                             &mut fb,
                             Fonts {
                                 system: font,
-                                faces: &self.font_faces,
+                                faces: self.active_fonts.as_ref().unwrap_or(&self.font_faces),
                             },
                             &cache.root,
                             left,
@@ -1529,19 +2455,31 @@ impl Engine {
                             header_h,
                             page_max_y,
                             &self.videos.overlay(images),
+                            &mut video,
                             &self.canvas_bitmaps,
                             &self.svg_bitmaps,
                             &self.mask_bitmaps,
                             &self.bg_bitmaps,
-                            self.canvas_bg.as_ref().map(|(id, _)| *id),
+                            self.canvas_bg.as_ref().map(|canvas| canvas.node),
                             &sel_ranges,
                             &mut run_idx,
                             &sel_styles,
                         );
-                        // Overlay scrollbar on the right edge when the page overflows the viewport.
+                        if !cache.viewport_x_hidden {
+                            paint_scrollbar(
+                                &mut fb,
+                                true,
+                                0.,
+                                dw as f32,
+                                cache.content_w,
+                                self.scroll_x,
+                                self.scale,
+                            );
+                        }
                         if !cache.viewport_scroll_hidden {
                             paint_scrollbar(
                                 &mut fb,
+                                false,
                                 header_h,
                                 viewport_height,
                                 cache.content_h,
@@ -1581,14 +2519,14 @@ impl Engine {
         }
 
         // DevTools "Elements" inspector overlay: AFTER the page, draw a translucent fill + 1px
-        // outline over the highlighted node's border box (document→screen by subtracting scroll_y,
+        // outline over the highlighted node's border box (document→screen by subtracting both scroll offsets,
         // matching the rest of paint). Only when a node is set and it has a laid-out rect.
         if let Some(node) = self.inspect_node {
             if let Some(cache) = &self.layout_cache {
                 let mut rects: HashMap<usize, layout::Rect> = HashMap::new();
                 collect_node_rects(&cache.root, &self.state, &cache.styles, &mut rects);
                 if let Some(r) = rects.get(&node.0) {
-                    let x = r.x.round() as i32;
+                    let x = (r.x - self.scroll_x).round() as i32;
                     let y = (r.y - scroll_y).round() as i32;
                     let w = r.width.round().max(0.0) as i32;
                     let h = r.height.round().max(0.0) as i32;
@@ -1635,12 +2573,20 @@ impl Engine {
         self.scroll_y = scroll_y; // persist the clamped offset
         if let (Some(session), Some(cache)) = (&self.session, &mut self.layout_cache) {
             let y_css = scroll_y / self.scale;
-            if cache.script_scroll_y != y_css {
-                session.set_viewport_scroll(y_css);
+            let x_css = self.scroll_x / self.scale;
+            if cache.script_scroll_x != x_css || cache.script_scroll_y != y_css {
+                session.set_viewport_scroll(x_css, y_css);
+                cache.script_scroll_x = x_css;
                 cache.script_scroll_y = y_css;
             }
         }
+        self.videos.layer = video.and_then(|v| v.finish(&mut fb));
         fb
+    }
+
+    /// Transfer the frame already painted by a dirty tick to the desktop.
+    pub fn take_framebuffer(&mut self) -> Option<Framebuffer> {
+        self.framebuffer.take()
     }
 
     /// Borrow the last-rendered framebuffer, if any.
@@ -1665,29 +2611,14 @@ impl Engine {
             LoadState::Loaded { doc: Some(d), .. } => d,
             _ => return None,
         };
-        fn find(doc: &dom::Document, id: dom::NodeId) -> Option<String> {
-            if let dom::NodeData::Element(e) = &doc.get(id).data {
-                if e.tag.eq_ignore_ascii_case("title") {
-                    let mut s = String::new();
-                    for &c in &doc.get(id).children {
-                        if let dom::NodeData::Text(t) = &doc.get(c).data {
-                            s.push_str(t);
-                        }
-                    }
-                    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-                    if !s.is_empty() {
-                        return Some(s);
-                    }
-                }
+        let mut title = String::new();
+        for &child in &doc.get(doc.title_element()?).children {
+            if let dom::NodeData::Text(text) = &doc.get(child).data {
+                title.push_str(text);
             }
-            for &c in &doc.get(id).children {
-                if let Some(t) = find(doc, c) {
-                    return Some(t);
-                }
-            }
-            None
         }
-        find(doc, doc.root())
+        let title = title.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+        (!title.is_empty()).then_some(title)
     }
 }
 
@@ -1847,4 +2778,60 @@ fn highlight_styles(
         }
     }
     (ranges, out)
+}
+
+#[cfg(test)]
+#[test]
+fn preview_retries_a_head_only_prefix_without_parsing_the_tail() {
+    let html = format!(
+        "<!doctype html><head><!--{}--></head><body>Lead{}<p>Tail</p>",
+        " ".repeat(PREVIEW_PREFIX_BYTES),
+        " ".repeat(PREVIEW_PREFIX_BYTES)
+    );
+    let bytes = html.as_bytes();
+    assert!(preview_document(&bytes[..PREVIEW_PREFIX_BYTES], "text/html").is_none());
+    let doc = preview_document(bytes, "text/html").unwrap();
+    let text = (0..doc.len())
+        .filter_map(|i| match &doc.get(dom::NodeId(i)).data {
+            dom::NodeData::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+    assert_eq!(text.trim(), "Lead");
+}
+
+#[test]
+#[cfg(test)]
+fn single_chunk_preview_limits_work_without_consuming_the_tail() {
+    let mut engine = Engine::new();
+    engine.set_viewport(200, 100, 1.);
+    let html=format!("<!doctype html><style>body{{background:red}}</style><body>First story{}<style>body{{background:blue}}</style><p>Last story</p>", " ".repeat(PREVIEW_PREFIX_BYTES));
+    engine.navigation_css = Some(NavigationCss::default());
+    assert!(engine
+        .paint_html_prefix(
+            b"<!doctype html><head><title>Head</title>",
+            "https://example.test/",
+            "text/html",
+            PrefixCss::Cached,
+            &mut |_| panic!("empty frame")
+        )
+        .is_none());
+    assert!(engine.navigation_css.is_some());
+    let mut painted = false;
+    let (mut css, mut styles) = engine
+        .paint_html_prefix(
+            html.as_bytes(),
+            "https://example.test/",
+            "text/html",
+            PrefixCss::Cached,
+            &mut |frame| {
+                assert_eq!(&frame.pixels[0..3], &[255, 0, 0]);
+                painted = true;
+            },
+        )
+        .unwrap();
+    assert!(painted);
+    let full = html::parse(&html);
+    assert!(css.refresh(&full, "https://example.test/", &mut styles, &mut vec![]));
+    assert_eq!(styles.len(), 2);
 }

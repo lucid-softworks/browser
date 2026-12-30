@@ -10,6 +10,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) flex_probes: &'a std::cell::RefCell<HashMap<dom::NodeId, FlexProbe>>,
     /// A temporary flex measurement needs item extents but discards descendant positions.
     pub(crate) measuring_flex: bool,
+    /// Logical axes for anonymous line boxes and out-of-flow static positions.
+    pub(crate) parent_flow: (style::WritingMode, style::Direction),
     pub(crate) positioned: Rect,
     /// Nearest size query container's content height, falling back to the viewport.
     pub(crate) query_height: f32,
@@ -25,6 +27,9 @@ impl Ctx<'_> {
         parent: &LayoutBox,
         styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     ) -> Self {
+        if let Some(cs) = style_of(parent, styles) {
+            self.parent_flow = (cs.writing_mode, cs.direction);
+        }
         if style_of(parent, styles)
             .and_then(|s| s.extra_properties.get("container-type"))
             .is_some_and(|v| v == "size")
@@ -105,13 +110,31 @@ pub(crate) fn clamp_width(
         0.0
     };
     let mut w = width;
-    if let Some(max) = cs.max_width {
+    if let Some(max) = boxx.max_width(cs) {
         w = w.min(max.resolve(cb_width) - edges);
     }
     if let Some(min) = cs.min_width {
         w = w.max(min.resolve(cb_width) - edges);
     }
     w.max(0.0)
+}
+
+/// Transfer a definite content width through the preferred aspect ratio.
+/// An authored ratio uses the sizing box, while an intrinsic one uses content.
+pub(crate) fn ratio_content_height(
+    cs: &style::ComputedStyle,
+    content_width: f32,
+    horizontal_edges: f32,
+    vertical_edges: f32,
+) -> Option<f32> {
+    let ratio = cs.aspect_ratio.filter(|ratio| *ratio > 0.)?;
+    Some(
+        if cs.box_sizing == style::BoxSizing::BorderBox && !cs.aspect_ratio_auto {
+            ((content_width + horizontal_edges) / ratio - vertical_edges).max(0.)
+        } else {
+            (content_width / ratio).max(0.)
+        },
+    )
 }
 
 /// Clamp a used content `height` to the box's `[min-height, max-height]` (resolved against the
@@ -134,10 +157,15 @@ pub(crate) fn clamp_height(
         0.0
     };
     let mut h = height;
-    if let Some(max) = cs.max_height {
+    // An indefinite block size cannot resolve a percentage constraint.
+    // Keep absolute limits even when the percentage basis is unavailable.
+    let applicable = |limit: &style::SizeConstraint| {
+        cb_height > 0. || matches!(limit, style::SizeConstraint::Px(_))
+    };
+    if let Some(max) = cs.max_height.filter(applicable) {
         h = h.min(max.resolve(cb_height) - edges);
     }
-    if let Some(min) = cs.min_height {
+    if let Some(min) = cs.min_height.filter(applicable) {
         h = h.max(min.resolve(cb_height) - edges);
     }
     h.max(0.0)
@@ -160,6 +188,22 @@ pub(crate) fn display_of(
             } else if cs.display == style::Display::Inline && cs.display_block {
                 // Legacy flag set without the enum being updated.
                 style::Display::Block
+            } else if boxx.style.is_button && cs.display == style::Display::Inline {
+                // An inline button keeps its own formatting context and control
+                // chrome instead of flattening into the surrounding text.
+                style::Display::InlineBlock
+            } else if boxx.style.is_single_line_input {
+                // The outer display participates in its parent's formatting
+                // context. The editor itself always lays out one inline line.
+                match cs.display {
+                    style::Display::Flex | style::Display::Grid => style::Display::Block,
+                    // The editor is an atomic inline even with display:inline. Flattening
+                    // it into its parent would discard its size, background and clipping.
+                    style::Display::Inline
+                    | style::Display::InlineFlex
+                    | style::Display::InlineGrid => style::Display::InlineBlock,
+                    _ => cs.display,
+                }
             } else {
                 cs.display
             }
@@ -251,6 +295,11 @@ pub(crate) fn position_of(
     boxx: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> style::Position {
+    // Generated text and carets carry the originating node for hit testing.
+    // Only its principal box participates in positioning.
+    if matches!(boxx.content, BoxContent::Text(_) | BoxContent::Caret) {
+        return style::Position::Static;
+    }
     style_of(boxx, styles)
         .map(|cs| cs.position)
         .unwrap_or(style::Position::Static)
@@ -298,7 +347,7 @@ pub(crate) fn text_align_of(
         .map(|cs| cs.text_align.resolve(cs.direction))
     {
         Some(style::TextAlign::Center | style::TextAlign::LegacyCenter) => TextAlignLocal::Center,
-        Some(style::TextAlign::Right) => TextAlignLocal::Right,
+        Some(style::TextAlign::Right | style::TextAlign::LegacyRight) => TextAlignLocal::Right,
         _ => TextAlignLocal::Left,
     }
 }

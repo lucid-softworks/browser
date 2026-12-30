@@ -10,16 +10,23 @@
 # This file is installed into a WPT checkout's `wptrunner.browsers` package by
 # `scripts/run-wpt.sh` (the checkout is gitignored, so the canonical copy lives here).
 
+from contextlib import redirect_stderr, redirect_stdout
+from multiprocessing.util import get_temp_dir
 import re
+import sys
+import tempfile
 import threading
 import time
+from types import SimpleNamespace
+
+from mozlog.capture import LoggingWrapper
 
 from .base import (OutputHandler,
                    WebDriverBrowser,  # noqa: F401
                    get_timeout_multiplier,  # noqa: F401
                    require_arg)
 from ..executors import executor_kwargs as base_executor_kwargs
-from ..executors.base import PytestExecutor  # noqa: F401
+from ..executors.base import PytestExecutor, PytestRun
 from ..executors.executorwebdriver import (WebDriverTestharnessExecutor,  # noqa: F401
                                            WebDriverRefTestExecutor,  # noqa: F401
                                            WebDriverCrashtestExecutor)  # noqa: F401
@@ -36,7 +43,7 @@ __wptrunner__ = {
     "executor": {
         "testharness": "WebDriverTestharnessExecutor",
         "reftest": "WebDriverRefTestExecutor",
-        "wdspec": "PytestExecutor",
+        "wdspec": "LucidPytestExecutor",
         "crashtest": "WebDriverCrashtestExecutor",
     },
 }
@@ -108,3 +115,41 @@ class LucidBrowser(WebDriverBrowser):
             # Wake immediately on output. Bound the wait to detect early exits.
             handler.ready.wait(min(remaining, 0.1))
         return handler.port
+
+
+class LucidPytestExecutor(PytestExecutor):
+    def do_pytest(self, path, timeout):
+        if not isinstance(sys.stdout, LoggingWrapper):
+            # Respect --no-capture-stdio.
+            return super().do_pytest(path, timeout)
+
+        # mozlog normally forwards captured output from a separate thread. A
+        # verbose pytest report can then arrive after test_ended, when the
+        # manager joins the worker without reading its full result pipe. Put
+        # logs on the runner queue in order, before handing back the result.
+        sink = SimpleNamespace(put=self.logger.info)
+        with redirect_stdout(LoggingWrapper(sink, "STDOUT")), \
+             redirect_stderr(LoggingWrapper(sink, "STDERR")):
+            return super().do_pytest(path, timeout)
+
+    def do_test(self, test):
+        # Upstream PytestRun.run stops waiting on timeout, but its non-daemon
+        # thread can keep the process alive running the remaining subtests.
+        # Keep the same deadline and exception mapping. An external timeout
+        # always restarts the runner and its WebDriver.
+        timeout = test.timeout * self.timeout_multiplier + self.extra_timeout
+        run = PytestRun(self.do_pytest, test.abs_path, timeout)
+        # Timed-out pytest cannot unwind its TemporaryDirectory context.
+        # Let multiprocessing reclaim its scratch files on process exit.
+        previous_tempdir = tempfile.tempdir
+        try:
+            tempfile.tempdir = get_temp_dir()
+            threading.Thread(target=run._run, daemon=True).start()
+            if not run.result_flag.wait(timeout):
+                return test.make_result("EXTERNAL-TIMEOUT", None), []
+        finally:
+            tempfile.tempdir = previous_tempdir
+        success, data = run.result
+        if success:
+            return self.convert_result(test, data)
+        return test.make_result(*data), []

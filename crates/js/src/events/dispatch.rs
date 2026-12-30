@@ -3,18 +3,26 @@
 use super::*;
 use crate::environment::activation;
 
+// The target's traced slot keeps a registered callback alive, so its
+// object address is stable for the lifetime of this key.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ListenerKey {
+    kind: Rc<str>,
+    address: usize,
+    capture: bool,
+}
+
 struct Listener {
-    kind: String,
+    key: ListenerKey,
     callback: WeakObject,
     slot: usize,
-    capture: bool,
     once: bool,
     passive: bool,
     removed: Cell<bool>,
 }
 #[derive(Default)]
 struct Registry {
-    entries: Vec<Rc<Listener>>,
+    entries: indexmap::IndexMap<ListenerKey, Rc<Listener>>,
     free: Vec<usize>,
 }
 type List = Rc<RefCell<Registry>>;
@@ -46,7 +54,7 @@ fn remove(ctx: &mut Ctx, owner: &Value, list: &List, entry: &Rc<Listener>) -> Js
     if !entry.removed.replace(true) {
         {
             let mut data = list.borrow_mut();
-            data.entries.retain(|v| !Rc::ptr_eq(v, entry));
+            data.entries.shift_remove(&entry.key);
             data.free.push(entry.slot);
         }
         ctx.member_set(owner, &entry.slot.to_string(), Undefined)?;
@@ -54,7 +62,27 @@ fn remove(ctx: &mut Ctx, owner: &Value, list: &List, entry: &Rc<Listener>) -> Js
     Ok(())
 }
 
-fn register(ctx: &mut Ctx, owner: Value, args: &[Value], add: bool) -> Js {
+// Resolve the default at registration time. Replacing the document body
+// later must not change an already registered listener.
+fn default_passive(ctx: &mut Ctx, target: &Value, kind: &str) -> Js<bool> {
+    if !matches!(kind, "touchstart" | "touchmove" | "wheel" | "mousewheel") {
+        return Ok(false);
+    }
+    let doc = root(ctx, "events.document");
+    if ctx.values_strict_equal(target, &ctx.global_this()) || ctx.values_strict_equal(target, &doc)
+    {
+        return Ok(true);
+    }
+    for name in ["documentElement", "body"] {
+        let element = field(ctx, &doc, name)?;
+        if ctx.values_strict_equal(target, &element) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn register(ctx: &mut Ctx, target: &Value, owner: Value, args: &[Value], add: bool) -> Js {
     let callback = arg(args, 1);
     if matches!(callback, Null | Undefined) {
         return Ok(Undefined);
@@ -71,7 +99,11 @@ fn register(ctx: &mut Ctx, owner: Value, args: &[Value], add: bool) -> Js {
         options.boolean_value(ctx)
     };
     let once = add && dictionary && flag(ctx, options, "once")?;
-    let passive = add && dictionary && flag(ctx, options, "passive")?;
+    let passive = if add && dictionary {
+        ctx.member_get(options, "passive")?
+    } else {
+        Undefined
+    };
     let signal = if add && dictionary {
         ctx.member_get(options, "signal")?
     } else {
@@ -83,18 +115,12 @@ fn register(ctx: &mut Ctx, owner: Value, args: &[Value], add: bool) -> Js {
     let Some(list) = registry(ctx, &owner, add) else {
         return Ok(Undefined);
     };
-    let existing = list
-        .borrow()
-        .entries
-        .iter()
-        .find(|v| {
-            v.kind == kind
-                && v.capture == capture
-                && v.callback
-                    .upgrade()
-                    .is_some_and(|cb| ctx.values_strict_equal(&cb, callback))
-        })
-        .cloned();
+    let key = ListenerKey {
+        kind: kind.as_str().into(),
+        address: ctx.object_addr(callback).expect("listener is an object"),
+        capture,
+    };
+    let existing = list.borrow().entries.get(&key).cloned();
     if let Some(entry) = existing {
         if !add {
             remove(ctx, &owner, &list, &entry)?;
@@ -104,6 +130,10 @@ fn register(ctx: &mut Ctx, owner: Value, args: &[Value], add: bool) -> Js {
     if !add {
         return Ok(Undefined);
     }
+    let passive = match passive {
+        Undefined => default_passive(ctx, target, &kind)?,
+        value => value.boolean_value(ctx),
+    };
     if kind == "load" {
         ctx.realm_resource_for_host::<ObservedLoad>(&ctx.global_this())
             .unwrap()
@@ -116,15 +146,14 @@ fn register(ctx: &mut Ctx, owner: Value, args: &[Value], add: bool) -> Js {
     };
     ctx.member_set(&owner, &slot.to_string(), callback.clone())?;
     let entry = Rc::new(Listener {
-        kind,
+        key: key.clone(),
         callback: weak,
         slot,
-        capture,
         once,
         passive,
         removed: Cell::new(false),
     });
-    list.borrow_mut().entries.push(entry.clone());
+    list.borrow_mut().entries.insert(key, entry.clone());
     let subscribe = field(ctx, &signal, "addEventListener")?;
     if subscribe.is_callable() {
         let owner = WeakObject::new(&owner).unwrap();
@@ -158,13 +187,21 @@ impl Dispatch<'_> {
         let s = self.state;
         s.phase.set(phase);
         ctx.member_set(&self.bag, "currentTarget", target.clone())?;
-        let owner = ctx.member_get(target, "__listeners")?;
+        let owner = handlers::slot_get(ctx, target, "__listeners")?;
         if let Some(list) = registry(ctx, &owner, false) {
             // Snapshot registrations, not JS callbacks. Removal during dispatch
             // invalidates an entry even if the same function is registered again.
-            let entries = list.borrow().entries.clone();
+            let entries: Vec<_> = list
+                .borrow()
+                .entries
+                .values()
+                .filter(|entry| {
+                    entry.key.capture == capture && entry.key.kind.as_ref() == self.kind
+                })
+                .cloned()
+                .collect();
             for entry in entries {
-                if entry.removed.get() || entry.capture != capture || entry.kind != self.kind {
+                if entry.removed.get() {
                     continue;
                 }
                 let Some(cb) = entry.callback.upgrade() else {
@@ -198,6 +235,11 @@ impl Dispatch<'_> {
                 | "webkitTransitionEnd" => format!("on{}", self.kind.to_ascii_lowercase()),
                 _ => format!("on{}", self.kind),
             };
+            // Body aliases belong to Window. Do not invoke them again on
+            // the element as the event bubbles through it.
+            if handlers::reflected(ctx, target, &name)? {
+                return Ok(());
+            }
             let on = ctx.member_get(target, &name)?;
             if on.is_callable() {
                 if let Err(err) = ctx.invoke(on, target.clone(), std::slice::from_ref(self.event)) {
@@ -265,13 +307,34 @@ fn path(ctx: &mut Ctx, target: &Value) -> Js<Vec<Value>> {
     Ok(path)
 }
 
+/// Only user-agent actions may create trusted events. A later dispatchEvent
+/// from script always resets the flag, even for an existing native event.
+pub(crate) fn viewport_scroll(ctx: &mut Ctx) -> Js {
+    let document = root(ctx, "events.document");
+    let init = crate::environment::object(ctx, &[("bubbles", Bool(true))])?;
+    let event = construct(ctx, "Event", "scroll", &init)?;
+    dispatch_with_trust(ctx, &document, &event, true)
+}
+
+pub(crate) fn command(ctx: &mut Ctx, target: &Value, init: &Value) -> Js {
+    let event = construct(ctx, "CommandEvent", "command", init)?;
+    dispatch_with_trust(ctx, target, &event, true)
+}
+pub(crate) fn toggle(ctx: &mut Ctx, target: &Value, kind: &str, init: &Value) -> Js {
+    let event = construct(ctx, "ToggleEvent", kind, init)?;
+    dispatch_with_trust(ctx, target, &event, true)
+}
 pub(super) fn dispatch(ctx: &mut Ctx, target: &Value, event: &Value) -> Js {
+    dispatch_with_trust(ctx, target, event, false)
+}
+fn dispatch_with_trust(ctx: &mut Ctx, target: &Value, event: &Value, trusted: bool) -> Js {
     let s = state(ctx, event)?;
     let bag = s.storage(ctx)?;
     if !s.initialized.get() || s.dispatching.replace(true) {
         return exception(ctx, "InvalidStateError", "Uninitialized or active event");
     }
 
+    s.trusted.set(trusted);
     let result = (|| {
         let kind = ctx.member_get(&bag, "type")?.to_rust_string_lossy(ctx);
         let path = path(ctx, target)?;
@@ -323,14 +386,11 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             op,
             n,
             Rc::new(move |ctx, obj, args| {
-                let owner = ctx.member_get(&obj, "__listeners")?;
-                if owner.as_obj().is_none() {
-                    return Err(ctx.make_error("TypeError", "Illegal invocation"));
-                }
+                let owner = handlers::listener_owner(ctx, &obj)?;
                 if op == "dispatchEvent" {
                     dispatch(ctx, &obj, arg(args, 0))
                 } else {
-                    register(ctx, owner, args, op == "addEventListener")
+                    register(ctx, &obj, owner, args, op == "addEventListener")
                 }
             }),
         );
@@ -342,7 +402,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         2,
         Rc::new(|ctx, _, args| dispatch(ctx, arg(args, 0), arg(args, 1))),
     );
-    wrappers::hidden(ctx, &g, "__dispatchEventObject", direct)?;
+    set_host_value(ctx, "__dispatchEventObject", direct)?;
     Ok(())
 }
 pub(crate) fn observes_load(ctx: &Ctx) -> bool {

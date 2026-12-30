@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/identity",
+    "crates/ipfs",
     "crates/net",
     "crates/html",
     "crates/css",
@@ -18,7 +19,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.8"
+version = "0.1.9"
 edition = "2021"
 license = "MIT"
 rust-version = "1.80"
@@ -49,8 +50,23 @@ debug = "line-tables-only"
 [profile.dev.package.lumen]
 opt-level = 2
 
+# DOM and event callbacks also run inside the script deadline.
+[profile.dev.package.js]
+opt-level = 2
+
 # Keep per-pixel loops and font parsing off the debug navigation critical path.
 [profile.dev.package.paint]
+opt-level = 2
+
+# Script geometry reads can require several whole-document cascades and layouts
+# before the first paint. Keep these within the normal script execution budget.
+[profile.dev.package.style]
+opt-level = 2
+
+[profile.dev.package.layout]
+opt-level = 2
+
+[profile.dev.package.css]
 opt-level = 2
 
 [profile.dev.package.fontdue]

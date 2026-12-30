@@ -2,16 +2,23 @@
 //! and commands are traced by the realm, including across save/restore.
 use super::*;
 use geometry::{Lines, Matrix, Path, Point, Rect};
+mod bitmap;
 mod geometry;
 mod offscreen;
 mod paint_ops;
 mod path2d;
 mod pixels;
+#[cfg(feature = "experimental-webgl")]
+mod webgl;
+pub(crate) use pixels::Readbacks;
 
 #[derive(Clone)]
 struct State {
     m: Matrix,
     width: f64,
+    cap: &'static str,
+    join: &'static str,
+    miter_limit: f64,
     alpha: f64,
     dash: Vec<f64>,
     dash_offset: f64,
@@ -20,15 +27,21 @@ struct State {
     color: Rc<str>,
     font: Rc<str>,
     size: f64,
+    family: Rc<str>,
+    weight: f32,
     align: Rc<str>,
     baseline: Rc<str>,
     clip: Option<Rect>,
+    composite: Rc<str>,
 }
 impl Default for State {
     fn default() -> Self {
         Self {
             m: Matrix::default(),
             width: 1.,
+            cap: "butt",
+            join: "miter",
+            miter_limit: 10.,
             alpha: 1.,
             dash: vec![],
             dash_offset: 0.,
@@ -37,9 +50,12 @@ impl Default for State {
             color: "rgba(0,0,0,0)".into(),
             font: "10px sans-serif".into(),
             size: 10.,
+            family: "sans-serif".into(),
+            weight: 400.,
             align: "start".into(),
             baseline: "alphabetic".into(),
             clip: None,
+            composite: "source-over".into(),
         }
     }
 }
@@ -71,19 +87,6 @@ fn values<const N: usize>(ctx: &mut Ctx, args: &[Value]) -> Js<[f64; N]> {
 fn array(ctx: &mut Ctx, nums: impl IntoIterator<Item = f64>) -> Value {
     ctx.make_array(nums.into_iter().map(Num).collect())
 }
-fn font_size(s: &str) -> Option<f64> {
-    for (unit, scale) in [("px", 1.), ("pt", 1.333)] {
-        for (i, _) in s.match_indices(unit) {
-            let num = s[..i]
-                .rsplit(|c: char| !c.is_ascii_digit() && c != '.')
-                .next()?;
-            if let Ok(v) = num.parse::<f64>() {
-                return Some(v * scale);
-            }
-        }
-    }
-    None
-}
 fn get(ctx: &mut Ctx, obj: &Value, d: &Shared, op: &str) -> Js {
     if matches!(op, "fillStyle" | "strokeStyle") {
         let styles = ctx.member_get(obj, "__paint")?;
@@ -91,12 +94,16 @@ fn get(ctx: &mut Ctx, obj: &Value, d: &Shared, op: &str) -> Js {
     }
     let s = &d.borrow().state;
     Ok(match op {
+        "globalCompositeOperation" => Value::str(&*s.composite),
         "shadowBlur" => Num(s.blur),
         "shadowColor" => Value::str(&*s.color),
         "shadowOffsetX" => Num(s.shadow[0]),
         "shadowOffsetY" => Num(s.shadow[1]),
         "lineDashOffset" => Num(s.dash_offset),
         "lineWidth" => Num(s.width),
+        "lineCap" => Value::str(s.cap),
+        "lineJoin" => Value::str(s.join),
+        "miterLimit" => Num(s.miter_limit),
         "globalAlpha" => Num(s.alpha),
         "textAlign" => Value::str(&*s.align),
         "textBaseline" => Value::str(&*s.baseline),
@@ -106,9 +113,55 @@ fn get(ctx: &mut Ctx, obj: &Value, d: &Shared, op: &str) -> Js {
 }
 fn set(ctx: &mut Ctx, obj: &Value, d: &Shared, op: &str, v: &Value) -> Js {
     match op {
+        "globalCompositeOperation" => {
+            let mode = ctx.coerce_string(v)?;
+            if matches!(
+                mode.as_ref(),
+                "source-over"
+                    | "source-in"
+                    | "source-out"
+                    | "source-atop"
+                    | "destination-over"
+                    | "destination-in"
+                    | "destination-out"
+                    | "destination-atop"
+                    | "lighter"
+                    | "copy"
+                    | "xor"
+                    | "multiply"
+                    | "screen"
+                    | "overlay"
+                    | "darken"
+                    | "lighten"
+                    | "color-dodge"
+                    | "color-burn"
+                    | "hard-light"
+                    | "soft-light"
+                    | "difference"
+                    | "exclusion"
+                    | "hue"
+                    | "saturation"
+                    | "color"
+                    | "luminosity"
+            ) {
+                d.borrow_mut().state.composite = mode;
+            }
+        }
         "fillStyle" | "strokeStyle" => {
             let styles = ctx.member_get(obj, "__paint")?;
             ctx.member_set(&styles, op, v.clone())?;
+        }
+        "lineCap" | "lineJoin" => {
+            let text = ctx.coerce_string(v)?;
+            let mut drawing = d.borrow_mut();
+            let (field, options) = if op == "lineCap" {
+                (&mut drawing.state.cap, ["round", "square", "butt"])
+            } else {
+                (&mut drawing.state.join, ["round", "miter", "bevel"])
+            };
+            if let Some(name) = options.into_iter().find(|&name| name == text.as_ref()) {
+                *field = name;
+            }
         }
         "shadowColor" | "font" | "textAlign" | "textBaseline" => {
             let text = ctx.coerce_string(v)?;
@@ -118,10 +171,12 @@ fn set(ctx: &mut Ctx, obj: &Value, d: &Shared, op: &str, v: &Value) -> Js {
                 "textAlign" => s.align = text,
                 "textBaseline" => s.baseline = text,
                 _ => {
-                    if let Some(size) = font_size(&text) {
-                        s.size = size;
+                    if let Some((size, weight, family)) = style::canvas_font(&text) {
+                        s.size = size.into();
+                        s.weight = weight;
+                        s.family = family.into();
+                        s.font = text;
                     }
-                    s.font = text;
                 }
             }
         }
@@ -137,6 +192,7 @@ fn set(ctx: &mut Ctx, obj: &Value, d: &Shared, op: &str, v: &Value) -> Js {
                 "shadowOffsetY" => s.shadow[1] = n,
                 "lineDashOffset" => s.dash_offset = n,
                 "lineWidth" if n > 0. => s.width = n,
+                "miterLimit" if n > 0. => s.miter_limit = n,
                 "globalAlpha" if (0.0..=1.0).contains(&n) => s.alpha = n,
                 _ => {}
             }
@@ -194,21 +250,23 @@ fn state(ctx: &mut Ctx, obj: &Value, data: &Shared, op: &str, args: &[Value]) ->
         }
         "isPointInPath" | "isPointInStroke" => return Ok(Bool(false)),
         "getContextAttributes" => {
+            let space = ctx.member_get(obj, "__colorSpace")?;
             return object(
                 ctx,
                 &[
                     ("alpha", Bool(true)),
                     ("desynchronized", Bool(false)),
-                    ("colorSpace", Value::str("srgb")),
+                    ("colorSpace", space),
                     ("willReadFrequently", Bool(false)),
                 ],
-            )
+            );
         }
         _ => {}
     }
     Ok(Undefined)
 }
-fn make(ctx: &mut Ctx, el: &Value, offscreen: bool) -> Js {
+fn make(ctx: &mut Ctx, el: &Value, offscreen: bool, opts: &Value) -> Js {
+    let space = bitmap::space(ctx, opts, "srgb")?;
     let node = ctx
         .member_get(
             el,
@@ -225,11 +283,7 @@ fn make(ctx: &mut Ctx, el: &Value, offscreen: bool) -> Js {
         ctx,
         &[
             ("canvas", el.clone()),
-            ("lineCap", Value::str("butt")),
-            ("lineJoin", Value::str("miter")),
-            ("miterLimit", Num(10.)),
             ("direction", Value::str("ltr")),
-            ("globalCompositeOperation", Value::str("source-over")),
             ("imageSmoothingEnabled", Bool(true)),
             ("__nodeId", Num(node)),
             ("__list", list),
@@ -242,12 +296,14 @@ fn make(ctx: &mut Ctx, el: &Value, offscreen: bool) -> Js {
             ("strokeStyle", Value::str("#000000")),
         ],
     )?;
+    hidden(ctx, &obj, "__colorSpace", Value::str(space))?;
     hidden(ctx, &obj, "__paint", paint)?;
     let drawing = Rc::new(RefCell::new(Drawing {
         offscreen,
         ..Default::default()
     }));
     for name in [
+        "globalCompositeOperation",
         "shadowBlur",
         "shadowColor",
         "shadowOffsetX",
@@ -256,6 +312,9 @@ fn make(ctx: &mut Ctx, el: &Value, offscreen: bool) -> Js {
         "fillStyle",
         "strokeStyle",
         "lineWidth",
+        "lineCap",
+        "lineJoin",
+        "miterLimit",
         "globalAlpha",
         "textAlign",
         "textBaseline",
@@ -320,11 +379,14 @@ fn make(ctx: &mut Ctx, el: &Value, offscreen: bool) -> Js {
         collections::reflect(ctx, "setPrototypeOf", &[obj.clone(), p])?;
     }
     hidden(ctx, el, "__ctx2d", obj.clone())?;
+    register(ctx, obj, node)
+}
+fn register(ctx: &mut Ctx, obj: Value, node: f64) -> Js {
     if node >= 0. {
         let mut all = global(ctx, "__canvases")?;
         if !all.boolean_value(ctx) {
             all = ctx.make_array(vec![]);
-            ctx.member_set(&ctx.global_this(), "__canvases", all.clone())?;
+            set_host_value(ctx, "__canvases", all.clone())?;
         }
         invoke(ctx, &all, "push", std::slice::from_ref(&obj))?;
     }
@@ -352,7 +414,21 @@ fn lists(ctx: &mut Ctx, _: Value, _: &[Value]) -> Js {
             }
             let el = ctx.member_get(&c, "canvas")?;
             let [w, h] = dimensions(ctx, &el)?;
+            // A GL buffer that rejected a resize must not be expanded to
+            // the oversized element dimensions by the 2D canvas compositor.
+            #[cfg(feature = "experimental-webgl")]
+            if webgl::bounded_size([w, h]).is_none() && flag(ctx, &el, "__webgl")? {
+                continue;
+            }
             let commands = ctx.member_get(&c, "__list")?;
+            let count = number(ctx, &commands, "length")? as usize;
+            if let Some(id) = id.as_num_opt() {
+                host_state(ctx)
+                    .canvas_pixels
+                    .borrow_mut()
+                    .submitted
+                    .insert(id as usize, count);
+            }
             out.push(object(
                 ctx,
                 &[
@@ -377,6 +453,16 @@ fn canvas(ctx: &mut Ctx, el: Value, op: &str, args: &[Value]) -> Js {
             Ok(Undefined)
         }
         "getContext" => {
+            #[cfg(feature = "experimental-webgl")]
+            {
+                if matches!(arg(args,0),Value::Str(s) if matches!(&**s,"webgl"|"experimental-webgl"))
+                {
+                    return webgl::create(ctx, &el);
+                }
+                if flag(ctx, &el, "__webgl")? {
+                    return Ok(Null);
+                }
+            }
             if !matches!(arg(args,0),Value::Str(s) if &**s=="2d") {
                 return Ok(Null);
             }
@@ -384,10 +470,13 @@ fn canvas(ctx: &mut Ctx, el: Value, op: &str, args: &[Value]) -> Js {
             if saved.boolean_value(ctx) {
                 return Ok(saved);
             }
-            make(ctx, &el, false)
+            make(ctx, &el, false, arg(args, 1))
         }
         _ => {
-            if flag(ctx, &el, "__ctx2d")? || flag(ctx, &el, "__transferred")? {
+            if flag(ctx, &el, "__ctx2d")?
+                || flag(ctx, &el, "__transferred")?
+                || (cfg!(feature = "experimental-webgl") && flag(ctx, &el, "__webgl")?)
+            {
                 return Err(exception(
                     ctx,
                     "InvalidStateError",
@@ -409,6 +498,8 @@ fn canvas(ctx: &mut Ctx, el: Value, op: &str, args: &[Value]) -> Js {
 }
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     path2d::install(ctx)?;
+    #[cfg(feature = "experimental-webgl")]
+    webgl::install(ctx)?;
     let ctor = global(ctx, "HTMLCanvasElement")?;
     let proto = ctx.member_get(&ctor, "prototype")?;
     for (op, n) in [
@@ -425,6 +516,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         hidden(ctx, &proto, op, f)?;
     }
     let f = ctx.new_native_fn("__canvasLists", 0, Rc::new(lists));
-    ctx.member_set(&ctx.global_this(), "__canvasLists", f)?;
-    offscreen::install(ctx)
+    set_host_value(ctx, "__canvasLists", f)?;
+    offscreen::install(ctx)?;
+    bitmap::install(ctx)
 }

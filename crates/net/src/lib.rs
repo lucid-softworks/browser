@@ -6,6 +6,7 @@
 
 use std::io::Read;
 use std::sync::OnceLock;
+mod revisit;
 
 // =================================================================================================
 // Cookie jar (hand-rolled, RFC 6265). We manage cookies ourselves — instead of relying on ureq's
@@ -25,6 +26,7 @@ struct StoredCookie {
     path: String,
     secure: bool,
     http_only: bool,
+    from_http: bool,
     /// Absolute expiry in unix seconds; `None` is a session cookie (no expiry).
     expires: Option<u64>,
     /// The lowercased SameSite attribute (`strict`/`lax`/`none`), if any.
@@ -107,7 +109,7 @@ fn request_path(u: &wurl::Url) -> String {
 
 /// Build the `name=value; name=value` cookie string for `url`. `include_http_only` is true for the
 /// HTTP `Cookie` header and false for `document.cookie` (which must not expose HttpOnly cookies).
-fn collect_cookies(url: &str, include_http_only: bool) -> String {
+fn collect_cookies(url: &str, include_http_only: bool, server_only: bool) -> String {
     let u = match wurl::Url::parse(url) {
         Ok(u) => u,
         Err(()) => return String::new(),
@@ -126,16 +128,17 @@ fn collect_cookies(url: &str, include_http_only: bool) -> String {
     };
     guard.retain(|c| c.expires.is_none_or(|e| e > now));
 
+    let tenant = gateway::tenant(&host);
     let mut matches: Vec<&StoredCookie> = guard
         .iter()
         .filter(|c| {
-            if c.http_only && !include_http_only {
+            if (c.http_only && !include_http_only) || (server_only && !c.from_http) {
                 return false;
             }
             if c.secure && !secure_ctx {
                 return false;
             }
-            let dm = if c.host_only {
+            let dm = if c.host_only || tenant {
                 host == c.domain
             } else {
                 domain_match(&host, &c.domain)
@@ -159,12 +162,12 @@ fn collect_cookies(url: &str, include_http_only: bool) -> String {
 
 /// Cookies visible to `document.cookie` for `url` (non-HttpOnly, domain/path/secure matched).
 pub fn cookies_for_document(url: &str) -> String {
-    collect_cookies(url, false)
+    collect_cookies(url, false, false)
 }
 
 /// Cookies to send in the HTTP `Cookie` header for `url` (includes HttpOnly cookies).
 pub fn cookies_for_request(url: &str) -> String {
-    collect_cookies(url, true)
+    collect_cookies(url, true, false)
 }
 
 /// Store a cookie from `document.cookie = "..."` (a non-HTTP API). The `HttpOnly` attribute is
@@ -273,7 +276,7 @@ fn store_cookie(url: &str, cookie_str: &str, from_http: bool) -> bool {
     // Resolve domain. A Domain attribute that does not domain-match the request host is rejected.
     let (domain, host_only) = match domain_attr {
         Some(d) => {
-            if !domain_match(&host, &d) {
+            if !domain_match(&host, &d) || (host != d && gateway::tenant(&host)) {
                 return false;
             }
             (d, false)
@@ -342,6 +345,7 @@ fn store_cookie(url: &str, cookie_str: &str, from_http: bool) -> bool {
         path,
         secure,
         http_only,
+        from_http,
         expires,
         same_site,
         creation: creation.unwrap_or_else(next_creation),
@@ -351,6 +355,7 @@ fn store_cookie(url: &str, cookie_str: &str, from_http: bool) -> bool {
 
 /// Clear all cookies (supports WebDriver "Delete All Cookies" for test cleanup).
 pub fn clear_cookies() {
+    revisit::clear();
     if let Ok(mut guard) = jar().lock() {
         guard.clear();
     }
@@ -528,7 +533,10 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+mod gateway;
+pub use gateway::GatewayAddress;
 mod issuers;
+mod native_ipfs;
 
 /// A single shared HTTP agent: it pools TCP/TLS connections and caches DNS per host, so many
 /// concurrent fetches to the same origin (e.g. a 200+ module graph) reuse connections instead
@@ -538,6 +546,7 @@ fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         let mut builder = ureq::AgentBuilder::new()
+            .resolver(gateway::socket_addresses)
             .timeout_connect(std::time::Duration::from_secs(10))
             .timeout_read(std::time::Duration::from_secs(15))
             .max_idle_connections_per_host(16);
@@ -545,9 +554,7 @@ fn agent() -> &'static ureq::Agent {
         // so that document.cookie and HTTP requests share the same jar. We intentionally do NOT
         // call .cookie_store(...) here; we inject the Cookie header and parse Set-Cookie ourselves.
         // Test-driving env knobs (no effect on normal browsing):
-        //  - `WPT_INSECURE_TLS=1`: accept any server certificate. The WebDriver server sets this so
-        //    `.https` WPT tests load over TLS against `wpt serve`'s self-signed cert without needing
-        //    the checkout's CA path (matches the `acceptInsecureCerts` capability it advertises).
+        //  - `WPT_INSECURE_TLS=1`: explicitly opt in to accepting any server certificate.
         //  - `WPT_CA_FILE`: trust a specific extra CA (the WPT `tools/certs/cacert.pem`).
         if let Some(cfg) = wpt_tls_config().or_else(issuers::config) {
             builder = builder.tls_config(std::sync::Arc::new(cfg));
@@ -563,6 +570,7 @@ fn agent_no_redirect() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         let mut builder = ureq::AgentBuilder::new()
+            .resolver(gateway::socket_addresses)
             .timeout_connect(std::time::Duration::from_secs(10))
             .timeout_read(std::time::Duration::from_secs(15))
             .max_idle_connections_per_host(16)
@@ -689,6 +697,7 @@ pub struct Response {
 }
 
 /// Response metadata (everything except the body), for streaming callers.
+#[derive(Clone)]
 pub struct ResponseMeta {
     pub status: u16,
     /// The server's HTTP reason phrase — see [`Response::status_text`].
@@ -702,6 +711,8 @@ pub struct ResponseMeta {
     /// Drives `self.crossOriginIsolated` in page JS. Non-HTTP responses (about:/file:/cache) are
     /// never isolated.
     pub cross_origin_isolated: bool,
+    /// Set only by the native transport after verifying the complete document.
+    pub verified_ipfs: bool,
 }
 
 /// Result of [`fixup_url`]: the normalized URL plus whether we supplied a default `https://` scheme
@@ -709,6 +720,29 @@ pub struct ResponseMeta {
 pub struct Fixup {
     pub url: String,
     pub https_defaulted: bool,
+}
+
+/// Resolve decentralized addresses before ordinary URL fixup. Never retry a
+/// gateway over cleartext or send unresolved names to DNS.
+pub fn navigation_target(input: &str) -> Result<Fixup, RequestFailure> {
+    if native_ipfs::selected(input.trim()) {
+        return Ok(Fixup {
+            url: native_ipfs::target(input.trim())?,
+            https_defaulted: false,
+        });
+    }
+    match gateway::resolve(input.trim()) {
+        Ok(Some(gateway)) => Ok(Fixup {
+            url: gateway.target,
+            https_defaulted: false,
+        }),
+        Ok(None) => Ok(fixup_url(input)),
+        Err(()) => Err(RequestFailure {
+            status: 0,
+            category: "gateway",
+            message: "Invalid decentralized address or missing gateway configuration".into(),
+        }),
+    }
 }
 
 /// Turn user-typed address-bar text into a URL, the way a browser's "URL fixup" does — shared by
@@ -1090,7 +1124,7 @@ pub fn request_ext(
         headers,
         RequestKind::Resource,
         opts,
-        &mut |chunk| {
+        &mut |chunk, _| {
             buf.extend_from_slice(chunk);
         },
     )
@@ -1136,7 +1170,7 @@ pub fn fetch_streaming(url: &str, on_chunk: &mut dyn FnMut(&[u8])) -> Result<Res
         &[],
         RequestKind::Resource,
         RequestOpts::default(),
-        on_chunk,
+        &mut |chunk, _| on_chunk(chunk),
     )
     .map_err(|err| err.message)
 }
@@ -1146,23 +1180,123 @@ pub fn fetch_navigation(
     url: &str,
     on_chunk: &mut dyn FnMut(&[u8]),
 ) -> Result<ResponseMeta, RequestFailure> {
-    // GET-only streaming: no request body or custom headers. Records the network log exactly once.
+    fetch_navigation_until(url, None, on_chunk)
+}
+
+/// Stream a navigation with a deadline shared across attempts and retry delays.
+pub fn fetch_navigation_until(
+    url: &str,
+    deadline: Option<std::time::Instant>,
+    on_chunk: &mut dyn FnMut(&[u8]),
+) -> Result<ResponseMeta, RequestFailure> {
+    fetch_navigation_chunks(url, deadline, &mut |chunk, _| on_chunk(chunk))
+}
+
+/// Live and cached responses carry the final URL and MIME type when known.
+/// Legacy body-only entries and synthetic responses omit the hint.
+pub type NavigationSink<'a> = dyn FnMut(&[u8], Option<(&str, &str)>) + 'a;
+
+pub fn fetch_navigation_chunks(
+    url: &str,
+    deadline: Option<std::time::Instant>,
+    on_chunk: &mut NavigationSink<'_>,
+) -> Result<ResponseMeta, RequestFailure> {
+    navigate_with_body(url, deadline, None, on_chunk)
+}
+
+/// URL-encoded, same-origin form submissions use the usual navigation
+/// response path but never replay a POST on transport errors.
+pub fn navigate_with_body(
+    url: &str,
+    deadline: Option<std::time::Instant>,
+    body: Option<&str>,
+    on_chunk: &mut NavigationSink<'_>,
+) -> Result<ResponseMeta, RequestFailure> {
+    if let Some(body) = body {
+        let target = wurl::Url::parse(url)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .ok_or_else(|| RequestFailure {
+                status: 0,
+                category: "url",
+                message: "invalid form target".into(),
+            })?;
+        return request_streaming_core(
+            "POST",
+            url,
+            Some(body.as_bytes()),
+            &[
+                (
+                    "Content-Type".into(),
+                    "application/x-www-form-urlencoded".into(),
+                ),
+                ("Origin".into(), target.origin()),
+            ],
+            RequestKind::Navigation(deadline),
+            RequestOpts::default(),
+            on_chunk,
+        );
+    }
     request_streaming_core(
         "GET",
         url,
         None,
         &[],
-        RequestKind::Navigation,
+        RequestKind::Navigation(deadline),
         RequestOpts::default(),
         on_chunk,
     )
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum RequestKind {
+type MediaReader = Box<dyn Read + Send + Sync>;
+
+#[derive(Clone, Copy)]
+enum RequestKind<'a> {
+    Media(&'a OnceLock<MediaReader>),
     Resource,
     Bounded(usize),
-    Navigation,
+    Navigation(Option<std::time::Instant>),
+}
+
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+// Subresource retries share the original request deadline. A navigation
+// has its own caller-supplied deadline and a media stream can outlive it.
+fn request_deadline(kind: RequestKind, start: std::time::Instant) -> Option<std::time::Instant> {
+    match kind {
+        RequestKind::Resource | RequestKind::Bounded(_) => Some(start + REQUEST_TIMEOUT),
+        RequestKind::Navigation(end) => end,
+        RequestKind::Media(_) => None,
+    }
+}
+
+// A subresource with an unresolved host should not hold the whole page
+// open for another backoff interval. Keep the retry for user navigations.
+fn retry_transport(kind: RequestKind, error: ureq::ErrorKind, has_body: bool) -> bool {
+    match kind {
+        RequestKind::Navigation(_) => !has_body,
+        _ => !matches!(error, ureq::ErrorKind::Dns),
+    }
+}
+
+/// Open an HTTP media body for incremental reads. The consumer owns the
+/// socket and can stop before EOF. Never cache a partially consumed body.
+pub fn open_media(url: &str) -> Option<Box<dyn Read + Send + Sync>> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return None;
+    }
+    let reader = OnceLock::new();
+    request_streaming_core(
+        "GET",
+        url,
+        None,
+        &[],
+        RequestKind::Media(&reader),
+        RequestOpts::default(),
+        &mut |_, _| {},
+    )
+    .ok()?;
+    reader.into_inner()
 }
 
 /// Read a small HTTP resource, stopping at the first byte over budget.
@@ -1179,7 +1313,7 @@ pub fn fetch_bounded_http(url: &str, limit: usize) -> Option<Vec<u8>> {
         &[],
         RequestKind::Bounded(limit),
         RequestOpts::default(),
-        &mut |chunk| bytes.extend_from_slice(chunk),
+        &mut |chunk, _| bytes.extend_from_slice(chunk),
     )
     .ok()?;
     (bytes.len() <= limit).then_some(bytes)
@@ -1193,7 +1327,7 @@ fn request_streaming_core(
     headers: &[(String, String)],
     kind: RequestKind,
     opts: RequestOpts,
-    on_chunk: &mut dyn FnMut(&[u8]),
+    on_chunk: &mut NavigationSink<'_>,
 ) -> Result<ResponseMeta, RequestFailure> {
     let start = std::time::Instant::now();
     let observer = NetworkObserver::current().0.map(|notify| {
@@ -1204,7 +1338,7 @@ fn request_streaming_core(
             pending: true,
             started: start,
             entry: NetEntry {
-                method: method.to_ascii_uppercase(),
+                method: method.to_owned(),
                 url: url.to_owned(),
                 status: 0,
                 error: None,
@@ -1222,18 +1356,25 @@ fn request_streaming_core(
     // Count the total bytes streamed (sum of chunk lengths) for the network log.
     let mut total: usize = 0;
     let mut preview = Vec::new();
-    let mut result =
-        request_streaming_inner(method, url, body, headers, kind, opts, &mut |chunk| {
+    let mut result = request_streaming_inner(
+        method,
+        url,
+        body,
+        headers,
+        kind,
+        opts,
+        &mut |chunk, hint| {
             total += chunk.len();
             if observer.is_some() {
                 const LIMIT: usize = 16 * 1024;
                 let take = chunk.len().min(LIMIT - preview.len());
                 preview.extend_from_slice(&chunk[..take]);
             }
-            on_chunk(chunk);
-        });
+            on_chunk(chunk, hint);
+        },
+    );
     // Keep the local error page for a denial with no document to render.
-    if kind == RequestKind::Navigation && total == 0 {
+    if matches!(kind, RequestKind::Navigation(_)) && total == 0 {
         if let Ok(meta) = &result {
             if meta.status >= 400 {
                 result = Err(RequestFailure {
@@ -1253,7 +1394,7 @@ fn request_streaming_core(
         Err(err) => (err.status, false, String::new()),
     };
     let entry = NetEntry {
-        method: method.to_ascii_uppercase(),
+        method: method.to_owned(),
         url: url.to_string(),
         status,
         error: result.as_ref().err().map(|err| err.category),
@@ -1337,9 +1478,13 @@ fn request_streaming_inner(
     headers: &[(String, String)],
     kind: RequestKind,
     opts: RequestOpts,
-    on_chunk: &mut dyn FnMut(&[u8]),
+    on_chunk: &mut NavigationSink<'_>,
 ) -> Result<ResponseMeta, RequestFailure> {
     let method_uc = method.to_ascii_uppercase();
+
+    if native_ipfs::selected(url) {
+        return native_ipfs::fetch(&method_uc, url, kind, &mut |chunk| on_chunk(chunk, None));
+    }
 
     // HSTS: force https for any http URL whose host is pinned (documents AND subresources), so a
     // pinned host is never contacted over plaintext. No-op for non-http(s) URLs.
@@ -1351,7 +1496,7 @@ fn request_streaming_inner(
     // scriptable `about:blank` (used by new windows / WebDriver sessions before the first navigation).
     if url == "about:blank" || url == "about:" {
         let html = b"<!DOCTYPE html><html><head></head><body></body></html>";
-        on_chunk(html);
+        on_chunk(html, None);
         return Ok(ResponseMeta {
             status: 200,
             status_text: "OK".to_string(),
@@ -1359,6 +1504,7 @@ fn request_streaming_inner(
             final_url: url.to_string(),
             headers: Vec::new(),
             cross_origin_isolated: false,
+            verified_ipfs: false,
         });
     }
 
@@ -1370,7 +1516,7 @@ fn request_streaming_inner(
             category: "file",
             message,
         })?;
-        on_chunk(&resp.body);
+        on_chunk(&resp.body, None);
         return Ok(ResponseMeta {
             status: resp.status,
             status_text: resp.status_text,
@@ -1378,28 +1524,46 @@ fn request_streaming_inner(
             final_url: resp.final_url,
             headers: resp.headers,
             cross_origin_isolated: false,
+            verified_ipfs: false,
         });
     }
 
-    let cache = if !matches!(kind, RequestKind::Bounded(_))
+    let navigation = matches!(kind, RequestKind::Navigation(_));
+    let mut cookie_header = if opts.credentials {
+        cookies_for_request(url)
+    } else {
+        String::new()
+    };
+    let cache_path = if !matches!(kind, RequestKind::Bounded(_) | RequestKind::Media(_))
         && can_use_body_cache(&method_uc, headers, opts)
     {
         cache_path(url)
     } else {
         None
     };
-    if let Some(p) = &cache {
+    // Never persist credential-dependent responses in the URL-only disk cache.
+    let cache = cache_path
+        .as_ref()
+        .filter(|_| !navigation || cookie_header.is_empty());
+    // Credentialed document entries are memory-only and restricted to
+    // identical navigation cookies. Static resources use anonymous entries.
+    let memory_key = cache_path
+        .as_deref()
+        .filter(|_| url.starts_with("https://") && !url.contains('?'));
+    let anonymous = cookie_header.is_empty();
+    if let Some((meta, bytes)) = memory_key.and_then(|key| {
+        revisit::lookup_for_request(key, url, navigation.then_some(cookie_header.as_str()))
+    }) {
+        on_chunk(&bytes, Some((&meta.final_url, &meta.content_type)));
+        return Ok(meta);
+    }
+    if let Some(p) = cache {
         if let Ok(bytes) = std::fs::read(p) {
             // Cache hit. New-format entries carry the post-redirect final URL and content-type in a
             // small header (see the write path) so a cached navigation reports the SAME address as a
             // live one — e.g. en.wikipedia.org/ → /wiki/Main_Page. Legacy (header-less) entries fall
             // back to deriving both from the requested URL, the old behaviour.
-            let (final_url, content_type, body_off) = match parse_cache_header(&bytes) {
-                Some((u, ct, off)) => (u, ct, off),
-                None => (url.to_string(), content_type_from_url(url), 0),
-            };
-            // Deliver the cached body in one chunk.
-            on_chunk(&bytes[body_off..]);
+            let (final_url, content_type) = deliver_cached_body(url, &bytes, on_chunk);
             return Ok(ResponseMeta {
                 status: 200,
                 status_text: "OK".to_string(),
@@ -1407,33 +1571,69 @@ fn request_streaming_inner(
                 final_url,
                 headers: Vec::new(),
                 cross_origin_isolated: false,
+                verified_ipfs: false,
             });
         }
     }
 
     // Whether this method carries a request body.
-    let has_body = matches!(method_uc.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
-
-    // Inject cookies for this request URL from our shared jar (document.cookie and HTTP share it).
-    // The HTTP Cookie header includes HttpOnly cookies (unlike document.cookie). A non-credentialed
-    // request (`opts.credentials == false`) sends none.
-    let cookie_header = if opts.credentials {
-        cookies_for_request(url)
-    } else {
-        String::new()
-    };
-    let has_cookie_header = !cookie_header.is_empty();
+    let mut method = method;
+    let mut headers = headers;
+    let mut has_body = matches!(method_uc.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
 
     // Retry policy is asymmetric, because retry cost differs hugely by failure type:
     //   * Retry rate limits (429) and server failures (5xx) with backoff. A 403
     //     denies access, so surface it without repeating the same request.
-    //   * A TRANSPORT error that is a stall hits the full read timeout first; retrying it 4×
-    //     would block a single dead sub-resource (image/script) for ~a minute and freeze the
-    //     page load. So transport errors get ONE quick retry (catches a transient reset) and a
-    //     modest timeout, never the multiply-the-timeout loop.
+    //   * Retry a transient transport failure once, only if there is
+    //     still time for a new attempt after backoff.
+    let deadline = request_deadline(kind, std::time::Instant::now());
+    let remaining = || {
+        deadline.map_or(std::time::Duration::MAX, |end| {
+            end.saturating_duration_since(std::time::Instant::now())
+        })
+    };
+    // Navigation is a plain GET. Follow each hop here so the shared jar sees
+    // intermediate Set-Cookie fields and selects cookies for the new URL.
+    let mut conditional =
+        memory_key.and_then(|key| revisit::conditional(key, url, navigation, &cookie_header));
+    let mut destination = conditional
+        .as_ref()
+        .map_or_else(|| url.to_owned(), |(meta, _)| meta.final_url.clone());
+    let mut redirect_expiry = None;
+    let mut moved_homepage = None;
+    if navigation && anonymous && conditional.is_none() {
+        if let Some((next, expires)) = memory_key.and_then(|key| revisit::redirect(key, url)) {
+            // Only canonical aliases may share response bodies or validators.
+            redirect_expiry = revisit::canonical_redirect(url, &next).then_some(expires);
+            if redirect_expiry.is_none() {
+                // Revalidate only the exact destination. A cached alias of
+                // that URL must not silently introduce another redirect.
+                moved_homepage = self::cache_path(&next);
+                conditional = moved_homepage
+                    .as_deref()
+                    .and_then(|path| revisit::conditional(path, &next, false, ""));
+            }
+            destination = next;
+        }
+    }
+    let mut redirects = usize::from(destination != url);
     let mut attempt = 0;
     let resp = loop {
-        let ag = if opts.follow_redirects {
+        let url = destination.as_str();
+        let timeout = remaining().min(REQUEST_TIMEOUT);
+        if timeout.is_zero() {
+            return Err(RequestFailure {
+                status: 0,
+                category: "timeout",
+                message: if navigation {
+                    "navigation deadline exceeded"
+                } else {
+                    "resource deadline exceeded"
+                }
+                .into(),
+            });
+        }
+        let ag = if opts.follow_redirects && !navigation && conditional.is_none() {
             agent()
         } else {
             agent_no_redirect()
@@ -1442,11 +1642,20 @@ fn request_streaming_inner(
         // — an author-supplied `Accept` / `Accept-Language` (e.g. an XHR `setRequestHeader`) must be
         // the only such header on the wire, not be shadowed or duplicated by our default.
         let has = |n: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(n));
-        let mut req = ag
-            .request(&method_uc, url)
-            // Bound the whole request (DNS + connect + read) so one stalled connection can't
-            // hang the engine. Kept modest so a dead sub-resource fails fast.
-            .timeout(std::time::Duration::from_secs(8));
+        let mut req = ag.request(method, url);
+        if let Some((meta, _)) = &conditional {
+            if let Some((_, tag)) = meta.headers.iter().find(|(k, _)| k == "etag") {
+                req = req.set("If-None-Match", tag);
+            } else if let Some((_, date)) = meta.headers.iter().find(|(k, _)| k == "last-modified")
+            {
+                req = req.set("If-Modified-Since", date);
+            }
+        }
+        // Media reads are paced by playback. Keep the agent's connect and
+        // idle-read timeouts, but no deadline for the entire recording.
+        if !matches!(kind, RequestKind::Media(_)) {
+            req = req.timeout(timeout);
+        }
         if !has("User-Agent") {
             req = req.set("User-Agent", browser_identity::user_agent());
         }
@@ -1459,7 +1668,7 @@ fn request_streaming_inner(
         if !has("Accept-Language") {
             req = req.set("Accept-Language", "en-US,en;q=0.9");
         }
-        if has_cookie_header {
+        if !cookie_header.is_empty() {
             req = req.set("Cookie", &cookie_header);
         }
         for (name, value) in headers {
@@ -1477,7 +1686,77 @@ fn request_streaming_inner(
                 _ => 1000,
             })
         };
+        if let (Some((cached, bytes)), Ok(response)) = (&conditional, &result) {
+            if let Some(meta) = revisit::validated(cached.clone(), response) {
+                // Reading to EOF returns this connection to the pool.
+                if let Ok(resp) = result {
+                    let _ = resp.into_reader().read(&mut [0]);
+                }
+                on_chunk(bytes, Some((&meta.final_url, &meta.content_type)));
+                return Ok(meta);
+            }
+            revisit::invalidate(bytes);
+            conditional = None;
+            if (300..400).contains(&response.status()) {
+                // Retry unconditionally so no validator follows a redirect.
+                continue;
+            }
+        }
         match result {
+            Ok(resp) if navigation && matches!(resp.status(), 301 | 302 | 303 | 307 | 308) => {
+                let Some(location) = resp.header("Location") else {
+                    break resp;
+                };
+                let next = wurl::Url::parse(url)
+                    .and_then(|base| wurl::Url::parse_with_base(location, &base))
+                    .ok()
+                    .filter(|u| {
+                        matches!(u.scheme(), "http" | "https")
+                            && u.username().is_empty()
+                            && u.password().is_empty()
+                            && redirects < 20
+                    })
+                    .ok_or_else(|| RequestFailure {
+                        status: resp.status(),
+                        category: "redirect",
+                        message: "invalid or excessive navigation redirect".into(),
+                    })?;
+                if has_body {
+                    if matches!(resp.status(), 301..=303) {
+                        method = "GET";
+                        headers = &[];
+                        has_body = false;
+                    } else if !wurl::Url::parse(url).is_ok_and(|u| u.origin() == next.origin()) {
+                        return Err(RequestFailure {
+                            status: resp.status(),
+                            category: "redirect",
+                            message: "refused cross-origin form body redirect".into(),
+                        });
+                    }
+                }
+                if redirects == 0 {
+                    let target = next.href();
+                    let canonical = revisit::canonical_redirect(url, &target);
+                    if canonical || revisit::homepage_move(url, &target) {
+                        if let (Some(key), Some(expires)) =
+                            (memory_key.filter(|_| anonymous), revisit::expiry(&resp))
+                        {
+                            revisit::remember_redirect(key, url, &target, expires);
+                            redirect_expiry = canonical.then_some(expires);
+                            if !canonical {
+                                moved_homepage = self::cache_path(&target);
+                            }
+                        }
+                    }
+                }
+                for sc in resp.all("set-cookie") {
+                    set_cookie_from_http(url, sc);
+                }
+                destination = hsts_upgrade(&next.href()).into_owned();
+                cookie_header = cookies_for_request(&destination);
+                redirects += 1;
+                attempt = 0;
+            }
             Ok(resp) => break resp,
             // A 4xx/5xx status. The Fetch model (fetch()/XHR) wants the response itself — return it
             // verbatim, no status-based retry. Other callers keep the historical Err mapping (with a
@@ -1486,7 +1765,7 @@ fn request_streaming_inner(
                 // HTML error documents belong to the responding site. Allow
                 // navigation to display them without retrying or treating the
                 // same response as a successful subresource.
-                let error_document = kind == RequestKind::Navigation
+                let error_document = matches!(kind, RequestKind::Navigation(_))
                     && resp.header("Content-Type").is_some_and(|ct| {
                         ct.split(';')
                             .next()
@@ -1497,9 +1776,13 @@ fn request_streaming_inner(
                 if opts.allow_error_status || error_document {
                     break resp;
                 }
-                if (code == 429 || code >= 500) && attempt < 3 {
+                if !(navigation && has_body)
+                    && (code == 429 || code >= 500)
+                    && attempt < 3
+                    && remaining() > backoff(attempt + 1)
+                {
                     attempt += 1;
-                    std::thread::sleep(backoff(attempt));
+                    std::thread::sleep(backoff(attempt).min(remaining()));
                     continue;
                 }
                 return Err(RequestFailure {
@@ -1511,9 +1794,12 @@ fn request_streaming_inner(
             // Transport/connection error (reset, timeout, DNS): a single quick retry only, so a
             // stalled resource can't multiply an 8s timeout into a minute-long page-load freeze.
             Err(e) => {
-                if attempt < 1 {
+                if attempt == 0
+                    && retry_transport(kind, e.kind(), has_body)
+                    && remaining() > backoff(1)
+                {
                     attempt += 1;
-                    std::thread::sleep(backoff(attempt));
+                    std::thread::sleep(backoff(attempt).min(remaining()));
                     continue;
                 }
                 return Err(RequestFailure {
@@ -1604,9 +1890,90 @@ fn request_streaming_inner(
     // Stream the body: read into a fixed buffer and hand each block to `on_chunk` as it arrives,
     // never buffering the whole body here. On a cache MISS we accumulate a copy locally so the
     // disk cache can still be populated after a successful read.
-    let want_cache = status == 200 && cache.is_some();
+    // The body-only cache cannot replay cookies or revalidate responses.
+    let tagged_navigation = navigation
+        && memory_key.is_some()
+        && redirects == 0
+        && final_url == destination
+        && revisit::navigation_tag(&resp);
+    let want_cache = status == 200
+        && cache.is_some()
+        && redirects == 0
+        && resp.header("Set-Cookie").is_none()
+        // A body-only hit would lose the document's script referrer policy.
+        && resp.header("Referrer-Policy").is_none()
+        && !resp.all("Cache-Control").iter().any(|value| {
+            value.split(',').any(|directive| {
+                let key = directive.split('=').next().unwrap_or_default().trim();
+                key.eq_ignore_ascii_case("no-store")
+                    || key.eq_ignore_ascii_case("no-cache")
+                    || (navigation && (key.eq_ignore_ascii_case("private")
+                        || directive.trim().eq_ignore_ascii_case("max-age=0")))
+            })
+        });
+    let (validator_key, validator_url) = match (redirects, moved_homepage.as_deref()) {
+        (1, Some(path)) => (Some(path), destination.as_str()),
+        _ => (memory_key, url),
+    };
+    let mut revalidate = validator_key
+        .filter(|_| {
+            tagged_navigation
+                || !want_cache
+                    && anonymous
+                    && cookie_header.is_empty()
+                    && final_url == destination
+                    && revisit::validator(&resp)
+        })
+        .and_then(|key| {
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            match redirects {
+                0 | 1 if destination == validator_url => Some((key, limit)),
+                1 => Some((key, limit.min(redirect_expiry?))),
+                _ => None,
+            }
+        });
+    let mut memory_expiry = memory_key.and_then(|_| {
+        if want_cache || status != 200 || final_url != destination {
+            return None;
+        }
+        if navigation && redirects == 0 && !anonymous {
+            let expiry = revisit::public_document_expiry(&resp)?;
+            // Do not cache across a login, logout or cookie rotation.
+            return (cookies_for_request(url) == cookie_header).then_some(expiry);
+        }
+        if !anonymous || !cookie_header.is_empty() {
+            return None;
+        }
+        let expiry = revisit::expiry(&resp)?;
+        match redirects {
+            0 => Some(expiry),
+            1 => Some(expiry.min(redirect_expiry?)),
+            _ => None,
+        }
+    });
+    if let RequestKind::Media(reader) = kind {
+        if status == 200 {
+            let _ = reader.set(resp.into_reader());
+        }
+        return Ok(ResponseMeta {
+            status,
+            status_text,
+            content_type,
+            final_url,
+            headers: resp_headers,
+            cross_origin_isolated,
+            verified_ipfs: false,
+        });
+    }
     let mut cache_buf: Vec<u8> = Vec::new();
+    // CORS preflight is decided from the status and headers. Do not wait
+    // for a body that might never end, even on a rejected preflight.
+    let preflight = method == "OPTIONS"
+        && headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("access-control-request-method"));
     let cap = match kind {
+        _ if preflight => 0,
         RequestKind::Bounded(n) => (n as u64).saturating_add(1).min(MAX_BODY_BYTES),
         _ => MAX_BODY_BYTES,
     };
@@ -1636,10 +2003,19 @@ fn request_streaming_inner(
         if n == 0 {
             break;
         }
-        if want_cache {
+        if cache_buf.len() + n > revisit::MAX_BYTES {
+            memory_expiry = None;
+            if tagged_navigation {
+                revalidate = None;
+            }
+        }
+        if want_cache || memory_expiry.is_some() || revalidate.is_some() {
             cache_buf.extend_from_slice(&buf[..n]);
         }
-        on_chunk(&buf[..n]);
+        on_chunk(
+            &buf[..n],
+            (status == 200).then_some((&final_url, &content_type)),
+        );
     }
 
     // Populate the opt-in disk cache on success (GET only). Persist the post-redirect final URL and
@@ -1647,7 +2023,7 @@ fn request_streaming_inner(
     // type) as a live load instead of the requested URL. URLs and content-types never contain a
     // newline, so the line-delimited header is unambiguous.
     if want_cache {
-        if let Some(p) = &cache {
+        if let Some(p) = cache {
             if let Some(parent) = p.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -1664,14 +2040,35 @@ fn request_streaming_inner(
         }
     }
 
-    Ok(ResponseMeta {
+    let meta = ResponseMeta {
         status,
         status_text,
         content_type,
         final_url,
         headers: resp_headers,
         cross_origin_isolated,
-    })
+        verified_ipfs: false,
+    };
+    if let (Some(key), Some(expiry)) = (memory_key, memory_expiry) {
+        revisit::store(
+            key,
+            url,
+            expiry,
+            &meta,
+            cache_buf,
+            (!anonymous).then_some(cookie_header),
+        );
+    } else if let Some((key, expiry)) = revalidate {
+        revisit::remember(
+            key,
+            validator_url,
+            expiry,
+            &meta,
+            cache_buf,
+            tagged_navigation.then_some(cookie_header),
+        );
+    }
+    Ok(meta)
 }
 
 /// Root directory of the on-disk HTTP cache. Like other browsers, this defaults to a per-user OS
@@ -1690,7 +2087,7 @@ fn cache_dir() -> Option<std::path::PathBuf> {
 /// Magic prefix marking a cache entry that carries a metadata header (final URL + content-type)
 /// ahead of the body. The trailing digit is the format version; bump it when the header layout
 /// changes so older builds don't misread a newer entry.
-const CACHE_MAGIC: &[u8] = b"BRWC1\n";
+const CACHE_MAGIC: &[u8] = b"BRWC2\n";
 
 /// Parse the header of a metadata-carrying cache entry: [`CACHE_MAGIC`], then `final_url\n`, then
 /// `content_type\n`, then the raw body. Returns `(final_url, content_type, body_offset)`, or `None`
@@ -1704,6 +2101,32 @@ fn parse_cache_header(bytes: &[u8]) -> Option<(String, String, usize)> {
     let content_type = std::str::from_utf8(&after[..nl2]).ok()?.to_string();
     let body_offset = CACHE_MAGIC.len() + nl1 + 1 + nl2 + 1;
     Some((final_url, content_type, body_offset))
+}
+
+fn deliver_cached_body(
+    url: &str,
+    bytes: &[u8],
+    on_chunk: &mut NavigationSink<'_>,
+) -> (String, String) {
+    if let Some((final_url, content_type, offset)) = parse_cache_header(bytes) {
+        on_chunk(&bytes[offset..], Some((&final_url, &content_type)));
+        (final_url, content_type)
+    } else {
+        on_chunk(bytes, None);
+        (url.to_owned(), content_type_from_url(url))
+    }
+}
+
+/// Read a previously cached subresource without opening a connection.
+pub fn cached_body(url: &str) -> Option<Vec<u8>> {
+    let path = cache_path(url)?;
+    if let Some((_, bytes)) = revisit::lookup(&path, url) {
+        return Some(bytes.to_vec());
+    }
+    let mut bytes = std::fs::read(path).ok()?;
+    let (_, _, offset) = parse_cache_header(&bytes)?;
+    bytes.drain(..offset);
+    Some(bytes)
 }
 
 /// Disk-cache file path for `url` (a stable hash of the URL under [`cache_dir`]), or `None` when the
@@ -1790,7 +2213,7 @@ fn fetch_file(path: &str, original: &str) -> Result<Response, String> {
 // over two `std::sync::mpsc` channels carrying PRIMITIVE tuples only (so the `js` crate never has to
 // depend on `net`):
 //   * `evt_tx`  — events FROM the socket: `(id, kind, payload)`.
-//       kind 0 = open       (payload "")
+//       kind 0 = open       (payload = negotiated subprotocol)
 //       kind 1 = text msg   (payload = the UTF-8 text)
 //       kind 2 = binary msg (payload = base64 of the bytes — a binary message is bridged as base64)
 //       kind 3 = close      (payload = "code:reason")
@@ -1824,6 +2247,17 @@ pub fn ws_run(
     evt_tx: std::sync::mpsc::Sender<(u64, u8, String)>,
     out_rx: std::sync::mpsc::Receiver<(u8, String)>,
 ) {
+    ws_run_with_protocols(url, String::new(), id, evt_tx, out_rx)
+}
+
+/// Like [`ws_run`], offering a comma-separated list of WebSocket subprotocols.
+pub fn ws_run_with_protocols(
+    url: String,
+    protocols: String,
+    id: u64,
+    evt_tx: std::sync::mpsc::Sender<(u64, u8, String)>,
+    out_rx: std::sync::mpsc::Receiver<(u8, String)>,
+) {
     use tungstenite::Message;
 
     // Helper: emit error + close, then we're done.
@@ -1835,7 +2269,7 @@ pub fn ws_run(
     // --- Connect (bounded). We resolve + connect the TCP socket ourselves with a timeout so a dead
     // host can't hang this thread forever, then let tungstenite do the (TLS +) WS handshake. The
     // read timeout bounds the handshake; we switch to non-blocking once it succeeds.
-    let mut socket = match ws_connect(&url) {
+    let (mut socket, protocol) = match ws_connect(&url, &protocols) {
         Ok(s) => s,
         Err(e) => {
             fail(&evt_tx, e);
@@ -1851,7 +2285,7 @@ pub fn ws_run(
     }
 
     // Handshake done: the socket is open.
-    let _ = evt_tx.send((id, 0, String::new()));
+    let _ = evt_tx.send((id, 0, protocol));
 
     loop {
         // (a) Flush any queued outgoing commands.
@@ -1941,8 +2375,14 @@ pub fn ws_run(
 /// the live socket (TLS already negotiated for `wss://`) or an error string.
 fn ws_connect(
     url: &str,
-) -> Result<tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>, String>
-{
+    protocols: &str,
+) -> Result<
+    (
+        tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+        String,
+    ),
+    String,
+> {
     use std::net::{TcpStream, ToSocketAddrs};
 
     let parsed = wurl::Url::parse(url).map_err(|()| "invalid WebSocket URL".to_string())?;
@@ -1976,15 +2416,32 @@ fn ws_connect(
     let _ = stream.set_read_timeout(Some(WS_CONNECT_TIMEOUT));
     let _ = stream.set_write_timeout(Some(WS_CONNECT_TIMEOUT));
 
-    // tungstenite upgrades to TLS itself for `wss://` (rustls + webpki roots).
     use tungstenite::client::IntoClientRequest;
+    use tungstenite::http::header::SEC_WEBSOCKET_PROTOCOL;
     let mut request = url.into_client_request().map_err(|e| e.to_string())?;
     request.headers_mut().insert(
         tungstenite::http::header::USER_AGENT,
         tungstenite::http::HeaderValue::from_static(browser_identity::user_agent()),
     );
-    match tungstenite::client_tls(request, stream) {
-        Ok((socket, _resp)) => Ok(socket),
+    if !protocols.is_empty() {
+        request.headers_mut().insert(
+            SEC_WEBSOCKET_PROTOCOL,
+            tungstenite::http::HeaderValue::from_str(protocols).map_err(|e| e.to_string())?,
+        );
+    }
+    // Use the same test CA configuration as HTTP, with tungstenite defaults otherwise.
+    let connector =
+        wpt_tls_config().map(|c| tungstenite::Connector::Rustls(std::sync::Arc::new(c)));
+    match tungstenite::client_tls_with_config(request, stream, None, connector) {
+        Ok((socket, resp)) => {
+            let protocol = resp
+                .headers()
+                .get(SEC_WEBSOCKET_PROTOCOL)
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            Ok((socket, protocol))
+        }
         Err(e) => Err(format!("WebSocket handshake failed: {e}")),
     }
 }
@@ -2031,7 +2488,7 @@ mod tests {
 
     // The cookie jar is a process-global; serialize the cookie tests (which clear and mutate it)
     // so they don't interfere when the test runner executes them in parallel.
-    static COOKIE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static COOKIE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn has(cookies: &str, pair: &str) -> bool {
         cookies.split("; ").any(|c| c == pair)
@@ -2323,6 +2780,46 @@ mod tests {
     }
 
     #[test]
+    fn subresource_retries_share_the_original_timeout() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        for kind in [RequestKind::Resource, RequestKind::Bounded(64)] {
+            let end = request_deadline(kind, start).unwrap();
+            let after_reset = start + Duration::from_millis(250);
+            assert_eq!(
+                end.saturating_duration_since(after_reset),
+                REQUEST_TIMEOUT - Duration::from_millis(250)
+            );
+            assert_eq!(
+                end.saturating_duration_since(start + REQUEST_TIMEOUT),
+                Duration::ZERO
+            );
+        }
+        let navigation = start + Duration::from_secs(30);
+        assert_eq!(
+            request_deadline(RequestKind::Navigation(Some(navigation)), start),
+            Some(navigation)
+        );
+        assert_eq!(request_deadline(RequestKind::Navigation(None), start), None);
+        let reader = OnceLock::new();
+        assert_eq!(request_deadline(RequestKind::Media(&reader), start), None);
+    }
+
+    #[test]
+    fn unresolved_subresources_skip_transport_backoff() {
+        use ureq::ErrorKind::{ConnectionFailed, Dns};
+        assert!(!retry_transport(RequestKind::Resource, Dns, false));
+        assert!(!retry_transport(RequestKind::Bounded(4096), Dns, false));
+        assert!(retry_transport(
+            RequestKind::Resource,
+            ConnectionFailed,
+            false
+        ));
+        assert!(retry_transport(RequestKind::Navigation(None), Dns, false));
+        assert!(!retry_transport(RequestKind::Navigation(None), Dns, true));
+    }
+
+    #[test]
     fn network_log_distinguishes_dns_and_other_failures() {
         assert_eq!(transport_category(ureq::ErrorKind::Dns, None), "dns");
         assert_eq!(
@@ -2384,6 +2881,37 @@ mod tests {
     }
 
     #[test]
+    fn preflight_finishes_at_headers_without_reading_an_unterminated_body() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n").unwrap();
+            // The server withholds EOF until the client has stopped reading.
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        });
+        let result = request(
+            "OPTIONS",
+            &url,
+            None,
+            &[("Access-Control-Request-Method".into(), "PUT".into())],
+        )
+        .unwrap();
+        assert_eq!(result.status, 200);
+        assert!(result.body.is_empty());
+        server.join().unwrap();
+    }
+
+    #[test]
     fn sends_one_user_agent_and_respects_explicit_headers() {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2412,6 +2940,33 @@ mod tests {
         fetch(&url).unwrap();
         request("GET", &url, None, &[("uSeR-aGeNt".into(), "Test/1".into())]).unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn navigation_selects_cookies_again_after_a_redirect() {
+        use std::io::{BufRead, BufReader, Write};
+        let _guard = COOKIE_TEST_LOCK.lock().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let start = format!("{origin}/from/start");
+        assert!(set_cookie(&start, "original=1; Path=/from"));
+        let server = std::thread::spawn(move || {
+            for (cookie, response) in [
+                ("original=1", "302 Found\r\nLocation: ../to/end\r\nSet-Cookie: redirected=1; HttpOnly; Path=/to"),
+                ("redirected=1", "200 OK"),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let headers = BufReader::new(&stream).lines().map(Result::unwrap)
+                    .take_while(|line| !line.is_empty()).collect::<Vec<_>>();
+                write!(stream, "HTTP/1.1 {response}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                assert!(headers.iter().any(|h| h.eq_ignore_ascii_case(&format!("Cookie: {cookie}"))), "{headers:?}");
+            }
+        });
+        let meta = fetch_navigation(&start, &mut |_| {}).unwrap();
+        assert_eq!(meta.final_url, format!("{origin}/to/end"));
+        assert!(!cookies_for_document(&meta.final_url).contains("redirected="));
+        server.join().unwrap();
+        clear_cookies();
     }
 
     #[test]
@@ -2633,6 +3188,18 @@ mod tests {
         assert_eq!(url, "https://en.wikipedia.org/wiki/Main_Page");
         assert_eq!(ct, "text/html; charset=utf-8");
         assert_eq!(&entry[off..], b"<!doctype html>body");
+
+        let mut delivered = false;
+        deliver_cached_body("https://example.org/", &entry, &mut |body, hint| {
+            assert_eq!(hint, Some((url.as_str(), ct.as_str())));
+            assert_eq!(body, b"<!doctype html>body");
+            delivered = true;
+        });
+        assert!(delivered);
+        deliver_cached_body("https://example.org/", b"legacy", &mut |body, hint| {
+            assert_eq!(body, b"legacy");
+            assert!(hint.is_none());
+        });
 
         // A legacy body-only entry (no magic) → None, so the caller derives both from the requested
         // URL exactly as before. A body that merely starts like the magic but isn't is also legacy.

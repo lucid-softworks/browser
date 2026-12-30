@@ -27,6 +27,9 @@ fn field(ctx: &mut Ctx, obj: &Value, key: &str) -> Js<Option<String>> {
     nullable(ctx, &v)
 }
 fn element(ctx: &mut Ctx, el: &Value) -> Js<NodeId> {
+    if !ctx.has_own_value(el, &Value::str("__node"))? {
+        return Err(ctx.make_error("TypeError", "Illegal invocation"));
+    }
     let raw = ctx.member_get(el, "__node")?;
     wrappers::node_id(ctx, &raw)
         .filter(|id| {
@@ -92,7 +95,7 @@ pub(super) fn qualified(ctx: &mut Ctx, id: NodeId, name: &str) -> Option<String>
         .find(|k| map.get(*k).map_or(k.as_str(), |m| &m.qualified) == name)
         .cloned()
 }
-fn by_ns(ctx: &mut Ctx, id: NodeId, ns: Option<&str>, local: &str) -> Option<String> {
+pub(crate) fn by_ns(ctx: &mut Ctx, id: NodeId, ns: Option<&str>, local: &str) -> Option<String> {
     keys(ctx, id).into_iter().find(|k| {
         let m = meta(ctx, id, k);
         m.ns.as_deref() == ns && m.local == local
@@ -107,15 +110,33 @@ fn free_key(ctx: &mut Ctx, id: NodeId, name: &str) -> String {
     }
     key
 }
+pub(super) fn frame_attribute_changed(ctx: &mut Ctx, el: &Value, id: NodeId) -> Js<()> {
+    let frame = matches!(&host_state(ctx).doc.borrow().get(id).data,
+        dom::NodeData::Element(e) if e.tag == "iframe");
+    if frame && ctx.member_get(el, "isConnected")?.boolean_value(ctx) {
+        call_global_fn(ctx, "__loadFrameEl", std::slice::from_ref(el));
+    }
+    Ok(())
+}
 fn remove(ctx: &mut Ctx, el: &Value, id: NodeId, key: &str) -> Js<()> {
     node::detach(ctx, el, id, key)?;
     let state = host_state(ctx);
     style_query::remove_dom_attribute(&state, id, key.into());
+    svg_interfaces::members::list_changed(ctx, el, key)?;
+    if key.starts_with("on") {
+        events::handlers::attribute(ctx, el, key, None)?;
+    }
+    if key == "type" {
+        environment::input::selection(ctx, el)?;
+    }
     if key == "src" {
         environment::mse::attach(ctx, el, id, "")?;
     }
     if let Some(names) = state.attribute_names.borrow_mut().get_mut(&id) {
         names.remove(key);
+    }
+    if matches!(key, "srcdoc" | "loading") {
+        frame_attribute_changed(ctx, el, id)?;
     }
     Ok(())
 }
@@ -148,7 +169,8 @@ fn method(ctx: &mut Ctx, el: Value, op: &str, args: &[Value]) -> Js {
                     .insert(key.clone(), m);
                 key
             });
-            style_query::set_dom_attribute(&state, id, key, v);
+            style_query::set_dom_attribute(&state, id, key.clone(), v);
+            svg_interfaces::members::list_changed(ctx, &el, &key)?;
             return Ok(Undefined);
         }
         "hasAttributeNS" => {
@@ -241,8 +263,14 @@ pub(super) fn install(ctx: &mut Ctx, proto: &Value, interfaces: &wrappers::Inter
         let f = ctx.new_native_fn(
             op,
             n,
-            Rc::new(move |ctx, el, args| method(ctx, el, op, args)),
+            Rc::new(move |ctx, el, args| {
+                if let Some(native) = receiver_method(ctx, &el, op)? {
+                    return ctx.invoke(native, el, args);
+                }
+                method(ctx, el, op, args)
+            }),
         );
+        ctx.set_realm_value_for_host(&ctx.global_this(), op, f.clone());
         interfaces.builtin(ctx, proto, op, f)?;
     }
     map::install(ctx, proto)

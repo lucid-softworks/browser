@@ -1,5 +1,10 @@
 use crate::*;
 
+pub(crate) fn sheet_applies(sheet: &css::Stylesheet) -> bool {
+    media_applies(sheet.owner_media.as_deref())
+        && sheet.import_media.iter().all(|q| media_applies(Some(q)))
+}
+
 /// Decide whether a rule with the given raw `@media` query applies at the assumed desktop
 /// viewport ([`assumed_viewport_width()`]). `None` (no media) always applies. We parse the
 /// common Tailwind shapes: `screen`/`all` match, `print` does not, and
@@ -37,6 +42,13 @@ pub(crate) fn media_component_matches(component: &str) -> bool {
     // omit whitespace before the next conjunction.
     if lower.contains(")and ") {
         lower = lower.replace(")and ", ") and ");
+    }
+    if lower
+        .split_whitespace()
+        .any(|word| matches!(word, "only" | "not"))
+        && !css::valid_media_query_structure(&lower)
+    {
+        return false;
     }
     // The leading modifier negates the entire conjunction, not just
     // the media type. Comma-separated alternatives are handled above.
@@ -147,6 +159,16 @@ fn media_conjunction_matches(lower: &str) -> bool {
                             return false;
                         }
                     }
+                    "prefers-contrast" => {
+                        let expected = if forced_colors_active() {
+                            "custom"
+                        } else {
+                            "no-preference"
+                        };
+                        if value != expected {
+                            return false;
+                        }
+                    }
                     "prefers-color-scheme" => {
                         let dark = color_scheme_dark();
                         if (value == "dark" && !dark) || (value == "light" && dark) {
@@ -158,7 +180,7 @@ fn media_conjunction_matches(lower: &str) -> bool {
                 }
             } else if inner.trim() == "-ms-high-contrast" {
                 return false;
-            } else if inner.trim() == "forced-colors" {
+            } else if matches!(inner.trim(), "forced-colors" | "prefers-contrast") {
                 if !forced_colors_active() {
                     return false;
                 }
@@ -176,7 +198,7 @@ fn media_conjunction_matches(lower: &str) -> bool {
 }
 
 /// Split off one comparison without treating the equals sign in <= or >= as a second operator.
-fn split_comparison(input: &str) -> Option<(&str, &str, &str)> {
+pub(crate) fn split_comparison(input: &str) -> Option<(&str, &str, &str)> {
     let pos = input.find(['<', '>', '='])?;
     let (left, rest) = input.split_at(pos);
     let len = if rest.starts_with("<=") || rest.starts_with(">=") {

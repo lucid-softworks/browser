@@ -6,16 +6,19 @@ fn query(s: &str) -> String {
     if parts.is_empty() {
         return String::new();
     }
+    if !css::valid_media_query_structure(&compact) {
+        return "not all".into();
+    }
     let mut it = parts.iter().copied().peekable();
     let neg = it.next_if(|s| s.eq_ignore_ascii_case("not")).is_some();
-    it.next_if(|s| s.eq_ignore_ascii_case("only"));
+    let only = it.next_if(|s| s.eq_ignore_ascii_case("only")).is_some();
     let medium = it
         .next_if(|s| !s.starts_with('('))
         .map(str::to_ascii_lowercase);
     let mut out: Vec<_> = it
         .filter(|t| t.starts_with('('))
         .map(|t| {
-            let inner = t.trim_start_matches('(').trim_end_matches(')').trim();
+            let inner = t[1..t.len() - 1].trim();
             match inner.split_once(':') {
                 Some((f, v)) => format!("({}: {})", f.trim().to_ascii_lowercase(), v.trim()),
                 None => format!("({})", inner.to_ascii_lowercase()),
@@ -23,12 +26,20 @@ fn query(s: &str) -> String {
         })
         .collect();
     let kind = medium.as_deref().unwrap_or("all");
-    if neg {
+    if neg && medium.is_none() {
+        return format!("not {}", out.join(" and "));
+    } else if only {
+        out.insert(0, format!("only {kind}"))
+    } else if neg {
         out.insert(0, format!("not {kind}"))
     } else if kind != "all" || out.is_empty() {
         out.insert(0, kind.to_string())
     }
-    out.join(" and ")
+    out.join(if parts.iter().any(|s| s.eq_ignore_ascii_case("or")) {
+        " or "
+    } else {
+        " and "
+    })
 }
 fn list(ctx: &mut Ctx, obj: &Value) -> Js<Vec<String>> {
     let owner = ctx.member_get(obj, "__mediaOwner")?;

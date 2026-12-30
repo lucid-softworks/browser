@@ -6,7 +6,7 @@ use swash::{
 };
 
 pub(super) struct OutlineFont {
-    bytes: Vec<u8>,
+    bytes: std::borrow::Cow<'static, [u8]>,
     key: CacheKey,
     offset: u32,
 }
@@ -21,12 +21,35 @@ pub(super) struct Coordinates {
 
 impl OutlineFont {
     pub(super) fn new(bytes: Vec<u8>) -> Option<Self> {
+        Self::from_data(bytes.into())
+    }
+
+    fn from_data(bytes: std::borrow::Cow<'static, [u8]>) -> Option<Self> {
         let font = FontRef::from_index(&bytes, 0)?;
         Some(Self {
             key: font.key,
             offset: font.offset,
             bytes,
         })
+    }
+
+    /// Borrow the bundled data directly and decode only requested outlines.
+    pub(super) fn cjk(ch: char) -> Option<(&'static Self, u16)> {
+        if !matches!(ch as u32, 0x1100..=0x11ff | 0x2e80..=0x9fff | 0xa960..=0xa97f |
+            0xac00..=0xd7ff | 0xf900..=0xfaff | 0xfe10..=0xfe1f | 0xfe30..=0xfe4f |
+            0xff00..=0xffef | 0x1b000..=0x1b16f | 0x20000..=0x323af)
+        {
+            return None;
+        }
+        static FONT: std::sync::OnceLock<OutlineFont> = std::sync::OnceLock::new();
+        let font = FONT.get_or_init(|| {
+            Self::from_data(std::borrow::Cow::Borrowed(include_bytes!(
+                "../../assets/noto-cjk/NotoSansCJKjp-Regular.otf"
+            )))
+            .expect("bundled Noto Sans CJK")
+        });
+        let id = font.font_ref().charmap().map(ch);
+        (id != 0).then_some((font, id))
     }
 
     pub(super) fn font_ref(&self) -> FontRef<'_> {

@@ -42,19 +42,24 @@ fn get(ctx: &mut Ctx, obj: Value, _: &[Value]) -> Js {
     {
         return Ok(list);
     }
-    let bag = ctx.new_object_with_proto(&Null);
     let empty = ctx.make_array(vec![]);
-    ctx.member_set(&bag, "files", Bool(true))?;
-    ctx.member_set(&bag, "items", empty)?;
-    let list = proxy(ctx, "FileList", bag)?;
+    let list = file_list(ctx, empty)?;
     store(ctx, id, &list);
     Ok(list)
+}
+
+pub(crate) fn file_list(ctx: &mut Ctx, files: Value) -> Js {
+    let bag = ctx.new_object_with_proto(&Null);
+    ctx.member_set(&bag, "files", Bool(true))?;
+    ctx.member_set(&bag, "items", files)?;
+    proxy(ctx, "FileList", bag)
 }
 
 fn set(ctx: &mut Ctx, obj: Value, args: &[Value]) -> Js {
     let id = input(ctx, &obj)?;
     if let Some(list) = args.first().filter(|v| !matches!(v, Null | Undefined)) {
-        let bag = record(ctx, list)?;
+        let target = ctx.proxy_target_value(list).unwrap_or_else(|| list.clone());
+        let bag = record(ctx, "collections.map", &target)?;
         check(ctx, &bag)?;
         if let Some(id) = id {
             store(ctx, id, list);

@@ -14,6 +14,7 @@ type Js<T = Value> = Result<T, Value>;
 struct Event {
     storage: Option<WeakObject>,
     initialized: Cell<bool>,
+    trusted: Cell<bool>,
     bubbles: Cell<bool>,
     cancelable: Cell<bool>,
     composed: bool,
@@ -119,6 +120,13 @@ fn initialize(
     ctx.member_set(&bag, "type", kind)?;
     ctx.member_set(&bag, "target", Null)?;
     ctx.member_set(&bag, "currentTarget", Null)?;
+    if name == "InputEvent" {
+        let ranges = field(ctx, init, "targetRanges")?;
+        if ranges.as_obj().is_some() {
+            let snapshot = ctx.invoke(root(ctx, "events.slice"), ranges, &[])?;
+            ctx.member_set(&bag, "targetRanges", snapshot)?;
+        }
+    }
     interfaces::members(ctx, obj, name, init, &bag)?;
     // Keep a traced edge on the instance even after its creating frame retires.
     let desc = ctx.new_object_with_proto(&Null);
@@ -137,6 +145,38 @@ fn initialize(
     Ok(obj.clone())
 }
 
+/// A toggle source is retargeted relative to the current listener. Outside
+/// dispatch there is no current target, so expose the outermost shadow host.
+fn toggle_source(ctx: &mut Ctx, bag: &Value) -> Js {
+    let source = ctx.member_get(bag, "source")?;
+    if matches!(source, Null) {
+        return Ok(Null);
+    }
+    let id = aria::receiver(ctx, &source)?;
+    let current = ctx.member_get(bag, "currentTarget")?;
+    let raw = field(ctx, &current, "__node")?;
+    let target = wrappers::node_id(ctx, &raw);
+    let mut visible = id;
+    {
+        let state = host_state(ctx);
+        let doc = state.doc.borrow();
+        let ancestors = |node| std::iter::successors(node, |&n| doc.get(n).parent);
+        for root in ancestors(Some(id)).filter(|&n| doc.get(n).is_shadow_root) {
+            if ancestors(target).any(|n| n == root) {
+                break;
+            }
+            if let Some(host) = doc.get(root).parent {
+                visible = host;
+            }
+        }
+    }
+    if visible == id {
+        Ok(source)
+    } else {
+        creation::document::wrap(ctx, visible)
+    }
+}
+
 fn get(ctx: &mut Ctx, obj: Value, key: &str) -> Js {
     let e = state(ctx, &obj)?;
     Ok(match key {
@@ -146,9 +186,37 @@ fn get(ctx: &mut Ctx, obj: Value, key: &str) -> Js {
         "defaultPrevented" => Bool(e.canceled.get()),
         "returnValue" => Bool(!e.canceled.get()),
         "cancelBubble" => Bool(e.stop.get()),
-        "isTrusted" => Bool(false),
+        "isTrusted" => Bool(e.trusted.get()),
         "timeStamp" => Num(e.timestamp),
+        "pageX" | "pageY" | "offsetX" | "offsetY" | "x" | "y" => {
+            let vertical = key.ends_with('Y') || key == "y";
+            let client = ctx.member_get(&obj, if vertical { "clientY" } else { "clientX" })?;
+            let value = ctx.coerce_number(&client)?;
+            if matches!(key, "x" | "y") {
+                return Ok(Num(value));
+            }
+            // During dispatch offset coordinates use the target's padding
+            // edge. Outside dispatch they follow the page coordinates.
+            if key.starts_with("offset") && e.dispatching.get() {
+                let bag = e.storage(ctx)?;
+                let target = ctx.member_get(&bag, "target")?;
+                if field(ctx, &target, "__node")?.as_num_opt().is_some() {
+                    let edge = environment::scroll::padding_edge(ctx, &target, vertical)?;
+                    return Ok(Num(value - edge));
+                }
+            }
+            let scroll = if vertical {
+                f64::from(host_state(ctx).viewport_scroll_y.get())
+            } else {
+                f64::from(host_state(ctx).viewport_scroll_x.get())
+            };
+            Num(value + scroll)
+        }
         "eventPhase" => Num(e.phase.get().into()),
+        "source" => {
+            let bag = e.storage(ctx)?;
+            toggle_source(ctx, &bag)?
+        }
         _ => {
             let bag = e.storage(ctx)?;
             ctx.member_get(&bag, if key == "srcElement" { "target" } else { key })?
@@ -171,9 +239,16 @@ fn action(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
             e.stop.set(true);
             e.immediate.set(true);
         }
-        "composedPath" => {
+        "composedPath" | "getTargetRanges" => {
             let bag = e.storage(ctx)?;
-            let path = ctx.member_get(&bag, "path")?;
+            let path = ctx.member_get(
+                &bag,
+                if op == "composedPath" {
+                    "path"
+                } else {
+                    "targetRanges"
+                },
+            )?;
             if path.as_obj().is_none() {
                 return Ok(ctx.make_array(vec![]));
             }
@@ -199,6 +274,7 @@ fn action(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
             e.bubbles.set(arg(args, 1).boolean_value(ctx));
             e.cancelable.set(arg(args, 2).boolean_value(ctx));
             e.initialized.set(true);
+            e.trusted.set(false);
             e.canceled.set(false);
             e.stop.set(false);
             e.immediate.set(false);
@@ -243,6 +319,9 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Js<()> {
         ctx.op_state().put(Events::default());
     }
     ctx.set_realm_resource_for_host(global, Rc::new(Clock::default()));
+    if !ctx.op_state().has::<handlers::Targets>() {
+        ctx.op_state().put(handlers::Targets::default());
+    }
     let slot = ctx.new_symbol(None);
     ctx.set_realm_value_for_host(global, "events.slot", slot);
     for (key, class, name) in [

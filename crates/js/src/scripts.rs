@@ -1,7 +1,7 @@
 //! Parser script visibility, currentScript, and dynamically inserted scripts.
 use super::*;
 use dom::NodeId;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 struct Pending {
     id: NodeId,
@@ -20,6 +20,9 @@ struct Scripts {
     current: Cell<Position>,
     pending: RefCell<VecDeque<Pending>>,
     started: RefCell<HashSet<NodeId>>,
+    // Queued scripts are prepared by this realm's active document. Track subsequent
+    // adoptions until execution, including moves of an ancestor subtree.
+    queued_documents: RefCell<HashMap<NodeId, NodeId>>,
     written: RefCell<HashSet<NodeId>>,
 }
 
@@ -28,12 +31,17 @@ fn scripts(ctx: &Ctx) -> Rc<Scripts> {
         .expect("installed script state")
 }
 
+pub(crate) fn pending_loads(ctx: &Ctx) -> bool {
+    ctx.realm_resource_for_host::<Scripts>(&ctx.global_this())
+        .is_some_and(|scripts| !scripts.queued_documents.borrow().is_empty())
+}
+
 fn number(id: NodeId) -> Value {
     Value::Num(id.0 as f64)
 }
 fn wrapper(ctx: &mut Ctx, id: Option<NodeId>) -> Result<Value, Value> {
     let Some(id) = id else { return Ok(Value::Null) };
-    let wrap = ctx.member_get(&ctx.global_this(), "__wrapNode")?;
+    let wrap = host_get(ctx, "__wrapNode");
     ctx.invoke(wrap, Value::Undefined, &[number(id)])
 }
 
@@ -118,17 +126,78 @@ pub(super) fn clear(ctx: &Ctx) {
     }
 }
 
-fn run_dynamic(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+// Cross-origin script and iframe requests use the document origin by default. Never
+// derive it from <base>, which may point at a different site.
+pub(super) fn element_referrer(
+    doc: &dom::Document,
+    id: NodeId,
+    page: &str,
+    dest: &str,
+) -> Option<String> {
+    let dom::NodeData::Element(element) = &doc.get(id).data else {
+        return None;
+    };
+    let mut policy = doc
+        .referrer_policy
+        .as_deref()
+        .unwrap_or("strict-origin-when-cross-origin");
+    let mut metas = Vec::new();
+    collect_by_tag(doc, doc.root(), "meta", &mut metas);
+    for meta in metas {
+        if let dom::NodeData::Element(e) = &doc.get(meta).data {
+            if e.attrs
+                .get("name")
+                .is_some_and(|name| name.eq_ignore_ascii_case("referrer"))
+            {
+                if let Some(value) = e.attrs.get("content") {
+                    policy = value;
+                }
+            }
+        }
+    }
+    if let Some(value) = element
+        .attrs
+        .get("referrerpolicy")
+        .filter(|v| !v.trim().is_empty())
+    {
+        policy = value;
+    }
+    crate::iframe::origin_referrer(page, dest, policy)
+}
+
+fn run_dynamic(
+    ctx: &mut Ctx,
+    args: &[Value],
+    request: Option<&(String, String)>,
+) -> Result<Value, Value> {
     let [id, el, url, inline, module] = args else {
         return Ok(Value::Undefined);
     };
     let Some(id) = wrappers::node_id(ctx, id) else {
         return Ok(Value::Undefined);
     };
+    let owner = scripts(ctx).queued_documents.borrow_mut().remove(&id);
+    if owner.is_some_and(|doc| doc != host_state(ctx).doc.borrow().root()) {
+        // A script adopted away from its preparation document neither runs nor
+        // dispatches load/error. Returning before this task runs is allowed.
+        return Ok(Value::Undefined);
+    }
     let external = matches!(url, Value::Str(_));
     let global = ctx.global_this();
-    let source = if external {
-        let fetch = ctx.member_get(&global, "__fetch")?;
+    let source = if let Some((dest, referrer)) = request {
+        let mut headers = String::from(r#"{"Referer":"#);
+        crate::primitives::json_escape_into(referrer, &mut headers);
+        headers.push('}');
+        match (host_state(ctx).request_fetcher)("GET", dest, b"", &headers) {
+            Some(FetchResponse::Http {
+                status: 200..=299,
+                body,
+                ..
+            }) => js_str(ctx, &String::from_utf8_lossy(&body)),
+            _ => Value::Null,
+        }
+    } else if external {
+        let fetch = host_get(ctx, "__fetch");
         ctx.invoke(fetch, Value::Undefined, std::slice::from_ref(url))?
     } else {
         inline.clone()
@@ -191,15 +260,11 @@ fn inserted(ctx: &mut Ctx, ids: Vec<NodeId>) -> Result<(), Value> {
             let dom::NodeData::Element(el) = &doc.get(id).data else {
                 continue;
             };
-            let kind = el.attrs.get("type").map_or("", String::as_str).trim();
-            let module = kind.eq_ignore_ascii_case("module");
-            if !module
-                && !kind.is_empty()
-                && !kind.eq_ignore_ascii_case("text/javascript")
-                && !kind.eq_ignore_ascii_case("application/javascript")
-            {
-                continue;
-            }
+            let module = match el.script_type() {
+                dom::ScriptType::Classic => false,
+                dom::ScriptType::Module => true,
+                _ => continue,
+            };
             (
                 el.attrs.get("src").filter(|v| !v.is_empty()).cloned(),
                 text_content(&doc, id),
@@ -220,6 +285,13 @@ fn inserted(ctx: &mut Ctx, ids: Vec<NodeId>) -> Result<(), Value> {
         } else {
             Value::Null
         };
+        let request = if matches!(url, Value::Str(_)) {
+            let dest = url.to_rust_string_lossy(ctx);
+            element_referrer(&state.doc.borrow(), id, &state.page_url.borrow(), &dest)
+                .map(|origin| (dest, origin))
+        } else {
+            None
+        };
         let asynchronous =
             module || (matches!(url, Value::Str(_)) && !scripts.written.borrow().contains(&id));
         let args = [
@@ -230,14 +302,26 @@ fn inserted(ctx: &mut Ctx, ids: Vec<NodeId>) -> Result<(), Value> {
             Value::Bool(module),
         ];
         if asynchronous {
+            scripts
+                .queued_documents
+                .borrow_mut()
+                .insert(id, state.doc.borrow().root());
             // The scheduled argument list roots the wrapper even if removed before load.
-            let callback = ctx.new_native_fn("loadScript", 0, Rc::new(run_dynamic));
-            let timeout = ctx.member_get(&global, "setTimeout")?;
-            let mut values = vec![callback, Value::Num(0.)];
-            values.extend(args);
-            ctx.invoke(timeout, Value::Undefined, &values)?;
+            let callback = ctx.new_native_fn(
+                "loadScript",
+                0,
+                Rc::new(move |ctx, _, args| {
+                    let result = run_dynamic(ctx, args, request.as_ref());
+                    environment::lifecycle::script_finished(ctx)?;
+                    result
+                }),
+            );
+            if let Err(error) = timers::queue_script(ctx, callback, &args) {
+                scripts.queued_documents.borrow_mut().remove(&id);
+                return Err(error);
+            }
         } else {
-            run_dynamic(ctx, Value::Undefined, &args)?;
+            run_dynamic(ctx, &args, request.as_ref())?;
         }
     }
     Ok(())
@@ -279,7 +363,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Result<(), Value> {
             Ok(obj)
         }),
     );
-    ctx.member_set(&global, "__scriptInsertionPoint", point)?;
+    set_host_value(ctx, "__scriptInsertionPoint", point)?;
     for name in [
         "__scriptMarkInert",
         "__scriptAllowWritten",
@@ -298,6 +382,9 @@ pub(super) fn install(ctx: &mut Ctx) -> Result<(), Value> {
                 let mut ids = Vec::new();
                 {
                     let doc = state.doc.borrow();
+                    if name == "__scriptOnInsert" {
+                        crate::modules::preload_inserted(ctx, &doc, id);
+                    }
                     collect_by_tag(&doc, id, "script", &mut ids);
                     if ids.is_empty() {
                         return Ok(Value::Undefined);
@@ -306,6 +393,15 @@ pub(super) fn install(ctx: &mut Ctx) -> Result<(), Value> {
                         let mut root = id;
                         while let Some(parent) = doc.get(root).parent {
                             root = parent;
+                        }
+                        // Removal alone does not change the node document.
+                        if matches!(doc.get(root).data, dom::NodeData::Document) {
+                            let mut queued = scripts.queued_documents.borrow_mut();
+                            for script in &ids {
+                                if let Some(owner) = queued.get_mut(script) {
+                                    *owner = root;
+                                }
+                            }
                         }
                         if root != doc.root() {
                             return Ok(Value::Undefined);
@@ -337,7 +433,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Result<(), Value> {
                 Ok(Value::Undefined)
             }),
         );
-        ctx.member_set(&global, name, f)?;
+        set_host_value(ctx, name, f)?;
     }
     Ok(())
 }

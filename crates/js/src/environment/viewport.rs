@@ -176,7 +176,7 @@ fn update(ctx: &mut Ctx, mql: Value, query: &str, media: &str) -> Js {
 fn match_media(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     let _host = enter_host(ctx);
     let q = arg(args, 0);
-    let media = ctx.coerce_string(q)?;
+    let media: Rc<str> = css::recover_media_query_list(&ctx.coerce_string(q)?).into();
     let query = if matches!(q, Null | Undefined) {
         Rc::from("")
     } else {
@@ -302,47 +302,70 @@ fn resize(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
 }
 fn scroll(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
     let _host = enter_host(ctx);
-    let x = arg(args, 0);
-    let y = if x.as_obj().is_some() && !x.is_callable() {
-        ctx.member_get(x, "top")?
+    let first = arg(args, 0);
+    let (x, y) = if first.as_obj().is_some() && !first.is_callable() {
+        (
+            ctx.member_get(first, "left")?,
+            ctx.member_get(first, "top")?,
+        )
     } else {
-        arg(args, 1).clone()
+        (first.clone(), arg(args, 1).clone())
     };
-    if op == "scrollTo" && matches!(y, Null | Undefined) {
-        return Ok(Undefined);
-    }
-    if let Ok(mut y) = ctx.coerce_number(&y) {
-        if y.is_nan() {
-            y = 0.;
+    for (horizontal, value) in [(true, x), (false, y)] {
+        if matches!(value, Undefined) {
+            continue;
+        }
+        let mut offset = ctx.coerce_number(&value)?;
+        if !offset.is_finite() {
+            offset = 0.;
         }
         if op == "scrollBy" {
-            y += host_state(ctx).viewport_scroll_y.get() as f64;
+            let state = host_state(ctx);
+            offset += f64::from(if horizontal {
+                state.viewport_scroll_x.get()
+            } else {
+                state.viewport_scroll_y.get()
+            });
         }
-        set_pending_scroll(if y.is_finite() {
-            y.max(0.).round() as f32
+        let target = offset.max(0.).round() as f32;
+        if horizontal {
+            crate::set_pending_scroll_x(target);
         } else {
-            0.
-        });
+            set_pending_scroll(target);
+        }
     }
     Ok(Undefined)
 }
 pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     install_visual_viewport(ctx, g)?;
-    for k in [
-        "scrollX",
-        "pageXOffset",
-        "screenX",
-        "screenY",
-        "screenLeft",
-        "screenTop",
-    ] {
-        ctx.member_set(g, k, Num(0.))?;
+    for k in ["screenX", "screenLeft", "screenY", "screenTop"] {
+        let get = ctx.new_native_fn(
+            k,
+            0,
+            Rc::new(move |ctx, _, _| {
+                let _host = enter_host(ctx);
+                let (x, y) = crate::window_position();
+                Ok(Num(if matches!(k, "screenX" | "screenLeft") {
+                    x
+                } else {
+                    y
+                } as f64))
+            }),
+        );
+        ctx.define_accessor_value(g, k, Some(get), None, false);
     }
-    for k in ["scrollY", "pageYOffset"] {
+    for k in ["scrollX", "pageXOffset", "scrollY", "pageYOffset"] {
         let f = ctx.new_native_fn(
             k,
             0,
-            Rc::new(|ctx, _, _| Ok(Num(host_state(ctx).viewport_scroll_y.get() as f64))),
+            Rc::new(move |ctx, _, _| {
+                let state = host_state(ctx);
+                Ok(Num(f64::from(if matches!(k, "scrollX" | "pageXOffset") {
+                    state.viewport_scroll_x.get()
+                } else {
+                    state.viewport_scroll_y.get()
+                })))
+            }),
         );
         ctx.define_accessor_value(g, k, Some(f), None, false);
     }
@@ -373,7 +396,7 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     let f = ctx.new_native_fn("matchMedia", 1, Rc::new(match_media));
     ctx.member_set(g, "matchMedia", f)?;
     let f = ctx.new_native_fn("__mediaChanged", 0, Rc::new(changed));
-    hidden(ctx, g, "__mediaChanged", f)?;
+    set_host_value(ctx, "__mediaChanged", f)?;
     let f = ctx.new_native_fn("__viewportChanged", 3, Rc::new(resize));
-    hidden(ctx, g, "__viewportChanged", f)
+    set_host_value(ctx, "__viewportChanged", f)
 }

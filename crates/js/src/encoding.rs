@@ -1,5 +1,6 @@
-//! UTF-8 text codecs and BufferSource access shared with Web Crypto.
+//! Text codecs and BufferSource access shared with Web Crypto.
 use super::*;
+use encoding_rs::{Decoder, Encoding, UTF_8};
 use lumen::embed::WeakObject;
 use Value::{Bool, Null, Num, Undefined};
 type Js<T = Value> = Result<T, Value>;
@@ -58,12 +59,29 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                 if !ctx.is_constructing() {
                     return Err(ctx.make_error("TypeError", "Constructor requires new"));
                 }
+                // Convert the label before reading the options dictionary. The
+                // constructor checks it after all Web IDL conversions.
+                let label = match args.first() {
+                    None | Some(Undefined) => None,
+                    Some(v) if decoder => Some(ctx.coerce_string(v)?),
+                    _ => None,
+                };
+                let fatal = decoder && option(ctx, args, "fatal")?;
+                let ignore_bom = decoder && option(ctx, args, "ignoreBOM")?;
+                // The WHATWG lookup folds ASCII case and trims only the five
+                // ASCII whitespace characters. Do not use Unicode trim here.
+                let encoding = match label {
+                    None => UTF_8,
+                    Some(label) => Encoding::for_label_no_replacement(label.as_bytes())
+                        .ok_or_else(|| ctx.make_error("RangeError", "Invalid encoding label"))?,
+                };
                 let obj = ctx.new_object_with_proto(&intrinsic(ctx, name));
                 let codec = Codec {
                     owner: WeakObject::new(&obj).unwrap(),
                     decoder,
-                    fatal: decoder && option(ctx, args, "fatal")?,
-                    ignore_bom: decoder && option(ctx, args, "ignoreBOM")?,
+                    encoding,
+                    fatal,
+                    ignore_bom,
                     stream: RefCell::default(),
                 };
                 let codecs = registry(ctx);
@@ -90,7 +108,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                     Ok(match key {
                         "fatal" => Bool(c.fatal),
                         "ignoreBOM" => Bool(c.ignore_bom),
-                        _ => Value::str("utf-8"),
+                        _ => Value::str(c.encoding.name().to_ascii_lowercase()),
                     })
                 }),
             );
@@ -125,14 +143,10 @@ struct Codecs(RefCell<HashMap<usize, Rc<Codec>>>);
 struct Codec {
     owner: WeakObject,
     decoder: bool,
+    encoding: &'static Encoding,
     fatal: bool,
     ignore_bom: bool,
-    stream: RefCell<Stream>,
-}
-#[derive(Default)]
-struct Stream {
-    pending: Vec<u8>,
-    started: bool,
+    stream: RefCell<Option<Decoder>>,
 }
 fn registry(ctx: &Ctx) -> Rc<Codecs> {
     ctx.realm_resource_for_host(&ctx.global_this()).unwrap()
@@ -183,49 +197,31 @@ fn encode(ctx: &mut Ctx, args: &[Value], into: bool) -> Js {
 
 fn decode(ctx: &mut Ctx, c: &Codec, args: &[Value]) -> Js {
     let streaming = option(ctx, args, "stream")?;
-    let mut data = match args.first() {
+    let data = match args.first() {
         None | Some(Undefined | Null) => Vec::new(),
         Some(v) => bytes(ctx, v)?,
     };
     // Take state only after all JS conversions. A fatal error resets the stream.
-    let mut stream = c.stream.take();
-    if !stream.pending.is_empty() {
-        let mut joined = std::mem::take(&mut stream.pending);
-        joined.extend(data);
-        data = joined;
-    }
-    let mut rest = &data[..];
-    let mut out = String::new();
-    loop {
-        match std::str::from_utf8(rest) {
-            Ok(text) => {
-                out.push_str(text);
-                break;
-            }
-            Err(e) => {
-                let (valid, invalid) = rest.split_at(e.valid_up_to());
-                out.push_str(std::str::from_utf8(valid).unwrap());
-                if streaming && e.error_len().is_none() {
-                    stream.pending.extend_from_slice(invalid);
-                    break;
-                }
-                if c.fatal {
-                    return Err(ctx.make_error("TypeError", "The encoded data was not valid."));
-                }
-                out.push(char::REPLACEMENT_CHARACTER);
-                rest = &invalid[e.error_len().unwrap_or(invalid.len())..];
-            }
+    let mut stream = c.stream.take().unwrap_or_else(|| {
+        if c.ignore_bom {
+            c.encoding.new_decoder_without_bom_handling()
+        } else {
+            c.encoding.new_decoder_with_bom_removal()
         }
+    });
+    let capacity = stream
+        .max_utf8_buffer_length(data.len())
+        .ok_or_else(|| ctx.make_error("RangeError", "Decoded string too large"))?;
+    let mut out = String::new();
+    out.try_reserve(capacity)
+        .map_err(|_| ctx.make_error("RangeError", "Decoded string too large"))?;
+    let (_, read, malformed) = stream.decode_to_string(&data, &mut out, !streaming);
+    debug_assert_eq!(read, data.len());
+    if c.fatal && malformed {
+        return Err(ctx.make_error("TypeError", "The encoded data was not valid."));
     }
-    let strip = !c.ignore_bom && !stream.started;
     if streaming {
-        stream.started |= !out.is_empty();
-        c.stream.replace(stream);
+        c.stream.replace(Some(stream));
     }
-    let text = if strip {
-        out.strip_prefix('\u{feff}').unwrap_or(&out)
-    } else {
-        &out
-    };
-    Ok(primitives::js_str(ctx, text))
+    Ok(primitives::js_str(ctx, &out))
 }

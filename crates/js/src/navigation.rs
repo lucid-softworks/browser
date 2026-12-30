@@ -17,6 +17,9 @@ pub(super) fn related(
     elements: bool,
 ) -> Option<dom::NodeId> {
     let node = doc.get(id);
+    if node.is_shadow_root && !matches!(relation, Child(_)) {
+        return None;
+    }
     let accept =
         |n: &dom::NodeId| !elements || matches!(doc.get(*n).data, dom::NodeData::Element(_));
     let (slice, reverse) = match relation {
@@ -32,7 +35,10 @@ pub(super) fn related(
             }
         }
     };
-    let mut iter = slice.iter().copied();
+    let mut iter = slice
+        .iter()
+        .copied()
+        .filter(|n| !doc.get(*n).is_shadow_root);
     if reverse {
         iter.rfind(accept)
     } else {
@@ -81,12 +87,11 @@ fn install_relation(
             {
                 return Ok(obj);
             }
-            let global = ctx.global_this();
-            let wrap = ctx.member_get(&global, "__wrapNode")?;
+            let wrap = host_get(ctx, "__wrapNode");
             ctx.invoke(wrap, Value::Undefined, &[Value::Num(target.0 as f64)])
         }),
     );
-    ctx.define_accessor_value(obj, name, Some(get), None, true);
+    ctx.define_accessor_value(obj, name, Some(get), None, false);
 }
 
 pub(super) fn install_element_children(ctx: &Ctx, obj: &Value, id: dom::NodeId) {
@@ -102,10 +107,11 @@ pub(super) fn install_element_children(ctx: &Ctx, obj: &Value, id: dom::NodeId) 
                 .get(id)
                 .children
                 .iter()
+                .filter(|n| !doc.get(**n).is_shadow_root)
                 .filter(|n| matches!(doc.get(**n).data, dom::NodeData::Element(_)))
                 .count();
             Ok(Value::Num(count as f64))
         }),
     );
-    ctx.define_accessor_value(obj, "childElementCount", Some(count), None, true);
+    ctx.define_accessor_value(obj, "childElementCount", Some(count), None, false);
 }

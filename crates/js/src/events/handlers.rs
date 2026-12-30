@@ -1,41 +1,93 @@
 //! Shared event handler accessors and bound methods for non-node targets.
 use super::*;
-const HANDLERS: &[&str] = &[
-    "oninput",
-    "onchange",
+pub(crate) const HANDLERS: &[&str] = &[
+    "onabort",
+    "onanimationend",
+    "onanimationiteration",
+    "onanimationstart",
+    "onauxclick",
     "onbeforeinput",
+    "onbeforematch",
+    "onbeforetoggle",
+    "onblur",
+    "oncancel",
+    "oncanplay",
+    "oncanplaythrough",
+    "onchange",
+    "onclick",
+    "onclose",
+    "oncommand",
+    "oncontextlost",
+    "oncontextmenu",
+    "oncontextrestored",
+    "oncopy",
+    "oncuechange",
+    "oncut",
+    "ondblclick",
+    "ondrag",
+    "ondragend",
+    "ondragenter",
+    "ondragleave",
+    "ondragover",
+    "ondragstart",
+    "ondrop",
+    "ondurationchange",
+    "onemptied",
+    "onended",
+    "onerror",
+    "onfocus",
+    "onfocusin",
+    "onfocusout",
+    "onformdata",
+    "oninput",
+    "oninvalid",
     "onkeydown",
     "onkeypress",
     "onkeyup",
-    "onclick",
-    "ondblclick",
+    "onload",
+    "onloadeddata",
+    "onloadedmetadata",
+    "onloadstart",
     "onmousedown",
-    "onmouseup",
-    "onmousemove",
-    "onmouseover",
-    "onmouseout",
     "onmouseenter",
     "onmouseleave",
-    "oncontextmenu",
+    "onmousemove",
+    "onmouseout",
+    "onmouseover",
+    "onmouseup",
+    "onpaste",
+    "onpause",
+    "onplay",
+    "onplaying",
     "onpointerdown",
-    "onpointerup",
     "onpointermove",
-    "onpointerover",
     "onpointerout",
-    "onwheel",
-    "onfocus",
-    "onblur",
-    "onfocusin",
-    "onfocusout",
+    "onpointerover",
+    "onpointerup",
+    "onprogress",
+    "onratechange",
+    "onreset",
+    "onresize",
+    "onscroll",
+    "onscrollend",
+    "onsecuritypolicyviolation",
+    "onseeked",
+    "onseeking",
+    "onselect",
+    "onslotchange",
+    "onstalled",
     "onsubmit",
-    "onanimationstart",
-    "onanimationend",
-    "onanimationiteration",
+    "onsuspend",
+    "ontimeupdate",
+    "ontoggle",
     "ontransitionend",
-    "onwebkitanimationstart",
+    "onvolumechange",
+    "onwaiting",
     "onwebkitanimationend",
     "onwebkitanimationiteration",
+    "onwebkitanimationstart",
     "onwebkittransitionend",
+    "onwheel",
 ];
 pub(crate) const WINDOW: &[&str] = &[
     "onafterprint",
@@ -48,7 +100,9 @@ pub(crate) const WINDOW: &[&str] = &[
     "onoffline",
     "ononline",
     "onpagehide",
+    "onpagereveal",
     "onpageshow",
+    "onpageswap",
     "onpopstate",
     "onrejectionhandled",
     "onstorage",
@@ -61,6 +115,75 @@ pub(crate) const WINDOW: &[&str] = &[
     "onresize",
     "onscroll",
 ];
+
+/// These attributes are aliases of the owning Window's handlers, even on
+/// another body element in the same document. Resolve the view on each access
+/// so adoption does not keep sending handlers to the previous document.
+pub(crate) fn install_body(ctx: &mut Ctx) -> Js<()> {
+    for kind in ["HTMLBodyElement", "HTMLFrameSetElement"] {
+        let ctor = ctx.member_get(&ctx.global_this(), kind)?;
+        let proto = ctx.member_get(&ctor, "prototype")?;
+        for &key in WINDOW {
+            let get = ctx.new_native_fn(
+                &format!("get {key}"),
+                0,
+                Rc::new(move |ctx, el, _| {
+                    let doc = ctx.member_get(&el, "ownerDocument")?;
+                    let view = ctx.member_get(&doc, "defaultView")?;
+                    if view.as_obj().is_none() {
+                        return Ok(Null);
+                    }
+                    ctx.member_get(&view, key)
+                }),
+            );
+            let set = ctx.new_native_fn(
+                &format!("set {key}"),
+                1,
+                Rc::new(move |ctx, el, args| {
+                    let doc = ctx.member_get(&el, "ownerDocument")?;
+                    let view = ctx.member_get(&doc, "defaultView")?;
+                    if view.as_obj().is_some() {
+                        let f = arg(args, 0);
+                        ctx.member_set(&view, key, if f.is_callable() { f.clone() } else { Null })?;
+                    }
+                    Ok(Undefined)
+                }),
+            );
+            ctx.define_accessor_value(&proto, key, Some(get), Some(set), true);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn reflected(ctx: &mut Ctx, target: &Value, name: &str) -> Js<bool> {
+    if !WINDOW.contains(&name) {
+        return Ok(false);
+    }
+    let raw = ctx.member_get(target, "__node")?;
+    let Some(id) = wrappers::node_id(ctx, &raw) else {
+        return Ok(false);
+    };
+    Ok(
+        matches!(&host_state(ctx).doc.borrow().get(id).data,dom::NodeData::Element(e) if matches!(e.tag.as_str(),"body"|"frameset")),
+    )
+}
+
+/// Attribute mutations replace the corresponding handler slot. Only compile
+/// source supplied by the page, through the target's native IDL setter.
+pub(crate) fn attribute(ctx: &mut Ctx, el: &Value, name: &str, code: Option<&str>) -> Js<()> {
+    if !HANDLERS.contains(&name) && !reflected(ctx, el, name)? {
+        return Ok(());
+    }
+    let handler = if let Some(source) = code {
+        let ctor = ctx.member_get(&ctx.global_this(), "Function")?;
+        ctx.construct_value(ctor, &[Value::str("event"), Value::str(source)])
+            .unwrap_or(Null)
+    } else {
+        Null
+    };
+    ctx.member_set(el, name, handler)?;
+    Ok(())
+}
 
 const METHODS: &[&str] = &["addEventListener", "removeEventListener", "dispatchEvent"];
 
@@ -78,8 +201,20 @@ fn properties(ctx: &mut Ctx, target: &Value) -> Js<()> {
     Ok(())
 }
 
-pub(crate) fn install_node(ctx: &mut Ctx, node: &Value) -> Js<()> {
-    properties(ctx, node)?;
+// GlobalEventHandlers is mixed into these interfaces, never Node or
+// Element. Wait for the SVG and MathML prototypes to be available.
+pub(crate) fn install_global_properties(ctx: &mut Ctx) -> Js<()> {
+    let global = ctx.global_this();
+    properties(ctx, &global)?;
+    for name in ["Document", "HTMLElement", "SVGElement", "MathMLElement"] {
+        let ctor = ctx.member_get(&global, name)?;
+        let proto = ctx.member_get(&ctor, "prototype")?;
+        properties(ctx, &proto)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn install_event_target(ctx: &mut Ctx) -> Js<()> {
     let ctor = ctx.member_get(&ctx.global_this(), "EventTarget")?;
     let proto = ctx.member_get(&ctor, "prototype")?;
     // EventTarget becomes available after the initial Window setup.
@@ -95,14 +230,68 @@ pub(crate) fn install_node(ctx: &mut Ctx, node: &Value) -> Js<()> {
     Ok(())
 }
 
+/// Internal slot access: the page global (window) keeps its slots in host storage so page
+/// scripts cannot read or overwrite them; other objects use hidden properties.
+pub(crate) fn slot_get(ctx: &mut Ctx, obj: &Value, key: &str) -> Js<Value> {
+    if key.starts_with("__") && ctx.values_strict_equal(obj, &ctx.global_this()) {
+        return Ok(host_get(ctx, key));
+    }
+    ctx.member_get(obj, key)
+}
+
+pub(crate) fn slot_set(ctx: &mut Ctx, obj: &Value, key: &str, value: Value) -> Js<()> {
+    if key.starts_with("__") && ctx.values_strict_equal(obj, &ctx.global_this()) {
+        return set_host_value(ctx, key, value);
+    }
+    wrappers::hidden(ctx, obj, key, value)
+}
+
 /// Allocate private listener storage without shadowing inherited EventTarget methods.
 pub(crate) fn init_listeners(ctx: &mut Ctx, obj: &Value) -> Js<()> {
     let owner = ctx.new_object_with_proto(&Null);
-    wrappers::hidden(ctx, obj, "__listeners", owner)
+    slot_set(ctx, obj, "__listeners", owner.clone())?;
+    register_target(ctx, obj, owner)
+}
+
+// Share receiver identity between same-origin realms, like the Event registry.
+// The wrapper itself traces the owner. Neither is kept alive by this table.
+#[derive(Default)]
+pub(super) struct Targets(HashMap<usize, (WeakObject, WeakObject)>);
+
+pub(crate) fn register_target(ctx: &mut Ctx, obj: &Value, owner: Value) -> Js<()> {
+    let (Some(key), Some(target), Some(registry)) = (
+        ctx.object_addr(obj),
+        WeakObject::new(obj),
+        WeakObject::new(&owner),
+    ) else {
+        return Err(ctx.make_error("TypeError", "Invalid event target"));
+    };
+    let targets = &mut ctx
+        .op_state()
+        .get_mut::<Targets>()
+        .expect("event targets")
+        .0;
+    if targets.len() >= targets.capacity() {
+        targets.retain(|_, (target, _)| target.upgrade().is_some());
+    }
+    targets.insert(key, (target, registry));
+    Ok(())
+}
+
+pub(super) fn listener_owner(ctx: &mut Ctx, obj: &Value) -> Js {
+    // Reading the slot materializes deferred collection entries. A forwarding
+    // proxy can see the same slot, but only the registered wrapper is a target.
+    let owner = slot_get(ctx, obj, "__listeners")?;
+    ctx.object_addr(obj)
+        .and_then(|key| ctx.op_state().get::<Targets>()?.0.get(&key))
+        .filter(|(target, _)| target.upgrade().is_some())
+        .and_then(|(_, registry)| registry.upgrade())
+        .filter(|registered| ctx.values_strict_equal(&owner, registered))
+        .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))
 }
 
 pub(crate) fn target(ctx: &mut Ctx, obj: &Value) -> Js<()> {
-    if obj.as_obj().is_none() || flag(ctx, obj, "__listeners")? {
+    if obj.as_obj().is_none() || !matches!(slot_get(ctx, obj, "__listeners")?, Undefined) {
         return Ok(());
     }
     init_listeners(ctx, obj)?;
@@ -111,13 +300,17 @@ pub(crate) fn target(ctx: &mut Ctx, obj: &Value) -> Js<()> {
     {
         return Ok(());
     }
-    properties(ctx, obj)?;
     for &op in METHODS {
         let f = ctx.member_get(&root(ctx, "events.methods"), op)?;
         let bound = ctx.invoke(root(ctx, "events.bind"), f, std::slice::from_ref(obj))?;
         wrappers::hidden(ctx, obj, op, bound)?;
     }
     Ok(())
+}
+
+fn handler_state(ctx: &mut Ctx, obj: &Value) -> Js {
+    listener_owner(ctx, obj)?;
+    reflection::wrapper_state(ctx, obj)
 }
 
 pub(super) fn install(ctx: &mut Ctx, methods: Value) -> Js<()> {
@@ -129,7 +322,7 @@ pub(super) fn install(ctx: &mut Ctx, methods: Value) -> Js<()> {
             &format!("get {key}"),
             0,
             Rc::new(move |ctx, obj, _| {
-                let handlers = ctx.member_get(&obj, "__eventHandlers")?;
+                let handlers = handler_state(ctx, &obj)?;
                 let value = field(ctx, &handlers, key)?;
                 Ok(if value.is_callable() { value } else { Null })
             }),
@@ -138,13 +331,7 @@ pub(super) fn install(ctx: &mut Ctx, methods: Value) -> Js<()> {
             &format!("set {key}"),
             1,
             Rc::new(move |ctx, obj, args| {
-                let handlers = if ctx.has_own_value(&obj, &Value::str("__eventHandlers"))? {
-                    ctx.member_get(&obj, "__eventHandlers")?
-                } else {
-                    let handlers = ctx.new_object_with_proto(&Null);
-                    wrappers::hidden(ctx, &obj, "__eventHandlers", handlers.clone())?;
-                    handlers
-                };
+                let handlers = handler_state(ctx, &obj)?;
                 let value = arg(args, 0);
                 ctx.member_set(
                     &handlers,
@@ -169,7 +356,7 @@ pub(super) fn install(ctx: &mut Ctx, methods: Value) -> Js<()> {
             wrappers::hidden(ctx, &g, key, Null)?;
         }
     }
-    wrappers::hidden(ctx, &g, "__windowReflectedBodyHandlers", reflected)?;
+    set_host_value(ctx, "__windowReflectedBodyHandlers", reflected)?;
     let target_ctor = environment::constructor(ctx, "EventTarget", 0, |ctx, obj, _| {
         target(ctx, obj)?;
         Ok(Undefined)

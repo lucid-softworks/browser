@@ -223,6 +223,7 @@ pub(super) fn bare(ctx: &mut Ctx, mime: &str) -> Js {
         hidden(ctx, &doc, key, v)?;
     }
     call(ctx, "__cacheNode", &[raw, doc.clone()])?;
+    collections::queries::install_document_lists(ctx, &doc, id)?;
     navigation::install(ctx, &doc, id);
     accessors(ctx, &doc);
     for (k, v) in [
@@ -245,7 +246,6 @@ pub(super) fn bare(ctx: &mut Ctx, mime: &str) -> Js {
     );
     ctx.define_accessor_value(&doc, "title", Some(get), Some(set), true);
     implementation(ctx, &doc)?;
-    collections::queries::install_methods(ctx, &doc, 9)?;
     methods(
         ctx,
         &doc,
@@ -375,7 +375,31 @@ fn range(ctx: &mut Ctx, doc: Value, _: &[Value]) -> Js {
 }
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let api = wrappers::Interfaces::new(ctx)?;
+    let ctor = ctx.new_native_fn(
+        "Document",
+        0,
+        Rc::new(|ctx, _, _| {
+            if !ctx.is_constructing() {
+                return Err(ctx.make_error("TypeError", "Expected new Document()"));
+            }
+            bare(ctx, "application/xml")
+        }),
+    );
+    let prototype_obj = Value::Obj(ctx.new_object());
+    ctx.set_constructor_prototype(&ctor, &prototype_obj);
+    hidden(ctx, &ctx.global_this(), "Document", ctor)?;
     api.install(ctx, "Document", Some("Node"), false)?;
+    let proto = prototype(ctx, "Document")?;
+    collections::queries::install_methods(ctx, &proto, 9)?;
+    let all = ctx.new_native_fn(
+        "get all",
+        0,
+        Rc::new(|ctx, doc, _| {
+            let id = root_id(ctx, &doc)?;
+            collections::all::get(ctx, &doc, id)
+        }),
+    );
+    ctx.define_accessor_value(&proto, "all", Some(all), None, true);
     for name in ["HTMLDocument", "XMLDocument"] {
         api.install(ctx, name, Some("Document"), false)?;
     }
@@ -390,7 +414,18 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     hidden(ctx, &doc, "nodeName", Value::str("#document"))?;
     let f = ctx.new_native_fn("getElementsByName", 1, Rc::new(by_name));
     hidden(ctx, &doc, "getElementsByName", f)?;
-    let proto = prototype(ctx, "Document")?;
+    // Query methods are already on Document.prototype. Only move descriptors
+    // installed directly on the document before its interface existed.
+    for key in ["open", "close", "write", "writeln", "cookie"] {
+        let args = [doc.clone(), Value::str(key)];
+        let desc = collections::reflect(ctx, "getOwnPropertyDescriptor", &args)?;
+        collections::reflect(
+            ctx,
+            "defineProperty",
+            &[proto.clone(), Value::str(key), desc],
+        )?;
+        collections::reflect(ctx, "deleteProperty", &args)?;
+    }
     let f = ctx.new_native_fn("createRange", 0, Rc::new(range));
     hidden(ctx, &proto, "createRange", f)?;
     for (op, n) in [

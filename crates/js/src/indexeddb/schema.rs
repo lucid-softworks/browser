@@ -112,17 +112,18 @@ impl Db<'_> {
             self.set(&state, "upgrade", tx.clone())?;
             self.fields(req, &[("transaction", tx.clone()), ("result", db.clone())])?;
             self.set(&event, "newVersion", Num(version))?;
+            let ts = self.slot(&tx)?;
+            self.set(&ts, "openRequest", req.clone())?;
+            self.set(&ts, "dispatching", Bool(true))?;
             self.fire(req, "upgradeneeded", &event)?;
-            self.drain(&tx)?;
-            self.set(&state, "upgrade", Null)?;
-            self.set(req, "transaction", Null)?;
+            self.set(&ts, "dispatching", Bool(false))?;
+            return self.schedule(&tx, "drain");
         }
         self.finish(req, Ok(db), &Value::Obj(self.0.new_object()))
     }
     fn transaction(&mut self, db: &Value, names: Vec<Value>, mode: &str) -> Js {
         let state = self.object();
-        let queue = self.0.make_array(vec![]);
-        self.fields(&state, &[("queue", queue), ("handles", self.object())])?;
+        self.set(&state, "handles", self.object())?;
         let tx = self.target("IDBTransaction", &state, &["complete", "abort", "error"])?;
         self.fields(
             &tx,
@@ -134,6 +135,8 @@ impl Db<'_> {
         )?;
         self.refresh(&tx, "objectStoreNames", names)?;
         if mode != "versionchange" {
+            let created = checkpoint(self.0);
+            self.set(&state, "created", Num(created))?;
             self.schedule(&tx, "drain")?;
         }
         Ok(tx)

@@ -622,6 +622,9 @@ impl Url {
 
     pub fn origin(&self) -> String {
         match self.scheme.as_str() {
+            "ipfs" if !self.host_null_or_empty() && self.port.is_none() => {
+                format!("ipfs://{}", self.hostname())
+            }
             "ftp" | "http" | "https" | "ws" | "wss" => {
                 // tuple origin: scheme://host[:port]
                 let mut s = String::new();
@@ -667,7 +670,11 @@ impl Url {
 
     pub fn set(&mut self, prop: &str, value: &str) {
         match prop {
-            "protocol" => self.set_scheme(value),
+            "protocol" => {
+                if let Some(url) = self.with_protocol(value) {
+                    *self = url;
+                }
+            }
             "username" => {
                 if !self.cannot_have_credentials() {
                     self.username = percent_encode_str(value, in_userinfo_set);
@@ -727,21 +734,7 @@ impl Url {
                     .map(|u| *self = u);
                 }
             }
-            "search" => {
-                if value.is_empty() {
-                    self.query = None;
-                } else {
-                    let v = value.strip_prefix('?').unwrap_or(value);
-                    self.query = Some(String::new());
-                    let _ = basic_parse(
-                        v,
-                        None,
-                        Some((self.clone_into_override(), State::Query)),
-                        None,
-                    )
-                    .map(|u| *self = u);
-                }
-            }
+            "search" => self.set_search(value, None),
             "hash" => {
                 if value.is_empty() {
                     self.fragment = None;
@@ -768,16 +761,34 @@ impl Url {
         }
     }
 
+    /// Hyperlinks pass the document encoding. URL objects use the UTF-8 default.
+    pub fn set_search(&mut self, value: &str, encoding: Option<&str>) {
+        if value.is_empty() {
+            self.query = None;
+        } else {
+            let v = value.strip_prefix('?').unwrap_or(value);
+            self.query = Some(String::new());
+            let _ = basic_parse(
+                v,
+                None,
+                Some((self.clone_into_override(), State::Query)),
+                encoding,
+            )
+            .map(|u| *self = u);
+        }
+    }
+
     fn clone_into_override(&self) -> Url {
         self.clone()
     }
 
-    fn set_scheme(&mut self, value: &str) {
+    /// Return the result of a scheme-start state override. URL setters ignore
+    /// syntax failures, whereas Location.protocol must report them.
+    pub fn with_protocol(&self, value: &str) -> Option<Self> {
         // The scheme setter parses "value:" with scheme-start state override.
         let mut input = value.to_string();
         input.push(':');
-        let _ = basic_parse(&input, None, Some((self.clone(), State::SchemeStart)), None)
-            .map(|u| *self = u);
+        basic_parse(&input, None, Some((self.clone(), State::SchemeStart)), None).ok()
     }
 }
 
@@ -1384,7 +1395,7 @@ fn basic_parse(
                     url.fragment = Some(String::new());
                     state = State::Fragment;
                 } else if let Some(ch) = c {
-                    if query_enc.is_some() {
+                    if query_enc.is_some() && special && !matches!(url.scheme(), "ws" | "wss") {
                         raw_query.get_or_insert_with(String::new).push(ch);
                     }
                     let set = if special {
@@ -1485,6 +1496,20 @@ mod unit {
         // Empty/fragment ref against an opaque-path base fails.
         let opaque = Url::parse("about:blank").unwrap();
         assert!(Url::parse_with_base("", &opaque).is_err());
+    }
+
+    #[test]
+    fn ascii_domains_preserve_empty_labels_and_validate_ace() {
+        use crate::idna::domain_to_ascii;
+        assert_eq!(domain_to_ascii("A-1..EXAMPLE."), Ok("a-1..example.".into()));
+        assert_eq!(domain_to_ascii(""), Err(()));
+        assert_eq!(domain_to_ascii("example.Xn--"), Err(()));
+        assert_eq!(
+            domain_to_ascii("XN--BCHER-KVA.Example"),
+            Ok("xn--bcher-kva.example".into())
+        );
+        // The decoded RTL label makes the leading digit in the first label invalid.
+        assert_eq!(domain_to_ascii("1.xn--4db"), Err(()));
     }
 
     #[test]

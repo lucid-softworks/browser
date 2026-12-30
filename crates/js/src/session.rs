@@ -2,9 +2,22 @@ use crate::*;
 use environment::{call, global, invoke, object};
 use Value::Num;
 
+mod shadow;
+pub use shadow::{WebDriverShadow, WebDriverShadowError};
+
 // Only owned inputs cross the thread boundary. Lumen values are created and
 // consumed on the runtime thread.
 type Operation = Box<dyn FnOnce(&mut Ctx) -> Result<Value, Value> + Send>;
+
+#[derive(Debug)]
+pub enum WebDriverClearError {
+    NoSuchWindow,
+    NoSuchElement,
+    StaleElement,
+    InvalidState,
+    NotInteractable,
+    Script(String),
+}
 
 /// Geometry from one layout pass, shared by initial script execution and later renders.
 pub struct LayoutSnapshot {
@@ -20,12 +33,15 @@ pub struct LayoutSnapshot {
     /// `(node_id, natural_width, natural_height)` per decoded `<img>`, CSS px. Backs
     /// `img.naturalWidth`/`naturalHeight`.
     pub naturals: Vec<(usize, f32, f32)>,
+    pub vector_ratios: HashMap<dom::NodeId, f32>,
     /// `(node_id, top, right, bottom, left)` per positioned box: the CSSOM *used* inset values
     /// in CSS px. Backs `getComputedStyle(el).top` etc. when the element has a box.
     pub insets: Vec<(usize, f32, f32, f32, f32)>,
     /// `(node_id, top, right, bottom, left)` per box: the CSSOM *used* margin values in CSS px.
     /// Backs `getComputedStyle(el).margin*` so resolved `auto` margins report their used value.
     pub margins: Vec<(usize, f32, f32, f32, f32)>,
+    pub scroll_x_css: f32,
+    pub doc_width_css: f32,
     /// Vertical scroll offset in CSS px (subtracted to make rects viewport-relative).
     pub scroll_y_css: f32,
     /// Full document content height in CSS px (reported as documentElement/body scrollHeight).
@@ -59,17 +75,48 @@ impl LayoutSnapshot {
             }
         }
         {
+            *state.vector_ratios.borrow_mut() = self.vector_ratios;
             let mut nat = state.image_natural.borrow_mut();
             nat.clear();
             for (id, w, h) in self.naturals {
                 nat.insert(id, (w, h));
             }
         }
+        state.viewport_scroll_x.set(self.scroll_x_css);
+        state.doc_width.set(self.doc_width_css);
         state.viewport_scroll_y.set(self.scroll_y_css);
         state.doc_height.set(self.doc_height_css);
         // The engine's rects reflect the current DOM: mark layout clean so reads don't re-lay-out
         // in-Session until the next script mutation bumps dom_version.
         state.rects_dom_version.set(state.dom_version.get());
+    }
+}
+
+/// Desktop keystrokes include both transitions. Remote input can hold keys
+/// across commands while other sources dispatch intervening actions.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum KeyAction {
+    #[default]
+    Press,
+    Down,
+    Up,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct KeyInput {
+    pub action: KeyAction,
+    pub location: u8,
+    pub repeat: bool,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+impl KeyInput {
+    pub fn is_character(value: &str) -> bool {
+        use unicode_segmentation::UnicodeSegmentation;
+        value.graphemes(true).take(2).count() == 1
     }
 }
 
@@ -91,7 +138,7 @@ pub(crate) enum SessionCmd {
         node_id: usize,
         key: String,
         code: String,
-        shift: bool,
+        input: KeyInput,
         reply: std::sync::mpsc::Sender<(dom::Document, Vec<String>, bool)>,
     },
     /// Run a host operation or console evaluation and drain the event loop.
@@ -107,8 +154,13 @@ pub(crate) enum SessionCmd {
     /// onto `HostState` so `getBoundingClientRect()` / `offsetWidth` / `scrollHeight` etc. can read
     /// real geometry. Fire-and-forget: no reply (the engine does not block on this).
     SetRects(Box<LayoutSnapshot>),
+    SetScrollRects {
+        geometry: layout::ClientRects,
+        hit_regions: layout::HitRegions,
+        scroll_y_css: f32,
+    },
     /// Cached document rects remain valid when only the viewport moves.
-    SetViewportScroll(f32),
+    SetViewportScroll(f32, f32),
     /// Push the engine's freshly-rasterized canvas/image pixels onto `HostState` so `getImageData`
     /// can read real RGBA. Fire-and-forget: no reply. `(node_id, width, height, rgba8)` per source.
     SetCanvasPixels {
@@ -120,7 +172,18 @@ pub(crate) enum SessionCmd {
     FrameSnapshots {
         reply: std::sync::mpsc::Sender<Vec<crate::FrameSnapshot>>,
     },
+    WebDriverShadow {
+        frame: Option<u64>,
+        command: WebDriverShadow,
+        reply: std::sync::mpsc::Sender<Result<u64, WebDriverShadowError>>,
+    },
+    WebDriverFrame {
+        parent: Option<u64>,
+        target: WebDriverFrame,
+        reply: std::sync::mpsc::Sender<Result<u64, WebDriverFrameError>>,
+    },
     WebDriverFirstRect {
+        frame: Option<u64>,
         handle: usize,
         reply: std::sync::mpsc::Sender<Option<layout::Rect>>,
     },
@@ -146,6 +209,7 @@ pub struct TabStats {
 }
 
 pub struct Session {
+    prompt: Option<ScriptPrompt>,
     execution: ExecutionControl,
     last_snapshot: std::sync::Mutex<dom::Document>,
     tx: std::sync::mpsc::Sender<SessionCmd>,
@@ -213,6 +277,20 @@ impl Spare {
 }
 
 impl Session {
+    fn receive<T>(
+        &self,
+        rx: &std::sync::mpsc::Receiver<T>,
+        grace_secs: u64,
+    ) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+        execution::receive(
+            rx,
+            &self.execution,
+            self.prompt.as_ref(),
+            execution_budget(),
+            std::time::Duration::from_secs(grace_secs),
+        )
+    }
+
     pub fn set_frame_pixels(&self, updates: Vec<crate::FramePixels>) {
         let _ = self.tx.send(SessionCmd::FramePixels { updates });
     }
@@ -226,7 +304,7 @@ impl Session {
         {
             return Vec::new();
         }
-        rx.recv_timeout(execution_budget()).unwrap_or_default()
+        self.receive(&rx, 0).unwrap_or_default()
     }
 
     // Rendering queries must not advance timers, mutate the page, or drain future animation frames.
@@ -245,7 +323,7 @@ impl Session {
         {
             return String::new();
         }
-        rx.recv_timeout(execution_budget()).unwrap_or_default()
+        self.receive(&rx, 0).unwrap_or_default()
     }
 
     pub fn execution_stopped(&self) -> bool {
@@ -264,7 +342,7 @@ impl Session {
         &self,
         receiver: std::sync::mpsc::Receiver<(dom::Document, Vec<String>)>,
     ) -> (dom::Document, Vec<String>) {
-        match receiver.recv_timeout(execution_budget() + std::time::Duration::from_secs(2)) {
+        match self.receive(&receiver, 2) {
             Ok((doc, console)) => {
                 self.remember(&doc);
                 (doc, console)
@@ -397,6 +475,7 @@ impl Session {
         let stats_thread = stats.clone();
 
         let host_context = HostContext::current();
+        let prompt = host_context.script_prompt();
         let execution = host_context.new_execution();
         let thread_execution = execution.clone();
         let spawn = Spare::launch(
@@ -433,6 +512,7 @@ impl Session {
             Err(e) => {
                 return (
                     Session {
+                        prompt,
                         execution,
                         last_snapshot: std::sync::Mutex::new(fallback.clone()),
                         tx: cmd_tx,
@@ -452,8 +532,13 @@ impl Session {
         on_started();
         // Block (bounded) for the initial load to finish. On timeout/panic, render the pre-script
         // DOM — matching the existing channel-timeout fallback in run_with_dom/run_modules.
-        let budget = execution_budget() + std::time::Duration::from_secs(2);
-        let (snapshot, outputs) = match init_rx.recv_timeout(budget) {
+        let (snapshot, outputs) = match execution::receive(
+            &init_rx,
+            &execution,
+            prompt.as_ref(),
+            execution_budget(),
+            std::time::Duration::from_secs(2),
+        ) {
             Ok(result) => result,
             Err(_) => {
                 execution.cancel();
@@ -470,6 +555,7 @@ impl Session {
 
         (
             Session {
+                prompt,
                 execution,
                 last_snapshot: std::sync::Mutex::new(snapshot.clone()),
                 tx: cmd_tx,
@@ -540,18 +626,34 @@ impl Session {
         code: &str,
         shift: bool,
     ) -> (dom::Document, Vec<String>, bool) {
+        self.dispatch_key_input(
+            node_id,
+            key,
+            code,
+            KeyInput {
+                shift,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn dispatch_key_input(
+        &self,
+        node_id: usize,
+        key: &str,
+        code: &str,
+        input: KeyInput,
+    ) -> (dom::Document, Vec<String>, bool) {
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         let cmd = SessionCmd::Key {
             node_id,
             key: key.to_string(),
             code: code.to_string(),
-            shift,
+            input,
             reply: reply_tx,
         };
         if self.tx.send(cmd).is_ok() {
-            if let Ok(result) =
-                reply_rx.recv_timeout(execution_budget() + std::time::Duration::from_secs(2))
-            {
+            if let Ok(result) = self.receive(&reply_rx, 2) {
                 self.remember(&result.0);
                 return result;
             }
@@ -573,8 +675,23 @@ impl Session {
         let _ = self.tx.send(SessionCmd::SetRects(Box::new(snapshot)));
     }
 
-    pub fn set_viewport_scroll(&self, y_css: f32) {
-        let _ = self.tx.send(SessionCmd::SetViewportScroll(y_css));
+    /// A fixed or sticky subtree moved without changing layout. Retain used
+    /// margins, insets, grid tracks and resource state from the last layout.
+    pub fn set_scroll_rects(
+        &self,
+        geometry: layout::ClientRects,
+        hit_regions: layout::HitRegions,
+        scroll_y_css: f32,
+    ) {
+        let _ = self.tx.send(SessionCmd::SetScrollRects {
+            geometry,
+            hit_regions,
+            scroll_y_css,
+        });
+    }
+
+    pub fn set_viewport_scroll(&self, x_css: f32, y_css: f32) {
+        let _ = self.tx.send(SessionCmd::SetViewportScroll(x_css, y_css));
     }
 
     /// Push freshly-rasterized canvas/image RGBA pixels to the worker so `getImageData` returns real
@@ -662,22 +779,103 @@ impl Session {
     }
 
     /// Try the hit element and its scrollable ancestors in order, retaining scroll listener edits.
-    pub fn scroll_elements(&self, ids: &[usize], dy: f32) -> (bool, dom::Document, Vec<String>) {
+    pub fn scroll_elements(
+        &self,
+        ids: &[usize],
+        delta: f32,
+        horizontal: bool,
+    ) -> (bool, dom::Document, Vec<String>) {
         let ids = ids.to_vec();
         let (out, doc, console) = self.run(move |ctx| {
             let arr = ctx.make_array(ids.into_iter().map(|id| Num(id as f64)).collect());
-            call(ctx, "__scrollElements", &[arr, Num(dy as f64)])
+            call(
+                ctx,
+                "__scrollElements",
+                &[arr, Num(delta as f64), Value::Bool(horizontal)],
+            )
         });
         (out.value.as_deref() == Some("true"), doc, console)
     }
 
-    /// Resolve a WebDriver handle on the runtime thread. Geometry is viewport-relative in CSS pixels.
-    pub fn webdriver_first_rect(&self, handle: usize) -> Option<layout::Rect> {
+    pub fn webdriver_frame(
+        &self,
+        parent: Option<u64>,
+        target: WebDriverFrame,
+    ) -> Result<u64, WebDriverFrameError> {
         let (reply, rx) = std::sync::mpsc::channel();
         self.tx
-            .send(SessionCmd::WebDriverFirstRect { handle, reply })
+            .send(SessionCmd::WebDriverFrame {
+                parent,
+                target,
+                reply,
+            })
+            .map_err(|_| WebDriverFrameError::NoSuchWindow)?;
+        self.receive(&rx, 0)
+            .unwrap_or(Err(WebDriverFrameError::NoSuchWindow))
+    }
+
+    /// Keep the top-level snapshot while running the command inside the selected realm.
+    pub fn webdriver_frame_eval(
+        &self,
+        frame: u64,
+        source: &str,
+    ) -> Option<(String, dom::Document, Vec<String>)> {
+        let source = source.to_owned();
+        let (out, doc, console) = self.run(move |ctx| {
+            iframe::in_frame(ctx, Some(frame), move |ctx| {
+                let value = eval_value(ctx, &source)?;
+                Ok(if value.is_undefined() {
+                    Value::str("undefined")
+                } else {
+                    value
+                })
+            })
+            .unwrap_or(Ok(Value::Undefined))
+        });
+        let display = if let Some(err) = out.error {
+            format!("Uncaught {err}")
+        } else {
+            out.value?
+        };
+        Some((display, doc, console))
+    }
+
+    /// Resolve a WebDriver handle on the runtime thread. Geometry is viewport-relative in CSS pixels.
+    pub fn webdriver_first_rect(&self, handle: usize) -> Option<layout::Rect> {
+        self.webdriver_rect_in(None, handle)
+    }
+
+    pub fn webdriver_rect_in(&self, frame: Option<u64>, handle: usize) -> Option<layout::Rect> {
+        let (reply, rx) = std::sync::mpsc::channel();
+        self.tx
+            .send(SessionCmd::WebDriverFirstRect {
+                frame,
+                handle,
+                reply,
+            })
             .ok()?;
-        rx.recv_timeout(execution_budget()).ok().flatten()
+        self.receive(&rx, 0).ok().flatten()
+    }
+
+    /// Run the editing steps on the runtime thread and keep DOM changes from listeners.
+    pub fn webdriver_clear(
+        &self,
+        frame: Option<u64>,
+        handle: Option<usize>,
+    ) -> (Result<(), WebDriverClearError>, dom::Document, Vec<String>) {
+        let (reply, rx) = std::sync::mpsc::channel();
+        let (out, snapshot, console) = self.run(move |ctx| {
+            let result = iframe::in_frame(ctx, frame, move |ctx| {
+                environment::clear::clear(ctx, handle)
+            })
+            .unwrap_or(Ok(Err(WebDriverClearError::NoSuchWindow)))?;
+            let _ = reply.send(result);
+            Ok(Value::Undefined)
+        });
+        let result = rx
+            .try_recv()
+            .unwrap_or_else(|_| Err(WebDriverClearError::Script(out.error.unwrap_or_default())));
+        (result, snapshot, console)
     }
 
     /// Return element scroll offsets as `node:left:top;...`. Only elements whose scrolling
@@ -718,7 +916,7 @@ impl Session {
         {
             return self.stopped_output();
         }
-        match reply_rx.recv_timeout(execution_budget() + std::time::Duration::from_secs(2)) {
+        match self.receive(&reply_rx, 2) {
             Ok((out, doc, console)) => {
                 self.remember(&doc);
                 (out, doc, console)
@@ -832,7 +1030,7 @@ impl Session {
         if self.tx.send(SessionCmd::Tick { reply: reply_tx }).is_err() {
             return None;
         }
-        match reply_rx.recv_timeout(execution_budget() + std::time::Duration::from_secs(2)) {
+        match self.receive(&reply_rx, 2) {
             Ok(result) => {
                 if let Some((doc, _)) = &result {
                     self.remember(doc);
@@ -920,7 +1118,10 @@ pub(crate) fn session_thread_main(
     // session and is drained (non-blocking) on every drain pass alongside the fetch channel.
     let (ws_evt_tx, ws_evt_rx) = std::sync::mpsc::channel::<WsEvent>();
     let load_start = std::time::Instant::now();
-    let initial_operation = execution.enter(execution_budget());
+    // Interactive tabs are supervised by the waiting host. A Lumen deadline
+    // is irreversible, so only unattended sessions install one.
+    let bounded = HostContext::current().script_prompt().is_none();
+    let initial_operation = bounded.then(|| execution.enter(execution_budget()));
     let warm = prepared.is_some();
     let mut engine = prepared.unwrap_or_else(|| controlled_engine(&execution));
     if warm {
@@ -930,7 +1131,14 @@ pub(crate) fn session_thread_main(
     // The script realm keeps the response URL, while relative imports use
     // the document base just like the engine's initial module graph.
     let module_base = document_base_url(&shared.borrow(), &url);
-    let registry = install_module_loader(&mut engine, modules, fetcher.clone(), &module_base);
+    let registry = install_module_loader(
+        &mut engine,
+        modules,
+        fetcher.clone(),
+        &module_base,
+        &url,
+        &shared.borrow(),
+    );
     {
         let scope = engine.ctx();
         // Share one fetcher between the module loader and the JS `fetch()` primitive (as run_modules).
@@ -1039,6 +1247,7 @@ pub(crate) fn session_thread_main(
         // Load drain done; switch the timer clock to real time so subsequent ticks/events run
         // setInterval/setTimeout/rAF over actual elapsed time.
         call_global_fn(scope, "__enterRealtime", &[]);
+        crate::worker::enter_realtime(scope);
 
         // Send the initial snapshot back to Session::new's caller.
         let _ = init_tx.send((shared.borrow().clone(), results));
@@ -1051,6 +1260,7 @@ pub(crate) fn session_thread_main(
         return;
     }
     engine.ctx().op_state().put(crate::eval_loop::RenderTurns);
+    let mut last_scroll = (0., 0.);
     let mut pending_images: Vec<(dom::NodeId, u64)> = Vec::new();
     // Commands reuse the persistent Lumen page realm.
     let mut stopped = None;
@@ -1058,7 +1268,7 @@ pub(crate) fn session_thread_main(
         if execution.is_cancelled() && !matches!(cmd, SessionCmd::Stop(_)) {
             break;
         }
-        let _operation = execution.enter(execution_budget());
+        let _operation = bounded.then(|| execution.enter(execution_budget()));
         let __cmd_t0 = std::time::Instant::now();
         match cmd {
             SessionCmd::Dispatch {
@@ -1113,7 +1323,7 @@ pub(crate) fn session_thread_main(
                 node_id,
                 key,
                 code,
-                shift,
+                input,
                 reply,
             } => {
                 let scope = engine.ctx();
@@ -1123,8 +1333,15 @@ pub(crate) fn session_thread_main(
                 let mut results = Vec::new();
                 let mut allowed = true;
                 let mut leave_page = false;
-                host_state(scope).pip_activation.set(key != "Escape");
-                for phase in ["keydown", "keypress", "default", "keyup"] {
+                host_state(scope)
+                    .pip_activation
+                    .set(input.action != KeyAction::Up && key != "Escape");
+                let phases: &[&str] = match input.action {
+                    KeyAction::Press => &["keydown", "keypress", "default", "keyup"],
+                    KeyAction::Down => &["keydown", "keypress", "default"],
+                    KeyAction::Up => &["keyup"],
+                };
+                for &phase in phases {
                     let result = run_operation(scope, |ctx| {
                         let key = js_str(ctx, &key);
                         let code = js_str(ctx, &code);
@@ -1137,7 +1354,12 @@ pub(crate) fn session_thread_main(
                                 code,
                                 Value::str(phase),
                                 Value::Bool(allowed),
-                                Value::Bool(shift),
+                                Value::Bool(input.shift),
+                                Value::Bool(input.ctrl),
+                                Value::Bool(input.alt),
+                                Value::Bool(input.meta),
+                                Num(input.location.into()),
+                                Value::Bool(input.repeat),
                             ],
                         )
                     });
@@ -1171,6 +1393,19 @@ pub(crate) fn session_thread_main(
                 // Event handlers may replace the source of a later image.
                 // Recheck each revision without holding the DOM across JS.
                 let mut delivered = crate::iframe::notify_frame_images(engine.ctx());
+                // Rect updates and viewport changes can both publish offsets.
+                // Coalesce them before animation callbacks and dispatch only
+                // once the page can observe the final, clamped coordinates.
+                let state = host_state(engine.ctx());
+                let scroll = (state.viewport_scroll_x.get(), state.viewport_scroll_y.get());
+                if scroll != last_scroll {
+                    last_scroll = scroll;
+                    delivered = true;
+                    results.push(run_operation(
+                        engine.ctx(),
+                        crate::events::dispatch::viewport_scroll,
+                    ));
+                }
                 let events = environment::mse::notifications(&shared.borrow());
                 for (id, stream, kind) in events {
                     delivered = true;
@@ -1210,17 +1445,35 @@ pub(crate) fn session_thread_main(
                 pending_images = std::mem::take(&mut snapshot.image_requests);
                 snapshot.install(&host_state(engine.ctx()));
             }
-            SessionCmd::SetViewportScroll(y) => host_state(engine.ctx()).viewport_scroll_y.set(y),
+            SessionCmd::SetScrollRects {
+                geometry,
+                hit_regions,
+                scroll_y_css,
+            } => {
+                let state = host_state(engine.ctx());
+                *state.inline_fragments.borrow_mut() = geometry.fragments;
+                *state.hit_regions.borrow_mut() = hit_regions;
+                let mut rects = state.layout_rects.borrow_mut();
+                rects.clear();
+                rects.extend(
+                    geometry
+                        .bounds
+                        .into_iter()
+                        .map(|(id, r)| (id, (r.x, r.y, r.width, r.height))),
+                );
+                state.viewport_scroll_y.set(scroll_y_css);
+            }
+            SessionCmd::SetViewportScroll(x, y) => {
+                let state = host_state(engine.ctx());
+                state.viewport_scroll_x.set(x);
+                state.viewport_scroll_y.set(y);
+            }
             SessionCmd::SetCanvasPixels { pixels } => {
                 // Store the engine's rasterized RGBA on HostState for getImageData. Re-enter the
                 // persistent context to reach the slot. Fire-and-forget: no reply.
                 let scope = engine.ctx();
                 let state = host_state(scope);
-                let mut map = state.canvas_pixels.borrow_mut();
-                map.clear();
-                for (id, w, h, rgba) in pixels {
-                    map.insert(id, (w, h, rgba));
-                }
+                state.canvas_pixels.borrow_mut().commit(pixels);
             }
             SessionCmd::FramePixels { updates } => {
                 crate::iframe::set_frame_pixels(engine.ctx(), updates)
@@ -1228,9 +1481,37 @@ pub(crate) fn session_thread_main(
             SessionCmd::FrameSnapshots { reply } => {
                 let _ = reply.send(crate::iframe::snapshot_frames(engine.ctx()));
             }
-            SessionCmd::WebDriverFirstRect { handle, reply } => {
-                let rect = environment::scroll::webdriver_first_rect(engine.ctx(), handle);
-                let _ = reply.send(rect.ok().flatten());
+            SessionCmd::WebDriverShadow {
+                frame,
+                command,
+                reply,
+            } => {
+                let result = iframe::in_frame(engine.ctx(), frame, move |ctx| {
+                    shadow::resolve(ctx, command)
+                });
+                let _ = reply.send(result.unwrap_or(Err(WebDriverShadowError::NoSuchWindow)));
+            }
+            SessionCmd::WebDriverFrame {
+                parent,
+                target,
+                reply,
+            } => {
+                let result = iframe::in_frame(engine.ctx(), parent, move |ctx| {
+                    iframe::webdriver_child(ctx, target)
+                });
+                let _ = reply.send(result.unwrap_or(Err(WebDriverFrameError::NoSuchWindow)));
+            }
+            SessionCmd::WebDriverFirstRect {
+                frame,
+                handle,
+                reply,
+            } => {
+                let rect = iframe::in_frame(engine.ctx(), frame, move |ctx| {
+                    environment::scroll::webdriver_first_rect(ctx, handle)
+                        .ok()
+                        .flatten()
+                });
+                let _ = reply.send(rect.flatten());
             }
             SessionCmd::Inspect { operation, reply } => {
                 let scope = engine.ctx();
@@ -1268,6 +1549,88 @@ pub(crate) fn session_thread_main(
 #[cfg(test)]
 mod session_tests {
     use super::*;
+
+    #[test]
+    fn websocket_stream_validates_before_connecting_and_settles_both_promises() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let connector: WsConnector = Arc::new(move |url, protocols, id, events| {
+            tx.send((url, protocols.clone())).unwrap();
+            if protocols.is_empty() {
+                return Err("handshake failed".into());
+            }
+            events.send((id, 0, "chat".into())).unwrap();
+            events.send((id, 1, "hello".into())).unwrap();
+            events.send((id, 3, "1000:done".into())).unwrap();
+            Ok(std::sync::mpsc::channel().0)
+        });
+        let s = Session::new(
+            html::parse(""),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            "https://example.org/base",
+            Box::new(|_| None),
+            Arc::new(|_, _, _, _| None),
+            connector,
+            Arc::new(|_| String::new()),
+            Arc::new(|_, _| false),
+            None,
+        )
+        .0;
+        let (out, _, _) = s.eval_full(
+            r#"
+            const bad = [[], ['/ws', true], ['/ws', {protocols: 'chat'}], ['/ws', {protocols: {}}],
+                         ['file:///tmp/a'], ['ws://x/#'], ['/ws', {protocols: ['']}],
+                         ['/ws', {protocols: ['a b']}], ['/ws', {protocols: ['a','a']}]];
+            bad.map(args => {
+                try { new WebSocketStream(...args); return 'connected' }
+                catch (e) { return e.name }
+            }).join(',')
+        "#
+            .into(),
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(out.value.as_deref(), Some("TypeError,TypeError,TypeError,TypeError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError"));
+        assert!(rx.try_recv().is_err());
+        let (out, _, _) = s.eval_full(
+            r#"
+            const ws = new WebSocketStream('/ws', {protocols: ['chat','other']});
+            const failed = new WebSocketStream('/404');
+            let result;
+            Promise.all([
+                ws.opened.then(async ({readable, writable, protocol}) => [
+                    readable instanceof ReadableStream, writable instanceof WritableStream,
+                    protocol, (await readable.getReader().read()).value
+                ].join(',')),
+                ws.closed.then(c => c.closeCode + ':' + c.reason),
+                failed.opened.catch(e => e instanceof WebSocketError),
+                failed.closed.catch(e => e instanceof WebSocketError),
+            ]).then(values => result = values.join('|'));
+        "#
+            .into(),
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ("wss://example.org/ws".into(), "chat, other".into())
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ("wss://example.org/404".into(), String::new())
+        );
+        // A render turn can yield after any socket event. Allow one turn per
+        // queued event (open, message, close, error, close) before reading.
+        for _ in 0..5 {
+            s.eval_full("void 0".into());
+        }
+        let (out, _, _) = s.eval_full("result".into());
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true,true,chat,hello|1000:done|true|true"),
+            "{out:?}"
+        );
+    }
+
     fn session() -> Session {
         Session::new(
             html::parse("<p>keep this document</p>"),
@@ -1277,13 +1640,160 @@ mod session_tests {
             "about:blank",
             Box::new(|_| None),
             Arc::new(|_, _, _, _| None),
-            Arc::new(|_, _, _| Err("no sockets".into())),
+            Arc::new(|_, _, _, _| Err("no sockets".into())),
             Arc::new(|_| String::new()),
             Arc::new(|_, _| false),
             None,
         )
         .0
     }
+    #[test]
+    fn canvas_reads_observe_successive_fills_in_the_same_task() {
+        let session = session();
+        let output = session
+            .repl_eval(
+                r#"
+            const c = document.createElement('canvas');
+            c.width = 2; c.height = 1;
+            const p = c.getContext('2d');
+            const read = () => p.getImageData(0, 0, 1, 1).data;
+            const samples = [];
+            for (const color of ['rgb(0, 255, 0)', '#f00', '#0f0f']) {
+                p.fillStyle = color;
+                p.fillRect(0, 0, 2, 1);
+                samples.push(read());
+            }
+            p.clearRect(0, 0, 2, 1);
+            samples.push(read());
+            samples.map(pixel => pixel.join(',')).join('|')
+        "#,
+            )
+            .0;
+        assert_eq!(output, "0,255,0,255|255,0,0,255|0,255,0,255|0,0,0,0");
+    }
+
+    #[test]
+    fn canvas_readback_replays_only_commands_after_the_rendered_prefix() {
+        let session = session();
+        session.repl_eval(
+            r#"
+            var c = document.createElement('canvas');
+            c.width = 2; c.height = 1;
+            var p = c.getContext('2d');
+            p.fillRect(0,0,2,1);
+        "#,
+        );
+        let lists = paint::canvas::parse_canvas_lists(&session.canvas_lists());
+        let id = lists[0].id;
+        // Simulate pixels only the frame renderer could supply. A second fill
+        // arrives between submission and the worker receiving the bitmap.
+        session.repl_eval("p.fillStyle='blue'; p.fillRect(0,0,1,1)");
+        let frame = vec![(id, 2, 1, vec![0, 255, 0, 255, 0, 255, 0, 255])];
+        session.set_canvas_pixels(frame.clone());
+        let read = "p.getImageData(0,0,2,1).data.join(',')";
+        assert_eq!(session.repl_eval(read).0, "0,0,255,255,0,255,0,255");
+        session.canvas_lists();
+        session.repl_eval("p.clearRect(0,0,2,1); p.fillStyle='red'; p.fillRect(0,0,1,1)");
+        session.set_canvas_pixels(frame);
+        assert_eq!(session.repl_eval(read).0, "255,0,0,255,0,0,0,0");
+    }
+
+    #[test]
+    fn message_channel_can_finish_a_dialog_update_before_a_future_frame() {
+        let session = session();
+        let (out, _, _) = session.eval_full(
+            r#"
+            let now = Date.now();
+            Date.now = () => now;
+            const dialog = document.createElement("dialog");
+            document.body.appendChild(dialog);
+            const input = document.createElement("input");
+            dialog.appendChild(input);
+            const channel = new MessageChannel();
+            const order = [];
+            channel.port1.onmessage = e => {
+              order.push(e.data);
+              if (e.data < 3) {
+                Promise.resolve().then(() => channel.port2.postMessage(e.data + 1));
+              } else {
+                dialog.showModal();
+                input.focus();
+                console.log(order.join(), dialog.open, document.activeElement === input);
+              }
+            };
+            requestAnimationFrame(() => console.log("frame"));
+            window.setTimeout = () => { throw Error("MessagePort must queue its own task"); };
+            channel.port2.postMessage(0);
+            "#
+            .into(),
+        );
+        assert_eq!(out.error, None);
+        let (_, log) = session.tick().unwrap();
+        assert_eq!(log, ["0,1,2,3 true true"]);
+        assert_eq!(session.repl_eval("now += 20; dialog.open").0, "true");
+    }
+
+    #[test]
+    fn interactive_load_checkpoints_lifecycle_and_defers_tasks_until_a_tick() {
+        let host = HostContext::default();
+        host.defer_startup_tasks();
+        let _guard = host.enter();
+        // Hold the transport until after the first snapshot. The timeout
+        // also lets a regressed implementation finish instead of hanging.
+        let (release, pending) = std::sync::mpsc::channel();
+        let pending = std::sync::Mutex::new(pending);
+        let (session, _, out) = Session::new(
+            html::parse("<body></body>"),
+            vec![r#"
+                const order = ['script'];
+                fetch('/pending').then(r => r.text()).then(text => console.log(text));
+                addEventListener('load', () => {
+                    order.push('load');
+                    Promise.resolve().then(() => console.log(order.concat('promise').join()));
+                    setTimeout(() => console.log('timer'), 0);
+                });
+            "#
+            .into()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.test/",
+            Box::new(|_| None),
+            Arc::new(move |_, _, _, _| {
+                pending
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .ok()?;
+                Some(r#"{"status":200,"ok":true,"url":"https://example.test/pending","body":"delivered"}"#.into())
+            }),
+            Arc::new(|_, _, _, _| Err("no sockets".into())),
+            Arc::new(|_| String::new()),
+            Arc::new(|_, _| false),
+            None,
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(out[0].console, ["script,load,promise"]);
+        // The engine reports stylesheet results before the first live frame.
+        let (_, log) = session.stylesheet_events(&[]);
+        assert!(
+            log.is_empty(),
+            "stylesheet delivery ran a queued task: {log:?}"
+        );
+        let (_, log) = session.tick().expect("deferred timer");
+        assert_eq!(log, ["timer"]);
+        release.send(()).unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            if let Some((_, lines)) = session.tick() {
+                if lines.iter().any(|line| line == "delivered") {
+                    break;
+                }
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn tick_checkpoints_between_tasks_and_yields_on_mutation() {
         let session = session();

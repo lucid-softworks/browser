@@ -217,6 +217,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn socket_bursts_yield_to_rendering_and_checkpoint_each_message() {
+        let mut rt = Runtime::new();
+        let mut results = [rt.eval("var seen=[]; function recordMessage(payload) { seen.push(payload); Promise.resolve().then(() => seen.push('microtask')); }")];
+        let ctx = rt.engine.ctx();
+        let global = ctx.global_this();
+        primitives::set_fn(ctx, &global, "__wsDeliver", |ctx, args, _| {
+            call_global_fn(ctx, "recordMessage", &[args.get(2)]);
+        });
+        ctx.op_state().put(crate::eval_loop::RenderTurns);
+        let (tx, rx) = std::sync::mpsc::channel();
+        for i in 0..150 {
+            tx.send((1, 1, i.to_string())).unwrap();
+        }
+        assert!(drain_runtime(&mut rt.engine, &mut results, None, Some(&rx)));
+        assert_eq!(
+            rt.eval("seen.length > 0 && seen.length <= 128")
+                .value
+                .as_deref(),
+            Some("true")
+        );
+        while drain_runtime(&mut rt.engine, &mut results, None, Some(&rx)) {}
+        assert_eq!(rt.eval("seen.length === 300 && seen.every((s,i) => s === (i%2 ? 'microtask' : String(i/2)))").value.as_deref(), Some("true"));
+    }
+
+    #[test]
     fn spent_load_budget_leaves_timers_for_live_turns() {
         use crate::eval_loop::{LoadStart, RenderTurns};
         use std::time::{Duration, Instant};

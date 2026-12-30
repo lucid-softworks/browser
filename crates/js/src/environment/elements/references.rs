@@ -1,8 +1,8 @@
-//! Element-valued ARIA reflection. Explicit references can cross to an
+//! Element-valued attribute reflection. Explicit references can cross to an
 //! ancestor tree. IDREF strings resolve only inside the current tree.
 use super::*;
 use dom::{NodeData, NodeId};
-const PROPERTIES: &[(&str, &str)] = &[
+pub(super) const PROPERTIES: &[(&str, &str)] = &[
     ("ariaActiveDescendantElement", "aria-activedescendant"),
     ("ariaControlsElements", "aria-controls"),
     ("ariaDescribedByElements", "aria-describedby"),
@@ -50,17 +50,19 @@ fn resolve_id(ctx: &mut Ctx, root: NodeId, token: &str) -> Js<Option<Value>> {
     Ok(None)
 }
 fn state(ctx: &mut Ctx, obj: &Value, key: &str) -> Js {
-    let value = ctx.member_get(obj, key)?;
+    let bag = reflection::wrapper_state(ctx, obj)?;
+    let value = ctx.member_get(&bag, key)?;
     if value.as_obj().is_some() {
         return Ok(value);
     }
     let table = ctx.new_object_with_proto(&Null);
-    hidden(ctx, obj, key, table.clone())?;
+    ctx.member_set(&bag, key, table.clone())?;
     Ok(table)
 }
 fn clear(ctx: &mut Ctx, obj: &Value, key: &str) -> Js<()> {
+    let bag = reflection::wrapper_state(ctx, obj)?;
     for name in ["__aomRefs", "__aomCache"] {
-        let map = ctx.member_get(obj, name)?;
+        let map = ctx.member_get(&bag, name)?;
         if map.as_obj().is_some() {
             collections::reflect(ctx, "deleteProperty", &[map, Value::str(key)])?;
         }
@@ -88,6 +90,9 @@ fn get(ctx: &mut Ctx, el: Value, key: &str, multi: bool) -> Js {
         }
         let value = ctx.coerce_string(&value)?;
         if !multi {
+            if value.is_empty() {
+                return Ok(Null);
+            }
             return Ok(resolve_id(ctx, roots[0], &value)?.unwrap_or(Null));
         }
         for token in value.split_ascii_whitespace() {
@@ -118,13 +123,7 @@ fn get(ctx: &mut Ctx, el: Value, key: &str, multi: bool) -> Js {
     ctx.member_set(&cache, key, frozen.clone())?;
     Ok(frozen)
 }
-fn set(ctx: &mut Ctx, el: Value, key: &str, multi: bool, value: &Value) -> Js {
-    let id = aria::receiver(ctx, &el)?;
-    let id = Num(id.0 as f64);
-    if matches!(value, Null | Undefined) {
-        clear(ctx, &el, key)?;
-        return call(ctx, "__removeAttr", &[id, Value::str(key)]);
-    }
+pub(super) fn elements(ctx: &mut Ctx, value: &Value, multi: bool) -> Js<Vec<Value>> {
     let mut values = vec![];
     if multi {
         let sym = global(ctx, "Symbol")?;
@@ -147,39 +146,115 @@ fn set(ctx: &mut Ctx, el: Value, key: &str, multi: bool, value: &Value) -> Js {
         aria::receiver(ctx, value)?;
         values.push(value.clone())
     }
+    Ok(values)
+}
+fn set(ctx: &mut Ctx, el: Value, key: &str, multi: bool, value: &Value) -> Js {
+    let id = aria::receiver(ctx, &el)?;
+    let id = Num(id.0 as f64);
+    if matches!(value, Null | Undefined) {
+        clear(ctx, &el, key)?;
+        return call(ctx, "__removeAttr", &[id, Value::str(key)]);
+    }
+    let values = elements(ctx, value, multi)?;
     clear(ctx, &el, key)?;
     let refs = state(ctx, &el, "__aomRefs")?;
     let list = ctx.make_array(values);
     ctx.member_set(&refs, key, list)?;
     call(ctx, "__setAttr", &[id, Value::str(key), Value::str("")])
 }
+fn reference(ctx: &mut Ctx, proto: &Value, name: &'static str, key: &'static str) {
+    let multi = name.ends_with("Elements");
+    let get = ctx.new_native_fn(
+        &format!("get {name}"),
+        0,
+        Rc::new(move |ctx, el, _| get(ctx, el, key, multi)),
+    );
+    let set = ctx.new_native_fn(
+        &format!("set {name}"),
+        1,
+        Rc::new(move |ctx, el, args| set(ctx, el, key, multi, arg(args, 0))),
+    );
+    ctx.define_accessor_value(proto, name, Some(get), Some(set), true);
+}
+
+fn reflected_keyword(ctx: &mut Ctx, proto: &Value, name: &'static str, key: &'static str) {
+    let get = ctx.new_native_fn(
+        &format!("get {name}"),
+        0,
+        Rc::new(move |ctx, el, _| {
+            let raw = attr(ctx, &el, key)?;
+            if key == "popover" && matches!(raw, Null | Undefined) {
+                return Ok(Null);
+            }
+            let value = ctx.coerce_string(&raw)?;
+            if key == "command" && value.starts_with("--") {
+                return Ok(raw);
+            }
+            let value = value.to_ascii_lowercase();
+            Ok(Value::str(match (key, value.as_str()) {
+                (
+                    "command",
+                    "show-modal" | "close" | "request-close" | "show-popover" | "hide-popover"
+                    | "toggle-popover",
+                ) => &value,
+                ("command", _) => "",
+                ("popover", "" | "auto") => "auto",
+                ("popover", "hint") => "hint",
+                ("popover", _) => "manual",
+                (_, "show") => "show",
+                (_, "hide") => "hide",
+                _ => "toggle",
+            }))
+        }),
+    );
+    let set = ctx.new_native_fn(
+        &format!("set {name}"),
+        1,
+        Rc::new(move |ctx, el, args| {
+            let v = arg(args, 0);
+            if key == "popover" && matches!(v, Null | Undefined) {
+                return invoke(ctx, &el, "removeAttribute", &[Value::str(key)]);
+            }
+            let text = ctx.coerce_string(v)?;
+            invoke(
+                ctx,
+                &el,
+                "setAttribute",
+                &[Value::str(key), Value::str(text)],
+            )
+        }),
+    );
+    ctx.define_accessor_value(proto, name, Some(get), Some(set), true);
+}
+
 pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let proto = prototype(ctx, "Element")?;
     for &(name, key) in PROPERTIES {
-        let multi = name.ends_with("Elements");
-        let get = ctx.new_native_fn(
-            &format!("get {name}"),
-            0,
-            Rc::new(move |ctx, el, _| get(ctx, el, key, multi)),
-        );
-        let set = ctx.new_native_fn(
-            &format!("set {name}"),
-            1,
-            Rc::new(move |ctx, el, args| set(ctx, el, key, multi, arg(args, 0))),
-        );
-        ctx.define_accessor_value(&proto, name, Some(get), Some(set), true);
+        reference(ctx, &proto, name, key);
+    }
+    let button = prototype(ctx, "HTMLButtonElement")?;
+    reference(ctx, &button, "commandForElement", "commandfor");
+    reflected_keyword(ctx, &button, "command", "command");
+    let html = prototype(ctx, "HTMLElement")?;
+    reflected_keyword(ctx, &html, "popover", "popover");
+    for class in ["HTMLButtonElement", "HTMLInputElement"] {
+        let proto = prototype(ctx, class)?;
+        reference(ctx, &proto, "popoverTargetElement", "popovertarget");
+        reflected_keyword(ctx, &proto, "popoverTargetAction", "popovertargetaction");
     }
     let f = ctx.new_native_fn(
         "__aomNoteAttrChange",
         2,
         Rc::new(|ctx, _, args| {
             if let [el, Value::Str(key), ..] = args {
-                if PROPERTIES.iter().any(|(_, attr)| *attr == &**key) {
+                if matches!(&**key, "popovertarget" | "commandfor")
+                    || PROPERTIES.iter().any(|(_, attr)| *attr == &**key)
+                {
                     clear(ctx, el, key)?;
                 }
             }
             Ok(Undefined)
         }),
     );
-    hidden(ctx, &ctx.global_this(), "__aomNoteAttrChange", f)
+    set_host_value(ctx, "__aomNoteAttrChange", f)
 }

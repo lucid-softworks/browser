@@ -1,5 +1,5 @@
 //! Live read-only CSS declarations. One proxy handler per realm, with the
-//! owning element and the lazily populated name array traced by a WeakMap.
+//! native element ID on ordinary targets and a WeakMap for additional data.
 use super::*;
 use svg_interfaces::members::presentation;
 use Value::{Bool, Null, Num, Undefined};
@@ -9,6 +9,9 @@ fn root(ctx: &Ctx, key: &str) -> Value {
         .expect("computed style intrinsic")
 }
 fn record(ctx: &mut Ctx, obj: &Value) -> Js {
+    if let Some(id) = native_index(ctx, obj, COMPUTED_HANDLE) {
+        return Ok(Num(f64::from(id)));
+    }
     let value = ctx.invoke(
         root(ctx, "computed.lookup"),
         root(ctx, "computed.map"),
@@ -19,7 +22,25 @@ fn record(ctx: &mut Ctx, obj: &Value) -> Js {
     }
     Ok(value)
 }
-fn names(ctx: &mut Ctx, bag: &Value) -> Js {
+fn names(ctx: &mut Ctx, target: &Value, bag: &Value) -> Js {
+    // Ordinary element declarations carry only an arena ID until enumerated.
+    if matches!(bag, Num(_)) {
+        let cached = ctx.invoke(
+            root(ctx, "computed.lookup"),
+            root(ctx, "computed.map"),
+            std::slice::from_ref(target),
+        )?;
+        if !matches!(cached, Undefined) {
+            return Ok(cached);
+        }
+        let names = ctx.invoke(
+            root(ctx, "computed.names"),
+            Undefined,
+            &[bag.clone(), Value::str("")],
+        )?;
+        store(ctx, target, &names)?;
+        return Ok(names);
+    }
     let mut names = ctx.member_get(bag, "names")?;
     if matches!(names, Undefined) {
         let id = ctx.member_get(bag, "id")?;
@@ -42,6 +63,21 @@ pub(super) fn query(ctx: &mut Ctx, el: &Value, key: &str) -> Js {
     )
 }
 fn get(ctx: &mut Ctx, bag: &Value, key: &str) -> Js {
+    if matches!(bag, Num(_)) {
+        let node = wrappers::node_id(ctx, bag);
+        if let Some(value) =
+            node.and_then(|id| style_query::cached_property(&host_state(ctx), id, key))
+        {
+            return Ok(value);
+        }
+        return Ok(style_query::resolved_property(
+            ctx,
+            node,
+            primitives::decode_lumen_string(key),
+            style::GcsPseudo::Element,
+            false,
+        ));
+    }
     let id = ctx.member_get(bag, "id")?;
     if !matches!(id, Num(_)) {
         return Ok(Value::str(""));
@@ -49,6 +85,12 @@ fn get(ctx: &mut Ctx, bag: &Value, key: &str) -> Js {
     let svg = ctx.member_get(bag, "svg")?;
     if !matches!(svg, Undefined) {
         if let Some(v) = presentation::computed(ctx, &svg, key)? {
+            return Ok(Value::str(v));
+        }
+    }
+    let foreign = ctx.member_get(bag, "foreign")?;
+    if !matches!(foreign, Undefined) {
+        if let Some(v) = presentation::foreign(ctx, &foreign, key)? {
             return Ok(Value::str(v));
         }
     }
@@ -70,6 +112,12 @@ fn readonly(ctx: &mut Ctx) -> Js {
     )?)
 }
 pub(crate) fn kebab(key: &str) -> String {
+    if key == "cssFloat" {
+        return "float".into();
+    }
+    if key.starts_with("--") {
+        return key.to_owned();
+    }
     if key.contains('-') {
         return key.to_ascii_lowercase();
     }
@@ -106,7 +154,7 @@ fn trap(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
     }
     let bag = record(ctx, target)?;
     if !key.is_empty() && key.bytes().all(|c| c.is_ascii_digit()) {
-        let list = names(ctx, &bag)?;
+        let list = names(ctx, target, &bag)?;
         let v = ctx.member_get(&list, key)?;
         return Ok(if op == "reflect.has" {
             Bool(!matches!(v, Undefined))
@@ -114,7 +162,11 @@ fn trap(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
             v
         });
     }
-    let v = get(ctx, &bag, &kebab(key))?;
+    let v = if key.bytes().any(|b| b.is_ascii_uppercase()) {
+        get(ctx, &bag, &kebab(key))?
+    } else {
+        get(ctx, &bag, key)?
+    };
     Ok(if op == "reflect.has" {
         Bool(v.boolean_value(ctx))
     } else {
@@ -122,11 +174,12 @@ fn trap(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
     })
 }
 fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
-    let bag = record(ctx, &obj)?;
+    let target = ctx.proxy_target_value(&obj).unwrap_or(obj);
+    let bag = record(ctx, &target)?;
     let arg = args.first().unwrap_or(&Undefined);
     match op {
         "item" => {
-            let list = names(ctx, &bag)?;
+            let list = names(ctx, &target, &bag)?;
             let i = ctx.coerce_number(arg)?.trunc().rem_euclid(4294967296.) as u32;
             let v = ctx.member_get(&list, &i.to_string())?;
             Ok(if matches!(v, Undefined) {
@@ -136,11 +189,15 @@ fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
             })
         }
         "length" => {
-            let list = names(ctx, &bag)?;
+            let list = names(ctx, &target, &bag)?;
             ctx.member_get(&list, "length")
         }
         "getPropertyValue" => {
-            let key = ctx.coerce_string(arg)?.to_ascii_lowercase();
+            let key = ctx.coerce_string(arg)?;
+            if key.starts_with("--") {
+                return get(ctx, &bag, &key);
+            }
+            let key = key.to_ascii_lowercase();
             get(ctx, &bag, &key)
         }
         "getPropertyPriority" | "cssText" => Ok(Value::str("")),
@@ -155,30 +212,63 @@ fn declaration(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
         Undefined
     };
     let pseudo = match args.get(1) {
-        None | Some(Null | Undefined) => Value::str(""),
+        None | Some(Null | Undefined) => Undefined,
         Some(v) => Value::str(ctx.coerce_string(v)?),
     };
-    let bag = ctx.new_object_with_proto(&Null);
-    if matches!(id, Num(_))
+    let special = if matches!(id, Num(_))
         && matches!(ctx.member_get(el,"namespaceURI")?,Value::Str(ns) if &*ns=="http://www.w3.org/2000/svg")
     {
-        ctx.member_set(&bag, "svg", el.clone())?;
-    }
-    ctx.member_set(&bag, "id", id)?;
-    ctx.member_set(&bag, "pseudo", pseudo)?;
-    let target = ctx.new_object_with_proto(&root(ctx, "computed.prototype"));
-    let proxy = ctx.construct_value(
+        Some("svg")
+    } else if let Some(node) = wrappers::node_id(ctx, &id) {
+        let state = host_state(ctx);
+        let doc = state.doc.borrow();
+        doc.get(node).parent.is_some_and(|p| matches!(&doc.get(p).data,dom::NodeData::Element(e)
+            if e.namespace.as_deref()==Some("http://www.w3.org/2000/svg") && !e.tag.eq_ignore_ascii_case("foreignObject"))).then_some("foreign")
+    } else {
+        None
+    };
+    let bag = if special.is_none()
+        && matches!(id, Num(_))
+        && (matches!(pseudo, Undefined) || matches!(&pseudo, Value::Str(s) if s.is_empty()))
+    {
+        id
+    } else {
+        let bag = ctx.new_object_with_proto(&Null);
+        if let Some(key) = special {
+            ctx.member_set(&bag, key, el.clone())?;
+        }
+        ctx.member_set(&bag, "id", id)?;
+        let pseudo = if matches!(pseudo, Undefined) {
+            Value::str("")
+        } else {
+            pseudo
+        };
+        ctx.member_set(&bag, "pseudo", pseudo)?;
+        bag
+    };
+    let proto = root(ctx, "computed.prototype");
+    let target = match bag {
+        Num(id) if id == f64::from(id as u32) => {
+            native_target(ctx, &proto, COMPUTED_HANDLE, id as u32)
+        }
+        _ => {
+            let target = ctx.new_object_with_proto(&proto);
+            store(ctx, &target, &bag)?;
+            target
+        }
+    };
+    ctx.construct_value(
         root(ctx, "computed.proxy"),
-        &[target.clone(), root(ctx, "computed.handler")],
-    )?;
-    for key in [target, proxy.clone()] {
-        ctx.invoke(
-            root(ctx, "computed.store"),
-            root(ctx, "computed.map"),
-            &[key, bag.clone()],
-        )?;
-    }
-    Ok(proxy)
+        &[target, root(ctx, "computed.handler")],
+    )
+}
+
+fn store(ctx: &mut Ctx, target: &Value, bag: &Value) -> Js {
+    ctx.invoke(
+        root(ctx, "computed.store"),
+        root(ctx, "computed.map"),
+        &[target.clone(), bag.clone()],
+    )
 }
 pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let g = ctx.global_this();
@@ -192,7 +282,11 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         ("computed.names", &g, "__computedStyleNames"),
         ("computed.prop", &g, "__computedStyleProp"),
     ] {
-        let value = ctx.member_get(obj, prop)?;
+        let value = if prop.starts_with("__") {
+            host_get(ctx, prop)
+        } else {
+            ctx.member_get(obj, prop)?
+        };
         ctx.set_realm_value_for_host(&g, key, value);
     }
     ctx.set_realm_value_for_host(&g, "computed.map", map);

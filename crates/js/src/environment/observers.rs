@@ -12,12 +12,55 @@ mod mutation;
 struct Registry {
     next: Cell<usize>,
     pending: Cell<bool>,
+    lazy_frames: RefCell<BTreeMap<usize, usize>>,
     mutations: RefCell<indexmap::IndexMap<usize, Vec<mutation::Target>>>,
     geometry: RefCell<BTreeMap<usize, geometry::Observation>>,
 }
 fn registry(ctx: &Ctx) -> Rc<Registry> {
     ctx.realm_resource_for_host(&ctx.global_this()).unwrap()
 }
+// Use the same layout observations as page scripts, with a fresh observer
+// ID per navigation so a previous intersection cannot suppress delivery.
+pub(super) fn defer_frame(ctx: &mut Ctx, el: &Value, node: NodeId) -> Js<()> {
+    let reg = registry(ctx);
+    if reg.lazy_frames.borrow().contains_key(&node.0) {
+        return Ok(());
+    }
+    let id = reg.next.get() + 1;
+    reg.next.set(id);
+    let obj = ctx.new_object_with_proto(&Null);
+    let callback = ctx.new_native_fn(
+        "resumeFrame",
+        1,
+        Rc::new(move |ctx, _, args| {
+            for entry in items(ctx, arg(args, 0))? {
+                if flag(ctx, &entry, "isIntersecting")? {
+                    let el = ctx.member_get(&entry, "target")?;
+                    if cancel_frame(ctx, node)? && flag(ctx, &el, "isConnected")? {
+                        frames::resume(ctx, &el)?;
+                    }
+                }
+            }
+            Ok(Undefined)
+        }),
+    );
+    ctx.member_set(&obj, "callback", callback)?;
+    geometry::init(ctx, &obj, &Undefined)?;
+    geometry::operation(ctx, obj, id, true, "observe", std::slice::from_ref(el))?;
+    reg.lazy_frames.borrow_mut().insert(node.0, id);
+    Ok(())
+}
+
+pub(super) fn cancel_frame(ctx: &mut Ctx, node: NodeId) -> Js<bool> {
+    let reg = registry(ctx);
+    let Some(id) = reg.lazy_frames.borrow_mut().remove(&node.0) else {
+        return Ok(false);
+    };
+    reg.geometry.borrow_mut().remove(&id);
+    retain(ctx, id, Undefined)?;
+    Ok(true)
+}
+
 fn retain(ctx: &mut Ctx, id: usize, obj: Value) -> Js<()> {
     let all = root(ctx, "observers.active");
     if matches!(obj, Undefined) {
@@ -49,46 +92,7 @@ fn dispatch(ctx: &mut Ctx, name: &str, obj: Value, list: Value) {
         timers::report(ctx, &err);
     }
 }
-fn fonts(ctx: &mut Ctx) -> Js<()> {
-    let doc = global(ctx, "document")?;
-    let fonts = object(
-        ctx,
-        &[
-            ("status", Value::str("loaded")),
-            ("size", Num(0.)),
-            ("onloading", Null),
-            ("onloadingdone", Null),
-            ("onloadingerror", Null),
-        ],
-    )?;
-    let ready = promise(ctx, Ok(fonts.clone()))?;
-    ctx.member_set(&fonts, "ready", ready)?;
-    noop(
-        ctx,
-        &fonts,
-        "add clear forEach addEventListener removeEventListener",
-    )?;
-    methods(
-        ctx,
-        &fonts,
-        &[
-            ("load", 0),
-            ("check", 0),
-            ("delete", 0),
-            ("has", 0),
-            ("dispatchEvent", 0),
-        ],
-        |ctx, _, op, _| {
-            if op == "load" {
-                let list = ctx.make_array(vec![]);
-                promise(ctx, Ok(list))
-            } else {
-                Ok(Bool(op == "check"))
-            }
-        },
-    )?;
-    hidden(ctx, &doc, "fonts", fonts)
-}
+mod fonts;
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let g = ctx.global_this();
     ctx.set_realm_resource_for_host(&g, Rc::new(Registry::default()));
@@ -149,7 +153,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
             hidden(ctx, &p, op, f)?;
         }
     }
-    fonts(ctx)?;
+    fonts::install(ctx)?;
     mutation::install(ctx, &g)?;
     geometry::install(ctx, &g)
 }

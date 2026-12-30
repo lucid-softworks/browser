@@ -16,6 +16,8 @@ pub(super) enum Kind {
     Page,
     Keyframe,
     Descriptor,
+    FontFace,
+    PositionTry,
 }
 #[derive(Clone, Default)]
 pub(super) struct Block {
@@ -39,7 +41,8 @@ impl Block {
             kind,
             ..Self::default()
         };
-        for part in split(text, |c| c == ';') {
+        let text = css::strip_comments(text);
+        for part in split(&text, |c| c == ';') {
             let Some(i) = find(part, ':') else { continue };
             let mut name = unescape(part[..i].trim());
             if name.is_empty() {
@@ -62,7 +65,10 @@ impl Block {
         b
     }
     fn raw(&self) -> bool {
-        matches!(self.kind, Kind::Descriptor | Kind::Keyframe)
+        matches!(
+            self.kind,
+            Kind::Descriptor | Kind::FontFace | Kind::Keyframe
+        )
     }
     fn put(&mut self, n: &str, value: String, imp: bool, parsing: bool) {
         if !n.starts_with("--") {
@@ -94,7 +100,9 @@ impl Block {
             if parsing && *old && !imp {
                 return;
             }
-            if *old != imp || parsing && logical(n).is_some() {
+            // CSSOM setProperty updates in place. Moving a declaration when
+            // its priority changes skips the next entry in an indexed loop.
+            if parsing && (*old != imp || logical(n).is_some()) {
                 self.entries.shift_remove(n);
             }
         }
@@ -110,6 +118,11 @@ impl Block {
         }
     }
     pub fn set(&mut self, name: &str, v: &str, imp: bool, parsing: bool) {
+        if self.kind == Kind::PositionTry && (imp || !css::position_try_descriptor(name)) {
+            return;
+        }
+        let original = v;
+        let v = css::strip_comments(v);
         let v = v.trim();
         if v.is_empty() {
             self.entries.shift_remove(name);
@@ -117,6 +130,20 @@ impl Block {
                 for &k in longhands(name) {
                     self.entries.shift_remove(k);
                 }
+            }
+            return;
+        }
+        if self.kind == Kind::FontFace
+            && matches!(name, "font-weight" | "font-stretch" | "font-style")
+        {
+            if let Some(range) = style::font_face_range(name, v) {
+                self.put(name, range, imp, parsing);
+            }
+            return;
+        }
+        if self.kind == Kind::FontFace && name == "unicode-range" {
+            if let Some(ranges) = css::serialize_unicode_ranges(original) {
+                self.put(name, ranges, imp, parsing);
             }
             return;
         }
@@ -147,7 +174,7 @@ impl Block {
             return;
         }
         if name == "font" && !wide(v) {
-            for &k in FONT_VARIANT_LONGHANDS {
+            for &k in longhands(name) {
                 self.entries.shift_remove(k);
             }
         }
@@ -189,9 +216,15 @@ impl Block {
                 }
             }
         }
-        self.entries
-            .get(name)
-            .map_or_else(String::new, |(s, _)| s.clone())
+        // Keep the original HSL components for the cascade. Only the CSSOM
+        // representation uses rounded sRGB bytes for nested legacy colors.
+        let Some((value, _)) = self.entries.get(name) else {
+            return String::new();
+        };
+        if COLOR_LONGHANDS.contains(&name) && value.to_ascii_lowercase().starts_with("color-mix(") {
+            return style::serialize_color_mix(value).unwrap_or_else(|| value.clone());
+        }
+        value.clone()
     }
     fn contiguous(&self, keys: &[&str], name: &str) -> bool {
         let Some(group) = logical(name) else {
@@ -251,6 +284,13 @@ impl Block {
             }
             out.push_str(&prop);
             out.push_str(": ");
+            if group
+                && val.is_none()
+                && COLOR_LONGHANDS.contains(&name.as_str())
+                && value.to_ascii_lowercase().starts_with("color-mix(")
+            {
+                val = style::serialize_color_mix(value);
+            }
             out.push_str(val.as_ref().unwrap_or(value));
             if *imp {
                 out.push_str(" !important")

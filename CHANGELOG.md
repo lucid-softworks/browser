@@ -4,6 +4,31 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [0.1.9](https://github.com/lucid-softworks/browser/compare/v0.1.8...v0.1.9) - 2026-12-26
+
+### Build & CI
+
+- *(js)* update Lumen to v0.1.19 ([#1189](https://github.com/lucid-softworks/browser/pull/1189))
+
+### Fixed
+
+- *(layout)* clip image fallback text to the resolved box ([#1186](https://github.com/lucid-softworks/browser/pull/1186))
+- *(engine)* paint sharp inset shadows along the rounded padding edge ([#1185](https://github.com/lucid-softworks/browser/pull/1185))
+- *(layout)* center single-line editors inside flex and grid inputs ([#1182](https://github.com/lucid-softworks/browser/pull/1182))
+- *(engine)* keep loaded images when earlier requests fill the page budget ([#1166](https://github.com/lucid-softworks/browser/pull/1166))
+- *(js)* preserve the creator origin of blob worker scripts ([#1174](https://github.com/lucid-softworks/browser/pull/1174))
+- *(js)* update Lumen to v0.1.18 for reentrant worker WebAssembly ([#1187](https://github.com/lucid-softworks/browser/pull/1187))
+- *(js)* route dedicated worker messages through their owning realm ([#1171](https://github.com/lucid-softworks/browser/pull/1171))
+- *(js)* initialize WebAssembly in dedicated worker realms ([#1169](https://github.com/lucid-softworks/browser/pull/1169))
+- *(layout)* measure auto-height flex items before resolving percentage children ([#1178](https://github.com/lucid-softworks/browser/pull/1178))
+- *(layout)* reserve fixed-width block content in flex item automatic minima ([#1177](https://github.com/lucid-softworks/browser/pull/1177))
+- *(layout)* size block images and honor nowrap in channel rows ([#1165](https://github.com/lucid-softworks/browser/pull/1165))
+- *(style)* reset border width when shorthands omit the line style ([#1183](https://github.com/lucid-softworks/browser/pull/1183))
+
+### Maintenance
+
+- update Cargo.lock dependencies
+
 ## [0.1.8](https://github.com/lucid-softworks/browser/compare/v0.1.7...v0.1.8) - 2026-12-26
 
 ### Added

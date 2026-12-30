@@ -9,6 +9,24 @@ mod schema;
 type Js<T = Value> = Result<T, Value>;
 struct Db<'a>(&'a mut Ctx);
 
+/// A transaction accepts requests until the creation checkpoint ends,
+/// then only during dispatch of its own request events.
+struct Checkpoint(u64);
+
+pub(super) fn end_checkpoint(ctx: &mut Ctx) {
+    if let Some(current) = ctx.op_state().get_mut::<Checkpoint>() {
+        current.0 = current.0.wrapping_add(1);
+    }
+}
+
+fn checkpoint(ctx: &mut Ctx) -> f64 {
+    if let Some(current) = ctx.op_state().get::<Checkpoint>() {
+        return current.0 as f64;
+    }
+    ctx.op_state().put(Checkpoint(0));
+    0.
+}
+
 fn arg(args: &[Value], i: usize) -> Value {
     args.get(i).cloned().unwrap_or(Undefined)
 }
@@ -120,9 +138,7 @@ impl Db<'_> {
             }),
         );
         let bound = self.call("idb.bind", &job, std::slice::from_ref(obj))?;
-        self.0
-            .enqueue_microtask_for_host(bound, self.root("browser.microtaskError"));
-        Ok(())
+        timers::queue_task(self.0, bound)
     }
     fn fire(&mut self, obj: &Value, name: &str, event: &Value) -> Js<()> {
         self.set(event, "type", Value::str(name))?;
@@ -142,6 +158,7 @@ impl Db<'_> {
             if let Err(e) = self.0.invoke(f, obj.clone(), std::slice::from_ref(event)) {
                 self.call("browser.microtaskError", &Undefined, &[e])?;
             }
+            microtask_checkpoint(self.0);
         }
         Ok(())
     }
@@ -215,29 +232,51 @@ impl Db<'_> {
     }
     fn drain(&mut self, tx: &Value) -> Js<()> {
         let state = self.slot(tx)?;
-        let queue = self.get(&state, "queue")?;
-        let mut i = 0;
-        while i < self.len(&queue)? && !self.flag(&state, "aborted")? {
-            let task = self.get(&queue, &i.to_string())?;
-            i += 1;
+        // Run one request per task. A keep-alive listener can keep adding
+        // requests until a separate task runs and releases the transaction.
+        let task = self.get(&state, "head")?;
+        if !absent(&task) && !self.flag(&state, "aborted")? {
+            let next = self.get(&task, "next")?;
+            self.set(&state, "head", next.clone())?;
+            if absent(&next) {
+                self.set(&state, "tail", Null)?;
+            }
             let req = self.get(&task, "request")?;
             let result = self.execute(&task);
             let event = Value::Obj(self.0.new_object());
+            self.set(&state, "dispatching", Bool(true))?;
             self.finish(&req, result.clone(), &event)?;
             if let Err(e) = result {
                 self.fire(tx, "error", &event)?;
                 self.set(&state, "aborted", Bool(true))?;
                 self.set(tx, "error", e)?;
             }
+            self.set(&state, "dispatching", Bool(false))?;
+            if !absent(&self.get(&state, "head")?) && !self.flag(&state, "aborted")? {
+                return self.schedule(tx, "drain");
+            }
         }
         self.set(&state, "finished", Bool(true))?;
-        self.set(&state, "queue", Null)?;
-        let name = if self.flag(&state, "aborted")? {
-            "abort"
-        } else {
-            "complete"
-        };
-        self.fire(tx, name, &Value::Obj(self.0.new_object()))
+        self.fields(&state, &[("head", Null), ("tail", Null)])?;
+        let aborted = self.flag(&state, "aborted")?;
+        let name = if aborted { "abort" } else { "complete" };
+        self.fire(tx, name, &Value::Obj(self.0.new_object()))?;
+        let open = self.get(&state, "openRequest")?;
+        if !absent(&open) {
+            let db = self.get(tx, "db")?;
+            let conn = self.slot(&db)?;
+            self.set(&conn, "upgrade", Null)?;
+            self.set(&open, "transaction", Null)?;
+            self.set(&state, "openRequest", Null)?;
+            let result = if aborted {
+                self.set(&conn, "closed", Bool(true))?;
+                Err(self.err("AbortError"))
+            } else {
+                Ok(db)
+            };
+            self.finish(&open, result, &Value::Obj(self.0.new_object()))?;
+        }
+        Ok(())
     }
 }
 

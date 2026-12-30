@@ -22,19 +22,6 @@ pub fn collect_script_sources(doc: &dom::Document, base: &str) -> Vec<ScriptSour
 }
 
 fn collect_script_slots(doc: &dom::Document, base: &str) -> Vec<(dom::NodeId, ScriptSource)> {
-    fn is_js_type(ty: Option<&str>) -> bool {
-        match ty {
-            None => true,
-            Some(t) => {
-                let t = t.trim().to_ascii_lowercase();
-                t.is_empty()
-                    || t == "text/javascript"
-                    || t == "application/javascript"
-                    || t == "text/ecmascript"
-                    || t == "application/ecmascript"
-            }
-        }
-    }
     fn walk(
         doc: &dom::Document,
         id: dom::NodeId,
@@ -43,7 +30,7 @@ fn collect_script_slots(doc: &dom::Document, base: &str) -> Vec<(dom::NodeId, Sc
     ) {
         if let dom::NodeData::Element(e) = &doc.get(id).data {
             if e.tag == "script" {
-                if is_js_type(e.attrs.get("type").map(String::as_str)) {
+                if e.script_type() == dom::ScriptType::Classic {
                     // External: HTML `src`, or SVG `href` / `xlink:href` (SVG script elements).
                     let ext = e
                         .attrs
@@ -51,7 +38,18 @@ fn collect_script_slots(doc: &dom::Document, base: &str) -> Vec<(dom::NodeId, Sc
                         .or_else(|| e.attrs.get("href"))
                         .or_else(|| e.attrs.get("xlink:href"));
                     if let Some(src) = ext {
-                        if let Some(abs) = resolve_url(base, src) {
+                        let src = src.trim_ascii();
+                        let url = if src
+                            .get(..5)
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+                        {
+                            // An embedded script is still an external script:
+                            // preserve currentScript, ordering and byte limits.
+                            Some(format!("data:{}", &src[5..]))
+                        } else {
+                            resolve_url(base, src)
+                        };
+                        if let Some(abs) = url {
                             out.push((id, ScriptSource::External(abs)));
                         }
                     } else {
@@ -105,7 +103,7 @@ pub fn collect_module_entries(doc: &dom::Document, base: &str) -> Vec<ModuleEntr
     collect_module_scripts(doc, base).0
 }
 
-/// Exact bare names in top-level imports. Record the first entry that can see each
+/// Exact bare names and normalized URL keys in top-level imports. Record the first entry that can see each
 /// mapping so a later script cannot change an earlier module graph.
 #[derive(Default)]
 struct ImportMap {
@@ -121,9 +119,16 @@ impl ImportMap {
             return;
         };
         for (name, value) in imports {
-            if name.is_empty() || !is_bare_specifier(name) {
+            if name.is_empty() {
                 continue;
             }
+            let key = if is_bare_specifier(name) {
+                name.clone()
+            } else if let Some(url) = wurl::resolve(name, base) {
+                url
+            } else {
+                continue;
+            };
             let target = value
                 .as_str()
                 .filter(|s| !is_bare_specifier(s))
@@ -131,9 +136,17 @@ impl ImportMap {
                 .filter(|url| !url.starts_with("file:") || base.starts_with("file:"))
                 .filter(|url| !name.ends_with('/') || url.ends_with('/'));
             // An invalid address blocks the name, including in subsequent maps.
-            self.imports
-                .entry(name.clone())
-                .or_insert((first_entry, target));
+            self.imports.entry(key).or_insert((first_entry, target));
+        }
+    }
+
+    // Normalize the module specifier against its importing module. Map keys
+    // themselves were normalized against the document when registered.
+    fn resolve_url(&self, name: &str, referrer: &str, entry: usize) -> Option<String> {
+        let url = wurl::resolve(name.trim(), referrer)?;
+        match self.imports.get(&url) {
+            Some((first, target)) if entry >= *first => target.clone(),
+            _ => Some(url),
         }
     }
 
@@ -159,13 +172,11 @@ fn collect_module_scripts(doc: &dom::Document, base: &str) -> (Vec<ModuleEntry>,
                 continue;
             }
         };
-        let Some(ty) = e.attrs.get("type").map(|t| t.trim()) else {
-            continue;
+        let module = match e.script_type() {
+            dom::ScriptType::Module => true,
+            dom::ScriptType::ImportMap => false,
+            _ => continue,
         };
-        let module = ty.eq_ignore_ascii_case("module");
-        if !module && !ty.eq_ignore_ascii_case("importmap") {
-            continue;
-        }
         if let Some(src) = e.attrs.get("src") {
             if module {
                 if let Some(url) = resolve_url(base, src) {
@@ -325,6 +336,14 @@ pub(crate) fn extract_specifiers(src: &str) -> Vec<SpecifierRef> {
                         }
                         if k < n && (b[k] == b'"' || b[k] == b'\'') {
                             if let Some((spec, end)) = read_string(b, k) {
+                                // A chunk loader such as import("./" + filename) needs the
+                                // complete expression resolved at runtime. Fetching its prefix
+                                // as a module would request the asset directory instead.
+                                let next = b[end..].iter().find(|c| !c.is_ascii_whitespace());
+                                if !matches!(next, Some(b')' | b',')) {
+                                    i = end;
+                                    continue;
+                                }
                                 out.push(SpecifierRef {
                                     start: k,
                                     end,
@@ -564,7 +583,7 @@ fn build_module_graph(
                         continue;
                     };
                     mapped.to_owned()
-                } else if let Some(resolved) = wurl::resolve(sp.spec.trim(), &base) {
+                } else if let Some(resolved) = maps.resolve_url(&sp.spec, &base, entry) {
                     resolved
                 } else {
                     notes.push(format!(
@@ -574,11 +593,17 @@ fn build_module_graph(
                     continue;
                 };
                 let scheme = resolved.split(':').next().unwrap_or("");
-                if !matches!(scheme, "http" | "https" | "file") {
+                if !matches!(scheme, "http" | "https" | "file")
+                    && !(scheme == "ipfs" && page_url.starts_with("ipfs://"))
+                {
                     notes.push(format!("[skipped non-loadable import: {}]", sp.spec));
                     continue;
                 }
-                replacements.push((sp.start, sp.end, json_str(&resolved)));
+                // Preserve the original request if rewriting would apply a
+                // second mapping to the first mapping's target at link time.
+                if !maps.imports.contains_key(&resolved) {
+                    replacements.push((sp.start, sp.end, json_str(&resolved)));
+                }
                 if !entry_indices.contains_key(&resolved) {
                     entry_indices.insert(resolved.clone(), entry);
                     next.push(resolved);
@@ -599,10 +624,10 @@ fn build_module_graph(
     // and computed dynamic imports at link time with the same document map.
     if !maps.imports.is_empty() {
         modules.resolve_import = Some(Box::new(move |name, referrer| {
-            if !is_bare_specifier(name) {
-                return wurl::resolve(name, referrer);
-            }
             let entry = entry_indices.get(referrer).copied().unwrap_or(usize::MAX);
+            if !is_bare_specifier(name) {
+                return maps.resolve_url(name, referrer, entry);
+            }
             maps.resolve(name, entry).map(str::to_owned)
         }));
     }
@@ -623,12 +648,7 @@ pub fn run_modules(doc: dom::Document, page_url: &str) -> (dom::Document, Vec<St
     let observer = net::NetworkObserver::current();
     let fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send> = Box::new(move |u: &str| {
         let _scope = observer.enter();
-        net::fetch(u).ok().map(|r| {
-            (
-                String::from_utf8_lossy(&r.body).into_owned(),
-                r.content_type,
-            )
-        })
+        fetch_script_source(u)
     });
     let request_fetcher = build_request_fetcher();
     let cookie_getter = build_cookie_getter();
@@ -653,6 +673,47 @@ pub fn run_modules(doc: dom::Document, page_url: &str) -> (dom::Document, Vec<St
     (doc, out)
 }
 
+/// A script data URL uses the same fragment removal and percent-before-base64
+/// decoding as Fetch, without a network request.
+fn data_script(url: &str) -> Option<(Vec<u8>, String)> {
+    let (meta, bytes) = data_payload(url)?;
+    let mime = meta.split(';').next()?.trim_ascii().to_ascii_lowercase();
+    (bytes.len() <= MAX_SCRIPT_BYTES
+        && dom::ScriptType::from_label(&mime) == dom::ScriptType::Classic)
+        .then_some((bytes, mime))
+}
+
+fn fetch_script_source(u: &str) -> Option<(String, String)> {
+    if u.starts_with("data:") {
+        let (bytes, mime) = data_script(u)?;
+        return Some((String::from_utf8_lossy(&bytes).into_owned(), mime));
+    }
+    net::fetch(u).ok().map(|r| {
+        (
+            String::from_utf8_lossy(&r.body).into_owned(),
+            r.content_type,
+        )
+    })
+}
+
+// Retain at most one script budget per in-flight download. Keep counting
+// oversize bodies for diagnostics without copying the rest into the batch.
+fn fetch_classic(url: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let mut size = 0usize;
+    net::fetch_streaming(url, &mut |chunk| {
+        size = size.saturating_add(chunk.len());
+        if size <= MAX_SCRIPT_BYTES {
+            bytes.extend_from_slice(chunk);
+        }
+    })
+    .map_err(|e| format!("[failed to load script: {url} — {e}]"))?;
+    if size > MAX_SCRIPT_BYTES {
+        return Err(format!("[skipped large script: {url} ({size} bytes)]"));
+    }
+    Ok(bytes)
+}
+
 #[derive(Default)]
 struct ExternalScripts {
     requests: usize,
@@ -669,19 +730,25 @@ impl ExternalScripts {
         if self.bytes >= MAX_EXTERNAL_SCRIPT_BYTES {
             return Err(format!("[skipped script (byte limit reached): {url}]"));
         }
-        before_fetch();
         self.requests += 1;
-        let response =
-            net::fetch(url).map_err(|e| format!("[failed to load script: {url} — {e}]"))?;
-        let size = response.body.len();
-        if size > MAX_SCRIPT_BYTES {
-            return Err(format!("[skipped large script: {url} ({size} bytes)]"));
-        }
+        let bytes = if url.starts_with("data:") {
+            data_script(url)
+                .ok_or_else(|| "[invalid script data URL]".to_owned())?
+                .0
+        } else {
+            before_fetch();
+            fetch_classic(url)?
+        };
+        self.accept(url, bytes)
+    }
+
+    fn accept(&mut self, url: &str, bytes: Vec<u8>) -> Result<String, String> {
+        let size = bytes.len();
         if size > MAX_EXTERNAL_SCRIPT_BYTES - self.bytes {
             return Err(format!("[skipped script (byte limit exceeded): {url}]"));
         }
         self.bytes += size;
-        Ok(String::from_utf8_lossy(&response.body).into_owned())
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 }
 
@@ -796,7 +863,65 @@ pub(crate) fn start_session(
     // Classic scripts, in document order.
     let mut classic: Vec<(Option<usize>, String)> = Vec::new();
     let mut external = ExternalScripts::default();
-    for (node, item) in collect_script_slots(&doc, base) {
+    let mut slots = collect_script_slots(&doc, base).into_iter();
+    while !slots.as_slice().is_empty() {
+        let pending = slots.as_slice();
+        // Only overlap adjacent deferred network scripts. Reserve enough
+        // budget even if every response reaches the per-script ceiling.
+        let available = (MAX_EXTERNAL_SCRIPTS - external.requests)
+            .min((MAX_EXTERNAL_SCRIPT_BYTES - external.bytes) / MAX_SCRIPT_BYTES);
+        let count = pending
+            .iter()
+            .take(4.min(available))
+            .take_while(|(id, source)| {
+                let ScriptSource::External(url) = source else {
+                    return false;
+                };
+                let dom::NodeData::Element(el) = &doc.get(*id).data else {
+                    return false;
+                };
+                (url.starts_with("https://") || url.starts_with("http://"))
+                    && el.attrs.contains_key("defer")
+                    && !el.attrs.contains_key("async")
+            })
+            .count();
+        if count > 1 {
+            if let Some(paint) = preview.take() {
+                paint();
+            }
+            external.requests += count;
+            std::thread::scope(|scope| {
+                let jobs: Vec<_> = pending[..count]
+                    .iter()
+                    .map(|(id, source)| {
+                        let ScriptSource::External(url) = source else {
+                            unreachable!()
+                        };
+                        let observer = net::NetworkObserver::current();
+                        let job = std::thread::Builder::new().spawn_scoped(scope, move || {
+                            let _scope = observer.enter();
+                            fetch_classic(url)
+                        });
+                        (id, url, job)
+                    })
+                    .collect();
+                // Commit sources and errors in document order, regardless
+                // of completion order. Fall back locally if spawning failed.
+                for (id, url, job) in jobs {
+                    let response = match job {
+                        Ok(job) => job.join().unwrap(),
+                        Err(_) => fetch_classic(url),
+                    };
+                    match response.and_then(|bytes| external.accept(url, bytes)) {
+                        Ok(src) => classic.push((Some(id.0), src)),
+                        Err(note) => notes.push(note),
+                    }
+                }
+            });
+            slots.nth(count - 1);
+            continue;
+        }
+        let (node, item) = slots.next().unwrap();
         match item {
             ScriptSource::Inline(src) => {
                 if src.len() > MAX_SCRIPT_BYTES {
@@ -825,7 +950,14 @@ pub(crate) fn start_session(
             paint();
         }
     }
-    let (entries, module_sources, mod_notes) = build_module_graph(&doc, base);
+    let (entries, mut module_sources, mod_notes) = build_module_graph(&doc, base);
+    let preload_observer = net::NetworkObserver::current();
+    module_sources.preload = Some(std::sync::Arc::new(move |url| {
+        let _scope = preload_observer.enter();
+        let r = net::fetch(url).ok()?;
+        ((200..300).contains(&r.status) && r.body.len() <= MAX_MODULE_BYTES)
+            .then(|| String::from_utf8_lossy(&r.body).into_owned())
+    }));
     notes.extend(mod_notes);
 
     // Note: we previously short-circuited to `(None, …)` when a page had no scripts. That left
@@ -837,12 +969,7 @@ pub(crate) fn start_session(
     let observer = net::NetworkObserver::current();
     let fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send> = Box::new(move |u: &str| {
         let _scope = observer.enter();
-        net::fetch(u).ok().map(|r| {
-            (
-                String::from_utf8_lossy(&r.body).into_owned(),
-                r.content_type,
-            )
-        })
+        fetch_script_source(u)
     });
     let request_fetcher = build_request_fetcher();
     let ws_connector = build_ws_connector();
@@ -911,6 +1038,75 @@ mod import_map_tests {
     }
 
     #[test]
+    fn url_import_keys_match_the_resolved_request_and_respect_blocking() {
+        let mut map = ImportMap::default();
+        map.register(
+            r#"{"imports":{"/assets/old.js":"./new.js","./blocked.js":null}}"#,
+            "https://site.test/app/",
+            1,
+        );
+        let base = "https://site.test/assets/main.js";
+        assert_eq!(
+            map.resolve_url("./old.js", base, 0).as_deref(),
+            Some("https://site.test/assets/old.js")
+        );
+        assert_eq!(
+            map.resolve_url("../assets/old.js", base, 1).as_deref(),
+            Some("https://site.test/app/new.js")
+        );
+        assert_eq!(map.resolve_url("/app/blocked.js", base, 1), None);
+        assert_eq!(
+            map.resolve_url("./old.js", "https://other.test/assets/", 1)
+                .as_deref(),
+            Some("https://other.test/assets/old.js")
+        );
+    }
+
+    #[test]
+    fn module_graph_remaps_static_and_dynamic_urls_once() {
+        let dir = std::env::temp_dir().join(format!("engine_url_map_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(
+            dir.join("assets/app.js"),
+            r#"
+            import { value } from "./old.js";
+            document.body.dataset.static = value;
+            const path = "./old.js";
+            import(path).then(mod => document.body.dataset.dynamic = mod.value);
+        "#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("new.js"), "export const value = 'loaded';").unwrap();
+        let page = dir.join("index.html");
+        std::fs::write(
+            &page,
+            r#"<body>
+            <script type="importmap">{"imports":{
+              "./assets/old.js":"./new.js","./new.js":"./wrong.js"
+            }}</script>
+            <script type="module" src="./assets/app.js"></script>"#,
+        )
+        .unwrap();
+        let url = format!(
+            "file:///{}",
+            page.to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        let mut engine = Engine::new();
+        assert_eq!(engine.load_url(&url), 0);
+        let _ = std::fs::remove_dir_all(dir);
+        for attr in ["data-static", "data-dynamic"] {
+            assert_eq!(
+                engine.body_attr(attr).as_deref(),
+                Some("loaded"),
+                "{:?}",
+                engine.console_lines()
+            );
+        }
+    }
+
+    #[test]
     fn import_map_runtime_does_not_fetch_blocked_names_as_relative_urls() {
         let doc = html::parse(
             r#"
@@ -926,6 +1122,61 @@ mod import_map_tests {
             resolve("./local.js", &entries[0]).as_deref(),
             Some("https://site.test/app/local.js")
         );
+    }
+
+    #[test]
+    fn prefetch_ignores_chunk_prefixes_but_keeps_literal_dynamic_imports() {
+        let found = extract_specifiers(
+            r#"import("./"+chunk(id)); import('./fixed.js' ); import('data.json', options)"#,
+        );
+        assert_eq!(
+            found.iter().map(|s| s.spec.as_str()).collect::<Vec<_>>(),
+            ["./fixed.js", "data.json"]
+        );
+    }
+
+    #[test]
+    fn mapped_runtime_upgrades_a_lazy_consent_element_with_fresh_storage() {
+        let dir = std::env::temp_dir().join(format!("engine_lazy_consent_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(
+            dir.join("assets/runtime.js"),
+            r#"export function load(name) { return import("./" + name + ".js"); }"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("assets/consent.js"),
+            r#"export function register() {
+                customElements.define("site-consent",class extends HTMLElement {
+                    connectedCallback() {
+                        if (this.dataset.required === "true" && !localStorage.getItem("decision")) {
+                            this.innerHTML="<button>Accept</button><button>Reject</button><button>Manage cookies</button>";
+                        }
+                    }
+                });
+            }"#).unwrap();
+        let page = dir.join("index.html");
+        std::fs::write(
+            &page,
+            r#"<!doctype html><body>
+            <script type="importmap">{"imports":{"runtime":"./assets/runtime.js"}}</script>
+            <script type="module">
+                import { load } from "runtime";
+                load("consent").then(m=>m.register());
+            </script>
+            <site-consent data-required="true"></site-consent>
+            </body>"#,
+        )
+        .unwrap();
+        let mut engine = Engine::new();
+        let url = format!(
+            "file:///{}",
+            page.to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        assert_eq!(engine.load_url(&url), 0);
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(engine.console_eval("Array.from(document.querySelectorAll('site-consent button'),b=>b.textContent).join('|')"),"Accept|Reject|Manage cookies","{:?}",engine.console_lines());
     }
 
     #[test]
@@ -975,4 +1226,38 @@ mod import_map_tests {
             engine.console_lines()
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn deferred_scripts_download_together_and_run_in_document_order() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let mut requests = HashMap::new();
+        for stream in listener.incoming().take(2).map(Result::unwrap) {
+            let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+            let request = lines.next().unwrap();
+            lines.take_while(|line| !line.is_empty()).for_each(drop);
+            requests.insert(
+                request.split_whitespace().nth(1).unwrap().to_owned(),
+                stream,
+            );
+        }
+        for (path, body) in [
+            ("/b.js", "document.title += 'B'"),
+            ("/a.js", "document.title = 'A'"),
+        ] {
+            let mut stream = requests.remove(path).unwrap();
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+        }
+    });
+    let doc = html::parse(
+        "<title>Start</title><script defer src='a.js'></script><script defer src='b.js'></script>",
+    );
+    let (_, doc, _) = start_session(doc, &base, &base, None, None::<fn()>);
+    server.join().unwrap();
+    let title = doc.get(doc.title_element().unwrap());
+    assert!(matches!(&doc.get(title.children[0]).data, dom::NodeData::Text(text) if text == "AB"));
 }

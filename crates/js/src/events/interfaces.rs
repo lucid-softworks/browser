@@ -19,6 +19,16 @@ type Class = (
 const CLASSES: &[Class] = &[
     ("Event", "", &[]),
     ("CustomEvent", "Event", &[("detail", Nil)]),
+    (
+        "ToggleEvent",
+        "Event",
+        &[("newState", Empty), ("oldState", Empty), ("source", Nil)],
+    ),
+    (
+        "CommandEvent",
+        "Event",
+        &[("command", Empty), ("source", Nil)],
+    ),
     ("UIEvent", "Event", &[("view", Nil), ("detail", Zero)]),
     ("FocusEvent", "UIEvent", &[("relatedTarget", Nil)]),
     (
@@ -251,8 +261,26 @@ pub(super) fn members(ctx: &mut Ctx, obj: &Value, name: &str, init: &Value, bag:
                 Array => ctx.make_array(vec![]),
             };
         }
+        if name == "ToggleEvent" {
+            if key == "source" {
+                if !matches!(v, Null) {
+                    aria::receiver(ctx, &v)?;
+                }
+            } else {
+                v = Value::str(ctx.coerce_string(&v)?);
+            }
+            ctx.member_set(bag, key, v)?;
+            continue;
+        }
         if matches!(key, "view" | "relatedTarget") && !matches!(v, Null) && v.as_obj().is_none() {
             return Err(ctx.make_error("TypeError", "Event target must be an object or null"));
+        }
+        if matches!(key, "screenX" | "screenY" | "clientX" | "clientY") {
+            let coordinate = ctx.coerce_number(&v)?;
+            if !coordinate.is_finite() {
+                return Err(ctx.make_error("TypeError", "Mouse coordinates must be finite"));
+            }
+            v = Num(coordinate);
         }
         if key == "request" && !v.boolean_value(ctx) {
             return Err(ctx.make_error("TypeError", "FetchEvent requires a request"));
@@ -417,6 +445,8 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                 "returnValue",
                 "cancelBubble",
             ],
+            "ToggleEvent" => &["oldState", "newState", "source"],
+            "MouseEvent" => &["pageX", "pageY", "offsetX", "offsetY", "x", "y"],
             "CookieChangeEvent" | "ExtendableCookieChangeEvent" => &["changed", "deleted"],
             _ => &[],
         };
@@ -453,6 +483,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         ("Event", "stopPropagation", 0),
         ("Event", "stopImmediatePropagation", 0),
         ("Event", "composedPath", 0),
+        ("InputEvent", "getTargetRanges", 0),
         ("Event", "initEvent", 3),
         ("CustomEvent", "initCustomEvent", 4),
         ("UIEvent", "initUIEvent", 5),

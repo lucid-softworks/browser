@@ -113,6 +113,10 @@ fn trap(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
         };
         node::bound(ctx, &el, id, &k)?
     } else {
+        // Web IDL named properties cannot shadow inherited members.
+        if reflect(ctx, "has", &args[..2])?.boolean_value(ctx) {
+            return reflect(ctx, op, args);
+        }
         let Some(k) = qualified(ctx, id, &key) else {
             return reflect(ctx, op, args);
         };

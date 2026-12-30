@@ -1,11 +1,48 @@
 //! Copy RGBA rows directly between the renderer and Lumen typed arrays.
 use super::*;
+use paint::canvas::RasterImage;
+
+#[derive(Default)]
+pub(crate) struct Readbacks {
+    // The list may grow between submission and delivery of the frame.
+    pub(super) submitted: HashMap<usize, usize>,
+    rendered: HashMap<usize, (usize, RasterImage)>,
+}
+
+impl Readbacks {
+    pub(crate) fn commit(&mut self, pixels: Vec<(usize, u32, u32, Vec<u8>)>) {
+        self.rendered.clear();
+        for (id, w, h, rgba) in pixels {
+            if let Some(count) = self.submitted.remove(&id) {
+                self.rendered
+                    .insert(id, (count, RasterImage { w, h, rgba }));
+            }
+        }
+    }
+}
+
+// A full clear starts a new list. A pending frame from the old list must
+// not resurrect pixels, even if the new list grows to the same length.
+pub(super) fn discard(ctx: &mut Ctx, obj: &Value) -> Js<()> {
+    if let Some(id) = ctx
+        .member_get(obj, "__nodeId")?
+        .as_num_opt()
+        .filter(|n| *n >= 0.)
+    {
+        let state = host_state(ctx);
+        let mut cache = state.canvas_pixels.borrow_mut();
+        cache.submitted.remove(&(id as usize));
+        cache.rendered.remove(&(id as usize));
+    }
+    Ok(())
+}
+
 pub(super) const METHODS: &[(&str, usize)] = &[
     ("createImageData", 2),
     ("getImageData", 4),
     ("putImageData", 7),
 ];
-fn buffer(ctx: &mut Ctx, w: usize, h: usize) -> Js<Vec<u8>> {
+pub(super) fn buffer(ctx: &mut Ctx, w: usize, h: usize) -> Js<Vec<u8>> {
     // Same maximum pixel count as the software canvas renderer.
     let len = w
         .checked_mul(h)
@@ -19,7 +56,13 @@ fn typed(ctx: &mut Ctx, bytes: &[u8]) -> Js {
     ctx.typed_array_set_bytes(&data, bytes);
     Ok(data)
 }
-fn crop(out: &mut [u8], [w, h]: [usize; 2], src: &[u8], [cw, ch]: [usize; 2], [x, y]: [i32; 2]) {
+pub(super) fn crop(
+    out: &mut [u8],
+    [w, h]: [usize; 2],
+    src: &[u8],
+    [cw, ch]: [usize; 2],
+    [x, y]: [i32; 2],
+) {
     let (dx, sx) = ((-i64::from(x)).max(0) as usize, x.max(0) as usize);
     let (dy, sy) = ((-i64::from(y)).max(0) as usize, y.max(0) as usize);
     let cols = w.saturating_sub(dx).min(cw.saturating_sub(sx));
@@ -34,20 +77,49 @@ fn crop(out: &mut [u8], [w, h]: [usize; 2], src: &[u8], [cw, ch]: [usize; 2], [x
         }
     }
 }
-fn raster(ctx: &mut Ctx, obj: &Value) -> Js<Option<paint::canvas::RasterImage>> {
+fn read_into(
+    ctx: &mut Ctx,
+    obj: &Value,
+    node: Option<usize>,
+    out: &mut [u8],
+    size: [usize; 2],
+    origin: [i32; 2],
+) -> Js<()> {
     if !obj.boolean_value(ctx) {
-        return Ok(None);
+        return Ok(());
     }
     let el = ctx.member_get(obj, "canvas")?;
-    let w = ctx.member_get(&el, "width")?;
-    let h = ctx.member_get(&el, "height")?;
+    let [w, h] = dimensions(ctx, &el)?;
     let commands = ctx.member_get(obj, "__list")?;
+    let count = number(ctx, &commands, "length")? as usize;
+    if count == 0 {
+        return Ok(());
+    }
+    // A read of an unchanged frame only needs to copy the requested rows.
+    if let Some(id) = node {
+        let state = host_state(ctx);
+        let cache = state.canvas_pixels.borrow();
+        if let Some((_, img)) = cache
+            .rendered
+            .get(&id)
+            .filter(|(n, img)| *n == count && img.w == w as u32 && img.h == h as u32)
+        {
+            crop(
+                out,
+                size,
+                &img.rgba,
+                [img.w as usize, img.h as usize],
+                origin,
+            );
+            return Ok(());
+        }
+    }
     let record = object(
         ctx,
         &[
             ("id", Num(0.)),
-            ("width", w),
-            ("height", h),
+            ("width", Num(w.into())),
+            ("height", Num(h.into())),
             ("commands", commands),
         ],
     )?;
@@ -56,22 +128,25 @@ fn raster(ctx: &mut Ctx, obj: &Value) -> Js<Option<paint::canvas::RasterImage>> 
     let text = invoke(ctx, &json, "stringify", &[entries])?;
     let json = primitives::decode_lumen_string(&ctx.coerce_string(&text)?);
     let lists = paint::canvas::parse_canvas_lists(&json);
-    Ok(lists
-        .first()
-        .map(|cv| paint::canvas::rasterize_canvas(cv, None, &HashMap::new())))
+    let state = host_state(ctx);
+    let cache = state.canvas_pixels.borrow();
+    let prefix = node.and_then(|id| cache.rendered.get(&id));
+    if let Some(cv) = lists.first() {
+        let img = paint::canvas::rasterize_canvas_from(cv, None, &HashMap::new(), prefix);
+        crop(
+            out,
+            size,
+            &img.rgba,
+            [img.w as usize, img.h as usize],
+            origin,
+        );
+    }
+    Ok(())
 }
 pub(super) fn bitmap(ctx: &mut Ctx, obj: &Value, w: i32, h: i32) -> Js {
     let size = [w.max(1) as usize, h.max(1) as usize];
     let mut out = buffer(ctx, size[0], size[1])?;
-    if let Some(img) = raster(ctx, obj)? {
-        crop(
-            &mut out,
-            size,
-            &img.rgba,
-            [img.w as usize, img.h as usize],
-            [0, 0],
-        );
-    }
+    read_into(ctx, obj, None, &mut out, size, [0, 0])?;
     typed(ctx, &out)
 }
 fn image(ctx: &mut Ctx, obj: &Value, w: i32, h: i32, data: Value) -> Js {
@@ -182,29 +257,28 @@ pub(super) fn run(ctx: &mut Ctx, obj: &Value, d: &Shared, op: &str, args: &[Valu
     let size = size.map(|n| n as usize);
     let mut out = buffer(ctx, size[0], size[1])?;
     if op == "getImageData" {
-        if off {
-            if let Some(img) = raster(ctx, obj)? {
-                crop(
-                    &mut out,
-                    size,
-                    &img.rgba,
-                    [img.w as usize, img.h as usize],
-                    [x, y],
-                );
-            }
-        } else if let Some(id) = ctx
-            .member_get(obj, "__nodeId")?
-            .as_num_opt()
-            .filter(|n| *n >= 0.)
-        {
-            let state = host_state(ctx);
-            let map = state.canvas_pixels.borrow();
-            if let Some((cw, ch, px)) = map.get(&(id as usize)) {
-                crop(&mut out, size, px, [*cw as usize, *ch as usize], [x, y]);
-            }
-        }
+        let node = if off {
+            None
+        } else {
+            ctx.member_get(obj, "__nodeId")?
+                .as_num_opt()
+                .filter(|n| *n >= 0.)
+                .map(|id| id as usize)
+        };
+        read_into(ctx, obj, node, &mut out, size, [x, y])?;
+    }
+    let source = field(ctx, obj, "__colorSpace")?;
+    let dest = bitmap::space(
+        ctx,
+        arg(args, if op == "getImageData" { 4 } else { 2 }),
+        &source,
+    )?;
+    if dest != source.as_ref() {
+        bitmap::convert(&mut out, &source, dest);
     }
     let data = typed(ctx, &out)?;
     let result = Value::Obj(ctx.new_object());
-    image(ctx, &result, w, h, data)
+    image(ctx, &result, w, h, data)?;
+    ctx.member_set(&result, "colorSpace", Value::str(dest))?;
+    Ok(result)
 }

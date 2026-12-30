@@ -50,7 +50,7 @@ pub(super) fn geometry(ctx: &mut Ctx, id: NodeId, offset: f64) -> Option<(f64, f
         _ => 0.,
     };
     Some((
-        x as f64 + w as f64 * fraction,
+        (x - state.viewport_scroll_x.get()) as f64 + w as f64 * fraction,
         (y - state.viewport_scroll_y.get()) as f64,
         h as f64,
     ))
@@ -105,10 +105,10 @@ fn hit(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
     let state = host_state(ctx);
     let mut node = if finite && !outside {
         crate::forced_layout::ensure_layout_fresh(&state);
-        state
-            .hit_regions
-            .borrow()
-            .node_at(x as f32, y as f32 + state.viewport_scroll_y.get())
+        state.hit_regions.borrow().node_at(
+            x as f32 + state.viewport_scroll_x.get(),
+            y as f32 + state.viewport_scroll_y.get(),
+        )
     } else {
         None
     };
@@ -145,6 +145,11 @@ fn hit(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
         invoke(ctx, &range, "setStart", &args)?;
         invoke(ctx, &range, "setEnd", &args)?;
         return Ok(range);
+    }
+    if let Some(id) = node {
+        if let Some(shape) = svg_interfaces::members::graphics::hit_node(ctx, id, x, y)? {
+            node = Some(shape);
+        }
     }
     let mut elements = vec![];
     while let Some(id) = node {
@@ -286,13 +291,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
             Rc::new(move |ctx, _, _| {
                 let doc = global(ctx, "document")?;
                 match key {
-                    "activeElement" => {
-                        let _host = enter_host(ctx);
-                        match focused_node().filter(|&i| i < host_state(ctx).doc.borrow().len()) {
-                            Some(i) => wrap(ctx, NodeId(i)),
-                            None => ctx.member_get(&doc, "body"),
-                        }
-                    }
+                    "activeElement" => focus::active(ctx, None),
                     "scrollingElement" => ctx.member_get(&doc, "documentElement"),
                     "compatMode" => Ok(Value::str(if host_state(ctx).doc.borrow().quirks_mode {
                         "BackCompat"

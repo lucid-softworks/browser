@@ -130,6 +130,72 @@ For a local build instead:
 Install the Xcode command-line tools (`xcode-select --install`) and Rust. The shared desktop
 app is a Rust executable and uses Rune's Metal presentation.
 
+## Experimental decentralized navigation
+
+Set either gateway before starting Browser. Both are disabled by default. For example,
+with a local IPFS subdomain gateway on port 8080, use
+
+```sh
+BROWSER_IPFS_GATEWAY=http://localhost:8080 cargo run --locked -p browser-desktop -- --url ipns://docs.ipfs.tech/
+```
+
+- `BROWSER_IPFS_GATEWAY` accepts a subdomain gateway origin such as `https://dweb.link`.
+  Enter `ipfs://<CID>/path` or `ipns://<key-or-DNSLink-name>/path` in the address bar.
+  IPFS supports CIDv0 and CIDv1. IPNS keys must be libp2p-key CIDs.
+- `BROWSER_ENS_GATEWAY` accepts a suffix origin such as `https://eth.limo`.
+  Entering `alice.eth/docs/` opens `https://alice.eth.limo/docs/`. The gateway resolves ENS.
+  Explicit HTTP and HTTPS URLs keep their ordinary meaning.
+
+Use HTTPS for remote gateways. Only `localhost` accepts HTTP. Names must use ASCII DNS
+labels. Gateway operators see the requests and control the returned content. Browser
+does not verify it independently. The gateway’s HTTP(S) URL is the document origin for scripts,
+cookies and storage. The address bar and history keep the decentralized address for
+same-origin links and redirects. A **Gateway** label identifies these pages, and the
+status bar names the provider. Cross-origin redirects show the actual destination.
+This experiment covers top-level navigation.
+Use relative or HTTP(S) URLs for embedded resources.
+
+### Native IPFS and signed IPNS
+
+Set `BROWSER_IPFS_PEER` before launch to select the experimental Rust client for
+`ipfs://` and `ipns://`. Use a TCP multiaddress with a literal IPv4 or IPv6 address
+and the peer's ID. For example, replace `PEER_ID` below with the ID of a local node
+that already has the site’s blocks.
+
+```sh
+BROWSER_IPFS_PEER=/ip4/127.0.0.1/tcp/4001/p2p/PEER_ID cargo run --locked -p browser-desktop
+```
+
+The peer sees your network address and the names and block identifiers you request.
+Browser uses a fresh identity for each connection, opens no listener, serves no
+blocks and contacts only the configured peer by default. There is no automatic gateway fallback.
+Unset `BROWSER_IPFS_PEER` to return to configured gateways. Bare ENS names still
+use their separately configured gateway.
+
+- Set `BROWSER_IPFS_DISCOVERY=1` to allow one-hop provider discovery. If the
+  configured peer cannot supply a block, Browser asks it for providers over
+  Kademlia and tries up to four public TCP addresses on ports 1024 and above.
+  These peers can see your IP address and requested block IDs. Browser may
+  reuse a provider for subsequent blocks of that file. IPNS lookups still go
+  only to the configured peer. Offline mode always disables discovery.
+- **Verified IPFS** means Browser checked the document’s blocks against the requested
+  CID. It does not authenticate the author or verify external HTTP(S) resources.
+  Browser supports SHA-256 raw blocks and UnixFS files and directories, including
+  `index.html`. Each resource has a 15-second budget and limits of 64 blocks,
+  2 MiB per block and 16 MiB of assembled content.
+- For `ipns://`, use an Ed25519 libp2p-key CID. The peer must support Kademlia
+  and have a signed record pointing directly to `/ipfs/<CID>`. Browser verifies
+  the name, signature and expiry and rejects older records than those it has
+  retained. One peer can withhold a newer record. Navigation commits the resolved
+  `ipfs://` address so relative resources and reload stay on that snapshot.
+  Re-enter the name for a fresh lookup. DNSLink and chained names require a gateway.
+- Set `BROWSER_IPFS_PEER=offline` to use cached blocks and unexpired signed records
+  without contacting a peer. This affects IPFS and IPNS only. External URLs can
+  still use the network. Browser rechecks cached data on every read. The cache
+  under `NET_CACHE_DIR` holds up to 1,024 blocks (128 MiB total) and 256 signed
+  records. Browser evicts the oldest stored blocks first when space runs out.
+  Set `NET_CACHE_DIR=off` to disable disk caching.
+
 ## Headless inspection
 
 The desktop crate enables Rune's `tooling` feature, including in release builds. Rune can

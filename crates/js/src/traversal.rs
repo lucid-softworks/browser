@@ -46,7 +46,7 @@ fn wrap(ctx: &mut Ctx, id: NodeId) -> Js {
     {
         return Ok(obj);
     }
-    let f = ctx.member_get(&ctx.global_this(), "__nodeFor")?;
+    let f = host_get(ctx, "__nodeFor");
     ctx.invoke(f, Undefined, &[Num(id.0 as f64)])
 }
 fn unsigned(ctx: &mut Ctx, v: Value) -> Js<u32> {
@@ -360,7 +360,8 @@ pub(super) fn before_remove(ctx: &mut Ctx, id: NodeId) {
 
 pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let g = ctx.global_this();
-    let doc = ctx.member_get(&g, "document")?;
+    let ctor = ctx.member_get(&g, "Document")?;
+    let doc = ctx.member_get(&ctor, "prototype")?;
     let weak = ctx.member_get(&g, "WeakMap")?;
     let map = ctx.construct_value(weak, &[])?;
     for (key, method) in [("traversal.get", "get"), ("traversal.set", "set")] {

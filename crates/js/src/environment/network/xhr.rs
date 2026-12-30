@@ -1,4 +1,6 @@
 use super::*;
+mod mime;
+
 fn fire(ctx: &mut Ctx, xhr: &Value, ty: &str) -> Js<()> {
     let e = event(ctx, "Event", ty, &[])?;
     invoke(ctx, xhr, "dispatchEvent", &[e])?;
@@ -124,11 +126,32 @@ pub(super) fn complete(ctx: &mut Ctx, xhr: &Value, result: Js<Envelope>, sync: b
     }
     let text = js_str(ctx, &env.text);
     ctx.member_set(xhr, "responseText", text.clone())?;
-    let response = if &*field(ctx, xhr, "responseType")? == "json" {
-        let json = global(ctx, "JSON")?;
-        invoke(ctx, &json, "parse", &[text]).unwrap_or(Null)
-    } else {
-        text
+    let response = match &*field(ctx, xhr, "responseType")? {
+        kind @ ("arraybuffer" | "blob") => {
+            let data = match env.binary {
+                Some(encoded) => primitives::base64_decode(&encoded).ok_or_else(|| failed(ctx))?,
+                None => env.text.into_bytes(),
+            };
+            if kind == "arraybuffer" {
+                blob::buffer(ctx, &data)?
+            } else {
+                let mime = match ctx.member_get(xhr, "__overrideMime")? {
+                    Value::Str(value) => Value::Str(value),
+                    _ => Value::str(
+                        env.headers
+                            .get("content-type")
+                            .and_then(|raw| mime::serialize(raw))
+                            .unwrap_or_else(|| "text/xml".into()),
+                    ),
+                };
+                blob::make(ctx, &data, mime)?
+            }
+        }
+        "json" => {
+            let json = global(ctx, "JSON")?;
+            invoke(ctx, &json, "parse", &[text]).unwrap_or(Null)
+        }
+        _ => text,
     };
     ctx.member_set(xhr, "response", response)?;
     ready(ctx, xhr, 4.)?;
@@ -175,12 +198,19 @@ fn send(ctx: &mut Ctx, xhr: &Value, data: &Value) -> Js {
         }
     }
 }
+fn byte_string(ctx: &mut Ctx, value: &Value) -> Js<String> {
+    let value = ctx.coerce_string(value)?;
+    if value.chars().any(|c| c > '\u{ff}') {
+        return Err(ctx.make_error("TypeError", "Header must be a ByteString"));
+    }
+    Ok(value.to_string())
+}
 fn method(ctx: &mut Ctx, xhr: Value, op: &str, args: &[Value]) -> Js {
     let v = arg(args, 0);
     let state = number(ctx, &xhr, "readyState")?;
     match op {
         "open" => {
-            let method = ctx.coerce_string(v)?.to_uppercase();
+            let method = normalize_method(&ctx.coerce_string(v)?);
             let url = ctx.coerce_string(arg(args, 1))?;
             let url = body::absolute(ctx, &Value::str(url))?;
             if wurl::Url::parse(&url.to_rust_string_lossy(ctx)).is_err() {
@@ -196,6 +226,21 @@ fn method(ctx: &mut Ctx, xhr: Value, op: &str, args: &[Value]) -> Js {
             hidden(ctx, &xhr, "__async", Bool(asynchronous))?;
             ready(ctx, &xhr, 1.)?;
         }
+        "overrideMimeType" => {
+            if args.is_empty() {
+                return Err(ctx.make_error("TypeError", "Expected a MIME type"));
+            }
+            let input = ctx.coerce_string(v)?;
+            if state >= 3. {
+                return Err(exception(
+                    ctx,
+                    "InvalidStateError",
+                    "Response is already loading",
+                ));
+            }
+            let ty = mime::serialize(&input).unwrap_or_else(|| "application/octet-stream".into());
+            hidden(ctx, &xhr, "__overrideMime", Value::str(ty))?;
+        }
         "abort" => {
             let sent = flag(ctx, &xhr, "__job")?;
             stop(ctx, &xhr)?;
@@ -209,19 +254,34 @@ fn method(ctx: &mut Ctx, xhr: Value, op: &str, args: &[Value]) -> Js {
             ctx.member_set(&xhr, "readyState", Num(0.))?;
         }
         "send" | "setRequestHeader" => {
-            if state != 1. || flag(ctx, &xhr, "__job")? {
+            // Web IDL converts arguments before state and syntax checks.
+            let header = if op == "setRequestHeader" {
+                if args.len() < 2 {
+                    return Err(ctx.make_error("TypeError", "Expected a header name and value"));
+                }
+                Some((byte_string(ctx, v)?, byte_string(ctx, &args[1])?))
+            } else {
+                None
+            };
+            if number(ctx, &xhr, "readyState")? != 1. || flag(ctx, &xhr, "__job")? {
                 return Err(exception(
                     ctx,
                     "InvalidStateError",
                     "The object's state must be OPENED.",
                 ));
             }
-            if op == "send" {
+            let Some((name, value)) = header else {
                 return send(ctx, &xhr, v);
+            };
+            let value = value.trim_matches([' ', '\t', '\r', '\n']);
+            if !mime::token(&name) || value.contains(['\0', '\r', '\n']) {
+                return Err(exception(
+                    ctx,
+                    "SyntaxError",
+                    "Invalid HTTP header name or value",
+                ));
             }
             let h = ctx.member_get(&xhr, "__requestHeaders")?;
-            let name = ctx.coerce_string(v)?;
-            let value = ctx.coerce_string(arg(args, 1))?;
             if let Some(k) = keys(ctx, &h)?
                 .into_iter()
                 .find(|k| k.eq_ignore_ascii_case(&name))
@@ -273,12 +333,12 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     let p = ctx.member_get(&ctor, "prototype")?;
     let get = ctx.new_native_fn("get responseXML", 0, Rc::new(xml));
     ctx.define_accessor_value(&p, "responseXML", Some(get), None, true);
-    noop(ctx, &p, "overrideMimeType")?;
     methods(
         ctx,
         &p,
         &[
             ("open", 3),
+            ("overrideMimeType", 1),
             ("send", 1),
             ("setRequestHeader", 2),
             ("getResponseHeader", 1),

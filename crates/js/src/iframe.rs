@@ -7,8 +7,8 @@ use std::sync::mpsc::Receiver;
 use crate::primitives::{arg_str, js_str, set_fn};
 use crate::{
     deliver_fetch_completion, deliver_ws_event, eval_source, host_state,
-    install_browser_environment, register_host_state, run_due_timers, with_realm, Ctx,
-    FetchCompletion, HostState, NativeArgs, NativeReturn, Realm, SharedDoc, Value, ValueExt,
+    install_browser_environment, register_host_state, run_due_timers, set_host_value, with_realm,
+    Ctx, FetchCompletion, HostState, NativeArgs, NativeReturn, Realm, SharedDoc, Value, ValueExt,
     WsEvent,
 };
 
@@ -22,6 +22,7 @@ pub struct FrameSnapshot {
     pub styles: Vec<css::Stylesheet>,
     pub canvas_lists: String,
     pub element_scroll_offsets: String,
+    pub scroll_x: f32,
     pub scroll_y: f32,
     pub width: u32,
     pub height: u32,
@@ -51,6 +52,108 @@ pub(crate) fn frame_for_input(
     })
 }
 
+/// A same-origin legacy frame can target its containing frameset. Keep
+/// ordinary iframe and sandboxed navigations isolated from the top host.
+pub(crate) fn follow_frameset_link(ctx: &mut Ctx, url: &str) -> bool {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return false;
+    }
+    let global = ctx.object_addr(&ctx.global_this());
+    let target = with_frames(ctx, |registry, ctx| {
+        registry
+            .borrow()
+            .iter()
+            .find(|f| f.alive && ctx.object_addr(&f.context.global) == global)
+            .and_then(|f| f.frameset_host.clone())
+    });
+    let Some(target) = target else { return false };
+    let _host = target.enter();
+    crate::set_pending_navigation(url.to_owned(), false);
+    true
+}
+
+/// Frame selection is relative to the active WebDriver browsing context.
+pub enum WebDriverFrame {
+    Index(u16),
+    /// An unrecognized wire ID still needs its browsing context checked first.
+    Element(Option<usize>),
+}
+
+#[derive(Debug)]
+pub enum WebDriverFrameError {
+    NoSuchWindow,
+    NoSuchFrame,
+    NoSuchElement,
+    StaleElement,
+}
+
+pub(crate) fn in_frame<T: 'static>(
+    ctx: &mut Ctx,
+    frame: Option<u64>,
+    f: impl FnOnce(&mut Ctx) -> T + 'static,
+) -> Option<T> {
+    let Some(generation) = frame else {
+        return Some(f(ctx));
+    };
+    let (realm, host) = frame_for_input(ctx, generation)?;
+    with_realm(ctx, &realm, move |ctx| {
+        let _host = host.enter();
+        f(ctx)
+    })
+    .ok()
+}
+
+pub(crate) fn webdriver_child(
+    ctx: &mut Ctx,
+    target: WebDriverFrame,
+) -> Result<u64, WebDriverFrameError> {
+    use WebDriverFrameError::*;
+    let state = host_state(ctx);
+    let id = match target {
+        WebDriverFrame::Index(i) => {
+            let doc = state.doc.borrow();
+            *crate::query_within(&doc, doc.root(), "iframe, frame")
+                .get(usize::from(i))
+                .ok_or(NoSuchFrame)?
+        }
+        WebDriverFrame::Element(handle) => {
+            let handle = handle.ok_or(NoSuchElement)?;
+            let handles = ctx
+                .member_get(&ctx.global_this(), "__wd_elements")
+                .map_err(|_| NoSuchElement)?;
+            let el = ctx
+                .member_get(&handles, &handle.to_string())
+                .map_err(|_| NoSuchElement)?;
+            let raw = ctx.member_get(&el, "__node").map_err(|_| NoSuchElement)?;
+            let id = crate::wrappers::node_id(ctx, &raw).ok_or(NoSuchElement)?;
+            let doc = state.doc.borrow();
+            let mut ancestor = id;
+            while ancestor != doc.root() {
+                ancestor = doc.get(ancestor).parent.ok_or(StaleElement)?;
+            }
+            if !matches!(&doc.get(id).data, dom::NodeData::Element(e) if matches!(e.tag.as_str(), "iframe"|"frame"))
+            {
+                return Err(NoSuchFrame);
+            }
+            id
+        }
+    };
+    let parent = ctx.object_addr(&ctx.global_this());
+    with_frames(ctx, |registry, ctx| {
+        registry
+            .borrow()
+            .iter()
+            .find(|f| {
+                f.alive
+                    && !f.is_aux
+                    && f.node_id as usize == id.0
+                    && ctx.object_addr(&f.parent.global) == parent
+            })
+            .map(|f| f.generation)
+    })
+    .ok_or(NoSuchFrame)
+}
+
 pub(crate) fn set_frame_pixels(scope: &mut Ctx, updates: Vec<FramePixels>) {
     for update in updates {
         let realm = with_frames(scope, |r, _| {
@@ -68,11 +171,7 @@ pub(crate) fn set_frame_pixels(scope: &mut Ctx, updates: Vec<FramePixels>) {
                         state.frame_image_loads.borrow_mut().push(id);
                     }
                 }
-                let mut pixels = state.canvas_pixels.borrow_mut();
-                pixels.clear();
-                for (id, w, h, rgba) in update.canvases {
-                    pixels.insert(id, (w, h, rgba));
-                }
+                state.canvas_pixels.borrow_mut().commit(update.canvases);
             });
         }
     }
@@ -132,9 +231,12 @@ pub(crate) fn snapshot_frames(scope: &mut Ctx) -> Vec<FrameSnapshot> {
                         Value::Num(parent_ratio),
                     ],
                 );
-                scope.drain_microtasks_for_host();
+                crate::microtask_checkpoint(scope);
             }
             let state = host_state(scope);
+            if let Some(x) = crate::take_pending_scroll_x() {
+                state.viewport_scroll_x.set(x);
+            }
             if let Some(y) = crate::take_pending_scroll() {
                 state.viewport_scroll_y.set(y.max(0.0));
             }
@@ -158,6 +260,7 @@ pub(crate) fn snapshot_frames(scope: &mut Ctx) -> Vec<FrameSnapshot> {
                 styles,
                 canvas_lists,
                 element_scroll_offsets,
+                scroll_x: state.viewport_scroll_x.get(),
                 scroll_y: state.viewport_scroll_y.get(),
                 width,
                 height,
@@ -178,6 +281,7 @@ struct FrameRealm {
     context: Realm,
     parent: Realm,
     same_origin_parent: bool,
+    frameset_host: Option<crate::HostContext>,
     fetch_rx: Receiver<FetchCompletion>,
     ws_evt_rx: Receiver<WsEvent>,
     alive: bool,
@@ -362,27 +466,13 @@ fn prim_frame_set(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
 
 /// Runnable scripts: (external, module, URL or inline source). Modules run after classic scripts.
 fn collect_scripts(doc: &dom::Document, base: &str) -> Vec<(bool, bool, String)> {
-    fn is_js_type(ty: Option<&str>) -> bool {
-        match ty {
-            None => true,
-            Some(t) => {
-                let t = t.trim().to_ascii_lowercase();
-                matches!(
-                    t.as_str(),
-                    "" | "text/javascript"
-                        | "application/javascript"
-                        | "text/ecmascript"
-                        | "application/ecmascript"
-                )
-            }
-        }
-    }
     fn walk(doc: &dom::Document, id: dom::NodeId, base: &str, out: &mut Vec<(bool, bool, String)>) {
         if let dom::NodeData::Element(e) = &doc.get(id).data {
             if e.tag == "script" {
-                let ty = e.attrs.get("type").map(String::as_str);
-                let module = ty.is_some_and(|t| t.trim().eq_ignore_ascii_case("module"));
-                if module || (is_js_type(ty) && !e.attrs.contains_key("nomodule")) {
+                let kind = e.script_type();
+                let module = kind == dom::ScriptType::Module;
+                if module || (kind == dom::ScriptType::Classic && !e.attrs.contains_key("nomodule"))
+                {
                     if let Some(src) = e.attrs.get("src") {
                         if let Some(abs) = wurl::resolve(src, base) {
                             out.push((true, module, abs));
@@ -514,10 +604,12 @@ fn build_browsing_context(
     // (e.g. cookieStore) must then throw SecurityError. Read the element's `sandbox` attribute from
     // the parent document. (Auxiliary windows have synthetic node ids and are never sandboxed here.)
     let mut frame_name = String::new();
+    let mut legacy_frame = false;
     let opaque_origin = !is_aux && {
         let doc = page_state.doc.borrow();
         match &doc.get(dom::NodeId(node_id as usize)).data {
             dom::NodeData::Element(e) => {
+                legacy_frame = e.tag == "frame" && !e.attrs.contains_key("sandbox");
                 frame_name = e.attrs.get("name").cloned().unwrap_or_default();
                 e.attrs
                     .get("sandbox")
@@ -531,30 +623,35 @@ fn build_browsing_context(
         }
     };
 
-    // Only opt in to the explicit origin policies supported here. Do not
-    // infer a policy from a missing attribute without the response policy.
     let page_url = page_state.page_url.borrow().clone();
     let mut referrer = String::new();
     if !is_aux && srcdoc.is_none() {
-        let doc = page_state.doc.borrow();
-        if let dom::NodeData::Element(el) = &doc.get(dom::NodeId(node_id as usize)).data {
-            let policy = el
-                .attrs
-                .get("referrerpolicy")
-                .map(String::as_str)
-                .unwrap_or("");
-            referrer = frame_origin_referrer(&page_url, url, policy).unwrap_or_default();
-        }
+        referrer = crate::scripts::element_referrer(
+            &page_state.doc.borrow(),
+            dom::NodeId(node_id as usize),
+            &page_url,
+            url,
+        )
+        .unwrap_or_default();
     }
 
     // Resolve the frame's document HTML + its base URL (+ the response's charset, if any).
-    let (html_src, frame_url, frame_charset) = match &srcdoc {
-        Some(s) => (s.clone(), url.to_string(), None),
+    let (doc, frame_url, frame_charset) = match &srcdoc {
+        Some(s) => (parse_frame_text(s), "about:srcdoc".to_owned(), None),
         None => {
-            if let Some((html, charset)) = decode_data_url(url) {
-                (html, url.to_string(), charset)
+            if url.starts_with("blob:") {
+                let data = crate::worker::object_url_data(scope, url);
+                let Some(crate::worker::ObjectUrlData::Html { bytes, mime }) = data.as_deref()
+                else {
+                    return false;
+                };
+                let doc = html::parse_bytes(bytes, mime);
+                let charset = doc.source_encoding.map(str::to_owned);
+                (doc, url.to_string(), charset)
+            } else if let Some((html, charset)) = decode_data_url(url) {
+                (parse_frame_text(&html), url.to_string(), charset)
             } else if url.is_empty() || url == "about:blank" {
-                (String::new(), "about:blank".to_string(), None)
+                (dom::Document::new(), "about:blank".to_string(), None)
             } else {
                 // Fetch the document HTML via the host fetcher (envelope JSON: {ok,status,body,...}).
                 // The envelope's `url` is the post-redirect final URL — use it as the frame's base.
@@ -566,29 +663,17 @@ fn build_browsing_context(
                     headers.push('}');
                     headers
                 };
-                match request_fetcher("GET", url, b"", &headers) {
-                    Some(env) => match extract_envelope_body(&env) {
-                        Some(body) => {
-                            let final_u = extract_envelope_url(&env).filter(|u| !u.is_empty());
-                            (
-                                body,
-                                final_u.unwrap_or_else(|| url.to_string()),
-                                extract_envelope_charset(&env),
-                            )
-                        }
-                        None => return false,
-                    },
-                    None => return false,
-                }
+                let Some((doc, final_url)) = request_fetcher("GET", url, b"", &headers)
+                    .and_then(|env| parse_frame_response(&env.into_json()))
+                else {
+                    return false;
+                };
+                let charset = doc.source_encoding.map(str::to_owned);
+                (doc, final_url.unwrap_or_else(|| url.to_string()), charset)
             }
         }
     };
 
-    let doc = if html_src.is_empty() {
-        dom::Document::new()
-    } else {
-        html::parse(&html_src)
-    };
     // An inline srcdoc inherits its embedder's base URL. Keep the frame's
     // own location separate from the URL used to resolve script references.
     let script_base = if srcdoc.is_some() {
@@ -662,17 +747,19 @@ fn build_browsing_context(
     };
     let nav_type = nav_type.to_string();
     let frame_host = child_host.clone();
+    let parent_window = (same_origin_parent && !is_aux).then(|| parent.global.clone());
     let initialized = with_realm(scope, &ctx_global, move |ctx| {
         let _host = child_host.enter();
         let global = ctx.global_this();
+        let frame_name_value = js_str(ctx, &frame_name);
+        let _ = ctx.member_set(&global, "name", frame_name_value);
         for (key, value) in [
-            ("name", js_str(ctx, &frame_name)),
             ("__navType", js_str(ctx, &nav_type)),
             ("__hadPreviousDoc", Value::Bool(had_prev)),
             ("__redirectCount", Value::Num(redirect_count)),
             ("__opaqueOrigin", Value::Bool(opaque_origin)),
         ] {
-            let _ = ctx.member_set(&global, key, value);
+            let _ = set_host_value(ctx, key, value);
         }
         if let Err(error) = install_browser_environment(ctx, &frame_url) {
             host_state(ctx).console.borrow_mut().push(error.into());
@@ -686,22 +773,35 @@ fn build_browsing_context(
         }
         if let Some(charset) = frame_charset {
             let charset = js_str(ctx, &charset);
-            let _ = ctx.member_set(&global, "__documentCharset", charset);
+            let _ = set_host_value(ctx, "__documentCharset", charset);
         }
         if crate::messaging::install(
             ctx,
             node_id,
-            crate::messaging::Endpoint::Frame { auxiliary: is_aux },
+            crate::messaging::Endpoint::Frame {
+                auxiliary: is_aux,
+                same_origin_parent: parent_window,
+            },
         )
         .is_err()
         {
             return false;
         }
+        // The frame DOM is already parsed. Discover sheets before blocking scripts
+        // run, so a later snapshot reuses the link's result instead of starting a
+        // second request after the parent has observed the frame's load event.
+        let state = host_state(ctx);
+        {
+            let doc = state.doc.borrow();
+            if crate::find_by_tag(&doc, doc.root(), "link").is_some() {
+                state.author_sheets(&doc);
+            }
+        }
         ctx.set_import_base_for_host(&script_base);
         for (index, (external, module, source)) in scripts.into_iter().enumerate() {
             let (key, body) = if external {
-                let Some(body) = request_fetcher("GET", &source, b"", "{}")
-                    .and_then(|envelope| extract_envelope_body(&envelope))
+                let Some(body) =
+                    request_fetcher("GET", &source, b"", "{}").and_then(frame_script_source)
                 else {
                     continue;
                 };
@@ -756,6 +856,7 @@ fn build_browsing_context(
             context: ctx_global,
             parent,
             same_origin_parent,
+            frameset_host: (legacy_frame && same_origin_parent).then(crate::HostContext::current),
             fetch_rx,
             ws_evt_rx,
             alive: true,
@@ -898,12 +999,12 @@ pub(crate) fn notify_frame_images(scope: &mut Ctx) -> bool {
                     ran = true;
                 }
             }
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
             ran |= matches!(
                 crate::environment::call(ctx, "__frameIntersections", &[]),
                 Ok(Value::Bool(true))
             );
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
             ran
         })
         .unwrap_or(false);
@@ -934,7 +1035,7 @@ pub fn pump_frames(scope: &mut Ctx) -> (bool, usize) {
         }
         let _ = with_realm(scope, &realm, move |ctx| {
             deliver_fetch_completion(ctx, completion);
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
         });
         did_work = true;
     }
@@ -944,7 +1045,7 @@ pub fn pump_frames(scope: &mut Ctx) -> (bool, usize) {
         }
         let _ = with_realm(scope, &realm, move |ctx| {
             deliver_ws_event(ctx, id, kind, &payload);
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
         });
         did_work = true;
     }
@@ -955,7 +1056,7 @@ pub fn pump_frames(scope: &mut Ctx) -> (bool, usize) {
         }
         if let Ok((ran, pending)) = with_realm(scope, &realm, |ctx| {
             let ran = run_due_timers(ctx);
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
             (ran, host_state(ctx).in_flight.get())
         }) {
             did_work |= ran;
@@ -1020,33 +1121,77 @@ fn percent_decode_bytes(input: &str) -> Vec<u8> {
     out
 }
 
-/// Pull `charset=<label>` out of the envelope's `contentType` field (e.g. "text/html;charset=big5").
-fn extract_envelope_charset(env: &str) -> Option<String> {
-    let key = "\"contentType\"";
-    let after = &env[env.find(key)? + key.len()..];
-    let start = after.find('"')? + 1;
-    let value = &after[start..];
-    let end = value.find('"')?;
-    let ct = &value[..end];
-    let cs = ct.to_ascii_lowercase();
-    let idx = cs.find("charset=")? + "charset=".len();
-    let label: String = cs[idx..]
-        .chars()
-        .take_while(|&c| c != ';' && c != ' ')
-        .collect();
-    if label.is_empty() {
-        None
+fn parse_frame_text(text: &str) -> dom::Document {
+    if text.is_empty() {
+        dom::Document::new()
     } else {
-        Some(label)
+        html::parse(text)
     }
 }
 
-fn extract_envelope_body(env: &str) -> Option<String> {
-    extract_envelope_string(env, "\"body\"")
+/// The text field is lossy for non-UTF-8 responses. Use the original bytes
+/// so frame navigation honors the same BOM, header and meta rules as the page.
+fn parse_frame_response(env: &str) -> Option<(dom::Document, Option<String>)> {
+    let response: serde_json::Value = serde_json::from_str(env).ok()?;
+    let url = response["url"]
+        .as_str()
+        .filter(|u| !u.is_empty())
+        .map(str::to_owned);
+    let decoded;
+    let bytes = match response["bodyBase64"].as_str() {
+        Some(encoded) => {
+            decoded = crate::primitives::base64_decode(encoded)?;
+            decoded.as_slice()
+        }
+        None => response["body"].as_str()?.as_bytes(),
+    };
+    let content_type = response["contentType"].as_str().unwrap_or_default();
+    let mut doc = if bytes.is_empty() {
+        dom::Document::new()
+    } else {
+        html::parse_bytes(bytes, content_type)
+    };
+    // A nested frame inherits the policy of its own embedding document.
+    doc.referrer_policy = response["headers"].as_array().and_then(|headers| {
+        headers.iter().find_map(|pair| {
+            if pair[0].as_str()?.eq_ignore_ascii_case("referrer-policy") {
+                return pair[1].as_str().map(Into::into);
+            }
+            None
+        })
+    });
+    Some((doc, url))
+}
+
+/// Use the transport bytes directly for large embedded players. Synthetic
+/// responses from embedders still arrive as JSON envelopes.
+fn frame_script_source(response: crate::FetchResponse) -> Option<String> {
+    match response {
+        crate::FetchResponse::Http { status, body, .. } => {
+            (200..300).contains(&status).then(|| {
+                String::from_utf8(body)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+            })
+        }
+        crate::FetchResponse::Json(json) => {
+            let mut response: serde_json::Value = serde_json::from_str(&json).ok()?;
+            if response["ok"] == false
+                || response["status"]
+                    .as_u64()
+                    .is_some_and(|s| !(200..300).contains(&s))
+            {
+                return None;
+            }
+            match response["body"].take() {
+                serde_json::Value::String(source) => Some(source),
+                _ => None,
+            }
+        }
+    }
 }
 
 /// The serialized origin never includes credentials, a path, query or fragment.
-fn frame_origin_referrer(page: &str, dest: &str, policy: &str) -> Option<String> {
+pub(crate) fn origin_referrer(page: &str, dest: &str, policy: &str) -> Option<String> {
     let from = wurl::Url::parse(page).ok()?;
     let to = wurl::Url::parse(dest).ok()?;
     if !matches!(from.scheme(), "http" | "https")
@@ -1075,70 +1220,31 @@ fn same_origin(a: &str, b: &str) -> bool {
     }
 }
 
-/// The post-redirect final URL recorded in the response envelope (`"url"` field).
-fn extract_envelope_url(env: &str) -> Option<String> {
-    extract_envelope_string(env, "\"url\"")
-}
-
-fn extract_envelope_string(env: &str, key: &str) -> Option<String> {
-    let mut i = env.find(key)? + key.len();
-    let bytes = env.as_bytes();
-    while i < bytes.len() && bytes[i] != b'"' {
-        // skip whitespace + the colon
-        if bytes[i] == b':' || bytes[i].is_ascii_whitespace() {
-            i += 1;
-        } else {
-            return None; // unexpected (body wasn't a string)
-        }
-    }
-    if i >= bytes.len() {
-        return None;
-    }
-    i += 1; // opening quote
-    let mut out = String::new();
-    let chars: Vec<char> = env[i..].chars().collect();
-    let mut j = 0;
-    while j < chars.len() {
-        let c = chars[j];
-        if c == '"' {
-            return Some(out);
-        }
-        if c == '\\' {
-            j += 1;
-            if j >= chars.len() {
-                break;
-            }
-            match chars[j] {
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                'b' => out.push('\u{8}'),
-                'f' => out.push('\u{c}'),
-                '/' => out.push('/'),
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                'u' => {
-                    let hex: String = chars[j + 1..(j + 5).min(chars.len())].iter().collect();
-                    if let Ok(cp) = u32::from_str_radix(&hex, 16) {
-                        if let Some(ch) = char::from_u32(cp) {
-                            out.push(ch);
-                        }
-                    }
-                    j += 4;
-                }
-                other => out.push(other),
-            }
-        } else {
-            out.push(c);
-        }
-        j += 1;
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use crate::*;
+
+    #[test]
+    fn frame_scripts_decode_transport_bytes_and_ignore_error_pages() {
+        let script = |status| FetchResponse::Http {
+            status,
+            status_text: String::new(),
+            url: String::new(),
+            content_type: "text/javascript".into(),
+            headers: vec![],
+            body: b"let x = '\xff'".to_vec(),
+        };
+        assert_eq!(
+            super::frame_script_source(script(200)).as_deref(),
+            Some("let x = '�'")
+        );
+        assert!(super::frame_script_source(script(404)).is_none());
+        assert_eq!(
+            super::frame_script_source(r#"{"body":"\ud83d\ude80"}"#.into()).as_deref(),
+            Some("🚀")
+        );
+        assert!(super::frame_script_source(r#"{"status":500,"body":"error"}"#.into()).is_none());
+    }
 
     #[test]
     fn hidden_frame_ignores_stale_boxes_without_forcing_parent_layout() {
@@ -1169,11 +1275,42 @@ mod tests {
     }
 
     #[test]
+    fn iframe_referrer_uses_element_meta_and_response_policy() {
+        let refer = |markup: &str, headers: &str| {
+            let env = format!(r#"{{"body":"{markup}","headers":[{headers}]}}"#);
+            let (doc, _) = super::parse_frame_response(&env).unwrap();
+            let mut ids = Vec::new();
+            crate::collect_by_tag(&doc, doc.root(), "iframe", &mut ids);
+            crate::scripts::element_referrer(
+                &doc,
+                ids[0],
+                "https://parent.test/private?secret",
+                "https://child.test/embed",
+            )
+        };
+        let header = r#"["Referrer-Policy","no-referrer"]"#;
+        assert_eq!(
+            refer("<iframe>", "").as_deref(),
+            Some("https://parent.test/")
+        );
+        assert_eq!(refer("<iframe>", header), None);
+        assert_eq!(
+            refer("<meta name=referrer content=no-referrer><iframe>", ""),
+            None
+        );
+        assert_eq!(refer("<iframe referrerpolicy=no-referrer>", ""), None);
+        assert_eq!(
+            refer("<iframe referrerpolicy=origin>", header).as_deref(),
+            Some("https://parent.test/")
+        );
+    }
+
+    #[test]
     fn frame_origin_disclosure_is_limited_to_requested_web_origins() {
         let source = "https://user:pw@parent.test:8443/private?q=secret#fragment";
         let policy = "strict-origin-when-cross-origin";
         assert_eq!(
-            super::frame_origin_referrer(source, "https://child.test/embed", policy).as_deref(),
+            super::origin_referrer(source, "https://child.test/embed", policy).as_deref(),
             Some("https://parent.test:8443/")
         );
         for dest in [
@@ -1182,11 +1319,11 @@ mod tests {
             "file:///tmp/a",
             "about:blank",
         ] {
-            assert_eq!(super::frame_origin_referrer(source, dest, policy), None);
+            assert_eq!(super::origin_referrer(source, dest, policy), None);
         }
         for policy in ["", "no-referrer", "same-origin", "invalid"] {
             assert_eq!(
-                super::frame_origin_referrer(source, "https://child.test/", policy),
+                super::origin_referrer(source, "https://child.test/", policy),
                 None
             );
         }
@@ -1206,9 +1343,9 @@ mod tests {
             opaque.srcdoc = '<p>opaque origin</p>';
             document.body.appendChild(opaque);
             setTimeout(function () {
-                console.log(typeof __frameGet(same.__node, 'document'));
-                console.log(typeof __frameGet(opaque.__node, 'document'));
-                console.log(__frameSet(opaque.__node, 'secret', 'changed'));
+                console.log(typeof hostTestBridge.__frameGet(same.__node, 'document'));
+                console.log(typeof hostTestBridge.__frameGet(opaque.__node, 'document'));
+                console.log(hostTestBridge.__frameSet(opaque.__node, 'secret', 'changed'));
                 console.log(opaque.contentDocument === null);
             }, 0);
         "#
@@ -1247,7 +1384,7 @@ mod retirement_tests {
         for iteration in 0..6 {
             let loaded = eval_source(
                 ctx,
-                "if (!f.isConnected) document.body.appendChild(f); __iframeLoad(f.__node, 'about:blank', '<body>first<script type=module>export const cycle = {document}; globalThis.saved = () => cycle;</script></body>');",
+                "if (!f.isConnected) document.body.appendChild(f); hostTestBridge.__iframeLoad(f.__node, 'about:blank', '<body>first<script type=module>export const cycle = {document}; globalThis.saved = () => cycle;</script></body>');",
                 "load",
             );
             assert_eq!(
@@ -1256,9 +1393,13 @@ mod retirement_tests {
                 "load {iteration}: {loaded:?}"
             );
             assert_eq!(
-                eval_source(ctx, "typeof __frameGet(f.__node, 'saved')", "module")
-                    .value
-                    .as_deref(),
+                eval_source(
+                    ctx,
+                    "typeof hostTestBridge.__frameGet(f.__node, 'saved')",
+                    "module"
+                )
+                .value
+                .as_deref(),
                 Some("function")
             );
             let old = with_frames(ctx, |r, ctx| {
@@ -1270,7 +1411,7 @@ mod retirement_tests {
             });
             let replaced = eval_source(
                 ctx,
-                "__iframeLoad(f.__node, 'about:blank', '<body>second</body>');",
+                "hostTestBridge.__iframeLoad(f.__node, 'about:blank', '<body>second</body>');",
                 "replace",
             );
             assert_eq!(
@@ -1300,5 +1441,36 @@ mod retirement_tests {
         }
         clear_frames(ctx);
         crate::clear_workers(ctx);
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+
+    #[test]
+    fn frame_batches_decode_original_bytes_without_sharing_state() {
+        for (label, pair, expected) in [
+            ("big5", [0xa4, 0x40], "一"),
+            ("euc-kr", [0xb0, 0xa1], "가"),
+            ("euc-jp", [0xa4, 0xa2], "あ"),
+        ] {
+            let mut bytes = format!("<meta charset={label}><body>").into_bytes();
+            bytes.extend(pair.repeat(1000));
+            // A final incomplete sequence must not affect the next document.
+            bytes.push(pair[0]);
+            let env = serde_json::json!({
+                "contentType": "text/html",
+                "body": String::from_utf8_lossy(&bytes),
+                "bodyBase64": crate::primitives::base64_encode(&bytes),
+            });
+            let (doc, _) = parse_frame_response(&env.to_string()).unwrap();
+            assert!(doc.source_encoding.unwrap().eq_ignore_ascii_case(label));
+            let text = expected.repeat(1000) + "�";
+            assert!(
+                (0..doc.len()).any(|id| matches!(&doc.get(dom::NodeId(id)).data,
+                dom::NodeData::Text(value) if value == &text))
+            );
+        }
     }
 }

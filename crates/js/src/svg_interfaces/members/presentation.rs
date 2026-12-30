@@ -27,6 +27,10 @@ fn metadata(name: &str) -> Option<(&'static str, bool)> {
         "stroke-linejoin" => ("miter", true),
         "fill-rule" => ("nonzero", true),
         "clip-rule" => ("nonzero", true),
+        "clip" => ("auto", false),
+        "alignment-baseline" | "baseline-shift" => ("baseline", false),
+        "dominant-baseline" | "glyph-orientation-vertical" | "kerning" | "cursor" => ("auto", true),
+        "flood-opacity" => ("1", false),
         "color-interpolation" => ("srgb", true),
         "color-interpolation-filters" => ("linearrgb", true),
         "image-rendering" => ("auto", true),
@@ -47,17 +51,67 @@ fn metadata(name: &str) -> Option<(&'static str, bool)> {
         _ => return None,
     })
 }
-fn raw(ctx: &mut Ctx, el: &Value, name: &str) -> Js<String> {
+fn substitute(ctx: &mut Ctx, el: &Value, name: &str, value: &str) -> Js<String> {
+    if !value.contains("var(") {
+        return Ok(value.trim().to_owned());
+    }
+    let id = aria::receiver(ctx, el)?;
+    let _host = environment::enter_host(ctx);
+    Ok(style_query::with_computed_style(
+        &host_state(ctx),
+        id,
+        |cs| {
+            cs.map(|cs| cs.resolve_presentation_value(name, value).trim().to_owned())
+                .unwrap_or_default()
+        },
+    ))
+}
+
+fn inline(ctx: &mut Ctx, el: &Value, name: &str) -> Js<Option<String>> {
     let style = ctx.member_get(el, "style")?;
     if let Ok(Value::Str(v)) = invoke(ctx, &style, "getPropertyValue", &[Value::str(name)]) {
         if !v.is_empty() {
-            return Ok(v.trim().to_string());
+            return Ok(Some(substitute(ctx, el, name, &v)?));
         }
     }
-    Ok(match attr(ctx, el, name)? {
-        Value::Str(v) => v.trim().to_string(),
-        _ => String::new(),
-    })
+    Ok(None)
+}
+fn raw(ctx: &mut Ctx, el: &Value, name: &str) -> Js<String> {
+    if let Some(value) = inline(ctx, el, name)? {
+        return Ok(value);
+    }
+    match attr(ctx, el, name)? {
+        Value::Str(v) => substitute(ctx, el, name, &v),
+        _ => Ok(String::new()),
+    }
+}
+
+/// Foreign children in an SVG graphics tree do not produce SVG rendering
+/// boxes. Preserve their cascaded presentation tokens without applying the
+/// color, URL and keyword conversions used by rendered SVG graphics.
+pub(crate) fn foreign(ctx: &mut Ctx, el: &Value, name: &str) -> Js<Option<String>> {
+    let initial = match name {
+        "font-family" => "Times New Roman",
+        "font-size-adjust" => "none",
+        "font-stretch" => "100%",
+        "writing-mode" => "lr-tb",
+        "pointer-events" => "visiblePainted",
+        "fill" => "black",
+        "stroke"
+        | "flood-color"
+        | "lighting-color"
+        | "stop-color"
+        | "color-interpolation-filters" => "",
+        _ => match metadata(name) {
+            Some((v, _)) => v,
+            None => return Ok(None),
+        },
+    };
+    Ok(Some(
+        inline(ctx, el, name)?
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| initial.to_owned()),
+    ))
 }
 fn parent(ctx: &mut Ctx, el: &Value) -> Js<Option<Value>> {
     let p = ctx.member_get(el, "parentElement")?;
@@ -168,6 +222,7 @@ fn length(ctx: &mut Ctx, el: &Value, raw: &str, nonnegative: bool) -> Js<String>
     let doc = ctx.member_get(el, "ownerDocument")?;
     let root = ctx.member_get(&doc, "documentElement")?;
     let metrics = Metrics {
+        ch: None,
         fs: font_size(ctx, el),
         rfs: font_size(ctx, &root),
         vw: ctx
@@ -285,6 +340,20 @@ pub(crate) fn computed(ctx: &mut Ctx, el: &Value, name: &str) -> Js<Option<Strin
         break (value, lower);
     };
     let result = match name {
+        "clip" if lower.starts_with("rect(") && lower.ends_with(')') => {
+            let mut parts = Vec::new();
+            for raw in value[5..value.len() - 1]
+                .split([',', ' ', '\t', '\n', '\r', '\x0c'])
+                .filter(|v| !v.is_empty())
+            {
+                parts.push(length(ctx, &el, raw, false)?);
+            }
+            if parts.len() == 4 {
+                format!("rect({})", parts.join(", "))
+            } else {
+                initial.into()
+            }
+        }
         "marker" => {
             let a = computed(ctx, &el, "marker-start")?;
             return Ok(

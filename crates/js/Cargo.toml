@@ -7,16 +7,25 @@ license.workspace = true
 [features]
 # Compatibility flag for callers selecting the former experimental backend.
 default = ["backend-lumen"]
+experimental-webgl = []
 backend-lumen = []
 
 [dependencies]
+# WHATWG TextDecoder label and byte decoding, private to encoding.rs.
+encoding_rs = "0.8"
+unicode-segmentation = "1.13.3"
 re_mp4 = "0.6.0"
 quick-xml = "0.41"
 browser-identity = { path = "../identity" }
+# Blob image decoding and ICC transforms stay behind canvas::bitmap.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+moxcms = "0.8"
+# Preserve four ink channels for ICC-tagged CMYK JPEGs.
+zune-jpeg = "0.5"
 # Kept behind this crate's runtime and DOM boundary.
-lumen = { git = "https://github.com/lucid-softworks/lumen", tag = "v0.1.15", features = ["embed"] }
-lumen-host = { git = "https://github.com/lucid-softworks/lumen", tag = "v0.1.15" }
-lumen-web = { git = "https://github.com/lucid-softworks/lumen", tag = "v0.1.15" }
+lumen = { git = "https://github.com/lucid-softworks/lumen", tag = "v0.1.25", features = ["embed"] }
+lumen-host = { git = "https://github.com/lucid-softworks/lumen", tag = "v0.1.25" }
+lumen-web = { git = "https://github.com/lucid-softworks/lumen", tag = "v0.1.25" }
 # The real DOM, so page scripts can read and mutate the live document tree.
 dom = { path = "../dom" }
 # The cascade + CSS parser, so `getComputedStyle` can compute real values in-Session (the JS runs

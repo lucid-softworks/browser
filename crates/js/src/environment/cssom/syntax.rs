@@ -168,42 +168,14 @@ pub(super) fn property(s: &str) -> String {
                 | "flex-wrap"
                 | "justify-content"
                 | "order"
+                | "transform"
         ) {
             return short.to_owned();
         }
     }
     name
 }
-pub(super) fn numeric(s: &str) -> Option<(f64, &str)> {
-    let bytes = s.as_bytes();
-    let mut i = usize::from(s.starts_with(['+', '-']));
-    let start = i;
-    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-        i += 1;
-    }
-    if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
-        i += 1;
-        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        }
-    }
-    if i == start {
-        return None;
-    }
-    if matches!(bytes.get(i), Some(b'e' | b'E')) {
-        let mut j = i + 1;
-        if matches!(bytes.get(j), Some(b'+' | b'-')) {
-            j += 1;
-        }
-        if bytes.get(j).is_some_and(u8::is_ascii_digit) {
-            while bytes.get(j).is_some_and(u8::is_ascii_digit) {
-                j += 1;
-            }
-            i = j;
-        }
-    }
-    Some((s[..i].parse().ok()?, &s[i..]))
-}
+pub(super) use style::math::numeric;
 pub(super) fn number(s: &str) -> Option<f64> {
     numeric(s).and_then(|(n, r)| r.is_empty().then_some(n))
 }
@@ -217,7 +189,7 @@ pub(super) fn substitutions(s: &str) -> bool {
             part.trim_end()
                 .rsplit(|c: char| !c.is_ascii_alphabetic() && c != '-')
                 .next(),
-            Some("var" | "env")
+            Some("var" | "env" | "if")
         )
     })
 }

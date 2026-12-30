@@ -19,6 +19,7 @@ struct Tab {
     starts_here: bool,
     search: TextEdit,
     worker: Option<Worker>,
+    script_prompt: Option<std::sync::mpsc::Sender<engine::ScriptDecision>>,
     snapshot: Snapshot,
     pixels: Pixels,
     pip: Option<pip::Presentation>,
@@ -70,6 +71,8 @@ pub struct Browser {
     next_id: u64,
     address: TextEdit,
     sidebar_open: bool,
+    // Saved only while narrow, so manual toggles survive resizing within that range.
+    wide_sidebar_open: Option<bool>,
     console_open: bool,
     show_network: bool,
     select: Option<engine::SelectHit>,
@@ -90,6 +93,7 @@ impl Browser {
             next_id: 1,
             address: TextEdit::new(&url),
             sidebar_open: true,
+            wide_sidebar_open: None,
             console_open: false,
             show_network: false,
             select: None,
@@ -106,7 +110,30 @@ impl Browser {
     fn tab(&self) -> Option<&Tab> {
         self.tabs.get(self.active)
     }
+    fn answer_script(&mut self, decision: engine::ScriptDecision, tx: &mut Tx) {
+        if let Some(reply) = self
+            .tabs
+            .get_mut(self.active)
+            .and_then(|tab| tab.script_prompt.take())
+        {
+            let _ = reply.send(decision);
+            tx.focus("page", false);
+        }
+    }
+
     fn send(&mut self, command: Command) {
+        if matches!(
+            command,
+            Command::Navigate(_) | Command::Reload | Command::Back | Command::Forward
+        ) {
+            if let Some(reply) = self
+                .tabs
+                .get_mut(self.active)
+                .and_then(|tab| tab.script_prompt.take())
+            {
+                let _ = reply.send(engine::ScriptDecision::Stop);
+            }
+        }
         if let Some(worker) = self.tab().and_then(|tab| tab.worker.as_ref()) {
             if !worker.send(command) {
                 self.status = Some("The page is busy. Try again, or open a new tab.".into());
@@ -124,16 +151,15 @@ impl Browser {
         self.reveal_tab(tx);
     }
     fn add_tab(&mut self, url: String) {
-        let worker =
-            self.waker
-                .clone()
-                .and_then(|wake| match Worker::spawn(wake, !rune::is_headless()) {
-                    Ok(worker) => Some(worker),
-                    Err(error) => {
-                        self.status = Some(format!("Could not open tab: {error}"));
-                        None
-                    }
-                });
+        let worker = self.waker.clone().and_then(|wake| {
+            match Worker::spawn(wake, !rune::is_headless(), !self.wait_for_page) {
+                Ok(worker) => Some(worker),
+                Err(error) => {
+                    self.status = Some(format!("Could not open tab: {error}"));
+                    None
+                }
+            }
+        });
         let id = self.next_id;
         self.next_id += 1;
         self.tabs.push(Tab {
@@ -141,6 +167,7 @@ impl Browser {
             starts_here: url.is_empty(),
             search: TextEdit::default(),
             worker,
+            script_prompt: None,
             snapshot: Snapshot::default(),
             pixels: Pixels::default(),
             pip: None,
@@ -194,8 +221,8 @@ impl Browser {
             width: self.viewport.0,
             height: self.viewport.1,
             scale,
+            dark,
         });
-        self.send(Command::Appearance(dark));
         self.applied_environment = (scale, dark);
     }
     fn navigate(&mut self, tx: &mut Tx) {
@@ -251,6 +278,7 @@ fn poll(state: &mut Browser, _time: f64, tx: &mut Tx) -> bool {
             }
         }
     }
+    let mut new_tabs = Vec::new();
     for (index, tab) in state.tabs.iter_mut().enumerate() {
         let Some(worker) = &tab.worker else { continue };
         let snapshot = worker.take_snapshot();
@@ -283,10 +311,22 @@ fn poll(state: &mut Browser, _time: f64, tx: &mut Tx) -> bool {
         changed |= tab.network.drain(&tab.snapshot);
         for event in events {
             match event {
+                Event::ScriptPrompt(reply) => {
+                    tab.script_prompt = reply;
+                    if index == state.active {
+                        if tab.script_prompt.is_some() {
+                            state.select = None;
+                            tx.focus("script-wait", false);
+                        } else if matches!(tx.focused(), Some("script-wait" | "script-stop")) {
+                            tx.focus("page", false);
+                        }
+                    }
+                }
                 Event::LeavePage if index == state.active && tx.focused() == Some("page") => {
                     tx.focus("address", true);
                 }
                 Event::Clipboard(value) => tx.copy(value),
+                Event::OpenTab(url) if index == state.active => new_tabs.push(url),
                 Event::OpenMail(url) if index == state.active => {
                     if let Err(error) = tx.open_url(&url) {
                         tab.record_console(tab.snapshot.document_id, error.to_string());
@@ -298,6 +338,11 @@ fn poll(state: &mut Browser, _time: f64, tx: &mut Tx) -> bool {
             }
             changed = true;
         }
+    }
+    for url in new_tabs {
+        state.add_tab(url);
+        state.reveal_tab(tx);
+        tx.focus("page", false);
     }
     changed
 }
@@ -328,6 +373,56 @@ fn button(
             theme.text_secondary
         }))
         .on_press_tx(action)
+}
+
+fn script_dialog(dark: bool) -> El {
+    let theme = tok::theme(dark);
+    let actions = row()
+        .w_full()
+        .justify_end()
+        .gap(8.0)
+        .child(
+            button("script-stop", "Stop", true, dark, |s, tx| {
+                s.answer_script(engine::ScriptDecision::Stop, tx)
+            })
+            .border(1.0, theme.card_border),
+        )
+        .child(
+            button("script-wait", "Wait", true, dark, |s, tx| {
+                s.answer_script(engine::ScriptDecision::Wait, tx)
+            })
+            .fill(theme.control_off),
+        );
+    el().key("page")
+        .center()
+        .fill(theme.bg)
+        .radius(11.0)
+        .padding(12.0)
+        .child(
+            col()
+                .key("script-dialog")
+                .role("dialog")
+                .label("Page unresponsive")
+                .w_full()
+                .max_w(352.0)
+                .padding(20.0)
+                .gap(12.0)
+                .radius(12.0)
+                .fill(theme.card)
+                .border(1.0, theme.card_border)
+                .child(
+                    text("Page unresponsive")
+                        .font(tok::TextStyle::new(17.0, 600.0))
+                        .color(theme.text),
+                )
+                .child(
+                    text("You can wait for this page to respond or stop its scripts.")
+                        .font(type_::BODY)
+                        .color(theme.text_secondary)
+                        .wrap(),
+                )
+                .child(actions),
+        )
 }
 
 fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
@@ -405,6 +500,7 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
             s.send(Command::Wheel {
                 x: event.x * scale,
                 y: event.y * scale,
+                dx: -event.dx * scale,
                 dy: -event.dy * scale,
             });
             tx.live_only();
@@ -412,7 +508,9 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
         })
         .on_key(page_key);
     if let Some(tab) = state.tab() {
-        page = if tab.is_start(&tab.snapshot) {
+        page = if tab.script_prompt.is_some() {
+            script_dialog(dark)
+        } else if tab.is_start(&tab.snapshot) {
             chrome.start_page(tab)
         } else {
             page.pixels(&tab.pixels)
@@ -429,6 +527,9 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
         }
         tx.live_only();
     });
+    let gateway_status = snapshot
+        .and_then(|s| s.gateway.as_ref())
+        .map(|g| format!("Via {} · Content not independently verified", g.provider));
     let status = state
         .status
         .as_deref()
@@ -436,8 +537,10 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
         .or_else(|| snapshot.and_then(|s| s.hover_link.as_deref()))
         .unwrap_or(if snapshot.is_some_and(|s| s.loading) {
             "Loading…"
+        } else if snapshot.is_some_and(|s| s.verified_ipfs) {
+            "Document verified against its IPFS content identifier"
         } else {
-            "Ready"
+            gateway_status.as_deref().unwrap_or("Ready")
         });
     let mut content = row().w_full().min_h(0.0).grow(1.0).gap(10.0);
     if state.sidebar_open {
@@ -445,6 +548,22 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
     }
     let mut root = col()
         .key("browser")
+        // Measure the window, since toggling the sidebar changes the page width.
+        .on_layout_tx(|s: &mut Browser, [_, _, width, _], tx| {
+            const NARROW_WIDTH: f32 = 800.0;
+            match (width < NARROW_WIDTH, s.wide_sidebar_open) {
+                (true, None) => {
+                    s.wide_sidebar_open = Some(s.sidebar_open);
+                    s.sidebar_open = false;
+                }
+                (false, Some(open)) => {
+                    s.wide_sidebar_open = None;
+                    s.sidebar_open = open;
+                    s.reveal_tab(tx);
+                }
+                _ => tx.live_only(),
+            }
+        })
         .w_full()
         .h_full()
         .min_h(0.0)
@@ -572,6 +691,12 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
 }
 
 fn shortcuts(state: &mut Browser, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.tab().is_some_and(|tab| tab.script_prompt.is_some())
+        && matches!(event.key, Key::Escape)
+    {
+        state.answer_script(engine::ScriptDecision::Wait, tx);
+        return true;
+    }
     if event.is_command('l') {
         state.focus_address(tx);
         return true;

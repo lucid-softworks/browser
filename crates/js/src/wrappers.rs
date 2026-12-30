@@ -2,6 +2,8 @@
 use super::*;
 
 const HTML_INTERFACES: &[&str] = &[
+    "HTMLBaseElement",
+    "HTMLParamElement",
     "HTMLDivElement",
     "HTMLSpanElement",
     "HTMLParagraphElement",
@@ -63,13 +65,44 @@ const HTML_INTERFACES: &[&str] = &[
     "HTMLProgressElement",
     "HTMLMeterElement",
     "HTMLModElement",
+    "HTMLFrameElement",
     "HTMLFontElement",
     "HTMLDirectoryElement",
     "HTMLMarqueeElement",
 ];
 
-fn html_interface(tag: &str) -> &'static str {
+pub(crate) fn html_interface(tag: &str) -> &'static str {
     match tag {
+        "frame" => "HTMLFrameElement",
+        "font" => "HTMLFontElement",
+        "dir" => "HTMLDirectoryElement",
+        "marquee" => "HTMLMarqueeElement",
+        "base" => "HTMLBaseElement",
+        "param" => "HTMLParamElement",
+        "blockquote" | "q" => "HTMLQuoteElement",
+        "br" => "HTMLBRElement",
+        "caption" => "HTMLTableCaptionElement",
+        "col" | "colgroup" => "HTMLTableColElement",
+        "data" => "HTMLDataElement",
+        "datalist" => "HTMLDataListElement",
+        "del" | "ins" => "HTMLModElement",
+        "details" => "HTMLDetailsElement",
+        "dl" => "HTMLDListElement",
+        "hr" => "HTMLHRElement",
+        "legend" => "HTMLLegendElement",
+        "map" => "HTMLMapElement",
+        "menu" => "HTMLMenuElement",
+        "meter" => "HTMLMeterElement",
+        "optgroup" => "HTMLOptGroupElement",
+        "picture" => "HTMLPictureElement",
+        "pre" => "HTMLPreElement",
+        "progress" => "HTMLProgressElement",
+        "slot" => "HTMLSlotElement",
+        "source" => "HTMLSourceElement",
+        "tbody" | "thead" | "tfoot" => "HTMLTableSectionElement",
+        "time" => "HTMLTimeElement",
+        "track" => "HTMLTrackElement",
+        "dialog" => "HTMLDialogElement",
         "div" => "HTMLDivElement",
         "span" => "HTMLSpanElement",
         "p" => "HTMLParagraphElement",
@@ -82,6 +115,7 @@ fn html_interface(tag: &str) -> &'static str {
         "option" => "HTMLOptionElement",
         "textarea" => "HTMLTextAreaElement",
         "form" => "HTMLFormElement",
+        "fieldset" => "HTMLFieldSetElement",
         "label" => "HTMLLabelElement",
         "output" => "HTMLOutputElement",
         "ul" => "HTMLUListElement",
@@ -158,6 +192,10 @@ impl Interfaces {
         name: &str,
         value: Value,
     ) -> Result<(), Value> {
+        if name.starts_with("__") && ctx.values_strict_equal(obj, &self.global) {
+            // Internal host entries never belong on the page global.
+            return set_host_value(ctx, name, value);
+        }
         self.property(ctx, obj, Value::str(name), value, &self.builtin)
     }
 
@@ -292,6 +330,9 @@ impl Interfaces {
             Value::str(name),
             &self.readonly,
         )?;
+        if let Some(prototypes) = ctx.realm_value_for_host(&self.global, "browser.prototypes") {
+            ctx.member_set(&prototypes, name, proto)?;
+        }
         Ok(ctor)
     }
 }
@@ -327,15 +368,11 @@ fn apply_prototype(ctx: &mut Ctx, wrapper: &Value, id: dom::NodeId) -> Result<()
 }
 
 fn set_interface(ctx: &mut Ctx, wrapper: &Value, name: &str) -> Result<(), Value> {
-    let global = ctx.global_this();
-    let ctor = ctx.member_get(&global, name)?;
-    if ctor.is_callable() {
-        let proto = ctx.member_get(&ctor, "prototype")?;
-        if proto.as_obj().is_some() {
-            if let Some(set) = ctx.realm_value_for_host(&global, "browser.setPrototype") {
-                ctx.invoke(set, Value::Undefined, &[wrapper.clone(), proto])?;
-            }
-        }
+    let prototypes = collections::root(ctx, "browser.prototypes");
+    let proto = ctx.member_get(&prototypes, name)?;
+    if proto.as_obj().is_some() {
+        let set = collections::root(ctx, "browser.setPrototype");
+        ctx.invoke(set, Value::Undefined, &[wrapper.clone(), proto])?;
     }
     Ok(())
 }
@@ -348,7 +385,7 @@ pub(crate) fn getter(ctx: &Ctx, obj: &Value, key: &str, value: Value) {
         0,
         Rc::new(move |_, _, _| Ok(value.clone())),
     );
-    ctx.define_accessor_value(obj, key, Some(get), None, true);
+    ctx.define_accessor_value(obj, key, Some(get), None, false);
 }
 
 enum ElementName {
@@ -359,6 +396,14 @@ enum ElementName {
 pub(crate) fn arena_name(ctx: &mut Ctx, data: &dom::NodeData) -> Value {
     use dom::NodeData::*;
     match data {
+        Element(e)
+            if matches!(
+                e.namespace.as_deref(),
+                Some("http://www.w3.org/1998/Math/MathML" | "http://www.w3.org/2000/svg")
+            ) =>
+        {
+            js_str(ctx, html::element_local_name(e))
+        }
         Element(e) => js_str(ctx, &e.tag.to_ascii_lowercase().to_uppercase()),
         Text(_) => Value::str("#text"),
         Comment(_) => Value::str("#comment"),
@@ -391,9 +436,6 @@ fn node_fields(
     let data = &doc.get(id).data;
     let kind = node_type(data);
     navigation::install(ctx, obj, id);
-    if kind != 1 {
-        node_properties::install(ctx, obj, false);
-    }
     getter(ctx, obj, "nodeType", Value::Num(kind.into()));
     let mut ns = Value::Null;
     let mut prefix = Value::Null;
@@ -402,8 +444,7 @@ fn node_fields(
     let name = arena_name(ctx, data);
     match data {
         Element(e) => {
-            let tag_name = e.tag.to_ascii_lowercase();
-            local = js_str(ctx, &tag_name);
+            local = js_str(ctx, html::element_local_name(e));
             ns = js_str(
                 ctx,
                 e.namespace
@@ -413,16 +454,6 @@ fn node_fields(
             tag = name.clone();
         }
         ProcessingInstruction(_) => getter(ctx, obj, "target", name.clone()),
-        DocumentType(d) => {
-            for (key, value) in [
-                ("name", &d.name),
-                ("publicId", &d.public_id),
-                ("systemId", &d.system_id),
-            ] {
-                let value = js_str(ctx, value);
-                getter(ctx, obj, key, value);
-            }
-        }
         _ => {}
     }
     drop(doc);
@@ -506,7 +537,9 @@ pub(super) fn wrap(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Val
     if let Some(weak) = lumen::embed::WeakObject::new(&obj) {
         state.node_wrappers.borrow_mut().insert(id, weak);
     }
-    initialize(ctx, id, obj, element)
+    let obj = initialize(ctx, id, obj, element)?;
+    environment::elements::controls::attributes(ctx, &obj, id)?;
+    Ok(obj)
 }
 pub(super) fn initialize_deferred(
     ctx: &mut Ctx,
@@ -517,7 +550,12 @@ pub(super) fn initialize_deferred(
     let element = node_fields(ctx, target, id, &Value::Undefined)?;
 
     anchor(ctx, &proxy)?;
-    initialize(ctx, id, target.clone(), element).map(drop)
+    initialize(ctx, id, target.clone(), element)?;
+    let owner = ctx.member_get(target, "__listeners")?;
+    events::handlers::register_target(ctx, &proxy, owner)?;
+    // Handler slots are keyed by the receiver. Install them on the same
+    // proxy that script and event dispatch see, after it becomes a target.
+    environment::elements::controls::attributes(ctx, &proxy, id)
 }
 fn initialize(
     ctx: &mut Ctx,
@@ -538,18 +576,17 @@ fn initialize(
         Some(ElementName::Html(tag)) => {
             set_interface(ctx, &obj, html_interface(&tag))?;
             controls::init(ctx, &obj, &tag)?;
-            reflection::apply_html(ctx, &obj, &tag)?;
         }
         None => apply_prototype(ctx, &obj, id)?,
     }
-    let registry = ctx.new_object_with_proto(&Value::Null);
-    hidden(ctx, &obj, "__listeners", registry)?;
+    events::handlers::init_listeners(ctx, &obj)?;
     hidden(ctx, &obj, "__enriched", Value::Bool(true))?;
-    controls::attributes(ctx, &obj, id)?;
 
     Ok(obj)
 }
 pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
+    let prototypes = ctx.new_object_with_proto(&Value::Null);
+    ctx.set_realm_value_for_host(global, "browser.prototypes", prototypes);
     let object = ctx.member_get(global, "Object")?;
     let define = ctx.member_get(&object, "defineProperty")?;
     ctx.set_realm_value_for_host(global, "browser.defineProperty", define);
@@ -567,7 +604,7 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
             },
         ),
     );
-    hidden(ctx, global, "__nodeFor", lookup)?;
+    set_host_value(ctx, "__nodeFor", lookup)?;
     let document = ctx.member_get(global, "document")?;
     let weak = lumen::embed::WeakObject::new(&document).unwrap();
     host_state(ctx)
@@ -597,17 +634,19 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
             Ok(obj.clone())
         }),
     );
-    hidden(ctx, global, "__canonNode", canon)?;
-    let cached = ctx.member_get(global, "__cachedNode")?;
-    hidden(ctx, global, "__nodeById", cached)?;
+    set_host_value(ctx, "__canonNode", canon)?;
+    let cached = host_get(ctx, "__cachedNode");
+    set_host_value(ctx, "__nodeById", cached)?;
     Ok(())
 }
 
 pub(super) fn install_html(ctx: &mut Ctx, interfaces: &Interfaces) -> Result<(), Value> {
     for name in HTML_INTERFACES {
+        environment::custom::html_constructor(ctx, name)?;
         interfaces.install(ctx, name, Some("HTMLElement"), false)?;
     }
     for name in ["HTMLAudioElement", "HTMLVideoElement"] {
+        environment::custom::html_constructor(ctx, name)?;
         interfaces.install(ctx, name, Some("HTMLMediaElement"), false)?;
     }
     let element = ctx.member_get(&interfaces.global, "Element")?;
@@ -624,18 +663,17 @@ pub(super) fn install_html(ctx: &mut Ctx, interfaces: &Interfaces) -> Result<(),
     creation::install_attributes(ctx, &proto, interfaces)?;
     install_metrics(ctx, &proto)?;
     environment::scroll::install(ctx, &proto)?;
-    node_properties::install(ctx, &proto, true);
+    node_properties::install(ctx, &proto, node_properties::Interface::Element);
     install_string_reflections(ctx, &interfaces.global)?;
     environment::dataset::install(ctx, &proto);
     environment::elements::install(ctx)?;
+    events::handlers::install_body(ctx)?;
     // Build global reflection descriptors once. Only the HTMLOrSVGElement
     // mixin belongs on the common Element prototype.
     let html = ctx.member_get(&interfaces.global, "HTMLElement")?;
     let html_proto = ctx.member_get(&html, "prototype")?;
     reflection::globals(ctx, &proto, &html_proto)?;
-    let node = ctx.member_get(&interfaces.global, "Node")?;
-    let proto = ctx.member_get(&node, "prototype")?;
-    events::handlers::install_node(ctx, &proto)
+    events::handlers::install_event_target(ctx)
 }
 
 // CSSOM View uses the viewport for the document element in standards
@@ -673,7 +711,7 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
             0,
             Rc::new(move |ctx, this, _| {
                 let global = ctx.global_this();
-                let id = ctx.member_get(&this, "__node")?;
+                let id = Value::Num(aria::receiver(ctx, &this)?.0 as f64);
                 if matches!(field, "cw" | "ch")
                     && node_id(ctx, &id).is_some_and(|n| {
                         uses_viewport_client_size(&host_state(ctx).doc.borrow(), n)
@@ -683,7 +721,15 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
                     let (width, height, _) = device_metrics();
                     return Ok(Value::Num(if field == "cw" { width } else { height }));
                 }
-                let metrics = ctx.member_get(&global, "__elemMetrics")?;
+                if matches!(field, "ow" | "oh") {
+                    let _host = environment::enter_host(ctx);
+                    if let Some((width, height)) = node_id(ctx, &id)
+                        .and_then(|n| crate::forced_layout::isolated_size(&host_state(ctx), n))
+                    {
+                        return Ok(Value::Num(if field == "ow" { width } else { height } as f64));
+                    }
+                }
+                let metrics = host_get(ctx, "__elemMetrics");
                 let metrics = ctx.invoke(metrics, Value::Undefined, std::slice::from_ref(&id))?;
                 let value = if metrics.as_obj().is_some() {
                     ctx.member_get(&metrics, field)?
@@ -696,7 +742,7 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
                     if value.as_num_opt().unwrap_or(-1.) < 0. {
                         return Ok(Value::Null);
                     }
-                    let wrap = ctx.member_get(&global, "__nodeFor")?;
+                    let wrap = host_get(ctx, "__nodeFor");
                     return ctx.invoke(wrap, Value::Undefined, &[value]);
                 }
                 if matches!(field, "ot" | "ol") {
@@ -704,7 +750,7 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
                 }
                 if value.as_num_opt() == Some(0.) && matches!(field, "ow" | "sw" | "oh" | "sh") {
                     for key in ["__documentElementId", "__bodyId"] {
-                        let root = ctx.member_get(&global, key)?;
+                        let root = host_get(ctx, key);
                         if ctx.invoke(root, Value::Undefined, &[])?.as_num_opt() == id.as_num_opt()
                         {
                             let size = ctx.member_get(

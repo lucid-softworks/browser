@@ -15,7 +15,7 @@ pub type AttrMap = IndexMap<String, String>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NodeId(pub usize);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum NodeData {
     /// The root document node.
     Document,
@@ -34,25 +34,24 @@ pub enum NodeData {
     /// A `<!DOCTYPE ...>` node (nodeType 10). Carries the name and the (usually empty) public/system
     /// identifiers. Not rendered; present so `document.doctype` and the ChildNode mixin work.
     DocumentType(DoctypeData),
-    /// A processing instruction `<?target data?>` (nodeType 7). Created via
-    /// `document.createProcessingInstruction`; not produced by the HTML parser.
+    /// A processing instruction `<?target data?>` (nodeType 7).
     ProcessingInstruction(ProcessingInstructionData),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DoctypeData {
     pub name: String,
     pub public_id: String,
     pub system_id: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProcessingInstructionData {
     pub target: String,
     pub data: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ElementData {
     /// Dirty input value, separate from the `value` content attribute (the default value).
     pub value: Option<String>,
@@ -65,7 +64,72 @@ pub struct ElementData {
     pub namespace: Option<String>,
 }
 
+/// Script preparation uses the same classification for parser-inserted
+/// elements, dynamically inserted elements and child documents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptType {
+    Classic,
+    Module,
+    ImportMap,
+    Data,
+}
+
+impl ScriptType {
+    /// Classify an ASCII-lowercased script type or MIME essence.
+    pub fn from_label(kind: &str) -> Self {
+        match kind {
+            "application/ecmascript"
+            | "application/javascript"
+            | "application/x-ecmascript"
+            | "application/x-javascript"
+            | "text/ecmascript"
+            | "text/javascript"
+            | "text/javascript1.0"
+            | "text/javascript1.1"
+            | "text/javascript1.2"
+            | "text/javascript1.3"
+            | "text/javascript1.4"
+            | "text/javascript1.5"
+            | "text/jscript"
+            | "text/livescript"
+            | "text/x-ecmascript"
+            | "text/x-javascript" => ScriptType::Classic,
+            "module" => ScriptType::Module,
+            "importmap" => ScriptType::ImportMap,
+            _ => ScriptType::Data,
+        }
+    }
+}
+
 impl ElementData {
+    pub fn is_image_input(&self) -> bool {
+        self.tag.eq_ignore_ascii_case("input")
+            && self
+                .attrs
+                .get("type")
+                .is_some_and(|t| t.eq_ignore_ascii_case("image"))
+    }
+
+    pub fn script_type(&self) -> ScriptType {
+        // Only a literally empty type gets the classic default. An explicit
+        // type, even whitespace, takes precedence over the legacy language.
+        let kind = match self.attrs.get("type") {
+            Some(raw) if raw.is_empty() => return ScriptType::Classic,
+            Some(raw) => raw.trim_ascii().to_ascii_lowercase(),
+            None => {
+                if self.namespace.as_deref() == Some("http://www.w3.org/2000/svg") {
+                    return ScriptType::Classic;
+                }
+                let Some(language) = self.attrs.get("language").filter(|s| !s.is_empty()) else {
+                    return ScriptType::Classic;
+                };
+                // The language token is prefixed as-is, without trimming.
+                format!("text/{}", language.to_ascii_lowercase())
+            }
+        };
+        ScriptType::from_label(&kind)
+    }
+
     pub fn current_value(&self) -> Option<&str> {
         self.value
             .as_deref()
@@ -74,38 +138,86 @@ impl ElementData {
     pub fn id(&self) -> Option<&str> {
         self.attrs.get("id").map(String::as_str)
     }
-    /// Whitespace-separated class list.
+    /// Return the stylesheet URL and whether it belongs to an alternate style set.
+    /// An alternate sheet without a title does not define a selectable set.
+    pub fn stylesheet_link(&self) -> Option<(&str, bool)> {
+        if !self.tag.eq_ignore_ascii_case("link") || self.attrs.contains_key("disabled") {
+            return None;
+        }
+        let mut rel = self.attrs.get("rel")?.split_ascii_whitespace();
+        let alternate = rel.clone().any(|r| r.eq_ignore_ascii_case("alternate"));
+        if !rel.any(|r| r.eq_ignore_ascii_case("stylesheet"))
+            || alternate && self.attrs.get("title").is_none_or(String::is_empty)
+            || self
+                .attrs
+                .get("type")
+                .is_some_and(|t| !t.is_empty() && !t.eq_ignore_ascii_case("text/css"))
+        {
+            return None;
+        }
+        self.attrs
+            .get("href")
+            .map(String::as_str)
+            .filter(|href| !href.trim().is_empty())
+            .map(|href| (href, alternate))
+    }
+    /// HTML class tokens are separated only by ASCII whitespace.
     pub fn classes(&self) -> impl Iterator<Item = &str> {
         self.attrs
             .get("class")
             .map(String::as_str)
             .unwrap_or("")
-            .split_whitespace()
+            .split_ascii_whitespace()
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Node {
     pub data: NodeData,
+    /// HTML custom element identity is fixed on creation. Mutating the
+    /// content attribute afterwards must not change upgrade or clone behavior.
+    pub is_value: Option<Box<str>>,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
+    /// Rendered under its host, but excluded from the host's light DOM.
+    pub is_shadow_root: bool,
+    /// None follows the checked attribute. Some records dirty checkedness,
+    /// including an explicit false on an initially unchecked control.
+    pub checkedness: Option<bool>,
+    pub indeterminate: bool,
+    /// Current option selectedness, independent of its default attribute.
+    pub selectedness: Option<bool>,
+    pub option_dirty: bool,
+    /// Length constraints apply only after a user edit, not a value setter.
+    pub value_user_edited: bool,
 }
 
 // Structural sharing keeps a render snapshot proportional to the number of pages,
 // even when a long-lived script has detached many subtrees. Node IDs never move.
 const PAGE_SIZE: usize = 128;
+mod select;
 pub mod stream;
 
 /// An arena of nodes. Node 0 is always the [`NodeData::Document`] root.
 #[derive(Debug, Clone, Default)]
 pub struct Document {
+    /// Script registrations take precedence over author @property rules.
+    pub registered_properties: Arc<Vec<css::PropertyRule>>,
     /// Set by the HTML parser. Editing the doctype later cannot change the mode.
     pub quirks_mode: bool,
     /// Encoding selected when parsing a byte stream, independent of later meta edits.
     pub source_encoding: Option<&'static str>,
+    /// Referrer policy supplied by the navigation response.
+    pub referrer_policy: Option<Arc<str>>,
     /// Image constructor nodes can request a resource before insertion. The
     /// revision distinguishes consecutive assignments, even to the same URL.
     pub constructed_images: Arc<IndexMap<NodeId, u64>>,
+    /// Element designated by the most recent fragment navigation.
+    fragment_target: Option<std::num::NonZeroU32>,
+    /// Elements currently in the popover showing state.
+    pub open_popovers: Arc<indexmap::IndexSet<NodeId>>,
+    /// Dialogs currently shown with showModal(), excluding modeless open dialogs.
+    pub modal_dialogs: Arc<indexmap::IndexSet<NodeId>>,
     /// Explicit video play/pause requests, separate from content attributes.
     pub media_playing: Arc<IndexMap<NodeId, bool>>,
     pub media_streams: Arc<IndexMap<NodeId, Arc<std::sync::Mutex<stream::Stream>>>>,
@@ -128,6 +240,57 @@ impl Document {
         NodeId(0)
     }
 
+    /// A matching ID anywhere in the document wins over the first
+    /// legacy HTML anchor with the same name, regardless of tree order.
+    pub fn find_fragment(&self, fragment: &str) -> Option<NodeId> {
+        if fragment.is_empty() {
+            return None;
+        }
+        let mut anchor = None;
+        let mut pending = vec![self.root()];
+        while let Some(id) = pending.pop() {
+            let node = self.get(id);
+            if let NodeData::Element(el) = &node.data {
+                if el.id() == Some(fragment) {
+                    return Some(id);
+                }
+                if anchor.is_none()
+                    && el.tag == "a"
+                    && el
+                        .namespace
+                        .as_deref()
+                        .is_none_or(|ns| ns == "http://www.w3.org/1999/xhtml")
+                    && el.attrs.get("name").is_some_and(|name| name == fragment)
+                {
+                    anchor = Some(id);
+                }
+            }
+            pending.extend(node.children.iter().rev().copied());
+        }
+        anchor
+    }
+
+    // Node zero is the document, so it can never be a fragment target.
+    // Keep this optional index in the document header's existing padding.
+    pub fn fragment_target(&self) -> Option<NodeId> {
+        self.fragment_target.map(|id| NodeId(id.get() as usize))
+    }
+
+    pub fn set_fragment_target(&mut self, target: Option<NodeId>) {
+        self.fragment_target =
+            target.and_then(|id| u32::try_from(id.0).ok().and_then(std::num::NonZeroU32::new));
+    }
+
+    pub fn containing_shadow_root(&self, mut id: NodeId) -> Option<NodeId> {
+        loop {
+            let node = self.get(id);
+            if node.is_shadow_root {
+                return Some(id);
+            }
+            id = node.parent?;
+        }
+    }
+
     pub fn get(&self, id: NodeId) -> &Node {
         &self.pages[id.0 / PAGE_SIZE][id.0 % PAGE_SIZE]
     }
@@ -144,18 +307,75 @@ impl Document {
     /// go through copy-on-write pages, including writes to detached nodes.
     pub fn shares_snapshot(&self, other: &Self) -> bool {
         self.len == other.len
-            && self.quirks_mode == other.quirks_mode
-            && self.source_encoding == other.source_encoding
-            && self.picture_in_picture == other.picture_in_picture
-            && self.picture_in_picture_enabled == other.picture_in_picture_enabled
-            && Arc::ptr_eq(&self.constructed_images, &other.constructed_images)
-            && Arc::ptr_eq(&self.media_playing, &other.media_playing)
-            && Arc::ptr_eq(&self.media_streams, &other.media_streams)
+            && self.same_document_state(other)
             && self
                 .pages
                 .iter()
                 .zip(&other.pages)
                 .all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
+    fn same_document_state(&self, other: &Self) -> bool {
+        self.fragment_target == other.fragment_target
+            && Arc::ptr_eq(&self.registered_properties, &other.registered_properties)
+            && Arc::ptr_eq(&self.open_popovers, &other.open_popovers)
+            && Arc::ptr_eq(&self.modal_dialogs, &other.modal_dialogs)
+            && self.quirks_mode == other.quirks_mode
+            && self.source_encoding == other.source_encoding
+            && self.referrer_policy == other.referrer_policy
+            && self.picture_in_picture == other.picture_in_picture
+            && self.picture_in_picture_enabled == other.picture_in_picture_enabled
+            && Arc::ptr_eq(&self.constructed_images, &other.constructed_images)
+            && Arc::ptr_eq(&self.media_playing, &other.media_playing)
+            && Arc::ptr_eq(&self.media_streams, &other.media_streams)
+    }
+
+    /// Compare snapshots of one arena, skipping untouched copy-on-write pages.
+    /// An insertion or removal always changes an existing connected parent's
+    /// child list. Detached allocations alone cannot change the rendered tree.
+    /// Return None when document state changes or the edit exceeds the budget.
+    pub fn connected_changes(&self, old: &Self, limit: usize) -> Option<Vec<NodeId>> {
+        if self.len < old.len || !self.same_document_state(old) {
+            return None;
+        }
+        let mut changed = Vec::new();
+        for (page, (a, b)) in old.pages.iter().zip(&self.pages).enumerate() {
+            if Arc::ptr_eq(a, b) {
+                continue;
+            }
+            for (slot, (before, after)) in a.iter().zip(b.iter()).enumerate() {
+                if before == after {
+                    continue;
+                }
+                let id = NodeId(page * PAGE_SIZE + slot);
+                if !old.in_document(id) && !self.in_document(id) {
+                    continue;
+                }
+                if changed.len() == limit {
+                    return None;
+                }
+                changed.push(id);
+            }
+        }
+        Some(changed)
+    }
+
+    /// Whether this node's parent chain reaches the document root.
+    pub fn in_document(&self, mut id: NodeId) -> bool {
+        for _ in 0..self.len {
+            if id == self.root() {
+                return true;
+            }
+            if id.0 >= self.len {
+                return true;
+            }
+            let Some(parent) = self.get(id).parent else {
+                return false;
+            };
+            id = parent;
+        }
+        // Treat invalid parent cycles as connected so they cannot hide edits.
+        true
     }
 
     /// Drop any child/parent references that point outside the arena. Page JS (via the engine's
@@ -177,6 +397,13 @@ impl Document {
         }
     }
 
+    pub fn input_checked(&self, id: NodeId) -> bool {
+        let node = self.get(id);
+        node.checkedness.unwrap_or_else(
+            || matches!(&node.data, NodeData::Element(e) if e.attrs.contains_key("checked")),
+        )
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -188,12 +415,50 @@ impl Document {
             self.pages.push(Arc::new(Vec::new()));
         }
         Arc::make_mut(self.pages.last_mut().unwrap()).push(Node {
+            is_value: match &data {
+                NodeData::Element(e) if e.namespace.is_none() => {
+                    e.attrs.get("is").map(|v| v.as_str().into())
+                }
+                _ => None,
+            },
             data,
             parent,
             children: Vec::new(),
+            is_shadow_root: false,
+            checkedness: None,
+            indeterminate: false,
+            selectedness: None,
+            option_dirty: false,
+            value_user_edited: false,
         });
         self.len += 1;
         id
+    }
+
+    /// The first HTML title in tree order. A standalone SVG document
+    /// takes its title from a direct child of the root SVG instead.
+    pub fn title_element(&self) -> Option<NodeId> {
+        const SVG: &str = "http://www.w3.org/2000/svg";
+        let root = self
+            .get(self.root())
+            .children
+            .iter()
+            .copied()
+            .find(|&id| matches!(self.get(id).data, NodeData::Element(_)))?;
+        if matches!(&self.get(root).data, NodeData::Element(e) if e.tag == "svg" && e.namespace.as_deref() == Some(SVG))
+        {
+            return self.get(root).children.iter().copied().find(|&id| matches!(&self.get(id).data, NodeData::Element(e) if e.tag == "title" && e.namespace.as_deref() == Some(SVG)));
+        }
+        let mut pending = vec![self.root()];
+        while let Some(id) = pending.pop() {
+            let node = self.get(id);
+            if matches!(&node.data, NodeData::Element(e) if e.tag == "title" && e.namespace.as_deref().is_none_or(|ns| ns == "http://www.w3.org/1999/xhtml"))
+            {
+                return Some(id);
+            }
+            pending.extend(node.children.iter().rev().copied());
+        }
+        None
     }
 
     /// Allocate `data` as a child of `parent`, linking both directions.
@@ -222,6 +487,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn class_tokens_preserve_non_breaking_spaces() {
+        let mut doc = Document::new();
+        let id = doc.append_element(doc.root(), "div");
+        let NodeData::Element(el) = &mut doc.get_mut(id).data else {
+            unreachable!()
+        };
+        el.attrs.insert("class".into(), " a\u{a0}b\x0cc\td ".into());
+        assert_eq!(el.classes().collect::<Vec<_>>(), ["a\u{a0}b", "c", "d"]);
+    }
+
+    #[test]
     fn snapshots_share_unchanged_pages_and_isolate_mutations() {
         let mut doc = Document::new();
         for _ in 0..PAGE_SIZE * 2 {
@@ -245,6 +521,24 @@ mod tests {
         snapshot.prune_invalid();
         assert_eq!(snapshot.get(NodeId(PAGE_SIZE)).parent, None);
         assert_eq!(doc.get(NodeId(PAGE_SIZE)).parent, Some(doc.root()));
+    }
+
+    #[test]
+    fn connected_changes_skip_detached_nodes_and_track_attachments() {
+        let mut doc = Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let old = doc.clone();
+        let text = doc.alloc(NodeData::Text("pending".into()), None);
+        assert_eq!(doc.connected_changes(&old, 0), Some(vec![]));
+        doc.get_mut(text).parent = Some(parent);
+        doc.get_mut(parent).children.push(text);
+        assert_eq!(doc.connected_changes(&old, 0), None);
+        assert_eq!(doc.connected_changes(&old, 1), Some(vec![parent]));
+        let old = doc.clone();
+        doc.get_mut(text).data = NodeData::Text("edited".into());
+        assert_eq!(doc.connected_changes(&old, 1), Some(vec![text]));
+        Arc::make_mut(&mut doc.modal_dialogs).insert(parent);
+        assert_eq!(doc.connected_changes(&old, 1), None);
     }
 
     #[test]

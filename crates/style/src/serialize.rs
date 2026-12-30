@@ -2,7 +2,7 @@ use crate::*;
 
 /// True if a quoted `<family-name>` body must stay quoted (it would otherwise be reinterpreted as a
 /// generic-family / CSS-wide keyword / `default`).
-pub(crate) fn is_reserved_font_family_word(body: &str) -> bool {
+pub fn is_reserved_font_family_word(body: &str) -> bool {
     matches!(
         body.to_ascii_lowercase().as_str(),
         "serif"
@@ -25,31 +25,20 @@ pub(crate) fn is_reserved_font_family_word(body: &str) -> bool {
     )
 }
 
-pub(crate) fn is_css_ident_word(w: &str) -> bool {
-    let mut chars = w.chars();
-    let first = match chars.next() {
-        Some(c) => c,
-        None => return false,
-    };
-    // Optional leading hyphen.
-    let (first, rest_from): (char, bool) = if first == '-' {
-        match chars.next() {
-            Some(c) => (c, true),
-            None => return false,
-        }
+fn family_identifiers(chars: &[char]) -> Option<String> {
+    let words = css::family_words(chars)?;
+    let name = words.join(" ");
+    if matches!(
+        name.to_ascii_lowercase().as_str(),
+        "inherit" | "initial" | "unset" | "revert" | "revert-layer" | "default"
+    ) {
+        return None;
+    }
+    Some(if words.iter().all(|w| is_css_ident(w)) {
+        name
     } else {
-        (first, false)
-    };
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return false;
-    }
-    let _ = rest_from;
-    for c in chars {
-        if !(c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-            return false;
-        }
-    }
-    true
+        serialize_css_string(&name)
+    })
 }
 
 /// Serialize a `font-family` list to CSSOM canonical form: split on top-level commas, normalize the
@@ -69,7 +58,7 @@ pub fn serialize_font_family(val: &str) -> Option<String> {
     for part in split_top_level_commas(val) {
         let fam = part.trim();
         if fam.is_empty() {
-            continue;
+            return None;
         }
         let chars: Vec<char> = fam.chars().collect();
         let first = chars[0];
@@ -95,9 +84,9 @@ pub fn serialize_font_family(val: &str) -> Option<String> {
             // Decode escapes to the literal string value before re-escaping, so serialization is
             // idempotent (`'\"x'` -> body `"x` -> `"\"x"` -> body `"x`). Without this, raw
             // backslashes are re-escaped and accumulate on every re-serialization.
-            let body = unescape_css_string(&chars[1..k]);
+            let body = css::decode_family_string(&chars[1..k])?;
             let words: Vec<&str> = body.split(' ').collect();
-            let all_ident = !words.is_empty() && words.iter().all(|w| is_css_ident_word(w));
+            let all_ident = !words.is_empty() && words.iter().all(|w| is_css_ident(w));
             let round_trips = all_ident && words.join(" ") == body;
             if round_trips && !is_reserved_font_family_word(&body) {
                 out.push(body);
@@ -108,49 +97,10 @@ pub fn serialize_font_family(val: &str) -> Option<String> {
                 ));
             }
         } else {
-            // Unquoted: collapse internal whitespace runs to single spaces.
-            let collapsed: Vec<&str> = fam.split_whitespace().collect();
-            out.push(collapsed.join(" "));
+            out.push(family_identifiers(&chars)?);
         }
     }
     Some(out.join(", "))
-}
-
-/// Decode CSS string escapes in `chars` to their literal characters: `\<hex>` (1-6 hex digits, with
-/// an optional single trailing whitespace) -> the code point; `\c` for any other char -> `c`. Used
-/// to recover the actual string value of a quoted `<family-name>` body before re-serializing it.
-fn unescape_css_string(chars: &[char]) -> String {
-    let mut out = String::with_capacity(chars.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '\\' && i + 1 < chars.len() {
-            let nx = chars[i + 1];
-            if nx.is_ascii_hexdigit() {
-                let mut hex = String::new();
-                i += 1;
-                while i < chars.len() && hex.len() < 6 && chars[i].is_ascii_hexdigit() {
-                    hex.push(chars[i]);
-                    i += 1;
-                }
-                if i < chars.len() && chars[i].is_whitespace() {
-                    i += 1; // consume one trailing whitespace
-                }
-                let cp = u32::from_str_radix(&hex, 16).unwrap_or(0);
-                out.push(if cp == 0 {
-                    '\u{FFFD}'
-                } else {
-                    char::from_u32(cp).unwrap_or('\u{FFFD}')
-                });
-                continue;
-            }
-            out.push(nx);
-            i += 2;
-            continue;
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
 }
 
 /// Split a string on top-level commas (not inside parens or quotes).
@@ -163,6 +113,12 @@ pub(crate) fn split_top_level_commas(s: &str) -> Vec<String> {
     let mut buf = String::new();
     while i < bytes.len() {
         let c = bytes[i];
+        if c == '\\' && i + 1 < bytes.len() {
+            buf.push(c);
+            buf.push(bytes[i + 1]);
+            i += 2;
+            continue;
+        }
         if let Some(q) = quote {
             buf.push(c);
             if c == q {
@@ -217,6 +173,22 @@ pub(crate) fn size_constraint_str(c: SizeConstraint) -> String {
     match c {
         SizeConstraint::Px(v) => px(v),
         SizeConstraint::Pct(p) => format!("{}%", num(p * 100.0)),
+        SizeConstraint::Compare {
+            minimum,
+            fraction,
+            length,
+        } => format!(
+            "{}({}, {}%)",
+            if minimum { "min" } else { "max" },
+            px(length),
+            num(fraction * 100.)
+        ),
+        SizeConstraint::Calc { fraction, px } => format!(
+            "calc({}% {} {}px)",
+            num(fraction * 100.),
+            if px < 0. { "-" } else { "+" },
+            num(px.abs())
+        ),
     }
 }
 
@@ -240,9 +212,28 @@ pub(crate) fn edges_str(e: Edges) -> String {
 
 pub(crate) fn track_str(t: TrackSize) -> String {
     match t {
+        TrackSize::MaxIntrinsic(min) => format!("minmax({}, max-content)", px(min)),
+        TrackSize::MinContentCapped(v) => format!("minmax(min-content, {})", px(v)),
+        TrackSize::MaxContentCapped(v) => format!("minmax(max-content, {})", px(v)),
+        TrackSize::MinAuto(min) => format!("minmax({}, auto)", px(min)),
+        TrackSize::MinIntrinsic(min) => format!("minmax({}, min-content)", px(min)),
+        TrackSize::MaxContent => "max-content".into(),
         TrackSize::MinContent => "min-content".into(),
         TrackSize::AutoCapped(v) => format!("minmax(auto, {})", px(v)),
         TrackSize::FixedRange(min, max) => format!("minmax({}, {})", px(min), px(max)),
+        TrackSize::PercentRange { min, pct, offset } => {
+            let limit = if offset == 0. {
+                format!("{}%", num(pct))
+            } else {
+                format!(
+                    "calc({}% {} {})",
+                    num(pct),
+                    if offset < 0. { "-" } else { "+" },
+                    px(offset.abs())
+                )
+            };
+            format!("minmax({}, {limit})", px(min))
+        }
         TrackSize::Capped(v) => format!("minmax(0px, {})", px(v)),
         TrackSize::Px(v) => px(v),
         TrackSize::Fr(v) => format!("{}fr", num(v)),
@@ -250,6 +241,12 @@ pub(crate) fn track_str(t: TrackSize) -> String {
         TrackSize::Pct(p) => format!("{}%", num(p)),
         TrackSize::Auto => "auto".to_string(),
         TrackSize::AutoRepeatFill(v) => format!("repeat(auto-fill, {})", px(v)),
+        TrackSize::Collapsed => px(0.),
+        TrackSize::AutoRepeatMinFr { fit, min, fr } => format!(
+            "repeat({}, {})",
+            if fit { "auto-fit" } else { "auto-fill" },
+            track_str(TrackSize::MinFr(min, fr))
+        ),
         TrackSize::AutoRepeatFit(v) => format!("repeat(auto-fit, {})", px(v)),
     }
 }

@@ -100,7 +100,7 @@ fn serialize(pairs: &Pairs) -> String {
     out
 }
 
-fn iterable(ctx: &mut Ctx, obj: &Value) -> Js<Option<Value>> {
+pub(crate) fn iterable(ctx: &mut Ctx, obj: &Value) -> Js<Option<Value>> {
     if obj.as_obj().is_none() {
         return Ok(None);
     }
@@ -114,7 +114,7 @@ fn iterable(ctx: &mut Ctx, obj: &Value) -> Js<Option<Value>> {
     }
     ctx.invoke(f, obj.clone(), &[]).map(Some)
 }
-fn next(ctx: &mut Ctx, it: &Value) -> Js<Option<Value>> {
+pub(crate) fn next(ctx: &mut Ctx, it: &Value) -> Js<Option<Value>> {
     let f = ctx.member_get(it, "next")?;
     let step = ctx.invoke(f, it.clone(), &[])?;
     if step.as_obj().is_none() {
@@ -350,7 +350,7 @@ pub(super) fn parse(ctx: &mut Ctx, args: &[Value], document: bool) -> Js<Option<
         }
     };
     if document {
-        if let Value::Str(enc) = ctx.member_get(&ctx.global_this(), "__documentCharset")? {
+        if let Value::Str(enc) = host_get(ctx, "__documentCharset") {
             return Ok(Url::parse_in_document(&input, base.as_ref(), &enc).ok());
         }
     }
@@ -456,8 +456,41 @@ fn blob(ctx: &mut Ctx, args: &[Value]) -> Js {
             };
             let mime = ctx.member_get(obj, "type")?;
             let mime = match &mime {
-                Value::Str(s) if !s.is_empty() => &**s,
+                Value::Str(s) => &**s,
                 _ => "application/octet-stream",
+            };
+            // Classic workers are also constructed from untyped text Blobs.
+            // Keep the data URL path for binary and other typed resources.
+            let essence = mime
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(
+                essence.as_str(),
+                "text/javascript"
+                    | "application/javascript"
+                    | "text/ecmascript"
+                    | "application/ecmascript"
+            ) || (mime.is_empty() && std::str::from_utf8(&data).is_ok())
+            {
+                let source = String::from_utf8_lossy(&data).into_owned();
+                return worker::object_url(ctx, worker::ObjectUrlData::Script(source));
+            }
+            if essence == "text/html" {
+                return worker::object_url(
+                    ctx,
+                    worker::ObjectUrlData::Html {
+                        bytes: data,
+                        mime: mime.to_owned(),
+                    },
+                );
+            }
+            let mime = if mime.is_empty() {
+                "application/octet-stream"
+            } else {
+                mime
             };
             return Ok(Value::str(format!(
                 "data:{mime};base64,{}",
@@ -543,7 +576,11 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             1,
             Rc::new(move |ctx, _, args| match key {
                 "createObjectURL" => blob(ctx, args),
-                "revokeObjectURL" => environment::mse::revoke(ctx, args),
+                "revokeObjectURL" => {
+                    let url = ctx.coerce_string(args.first().unwrap_or(&Undefined))?;
+                    worker::revoke_object_url(ctx, &url);
+                    environment::mse::revoke(ctx, &[Value::str(url)])
+                }
                 _ => parse_static(ctx, key, args),
             }),
         );

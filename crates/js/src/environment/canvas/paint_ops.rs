@@ -103,6 +103,9 @@ fn emit(
             [0., 0.]
         };
         let cmd = object(ctx, &[("op", Value::str(op)), ("alpha", Num(s.alpha))])?;
+        if op != "clearRect" && matches!(s.composite.as_ref(), "xor" | "copy") {
+            ctx.member_set(&cmd, "composite", Value::str(&*s.composite))?;
+        }
         for (k, v) in fields {
             ctx.member_set(&cmd, k, v.clone())?;
         }
@@ -128,6 +131,12 @@ fn emit(
                 )?;
                 if op == "stroke" {
                     ctx.member_set(&cmd, "width", Num(s.width * scale))?;
+                    if s.cap == "round" {
+                        ctx.member_set(&cmd, "lineCap", Value::str("round"))?;
+                    }
+                    if s.join == "miter" {
+                        ctx.member_set(&cmd, "miterLimit", Num(s.miter_limit))?;
+                    }
                     if !s.dash.is_empty() {
                         let dash = array(ctx, s.dash.iter().map(|n| n * scale));
                         ctx.member_set(&cmd, "dash", dash)?;
@@ -141,7 +150,7 @@ fn emit(
             }
         }
         if let Some([x, y, w, h]) = s.clip {
-            let clip = array(ctx, [x + offset[0], y + offset[1], w, h]);
+            let clip = array(ctx, [x, y, w, h]);
             ctx.member_set(&cmd, "clip", clip)?;
         }
         if shade {
@@ -164,6 +173,14 @@ fn gradient(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
         "createRadialGradient" => values(ctx, args)?,
         _ => [0.; 6],
     };
+    if radial {
+        if ![x0, y0, r0, x1, y1, r1].into_iter().all(f64::is_finite) {
+            return Err(ctx.make_error("TypeError", "Radial gradient arguments must be finite"));
+        }
+        if r0 < 0. || r1 < 0. {
+            return Err(exception(ctx, "IndexSizeError", "Negative gradient radius"));
+        }
+    }
     let stops = ctx.make_array(vec![]);
     let g = object(
         ctx,
@@ -197,35 +214,76 @@ fn gradient(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
     ctx.member_set(&g, "addColorStop", f)?;
     Ok(g)
 }
-fn measure(ctx: &mut Ctx, v: &Value, size: f64) -> Js {
+fn measure(ctx: &mut Ctx, obj: &Value, v: &Value, state: &State) -> Js {
     let s = if matches!(v, Null | Undefined) {
         Rc::from("")
     } else {
         ctx.coerce_string(v)?
     };
-    let width = primitives::decode_lumen_string(&s)
-        .encode_utf16()
-        .map(
-            |u| match char::from_u32(u.into()).unwrap_or(char::REPLACEMENT_CHARACTER) {
-                'i' | 'I' | 'l' | '.' | ',' | ':' | ';' | '\'' | '|' | '!' => 0.32,
-                'm' | 'w' | 'M' | 'W' | '@' => 0.92,
-                'A'..='Z' => 0.68,
-                ' ' => 0.30,
-                _ => 0.52,
-            },
-        )
-        .sum::<f64>()
-        * size;
+    let text = primitives::decode_lumen_string(&s).replace(['\t', '\n', '\r', '\x0c'], " ");
+    let metrics = crate::host_context::page_measurer()
+        .and_then(|m| m.text_metrics(&text, state.size as f32, state.weight, Some(&state.family)))
+        .unwrap_or_else(|| {
+            // Standalone JS sessions may lack a host font.
+            let width = text
+                .encode_utf16()
+                .map(
+                    |u| match char::from_u32(u.into()).unwrap_or(char::REPLACEMENT_CHARACTER) {
+                        'i' | 'I' | 'l' | '.' | ',' | ':' | ';' | '\'' | '|' | '!' => 0.32,
+                        'm' | 'w' | 'M' | 'W' | '@' => 0.92,
+                        'A'..='Z' => 0.68,
+                        ' ' => 0.30,
+                        _ => 0.52,
+                    },
+                )
+                .sum::<f64>()
+                * state.size;
+            let width = width as f32;
+            let ascent = state.size as f32 * 0.8;
+            let descent = state.size as f32 * 0.2;
+            layout::TextMetrics {
+                width,
+                ascent,
+                descent,
+                ink: (!text.trim().is_empty()).then_some(layout::Rect {
+                    x: 0.,
+                    y: -ascent,
+                    width: width
+                        - (text.len() - text.trim_end_matches(' ').len()) as f32
+                            * state.size as f32
+                            * 0.3,
+                    height: ascent + descent,
+                }),
+            }
+        });
+    let rtl = matches!(ctx.member_get(obj, "direction")?, Value::Str(dir) if &*dir == "rtl");
+    let x = match &*state.align {
+        "center" => metrics.width / 2.,
+        "right" => metrics.width,
+        "start" if rtl => metrics.width,
+        "end" if !rtl => metrics.width,
+        _ => 0.,
+    };
+    let y = match &*state.baseline {
+        "top" => -metrics.ascent,
+        "hanging" => -metrics.ascent * 0.8,
+        "middle" => (metrics.descent - metrics.ascent) / 2.,
+        "bottom" | "ideographic" => metrics.descent,
+        _ => 0.,
+    };
+    let [left, right, ascent, descent] = metrics.ink.map_or([0.; 4], |b| {
+        [x - b.x, b.x + b.width - x, y - b.y, b.y + b.height - y]
+    });
     object(
         ctx,
         &[
-            ("width", Num(width)),
-            ("actualBoundingBoxLeft", Num(0.)),
-            ("actualBoundingBoxRight", Num(width)),
-            ("actualBoundingBoxAscent", Num(size * 0.8)),
-            ("actualBoundingBoxDescent", Num(size * 0.2)),
-            ("fontBoundingBoxAscent", Num(size * 0.8)),
-            ("fontBoundingBoxDescent", Num(size * 0.2)),
+            ("width", Num(metrics.width.into())),
+            ("actualBoundingBoxLeft", Num(left.into())),
+            ("actualBoundingBoxRight", Num(right.into())),
+            ("actualBoundingBoxAscent", Num(ascent.into())),
+            ("actualBoundingBoxDescent", Num(descent.into())),
+            ("fontBoundingBoxAscent", Num((metrics.ascent + y).into())),
+            ("fontBoundingBoxDescent", Num((metrics.descent - y).into())),
         ],
     )
 }
@@ -234,7 +292,12 @@ fn image(ctx: &mut Ctx, obj: &Value, s: &State, args: &[Value]) -> Js {
     if !src.boolean_value(ctx) {
         return Ok(Undefined);
     }
-    let mut id = ctx.member_get(src, "__node")?;
+    let bitmap = ctx.member_get(src, "__bitmapSnapshot")?.is_callable();
+    let mut id = if bitmap {
+        Num(0.)
+    } else {
+        ctx.member_get(src, "__node")?
+    };
     if id.as_num_opt().is_none() {
         let canvas = ctx.member_get(src, "canvas")?;
         if !canvas.boolean_value(ctx) {
@@ -267,26 +330,33 @@ fn image(ctx: &mut Ctx, obj: &Value, s: &State, args: &[Value]) -> Js {
         _ => values(ctx, &args[1..])?,
     }
     .map(zero);
+    let mut fields = vec![
+        ("sx", Num(sx)),
+        ("sy", Num(sy)),
+        ("sw", Num(sw)),
+        ("sh", Num(sh)),
+    ];
+    if bitmap {
+        let space = ctx.member_get(obj, "__colorSpace")?;
+        let encoded = invoke(ctx, src, "__bitmapSnapshot", &[space])?;
+        fields.extend([("b64", encoded), ("iw", Num(w)), ("ih", Num(h))]);
+    } else {
+        fields.push(("src", id));
+    }
     emit(
         ctx,
         obj,
         s,
         "drawImage",
         Shape::Quad(s.m.quad([x, y, dw, dh])),
-        &[
-            ("src", id),
-            ("sx", Num(sx)),
-            ("sy", Num(sy)),
-            ("sw", Num(sw)),
-            ("sh", Num(sh)),
-        ],
+        &fields,
         None,
     )
 }
 pub(super) fn run(ctx: &mut Ctx, obj: &Value, data: &Shared, op: &str, args: &[Value]) -> Js {
     let s = data.borrow().state.clone();
     match op {
-        "measureText" => return measure(ctx, arg(args, 0), s.size),
+        "measureText" => return measure(ctx, obj, arg(args, 0), &s),
         "createPattern" => {
             let rep = arg(args, 1);
             let rep = if rep.boolean_value(ctx) {
@@ -324,7 +394,7 @@ pub(super) fn run(ctx: &mut Ctx, obj: &Value, data: &Shared, op: &str, args: &[V
     match op {
         "stroke" | "fill" => {
             let lines = path2d::transformed(ctx, arg(args, 0), s.m)
-                .unwrap_or_else(|| data.borrow_mut().path.snapshot());
+                .unwrap_or_else(|| data.borrow().path.lines());
             if lines.is_empty() {
                 return Ok(Undefined);
             }
@@ -353,6 +423,7 @@ pub(super) fn run(ctx: &mut Ctx, obj: &Value, data: &Shared, op: &str, args: &[V
             let rect = values(ctx, args)?;
             let [x, y, w, h] = rect;
             if op == "clearRect"
+                && s.clip.is_none()
                 && s.m.0[1].abs() < 1e-6
                 && s.m.0[2].abs() < 1e-6
                 && x <= 0.
@@ -363,6 +434,7 @@ pub(super) fn run(ctx: &mut Ctx, obj: &Value, data: &Shared, op: &str, args: &[V
                 if x + w >= cw as f64 && y + h >= ch as f64 {
                     let list = ctx.member_get(obj, "__list")?;
                     ctx.member_set(&list, "length", Num(0.))?;
+                    pixels::discard(ctx, obj)?;
                     return Ok(Undefined);
                 }
             }

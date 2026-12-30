@@ -9,26 +9,59 @@
 //! selector (`*`), and grouped comma lists. A single compound like `p.note` (a tag plus one
 //! class/id) is also handled. Descendant combinators (`div p`) are NOT supported.
 
+mod absolute_color;
+pub use absolute_color::serialize_absolute_color;
 mod cascade;
+mod color_mix;
 mod colors;
 mod computed_style;
+mod cursor;
+pub use cursor::serialize_cursor;
 mod declaration;
+mod display;
+pub use display::display_value;
+mod filters;
+pub use filters::{serialize_filter, ColorMatrix};
+mod font_face;
+pub use font_face::font_face_range;
+mod gradient;
+pub use gradient::serialize_gradient;
+mod animations;
 mod lengths;
+pub mod math;
+pub use animations::Animations;
 mod parse_props;
+mod position_area;
+mod property;
+pub use position_area::position_area;
 mod queries;
+pub mod registration;
+mod relative_rgb;
+pub mod scroll_padding;
 mod selector;
 mod serialize;
+mod shapes;
 mod values;
 mod variables;
 
 pub use cascade::*;
+pub use color_mix::serialize_color_mix;
 pub use colors::is_system_color_keyword;
+pub use colors::named_color;
 pub use colors::parse_rgba_ctx;
 pub use colors::system_color;
 pub use computed_style::*;
+pub use declaration::{
+    canvas_font, parse_font_shorthand, selected_image_source, FontShorthand, MAX_GRID_TRACKS,
+};
 pub use lengths::*;
+pub use parse_props::serialize_box_shadow;
+use property::computed_registration;
+pub use property::property_descriptors;
+pub use relative_rgb::serialize_relative_rgb;
 pub use selector::*;
 pub use serialize::*;
+pub use shapes::{set_font_unit_resolver, shape_outside};
 pub use values::*;
 
 pub(crate) use colors::*;
@@ -36,6 +69,7 @@ pub(crate) use declaration::*;
 pub(crate) use parse_props::*;
 pub(crate) use queries::*;
 pub(crate) use variables::*;
+pub use variables::{resolve_declaration_value, set_supports_declaration};
 
 #[cfg(test)]
 mod concurrency;
@@ -103,6 +137,22 @@ mod tests {
             );
             assert_eq!((s.grid_row, s.grid_column), before, "{bad}");
         }
+    }
+
+    #[test]
+    fn double_position_gradient_stops_preserve_hard_edges() {
+        let Gradient::Linear { stops, .. } =
+            grad("linear-gradient(#00b952 0 95%, rgb(55, 140, 204) 95% 100%)")
+        else {
+            panic!("expected linear gradient")
+        };
+        assert_eq!(
+            stops.iter().map(|s| s.pos).collect::<Vec<_>>(),
+            [0., 0.95, 0.95, 1.]
+        );
+        assert_eq!(stops[0].color, stops[1].color);
+        assert_ne!(stops[1].color, stops[2].color);
+        assert_eq!(stops[2].color, stops[3].color);
     }
 
     #[test]
@@ -200,7 +250,7 @@ mod tests {
 
     #[test]
     fn box_shadow_single_with_rgba() {
-        let s = parse_box_shadows("2px 4px 8px rgba(0,0,0,.5)", (0, 0, 0), (0, 0, 0));
+        let s = parse_box_shadows("2px 4px 8px rgba(0,0,0,.5)", (0, 0, 0), (0, 0, 0), 16.);
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].dx, 2.0);
         assert_eq!(s[0].dy, 4.0);
@@ -212,7 +262,7 @@ mod tests {
 
     #[test]
     fn box_shadow_two_layers() {
-        let s = parse_box_shadows("2px 2px 4px black, 0 0 10px red", (0, 0, 0), (0, 0, 0));
+        let s = parse_box_shadows("2px 2px 4px black, 0 0 10px red", (0, 0, 0), (0, 0, 0), 16.);
         assert_eq!(s.len(), 2);
         assert_eq!(s[1].blur, 10.0);
         assert_eq!(
@@ -228,7 +278,7 @@ mod tests {
 
     #[test]
     fn box_shadow_inset_with_spread() {
-        let s = parse_box_shadows("inset 1px 2px 3px 4px #000", (0, 0, 0), (0, 0, 0));
+        let s = parse_box_shadows("inset 1px 2px 3px 4px #000", (0, 0, 0), (0, 0, 0), 16.);
         assert_eq!(s.len(), 1);
         assert!(s[0].inset);
         assert_eq!(s[0].spread, 4.0);
@@ -236,7 +286,7 @@ mod tests {
 
     #[test]
     fn transform_translate_scale_composes() {
-        let (m, _) = parse_transform("translate(10px, 20px) scale(2)").expect("matrix");
+        let (m, _) = parse_transform("translate(10px, 20px) scale(2)", 16.).expect("matrix");
         // Composed: first translate then scale (translate outermost). Apply to origin (0,0):
         // result = T * S * (0,0) = (10, 20). Apply to (1,1): T*S = scale then translate.
         // x' = a*x + c*y + e = 2*1 + 0 + 10 = 12; y' = b*x + d*y + f = 0 + 2*1 + 20 = 22.
@@ -247,9 +297,39 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_variables_keep_separate_translation_axes() {
+        let doc = html::parse("<div style='--x:-50%;--y:-50%;translate:var(--x)var(--y)'></div>");
+        let map = cascade(&doc, &[]);
+        let div = elem(&doc, |e| e.tag == "div");
+        assert_eq!(map[&div].translate, Some([0., 0., -0.5, -0.5]));
+    }
+
+    #[test]
+    fn translation_uses_the_elements_computed_font_size() {
+        let doc = html::parse(
+            "<div style='font-size:15px'><span style='transform:translateX(-3em)'></span></div>",
+        );
+        let map = cascade(&doc, &[]);
+        let span = elem(&doc, |e| e.tag == "span");
+        assert_eq!(map[&span].transform.unwrap()[4], -45.);
+    }
+
+    #[test]
+    fn planar_translate3d_preserves_pixel_and_percentage_offsets() {
+        for depth in ["0", "0px"] {
+            let value = format!("translate3d(159px, 50%, {depth})");
+            assert_eq!(
+                parse_transform(&value, 16.),
+                parse_transform("translate(159px, 50%)", 16.)
+            );
+        }
+    }
+
+    #[test]
     fn transform_percentages_follow_the_composed_axes() {
         let (m, pct) = parse_transform(
             "translateX(10px) matrix(0,2,-3,0,0,0) translate(50%,25%) translateY(-50%)",
+            16.,
         )
         .unwrap();
         assert_eq!(m[4..], [10., 0.]);
@@ -258,7 +338,7 @@ mod tests {
 
     #[test]
     fn transform_rotate_90_matrix() {
-        let (m, _) = parse_transform("rotate(90deg)").expect("matrix");
+        let (m, _) = parse_transform("rotate(90deg)", 16.).expect("matrix");
         // rotate(90deg): cos=0, sin=1 → [0, 1, -1, 0, 0, 0].
         assert!((m[0] - 0.0).abs() < 1e-5, "a={}", m[0]);
         assert!((m[1] - 1.0).abs() < 1e-5, "b={}", m[1]);
@@ -268,12 +348,16 @@ mod tests {
 
     #[test]
     fn transform_matrix_passthrough() {
-        let (m, _) = parse_transform("matrix(1,2,3,4,5,6)").expect("matrix");
+        let (m, _) = parse_transform("matrix(1,2,3,4,5,6)", 16.).expect("matrix");
         assert_eq!(m, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     }
 
     #[test]
-    fn transform_origin_top_left() {
+    fn transform_origin_keyword_order() {
+        assert_eq!(parse_transform_origin("top center"), (0.5, 0.0));
+        assert_eq!(parse_transform_origin("bottom center"), (0.5, 1.0));
+        assert_eq!(parse_transform_origin("center left"), (0.0, 0.5));
+        assert_eq!(parse_transform_origin("center right"), (1.0, 0.5));
         assert_eq!(parse_transform_origin("top left"), (0.0, 0.0));
         assert_eq!(parse_transform_origin("left top"), (0.0, 0.0));
         assert_eq!(parse_transform_origin("bottom right"), (1.0, 1.0));
@@ -353,6 +437,23 @@ mod tests {
     }
 
     #[test]
+    fn light_dark_feature_query_preserves_dynamic_theme_variables() {
+        let doc = html::parse(
+            "<html><head><meta name=color-scheme content=dark></head><body></body></html>",
+        );
+        let sheet = css::parse(
+            ":root{color-scheme:light dark;--bg:light-dark(white,#333);--fg:light-dark(black,#eee)}
+            :root:has(>head>meta[content=dark]){color-scheme:dark}
+            @supports not (color:light-dark(#000,#fff)){:root{--bg:white;--fg:black}}
+            body{color:var(--fg);background-color:var(--bg)}",
+        );
+        let styles = cascade(&doc, &[sheet]);
+        let body = &styles[&elem(&doc, |e| e.tag == "body")];
+        assert_eq!(body.background_color, Some((51, 51, 51)));
+        assert_eq!(body.color, (238, 238, 238));
+    }
+
+    #[test]
     fn light_dark_background_uses_the_cascaded_scheme() {
         let doc = html::parse("<div><p></p><span></span><i></i></div>");
         let sheet = css::parse(
@@ -424,6 +525,20 @@ mod tests {
     }
 
     #[test]
+    fn background_url_can_touch_position_or_repeat() {
+        for suffix in ["100% 0 no-repeat", "no-repeat 100% 0"] {
+            let doc = html::parse(&format!(
+                r#"<div style="background:url(bg.png){suffix}"></div>"#
+            ));
+            let map = cascade(&doc, &[]);
+            let cs = &map[&elem(&doc, |e| e.tag == "div")];
+            assert_eq!(cs.background_image_url.as_deref(), Some("bg.png"));
+            assert_eq!(cs.background_repeat, BgRepeat::NoRepeat);
+            assert_eq!(cs.background_position.0, BgLen::Pct(1.0));
+        }
+    }
+
+    #[test]
     fn background_shorthand_with_image_url() {
         let doc = html::parse(
             r#"<html><body><div style="background: url(bg.png) no-repeat center / cover">x</div></body></html>"#,
@@ -435,6 +550,26 @@ mod tests {
         assert_eq!(cs.background_repeat, BgRepeat::NoRepeat);
         assert_eq!(cs.background_size, BgSize::Cover);
         assert_eq!(cs.background_position, (BgLen::Pct(0.5), BgLen::Pct(0.5)));
+    }
+
+    #[test]
+    fn object_and_background_positions_resolve_edge_offsets() {
+        use BgLen::{Calc, Pct, Px};
+        for (text, position) in [
+            ("top right", (Pct(1.), Pct(0.))),
+            ("bottom 1px right 2px", (Calc(1., -2.), Calc(1., -1.))),
+            ("top 3px center", (Pct(0.5), Px(3.))),
+            ("center right 25%", (Pct(0.75), Pct(0.5))),
+            ("left 10% bottom 20%", (Pct(0.1), Pct(0.8))),
+        ] {
+            let doc = html::parse("<div><img><span></span></div>");
+            let sheet = css::parse(&format!("div {{ object-position:{text}; background-position:{text} }} img {{object-position:inherit}}"));
+            let styles = cascade(&doc, &[sheet]);
+            let get = |tag: &str| &styles[&elem(&doc, |e| e.tag == tag)];
+            assert_eq!(get("div").background_position, position);
+            assert_eq!(get("img").object_position(), Some(position));
+            assert_eq!(get("span").object_position(), None);
+        }
     }
 
     #[test]
@@ -736,6 +871,21 @@ mod tests {
     }
 
     #[test]
+    fn break_spaces_inherits_and_preserves_source_newlines() {
+        let doc = html::parse("<div><span>x</span></div>");
+        for decl in [
+            "white-space: break-spaces",
+            "white-space-collapse: break-spaces",
+        ] {
+            let map = cascade(&doc, &[css::parse(&format!("div {{ {decl} }}"))]);
+            let mode = map[&elem(&doc, |el| el.tag == "span")].white_space;
+            assert_eq!(mode, WhiteSpace::BreakSpaces);
+            assert!(mode.preserves_spaces());
+            assert!(mode.preserves_newlines());
+        }
+    }
+
+    #[test]
     fn white_space_pre_parses() {
         let doc =
             html::parse(r#"<html><body><span style="white-space: pre">x</span></body></html>"#);
@@ -774,6 +924,148 @@ mod tests {
         let p = elem(&doc, |e| e.tag == "p");
         // id selector (#x) wins → blue.
         assert_eq!(map[&p].color, (0, 0, 255));
+    }
+
+    #[test]
+    fn incremental_cascade_matches_full_inheritance_and_appended_siblings() {
+        let mut doc =
+            html::parse("<html><body><section><p>one</p></section><aside></aside></body></html>");
+        let section = elem(&doc, |e| e.tag == "section");
+        let aside = elem(&doc, |e| e.tag == "aside");
+        let sheets = [css::parse(
+            "section p:last-child { color:red } section p { font-size:var(--size) }",
+        )];
+        let mut map = cascade(&doc, &sheets);
+        let old = doc.clone();
+        let NodeData::Element(e) = &mut doc.get_mut(section).data else {
+            unreachable!()
+        };
+        e.attrs.insert("style".into(), "--size:24px".into());
+        doc.append_element(section, "p");
+        let untouched = map[&aside].custom_props.clone();
+        assert_eq!(restyle_edits(&doc, &old, &sheets, &mut map), Some(true));
+        assert!(std::sync::Arc::ptr_eq(
+            &untouched,
+            &map[&aside].custom_props
+        ));
+        assert_eq!(map, cascade(&doc, &sheets));
+        let old = doc.clone();
+        let NodeData::Element(e) = &mut doc.get_mut(section).data else {
+            unreachable!()
+        };
+        e.attrs.insert("aria-valuetext".into(), "2 seconds".into());
+        assert_eq!(restyle_edits(&doc, &old, &sheets, &mut map), Some(false));
+        assert_eq!(map, cascade(&doc, &sheets));
+    }
+
+    #[test]
+    fn incremental_cascade_replaces_prebuilt_branches_and_evicts_descendants() {
+        let mut doc = html::parse(
+            "<html><body><section><p><span>old</span></p></section><aside></aside></body></html>",
+        );
+        let section = elem(&doc, |e| e.tag == "section");
+        let p = elem(&doc, |e| e.tag == "p");
+        let fragment = doc.alloc(NodeData::DocumentFragment, None);
+        let article = doc.append_element(fragment, "article");
+        doc.append_element(article, "b");
+        let sheets = [css::parse(
+            "section article:first-child {color:red} section:empty {background:green}",
+        )];
+        let mut map = cascade(&doc, &sheets);
+        let old = doc.clone();
+        doc.get_mut(section).children = vec![article];
+        doc.get_mut(p).parent = None;
+        doc.get_mut(fragment).children.clear();
+        doc.get_mut(article).parent = Some(section);
+        assert_eq!(restyle_edits(&doc, &old, &sheets, &mut map), Some(true));
+        assert_eq!(map, cascade(&doc, &sheets));
+        let old = doc.clone();
+        doc.get_mut(section).children.clear();
+        doc.get_mut(article).parent = None;
+        assert_eq!(restyle_edits(&doc, &old, &sheets, &mut map), Some(true));
+        assert_eq!(map, cascade(&doc, &sheets));
+        for selector in ["section:empty + aside", "section:has(article)"] {
+            let sheets = [css::parse(&format!("{selector} {{color:red}}"))];
+            let mut map = cascade(&old, &sheets);
+            assert_eq!(restyle_edits(&doc, &old, &sheets, &mut map), None);
+            assert_eq!(map, cascade(&old, &sheets));
+        }
+    }
+
+    #[test]
+    fn incremental_cascade_checks_changed_class_tokens_for_sibling_rules() {
+        let mut doc = html::parse("<html><body><section></section><aside></aside></body></html>");
+        let section = elem(&doc, |e| e.tag == "section");
+        let sheets = [css::parse(".active + aside {color:blue}")];
+        let mut map = cascade(&doc, &sheets);
+        for (class, expected) in [("other", Some(false)), ("active", None)] {
+            let old = doc.clone();
+            let NodeData::Element(e) = &mut doc.get_mut(section).data else {
+                unreachable!()
+            };
+            e.attrs.insert("class".into(), class.into());
+            assert_eq!(restyle_edits(&doc, &old, &sheets, &mut map), expected);
+            assert_eq!(map, cascade(&old, &sheets));
+        }
+    }
+
+    #[test]
+    fn incremental_cascade_checks_relative_anchors_outside_the_edit() {
+        let mut doc = html::parse(
+            "<html><body><header></header><section><div></div></section></body></html>",
+        );
+        let div = elem(&doc, |e| e.tag == "div");
+        let old = doc.clone();
+        doc.append_element(div, "b");
+        for (selector, expected) in [
+            ("header:has(+ section b)", None),
+            ("header:has(~ section b)", None),
+            ("body:not(:has(section b))", None),
+            ("header:has(b)", Some(true)),
+            ("section.unrelated:has(b)", Some(true)),
+            ("section:has(> b)", None),
+            ("section:has(div)", None),
+        ] {
+            let sheets = [css::parse(&format!("{selector} {{ color:red }}"))];
+            let mut map = cascade(&old, &sheets);
+            assert_eq!(
+                restyle_edits(&doc, &old, &sheets, &mut map),
+                expected,
+                "{selector}"
+            );
+            assert_eq!(
+                map,
+                cascade(if expected.is_some() { &doc } else { &old }, &sheets)
+            );
+        }
+    }
+
+    #[test]
+    fn incremental_cascade_rejects_edits_affecting_relatives_without_partial_updates() {
+        for selector in [
+            "section:has([aria-expanded])",
+            "div:is([aria-expanded]) + p",
+            "div:where([aria-expanded]) ~ p span",
+        ] {
+            let mut doc = html::parse(
+                "<html><body><section><div></div><p><span>text</span></p></section></body></html>",
+            );
+            let id = elem(&doc, |e| e.tag == "div");
+            let sheets = [css::parse(&format!("{selector} {{ color:red }}"))];
+            let mut map = cascade(&doc, &sheets);
+            let old = doc.clone();
+            let NodeData::Element(e) = &mut doc.get_mut(id).data else {
+                unreachable!()
+            };
+            e.attrs.insert("aria-expanded".into(), "true".into());
+            assert_eq!(
+                restyle_edits(&doc, &old, &sheets, &mut map),
+                None,
+                "{selector}"
+            );
+            assert_eq!(map, cascade(&old, &sheets));
+            assert_ne!(map, cascade(&doc, &sheets));
+        }
     }
 
     #[test]
@@ -861,6 +1153,8 @@ mod tests {
 
     #[test]
     fn font_sizes_parse() {
+        assert_eq!(parse_font_size("0", 16.0), Some(0.0));
+        assert_eq!(parse_font_size("0%", 16.0), Some(0.0));
         assert_eq!(parse_font_size("20px", 16.0), Some(20.0));
         assert_eq!(parse_font_size("12pt", 16.0), Some(16.0));
         assert_eq!(parse_font_size("2em", 16.0), Some(32.0));
@@ -872,6 +1166,22 @@ mod tests {
         assert_eq!(parse_font_size("x-large", 40.0), Some(24.0));
         // Absolute, so the parent size doesn't enter into it — unlike `smaller`/`larger`.
         assert_eq!(parse_font_size("small", 100.0), Some(13.0));
+    }
+
+    #[test]
+    fn inherited_size_overrides_shorthand_before_resolving_em() {
+        for keyword in ["inherit", "unset"] {
+            let cs = cs_of(
+                "<div><i>x</i></div>",
+                &format!(
+                    "div {{font-size:42px}} i {{margin:1em;font:14px/1 serif;font-size:{keyword}}}"
+                ),
+                |e| e.tag == "i",
+            );
+            assert_eq!(cs.font_size, 42.);
+            assert_eq!(cs.line_height, Some(42.));
+            assert_eq!(cs.get_property("margin-top"), "42px");
+        }
     }
 
     #[test]
@@ -950,6 +1260,16 @@ mod tests {
         }
         let s = cs_of("<p>x</p>", "p{font: 542.5 20px serif}", |e| e.tag == "p");
         assert_eq!(s.font_weight, 542.5);
+    }
+
+    #[test]
+    fn font_shorthand_percentages_in_math_use_font_metrics() {
+        let cs = cs_of(
+            "<div>x</div>",
+            "div { font: calc(50% + 2px)/calc(120% + 1em) serif }",
+            |e| e.tag == "div",
+        );
+        assert_eq!(cs.get_property("font"), "10px / 22px serif");
     }
 
     #[test]
@@ -1125,6 +1445,15 @@ mod tests {
     #[test]
     fn margin_shorthand_one_value() {
         assert_eq!(parse_edges_shorthand("10px", 16.0), Some(Edges::all(10.0)));
+        assert_eq!(
+            parse_edges_shorthand(".3em.3em 0", 20.),
+            Some(Edges {
+                top: 6.,
+                right: 6.,
+                bottom: 0.,
+                left: 6.
+            })
+        );
     }
 
     #[test]
@@ -1153,6 +1482,18 @@ mod tests {
                 left: 4.0
             })
         );
+    }
+
+    #[test]
+    fn margin_keeps_nested_math_and_auto_on_their_own_sides() {
+        let sheet = css::parse(
+            "h1 { --space:clamp(10px, calc(12px + 4px), 20px); margin:0 auto var(--space) }",
+        );
+        let doc = html::parse("<h1>Heading</h1>");
+        let map = cascade(&doc, &[sheet]);
+        let h = elem(&doc, |e| e.tag == "h1");
+        assert_eq!(map[&h].margin.bottom, 16.);
+        assert_eq!(map[&h].margin_auto, [false, true, false, true]);
     }
 
     #[test]
@@ -1211,6 +1552,49 @@ mod tests {
         let d = elem(&doc, |e| e.tag == "div");
         assert_eq!(map[&d].border, Edges::all(2.0));
         assert_eq!(map[&d].border_color, (255, 0, 0));
+    }
+
+    #[test]
+    fn border_shorthand_resets_omitted_style_on_controls() {
+        let doc = html::parse("<button></button><input><select></select><textarea></textarea>");
+        let sheet = css::parse(
+            "button { border: medium }
+             input { border: 4px red }
+             select { border-top: hidden 2px; border-left: blue }",
+        );
+        let map = cascade(&doc, &[sheet]);
+        let border = |tag: &str| map[&elem(&doc, |e| e.tag == tag)].border;
+        assert_eq!(border("button"), Edges::all(0.0));
+        assert_eq!(border("input"), Edges::all(0.0));
+        assert_eq!(
+            border("select"),
+            Edges {
+                top: 0.,
+                left: 0.,
+                ..Edges::all(1.)
+            }
+        );
+        assert_eq!(border("textarea"), Edges::all(1.0));
+    }
+
+    #[test]
+    fn visible_border_shorthands_resolve_keyword_and_default_widths() {
+        let doc = html::parse("<button></button>");
+        let sheet = css::parse(
+            "button { border: solid; border-right: thin dotted; border-bottom: thick solid;
+                      border-left: medium dashed; border-top: invalid }",
+        );
+        let map = cascade(&doc, &[sheet]);
+        let b = elem(&doc, |e| e.tag == "button");
+        assert_eq!(
+            map[&b].border,
+            Edges {
+                top: 3.,
+                right: 1.,
+                bottom: 5.,
+                left: 3.
+            }
+        );
     }
 
     #[test]
@@ -1294,7 +1678,7 @@ mod tests {
         assert_eq!(map[&a].display, Display::Flex);
         assert_eq!(map[&a].position, Position::Relative);
         assert_eq!(map[&b].display, Display::Grid);
-        assert_eq!(map[&c].display, Display::InlineBlock);
+        assert_eq!(map[&c].display, Display::Block);
         assert_eq!(map[&c].position, Position::Absolute);
     }
 
@@ -1338,8 +1722,13 @@ mod tests {
 
     #[test]
     fn gap_one_and_two_values() {
-        assert_eq!(parse_gap("10px"), Some((10.0, 10.0)));
-        assert_eq!(parse_gap("10px 20px"), Some((10.0, 20.0)));
+        assert_eq!(
+            parse_gap("calc(0.25rem * 10) calc(2px + 3px)", 16.),
+            Some((40., 5.))
+        );
+        assert_eq!(parse_gap("10px invalid", 16.), None);
+        assert_eq!(parse_gap("10px", 16.), Some((10.0, 10.0)));
+        assert_eq!(parse_gap("10px 20px", 16.), Some((10.0, 20.0)));
     }
 
     #[test]
@@ -1365,6 +1754,15 @@ mod tests {
                 TrackSize::AutoRepeatFit(20.0)
             ]
         );
+        assert_eq!(
+            parse_track_list("repeat(auto-fit, minmax(50px, 1fr))"),
+            vec![TrackSize::AutoRepeatMinFr {
+                fit: true,
+                min: 50.,
+                fr: 1.
+            }]
+        );
+        assert!(parse_track_list("repeat(auto-fit, 1fr)").is_empty());
         // Pathological input (grid-template-columns-crash.html builds 100k chained repeats) must not
         // expand without bound: the total track count is capped instead of exhausting memory.
         let mut huge = String::new();
@@ -1549,6 +1947,26 @@ mod tests {
     }
 
     #[test]
+    fn explicit_gap_inheritance_preserves_computed_lengths_through_blocks() {
+        let doc = html::parse("<nav><div><ul></ul></div></nav>");
+        let list = elem(&doc, |e| e.tag == "ul");
+        let gaps = |decl: &str| {
+            let sheet = css::parse(&format!(
+                "nav {{font-size:20px; gap:1em 1.5em}} div {{font-size:10px; gap:inherit}}
+                 ul {{display:flex; gap:4px; {decl}}}"
+            ));
+            let map = cascade(&doc, &[sheet]);
+            (map[&list].row_gap, map[&list].column_gap)
+        };
+        assert_eq!(gaps("gap:inherit"), (20., 30.));
+        assert_eq!(gaps("grid-gap:Inherit; row-gap:initial"), (0., 30.));
+        assert_eq!(gaps("row-gap:inherit; grid-column-gap:inherit"), (20., 30.));
+        assert_eq!(gaps("grid-row-gap:inherit; column-gap:unset"), (20., 0.));
+        assert_eq!(gaps("gap:normal 2em; column-gap:-1px"), (0., 20.));
+        assert_eq!(gaps("gap:unset"), (0., 0.));
+    }
+
+    #[test]
     fn legacy_grid_gap_spellings_alias_the_modern_ones() {
         let doc = html::parse(r#"<html><body><div id="a"></div></body></html>"#);
         let gaps = |decl: &str| {
@@ -1623,6 +2041,17 @@ mod tests {
     fn hex_alpha_drops_alpha() {
         assert_eq!(parse_color("#ff000080"), Some((255, 0, 0)));
         assert_eq!(parse_color("#f008"), Some((255, 0, 0)));
+    }
+
+    #[test]
+    fn foreground_alpha_inherits_until_color_is_overridden() {
+        let doc = html::parse("<div><span>hidden</span><b>visible</b><i>faded</i></div>");
+        let sheet = css::parse("div {color:transparent} b {color:green} i {color:#1234}");
+        let map = cascade(&doc, &[sheet]);
+        for (tag, alpha) in [("span", 0), ("b", 255), ("i", 68)] {
+            let id = elem(&doc, |e| e.tag == tag);
+            assert_eq!(map[&id].color_alpha, alpha);
+        }
     }
 
     #[test]
@@ -1808,6 +2237,14 @@ mod tests {
                 active
             );
             assert_eq!(media_applies(Some("(forced-colors)")), active);
+            assert_eq!(media_applies(Some("(prefers-contrast)")), active);
+            assert_eq!(media_applies(Some("(prefers-contrast: custom)")), active);
+            assert_eq!(
+                media_applies(Some("(prefers-contrast: no-preference)")),
+                !active
+            );
+            assert!(!media_applies(Some("(prefers-contrast: more)")));
+            assert!(!media_applies(Some("(prefers-contrast: less)")));
             assert_eq!(
                 media_applies(Some("screen and (FORCED-COLORS: ACTIVE)")),
                 active
@@ -1883,6 +2320,18 @@ mod tests {
         assert!(!ColorScheme::Normal.resolves_dark(true));
         assert!(ColorScheme::LightDark.resolves_dark(true));
         assert!(!ColorScheme::LightDark.resolves_dark(false));
+    }
+
+    #[test]
+    fn body_inherits_root_text_color_unless_overridden() {
+        let page = "<html><body><section><p>Intro</p></section></body></html>";
+        for (css, expected) in [
+            ("html { background:#292929; color:#ccc }", (204, 204, 204)),
+            (":root {color:#ccc} body {color:#345}", (51, 68, 85)),
+            ("html {color:#ccc} body {color:initial}", (0, 0, 0)),
+        ] {
+            assert_eq!(cs_of(page, css, |e| e.tag == "p").color, expected, "{css}");
+        }
     }
 
     #[test]
@@ -2055,11 +2504,45 @@ mod tests {
     }
 
     #[test]
+    fn first_match_and_id_groups_preserve_tree_order_and_validate_all_selectors() {
+        let doc = html::parse("<main><p id=b></p><i id=a></i><b id=b></b><em></em></main>");
+        let root = elem(&doc, |e| e.tag == "main");
+        let ids = "#a,#b,#a,#c,#d,#e,#f,#g";
+        let expected = query_snapshot(&doc, root, "p,i,b", None).unwrap().nodes;
+        assert_eq!(
+            query_snapshot(&doc, root, ids, None).unwrap().nodes,
+            expected
+        );
+        assert_eq!(
+            query_first(&doc, root, ids, None).unwrap().nodes,
+            expected[..1]
+        );
+        assert_eq!(
+            query_first(&doc, root, "i,p", None).unwrap().nodes,
+            expected[..1]
+        );
+        assert!(query_first(&doc, root, "p,[", None).is_none());
+        assert_eq!(
+            query_snapshot(&doc, root, &format!("{ids},em"), None)
+                .unwrap()
+                .nodes
+                .len(),
+            4
+        );
+    }
+
+    #[test]
     fn line_height_recomputes_only_unitless_values() {
         let doc = html::parse("<div><span>label</span></div>");
         for (declaration, expected) in [
             ("font: 20px/1.5 sans-serif", 15.),
             ("font-size:20px;line-height:1.5", 15.),
+            ("font-size:20px;line-height:calc(24 / 16)", 15.),
+            ("font-size:20px;line-height:calc(1.5 * 20px)", 30.),
+            (
+                "font-size:20px;--leading:calc(1.5 / 1);line-height:var(--leading)",
+                15.,
+            ),
             ("font-size:20px;line-height:150%", 30.),
             ("font-size:20px;line-height:30px", 30.),
         ] {
@@ -2109,6 +2592,34 @@ mod tests {
         assert!(!map[&a].line_through);
         assert!(map[&b].line_through);
         assert!(!map[&c].underline && !map[&c].line_through);
+    }
+
+    #[test]
+    fn decoration_inheritance_replaces_link_defaults() {
+        let doc = html::parse(
+            r#"<a href="/" id="plain">Plain</a>
+            <div style="text-decoration:overline line-through;text-decoration-thickness:3px">
+            <a href="/" id="copy">Copy</a>
+            <a href="/" id="line">Line</a>
+            <a href="/" id="reset">Reset</a></div>"#,
+        );
+        let map=cascade(&doc,&[css::parse("a {text-underline-offset:5px;text-decoration:inherit} #line {text-decoration-thickness:2px;text-decoration-line:inherit} #reset {text-decoration:unset}")]);
+        let get = |id| &map[&elem(&doc, |e| e.id() == Some(id))];
+        for id in ["plain", "reset"] {
+            assert_eq!(get(id).get_property("text-decoration-line"), "none");
+            assert!(!get(id).underline && !get(id).overline && !get(id).line_through);
+        }
+        for id in ["copy", "line"] {
+            let s = get(id);
+            assert!(!s.underline && s.overline && s.line_through);
+            assert_eq!(
+                s.get_property("text-decoration-line"),
+                "overline line-through"
+            );
+            assert_eq!(s.underline_style.offset, Some(5.));
+        }
+        assert_eq!(get("copy").underline_style.thickness, Some(3.));
+        assert_eq!(get("line").underline_style.thickness, Some(2.));
     }
 
     #[test]
@@ -2331,6 +2842,20 @@ mod tests {
             "got {}",
             map[&p].font_size
         );
+    }
+
+    #[test]
+    fn nested_percentage_math_waits_for_container_width() {
+        let sheet = css::parse(
+            "div{width:calc((100% / 9) - (8px));max-width:min(970px,90%);min-width:max(5%,10px)}",
+        );
+        let doc = html::parse("<div></div>");
+        let map = cascade(&doc, &[sheet]);
+        let d = &map[&elem(&doc, |e| e.tag == "div")];
+        assert!((d.resolve_width(450.).unwrap() - 42.).abs() < 0.001);
+        assert_eq!(d.max_width.unwrap().resolve(500.), 450.);
+        assert_eq!(d.max_width.unwrap().resolve(1400.), 970.);
+        assert_eq!(d.min_width.unwrap().resolve(100.), 10.);
     }
 
     #[test]
@@ -2561,9 +3086,9 @@ mod tests {
         // <div class="foo">: div.foo doesn't match (needs tag div — it does), wait it's a div
         // so div.foo matches → #0a0b0c too.
         // <span class="bar">: only `*` and `.foo.bar` (no, needs foo) — none color it, so it
-        // inherits the html/body UA color.
+        // inherits the author color from :root through body.
         let span = elem(&doc, |e| e.tag == "span");
-        assert_eq!(map[&span].color, (0, 0, 0));
+        assert_eq!(map[&span].color, (1, 1, 1));
         assert!(!span_is_bold(&map, &doc));
     }
 
@@ -2856,6 +3381,62 @@ mod tests {
     }
 
     #[test]
+    fn has_sibling_cursor_agrees_with_individual_matches() {
+        let rows = "<i></i> text <!-- skip --><i class=hit></i><i></i>".repeat(12);
+        let doc = html::parse(&format!("<main>{rows}</main><aside>{rows}</aside>"));
+        let candidates = query_descendants(&doc, doc.root(), "i", None).unwrap();
+        for sel in [
+            "i:has(+ .hit)",
+            "i:has(~ .hit)",
+            "i:has(~ .missing)",
+            "i:has(~ .missing, + .hit)",
+            "i:not(:has(+ .hit))",
+        ] {
+            let expected: Vec<_> = candidates
+                .iter()
+                .copied()
+                .filter(|&id| element_matches(&doc, id, sel) == Some(true))
+                .collect();
+            let snapshot = query_snapshot(&doc, doc.root(), sel, None).unwrap();
+            assert!(snapshot.tree_only);
+            assert_eq!(snapshot.nodes, expected, "{sel}");
+            let compiled = parse_complex(sel).unwrap();
+            let cache = HasCache::default();
+            for &id in candidates.iter().rev() {
+                assert_eq!(
+                    match_selector(&doc, id, &compiled, Some(&cache)),
+                    expected.contains(&id),
+                    "backtracking on {sel} at {id:?}"
+                );
+            }
+        }
+        for sel in [
+            "main:has(:focus)",
+            "aside:not(:has(:checked))",
+            ":is(:target, i)",
+        ] {
+            assert!(
+                !query_snapshot(&doc, doc.root(), sel, None)
+                    .unwrap()
+                    .tree_only
+            );
+        }
+    }
+
+    #[test]
+    fn matches_rejects_unknown_pseudos_except_in_forgiving_lists() {
+        let doc = html::parse("<input>");
+        let id = elem(&doc, |e| e.tag == "input");
+        for sel in [":input", "input, :unknown", ":not(:unknown)"] {
+            assert_eq!(element_matches(&doc, id, sel), None, "{sel}");
+        }
+        assert_eq!(
+            element_matches(&doc, id, ":is(:unknown, input)"),
+            Some(true)
+        );
+    }
+
+    #[test]
     fn has_relative_selectors_follow_the_anchor() {
         let doc = html::parse("<main class=cover><i></i> text <b><em></em></b></main><aside></aside><footer></footer>");
         let id = elem(&doc, |e| e.tag == "main");
@@ -2975,6 +3556,48 @@ mod tests {
             compile_selector("div::after").unwrap().pseudo_element,
             Some(PseudoElement::After)
         );
+    }
+
+    #[test]
+    fn first_letter_cascades_without_generated_content() {
+        let doc = html::parse("<div id=lead>“Test”</div>");
+        let sheet = css::parse("div { color: blue; --accent: green } #lead:first-letter { color: var(--accent) } div::first-letter { color: red; font-size: 36px }");
+        let map = cascade(&doc, &[sheet]);
+        let div = &map[&elem(&doc, |e| e.tag == "div")];
+        let letter = div.first_letter.as_ref().unwrap();
+        assert_eq!(letter.color, (0, 128, 0));
+        assert_eq!(letter.font_size, 36.);
+        assert_eq!(div.color, (0, 0, 255));
+        assert!(letter.content.is_none());
+    }
+
+    #[test]
+    fn generated_icon_font_obeys_declaration_priority() {
+        let sheet = css::parse(
+            r#".icon:before { font-family:icons!important; font-weight:400!important }
+            i.icon::before { content:"→"; font-family:serif; font-weight:700 }"#,
+        );
+        let doc = html::parse(r#"<i class="icon"></i>"#);
+        let map = cascade(&doc, &[sheet]);
+        let i = elem(&doc, |e| e.tag == "i");
+        let before = map[&i].before.as_ref().unwrap();
+        assert_eq!(before.font_family.as_deref(), Some("icons"));
+        assert_eq!(before.font_weight, 400.);
+    }
+
+    #[test]
+    fn generated_ratio_spacer_does_not_inherit_float_or_padding() {
+        let sheet = css::parse(
+            r#"div{float:left;clear:both;padding:10%}div:before{display:block;content:"";width:100%;padding-top:56.25%}"#,
+        );
+        let doc = html::parse("<div></div>");
+        let map = cascade(&doc, &[sheet]);
+        let d = elem(&doc, |e| e.tag == "div");
+        let before = map[&d].before.as_ref().unwrap();
+        assert_eq!(before.float, Float::None);
+        assert_eq!(before.clear, Clear::None);
+        assert_eq!(before.padding_pct.top, 0.5625);
+        assert_eq!(before.padding_pct.bottom, 0.);
     }
 
     #[test]
@@ -3453,7 +4076,7 @@ mod tests {
         // (`caret-color`/`outline-color` ARE modeled — they resolve to the used color — so they're
         // covered separately, not here.)
         assert_eq!(cs.get_property("transform"), "");
-        assert_eq!(cs.get_property("cursor"), "");
+        assert_eq!(cs.get_property("cursor"), "auto");
         assert_eq!(cs.get_property("--custom-var"), "");
         assert_eq!(cs.get_property("transition"), "");
     }
@@ -3622,6 +4245,32 @@ mod tests {
     }
 
     #[test]
+    fn monospace_medium_tracks_family_but_preserves_explicit_sizes() {
+        let size =
+            |css| cs_of("<div><tt><b>Headline</b></tt></div>", css, |e| e.tag == "b").font_size;
+        assert_eq!(size(""), 13.);
+        assert_eq!(size("div {font-size:16px}"), 16.);
+        assert_eq!(size("b {font-family:serif}"), 16.);
+        assert_eq!(size("tt {font-size:20px}"), 20.);
+        assert_eq!(size("b {font-size:2em}"), 26.);
+    }
+
+    #[test]
+    fn code_elements_default_to_monospace() {
+        for tag in ["pre", "code", "kbd", "samp", "tt", "textarea"] {
+            let html = format!("<{tag}>text</{tag}>");
+            let family = |css| cs_of(&html, css, |e| e.tag == tag).get_property("font-family");
+            assert_eq!(family(""), "monospace", "{tag}");
+            assert_eq!(family("* { font-family: serif }"), "serif", "{tag}");
+        }
+        let html = "<pre><span>text</span></pre>";
+        assert_eq!(
+            cs_of(html, "", |e| e.tag == "span").get_property("font-family"),
+            "monospace"
+        );
+    }
+
+    #[test]
     fn legacy_font_size_uses_a_clamped_absolute_scale() {
         for (value, px) in [
             ("1", 10.),
@@ -3690,6 +4339,33 @@ mod tests {
         let id = elem(&doc, |e| e.tag == "div");
         let m = map[&id].mask_image.clone().expect("mask should parse");
         assert_eq!(m.url, "https://browserscore.dev/ui/icons/w3c.svg");
+    }
+
+    #[test]
+    fn quoted_css_urls_keep_nested_svg_references_local() {
+        let doc = html::parse("<html><body><div></div></body></html>");
+        let data = "data:image/svg+xml;utf8,<svg><rect filter='url(%23n)'/></svg>";
+        let sheet = css::parse_with_base(
+            &format!(
+                r#"div {{ background-image: url("{data}"); mask: url("{data}") center / contain }}"#
+            ),
+            "https://site.example/assets/sheet.css",
+        );
+        let map = cascade(&doc, &[sheet]);
+        let style = &map[&elem(&doc, |e| e.tag == "div")];
+        assert_eq!(style.background_image_url.as_deref(), Some(data));
+        let mask = style.mask_image.as_ref().unwrap();
+        assert_eq!(mask.url, data);
+        assert_eq!(mask.size, MaskSize::Contain);
+        assert_eq!(
+            extract_css_url(r#"url('a\'b).png')"#).as_deref(),
+            Some("a'b).png")
+        );
+        assert_eq!(
+            extract_css_url(r#"url(icon\).svg)"#).as_deref(),
+            Some("icon).svg")
+        );
+        assert!(extract_css_url(r#"url("unterminated)"#).is_none());
     }
 
     #[test]
@@ -3769,6 +4445,16 @@ mod tests {
     }
 
     #[test]
+    fn aligned_images_float_unless_author_css_overrides_the_hint() {
+        let html = "<img align=' RIGHT '>";
+        assert_eq!(cs_of(html, "", |e| e.tag == "img").float, Float::Right);
+        assert_eq!(
+            cs_of(html, "img { float: none }", |e| e.tag == "img").float,
+            Float::None
+        );
+    }
+
+    #[test]
     fn block_align_is_an_inherited_hint_that_yields_to_author_css() {
         let html = "<div align=right><p align=' CENTER '><span>Title</span></p><h2 align=left>Subtitle</h2><p align=invalid>Other</p></div>";
         assert_eq!(
@@ -3794,13 +4480,35 @@ mod tests {
     }
 
     #[test]
-    fn pres_align_center_on_cell() {
-        let cs = cs_of(
-            r#"<html><body><table><tr><td align="center">x</td></tr></table></body></html>"#,
-            "",
-            |e| e.tag == "td",
+    fn cell_align_hints_position_tables_and_yield_to_author_css() {
+        let markup = "<table><tr><td align=center>x</td><th align=right>y</th></tr></table>";
+        for (tag, expected) in [
+            ("td", TextAlign::LegacyCenter),
+            ("th", TextAlign::LegacyRight),
+        ] {
+            assert_eq!(cs_of(markup, "", |e| e.tag == tag).text_align, expected);
+            assert_eq!(
+                cs_of(markup, "td, th { text-align: center }", |e| e.tag == tag).text_align,
+                TextAlign::Center
+            );
+        }
+    }
+
+    #[test]
+    fn cell_nowrap_is_inherited_and_author_css_can_override_it() {
+        let markup = r#"<table><tr><th nowrap>Head</th><td nowrap="false" width="30"><span>One two</span></td></tr></table>"#;
+        assert_eq!(
+            cs_of(markup, "", |e| e.tag == "th").white_space,
+            WhiteSpace::Nowrap
         );
-        assert_eq!(cs.text_align, TextAlign::Center);
+        assert_eq!(
+            cs_of(markup, "", |e| e.tag == "span").white_space,
+            WhiteSpace::Nowrap
+        );
+        assert_eq!(
+            cs_of(markup, "td {white-space:normal}", |e| e.tag == "span").white_space,
+            WhiteSpace::Normal
+        );
     }
 
     #[test]
@@ -3827,6 +4535,43 @@ mod tests {
             |e| e.tag == "td",
         );
         assert_eq!(cs.width, Some(200.0));
+    }
+
+    #[test]
+    fn body_margin_hints_follow_attribute_order_and_yield_to_css() {
+        let body = |attrs: &str, css: &str| {
+            cs_of(
+                &format!("<html><body {attrs}>text</body></html>"),
+                css,
+                |e| e.tag == "body",
+            )
+        };
+        let cs = body("leftmargin=7 topmargin=9 marginwidth=0 marginheight=0", "");
+        assert_eq!(
+            [
+                cs.margin.left,
+                cs.margin.right,
+                cs.margin.top,
+                cs.margin.bottom
+            ],
+            [0.; 4]
+        );
+        let cs = body(
+            "marginwidth=4 marginheight=6 leftmargin=7 topmargin=9",
+            "body {margin-left:3px}",
+        );
+        assert_eq!(
+            [
+                cs.margin.left,
+                cs.margin.right,
+                cs.margin.top,
+                cs.margin.bottom
+            ],
+            [3., 7., 9., 9.]
+        );
+        let cs = body("marginwidth=10% marginheight=12px topmargin=-1", "");
+        assert_eq!(cs.margin_pct, [None, Some(10.), None, Some(10.)]);
+        assert_eq!(cs.margin.bottom, 12.);
     }
 
     #[test]

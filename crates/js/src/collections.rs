@@ -4,6 +4,7 @@ use super::*;
 use indexmap::IndexMap;
 use Value::{Bool, Null, Num, Undefined};
 type Js<T = Value> = Result<T, Value>;
+pub(super) mod all;
 mod deferred;
 pub(super) mod files;
 pub(super) mod queries;
@@ -17,17 +18,17 @@ pub(super) fn reflect(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
     let f = ctx.member_get(&reflect, op)?;
     ctx.invoke(f, Undefined, args)
 }
-fn remember(ctx: &mut Ctx, obj: &Value, bag: &Value) -> Js {
+fn remember(ctx: &mut Ctx, map: &str, obj: &Value, bag: &Value) -> Js {
     ctx.invoke(
         root(ctx, "collections.set"),
-        root(ctx, "collections.map"),
+        root(ctx, map),
         &[obj.clone(), bag.clone()],
     )
 }
-fn record(ctx: &mut Ctx, obj: &Value) -> Js {
+fn record(ctx: &mut Ctx, map: &str, obj: &Value) -> Js {
     let bag = ctx.invoke(
         root(ctx, "collections.get"),
-        root(ctx, "collections.map"),
+        root(ctx, map),
         std::slice::from_ref(obj),
     )?;
     if matches!(bag, Undefined) {
@@ -64,7 +65,7 @@ fn item(ctx: &mut Ctx, list: &Value, i: usize) -> Js {
     }
     Ok(v)
 }
-fn names(ctx: &mut Ctx, list: &Value) -> Js<IndexMap<String, usize>> {
+fn names(ctx: &mut Ctx, list: &Value, all: bool) -> Js<IndexMap<String, usize>> {
     let mut names = IndexMap::new();
     let state = host_state(ctx);
     for i in 0..len(ctx, list)? {
@@ -84,7 +85,7 @@ fn names(ctx: &mut Ctx, list: &Value) -> Js<IndexMap<String, usize>> {
             continue;
         };
         for key in ["id", "name"] {
-            if key == "name" && e.namespace.is_some() {
+            if key == "name" && !all::supports_name(e, all) {
                 continue;
             }
             if let Some(s) = e.attrs.get(key).filter(|s| !s.is_empty()) {
@@ -103,7 +104,8 @@ fn keys(ctx: &mut Ctx, target: &Value, bag: &Value, html: bool) -> Js {
     let n = len(ctx, &list)?;
     let mut keys: indexmap::IndexSet<String> = (0..n).map(|i| i.to_string()).collect();
     if html {
-        keys.extend(names(ctx, &list)?.into_keys())
+        let all = all::root_id(ctx, bag)?.is_some();
+        keys.extend(names(ctx, &list, all)?.into_keys())
     }
     let own = reflect(ctx, "ownKeys", std::slice::from_ref(target))?;
     let mut symbols = vec![];
@@ -117,9 +119,28 @@ fn keys(ctx: &mut Ctx, target: &Value, bag: &Value, html: bool) -> Js {
     }
     Ok(ctx.make_array(keys.into_iter().map(Value::str).chain(symbols).collect()))
 }
+fn collection_record(ctx: &mut Ctx, target: &Value) -> Js {
+    if let Some(index) = native_index(ctx, target, NODE_LIST_HANDLE) {
+        let bag = ctx.new_object_with_proto(&Null);
+        let items = ctx.make_array(
+            index
+                .checked_sub(1)
+                .map(|n| Num(n as f64))
+                .into_iter()
+                .collect(),
+        );
+        ctx.member_set(&bag, "items", items)?;
+        return Ok(bag);
+    }
+    if let Some(slot) = native_index(ctx, target, SNAPSHOT_HANDLE) {
+        return queries::snapshot_record(ctx, slot);
+    }
+    record(ctx, "collections.map", target)
+}
+
 fn trap(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
     let obj = &args[0];
-    let bag = record(ctx, obj)?;
+    let bag = collection_record(ctx, obj)?;
     let html = ctx.member_get(&bag, "html")?.boolean_value(ctx);
     if op == "ownKeys" {
         return keys(ctx, obj, &bag, html);
@@ -144,6 +165,7 @@ fn trap(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
         }
     }
     let list = items(ctx, &bag)?;
+    let all = all::root_id(ctx, &bag)?;
     let i = if let Some(i) = pos {
         if i >= len(ctx, &list)? {
             return match op {
@@ -152,17 +174,38 @@ fn trap(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
             };
         }
         i
-    } else if let Some(i) = names(ctx, &list)?.get(&**key) {
+    } else if let Some(i) = names(ctx, &list, all.is_some())?.get(&**key) {
         *i
     } else {
         return reflect(ctx, op, args);
+    };
+    let value = |ctx: &mut Ctx| match (all, pos) {
+        // Keep sparse indexed reads on ordinary wrappers. For a bulk scan,
+        // defer initialization after the first few elements. The counter
+        // belongs to the private handler, never to a script-visible array.
+        (None, Some(_)) if native_index(ctx, obj, SNAPSHOT_HANDLE).is_some() => {
+            let reads = ctx
+                .member_get(&bag, "reads")?
+                .as_num_opt()
+                .unwrap_or_default();
+            if reads < 4. {
+                ctx.member_set(&bag, "reads", Num(reads + 1.))?;
+                let value = ctx.member_get(&list, &i.to_string())?;
+                if let Some(id) = wrappers::node_id(ctx, &value) {
+                    return creation::document::wrap(ctx, id);
+                }
+            }
+            item(ctx, &list, i)
+        }
+        (Some(id), None) => all::named(ctx, id, key),
+        _ => item(ctx, &list, i),
     };
     match op {
         "has" => Ok(Bool(true)),
         "set" => Ok(Bool(false)),
         "getOwnPropertyDescriptor" => {
             let desc = ctx.new_object_with_proto(&Null);
-            let value = item(ctx, &list, i)?;
+            let value = value(ctx)?;
             for (k, v) in [
                 ("value", value),
                 ("writable", Bool(false)),
@@ -173,11 +216,34 @@ fn trap(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
             }
             Ok(desc)
         }
-        _ => item(ctx, &list, i),
+        _ => value(ctx),
     }
 }
-fn method(ctx: &mut Ctx, obj: Value, class: &str, op: &str, args: &[Value]) -> Js {
-    let bag = record(ctx, &obj)?;
+fn method(
+    realm: HandleRealm,
+    ctx: &mut Ctx,
+    obj: Value,
+    class: &str,
+    op: &str,
+    args: &[Value],
+) -> Js {
+    let target = ctx.proxy_target_value(&obj).unwrap_or_else(|| obj.clone());
+    if class == "NodeList" && op == "length" {
+        if let Some(index) = realm.index(ctx, &target, NODE_LIST_HANDLE) {
+            return Ok(Num(f64::from(index != 0)));
+        }
+        if let Some(slot) = realm.index(ctx, &target, SNAPSHOT_HANDLE) {
+            if let Some(len) = queries::snapshot_len(ctx, slot) {
+                return Ok(Num(len as f64));
+            }
+        }
+    }
+    let bag = collection_record(ctx, &target)?;
+    if class == "HTMLAllCollection" && op != "length" {
+        let id = all::root_id(ctx, &bag)?
+            .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))?;
+        return all::lookup(ctx, id, args.first(), op == "namedItem");
+    }
     if class == "FileList" {
         files::check(ctx, &bag)?;
         if op == "item" && args.is_empty() {
@@ -191,7 +257,7 @@ fn method(ctx: &mut Ctx, obj: Value, class: &str, op: &str, args: &[Value]) -> J
             return Ok(Null);
         }
         let list = items(ctx, &bag)?;
-        return match names(ctx, &list)?.get(&*key) {
+        return match names(ctx, &list, false)?.get(&*key) {
             Some(&i) => item(ctx, &list, i),
             None => Ok(Null),
         };
@@ -229,18 +295,31 @@ fn make(ctx: &mut Ctx, class: &str, html: bool, args: &[Value]) -> Js {
 }
 fn proxy(ctx: &mut Ctx, class: &str, bag: Value) -> Js {
     let target = ctx.new_object_with_proto(&root(ctx, class));
+    let handler = if class == "NodeList" {
+        "collections.indexed"
+    } else {
+        "collections.handler"
+    };
+    wrap_proxy(ctx, target, bag, handler)
+}
+fn wrap_proxy(ctx: &mut Ctx, target: Value, bag: Value, handler: &str) -> Js {
     let proxy = ctx.construct_value(
         root(ctx, "collections.proxy"),
-        &[target.clone(), root(ctx, "collections.handler")],
+        &[target.clone(), root(ctx, handler)],
     )?;
-    remember(ctx, &target, &bag)?;
-    remember(ctx, &proxy, &bag)?;
+    remember(ctx, "collections.map", &target, &bag)?;
     Ok(proxy)
 }
 pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let g = ctx.global_this();
     let weak = ctx.member_get(&g, "WeakMap")?;
-    let map = ctx.construct_value(weak, &[])?;
+    let map = ctx.construct_value(weak.clone(), &[])?;
+    let deferred = ctx.construct_value(weak.clone(), &[])?;
+    ctx.set_realm_value_for_host(&g, "collections.deferredMap", deferred);
+    let documents = ctx.construct_value(weak.clone(), &[])?;
+    ctx.set_realm_value_for_host(&g, "collections.documents", documents);
+    let all = ctx.construct_value(weak, &[])?;
+    ctx.set_realm_value_for_host(&g, "collections.all", all);
     let reflect = ctx.member_get(&g, "Reflect")?;
     let copy = ctx.new_object_with_proto(&Null);
     let handler = ctx.new_object_with_proto(&Null);
@@ -272,6 +351,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         ("collections.get", &map, "get"),
         ("collections.set", &map, "set"),
         ("collections.proxy", &g, "Proxy"),
+        ("collections.read", &reflect, "get"),
         ("collections.slice", &a, "slice"),
     ] {
         let f = ctx.member_get(obj, name)?;
@@ -279,15 +359,59 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     }
     ctx.set_realm_value_for_host(&g, "collections.reflect", copy);
     ctx.set_realm_value_for_host(&g, "collections.map", map);
+    // NodeLists never expose named items. Ordinary property reads can
+    // dispatch directly to the target, preserving the original receiver.
+    let indexed = ctx.new_object_with_proto(&handler);
+    let read = lumen::embed::WeakObject::new(&root(ctx, "collections.read")).unwrap();
+    let get = ctx.new_native_fn(
+        "get",
+        3,
+        Rc::new(move |ctx, _, args| {
+            if matches!(&args[1], Value::Str(key) if index(key).is_some()) {
+                trap(ctx, "get", args)
+            } else {
+                ctx.invoke(read.upgrade().expect("Reflect.get"), Undefined, args)
+            }
+        }),
+    );
+    ctx.member_set(&indexed, "get", get)?;
+    let delete = ctx.new_native_fn(
+        "deleteProperty",
+        2,
+        Rc::new(|ctx, _, args| {
+            if let Value::Str(key) = &args[1] {
+                if let Some(pos) = index(key) {
+                    let length = native_index(ctx, &args[0], NODE_LIST_HANDLE)
+                        .map(|id| usize::from(id != 0))
+                        .or_else(|| {
+                            native_index(ctx, &args[0], SNAPSHOT_HANDLE)
+                                .and_then(|slot| queries::snapshot_len(ctx, slot))
+                        });
+                    if length.is_some_and(|len| pos < len) {
+                        return Ok(Bool(false));
+                    }
+                }
+            }
+            self::reflect(ctx, "deleteProperty", args)
+        }),
+    );
+    ctx.member_set(&indexed, "deleteProperty", delete)?;
+    ctx.set_realm_value_for_host(&g, "collections.indexed", indexed);
+    // Empty snapshots have no indexed properties. Forward reads directly.
+    let compact = ctx.new_object_with_proto(&handler);
+    ctx.member_set(&compact, "get", Undefined)?;
+    ctx.set_realm_value_for_host(&g, "collections.compact", compact);
     ctx.set_realm_value_for_host(&g, "collections.handler", handler);
     let api = wrappers::Interfaces::new(ctx)?;
     let sym = ctx.member_get(&g, "Symbol")?;
     let iterator = ctx.member_get(&sym, "iterator")?;
+    let realm = HandleRealm::current(ctx);
     for (class, html, factory) in [
         ("NodeList", false, "__makeNodeList"),
         ("StyleSheetList", false, ""),
         ("FileList", false, ""),
         ("HTMLCollection", true, "__makeHTMLCollection"),
+        ("HTMLAllCollection", true, ""),
     ] {
         let ctor = api.define(ctx, class, None, true)?;
         let p = ctx.member_get(&ctor, "prototype")?;
@@ -298,11 +422,11 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             Rc::new(move |ctx, _, args| make(ctx, class, html, args)),
         );
         if !factory.is_empty() {
-            wrappers::hidden(ctx, &g, factory, f)?;
+            set_host_value(ctx, factory, f)?;
         }
         for (op, n) in [
             ("length", 0),
-            ("item", 1),
+            ("item", if class == "HTMLAllCollection" { 0 } else { 1 }),
             if html {
                 ("namedItem", 1)
             } else {
@@ -315,7 +439,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             let f = ctx.new_native_fn(
                 op,
                 n,
-                Rc::new(move |ctx, obj, args| method(ctx, obj, class, op, args)),
+                Rc::new(move |ctx, obj, args| method(realm, ctx, obj, class, op, args)),
             );
             if op == "length" {
                 ctx.define_accessor_value(&p, op, Some(f), None, true);

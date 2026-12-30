@@ -1,6 +1,7 @@
 //! DOM name validation and arena allocation for Document element factories.
 use super::*;
 mod attributes;
+pub(super) use attributes::by_ns;
 pub(super) mod document;
 mod transfer;
 
@@ -180,9 +181,38 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
         2,
         Rc::new(|ctx, _, args| Name::extract(ctx, args)?.metadata(ctx, false)),
     );
-    ctx.member_set(global, "__validateAndExtractName", validate)?;
+    set_host_value(ctx, "__validateAndExtractName", validate)?;
     document::install(ctx, global)?;
     attributes::factories(ctx, global)
+}
+
+/// A borrowed DOM method must resolve numeric node IDs in the receiver's
+/// arena. Keep the pristine binding so a page wrapping the public method
+/// can still call an original obtained from a same-origin frame.
+pub(super) fn receiver_method(
+    ctx: &mut Ctx,
+    obj: &Value,
+    method: &str,
+) -> Result<Option<Value>, Value> {
+    let token = ctx.member_get(obj, "__nodeRealmToken")?;
+    if !token.boolean_value(ctx)
+        || ctx.values_strict_equal(&token, &collections::root(ctx, "browser.nodeToken"))
+    {
+        return Ok(None);
+    }
+    let doc = if matches!(method, "createElement" | "createElementNS") {
+        obj.clone()
+    } else {
+        ctx.member_get(obj, "ownerDocument")?
+    };
+    let view = ctx.member_get(&doc, "defaultView")?;
+    if !ctx
+        .realm_value_for_host(&view, "browser.nodeToken")
+        .is_some_and(|key| ctx.values_strict_equal(&key, &token))
+    {
+        return Err(ctx.make_error("TypeError", "Illegal invocation"));
+    }
+    Ok(ctx.realm_value_for_host(&view, method))
 }
 
 fn attribute_key(ctx: &mut Ctx, id: dom::NodeId, name: &str) -> String {
@@ -203,6 +233,12 @@ pub(super) fn install_attributes(
             Rc::new(move |ctx, obj, args| {
                 if args.len() < argc {
                     return Err(ctx.make_error("TypeError", "Missing required attribute argument"));
+                }
+                if let Some(native) = receiver_method(ctx, &obj, method)? {
+                    return ctx.invoke(native, obj, args);
+                }
+                if !ctx.has_own_value(&obj, &Value::str("__node"))? {
+                    return Err(ctx.make_error("TypeError", "Illegal invocation"));
                 }
                 let number = ctx.member_get(&obj, "__node")?;
                 let id = wrappers::node_id(ctx, &number)
@@ -240,13 +276,25 @@ pub(super) fn install_attributes(
                     key
                 };
                 style_query::set_dom_attribute(&state, id, key, decode_lumen_string(&value));
+                svg_interfaces::members::list_changed(ctx, &obj, &name)?;
+                if name.starts_with("on") {
+                    events::handlers::attribute(ctx, &obj, &name, Some(&value))?;
+                }
+                if name == "type" {
+                    environment::input::selection(ctx, &obj)?;
+                }
+                if matches!(name.as_str(), "srcdoc" | "loading") {
+                    attributes::frame_attribute_changed(ctx, &obj, id)?;
+                }
                 if name == "src" {
                     environment::mse::attach(ctx, &obj, id, &value)?;
                 }
                 if matches!(name.as_str(), "id" | "name") {
                     call_global_fn(ctx, "__documentNamedInvalidate", &[]);
                 }
-                if name.starts_with("aria-") {
+                if name.starts_with("aria-")
+                    || matches!(name.as_str(), "popovertarget" | "commandfor")
+                {
                     call_global_fn(
                         ctx,
                         "__aomNoteAttrChange",
@@ -263,6 +311,7 @@ pub(super) fn install_attributes(
                 Ok(Value::Undefined)
             }),
         );
+        ctx.set_realm_value_for_host(&ctx.global_this(), method, f.clone());
         interfaces.builtin(ctx, proto, method, f)?;
     }
     attributes::install(ctx, proto, interfaces)
@@ -279,7 +328,7 @@ fn document_nodes(ctx: &mut Ctx, doc: &Value) -> Result<(), Value> {
             0,
             Rc::new(move |ctx, _, _| {
                 let global = ctx.global_this();
-                let lookup = ctx.member_get(&global, primitive)?;
+                let lookup = host_get(ctx, primitive);
                 let number = ctx.invoke(lookup, Value::Undefined, &[])?;
                 let Some(id) = wrappers::node_id(ctx, &number) else {
                     return Ok(Value::Null);
@@ -293,7 +342,7 @@ fn document_nodes(ctx: &mut Ctx, doc: &Value) -> Result<(), Value> {
         );
         ctx.define_accessor_value(doc, name, Some(getter), None, true);
     }
-    let get = ctx.member_get(&ctx.global_this(), "__titleText")?;
+    let get = host_get(ctx, "__titleText");
     let set = ctx.new_native_fn(
         "set title",
         1,
@@ -305,7 +354,7 @@ fn document_nodes(ctx: &mut Ctx, doc: &Value) -> Result<(), Value> {
             let state = host_state(ctx);
             let existing = {
                 let d = state.doc.borrow();
-                find_by_tag(&d, d.root(), "title")
+                d.title_element()
             };
             let title = if let Some(id) = existing {
                 Value::Num(id.0 as f64)

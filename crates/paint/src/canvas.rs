@@ -332,6 +332,19 @@ impl Canvas {
             clip: None,
         }
     }
+    /// Mutable scanlines restricted to the current clip and canvas bounds.
+    fn clipped_rows(&mut self) -> impl Iterator<Item = &mut [u8]> {
+        let w = self.w as i32;
+        let (x0, y0, x1, y1) = self.clip.unwrap_or((0, 0, w, self.h as i32));
+        let start = x0.clamp(0, w) as usize * 4;
+        let end = x1.clamp(0, w) as usize * 4;
+        self.px
+            .chunks_exact_mut(self.w.max(1) as usize * 4)
+            .take(y1.max(0) as usize)
+            .skip(y0.max(0) as usize)
+            .map(move |row| &mut row[start..end.max(start)])
+    }
+
     /// True if (x,y) is inside the active clip rect (or no clip is set).
     #[inline]
     fn in_clip(&self, x: i32, y: i32) -> bool {
@@ -357,12 +370,7 @@ impl Canvas {
             d[3] = 255;
             return;
         }
-        let sa = c.a as u32;
-        let ia = 255 - sa;
-        d[0] = ((c.r as u32 * sa + d[0] as u32 * ia) / 255) as u8;
-        d[1] = ((c.g as u32 * sa + d[1] as u32 * ia) / 255) as u8;
-        d[2] = ((c.b as u32 * sa + d[2] as u32 * ia) / 255) as u8;
-        d[3] = (sa + d[3] as u32 * ia / 255).min(255) as u8;
+        composite_pixel(d, &[c.r, c.g, c.b, c.a], false);
     }
     /// Erase (set transparent) one pixel — used by clearRect.
     #[inline]
@@ -376,6 +384,24 @@ impl Canvas {
         let i = ((y as usize) * (self.w as usize) + (x as usize)) * 4;
         self.px[i..i + 4].fill(0);
     }
+}
+
+/// Weight straight-alpha components in premultiplied space, then unpremultiply
+/// once for canvas storage. XOR keeps only the non-overlapping portions.
+fn composite_pixel(dst: &mut [u8], src: &[u8], xor: bool) {
+    let sa = u32::from(src[3]);
+    let da = u32::from(dst[3]);
+    let sw = sa * if xor { 255 - da } else { 255 };
+    let dw = da * (255 - sa);
+    let sum = sw + dw;
+    if sum == 0 {
+        dst.fill(0);
+        return;
+    }
+    for i in 0..3 {
+        dst[i] = ((u32::from(src[i]) * sw + u32::from(dst[i]) * dw + sum / 2) / sum) as u8;
+    }
+    dst[3] = ((sum + 127) / 255) as u8;
 }
 
 /// Read a command's optional `clip` field into a device-pixel rect `(x0, y0, x1, y1)` (exclusive
@@ -412,12 +438,8 @@ enum Paint {
         stops: Vec<(f32, Color)>,
     },
     Radial {
-        x0: f32,
-        y0: f32,
-        r0: f32,
-        x1: f32,
-        y1: f32,
-        r1: f32,
+        origin: [f64; 3],
+        delta: [f64; 3],
         stops: Vec<(f32, Color)>,
     },
 }
@@ -439,15 +461,15 @@ impl Paint {
                 })
                 .collect();
             return match g.as_str() {
-                "radial" => Paint::Radial {
-                    x0: cmd.f("x0", 0.0) as f32,
-                    y0: cmd.f("y0", 0.0) as f32,
-                    r0: cmd.f("r0", 0.0) as f32,
-                    x1: cmd.f("x1", 0.0) as f32,
-                    y1: cmd.f("y1", 0.0) as f32,
-                    r1: cmd.f("r1", 0.0) as f32,
-                    stops,
-                },
+                "radial" => {
+                    let origin = [cmd.f("x0", 0.), cmd.f("y0", 0.), cmd.f("r0", 0.)];
+                    let end = [cmd.f("x1", 0.), cmd.f("y1", 0.), cmd.f("r1", 0.)];
+                    Paint::Radial {
+                        origin,
+                        delta: std::array::from_fn(|i| end[i] - origin[i]),
+                        stops,
+                    }
+                }
                 _ => Paint::Linear {
                     x0: cmd.f("x0", 0.0) as f32,
                     y0: cmd.f("y0", 0.0) as f32,
@@ -489,31 +511,53 @@ impl Paint {
                 sample_stops(stops, t)
             }
             Paint::Radial {
-                x0,
-                y0,
-                r0,
-                x1,
-                y1,
-                r1,
+                origin,
+                delta,
                 stops,
-            } => {
-                // Approximate: parameterize by distance from the END circle's center between r0..r1.
-                let d = ((px - x1).powi(2) + (py - y1).powi(2)).sqrt();
-                let denom = r1 - r0;
-                let t = if denom.abs() <= 1e-6 {
-                    if d <= *r1 {
-                        1.0
-                    } else {
-                        0.0
-                    }
-                } else {
-                    (d - r0) / denom
-                };
-                let _ = (x0, y0);
-                sample_stops(stops, t)
-            }
+            } => match radial_parameter(*origin, *delta, [px as f64, py as f64]) {
+                Some(t) => sample_stops(stops, t as f32),
+                None => Color {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 0,
+                },
+            },
         }
     }
+}
+
+/// The circle at t has center C0 + t*dC and radius r0 + t*dr.
+/// Solve |P - C(t)|² = r(t)², retaining the largest t with a nonnegative
+/// radius. Only color lookup clamps t; the circles extend beyond both stops.
+fn radial_parameter(
+    [x, y, r]: [f64; 3],
+    [dx, dy, dr]: [f64; 3],
+    [px, py]: [f64; 2],
+) -> Option<f64> {
+    let (u, v) = (px - x, py - y);
+    let a = dx * dx + dy * dy - dr * dr;
+    let b = u * dx + v * dy + r * dr;
+    let c = u * u + v * v - r * r;
+    let valid = |t: f64| t.is_finite() && r + t * dr >= 0.;
+    if a == 0. {
+        // Internally tangent circles give a linear equation. Coincident
+        // circles and points outside the swept half-plane paint nothing.
+        let t = c / (2. * b);
+        return valid(t).then_some(t);
+    }
+    let disc = b * b - a * c;
+    if disc < 0. {
+        return None;
+    }
+    // Recover the smaller-magnitude root by division to avoid cancellation.
+    let q = b + disc.sqrt().copysign(b);
+    let t = q / a;
+    let other = if q == 0. { t } else { c / q };
+    [t, other]
+        .into_iter()
+        .filter(|&value| valid(value))
+        .max_by(f64::total_cmp)
 }
 
 fn sample_stops(stops: &[(f32, Color)], t: f32) -> Color {
@@ -818,12 +862,62 @@ pub fn rasterize_canvas(
     font: Option<&dyn GlyphRasterizer>,
     sources: &HashMap<usize, (&[u8], u32, u32)>,
 ) -> RasterImage {
-    let mut cnv = Canvas::new(cv.width, cv.height);
-    for cmd in &cv.commands {
+    rasterize_canvas_from(cv, font, sources, None)
+}
+
+/// Replay commands appended after an already rendered prefix. Reuse its pixels
+/// so reads retain external images and glyphs supplied by the frame renderer.
+pub fn rasterize_canvas_from(
+    cv: &CanvasList,
+    font: Option<&dyn GlyphRasterizer>,
+    sources: &HashMap<usize, (&[u8], u32, u32)>,
+    prefix: Option<&(usize, RasterImage)>,
+) -> RasterImage {
+    let (mut cnv, start) = match prefix {
+        Some((count, image))
+            if *count <= cv.commands.len()
+                && (image.w, image.h) == (cv.width, cv.height)
+                && image.rgba.len() == cv.width as usize * cv.height as usize * 4 =>
+        {
+            (
+                Canvas {
+                    w: cv.width,
+                    h: cv.height,
+                    px: image.rgba.clone(),
+                    clip: None,
+                },
+                *count,
+            )
+        }
+        _ => (Canvas::new(cv.width, cv.height), 0),
+    };
+    for cmd in &cv.commands[start..] {
         let op = cmd.get("op").map(|o| o.as_str()).unwrap_or("");
         let alpha = cmd.f("alpha", 1.0) as f32;
         // Each command may carry a clip rect (bounding box of the clip path); set it for this op.
         cnv.clip = read_clip(cmd);
+        // Coincident circles do not issue a drawing operation, even for
+        // copy, which would otherwise clear the destination before painting.
+        if cmd.get("gradient").is_some_and(|g| g.as_str() == "radial")
+            && cmd.f("x0", 0.) == cmd.f("x1", 0.)
+            && cmd.f("y0", 0.) == cmd.f("y1", 0.)
+            && cmd.f("r0", 0.) == cmd.f("r1", 0.)
+        {
+            continue;
+        }
+        // Composite once per drawing command, including when multiple
+        // segments of a stroke overlap. Copy also replaces uncovered pixels
+        // within the clip with transparent black.
+        let mode = cmd.get("composite").map(Json::as_str).unwrap_or("");
+        let mut saved = Vec::new();
+        if matches!(mode, "copy" | "xor") {
+            for row in cnv.clipped_rows() {
+                if mode == "xor" {
+                    saved.extend_from_slice(row);
+                }
+                row.fill(0);
+            }
+        }
         match op {
             "fillRect" => {
                 let paint = Paint::from_cmd(cmd, alpha);
@@ -849,7 +943,11 @@ pub fn rasterize_canvas(
                 let polys = read_polylines(cmd, "polylines");
                 for poly in &polys {
                     if dash.is_empty() {
-                        stroke_polyline(&mut cnv, poly, width, &paint);
+                        let round = cmd.get("lineCap").is_some_and(|v| v.as_str() == "round");
+                        stroke_polyline(&mut cnv, poly, width, &paint, round);
+                        if let Some(limit) = cmd.get("miterLimit") {
+                            stroke_miters(&mut cnv, poly, width, limit.num() as f32, &paint);
+                        }
                     } else {
                         stroke_polyline_dashed(&mut cnv, poly, width, &paint, &dash, dash_off);
                     }
@@ -870,6 +968,15 @@ pub fn rasterize_canvas(
                 put_image_data(&mut cnv, cmd);
             }
             _ => {}
+        }
+        if !saved.is_empty() {
+            let pixels = cnv
+                .clipped_rows()
+                .flat_map(|row| row.as_chunks_mut::<4>().0);
+            for (src, dst) in pixels.zip(saved.as_chunks_mut::<4>().0) {
+                composite_pixel(dst, src, true);
+                *src = *dst;
+            }
         }
     }
     RasterImage {
@@ -901,13 +1008,26 @@ fn draw_image(
     alpha: f32,
     sources: &HashMap<usize, (&[u8], u32, u32)>,
 ) {
-    let src_id = cmd.f("src", -1.0);
-    if src_id < 0.0 {
-        return;
-    }
-    let (px, sw_img, sh_img) = match sources.get(&(src_id as usize)) {
-        Some(v) => *v,
-        None => return,
+    // ImageBitmaps have no DOM source node. A command owns a snapshot so
+    // closing the bitmap after drawImage cannot change a later replay.
+    let decoded;
+    let (px, sw_img, sh_img) = if let Some(Json::Str(data)) = cmd.get("b64") {
+        let w = cmd.f("iw", 0.) as u32;
+        let h = cmd.f("ih", 0.) as u32;
+        decoded = base64_decode(data);
+        if u64::from(w) * u64::from(h) > (decoded.len() / 4) as u64 {
+            return;
+        }
+        (decoded.as_slice(), w, h)
+    } else {
+        let src_id = cmd.f("src", -1.);
+        if src_id < 0. {
+            return;
+        }
+        let Some(&source) = sources.get(&(src_id as usize)) else {
+            return;
+        };
+        source
     };
     if sw_img == 0 || sh_img == 0 {
         return;
@@ -1082,7 +1202,7 @@ fn stroke_polyline_dashed(
 ) {
     let total: f32 = dash.iter().sum();
     if total <= 1e-3 {
-        stroke_polyline(cnv, pts, width, paint);
+        stroke_polyline(cnv, pts, width, paint, false);
         return;
     }
     // Fast-forward to where the (wrapped) dash offset lands: `seg` = current pattern index, `rem` =
@@ -1118,7 +1238,7 @@ fn stroke_polyline_dashed(
                 let y0 = ay + uy * pos;
                 let x1 = ax + ux * (pos + step);
                 let y1 = ay + uy * (pos + step);
-                stroke_polyline(cnv, &[(x0, y0), (x1, y1)], width, paint);
+                stroke_polyline(cnv, &[(x0, y0), (x1, y1)], width, paint, false);
             }
             pos += step;
             rem -= step;
@@ -1282,11 +1402,46 @@ fn point_in_poly(pts: &[(f32, f32)], px: f32, py: f32) -> bool {
     inside
 }
 
+/// Fill the outside wedge between adjacent stroke segments. At a
+/// closed path's first point, the incoming edge is the final segment.
+fn stroke_miters(cnv: &mut Canvas, pts: &[(f32, f32)], width: f32, limit: f32, paint: &Paint) {
+    if pts.len() < 3 {
+        return;
+    }
+    let first = usize::from(pts.first() != pts.last());
+    for i in first..pts.len() - 1 {
+        let a = pts[if i == 0 { pts.len() - 2 } else { i - 1 }];
+        let b = pts[i];
+        let c = pts[i + 1];
+        let (ux, uy) = (b.0 - a.0, b.1 - a.1);
+        let (vx, vy) = (c.0 - b.0, c.1 - b.1);
+        let (lu, lv) = (ux.hypot(uy), vx.hypot(vy));
+        let turn = ux * vy - uy * vx;
+        if lu <= 1e-4 || lv <= 1e-4 || turn == 0. {
+            continue;
+        }
+        let side = turn.signum() * width / 2.;
+        let n = (side * uy / lu, -side * ux / lu);
+        let m = (side * vy / lv, -side * vx / lv);
+        let from = (b.0 + n.0, b.1 + n.1);
+        let to = (b.0 + m.0, b.1 + m.1);
+        let denom = 1. + (ux * vx + uy * vy) / (lu * lv);
+        // The squared miter ratio is 2 / (1 + cos(turn)).
+        if denom > 0. && 2. <= limit * limit * denom {
+            let tip = (b.0 + (n.0 + m.0) / denom, b.1 + (n.1 + m.1) / denom);
+            fill_polygon_pts(cnv, &[b, from, tip, to], paint);
+        } else {
+            fill_polygon_pts(cnv, &[b, from, to], paint);
+        }
+    }
+}
+
 /// Draw a polyline as a series of thick segments, each a filled quad of width `width` centered on
-/// the segment (square joins/caps — approximate).
-fn stroke_polyline(cnv: &mut Canvas, pts: &[(f32, f32)], width: f32, paint: &Paint) {
+/// the segment. Only the outer ends of an open subpath take caps.
+fn stroke_polyline(cnv: &mut Canvas, pts: &[(f32, f32)], width: f32, paint: &Paint, round: bool) {
     let hw = (width.max(0.1)) / 2.0;
-    for seg in pts.windows(2) {
+    let round = round && pts.first() != pts.last();
+    for (i, seg) in pts.windows(2).enumerate() {
         let (ax, ay) = seg[0];
         let (bx, by) = seg[1];
         let dx = bx - ax;
@@ -1312,7 +1467,28 @@ fn stroke_polyline(cnv: &mut Canvas, pts: &[(f32, f32)], width: f32, paint: &Pai
             (bx - nx, by - ny),
             (ax - nx, ay - ny),
         ];
-        fill_polygon_pts(cnv, &quad, paint);
+        if round && (i == 0 || i + 2 == pts.len()) {
+            // Include both semicircles in the segment polygon so translucent
+            // strokes are painted only once at the cap boundaries.
+            let mut outline = Vec::with_capacity(50);
+            let arc = |outline: &mut Vec<(f32, f32)>, x: f32, y: f32, sign: f32| {
+                for j in 1..24 {
+                    let (s, c) = (std::f32::consts::PI * j as f32 / 24.).sin_cos();
+                    outline.push((x + sign * (nx * c + ny * s), y + sign * (ny * c - nx * s)));
+                }
+            };
+            outline.extend([quad[0], quad[1]]);
+            if i + 2 == pts.len() {
+                arc(&mut outline, bx, by, 1.);
+            }
+            outline.extend([quad[2], quad[3]]);
+            if i == 0 {
+                arc(&mut outline, ax, ay, -1.);
+            }
+            fill_polygon_pts(cnv, &outline, paint);
+        } else {
+            fill_polygon_pts(cnv, &quad, paint);
+        }
     }
 }
 
@@ -1431,6 +1607,51 @@ mod tests {
     fn rasterize(json: &str, sources: &HashMap<usize, (&[u8], u32, u32)>) -> RasterImage {
         let lists = parse_canvas_lists(json);
         rasterize_canvas(&lists[0], None, sources)
+    }
+
+    #[test]
+    fn coincident_radial_circles_preserve_the_destination_even_with_copy() {
+        let json = r##"[{"id":1,"width":4,"height":2,"commands":[
+            {"op":"fillRect","quad":[0,0,4,0,4,2,0,2],"color":"#0f0"},
+            {"op":"fillRect","quad":[0,0,4,0,4,2,0,2],"gradient":"radial",
+             "x0":2,"y0":1,"r0":1,"x1":2,"y1":1,"r1":1,"composite":"copy",
+             "stops":[{"offset":0,"color":"#f00"},{"offset":1,"color":"#f00"}]}
+        ]}]"##;
+        let image = rasterize(json, &HashMap::new());
+        assert_eq!(image.rgba, [0, 255, 0, 255].repeat(8));
+    }
+
+    #[test]
+    fn tangent_radial_circles_only_cover_one_side_of_the_contact_point() {
+        // The circles share their leftmost point at (2, 0.5).
+        let json = r##"[{"id":1,"width":8,"height":1,"commands":[
+            {"op":"fillRect","quad":[0,0,8,0,8,1,0,1],"color":"#0f0"},
+            {"op":"fillRect","quad":[0,0,8,0,8,1,0,1],"gradient":"radial",
+             "x0":3,"y0":0.5,"r0":1,"x1":4,"y1":0.5,"r1":2,
+             "stops":[{"offset":0,"color":"#f00"},{"offset":1,"color":"#00f"}]}
+        ]}]"##;
+        let image = rasterize(json, &HashMap::new());
+        assert_eq!(px(&image, 1, 0), (0, 255, 0, 255));
+        assert_eq!(px(&image, 2, 0), (255, 0, 0, 255));
+        assert_eq!(px(&image, 7, 0), (0, 0, 255, 255));
+        assert_eq!(
+            radial_parameter([3., 0.5, 1.], [1., 0., 1.], [5., 0.5]),
+            Some(0.5)
+        );
+    }
+
+    #[test]
+    fn radial_parameter_prefers_the_last_circle_with_a_valid_radius() {
+        // Equal radii sweep a cylinder, with two intersections in its interior.
+        let sample = |point| radial_parameter([0., 0., 2.], [8., 0., 0.], point);
+        assert_eq!(sample([4., 0.]), Some(0.75));
+        assert_eq!(sample([4., 2.]), Some(0.5));
+        assert_eq!(sample([4., 3.]), None);
+        // Shrinking concentric circles must reject the negative-radius solution.
+        assert_eq!(
+            radial_parameter([0., 0., 10.], [0., 0., -5.], [8., 0.]),
+            Some(0.4)
+        );
     }
 
     #[test]

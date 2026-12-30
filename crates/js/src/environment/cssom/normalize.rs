@@ -1,41 +1,14 @@
 use super::{calc, shorthand::canonical_factor, syntax::*, tables::*};
 use crate::primitives::normalize_css_numbers;
 
-fn family(v: &str) -> String {
-    let mut parts = vec![];
-    for fam in split(v, |c| c == ',') {
-        if fam.is_empty() {
-            continue;
-        }
-        if fam.starts_with(['\'', '"']) {
-            let Some(body) = quoted(fam).filter(|q| q.len() + 2 == fam.len()) else {
-                return String::new();
-            };
-            let body = unescape(body);
-            let ident = body.split(' ').all(|w| {
-                let s = w.strip_prefix('-').unwrap_or(w);
-                s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                    && s.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-            });
-            let lower = body.to_ascii_lowercase();
-            parts.push(
-                if ident
-                    && !wide(&lower)
-                    && lower != "default"
-                    && !GENERIC_FONT_FAMILIES.contains(&lower.as_str())
-                {
-                    body
-                } else {
-                    quote(&body)
-                },
-            );
-        } else {
-            parts.push(fam.split_whitespace().collect::<Vec<_>>().join(" "))
-        }
-    }
-    parts.join(", ")
-}
+/// Shared with declaration validation so parsing and serialization agree.
+pub(super) mod content;
+
+mod anchor;
+pub(super) mod size;
+
+pub(super) mod clip_path;
+
 fn strings(mut s: &str) -> String {
     let mut out = String::new();
     while let Some(i) = s.find(['\'', '"']) {
@@ -50,162 +23,29 @@ fn strings(mut s: &str) -> String {
     out.push_str(s);
     out
 }
-fn format_lab_number(num: f64) -> String {
-    let num = if num == 0.0 { 0.0 } else { num };
-    let rounded = format!("{num:.11e}").parse::<f64>().unwrap_or(num);
-    let s = if rounded == 0.0 {
-        "0".to_string()
-    } else {
-        format!("{rounded}")
-    };
-    if s == "-0" {
-        "0".to_string()
-    } else {
-        s
+/// Only none and all are keywords. Preserve custom identifiers, including
+/// unknown names and the case of custom properties, in source order.
+pub(super) fn transition_property(value: &str) -> Option<String> {
+    let items = split(value, |c| c == ',');
+    let mut names = Vec::with_capacity(items.len());
+    for item in &items {
+        let ident = style::custom_ident(item)?;
+        if ident.eq_ignore_ascii_case("none") {
+            return (items.len() == 1).then(|| "none".into());
+        }
+        names.push(if ident.eq_ignore_ascii_case("all") {
+            "all".into()
+        } else {
+            escape(&ident)
+        });
     }
+    Some(names.join(", "))
 }
-fn parse_lab_component(
-    tok: &str,
-    pct_divisor: f64,
-    pct_scale: f64,
-    min_val: Option<f64>,
-    max_val: Option<f64>,
-) -> Option<String> {
-    let t = tok.trim();
-    if t.eq_ignore_ascii_case("none") {
-        return Some("none".to_string());
-    }
-    if t.len() >= 5 && t[..5].eq_ignore_ascii_case("calc(") {
-        return calc::valid(t).then(|| t.to_string());
-    }
-    let (num_str, is_pct) = match t.strip_suffix('%') {
-        Some(rest) => (rest, true),
-        None => (t, false),
-    };
-    if num_str.is_empty() || num_str.ends_with('.') || num_str.contains('%') {
-        return None;
-    }
-    let mut num = number(num_str)?;
-    if !num.is_finite() {
-        return None;
-    }
-    if is_pct {
-        num = (num * pct_scale) / pct_divisor;
-    }
-    if let Some(min) = min_val {
-        if num < min {
-            num = min;
-        }
-    }
-    if let Some(max) = max_val {
-        if num > max {
-            num = max;
-        }
-    }
-    Some(format_lab_number(num))
-}
-pub(super) fn normalize_lab_color(val: &str) -> Option<String> {
-    let trimmed = val.trim();
-    if trimmed.len() < 5 || !trimmed[..4].eq_ignore_ascii_case("lab(") || !trimmed.ends_with(')') {
-        return None;
-    }
-    let inner = trimmed[4..trimmed.len() - 1].trim();
-    let parts = split(inner, |c| c == '/');
-    if parts.len() > 2 {
-        return None;
-    }
-    let main = parts[0].trim();
-    let alpha_part = if parts.len() == 2 {
-        let a = parts[1].trim();
-        if a.is_empty() || split(a, |c| c == ',').len() > 1 {
-            return None;
-        }
-        Some(a)
-    } else {
-        None
-    };
-    if split(main, |c| c == ',').len() > 1 {
-        return None;
-    }
-    let toks = words(main);
-    if toks.len() != 3 {
-        return None;
-    }
-    let l = parse_lab_component(toks[0], 1.0, 1.0, Some(0.0), Some(100.0))?;
-    let a = parse_lab_component(toks[1], 1.0, 1.25, None, None)?;
-    let b = parse_lab_component(toks[2], 1.0, 1.25, None, None)?;
-    let Some(alpha_part) = alpha_part else {
-        return Some(format!("lab({l} {a} {b})"));
-    };
-    let alpha_toks = words(alpha_part);
-    if alpha_toks.len() != 1 {
-        return None;
-    }
-    let alpha = parse_lab_component(alpha_toks[0], 100.0, 1.0, Some(0.0), Some(1.0))?;
-    if alpha == "1" {
-        Some(format!("lab({l} {a} {b})"))
-    } else {
-        Some(format!("lab({l} {a} {b} / {alpha})"))
-    }
-}
-fn normalize_lab_functions(v: &str) -> String {
-    if !v.to_ascii_lowercase().contains("lab(") {
-        return v.to_string();
-    }
-    let bytes = v.as_bytes();
-    let mut out = String::with_capacity(v.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let ch = bytes[i];
-        if ch == b'"' || ch == b'\'' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && bytes[i] != ch {
-                if bytes[i] == b'\\' {
-                    i += 1;
-                }
-                i += 1;
-            }
-            if i < bytes.len() {
-                i += 1;
-            }
-            out.push_str(&v[start..i]);
-            continue;
-        }
-        let at_ident = i == 0
-            || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'-'));
-        if at_ident
-            && v.get(i..i + 4)
-                .is_some_and(|s| s.eq_ignore_ascii_case("lab("))
-        {
-            let mut depth = 1usize;
-            let mut j = i + 4;
-            while j < bytes.len() && depth > 0 {
-                match bytes[j] {
-                    b'(' => depth += 1,
-                    b')' => depth -= 1,
-                    _ => {}
-                }
-                j += 1;
-            }
-            if depth == 0 {
-                if let Some(canon) = normalize_lab_color(&v[i..j]) {
-                    out.push_str(&canon);
-                    i = j;
-                    continue;
-                }
-            }
-        }
-        let ch_str = v[i..].chars().next().unwrap();
-        out.push(ch_str);
-        i += ch_str.len_utf8();
-    }
-    out
-}
+
 pub(super) fn normalize(v: &str) -> String {
     let lower = v.to_ascii_lowercase();
     if !lower.contains("url(") && !lower.contains("counter(") {
-        return normalize_css_numbers(&normalize_lab_functions(v));
+        return normalize_css_numbers(v);
     }
     let mut start = 0;
     let mut out = String::new();
@@ -243,7 +83,7 @@ pub(super) fn normalize(v: &str) -> String {
         start = i + 2 + end;
     }
     out.push_str(&v[start..]);
-    normalize_css_numbers(&normalize_lab_functions(&out))
+    normalize_css_numbers(&out)
 }
 fn spacing(s: &str) -> String {
     if let Some(expr) = s.strip_prefix("calc(").and_then(|s| s.strip_suffix(')')) {
@@ -261,10 +101,141 @@ fn spacing(s: &str) -> String {
     }
     s.into()
 }
+/// font-size-adjust accepts the metric before the adjustment. Ex-height
+/// is the initial metric and is omitted in the serialized declaration.
+pub(super) fn font_size_adjust(value: &str) -> Option<String> {
+    let v = value.to_ascii_lowercase();
+    let (metric, adjustment) = match words(&v).as_slice() {
+        ["none"] => return Some("none".into()),
+        [value] | ["ex-height", value] => ("", *value),
+        [metric @ ("cap-height" | "ch-width" | "ic-width" | "ic-height"), value] => {
+            (*metric, *value)
+        }
+        _ => return None,
+    };
+    let serialized = if adjustment == "from-font" {
+        adjustment.to_owned()
+    } else if let Some(n) = number(adjustment) {
+        if n < 0. || !n.is_finite() {
+            return None;
+        }
+        normalize(adjustment)
+    } else {
+        if !adjustment.ends_with(')') || !adjustment.starts_with(|c: char| c.is_ascii_alphabetic())
+        {
+            return None;
+        }
+        calc::number(adjustment)?;
+        // A sign that depends on the query container cannot be folded yet.
+        canonical_factor(adjustment, !calc::has_sign(adjustment))
+    };
+    Some(if metric.is_empty() {
+        serialized
+    } else {
+        format!("{metric} {serialized}")
+    })
+}
+
 pub(super) fn value(name: &str, v: &str) -> String {
+    if v.to_ascii_lowercase().starts_with("calc-size(") && !substitutions(v) {
+        return size::serialize(name, &v.to_ascii_lowercase()).unwrap_or_default();
+    }
+    // Normalizing -0 or folding relative lengths here would change the result
+    // of a subsequent sign() calculation before font metrics are available.
+    if matches!(
+        name,
+        "z-index"
+            | "rotate"
+            | "transition-delay"
+            | "image-resolution"
+            | "grid-template-columns"
+            | "grid-template-rows"
+            | "margin"
+            | "margin-left"
+            | "margin-right"
+            | "margin-top"
+            | "margin-bottom"
+    ) && (calc::has_sign(&v.to_ascii_lowercase())
+        || calc::has_exponential(&v.to_ascii_lowercase()))
+    {
+        let unclosed = v
+            .matches('(')
+            .count()
+            .saturating_sub(v.matches(')').count());
+        return format!("{v}{}", ")".repeat(unclosed));
+    }
+    if v.contains("clamp(") {
+        if let Some(value) = calc::specified_clamp(v) {
+            return value;
+        }
+    }
+    if let Some(value) = calc::specified_progress(v) {
+        return value;
+    }
+    // A pending substitution keeps its original component values until computed-value time.
+    if name == "color" && substitutions(v) {
+        return v.trim().to_owned();
+    }
+    if (name == "color" || name.ends_with("-color"))
+        && !substitutions(v)
+        && v.trim()
+            .get(..4)
+            .is_some_and(|f| f.eq_ignore_ascii_case("lab("))
+    {
+        return style::serialize_absolute_color(v.trim()).unwrap_or_default();
+    }
     let s = normalize(v);
     if wide(&s) || substitutions(&s) {
         return s;
+    }
+    if name == "font-size-adjust" {
+        return font_size_adjust(&s).unwrap_or_default();
+    }
+    if matches!(name, "filter" | "backdrop-filter") {
+        return style::serialize_filter(v).unwrap_or_default();
+    }
+    if name == "cursor" {
+        return style::serialize_cursor(v).unwrap_or_default();
+    }
+    if super::image_set::handles(name, v) {
+        return super::image_set::serialize(name, v).unwrap_or_default();
+    }
+    if matches!(
+        name,
+        "width"
+            | "height"
+            | "min-width"
+            | "max-width"
+            | "min-height"
+            | "max-height"
+            | "inline-size"
+            | "block-size"
+            | "min-inline-size"
+            | "max-inline-size"
+            | "min-block-size"
+            | "max-block-size"
+            | "flex-basis"
+    ) {
+        if let Some(sum) = dimension_sum(&s) {
+            return sum;
+        }
+    }
+    if name == "scale" {
+        return calc::scale(v, None).unwrap_or(s);
+    }
+    if name.starts_with("corner-") && name.ends_with("-shape") {
+        return super::shorthand::corner_shape(&s).unwrap_or_default();
+    }
+    if name.starts_with("scroll-padding") {
+        return style::scroll_padding::expand(name, &s, None)
+            .unwrap_or_default()
+            .join(" ");
+    }
+    if name == "list-style-type" {
+        return style::counter_style_name(&strings(v));
+    }
+    if name == "content" {
+        return content::serialize(&s).unwrap_or_default();
     }
     let ordered = |order: &str| {
         order
@@ -274,8 +245,26 @@ pub(super) fn value(name: &str, v: &str) -> String {
             .join(" ")
     };
     match name {
-        "font-family" => family(&s),
+        "display" => style::display_value(v).unwrap_or_default().into(),
+        "will-change" => split(v, |c| c == ',').join(", "),
+        "transition-property" => transition_property(v).unwrap_or_default(),
+        "left" | "right" | "top" | "bottom" | "inset-block-start" | "inset-block-end"
+        | "inset-inline-start" | "inset-inline-end"
+            if s.contains("anchor(") =>
+        {
+            anchor::serialize(&s, 0).unwrap_or(s)
+        }
+        "text-decoration-line" => style::text_decoration_line(&s).unwrap_or_default(),
+        "grid-row-start" | "grid-row-end" | "grid-column-start" | "grid-column-end" => {
+            super::shorthand::grid::line(v.trim()).unwrap_or(s)
+        }
+        "font-family" => style::serialize_font_family(v).unwrap_or_default(),
+        "background-image" if s.contains("-gradient(") => {
+            style::serialize_gradient(&s).unwrap_or(s)
+        }
         "content" | "quotes" => strings(&s),
+        "clip-path" => clip_path::serialize(&s).unwrap_or_default(),
+        "shape-outside" => style::shape_outside(&s, None).unwrap_or(s),
         "font" => s.split('/').map(str::trim).collect::<Vec<_>>().join(" / "),
         "flex-grow" | "flex-shrink" => {
             if let Some(n) = number(&s) {
@@ -284,7 +273,13 @@ pub(super) fn value(name: &str, v: &str) -> String {
                 canonical_factor(&s, true)
             }
         }
+        "color" | "background-color" if s.to_ascii_lowercase().starts_with("color(") => {
+            style::serialize_absolute_color(&s).unwrap_or(s)
+        }
+        "color" => style::serialize_relative_rgb(&s).unwrap_or(s),
+        "box-shadow" => style::serialize_box_shadow(&s).unwrap_or_default(),
         "flex-basis" => canonical_factor(&s, false),
+        "position-area" => style::position_area(&s, false).unwrap_or_default(),
         "align-self" | "justify-self" | "align-content"
             if s.eq_ignore_ascii_case("first baseline") =>
         {
@@ -375,4 +370,53 @@ pub(super) fn stored(name: &str, v: String) -> String {
             .join(", ");
     }
     v
+}
+
+/// In a sum of lengths, combine compatible absolute units before sorting.
+/// Keep relative units distinct until their font, viewport or container is known.
+fn dimension_sum(v: &str) -> Option<String> {
+    let lower = v.to_ascii_lowercase();
+    let terms = words(lower.strip_prefix("calc(")?.strip_suffix(')')?);
+    if terms.len() < 3 || terms.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut sums = std::collections::BTreeMap::<&str, f64>::new();
+    let mut sign = 1.;
+    for (i, word) in terms.into_iter().enumerate() {
+        if i % 2 == 1 {
+            sign = match word {
+                "+" => 1.,
+                "-" => -1.,
+                _ => return None,
+            };
+            continue;
+        }
+        let (mut n, mut unit) = calc::numeric(word)?;
+        if !n.is_finite()
+            || unit.is_empty()
+            || !unit.bytes().all(|c| c.is_ascii_lowercase()) && unit != "%"
+        {
+            return None;
+        }
+        if matches!(unit, "cm" | "mm" | "q" | "in" | "pc" | "pt") {
+            let calc::TransformValue::Pixels(px) = calc::transform_value(word)? else {
+                return None;
+            };
+            n = px;
+            unit = "px";
+        }
+        *sums.entry(unit).or_default() += sign * n;
+    }
+    let mut out = String::new();
+    // '%' sorts before every ASCII letter.
+    for (unit, n) in sums {
+        if !out.is_empty() {
+            out.push_str(if n < 0. { " - " } else { " + " });
+        } else if n < 0. {
+            out.push('-');
+        }
+        let magnitude = (n.abs() * 1e6).round() / 1e6;
+        out.push_str(&format!("{magnitude}{unit}"));
+    }
+    Some(format!("calc({out})"))
 }

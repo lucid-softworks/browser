@@ -1,16 +1,16 @@
 # Website gauntlet
 
-Track desktop compatibility across 1,000 numbered website checks. The list preserves the original order, including repeated sites with different tasks.
+Track desktop compatibility across 1,086 numbered website checks. The list preserves the original order, including repeated sites with different tasks.
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 3 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 997 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
-| ⚪ Untested | 0 | No recorded test of this entry yet. |
+| ✅ 100% passing | 61 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 939 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
 
-We attempted all 1,000 entries signed out on Linux at 1280 × 800 using Browser’s release WebDriver and Chromium 158. Both browsers returned page data for 763 entries. We recorded the outcome of clicking the same link in both browsers for 192 entries. The sweep produced **50 bug reports across 68 entries**, linked in the affected rows.
+We attempted entries 1–1000 signed out on Linux at 1280 × 800 using Browser’s release WebDriver and Chromium 158. Both browsers returned page data for 763 entries. We recorded the outcome of clicking the same link in both browsers for 192 entries. The sweep produced **50 bug reports across 68 entries**, linked in the affected rows.
 
 The three full passes retain their earlier tested commits. The sweep established no new full passes. A page can return data even when it shows a challenge, an error or a blank screen. A timeout means the test client stopped waiting. A script deadline means Browser stopped JavaScript execution.
 
@@ -21,6 +21,27 @@ In the notes, **Links** gives the number of anchors with an `href` in the top do
 Compare the page with Chromium at the same desktop viewport. Check visible content, layout, navigation and the site’s main interactions. Include any challenge listed for that entry. A homepage screenshot alone cannot establish a full pass.
 
 Update the row and totals together. For a full pass, record the tested commit and the actions verified in the notes. Link open issues for failures and retest fixes after they merge. The [WebDriver smoke suite](site-compatibility.md) covers a smaller set of repeatable journeys.
+
+## Reading the timings
+
+Both columns report repeat visits and show **Untitled / Chromium** in milliseconds. Lower is faster. 🟢 means Untitled had the lower median, 🟠 means Chromium did, and ⚪ means a tie. Blank cells have no validated comparison. Functionality and speed are scored separately.
+
+- **Load** runs from navigation start until Untitled’s desktop engine returns from `load_page` or Chromium finishes the load event (`loadEventEnd`).
+- **First render** runs from the same start until Untitled produces a frame with more than one pixel color or Chromium reports first contentful paint. Untitled measures frame availability before display. A background or placeholder can appear before useful content. Treat this comparison as an estimate.
+
+Before opening a site PR, compare first render and full load against standalone Chromium and investigate slower results. Use a Linux release build at 1280 × 800, signed out, with a separate Chromium profile outside the preview browser. Warm each site once in each browser, then record five paired revisits, alternating which browser goes first each round. Keep the tab and caches open and cycle through the sites. Check the URL, title and visible content. Exclude errors and challenges. Report the median for each browser and metric, rounded to 0.1 ms. Investigate slower results with fresh requests before attributing a gap to the engine.
+
+Run `cargo build --release -p engine --example gauntlet` and feed one URL per line to `target/release/examples/gauntlet` with `NET_CACHE_DIR` set to a new temporary directory. Use `load_ms` and `first_ms` for the table. Record missing frames as unmeasured. Read the corresponding navigation and paint entries from Chromium’s Performance API. Use the same URLs in both browsers.
+
+Entries 1–8 were timed on 2026-12-28 at [f397fb1e](https://github.com/lucid-softworks/browser/commit/f397fb1e020fdbb8bfc40d69b8edb846050809bd) against standalone headless Chromium 146.0.7680.80. Entry 5 used [London](https://www.craigslist.org/area/london). A network change interrupted warm-up for entries 6 and 7, so we restarted those two together. Entry 8 includes five additional pairs on the homepage, for ten in total.
+
+Untitled reused cached Hacker News HTML and Chromium fetched the document again. On Craigslist, Untitled spent about 86 ms on the document request alone. These results include cache policy and live network variability. On Slashdot, navigation text can appear before stories, web fonts and images.
+
+Earlier diagnostics with the preview browser are separate from the standalone timings. Fresh requests can reverse the result. On entry 3, Untitled’s first request took 241 ms of a 249 ms load. The server advertised a five-second keep-alive timeout. With the connection open, five more distinct document URLs loaded in a median 83.8 ms in Untitled and 95.3 ms in Chromium. Chromium used HTTP/3. These diagnostics are separate from the cached results below.
+
+On Neocities, reusing decoded fonts and skipping unsupported font formats reduced repeat first render from 85.7 to 39.5 ms and load from 261.8 to 211.8 ms. Across three separate empty-cache pairs, first render took 261.6 / 96.0 ms and load took 739.3 / 297.3 ms. Untitled restarted for each pair. Chromium cleared its cache and cookies in the running process and could reuse connections.
+
+On Space Jam, reusing static responses with their original headers cut repeat-visit median first render from 236.3 to 1.8 ms and load from 548.6 to 166.5 ms. Chromium finished loading sooner. Across three separate empty-cache pairs, the medians were 550.1 / 184.0 ms for first render and 1026.2 / 411.6 ms for load. Untitled started a new process each time. Chromium cleared its cache and cookies in the running process and could reuse connections.
 
 ## Tiers
 
@@ -36,6 +57,7 @@ Update the row and totals together. For a full pass, record the tested commit an
 | [701–800](#tier-8) | Cloud Productivity, Rich Text Editors & Collaborative Apps |
 | [801–900](#tier-9) | WebGL, WebGPU, WebAssembly & Browser Games |
 | [901–1000](#tier-10) | Real-Time Comms, DRM Streaming & The Final Bosses |
+| [1001–1086](#tier-11) | Native Web3 TLDs & Decentralized Protocols |
 
 ## Tier 1
 
@@ -43,108 +65,108 @@ Update the row and totals together. For a full pass, record the tested commit an
 
 HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and non-standard markup.
 
-| # | Website | Status | Notes |
-| ---: | --- | --- | --- |
-| 1 | [example.com](https://example.com) | ✅ 100% passing | [65420ab6](https://github.com/lucid-softworks/browser/commit/65420ab6) · Verified the desktop layout and all six languages with Noto CJK available. Checked the title, followed Learn more to IANA and returned with Back. **Sweep** · The document lacks element-child accessors used to traverse the DOM. [#1036](https://github.com/lucid-softworks/browser/issues/1036) |
-| 2 | [info.cern.ch](http://info.cern.ch/) | ✅ 100% passing | [fd2ba319](https://github.com/lucid-softworks/browser/commit/fd2ba319) · Compared all four destinations with Chromium and verified Back from each, including CERN’s own 404 for the history link. In the simulator, wheel input left the prompt in place and entering 1 opened What is Hypertext? **Sweep** · The document lacks element-child accessors used to traverse the DOM. [#1036](https://github.com/lucid-softworks/browser/issues/1036) |
-| 3 | [motherfuckingwebsite.com](https://motherfuckingwebsite.com) | ✅ 100% passing | [fd2ba319](https://github.com/lucid-softworks/browser/commit/fd2ba319) · Compared the title, headings, list and closing quote with Chromium at 1280 × 900. Both reported a 1,204 px document height. Scrolled to the end and back to the top. **Sweep** · Both still measured 1,204 px at the new viewport. |
-| 4 | [textfiles.com](https://textfiles.com) | 🟡 Partial | Browser reported no live page. Chromium reported a network change. |
-| 5 | [craigslist.org](https://craigslist.org) | 🟡 Partial | Both reached the same URL via “about craigslist”. Back restored the original URL in Browser. |
-| 6 | [news.ycombinator.com](https://news.ycombinator.com) | 🟡 Partial | Front page rendered. **Sweep** · Both reached the same URL via “Hacker News”. Back restored the original URL in Browser. |
-| 7 | [lobste.rs](https://lobste.rs) | 🟡 Partial | Front page rendered. **Sweep** · Story tags sit below titles and stretch the rows. [#1037](https://github.com/lucid-softworks/browser/issues/1037) |
-| 8 | [slashdot.org](https://slashdot.org) | 🟡 Partial | A story opened. **Sweep** · The Browser URL stayed unchanged after clicking “All”. |
-| 9 | [drudgereport.com](https://drudgereport.com) | 🟡 Partial | Headlines rendered. **Sweep** · Links 219 / 1,877. |
-| 10 | [berkshirehathaway.com](https://berkshirehathaway.com) | 🟡 Partial | Reports opened. **Sweep** · WebDriver missed the two-line News Releases link. [#1038](https://github.com/lucid-softworks/browser/issues/1038) |
-| 11 | [spacejam.com/1996](https://spacejam.com/1996) | 🟡 Partial | Press Box opened. **Sweep** · Links 16 / 15. |
-| 12 | [lingeries.com](https://lingeries.com) | 🟡 Partial | The initial request failed. **Sweep** · Browser reported no live page. Chromium could not resolve the hostname. |
-| 13 | [lingscars.com](https://lingscars.com) | 🟡 Partial | A car listing opened. **Sweep** · Links 150 / 150. |
-| 14 | [arngren.net](https://arngren.net) | 🟡 Partial | A product page opened. **Sweep** · Both reached the same URL via “Akvarium”. Back restored the original URL in Browser. |
-| 15 | [yvettesbridalformal.p1r8.net](https://yvettesbridalformal.p1r8.net) | 🟡 Partial | The tuxedo page opened. **Sweep** · Both reached the same URL via “ENTER YVETTE'S”. Back restored the original URL in Browser. |
-| 16 | [suzannecollinsbooks.com](https://suzannecollinsbooks.com) | 🟡 Partial | The www homepage loaded on retry. **Sweep** · Both reached the same URL via “About”. Back restored the original URL in Browser. |
-| 17 | [pennyjuice.com](https://pennyjuice.com) | 🟡 Partial | The initial request failed. **Sweep** · Browser reported no live page. Chromium could not resolve the hostname. |
-| 18 | [pacificnorthwesttreeoctopus.com](https://pacificnorthwesttreeoctopus.com) | 🟡 Partial | The FAQ opened on the alternate host zapatopi.net. **Sweep** · Browser reported no live page. Chromium could not resolve the hostname. |
-| 19 | [zombo.com](https://zombo.com) | 🟡 Partial | The loading screen appeared. **Sweep** · Links 1 / 1. |
-| 20 | [homestarrunner.com](https://homestarrunner.com) | 🟡 Partial | Toons opened. **Sweep** · Both reached the same URL via “Games”. Back restored the original URL in Browser. |
-| 21 | [neocities.org](https://neocities.org) | 🟡 Partial | Browse opened. **Sweep** · Both reached the same URL via “Search”. Back restored the original URL in Browser. |
-| 22 | [geocities.ws](https://geocities.ws) | 🟡 Partial | The site showed a placeholder page. **Sweep** · Links 3 / 3. |
-| 23 | [angelfire.com](https://angelfire.com) | 🟡 Partial | The initial request failed. **Sweep** · Browser reported no live page. Chromium could not resolve the hostname. |
-| 24 | [tripod.com](https://tripod.com) | 🟡 Partial | The initial request failed. **Sweep** · Browser reported no live page. Chromium could not resolve the hostname. |
-| 25 | [w3.org](https://w3.org) | 🟡 Partial | About opened. **Sweep** · Both reached the same URL via “Search”. Back restored the original URL in Browser. |
-| 26 | [ietf.org](https://ietf.org) | 🟡 Partial | A meeting page opened. **Sweep** · Both reached the same URL via “News & blog”. Back restored the original URL in Browser. |
-| 27 | [rfc-editor.org](https://rfc-editor.org) | 🟡 Partial | The homepage loaded. **Sweep** · Both reached the same URL via “About the RFC Editor”. |
-| 28 | [gnu.org](https://gnu.org) | 🟡 Partial | Software opened. **Sweep** · Browser reported no live page. Chromium reported a network change. |
-| 29 | [kernel.org](https://kernel.org) | 🟡 Partial | FAQ opened. **Sweep** · Links 97 / 97. |
-| 30 | [apache.org](https://apache.org) | 🟡 Partial | Projects opened. **Sweep** · Both reached the same URL via “Sponsor”. Back restored the original URL in Browser. |
-| 31 | [debian.org](https://debian.org) | 🟡 Partial | Why Debian opened. **Sweep** · Both reached the same URL via “People”. Back restored the original URL in Browser. |
-| 32 | [archlinux.org](https://archlinux.org) | 🟡 Partial | Package Search opened. **Sweep** · Both reached the same URL via “Learn more...”. Back restored the original URL in Browser. |
-| 33 | [gentoo.org](https://gentoo.org) | 🟡 Partial | Getting Started opened. **Sweep** · Both reached the same URL via “Learn more”. Back restored the original URL in Browser. |
-| 34 | [freebsd.org](https://freebsd.org) | 🟡 Partial | About opened. **Sweep** · Both reached the same URL via “announcement”. Back restored the original URL in Browser. |
-| 35 | [openbsd.org](https://openbsd.org) | 🟡 Partial | FAQ opened. **Sweep** · Both reached the same URL via “Project Goals”. Back restored the original URL in Browser. |
-| 36 | [netbsd.org](https://netbsd.org) | 🟡 Partial | Recent Changes opened. **Sweep** · Both reached the same URL via “About”. Back restored the original URL in Browser. |
-| 37 | [slackware.com](https://slackware.com) | 🟡 Partial | The information page opened. **Sweep** · Browser reported no live page. Chromium’s connection was refused. |
-| 38 | [linuxfromscratch.org](https://linuxfromscratch.org) | 🟡 Partial | The LFS project homepage opened. **Sweep** · Both reached the same URL via “News”. Back restored the original URL in Browser. |
-| 39 | [distrowatch.com](https://distrowatch.com) | 🟡 Partial | Scripts reached the execution deadline. **Sweep** · WebDriver failed during Back. |
-| 40 | [sourceforge.net](https://sourceforge.net) | 🟡 Partial | Scripts reached the execution deadline. **Sweep** · The Browser URL stayed unchanged after clicking “For Vendors”. |
-| 41 | [savannah.gnu.org](https://savannah.gnu.org) | 🟡 Partial | Hosting requirements opened. **Sweep** · Both reached the same URL via “User Docs: FAQ”. Back restored the original URL in Browser. |
-| 42 | [cpan.org](https://cpan.org) | 🟡 Partial | The Perl module list opened. **Sweep** · The Browser URL stayed unchanged after clicking “Home”. |
-| 43 | [pypi.org](https://pypi.org) | 🟡 Partial | Search returned a verification challenge. **Sweep** · Both reached the same URL via “browse projects”. Back restored the original URL in Browser. |
-| 44 | [rubygems.org](https://rubygems.org) | 🟡 Partial | Explore opened. **Sweep** · Both reached the same URL via “Explore”. Back restored the original URL in Browser. |
-| 45 | [crates.io](https://crates.io) | 🟡 Partial | The registry homepage loaded. **Sweep** · Links 89 / 89. |
-| 46 | [pkg.go.dev](https://pkg.go.dev) | 🟡 Partial | Search Help opened. **Sweep** · Both reached the same URL via ““Unmarshal””. Back restored the original URL in Browser. |
-| 47 | [docs.python.org](https://docs.python.org) | 🟡 Partial | The Python tutorial opened. **Sweep** · Browser navigated via “index”. Back restored the original URL in Browser. |
-| 48 | [cppreference.com](https://cppreference.com) | 🟡 Partial | The C++ reference opened. **Sweep** · Both reached the same URL via “Comments”. Back restored the original URL in Browser. |
-| 49 | [cplusplus.com](https://cplusplus.com) | 🟡 Partial | Scripts reached the execution deadline. **Sweep** · The Browser URL stayed unchanged after clicking “ARTICLES”. Chromium navigated. |
-| 50 | [php.net](https://php.net) | 🟡 Partial | Documentation opened. **Sweep** · Both reached the same URL via “Documentation”. Back restored the original URL in Browser. |
-| 51 | [perl.org](https://perl.org) | 🟡 Partial | Learn Perl opened. **Sweep** · Both reached the same URL via “About”. Back restored the original URL in Browser. |
-| 52 | [lua.org](https://lua.org) | 🟡 Partial | Getting Started opened. **Sweep** · Both reached the same URL via “about”. Back restored the original URL in Browser. |
-| 53 | [haskell.org](https://haskell.org) | 🟡 Partial | Documentation opened. **Sweep** · Both reached the same URL via “Documentation”. Back restored the original URL in Browser. |
-| 54 | [erlang.org](https://erlang.org) | 🟡 Partial | Documentation opened. **Sweep** · Both reached the same URL via “Documentation”. Back restored the original URL in Browser. |
-| 55 | [elixir-lang.org](https://elixir-lang.org) | 🟡 Partial | The homepage loaded. **Sweep** · The Browser URL stayed unchanged after clicking “Docs”. Chromium navigated. |
-| 56 | [ocaml.org](https://ocaml.org) | 🟡 Partial | Why OCaml opened. **Sweep** · Both reached the same URL via “News”. Back restored the original URL in Browser. |
-| 57 | [racket-lang.org](https://racket-lang.org) | 🟡 Partial | Documentation opened. Logo overlaps the code sample. [#919](https://github.com/lucid-softworks/browser/issues/919) **Sweep** · Links 152 / 152. |
-| 58 | [fortran-lang.org](https://fortran-lang.org) | 🟡 Partial | Learn opened. The logo now renders at 48 × 48 px. **Sweep** · The Browser request timed out. Chromium returned page data. |
-| 59 | [sqlite.org](https://sqlite.org) | 🟡 Partial | Documentation opened. Navigation is cramped. [#916](https://github.com/lucid-softworks/browser/issues/916) **Sweep** · Both reached the same URL via “About”. Back restored the original URL in Browser. |
-| 60 | [postgresql.org](https://postgresql.org) | 🟡 Partial | Documentation opened. The buttons share a row and [#943](https://github.com/lucid-softworks/browser/pull/943) restores the header shading. **Sweep** · Both reached the same URL via “About”. Back restored the original URL in Browser. |
-| 61 | [mysql.com](https://mysql.com) | 🟡 Partial | Access denied with HTTP 403. [#922](https://github.com/lucid-softworks/browser/issues/922) **Sweep** · Browser showed an access or server error. |
-| 62 | [mariadb.org](https://mariadb.org) | 🟡 Partial | Scripts timed out before download navigation. [#918](https://github.com/lucid-softworks/browser/issues/918) **Sweep** · Both reached the same URL via “Documentation”. Back restored the original URL in Browser. |
-| 63 | [redis.io](https://redis.io) | 🟡 Partial | Slow first paint and long event loop delays. [#930](https://github.com/lucid-softworks/browser/issues/930) **Sweep** · The Browser URL stayed unchanged after clicking the selected link. |
-| 64 | [nginx.org](https://nginx.org) | 🟡 Partial | Documentation opened. **Sweep** · Both reached the same URL via “news”. Back restored the original URL in Browser. |
-| 65 | [haproxy.org](https://haproxy.org) | 🟡 Partial | The collapsed sidebar blocks navigation. [#926](https://github.com/lucid-softworks/browser/issues/926) **Sweep** · Both reached the same URL via “English”. Back restored the original URL in Browser. |
-| 66 | [curl.se](https://curl.se) | 🟡 Partial | The logo reserves too much vertical space. [#927](https://github.com/lucid-softworks/browser/issues/927) **Sweep** · Links 80 / 80. The Chromium interaction check failed. |
-| 67 | [openssl.org](https://openssl.org) | 🟡 Partial | FAQ opened. The mission statement overflows. [#928](https://github.com/lucid-softworks/browser/issues/928) [#929](https://github.com/lucid-softworks/browser/issues/929) **Sweep** · The document title retained leading whitespace. [#1039](https://github.com/lucid-softworks/browser/issues/1039) |
-| 68 | [openssh.com](https://openssh.com) | 🟡 Partial | Manuals opened. **Sweep** · Both reached the same URL via “Features”. Back restored the original URL in Browser. |
-| 69 | [git-scm.com](https://git-scm.com) | 🟡 Partial | Reference opened. The header logo has zero width. [#934](https://github.com/lucid-softworks/browser/issues/934) **Sweep** · Both reached the same URL via the selected link. Back restored the original URL in Browser. |
-| 70 | [mercurial-scm.org](https://mercurial-scm.org) | 🟡 Partial | Guide opened. Quick Start examples show all lines after [#938](https://github.com/lucid-softworks/browser/pull/938). **Sweep** · Browser navigated via “About”. Back restored the original URL in Browser. |
-| 71 | [vim.org](https://vim.org) | 🟡 Partial | The bare hostname failed DNS resolution. Documentation opened on [www.vim.org](https://www.vim.org/). **Sweep** · Browser reported no live page. Chromium could not resolve the hostname. |
-| 72 | [neovim.io](https://neovim.io) | 🟡 Partial | Documentation opened. **Sweep** · The root reported an 800 px scroll height despite a footer below 2,700 px. [#1040](https://github.com/lucid-softworks/browser/issues/1040) |
-| 73 | [emacs.org](https://emacs.org) | 🟡 Partial | The homepage and download page opened on retry. **Sweep** · Browser reported no live page. Chromium reported a network change. |
-| 74 | [tmux.github.io](https://tmux.github.io) | 🟡 Partial | The redirect and Getting Started link worked after [#936](https://github.com/lucid-softworks/browser/pull/936). **Sweep** · Links 112 / 112. The Chromium interaction check failed. |
-| 75 | [ffmpeg.org](https://ffmpeg.org) | 🟡 Partial | Documentation opened. The Download button height matched Chromium in [#945](https://github.com/lucid-softworks/browser/pull/945). **Sweep** · The document title retained leading whitespace. [#1039](https://github.com/lucid-softworks/browser/issues/1039) |
-| 76 | [imagemagick.org](https://imagemagick.org) | 🟡 Partial | Scripts timed out before Tools navigation. [#942](https://github.com/lucid-softworks/browser/issues/942) **Sweep** · WebDriver failed during the click or follow-up check. |
-| 77 | [blender.org](https://blender.org) | 🟡 Partial | HTTP 403 in Browser. Chromium showed a verification prompt. **Sweep** · Browser showed a verification prompt. |
-| 78 | [gimp.org](https://gimp.org) | 🟡 Partial | Docs opened. [#943](https://github.com/lucid-softworks/browser/pull/943) restored contrast. The tagline overlaps navigation. [#947](https://github.com/lucid-softworks/browser/issues/947) **Sweep** · Both reached the same URL via “News”. Back restored the original URL in Browser. |
-| 79 | [inkscape.org](https://inkscape.org) | 🟡 Partial | About opened. The banner overlaps the navigation. [#946](https://github.com/lucid-softworks/browser/issues/946) **Sweep** · The Browser URL stayed unchanged after clicking “About”. |
-| 80 | [audacityteam.org](https://audacityteam.org) | 🟡 Partial | Features opened in a local build with the stacking fix. [#944](https://github.com/lucid-softworks/browser/pull/944) **Sweep** · Both reached the same URL via “Features”. Back restored the original URL in Browser. |
-| 81 | [videolan.org](https://videolan.org) | 🟡 Partial | The Browser URL stayed unchanged after clicking “VideoLAN”. |
-| 82 | [archive.org](https://archive.org) | 🟡 Partial | The homepage stayed blank with a zero-height application root. [#1041](https://github.com/lucid-softworks/browser/issues/1041) |
-| 83 | [gutenberg.org](https://gutenberg.org) | 🟡 Partial | Both reached the same URL via “Search Options”. Back restored the original URL in Browser. |
-| 84 | [wikisource.org](https://wikisource.org) | 🟡 Partial | Links 572 / 572. The Chromium interaction check failed. |
-| 85 | [wiktionary.org](https://wiktionary.org) | 🟡 Partial | Links 200 / 200. |
-| 86 | [wikibooks.org](https://wikibooks.org) | 🟡 Partial | Links 93 / 93. |
-| 87 | [wikiquote.org](https://wikiquote.org) | 🟡 Partial | Links 98 / 98. |
-| 88 | [wikiversity.org](https://wikiversity.org) | 🟡 Partial | Links 44 / 44. |
-| 89 | [wikivoyage.org](https://wikivoyage.org) | 🟡 Partial | Links 54 / 54. |
-| 90 | [mediawiki.org](https://mediawiki.org) | 🟡 Partial | Links 193 / 194. The Chromium interaction check failed. |
-| 91 | [wikipedia.org](https://wikipedia.org) | 🟡 Partial | Earlier desktop checks covered the search portal. **Sweep** · Links 386 / 386. |
-| 92 | [en.wikipedia.org/wiki/List_of_Unicode_characters](https://en.wikipedia.org/wiki/List_of_Unicode_characters) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 93 | [html.spec.whatwg.org](https://html.spec.whatwg.org) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 94 | [html.spec.whatwg.org/multipage/](https://html.spec.whatwg.org/multipage/) | 🟡 Partial | WebDriver failed during the click or follow-up check. |
-| 95 | [csswg.org](https://csswg.org) | 🟡 Partial | Both reached the same URL via “About”. Back restored the original URL in Browser. |
-| 96 | [tc39.es/ecma262/](https://tc39.es/ecma262/) | 🟡 Partial | The script deadline stopped JavaScript on the single-page specification. [#1042](https://github.com/lucid-softworks/browser/issues/1042) |
-| 97 | [webassembly.github.io/spec/core/](https://webassembly.github.io/spec/core/) | 🟡 Partial | Both reached the same URL via “Introduction”. Back restored the original URL in Browser. |
-| 98 | [unicode.org](https://unicode.org) | 🟡 Partial | The Browser URL stayed unchanged after clicking “5 Myths of i18n”. Chromium navigated. |
-| 99 | [iana.org](https://iana.org) | 🟡 Partial | Both reached the same URL via “Learn more.”. Back restored the original URL in Browser. |
-| 100 | [en.wikipedia.org/wiki/Barack_Obama](https://en.wikipedia.org/wiki/Barack_Obama) | 🟡 Partial | **MINI-BOSS** Massive DOM, citations, infoboxes, tables, and complex CSS. **Sweep** · JavaScript stopped even on a minimal retry. [#704](https://github.com/lucid-softworks/browser/issues/704) |
+| # | Website | Status | Load (ms) | First render (ms) | Notes |
+| ---: | --- | --- | ---: | ---: | --- |
+| 1 | [example.com](https://example.com) | ✅ 100% passing | 🟢 4.7 / 17.5 | 🟢 2.1 / 28 | [df4997c5](https://github.com/lucid-softworks/browser/commit/df4997c5bd19fb62db2526e2d88353401bc7b486) · Checked all six languages including CJK, the title, document element count, Learn more to IANA and Back. |
+| 2 | [info.cern.ch](http://info.cern.ch/) | ✅ 100% passing | 🟢 1.9 / 10.4 | 🟢 1.2 / 20 | [be1d52be](https://github.com/lucid-softworks/browser/commit/be1d52be33407b00a5cc443a40e3600741826cf0) · Verified all four links and Back, including CERN’s history 404. In the line-mode simulator, checked wheel input, paged to the end and entered 1 followed by Enter. Both browsers opened What is Hypertext? |
+| 3 | [motherfuckingwebsite.com](https://motherfuckingwebsite.com) | ✅ 100% passing | 🟢 4.8 / 23.8 | 🟢 3.3 / 28 | [df4997c5](https://github.com/lucid-softworks/browser/commit/df4997c5bd19fb62db2526e2d88353401bc7b486) · Compared the headings, five list items and closing quote. Both documents measured 1,204 px at 1280 × 800. Scrolled to the end and back. |
+| 4 | [textfiles.com](http://textfiles.com/) | ✅ 100% passing | 🟢 5.1 / 23 | 🟢 3.3 / 32 | [df4997c5](https://github.com/lucid-softworks/browser/commit/df4997c5bd19fb62db2526e2d88353401bc7b486) · Opened all five HTTP homepage image links and checked Back. Followed the directory through Adventure to 221baker.txt, scrolled to the end and returned through all three pages. |
+| 5 | [craigslist.org](https://craigslist.org) | ✅ 100% passing | 🟢 116.6 / 240.5 | 🟢 6.4 / 48 | [29e9ea0e](https://github.com/lucid-softworks/browser/commit/29e9ea0e2db8046ee9fce76819d2fd35deb9748c) · London showed the logo, location, post and search icons on initial load, revisit and Back from About. Checked seven calendar columns and color emoji. Searched for “bike”, filtered by title, opened the same listing as Chromium, selected the second thumbnail and checked the map pin. Back preserved the filter. Spacing above the photo differed slightly. |
+| 6 | [news.ycombinator.com](https://news.ycombinator.com) | ✅ 100% passing | 🟢 176.6 / 176.9 | 🟢 154.4 / 184 | [fa605d09](https://github.com/lucid-softworks/browser/commit/fa605d095fcffe708a7cfcf3385279d8ffdfa2a9) · Compared front page and discussion with Chromium 146. Checked New, the first external article, Back, comment folding and reopening, and More starting at story 31. First render won five pairs. Load was effectively tied, with two wins in five. On a saved front page the layout change cut median load from 21.9 to 17.1 ms across 21 pairs with identical screenshots. |
+| 7 | [lobste.rs](https://lobste.rs) | 🟡 Partial | 🟢 36.3 / 39.9 | 🟢 10.6 / 52 | [08bf1d95](https://github.com/lucid-softworks/browser/commit/08bf1d95d0efedbb6e1ff7a8227f6bb94f5cc64f) · Verified the light theme, all 25 single-line tag lists, Linux, Recent, discussion folding and Back against Chromium 146. Untitled searched “linux” and switched from newest comments to stories by score. Chromium denied access to Search. All 25 avatars loaded after navigation. With lazy downloads off the load path, fresh load fell from 1,690 to 1,181 ms vs Chromium’s 1,229 ms (3/3 wins). Fresh first render was 949 / 1,180 ms (3/3) [#1662](https://github.com/lucid-softworks/browser/issues/1662). |
+| 8 | [slashdot.org](https://slashdot.org) | 🟡 Partial | 🟠 749.5 / 554.2 | 🟢 258.6 / 270 | [aa13c688](https://github.com/lucid-softworks/browser/commit/aa13c6881b6a735aa50c23ecd348d81b334d9ac9) · Compared the homepage and declined cookies in both browsers. Untitled opened All, went Back, viewed story comments and searched for “linux”. Cloudflare blocked Chromium on those subpages. Untitled won 2/10 repeat loads and 7/10 first renders across two runs. Fresh load was 936 / 1,047 ms and first render was 274 / 784 ms (three pairs). [Remaining load gap #1665](https://github.com/lucid-softworks/browser/issues/1665). |
+| 9 | [drudgereport.com](https://drudgereport.com) | ✅ 100% passing | 🟢 351.8 / 401.3 | 🟢 12.9 / 120 | [6f06e1c1](https://github.com/lucid-softworks/browser/commit/6f06e1c155e8b40a04c7a7d641ee58848f48b5f0) · Compared the consent dialog, headlines, photos and three equal columns with standalone Chromium 146. Declined consent, opened the earthquake and weather pages in separate tabs and searched the archives for “weather”. Untitled won all five paired revisits on both metrics. The consent prompt appears after the measured load. |
+| 10 | [berkshirehathaway.com](https://berkshirehathaway.com) | ✅ 100% passing | 🟠 68.0 / 47.1 | 🟢 3.2 / 28.0 | [bec805a6](https://github.com/lucid-softworks/browser/commit/bec805a6e5032aa23e6683f71a4b8fe23993bec9) · Verified the two-line News Releases link ([#1038](https://github.com/lucid-softworks/browser/issues/1038)), the 2025 archive, Back, Annual & Interim Reports and the first-quarter 2026 report index against standalone Chromium 146. Untitled won all five first renders and lost all five loads. Cached resource requests took under 1 ms each. |
+| 11 | [spacejam.com/1996](https://spacejam.com/1996) | ✅ 100% passing | 🟠 166.5 / 31.8 | 🟢 1.8 / 24.0 | [74d996d5](https://github.com/lucid-softworks/browser/commit/74d996d516d078f29581bfae67cc06d11362f623) · Both browsers showed 15 links without the expired notice ([#1506](https://github.com/lucid-softworks/browser/issues/1506)). Opened all ten internal sections, checked the three Jam Central frames, clicked Production Notes on the image map and returned via Back and the corner logo. Untitled won 5/5 first renders and 0/5 loads. |
+| 12 | [lingeries.com](https://lingeries.com) | 🟡 Partial |  |  | Untitled and standalone Chromium 146 failed DNS resolution for the apex and www hostnames. Google and Cloudflare DNS both reported unreachable authoritative nameservers. No page timings. |
+| 13 | [lingscars.com](https://lingscars.com) | 🟡 Partial |  |  | Verified a 100 px header, car carousel, make selector, Abarth search, model page, offer details and Back in Untitled. Windowed Chromium 146 opened the homepage but encountered Cloudflare verification during search and repeat visits. No validated timing pairs. |
+| 14 | [arngren.net](https://arngren.net) | ✅ 100% passing | 🟢 85.9 / 97.9 | 🟢 41.1 / 104.0 | [94eb3417](https://github.com/lucid-softworks/browser/commit/94eb3417342d88d771396ba0222dbb2f558e0ca2) · Both loaded 416 of 417 images, missing only the visitor counter. Verified the 3,495 px catalog, bottom-right background, Akvarium and a tricycle link after scrolling right. Back restored (950, 600) ([#1509](https://github.com/lucid-softworks/browser/issues/1509)). Both search forms reached the same 404. Untitled won 5/5 repeat loads and 5/5 first renders against Chromium 146. |
+| 15 | [yvettesbridalformal.p1r8.net](https://yvettesbridalformal.p1r8.net) | ✅ 100% passing | 🟠 116.1 / 96.2 | 🟢 28.3 / 56.0 | [41e49ee2](https://github.com/lucid-softworks/browser/commit/41e49ee2b9a45a8bc2898e90241fb21491f2771a) · Verified the 1,666 × 11,703 px archive, table labels, floral background at 10,500 px, bridal page, tuxedo rentals, Pink Links and Back. Both browsers loaded 51 of 53 images. The other two returned 404. Untitled won 5/5 first renders and 1/5 repeat loads against Chromium 146. |
+| 16 | [suzannecollinsbooks.com](https://suzannecollinsbooks.com) | ✅ 100% passing | 🟠 254.1 / 41.9 | 🟢 20.2 / 48.0 | [00315a72](https://github.com/lucid-softworks/browser/commit/00315a72e7acab65d6a7041a99180b6ecb640a93) · Verified all ten homepage images, the final cover, About, Books and Interviews, Audio Books, HG Illustrated, Educational Resources and Back. The resources heading fits on one line here and wraps in Chromium. Untitled won 5/5 repeat first renders and 0/5 loads against Chromium 146. Chromium led both metrics in three fresh-cache pairs. |
+| 17 | [pennyjuice.com](https://pennyjuice.com) | 🟡 Partial |  |  | Both browsers reached a parked domain at `/lander` with related searches. The www host also serves the parking redirect. No original storefront to verify or time. |
+| 18 | [pacificnorthwesttreeoctopus.com](https://pacificnorthwesttreeoctopus.com) | 🟡 Partial | 🟠 28.1 / 20.8 | 🟢 19.4 / 32.0 | [230722d5](https://github.com/lucid-softworks/browser/commit/230722d5a92922515ef973995f35195f5a8333b4) · Listed domain failed DNS in both browsers. **Timings and checks use [zapatopi.net/treeoctopus](https://zapatopi.net/treeoctopus/)**. Verified the heading font, all six menu destinations, Back and the FAQ video preview. Playback untested. Untitled won 5/5 repeat first renders and 0/5 loads against Chromium 146. Chromium led both metrics in three fresh-cache pairs. |
+| 19 | [zombo.com](https://zombo.com) | 🟡 Partial | 🟠 88.1 / 85.6 | 🟢 80.0 / 104.0 | [cda13303](https://github.com/lucid-softworks/browser/commit/cda13303dfbc750b15b34aa81e311cab11750119) · Verified the live message delay and 15-second progress tick. A local copy with a silent MP3 and faster progress verified playback controls, looping, the 100% Join link, new tab and return via the logo. Original audio and full live countdown unverified. Timed live with audio requests blocked in Chromium and no playback in Untitled. Untitled won 5/5 first renders and 2/5 loads against Chromium 146. |
+| 20 | [homestarrunner.com](https://homestarrunner.com) | 🟡 Partial | 🟠 550.2 / 357.6 | 🟢 362.8 / 380.0 | [e7d5d6e5](https://github.com/lucid-softworks/browser/commit/e7d5d6e5a1d41feae8699c973e902ed64f14957f) · Verified the entry ribbon, carousel, Main, Toons, Games and Back navigation. Toons layout differs and [Ruffle cannot create the Games renderer](https://github.com/lucid-softworks/browser/issues/1518). Untitled won 4/5 first renders and [0/5 loads](https://github.com/lucid-softworks/browser/issues/1519) against Chromium 146. |
+| 21 | [neocities.org](https://neocities.org) | 🟡 Partial | 🟠 211.8 / 45.2 | 🟢 39.5 / 72.0 | [9a28a913](https://github.com/lucid-softworks/browser/commit/9a28a913a2c9ffd031800ee029521de6c4f9353d) · Verified light and dark themes, the signup button at 1280 and 600 px, Browse, gardening tag and text searches, Back, Learn and Sign In. CAPTCHA and registration unverified. Untitled won 5/5 repeat renders and [0/5 loads](https://github.com/lucid-softworks/browser/issues/1521) against Chromium 146. |
+| 22 | [geocities.ws](https://geocities.ws) | 🟡 Partial |  |  | [698c95bd](https://github.com/lucid-softworks/browser/commit/698c95bd20e62564444a179b64d8165c472d6462) · Verified the live announcement, wheel scrolling, both footer links to the help center and Back in Untitled. Cloudflare blocked standalone Chromium 146 on both hostnames. Compared the footer on a saved page without third-party scripts. No live timing pairs. |
+| 23 | [angelfire.com](https://angelfire.com) | 🟡 Partial |  |  | Untitled and standalone Chromium 146 could not reach the site. Public DNS returned no A or AAAA record for the apex and NXDOMAIN for www. No timing pairs. |
+| 24 | [tripod.com](https://tripod.com) | 🟡 Partial |  |  | Untitled and standalone Chromium 146 could not reach the site. Public DNS returned no A or AAAA record for the apex and NXDOMAIN for www. No timing pairs. |
+| 25 | [w3.org](https://w3.org) | 🟡 Partial |  |  | [1f664284](https://github.com/lucid-softworks/browser/commit/1f664284e0271b90c9925b6345d0cca5cfaccdf2) · Verified Japanese and Simplified Chinese pages, About, Back and search submission in Untitled. Compared the About menu at 1280 and 600 px on a saved homepage. [Menu styling differs](https://github.com/lucid-softworks/browser/issues/1524). Cloudflare challenged standalone Chromium 146 on all five live runs. DuckDuckGo challenged the search. No valid timing pairs. |
+| 26 | [ietf.org](https://ietf.org) | ✅ 100% passing | 🟠 149.5 / 46.0 | 🟢 58.5 / 72.0 | [605c0184](https://github.com/lucid-softworks/browser/commit/605c01840caba606f1dd32e75bc2c453ec48be85) · Verified the header, About → Introduction, IETF 128, News & blog, Back, HTTP search results and the 600 px menu. Untitled won 5/5 repeat first renders and [0/5 loads](https://github.com/lucid-softworks/browser/issues/1526) against Chromium 146. |
+| 27 | [rfc-editor.org](https://rfc-editor.org) | 🟡 Partial | 🟠 236.1 / 64.1 | 🟢 72.5 / 80.0 | [8d6f3bd2](https://github.com/lucid-softworks/browser/commit/8d6f3bd27cb4a8d84a77170fe468060ba7e06eaf) · Verified About → RSWG, What Is an RFC?, Back, search, RFC 1149 and Plain Text. [RFC 9110 intermittently times out](https://github.com/lucid-softworks/browser/issues/1529). Abstract reached the right section on retry. Untitled won 3/5 repeat first renders and [0/5 loads](https://github.com/lucid-softworks/browser/issues/1528) against Chromium 146. |
+| 28 | [gnu.org](https://gnu.org) | 🟡 Partial |  |  | Retest blocked. Untitled could not connect and standalone Chromium 146 reported a network change. HTTP and HTTPS probes to both gnu.org and www.gnu.org received no response. No valid timings. Earlier sweep reached Software. |
+| 29 | [kernel.org](https://kernel.org) | 🟡 Partial | 🟢 13.1 / 16.9 | 🟢 6.4 / 28.0 | [c1e41813](https://github.com/lucid-softworks/browser/commit/c1e4181303e7e3d03a856793fd6ebb3e1981ef64) · Verified striped release rows, FAQ, Releases, Back, the 600 px menu and horizontal wheel scrolling to the changelog column. [Nested scrollbar missing](https://github.com/lucid-softworks/browser/issues/1531). Untitled won 4/5 repeat loads and 5/5 repeat first renders against Chromium 146. |
+| 30 | [apache.org](https://apache.org) | 🟡 Partial | 🟠 192.9 / 56.0 | 🟢 27.7 / 44.0 | [3a9ae700](https://github.com/lucid-softworks/browser/commit/3a9ae700d76bc05a53e6decdd08443716e96c5ed) · Verified the homepage artwork, Projects menu, See Projects, Sponsor, Back, the 600 px menu and search for hadoop → Board history. [Result thumbnails collapse](https://github.com/lucid-softworks/browser/issues/1533). Untitled won 5/5 repeat first renders and [0/5 loads](https://github.com/lucid-softworks/browser/issues/1534) against Chromium 146. |
+| 31 | [debian.org](https://debian.org) | ✅ 100% passing | 🟠 83.8 / 26.9 | 🟢 34.2 / 60.0 | [35b7e82b](https://github.com/lucid-softworks/browser/commit/35b7e82b1ebe9213976e122ffaa3cd87eee568cb) · Verified banner, icons, carousel, People, Why Debian, Other downloads, installer link target, Back, bookworm search and 600 px layout. Untitled won 5/5 repeat first renders and [0/5 loads](https://github.com/lucid-softworks/browser/issues/1536) against Chromium 146. |
+| 32 | [archlinux.org](https://archlinux.org) | 🟡 Partial | 🟢 20.2 / 20.7 | 🟢 8.2 / 28.0 | [84018498](https://github.com/lucid-softworks/browser/commit/840184985f5ef7afd6c3a79aea25586240699d54) · Verified About, News, Download, Back, pacman suggestions, Enter, repository sorting, package details and 600 px layout. [Multiple-select filters render as single rows](https://github.com/lucid-softworks/browser/issues/1538). Untitled won 3/5 repeat loads and 5/5 repeat first renders against Chromium 146. |
+| 33 | [gentoo.org](https://gentoo.org) | ✅ 100% passing | 🟠 68.0 / 25.5 | 🟢 15.5 / 40.0 | [fc5bc0da](https://github.com/lucid-softworks/browser/commit/fc5bc0dafc2ea522dc3e2b22b35dd03b8c5e930f) · Verified About, Get started, FOSDEM, Downloads, all five amd64 tabs and fragment scrolling, Back, site dropdown and 600 px menu. Untitled won 5/5 repeat first renders and [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1540) against Chromium 146. |
+| 34 | [freebsd.org](https://freebsd.org) | 🟡 Partial | 🟠 69.6 / 34.9 | 🟢 11.6 / 44.0 | [aafb5b9f](https://github.com/lucid-softworks/browser/commit/aafb5b9f2f81618c35c92770ff9f1422f224f526) · Verified About, 15.2 announcement and notes, download anchor and columns, Back, 600 px menu, theme switching and persistence. Both submitted the scoped handbook search but DuckDuckGo challenged both. Untitled won 5/5 repeat first renders and [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1542) against Chromium 146. |
+| 35 | [openbsd.org](https://openbsd.org) | ✅ 100% passing | 🟠 287.3 / 244.4 | 🟢 238.8 / 264.0 | [6ce94b0e](https://github.com/lucid-softworks/browser/commit/6ce94b0e8d75db701c380e3cf2b3cc687c675f87) · Verified Project Goals, FAQ, Download fragment, 8.0 release, Hardware Platforms, Back, dark mode and 600 px layout. Untitled won 4/5 repeat first renders and [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1544) against Chromium 146. |
+| 36 | [netbsd.org](https://netbsd.org) | ✅ 100% passing | 🟢 9.7 / 18.6 | 🟢 6.8 / 28.0 | [ed87dadd](https://github.com/lucid-softworks/browser/commit/ed87dadd857d3aaca8a472e524e0b07ce21af65d) · Verified About, Recent Changes, Documentation, The NetBSD Guide, 11.1 release notes, amd64, Back, dark mode, desktop menu and independent sidebar scrolling at 600 px. Untitled won 5/5 repeat loads and 5/5 repeat first renders against Chromium 146. |
+| 37 | [slackware.com](https://slackware.com) | 🟡 Partial | 🟠 198.4 / 20.8 | 🟠 193.0 / 32.0 | [ed0d5c72](https://github.com/lucid-softworks/browser/commit/ed0d5c72ac62b76aff682e485a15710897563464) · Both browsers failed on HTTPS. Timed [HTTP](http://slackware.com/) only. Verified General Information, the release announcement, About, Security Advisories, Back and header layout at 1280 and 600 px. Chromium 146 won all five repeat pairs on both metrics. [Repeat latency](https://github.com/lucid-softworks/browser/issues/1547) and [spacing and logo frame](https://github.com/lucid-softworks/browser/issues/1548) remain open. |
+| 38 | [linuxfromscratch.org](https://linuxfromscratch.org) | 🟡 Partial | 🟢 6.3 / 154.7 | 🟢 4.1 / 168.0 | [044389d2](https://github.com/lucid-softworks/browser/commit/044389d213e632345e8075d30c69bb8a3b3a8389) · Verified News, Back, the LFS project, Read Online, stable systemd book, Foreword and navigation at 600 px. Both browsers reached Google’s challenge after submitting a site search. Untitled won all five repeat pairs on both metrics against Chromium 146. |
+| 39 | [distrowatch.com](https://distrowatch.com) | 🟡 Partial |  |  | [e7b8cfb7](https://github.com/lucid-softworks/browser/commit/e7b8cfb7d8e6d6f30972da0d3a6c915f1bb465b5) · Verified all six menus, light and dark themes, Packages, Search and Back in Untitled. Five repeat loads succeeded. Chromium 146 returned HTTP 403 in both warm and fresh profiles, so no paired timings are available. The isolated menu opened in both browsers. |
+| 40 | [sourceforge.net](https://sourceforge.net) | 🟡 Partial |  |  | [70c4840e](https://github.com/lucid-softworks/browser/commit/70c4840efc602248ab2014f108f7aa2c8d7817aa) · Declined optional cookies and opened For Vendors at 1280 and 600 px. Desktop Back restored the homepage. Verified the wide SVG banner against a local Chromium fixture. Cloudflare blocked Chromium 146 and later Untitled requests returned HTTP 429, preventing paired timings. |
+| 41 | [savannah.gnu.org](https://savannah.gnu.org) | 🟡 Partial |  |  | [bb8eb862](https://github.com/lucid-softworks/browser/commit/bb8eb862449706d5e4031164cdc24800571a9cdc) · The earlier sweep reached the FAQ and restored Home with Back. This run received unstyled Savannah HTML in Untitled and unrelated content in Chromium 146. Hosting requirements and FAQ requests failed. Verified the stalled resource retry fix locally. No valid timing pairs. |
+| 42 | [cpan.org](https://cpan.org) | 🟡 Partial | 🟠 127.7 / 36.0 | 🟢 18.2 / 32.0 | [dcac4eac](https://github.com/lucid-softworks/browser/commit/dcac4eac4062158dfbc738fbdf43d1f8580dde07) · Verified Home, Modules, Ports, Perl Source, FAQ, Mirrors, installation instructions, Back and 600 px layout. Untitled opened JSON search results and documentation. MetaCPAN challenged Chromium 146. Untitled won 4/5 repeat first renders and [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1554). |
+| 43 | [pypi.org](https://pypi.org) | 🟡 Partial | 🟠 157.7 / 45.0 | 🟢 25.1 / 48.0 | [0401bcdb](https://github.com/lucid-softworks/browser/commit/0401bcdb865bc1872778fe22f9a211714f02ba88) · Verified language and 600 px menus, Browse projects, Back, requests search, package details, history and files in Untitled. Chromium 146 challenged browsing and search. [Layout differences](https://github.com/lucid-softworks/browser/issues/1557) remain. Untitled won 5/5 repeat first renders and [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1556). |
+| 44 | [rubygems.org](https://rubygems.org) | ✅ 100% passing | 🟠 123.7 / 28.3 | 🟢 24.6 / 32.0 | [0a44556d](https://github.com/lucid-softworks/browser/commit/0a44556d0335a70c73b09f642d972b3c28d87663) · Verified Explore, Back, Rails autocomplete, search submission, gem details, versions, installation instructions, Stats, dark mode and the 600 px menu. [Cosmetic differences](https://github.com/lucid-softworks/browser/issues/1560) remain. Untitled won 5/5 repeat first renders and [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1559) against Chromium 146. |
+| 45 | [crates.io](https://crates.io) | 🟡 Partial | 🟠 703.6 / 104.5 | 🟠 836.5 / 160.0 | [9f0ed6fa](https://github.com/lucid-softworks/browser/commit/9f0ed6fa18eabfe437ff0884308aceb92d6ca9f5) · Verified news, the 600 px menu, dark mode, outside dismissal, Serde search, README, versions, dependencies and Back. [Snow overlaps news and metadata wraps early](https://github.com/lucid-softworks/browser/issues/1562). Untitled won [0/5 repeat loads and first renders](https://github.com/lucid-softworks/browser/issues/1563) against Chromium 146. |
+| 46 | [pkg.go.dev](https://pkg.go.dev) | ✅ 100% passing | 🟢 30.5 / 61.0 | 🟢 9.8 / 40.0 | [02cf8964](https://github.com/lucid-softworks/browser/commit/02cf8964230ee8373b5f20d696e7435be014d57a) · Verified the cookie notice, mobile menu, carousel, Search Help, Unmarshal example, Back, typed search and the highlighted encoding/json function 70 px below the viewport top. [Minor differences](https://github.com/lucid-softworks/browser/issues/1565) remain. Untitled won 5/5 repeat loads and first renders against Chromium 146. |
+| 47 | [docs.python.org](https://docs.python.org) | ✅ 100% passing | 🟢 63.9 / 72.1 | 🟢 19.8 / 80.0 | [4dc56eb6](https://github.com/lucid-softworks/browser/commit/4dc56eb6098552c29bdfdeae9a0db0997f944883) · Verified Tutorial, introduction, Back, index through Z, asyncio search and module, 600 px menu, and theme, Python 3.14 and French switches via DOM events. [Header and form styling differences](https://github.com/lucid-softworks/browser/issues/1567) remain. Untitled won 4/5 repeat loads and 5/5 first renders against Chromium 146. |
+| 48 | [cppreference.com](https://cppreference.com) | ✅ 100% passing | 🟠 93.9 / 77.5 | 🟢 59.7 / 72.0 | [87b7f0d7](https://github.com/lucid-softworks/browser/commit/87b7f0d7945e731bb161635b0746e7f5a182168f) · Verified the account link hit target at 1280 and 600 px, Comments, Back, std::vector, C++20 selection via DOM events, push_back and std::sort search through to the article. [Search icon and code spacing differences](https://github.com/lucid-softworks/browser/issues/1569) remain. Untitled won 0/5 repeat loads and 2/5 first renders against Chromium 146. Concurrent font requests cut median first render from 171.3 ms. |
+| 49 | [cplusplus.com](https://cplusplus.com) | ✅ 100% passing | 🟢 258.8 / 335.0 | 🟢 16.1 / 156.0 | [5eb18693](https://github.com/lucid-softworks/browser/commit/5eb1869347b1d01b1a3a1c2cb8d2cdfc11fb829a) · Verified Articles, opening the first article and Back, vector search through to the reference, Tutorials, C++ Language and Forum. [Column widths and input styling](https://github.com/lucid-softworks/browser/issues/1571) differ. Untitled won 5/5 repeat loads and 5/5 first renders against Chromium 146. The first frame precedes search widget initialization. |
+| 50 | [php.net](https://php.net) | ✅ 100% passing | 🟠 107.3 / 80.4 | 🟢 18.6 / 48.0 | [6c4173e2](https://github.com/lucid-softworks/browser/commit/6c4173e20dd690a04e52c5e903c404ff980b8113) · Verified Documentation, English manual, Back, strlen suggestions, Enter, first result, French via DOM events, and opening and closing the 600 px menu. [Styling and search URL differences](https://github.com/lucid-softworks/browser/issues/1574) remain. Untitled won [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1573) and 5/5 first renders against Chromium 146. |
+| 51 | [perl.org](https://perl.org) | ✅ 100% passing | 🟠 108.7 / 55.5 | 🟢 20.7 / 48.0 | [c94481ee](https://github.com/lucid-softworks/browser/commit/c94481ee763e00775d7c2b4da4ee8688249065b4) · Verified About, Back, Learn, Docs, CPAN, Community, Download, the Windows section link and opening and closing the 600 px menu. Untitled won [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1576) and 5/5 first renders against Chromium 146. |
+| 52 | [lua.org](https://lua.org) | ✅ 100% passing | 🟢 10.5 / 11.3 | 🟢 9.7 / 32.0 | [24056724](https://github.com/lucid-softworks/browser/commit/24056724d3ee0b54ddabfb4b606fee4b9b7dd8ba) · Verified animated logo playback, About, Back, Getting Started, Download, Documentation, Community, Site Map, Português and the Lua 5.5 manual index by click and direct navigation. [Heading alignment](https://github.com/lucid-softworks/browser/issues/1578) differs. Untitled won 4/5 repeat loads and 5/5 first renders against Chromium 146. |
+| 53 | [haskell.org](https://haskell.org) | ✅ 100% passing | 🟠 232.1 / 55.5 | 🟢 26.1 / 56.0 | [cf6c2c2e](https://github.com/lucid-softworks/browser/commit/cf6c2c2e9fac54c84863f3dc7af1ad2911d1d6a9) · Verified four testimonials, carousel paging, code expansion and collapse, the 600 px menu, Documentation, Get Started, Downloads, Community, Security, Donate and Back. Untitled won [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1580) and 5/5 first renders against Chromium 146. |
+| 54 | [erlang.org](https://erlang.org) | 🟡 Partial | 🟠 158.2 / 77.5 | 🟢 46.1 / 80.0 | [36762130](https://github.com/lucid-softworks/browser/commit/36762130f20fd59ab73edcb58ecbc8140ffa9fab) · Verified all eight navigation links, Back, both introductory guides, carousel controls, theme switching, footer and 600 px menu. Both submitted the scoped gen_server search but DuckDuckGo challenged both. Untitled won [1/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1582) and 4/5 first renders against Chromium 146. |
+| 55 | [elixir-lang.org](https://elixir-lang.org) | 🟡 Partial | 🟠 267.1 / 112.4 | 🟢 61.5 / 101.8 | [cccc1550](https://github.com/lucid-softworks/browser/commit/cccc1550879b118c6372c66066c9f566b2d5e96c) · Verified Docs, Back, Install, Learning, Case studies, Blog, 600 px menu and example switching. [Run fails to start Elixir](https://github.com/lucid-softworks/browser/issues/1584). Untitled won [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1585) and 5/5 first renders against Chromium 146. |
+| 56 | [ocaml.org](https://ocaml.org) | 🟡 Partial | 🟠 317.8 / 68.1 | 🟢 29.8 / 64.0 | [053395bf](https://github.com/lucid-softworks/browser/commit/053395bf45a55e820641e3ae4d349b3f96c6a993) · Verified News, Back, Learn, Tools, Packages, Community, Install, Get Started, About, release notes, the 600 px menu, Dune autocomplete, results and package page. Playground returned fib(20) = 10946 in both. [Theme confirmation](https://github.com/lucid-softworks/browser/issues/1587) is unavailable. Untitled won [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1588) and 5/5 first renders against Chromium 146. |
+| 57 | [racket-lang.org](https://racket-lang.org) | ✅ 100% passing | 🟠 211.7 / 124.2 | 🟢 135.3 / 136.0 | [4d10668b](https://github.com/lucid-softworks/browser/commit/4d10668b76661a256368f8642a4b4592bc0fa2b5) · Verified header borders and fills at 1280 and 600 px, logo and code separation, all 20 tabs, Books deep link, Donate, Docs, Packages, Download and Back. Untitled won [1/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1590) and 3/5 first renders against Chromium 146. |
+| 58 | [fortran-lang.org](https://fortran-lang.org) | 🟡 Partial | 🟠 348.1 / 80.1 | 🟢 55.2 / 60.0 | [4ed39c02](https://github.com/lucid-softworks/browser/commit/4ed39c02f166844b7ea92d2264cdbc2078ea422d) · Verified More → Roadmap, Back, dark and light themes, the 600 px menu, Learn and search results for “array”. [Header alignment, icons and Learn cards](https://github.com/lucid-softworks/browser/issues/1594) differ. Reusing parsed CSS cut median first render from 63.5 to 50.0 ms in seven paired runs. Untitled won [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1593) and 4/5 first renders against Chromium 146. |
+| 59 | [sqlite.org](https://sqlite.org) | ✅ 100% passing | 🟢 8.7 / 14.8 | 🟢 4.0 / 28.0 | [4d10668b](https://github.com/lucid-softworks/browser/commit/4d10668b76661a256368f8642a4b4592bc0fa2b5) · Verified tagline and navigation spacing, About, Documentation, Download, License, Support, Purchase, Prior Releases, Back, the 480 px menu and 83 documentation results for “window”. Untitled won 5/5 repeat loads and 5/5 first renders against Chromium 146. |
+| 60 | [postgresql.org](https://postgresql.org) | ✅ 100% passing | 🟠 167.7 / 83.4 | 🟢 43.7 / 52.0 | [d60951b6](https://github.com/lucid-softworks/browser/commit/d60951b6f355c6e3a688a29e9885dd91c884c13f) · Verified both hero buttons, eight header destinations through signed-out login, Back, theme switching, the 600 px menu, “vacuum” search, pagination and Routine Vacuuming. Untitled won [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1597) and 5/5 first renders against Chromium 146. |
+| 61 | [mysql.com](https://mysql.com) | 🟡 Partial |  |  | [a48a989d](https://github.com/lucid-softworks/browser/commit/a48a989d93f3b34773ef2f7b1c702a872313daec) · Both the bare and www URLs returned [HTTP 403](https://github.com/lucid-softworks/browser/issues/922) in Untitled. Chromium 146 received the homepage and consent dialog. No comparable timings. |
+| 62 | [mariadb.org](https://mariadb.org) | ✅ 100% passing | 🟠 444.5 / 146.3 | 🟢 87.1 / 140.0 | [72a3b249](https://github.com/lucid-softworks/browser/commit/72a3b2496a4aac5cd0277da4cb1d0eadd7647547) · Verified consent rejection, theme switching, “replication” search, 600 px tabs, Documentation, Get Involved, Back and Download. Both debug and release populated the package selector. Verified Linux to Windows selection through the desktop engine API. Untitled won [0/5 repeat loads](https://github.com/lucid-softworks/browser/issues/1599) and 5/5 first renders against Chromium 146. |
+| 63 | [redis.io](https://redis.io) | 🟡 Partial | 🟠 493.6 / 154.5 | 🟢 137.8 / 156.0 | [ec54d47a](https://github.com/lucid-softworks/browser/commit/ec54d47a3b4aaa0a6006e84b98eac037ea57e461) · Four 30-tick release runs completed without the prior 20 s timeout. Feature tabs and the 600 px menu responded. Deploy did not visibly expand, desktop labels wrap and some ticks still exceed 1 s. [#930](https://github.com/lucid-softworks/browser/issues/930) · Untitled won 1/5 repeat loads and 4/5 first renders against Chromium 146. |
+| 64 | [nginx.org](https://nginx.org) | ✅ 100% passing | 🟢 7.9 / 12.4 | 🟢 6.0 / 24.0 | [1e99307d](https://github.com/lucid-softworks/browser/commit/1e99307da73f9ae684337d14a9f62ab5d1cfd3e8) · Verified News, Documentation, Beginner’s Guide, Russian, Back and opening and closing the 600 px menu. Download now receives clicks above article text. Untitled won 5/5 repeat loads and 5/5 first renders against Chromium 146. |
+| 65 | [haproxy.org](https://haproxy.org) | ✅ 100% passing | 🟢 88.4 / 113.5 | 🟢 29.2 / 56.0 | [ba82effc](https://github.com/lucid-softworks/browser/commit/ba82effc9184b47f1dfbf60ae2f999a57f97c2dd) · Both desktop sidebars measured 194 px. Verified Recent News, Back, Performance, Download sources / doc and showing and hiding unmaintained releases. The version table centers within its column and wraps more at 600 px. Untitled won 5/5 repeat loads and 5/5 first renders against Chromium 146. |
+| 66 | [curl.se](https://curl.se) | ✅ 100% passing | 🟠 26.1 / 24.0 | 🟢 14.1 / 36.0 | [d1f7a0ab](https://github.com/lucid-softworks/browser/commit/d1f7a0ab6924cddff93d6da62048b208ea377162) · Verified 900 × 278 px logo, Download overview, Back and switching from Download to Documentation then opening FAQ at 600 px. Across two five-pair runs Untitled won 4/10 repeat loads and 10/10 first renders against Chromium 146. |
+| 67 | [openssl.org](https://openssl.org) | ✅ 100% passing | 🟠 560.6 / 255.6 | 🟢 261.6 / 284.0 | [8a408d33](https://github.com/lucid-softworks/browser/commit/8a408d332cad2143d0ad9853f3b212f2d7d37015) · Verified title whitespace, four 36 px mission lines at 1280 px, card shadows at 1280 and 600 px, FAQ, About and Back. Untitled won 0/5 repeat loads and 3/5 first renders against Chromium 146. Fonts and images required repeated network requests. |
+| 68 | [openssh.com](https://openssh.com) | ✅ 100% passing | 🟢 230.9 / 242.8 | 🟢 229.7 / 268.0 | [5d964b1e](https://github.com/lucid-softworks/browser/commit/5d964b1e074e1edfc972df882eb18a5134f00160) · Verified redirect to www.openssh.org, Features, Manuals, ssh(1) and Back. The synopsis spans 963 px in both browsers. Untitled won 4/5 repeat loads and 5/5 first renders against Chromium 146. |
+| 69 | [git-scm.com](https://git-scm.com) | 🟡 Partial | 🟠 86.8 / 38.9 | 🟢 7.7 / 48.0 | [bbf365d0](https://github.com/lucid-softworks/browser/commit/bbf365d06d94ffcc4a2b6bb5108ee6f4dc0a2bdb) · Verified the 110 × 46 logo, navigation grid, 600 px illustration, theme switch, Reference, Learn, About, Tools, Community and Back. [0012a253](https://github.com/lucid-softworks/browser/commit/0012a253dfb4f7051cb83977f894115b4fbe5a8a) · Search for `commit` returned 285 results, opened git-commit and went Back ([#1607](https://github.com/lucid-softworks/browser/issues/1607)). Untitled won 5/5 repeat first renders and 0/5 repeat loads. The dark banner remains light ([#1617](https://github.com/lucid-softworks/browser/issues/1617)). |
+| 70 | [mercurial-scm.org](https://mercurial-scm.org) | ✅ 100% passing | 🟠 121.3 / 31.5 | 🟢 13.3 / 36.0 | [8d1e87ce](https://github.com/lucid-softworks/browser/commit/8d1e87ce0c8b9bcb1d18c8bdf9f2ec70d43d848d) · Verified both Quick Start examples, Release Notes expansion and collapse, the 600 px menu, theme switching, banner dismissal, About, Installation, Guide and Back. Both browsers found 82 matches for `clone`. Opened the first result. Untitled won 5/5 repeat first renders and 0/5 loads. Concurrent deferred downloads reduced fresh median load from 5,783.4 to 2,992.5 ms versus Chromium’s 1,529.0 ms. |
+| 71 | [vim.org](https://vim.org) | 🟡 Partial | 🟢 101.1 / 427.3 | 🟢 13.3 / 64.0 | [cbb1eb89](https://github.com/lucid-softworks/browser/commit/cbb1eb899c0c6ae8799c10d4c360521c89552f24) · Both browsers failed DNS resolution for the bare host. Timings use [www.vim.org](https://www.vim.org/) only. Untitled won all five repeat loads and first renders. Third-party ads and consent varied. Verified Documentation, Download, Back and 23 script matches for `fugitive`. The download instructions stay in the main column. |
+| 72 | [neovim.io](https://neovim.io) | ✅ 100% passing | 🟠 502.7 / 236.3 | 🟢 29.6 / 56.0 | [f4b4e235](https://github.com/lucid-softworks/browser/commit/f4b4e235422abf880173a1e89cacc9aaa3b52893) · Verified Documentation, Install, Back, the 600 px menu and Lua search through to the reference manual. Root and body both report 2,727 px and the footer scrolls into view ([#1040](https://github.com/lucid-softworks/browser/issues/1040)). The donation field fits its 335 px track. Untitled won 5/5 first renders and 0/5 repeat loads against Chromium 146. The embedded player refetched its scripts. |
+| 73 | [emacs.org](https://emacs.org) | 🟡 Partial |  |  | The homepage and download page previously opened on retry. On retest Untitled showed a connection error and Chromium reported ERR_NETWORK_CHANGED. Direct requests to emacs.org and www.gnu.org/software/emacs/ timed out. No valid timing pairs. |
+| 74 | [tmux.github.io](https://tmux.github.io) | ✅ 100% passing | 🟠 707.7 / 100.0 | 🟢 24.3 / 76.0 | [4955ed4b](https://github.com/lucid-softworks/browser/commit/4955ed4b2e64b46bc1891eae596d39ef14843457) · Verified the redirect, Getting Started, Back, page filtering and footer scrolling. Timed the [destination wiki](https://github.com/tmux/tmux/wiki) directly in both browsers. Untitled won 5/5 first renders and 0/5 repeat loads. Document height was 1,075 px vs 1,072 px in Chromium 146. |
+| 75 | [ffmpeg.org](https://ffmpeg.org) | ✅ 100% passing | 🟠 105.0 / 54.0 | 🟢 18.5 / 64.0 | [3d71d184](https://github.com/lucid-softworks/browser/commit/3d71d184e5a066b1d1f745f759ecb53e56f04cf6) · Verified the title ([#1039](https://github.com/lucid-softworks/browser/issues/1039)), Download, all three platform tabs, Documentation, Back, the 600 px menu and both AVIF news photos. Untitled won 5/5 repeat first renders and 0/5 repeat loads. |
+| 76 | [imagemagick.org](https://imagemagick.org) | ✅ 100% passing | 🟠 541.5 / 254.7 | 🟢 55.4 / 108.0 | [30998e9c](https://github.com/lucid-softworks/browser/commit/30998e9cf8fa68f6957b4bfdd265ca1cd048db97) · Verified Tools ([#942](https://github.com/lucid-softworks/browser/issues/942)), Back, both themes, the 600 px menu, sticky sidebar, two matches for “blur” and Back to Top. Untitled won 5/5 repeat first renders and 0/5 repeat loads. Chromium added the search fragment `#gsc.tab=0` before sampling. The document URL and title matched. |
+| 77 | [blender.org](https://blender.org) | 🟡 Partial |  |  | Retested at [8b4d561f](https://github.com/lucid-softworks/browser/commit/8b4d561f31887148de46022997006a3483886e35). Untitled received HTTP 403 with an empty verification panel. Chromium 146 showed a human verification checkbox. Neither reached the homepage, so timings are excluded. |
+| 78 | [gimp.org](https://gimp.org) | ✅ 100% passing | 🟠 119.1 / 31.0 | 🟢 31.8 / 68.0 | [7e25ea09](https://github.com/lucid-softworks/browser/commit/7e25ea0990fcfd7968081fbffd1c2bfef2c30244) · Verified the tagline clears navigation ([#947](https://github.com/lucid-softworks/browser/issues/947)), side-by-side buttons at 1280 and 600 px, Downloads, Release Notes, News, Docs, Back and the narrow menu. Untitled won 5/5 repeat first renders and 0/5 repeat loads. |
+| 79 | [inkscape.org](https://inkscape.org) | ✅ 100% passing | 🟠 125.3 / 29.7 | 🟢 11.5 / 56.0 | [fe25b86f](https://github.com/lucid-softworks/browser/commit/fe25b86fd26628c989380a1d601cba145cd2acb5) · Verified banner clearance and card layout ([#946](https://github.com/lucid-softworks/browser/issues/946)), About dropdown and page, Back, Download, Features, Gallery, Learn, 600 px layout and 390 px menu. Untitled won 5/5 repeat first renders and 0/5 repeat loads. |
+| 80 | [audacityteam.org](https://audacityteam.org) | ✅ 100% passing | 🟠 184.1 / 78.6 | 🟢 48.0 / 68.0 | [aa1de790](https://github.com/lucid-softworks/browser/commit/aa1de7908be6320a840795b737e97febab0751fb) · Verified cookie rejection, release thumbnail, Features, Cut Audio, Back, Downloads and Features through the 600 px menu. Untitled won 5/5 repeat first renders and 0/5 repeat loads. Parallel imports reduced median fresh load from 3499.8 to 1955.7 ms across three pairs per build. |
+| 81 | [videolan.org](https://videolan.org) | ✅ 100% passing | 🟠 178.0 / 51.0 | 🟢 8.6 / 48.0 | [d36b9e0e](https://github.com/lucid-softworks/browser/commit/d36b9e0e42e80103ee25dc9e956612297b4237b0) · VideoLAN toggles a menu on the homepage. Verified Team & Organization, Back, carousel advance, sponsor sizing, all eight platform menu targets, Download VLC landing at the visible Downloads heading and 600 px navigation. Untitled won 5/5 repeat first renders and 0/5 repeat loads. Fresh medians were 213.8 / 824.0 ms for first render and 548.6 / 1188.5 ms for load. |
+| 82 | [archive.org](https://archive.org) | 🟡 Partial | 🟠 815.6 / 54.4 | 🟠 820.2 / 64.0 | [9e79f3a4](https://github.com/lucid-softworks/browser/commit/9e79f3a4924d9b5f3039351dc118bc4b430e85db) · Verified desktop category links, one row of nine icons, “alice in wonderland” results and Back. Untitled won 0/5 repeats and 0/3 fresh runs on both metrics. Fresh load 8655.8 / 2132.9 ms, first render 8660.4 / 2140.0 ms. Donation banner overflow, narrow controls and late first render remain [#1621](https://github.com/lucid-softworks/browser/issues/1621). |
+| 83 | [gutenberg.org](https://gutenberg.org) | ✅ 100% passing | 🟠 29.9 / 29.5 | 🟢 11.6 / 44.0 | [63494634](https://github.com/lucid-softworks/browser/commit/63494634d042db3f6f1f10e05bcc09d6efdd4b9e) · Verified About, Search Options and Back, 600 px navigation, “Pride and Prejudice” search, 11 results in three columns, book details, online reader and Chapter I jump. On www.gutenberg.org Untitled won 5/5 repeat first renders and 2/5 loads. Fresh medians were 46.3 / 648.0 ms for first render and 56.3 / 628.4 ms for load (3/3 wins each). |
+| 84 | [wikisource.org](https://wikisource.org) | ✅ 100% passing | 🟠 179.0 / 132.1 | 🟢 38.7 / 140.0 | [3d05726e](https://github.com/lucid-softworks/browser/commit/3d05726e2214a3aaa0da237d7758c09424f4608e) · Verified menu, night/day wordmarks, language directory at 1280 and 600 px, Ancient Egyptian link and Back, “Antigone” search and opening the same first text. Some scripts lacked glyphs in both browsers. Untitled won 5/5 repeat first renders and 0/5 loads. Fresh medians were 249.4 / 792.0 ms for first render and 357.4 / 846.6 ms for load (3/3 wins each). |
+| 85 | [wiktionary.org](https://wiktionary.org) | ✅ 100% passing | 🟢 64.6 / 179.2 | 🟢 34.0 / 200.0 | [44b7226d](https://github.com/lucid-softworks/browser/commit/44b7226dafc33faf3a4b5adeace54fda941f8278) · Verified language menu at 1280 and 600 px, French dictionary and Back, typing “serendipity”, search submission and first suggestion opening the matching English entry. Untitled won both metrics in 5/5 repeat and 3/3 fresh pairs. Fresh medians were 184.5 / 775.7 ms for load and 109.5 / 772.0 ms for first render. |
+| 86 | [wikibooks.org](https://wikibooks.org) | ✅ 100% passing | 🟢 49.7 / 91.3 | 🟢 29.3 / 100.0 | [466667db](https://github.com/lucid-softworks/browser/commit/466667db1c636548e84eb6c36c2c482c04a3fe63) · Verified the language menu at 1280 and 600 px, Shan lettering, dark portal, typed Python Programming suggestion, Overview and Back with scroll restored. Searching this book for “loops” returned the same 26 matches and first result. The results field is narrower. |
+| 87 | [wikiquote.org](https://wikiquote.org) | ✅ 100% passing | 🟢 50.9 / 88.7 | 🟢 30.9 / 96.0 | [2836b79a](https://github.com/lucid-softworks/browser/commit/2836b79acea7c7a950a90c88a3151d60498a378d) · Verified the language menu, dark portal, typed Ada Lovelace suggestion, wrapped portrait captions at 1280 and 600 px, Quotes jump, Back and Forward with exact scroll restoration, Mathematics link and Back. |
+| 88 | [wikiversity.org](https://wikiversity.org) | ✅ 100% passing | 🟢 44.8 / 56.9 | 🟢 29.8 / 64.0 | [ea88b90e](https://github.com/lucid-softworks/browser/commit/ea88b90e65ec9fd231b045e820c8b5abdfbb1d85) · Verified language menu, dark portal, Python suggestion, citation and Back, Python Programming sidebar to Loops, While Statement and Back. Footer badges switched between compact and wide sources at 460 and 1280 px. |
+| 89 | [wikivoyage.org](https://wikivoyage.org) | ✅ 100% passing | 🟢 47.3 / 58.0 | 🟢 29.1 / 64.0 | [39d60b74](https://github.com/lucid-softworks/browser/commit/39d60b743ce7c0095aa5eded7ccfa78051f49dbc) · Verified language menu, dark portal, London autocomplete, 180 px banner, Get in and See with nearby images, Back and the Go next banner link. London guide repeat medians in ms were 🟠 1323.7 / 275.3 load and 🟢 65.6 / 144.0 first render. |
+| 90 | [mediawiki.org](https://mediawiki.org) | 🟡 Partial | 🟠 157.0 / 83.0 | 🟢 41.6 / 84.0 | [c17076b9](https://github.com/lucid-softworks/browser/commit/c17076b9e7b2f31a36f8845a1eb54630af1813c1) · Verified cards beside the photo, 600 px layout, Dark and Light, Download, Back and Help:Editing autocomplete. [Language lists wrap unevenly and lack progress icons](https://github.com/lucid-softworks/browser/issues/1630). |
+| 91 | [wikipedia.org](https://wikipedia.org) | ✅ 100% passing | 🟢 108.1 / 259.3 | 🟢 41.9 / 264.0 | [511d1d28](https://github.com/lucid-softworks/browser/commit/511d1d28922afb1dab0d0e2cd33a1c2c375a8b11) · Verified 386 portal links, language menu at 1280 and 600 px, banner dismissal, dark portal, six London suggestions, London Eye photo and map, and Back. |
+| 92 | [en.wikipedia.org/wiki/List_of_Unicode_characters](https://en.wikipedia.org/wiki/List_of_Unicode_characters) | ✅ 100% passing | 🟠 3671.7 / 1080.2 | 🟢 156.7 / 224.0 | [4274429c](https://github.com/lucid-softworks/browser/commit/4274429c16986e9c2059f6de2acde16f4e745ffd) · Verified 147 tables, all 18 sorters initialized, Decimal ascending and descending, Control codes, European scripts, Back, dark mode and 600 px layout. [Full load remains slow](https://github.com/lucid-softworks/browser/issues/1633). |
+| 93 | [html.spec.whatwg.org](https://html.spec.whatwg.org) | ✅ 100% passing | 🟠 23525.5 / 6064.8 | 🟢 97.5 / 440.0 | [bfec34ed](https://github.com/lucid-softworks/browser/commit/bfec34ed200402a49d9304b5360ed3f2ea70fe47) · Verified 69,623 links, both Introduction jumps, the SVG photo and rotated labels, Back, dark mode and 600 px layout. [Full loads and cold first paint still trail Chromium](https://github.com/lucid-softworks/browser/issues/1635). |
+| 94 | [html.spec.whatwg.org/multipage/](https://html.spec.whatwg.org/multipage/) | ✅ 100% passing | 🟠 134.9 / 59.3 | 🟢 20.8 / 72.0 | [6769c0ef](https://github.com/lucid-softworks/browser/commit/6769c0ef820bba72b89f7e2315bb4ef3258080a5) · Verified 1,274 links, contents and Introduction jumps, the diagram, both Back steps, dark mode and 600 px navigation. [Full loads and fresh first render trail Chromium](https://github.com/lucid-softworks/browser/issues/1637). |
+| 95 | [csswg.org](https://csswg.org) | ✅ 100% passing | 🟢 151.4 / 156.6 | 🟢 143.8 / 164.0 | [6b6387f9](https://github.com/lucid-softworks/browser/commit/6b6387f9e501ff1907622a953f82a1e33f5637f4) · Verified the wiki redirect, About, Back, 600 px menu, dark mode and “grid” search through to CSS3 Grid Layout. Both browsers returned 53 results. Untitled won 4/5 repeat loads and 5/5 first renders. |
+| 96 | [tc39.es/ecma262/](https://tc39.es/ecma262/) | ✅ 100% passing | 🟠 13125.1 / 3805.0 | 🟢 36.5 / 244.0 | [db169712](https://github.com/lucid-softworks/browser/commit/db1697123804d112153db64b52d528dd6e171421) · Verified [startup scripts](https://github.com/lucid-softworks/browser/issues/1042), 34,666 links, 50 “Array” results, ArrayCreate, Back, dark mode and the 600 px menu. The sidebar paints first. [Full loads and interactions are slow](https://github.com/lucid-softworks/browser/issues/1640). |
+| 97 | [webassembly.github.io/spec/core/](https://webassembly.github.io/spec/core/) | ✅ 100% passing | 🟠 184.3 / 56.7 | 🟢 5.3 / 76.0 | [fca5fd23](https://github.com/lucid-softworks/browser/commit/fca5fd239189e8792489655c5d618cd1e33faf5e) · Verified Introduction, Back, 600 px layout, fixed sidebar and 116 “memory” results through to the Memories section and its formulas. [Repeat loads with MathJax trail Chromium](https://github.com/lucid-softworks/browser/issues/1642). |
+| 98 | [unicode.org](https://unicode.org) | ✅ 100% passing | 🟢 122.9 / 326.7 | 🟢 45.8 / 92.0 | [8e0aa0dc](https://github.com/lucid-softworks/browser/commit/8e0aa0dc7bb3bb23e23dafd6bae83fb30391038f) · Verified “5 Myths of i18n”, Back, the 600 px menu and About submenu, and the video embed request on scroll. Timed the [HTTPS homepage](https://home.unicode.org/) directly because Untitled follows the HTTP refresh target and Chromium upgrades it. |
+| 99 | [iana.org](https://iana.org) | ✅ 100% passing | 🟠 178.6 / 79.3 | 🟢 29.2 / 36.0 | [9e7cc2ce](https://github.com/lucid-softworks/browser/commit/9e7cc2ce5dd7dc8d526e974cc2f7412e435e9841) · Verified Learn more, About sidebar, Back, Domain Names at 600 px, 1,603 TLD records, .aaa navigation and filtering to .aero. [Repeat loads](https://github.com/lucid-softworks/browser/issues/1646) and the [TLD database](https://github.com/lucid-softworks/browser/issues/1645) still trail Chromium. |
+| 100 | [en.wikipedia.org/wiki/Barack_Obama](https://en.wikipedia.org/wiki/Barack_Obama) | ✅ 100% passing | 🟠 2238.0 / 383.6 | 🟢 28.4 / 188.0 | **MINI-BOSS** · [4eb3e1c0](https://github.com/lucid-softworks/browser/commit/4eb3e1c0c60cfb0ad33813a9f7c5b0ae9a5f4d93) · Verified 496 citations, 46 tables, portrait infobox, first note and backlink, section navigation, dark mode and 600 px wrapping. The earlier script stop did not recur. [Full loads trail Chromium](https://github.com/lucid-softworks/browser/issues/1648). |
 
 ## Tier 2
 
@@ -152,108 +174,108 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 
 Third-party JS execution, nested iframes, layout thrashing, sticky positioning, and aggressive ad-bidding scripts.
 
-| # | Website | Status | Notes |
-| ---: | --- | --- | --- |
-| 101 | [cnn.com](https://cnn.com) | 🟡 Partial | After navigation, even a script returning a constant failed. [#1043](https://github.com/lucid-softworks/browser/issues/1043) |
-| 102 | [foxnews.com](https://foxnews.com) | 🟡 Partial | After navigation, even a script returning a constant failed. [#1043](https://github.com/lucid-softworks/browser/issues/1043) |
-| 103 | [msnbc.com](https://msnbc.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 104 | [nbcnews.com](https://nbcnews.com) | 🟡 Partial | After navigation, even a script returning a constant failed. [#1043](https://github.com/lucid-softworks/browser/issues/1043) |
-| 105 | [abcnews.go.com](https://abcnews.go.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 106 | [cbsnews.com](https://cbsnews.com) | 🟡 Partial | Browser navigated via “Local News”. Back restored the original URL in Browser. |
-| 107 | [usatoday.com](https://usatoday.com) | 🟡 Partial | Chromium showed an access or server error. |
-| 108 | [nytimes.com](https://nytimes.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 109 | [washingtonpost.com](https://washingtonpost.com) | 🟡 Partial | Browser reported no live page. Chromium returned page data. |
-| 110 | [wsj.com](https://wsj.com) | 🟡 Partial | Links 0 / 0. |
-| 111 | [ft.com](https://ft.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 112 | [economist.com](https://economist.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 113 | [bloomberg.com](https://bloomberg.com) | 🟡 Partial | The Browser request timed out. A limited check succeeded on retry. Chromium returned page data. |
-| 114 | [reuters.com](https://reuters.com) | 🟡 Partial | Links 0 / 0. |
-| 115 | [apnews.com](https://apnews.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 116 | [bbc.com](https://bbc.com) | 🟡 Partial | Links 233 / 208. Navigation was recorded only in Chromium. |
-| 117 | [theguardian.com](https://theguardian.com) | 🟡 Partial | WebDriver failed during the click or follow-up check. |
-| 118 | [telegraph.co.uk](https://telegraph.co.uk) | 🟡 Partial | The Browser URL stayed unchanged after clicking the selected link. Chromium navigated. |
-| 119 | [independent.co.uk](https://independent.co.uk) | 🟡 Partial | The Browser request timed out. A limited check succeeded on retry. Chromium returned page data. |
-| 120 | [dailymail.co.uk](https://dailymail.co.uk) | 🟡 Partial | The client timed out. With a longer wait, Browser reported a script deadline. [#1085](https://github.com/lucid-softworks/browser/issues/1085) |
-| 121 | [thesun.co.uk](https://thesun.co.uk) | 🟡 Partial | Browser navigated via “Video”. Back restored the original URL in Browser. |
-| 122 | [mirror.co.uk](https://mirror.co.uk) | 🟡 Partial | An ad-blocking prompt covered the page in Browser. |
-| 123 | [express.co.uk](https://express.co.uk) | 🟡 Partial | Links 3 / 306. The Chromium interaction check failed. |
-| 124 | [metro.co.uk](https://metro.co.uk) | 🟡 Partial | The Browser request timed out. A limited check succeeded on retry. Chromium returned page data. |
-| 125 | [sky.com](https://sky.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “More about Sky Sports”. |
-| 126 | [cbc.ca](https://cbc.ca) | 🟡 Partial | The Browser URL stayed unchanged after clicking “MenuMenu”. |
-| 127 | [globalnews.ca](https://globalnews.ca) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Shopping”. Chromium navigated. |
-| 128 | [ctvnews.ca](https://ctvnews.ca) | 🟡 Partial | The Browser request timed out. A limited check succeeded on retry. Chromium returned page data. |
-| 129 | [theglobeandmail.com](https://theglobeandmail.com) | 🟡 Partial | After navigation, even a script returning a constant failed. [#1043](https://github.com/lucid-softworks/browser/issues/1043) |
-| 130 | [nationalpost.com](https://nationalpost.com) | 🟡 Partial | An ad-blocking prompt covered the page in Browser. |
-| 131 | [thestar.com](https://thestar.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 132 | [abc.net.au](https://abc.net.au) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 133 | [smh.com.au](https://smh.com.au) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 134 | [news.com.au](https://news.com.au) | 🟡 Partial | Browser showed an access or server error. |
-| 135 | [theaustralian.com.au](https://theaustralian.com.au) | 🟡 Partial | Browser showed an access or server error. |
-| 136 | [nzherald.co.nz](https://nzherald.co.nz) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 137 | [stuff.co.nz](https://stuff.co.nz) | 🟡 Partial | Browser navigated via “NZ News”. |
-| 138 | [aljazeera.com](https://aljazeera.com) | 🟡 Partial | Both reached the same URL via “News”. Back restored the original URL in Browser. |
-| 139 | [dw.com](https://dw.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Ukraine”. |
-| 140 | [france24.com](https://france24.com) | 🟡 Partial | Browser showed an access or server error. |
-| 141 | [lemonde.fr](https://lemonde.fr) | 🟡 Partial | WebDriver failed while locating the link. |
-| 142 | [lefigaro.fr](https://lefigaro.fr) | 🟡 Partial | Browser navigated via “Le Figaro in English”. Back restored the original URL in Browser. |
-| 143 | [spiegel.de](https://spiegel.de) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 144 | [bild.de](https://bild.de) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 145 | [faz.net](https://faz.net) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 146 | [zeit.de](https://zeit.de) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 147 | [elpais.com](https://elpais.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 148 | [elmundo.es](https://elmundo.es) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 149 | [repubblica.it](https://repubblica.it) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 150 | [corriere.it](https://corriere.it) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 151 | [forbes.com](https://forbes.com) | 🟡 Partial | Links 0 / 0. |
-| 152 | [businessinsider.com](https://businessinsider.com) | 🟡 Partial | Browser navigated via “Video”. Back restored the original URL in Browser. |
-| 153 | [cnbc.com](https://cnbc.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 154 | [marketwatch.com](https://marketwatch.com) | 🟡 Partial | Links 199 / 0. |
-| 155 | [fortune.com](https://fortune.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 156 | [time.com](https://time.com) | 🟡 Partial | Links 236 / 236. |
-| 157 | [newsweek.com](https://newsweek.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 158 | [theatlantic.com](https://theatlantic.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 159 | [newyorker.com](https://newyorker.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Newsletter”. |
-| 160 | [vox.com](https://vox.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 161 | [theverge.com](https://theverge.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 162 | [techcrunch.com](https://techcrunch.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 163 | [wired.com](https://wired.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Newsletters”. |
-| 164 | [arstechnica.com](https://arstechnica.com) | 🟡 Partial | WebDriver failed during Back. |
-| 165 | [engadget.com](https://engadget.com) | 🟡 Partial | Links 298 / 299. |
-| 166 | [gizmodo.com](https://gizmodo.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 167 | [mashable.com](https://mashable.com) | 🟡 Partial | Browser navigated via “Shopping”. Back restored the original URL in Browser. |
-| 168 | [cnet.com](https://cnet.com) | 🟡 Partial | WebDriver failed during Back. |
-| 169 | [zdnet.com](https://zdnet.com) | 🟡 Partial | Browser navigated via “Best Products”. Back restored the original URL in Browser. |
-| 170 | [pcmag.com](https://pcmag.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 171 | [tomsguide.com](https://tomsguide.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 172 | [tomshardware.com](https://tomshardware.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 173 | [ign.com](https://ign.com) | 🟡 Partial | Browser navigated via “Daily Games”. Back restored the original URL in Browser. |
-| 174 | [gamespot.com](https://gamespot.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 175 | [kotaku.com](https://kotaku.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 176 | [polygon.com](https://polygon.com) | 🟡 Partial | WebDriver failed during the click or follow-up check. |
-| 177 | [eurogamer.net](https://eurogamer.net) | 🟡 Partial | Browser navigated via “News”. Back restored the original URL in Browser. |
-| 178 | [pcgamer.com](https://pcgamer.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 179 | [rockpapershotgun.com](https://rockpapershotgun.com) | 🟡 Partial | Browser navigated via “News”. Back restored the original URL in Browser. |
-| 180 | [espn.com](https://espn.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 181 | [bleacherreport.com](https://bleacherreport.com) | 🟡 Partial | Links 60 / 139. The Chromium interaction check failed. |
-| 182 | [cbssports.com](https://cbssports.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 183 | [nbcsports.com](https://nbcsports.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 184 | [foxsports.com](https://foxsports.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 185 | [si.com](https://si.com) | 🟡 Partial | WebDriver failed during the click or follow-up check. |
-| 186 | [theathletic.com](https://theathletic.com) | 🟡 Partial | Links 481 / 0. |
-| 187 | [tmz.com](https://tmz.com) | 🟡 Partial | Browser navigated via “Videos”. Back restored the original URL in Browser. |
-| 188 | [people.com](https://people.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Shopping”. |
-| 189 | [eonline.com](https://eonline.com) | 🟡 Partial | Browser navigated via “News”. Back restored the original URL in Browser. |
-| 190 | [variety.com](https://variety.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 191 | [hollywoodreporter.com](https://hollywoodreporter.com) | 🟡 Partial | An ad-blocking prompt covered the page in Browser. |
-| 192 | [deadline.com](https://deadline.com) | 🟡 Partial | An ad-blocking prompt covered the page in Browser. |
-| 193 | [rollingstone.com](https://rollingstone.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 194 | [billboard.com](https://billboard.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 195 | [pitchfork.com](https://pitchfork.com) | 🟡 Partial | Links 105 / 156. The Chromium interaction check failed. |
-| 196 | [buzzfeed.com](https://buzzfeed.com) | 🟡 Partial | Links 337 / 337. The Chromium interaction check failed. |
-| 197 | [huffpost.com](https://huffpost.com) | 🟡 Partial | Links 311 / 321. |
-| 198 | [vice.com](https://vice.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 199 | [fandom.com](https://fandom.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 200 | [dailymail.co.uk](https://dailymail.co.uk) | 🟡 Partial | **MINI-BOSS** Extreme DOM size, hundreds of third-party ad scripts, and relentless layout shifts. **Sweep** · The client timed out. With a longer wait, Browser reported a script deadline. [#1085](https://github.com/lucid-softworks/browser/issues/1085) |
+| # | Website | Status | Load (ms) | First render (ms) | Notes |
+| ---: | --- | --- | ---: | ---: | --- |
+| 101 | [cnn.com](https://cnn.com) | 🟡 Partial |  |  | Scripts responded and Reject All worked. Four streaming cards fit at 1280 px and the wrapper fits at 600 px. [Video playback](https://github.com/lucid-softworks/browser/issues/1650) and [header overlap](https://github.com/lucid-softworks/browser/issues/1651) remain. Live Chromium returned only “Unknown Error”, so timings are unpaired. |
+| 102 | [foxnews.com](https://foxnews.com) | 🟡 Partial | 🟠 1185.8 / 966.8 | 🟢 51.6 / 180.0 | Verified the 520 × 293 lead image, headline, article link and Back. [More and Search remain blocked](https://github.com/lucid-softworks/browser/issues/1653). First render led in all eight pairs. Repeat loads trailed in all five. |
+| 103 | [msnbc.com](https://msnbc.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 104 | [nbcnews.com](https://nbcnews.com) | 🟡 Partial |  |  | After navigation, even a script returning a constant failed. [#1043](https://github.com/lucid-softworks/browser/issues/1043) |
+| 105 | [abcnews.go.com](https://abcnews.go.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 106 | [cbsnews.com](https://cbsnews.com) | 🟡 Partial |  |  | Browser navigated via “Local News”. Back restored the original URL in Browser. |
+| 107 | [usatoday.com](https://usatoday.com) | 🟡 Partial |  |  | Chromium showed an access or server error. |
+| 108 | [nytimes.com](https://nytimes.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 109 | [washingtonpost.com](https://washingtonpost.com) | 🟡 Partial |  |  | Browser reported no live page. Chromium returned page data. |
+| 110 | [wsj.com](https://wsj.com) | 🟡 Partial |  |  | Links 0 / 0. |
+| 111 | [ft.com](https://ft.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 112 | [economist.com](https://economist.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 113 | [bloomberg.com](https://bloomberg.com) | 🟡 Partial |  |  | The Browser request timed out. A limited check succeeded on retry. Chromium returned page data. |
+| 114 | [reuters.com](https://reuters.com) | 🟡 Partial |  |  | Links 0 / 0. |
+| 115 | [apnews.com](https://apnews.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 116 | [bbc.com](https://bbc.com) | 🟡 Partial |  |  | Links 233 / 208. Navigation was recorded only in Chromium. |
+| 117 | [theguardian.com](https://theguardian.com) | 🟡 Partial |  |  | WebDriver failed during the click or follow-up check. |
+| 118 | [telegraph.co.uk](https://telegraph.co.uk) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking the selected link. Chromium navigated. |
+| 119 | [independent.co.uk](https://independent.co.uk) | 🟡 Partial |  |  | The Browser request timed out. A limited check succeeded on retry. Chromium returned page data. |
+| 120 | [dailymail.co.uk](https://dailymail.co.uk) | 🟡 Partial |  |  | The client timed out. With a longer wait, Browser reported a script deadline. [#1085](https://github.com/lucid-softworks/browser/issues/1085) |
+| 121 | [thesun.co.uk](https://thesun.co.uk) | 🟡 Partial |  |  | Browser navigated via “Video”. Back restored the original URL in Browser. |
+| 122 | [mirror.co.uk](https://mirror.co.uk) | 🟡 Partial |  |  | An ad-blocking prompt covered the page in Browser. |
+| 123 | [express.co.uk](https://express.co.uk) | 🟡 Partial |  |  | Links 3 / 306. The Chromium interaction check failed. |
+| 124 | [metro.co.uk](https://metro.co.uk) | 🟡 Partial |  |  | The Browser request timed out. A limited check succeeded on retry. Chromium returned page data. |
+| 125 | [sky.com](https://sky.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “More about Sky Sports”. |
+| 126 | [cbc.ca](https://cbc.ca) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “MenuMenu”. |
+| 127 | [globalnews.ca](https://globalnews.ca) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Shopping”. Chromium navigated. |
+| 128 | [ctvnews.ca](https://ctvnews.ca) | 🟡 Partial |  |  | The Browser request timed out. A limited check succeeded on retry. Chromium returned page data. |
+| 129 | [theglobeandmail.com](https://theglobeandmail.com) | 🟡 Partial |  |  | After navigation, even a script returning a constant failed. [#1043](https://github.com/lucid-softworks/browser/issues/1043) |
+| 130 | [nationalpost.com](https://nationalpost.com) | 🟡 Partial |  |  | An ad-blocking prompt covered the page in Browser. |
+| 131 | [thestar.com](https://thestar.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 132 | [abc.net.au](https://abc.net.au) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 133 | [smh.com.au](https://smh.com.au) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 134 | [news.com.au](https://news.com.au) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 135 | [theaustralian.com.au](https://theaustralian.com.au) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 136 | [nzherald.co.nz](https://nzherald.co.nz) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 137 | [stuff.co.nz](https://stuff.co.nz) | 🟡 Partial |  |  | Browser navigated via “NZ News”. |
+| 138 | [aljazeera.com](https://aljazeera.com) | 🟡 Partial |  |  | Both reached the same URL via “News”. Back restored the original URL in Browser. |
+| 139 | [dw.com](https://dw.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Ukraine”. |
+| 140 | [france24.com](https://france24.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 141 | [lemonde.fr](https://lemonde.fr) | 🟡 Partial |  |  | WebDriver failed while locating the link. |
+| 142 | [lefigaro.fr](https://lefigaro.fr) | 🟡 Partial |  |  | Browser navigated via “Le Figaro in English”. Back restored the original URL in Browser. |
+| 143 | [spiegel.de](https://spiegel.de) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 144 | [bild.de](https://bild.de) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 145 | [faz.net](https://faz.net) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 146 | [zeit.de](https://zeit.de) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 147 | [elpais.com](https://elpais.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 148 | [elmundo.es](https://elmundo.es) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 149 | [repubblica.it](https://repubblica.it) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 150 | [corriere.it](https://corriere.it) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 151 | [forbes.com](https://forbes.com) | 🟡 Partial |  |  | Links 0 / 0. |
+| 152 | [businessinsider.com](https://businessinsider.com) | 🟡 Partial |  |  | Browser navigated via “Video”. Back restored the original URL in Browser. |
+| 153 | [cnbc.com](https://cnbc.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 154 | [marketwatch.com](https://marketwatch.com) | 🟡 Partial |  |  | Links 199 / 0. |
+| 155 | [fortune.com](https://fortune.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 156 | [time.com](https://time.com) | 🟡 Partial |  |  | Links 236 / 236. |
+| 157 | [newsweek.com](https://newsweek.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 158 | [theatlantic.com](https://theatlantic.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 159 | [newyorker.com](https://newyorker.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Newsletter”. |
+| 160 | [vox.com](https://vox.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 161 | [theverge.com](https://theverge.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 162 | [techcrunch.com](https://techcrunch.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 163 | [wired.com](https://wired.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Newsletters”. |
+| 164 | [arstechnica.com](https://arstechnica.com) | 🟡 Partial |  |  | WebDriver failed during Back. |
+| 165 | [engadget.com](https://engadget.com) | 🟡 Partial |  |  | Links 298 / 299. |
+| 166 | [gizmodo.com](https://gizmodo.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 167 | [mashable.com](https://mashable.com) | 🟡 Partial |  |  | Browser navigated via “Shopping”. Back restored the original URL in Browser. |
+| 168 | [cnet.com](https://cnet.com) | 🟡 Partial |  |  | WebDriver failed during Back. |
+| 169 | [zdnet.com](https://zdnet.com) | 🟡 Partial |  |  | Browser navigated via “Best Products”. Back restored the original URL in Browser. |
+| 170 | [pcmag.com](https://pcmag.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 171 | [tomsguide.com](https://tomsguide.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 172 | [tomshardware.com](https://tomshardware.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 173 | [ign.com](https://ign.com) | 🟡 Partial |  |  | Browser navigated via “Daily Games”. Back restored the original URL in Browser. |
+| 174 | [gamespot.com](https://gamespot.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 175 | [kotaku.com](https://kotaku.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 176 | [polygon.com](https://polygon.com) | 🟡 Partial |  |  | WebDriver failed during the click or follow-up check. |
+| 177 | [eurogamer.net](https://eurogamer.net) | 🟡 Partial |  |  | Browser navigated via “News”. Back restored the original URL in Browser. |
+| 178 | [pcgamer.com](https://pcgamer.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 179 | [rockpapershotgun.com](https://rockpapershotgun.com) | 🟡 Partial |  |  | Browser navigated via “News”. Back restored the original URL in Browser. |
+| 180 | [espn.com](https://espn.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 181 | [bleacherreport.com](https://bleacherreport.com) | 🟡 Partial |  |  | Links 60 / 139. The Chromium interaction check failed. |
+| 182 | [cbssports.com](https://cbssports.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 183 | [nbcsports.com](https://nbcsports.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 184 | [foxsports.com](https://foxsports.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 185 | [si.com](https://si.com) | 🟡 Partial |  |  | WebDriver failed during the click or follow-up check. |
+| 186 | [theathletic.com](https://theathletic.com) | 🟡 Partial |  |  | Links 481 / 0. |
+| 187 | [tmz.com](https://tmz.com) | 🟡 Partial |  |  | Browser navigated via “Videos”. Back restored the original URL in Browser. |
+| 188 | [people.com](https://people.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Shopping”. |
+| 189 | [eonline.com](https://eonline.com) | 🟡 Partial |  |  | Browser navigated via “News”. Back restored the original URL in Browser. |
+| 190 | [variety.com](https://variety.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 191 | [hollywoodreporter.com](https://hollywoodreporter.com) | 🟡 Partial |  |  | An ad-blocking prompt covered the page in Browser. |
+| 192 | [deadline.com](https://deadline.com) | 🟡 Partial |  |  | An ad-blocking prompt covered the page in Browser. |
+| 193 | [rollingstone.com](https://rollingstone.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 194 | [billboard.com](https://billboard.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 195 | [pitchfork.com](https://pitchfork.com) | 🟡 Partial |  |  | Links 105 / 156. The Chromium interaction check failed. |
+| 196 | [buzzfeed.com](https://buzzfeed.com) | 🟡 Partial |  |  | Links 337 / 337. The Chromium interaction check failed. |
+| 197 | [huffpost.com](https://huffpost.com) | 🟡 Partial |  |  | Links 311 / 321. |
+| 198 | [vice.com](https://vice.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 199 | [fandom.com](https://fandom.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 200 | [dailymail.co.uk](https://dailymail.co.uk) | 🟡 Partial |  |  | **MINI-BOSS** Extreme DOM size, hundreds of third-party ad scripts, and relentless layout shifts. **Sweep** · The client timed out. With a longer wait, Browser reported a script deadline. [#1085](https://github.com/lucid-softworks/browser/issues/1085) |
 
 ## Tier 3
 
@@ -261,108 +283,108 @@ Third-party JS execution, nested iframes, layout thrashing, sticky positioning, 
 
 Hydration, complex state management, responsive images (`srcset`/`picture`), carousels, and checkout modals.
 
-| # | Website | Status | Notes |
-| ---: | --- | --- | --- |
-| 201 | [amazon.com](https://amazon.com) | 🟡 Partial | The Browser request timed out. A retry returned page data. Chromium returned page data. |
-| 202 | [ebay.com](https://ebay.com) | 🟡 Partial | Links 0 / 0. |
-| 203 | [walmart.com](https://walmart.com) | 🟡 Partial | The script deadline stopped JavaScript before shopping navigation. [#1084](https://github.com/lucid-softworks/browser/issues/1084) |
-| 204 | [target.com](https://target.com) | 🟡 Partial | The script deadline stopped JavaScript before shopping navigation. [#1084](https://github.com/lucid-softworks/browser/issues/1084) |
-| 205 | [bestbuy.com](https://bestbuy.com) | 🟡 Partial | Browser reported no live page. Chromium returned page data. |
-| 206 | [costco.com](https://costco.com) | 🟡 Partial | Browser navigated via “Shop All”. Back restored the original URL in Browser. |
-| 207 | [homedepot.com](https://homedepot.com) | 🟡 Partial | Browser showed an access or server error. |
-| 208 | [lowes.com](https://lowes.com) | 🟡 Partial | Browser showed an access or server error. |
-| 209 | [ikea.com](https://ikea.com) | 🟡 Partial | Both reached the same URL via “Stories”. Back restored the original URL in Browser. |
-| 210 | [wayfair.com](https://wayfair.com) | 🟡 Partial | Links 0 / 0. |
-| 211 | [etsy.com](https://etsy.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 212 | [shopify.com](https://shopify.com) | 🟡 Partial | Links 214 / 202. |
-| 213 | [aliexpress.com](https://aliexpress.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 214 | [alibaba.com](https://alibaba.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 215 | [temu.com](https://temu.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 216 | [shein.com](https://shein.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 217 | [wish.com](https://wish.com) | 🟡 Partial | Browser navigated via the selected link. Back restored the original URL in Browser. |
-| 218 | [rakuten.com](https://rakuten.com) | 🟡 Partial | Both reached the same URL via “Member Services.”. Back restored the original URL in Browser. |
-| 219 | [mercadolibre.com](https://mercadolibre.com) | 🟡 Partial | Links 18 / 18. |
-| 220 | [flipkart.com](https://flipkart.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 221 | [jd.com](https://jd.com) | 🟡 Partial | Links 156 / 164. |
-| 222 | [taobao.com](https://taobao.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 223 | [tmall.com](https://tmall.com) | 🟡 Partial | Links 1,887 / 1,916. |
-| 224 | [pinduoduo.com](https://pinduoduo.com) | 🟡 Partial | The homepage stayed white without company or product navigation. [#1044](https://github.com/lucid-softworks/browser/issues/1044) |
-| 225 | [shopee.com](https://shopee.com) | 🟡 Partial | Links 14 / 14. |
-| 226 | [lazada.com](https://lazada.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “HOME”. |
-| 227 | [zalando.com](https://zalando.com) | 🟡 Partial | Links 0 / 172. Navigation was recorded only in Chromium. |
-| 228 | [asos.com](https://asos.com) | 🟡 Partial | Browser reported no live page. Chromium returned page data. |
-| 229 | [zara.com](https://zara.com) | 🟡 Partial | The location chooser never appeared. [#1050](https://github.com/lucid-softworks/browser/issues/1050) |
-| 230 | [hm.com](https://hm.com) | 🟡 Partial | Browser showed an access or server error. |
-| 231 | [uniqlo.com](https://uniqlo.com) | 🟡 Partial | Browser showed an access or server error. |
-| 232 | [nike.com](https://nike.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 233 | [adidas.com](https://adidas.com) | 🟡 Partial | Links 0 / 0. |
-| 234 | [puma.com](https://puma.com) | 🟡 Partial | Browser navigated via “SHOP NOW”. Back restored the original URL in Browser. |
-| 235 | [underarmour.com](https://underarmour.com) | 🟡 Partial | Browser navigated via “Shop College Playoff Gear”. Back restored the original URL in Browser. |
-| 236 | [lululemon.com](https://lululemon.com) | 🟡 Partial | Browser showed an access or server error. |
-| 237 | [gap.com](https://gap.com) | 🟡 Partial | Both reached the same URL via “Continue to Gap US”. Back restored the original URL in Browser. |
-| 238 | [oldnavy.com](https://oldnavy.com) | 🟡 Partial | Both reached the same URL via “Old Navy”. Back restored the original URL in Browser. |
-| 239 | [macys.com](https://macys.com) | 🟡 Partial | Browser showed an access or server error. |
-| 240 | [nordstrom.com](https://nordstrom.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 241 | [bloomingdales.com](https://bloomingdales.com) | 🟡 Partial | Browser showed an access or server error. |
-| 242 | [saksfifthavenue.com](https://saksfifthavenue.com) | 🟡 Partial | Links 0 / 0. |
-| 243 | [sephora.com](https://sephora.com) | 🟡 Partial | Only the header and placeholder bars appeared. [#1045](https://github.com/lucid-softworks/browser/issues/1045) |
-| 244 | [ulta.com](https://ulta.com) | 🟡 Partial | Links 653 / 147. Navigation was recorded only in Chromium. |
-| 245 | [walgreens.com](https://walgreens.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 246 | [cvs.com](https://cvs.com) | 🟡 Partial | Links 1 / 1. |
-| 247 | [kroger.com](https://kroger.com) | 🟡 Partial | Browser showed an access or server error. |
-| 248 | [safeway.com](https://safeway.com) | 🟡 Partial | Links 0 / 0. |
-| 249 | [instacart.com](https://instacart.com) | 🟡 Partial | Links 153 / 175. |
-| 250 | [doordash.com](https://doordash.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 251 | [ubereats.com](https://ubereats.com) | 🟡 Partial | Links 34 / 218. |
-| 252 | [grubhub.com](https://grubhub.com) | 🟡 Partial | Links 138 / 3. |
-| 253 | [postmates.com](https://postmates.com) | 🟡 Partial | Links 28 / 35. |
-| 254 | [deliveroo.co.uk](https://deliveroo.co.uk) | 🟡 Partial | Links 44 / 44. |
-| 255 | [just-eat.co.uk](https://just-eat.co.uk) | 🟡 Partial | Browser showed a verification prompt. |
-| 256 | [skipthedishes.com](https://skipthedishes.com) | 🟡 Partial | Links 323 / 326. |
-| 257 | [dominos.com](https://dominos.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “United States”. |
-| 258 | [pizzahut.com](https://pizzahut.com) | 🟡 Partial | A red strip appeared without the UK ordering controls. [#1046](https://github.com/lucid-softworks/browser/issues/1046) |
-| 259 | [starbucks.com](https://starbucks.com) | 🟡 Partial | Both reached the same URL via “Menu”. Back restored the original URL in Browser. |
-| 260 | [mcdonalds.com](https://mcdonalds.com) | 🟡 Partial | Browser showed an access or server error. |
-| 261 | [chipotle.com](https://chipotle.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 262 | [newegg.com](https://newegg.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 263 | [microcenter.com](https://microcenter.com) | 🟡 Partial | Links 1 / 1. |
-| 264 | [bhphotovideo.com](https://bhphotovideo.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 265 | [adorama.com](https://adorama.com) | 🟡 Partial | Browser reported no live page. Chromium returned page data. |
-| 266 | [gamestop.com](https://gamestop.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 267 | [store.steampowered.com](https://store.steampowered.com) | 🟡 Partial | Both reached the same URL via “About”. |
-| 268 | [store.epicgames.com](https://store.epicgames.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 269 | [gog.com](https://gog.com) | 🟡 Partial | A gray overlay obscured the storefront. [#1047](https://github.com/lucid-softworks/browser/issues/1047) |
-| 270 | [humblebundle.com](https://humblebundle.com) | 🟡 Partial | Both reached the same URL via “About”. Back restored the original URL in Browser. |
-| 271 | [playstation.com](https://playstation.com) | 🟡 Partial | Only Chromium exposed a video element. |
-| 272 | [xbox.com](https://xbox.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 273 | [nintendo.com](https://nintendo.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 274 | [apple.com](https://apple.com) | 🟡 Partial | Browser navigated via “Shop the Latest”. Back restored the original URL in Browser. |
-| 275 | [samsung.com](https://samsung.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 276 | [dell.com](https://dell.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 277 | [hp.com](https://hp.com) | 🟡 Partial | Browser reported no live page. Chromium returned page data. |
-| 278 | [lenovo.com](https://lenovo.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Products”. |
-| 279 | [asus.com](https://asus.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 280 | [acer.com](https://acer.com) | 🟡 Partial | Browser reported no live page. Chromium returned page data. |
-| 281 | [sony.com](https://sony.com) | 🟡 Partial | Browser showed an access or server error. |
-| 282 | [lg.com](https://lg.com) | 🟡 Partial | Browser showed an access or server error. |
-| 283 | [bose.com](https://bose.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 284 | [dyson.com](https://dyson.com) | 🟡 Partial | WebDriver failed during the click or follow-up check. |
-| 285 | [tesla.com](https://tesla.com) | 🟡 Partial | Browser showed an access or server error. |
-| 286 | [ford.com](https://ford.com) | 🟡 Partial | Browser showed an access or server error. |
-| 287 | [toyota.com](https://toyota.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 288 | [honda.com](https://honda.com) | 🟡 Partial | Browser showed an access or server error. |
-| 289 | [bmw.com](https://bmw.com) | 🟡 Partial | Browser reported no live page. Chromium returned page data. |
-| 290 | [mercedes-benz.com](https://mercedes-benz.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 291 | [porsche.com](https://porsche.com) | 🟡 Partial | Browser showed an access or server error. |
-| 292 | [carvana.com](https://carvana.com) | 🟡 Partial | Links 1 / 1. |
-| 293 | [autotrader.com](https://autotrader.com) | 🟡 Partial | Browser showed an access or server error. |
-| 294 | [cars.com](https://cars.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 295 | [kbb.com](https://kbb.com) | 🟡 Partial | Browser showed an access or server error. |
-| 296 | [ticketmaster.com](https://ticketmaster.com) | 🟡 Partial | Links 125 / 162. Navigation was recorded only in Chromium. |
-| 297 | [stubhub.com](https://stubhub.com) | 🟡 Partial | Links 0 / 0. |
-| 298 | [seatgeek.com](https://seatgeek.com) | 🟡 Partial | Links 0 / 0. |
-| 299 | [eventbrite.com](https://eventbrite.com) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 300 | [apple.com/iphone-16-pro/](https://apple.com/iphone-16-pro/) | 🟡 Partial | **MINI-BOSS** Scroll-linked animations, sticky canvas sequences, high-res video scrubbing, and complex CSS transforms. **Sweep** · Both redirected to the current iPhone page. Neither exposed a canvas or video for the challenge. |
+| # | Website | Status | Load (ms) | First render (ms) | Notes |
+| ---: | --- | --- | ---: | ---: | --- |
+| 201 | [amazon.com](https://amazon.com) | 🟡 Partial |  |  | The Browser request timed out. A retry returned page data. Chromium returned page data. |
+| 202 | [ebay.com](https://ebay.com) | 🟡 Partial |  |  | Links 0 / 0. |
+| 203 | [walmart.com](https://walmart.com) | 🟡 Partial |  |  | The script deadline stopped JavaScript before shopping navigation. [#1084](https://github.com/lucid-softworks/browser/issues/1084) |
+| 204 | [target.com](https://target.com) | 🟡 Partial |  |  | The script deadline stopped JavaScript before shopping navigation. [#1084](https://github.com/lucid-softworks/browser/issues/1084) |
+| 205 | [bestbuy.com](https://bestbuy.com) | 🟡 Partial |  |  | Browser reported no live page. Chromium returned page data. |
+| 206 | [costco.com](https://costco.com) | 🟡 Partial |  |  | Browser navigated via “Shop All”. Back restored the original URL in Browser. |
+| 207 | [homedepot.com](https://homedepot.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 208 | [lowes.com](https://lowes.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 209 | [ikea.com](https://ikea.com) | 🟡 Partial |  |  | Both reached the same URL via “Stories”. Back restored the original URL in Browser. |
+| 210 | [wayfair.com](https://wayfair.com) | 🟡 Partial |  |  | Links 0 / 0. |
+| 211 | [etsy.com](https://etsy.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 212 | [shopify.com](https://shopify.com) | 🟡 Partial |  |  | Links 214 / 202. |
+| 213 | [aliexpress.com](https://aliexpress.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 214 | [alibaba.com](https://alibaba.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 215 | [temu.com](https://temu.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 216 | [shein.com](https://shein.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 217 | [wish.com](https://wish.com) | 🟡 Partial |  |  | Browser navigated via the selected link. Back restored the original URL in Browser. |
+| 218 | [rakuten.com](https://rakuten.com) | 🟡 Partial |  |  | Both reached the same URL via “Member Services.”. Back restored the original URL in Browser. |
+| 219 | [mercadolibre.com](https://mercadolibre.com) | 🟡 Partial |  |  | Links 18 / 18. |
+| 220 | [flipkart.com](https://flipkart.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 221 | [jd.com](https://jd.com) | 🟡 Partial |  |  | Links 156 / 164. |
+| 222 | [taobao.com](https://taobao.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 223 | [tmall.com](https://tmall.com) | 🟡 Partial |  |  | Links 1,887 / 1,916. |
+| 224 | [pinduoduo.com](https://pinduoduo.com) | 🟡 Partial |  |  | The homepage stayed white without company or product navigation. [#1044](https://github.com/lucid-softworks/browser/issues/1044) |
+| 225 | [shopee.com](https://shopee.com) | 🟡 Partial |  |  | Links 14 / 14. |
+| 226 | [lazada.com](https://lazada.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “HOME”. |
+| 227 | [zalando.com](https://zalando.com) | 🟡 Partial |  |  | Links 0 / 172. Navigation was recorded only in Chromium. |
+| 228 | [asos.com](https://asos.com) | 🟡 Partial |  |  | Browser reported no live page. Chromium returned page data. |
+| 229 | [zara.com](https://zara.com) | 🟡 Partial |  |  | The location chooser never appeared. [#1050](https://github.com/lucid-softworks/browser/issues/1050) |
+| 230 | [hm.com](https://hm.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 231 | [uniqlo.com](https://uniqlo.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 232 | [nike.com](https://nike.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 233 | [adidas.com](https://adidas.com) | 🟡 Partial |  |  | Links 0 / 0. |
+| 234 | [puma.com](https://puma.com) | 🟡 Partial |  |  | Browser navigated via “SHOP NOW”. Back restored the original URL in Browser. |
+| 235 | [underarmour.com](https://underarmour.com) | 🟡 Partial |  |  | Browser navigated via “Shop College Playoff Gear”. Back restored the original URL in Browser. |
+| 236 | [lululemon.com](https://lululemon.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 237 | [gap.com](https://gap.com) | 🟡 Partial |  |  | Both reached the same URL via “Continue to Gap US”. Back restored the original URL in Browser. |
+| 238 | [oldnavy.com](https://oldnavy.com) | 🟡 Partial |  |  | Both reached the same URL via “Old Navy”. Back restored the original URL in Browser. |
+| 239 | [macys.com](https://macys.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 240 | [nordstrom.com](https://nordstrom.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 241 | [bloomingdales.com](https://bloomingdales.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 242 | [saksfifthavenue.com](https://saksfifthavenue.com) | 🟡 Partial |  |  | Links 0 / 0. |
+| 243 | [sephora.com](https://sephora.com) | 🟡 Partial |  |  | Only the header and placeholder bars appeared. [#1045](https://github.com/lucid-softworks/browser/issues/1045) |
+| 244 | [ulta.com](https://ulta.com) | 🟡 Partial |  |  | Links 653 / 147. Navigation was recorded only in Chromium. |
+| 245 | [walgreens.com](https://walgreens.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 246 | [cvs.com](https://cvs.com) | 🟡 Partial |  |  | Links 1 / 1. |
+| 247 | [kroger.com](https://kroger.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 248 | [safeway.com](https://safeway.com) | 🟡 Partial |  |  | Links 0 / 0. |
+| 249 | [instacart.com](https://instacart.com) | 🟡 Partial |  |  | Links 153 / 175. |
+| 250 | [doordash.com](https://doordash.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 251 | [ubereats.com](https://ubereats.com) | 🟡 Partial |  |  | Links 34 / 218. |
+| 252 | [grubhub.com](https://grubhub.com) | 🟡 Partial |  |  | Links 138 / 3. |
+| 253 | [postmates.com](https://postmates.com) | 🟡 Partial |  |  | Links 28 / 35. |
+| 254 | [deliveroo.co.uk](https://deliveroo.co.uk) | 🟡 Partial |  |  | Links 44 / 44. |
+| 255 | [just-eat.co.uk](https://just-eat.co.uk) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 256 | [skipthedishes.com](https://skipthedishes.com) | 🟡 Partial |  |  | Links 323 / 326. |
+| 257 | [dominos.com](https://dominos.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “United States”. |
+| 258 | [pizzahut.com](https://pizzahut.com) | 🟡 Partial |  |  | A red strip appeared without the UK ordering controls. [#1046](https://github.com/lucid-softworks/browser/issues/1046) |
+| 259 | [starbucks.com](https://starbucks.com) | 🟡 Partial |  |  | Both reached the same URL via “Menu”. Back restored the original URL in Browser. |
+| 260 | [mcdonalds.com](https://mcdonalds.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 261 | [chipotle.com](https://chipotle.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 262 | [newegg.com](https://newegg.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 263 | [microcenter.com](https://microcenter.com) | 🟡 Partial |  |  | Links 1 / 1. |
+| 264 | [bhphotovideo.com](https://bhphotovideo.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 265 | [adorama.com](https://adorama.com) | 🟡 Partial |  |  | Browser reported no live page. Chromium returned page data. |
+| 266 | [gamestop.com](https://gamestop.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 267 | [store.steampowered.com](https://store.steampowered.com) | 🟡 Partial |  |  | Both reached the same URL via “About”. |
+| 268 | [store.epicgames.com](https://store.epicgames.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 269 | [gog.com](https://gog.com) | 🟡 Partial |  |  | A gray overlay obscured the storefront. [#1047](https://github.com/lucid-softworks/browser/issues/1047) |
+| 270 | [humblebundle.com](https://humblebundle.com) | 🟡 Partial |  |  | Both reached the same URL via “About”. Back restored the original URL in Browser. |
+| 271 | [playstation.com](https://playstation.com) | 🟡 Partial |  |  | Only Chromium exposed a video element. |
+| 272 | [xbox.com](https://xbox.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 273 | [nintendo.com](https://nintendo.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 274 | [apple.com](https://apple.com) | 🟡 Partial |  |  | Browser navigated via “Shop the Latest”. Back restored the original URL in Browser. |
+| 275 | [samsung.com](https://samsung.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 276 | [dell.com](https://dell.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 277 | [hp.com](https://hp.com) | 🟡 Partial |  |  | Browser reported no live page. Chromium returned page data. |
+| 278 | [lenovo.com](https://lenovo.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Products”. |
+| 279 | [asus.com](https://asus.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 280 | [acer.com](https://acer.com) | 🟡 Partial |  |  | Browser reported no live page. Chromium returned page data. |
+| 281 | [sony.com](https://sony.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 282 | [lg.com](https://lg.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 283 | [bose.com](https://bose.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 284 | [dyson.com](https://dyson.com) | 🟡 Partial |  |  | WebDriver failed during the click or follow-up check. |
+| 285 | [tesla.com](https://tesla.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 286 | [ford.com](https://ford.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 287 | [toyota.com](https://toyota.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 288 | [honda.com](https://honda.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 289 | [bmw.com](https://bmw.com) | 🟡 Partial |  |  | Browser reported no live page. Chromium returned page data. |
+| 290 | [mercedes-benz.com](https://mercedes-benz.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 291 | [porsche.com](https://porsche.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 292 | [carvana.com](https://carvana.com) | 🟡 Partial |  |  | Links 1 / 1. |
+| 293 | [autotrader.com](https://autotrader.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 294 | [cars.com](https://cars.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 295 | [kbb.com](https://kbb.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 296 | [ticketmaster.com](https://ticketmaster.com) | 🟡 Partial |  |  | Links 125 / 162. Navigation was recorded only in Chromium. |
+| 297 | [stubhub.com](https://stubhub.com) | 🟡 Partial |  |  | Links 0 / 0. |
+| 298 | [seatgeek.com](https://seatgeek.com) | 🟡 Partial |  |  | Links 0 / 0. |
+| 299 | [eventbrite.com](https://eventbrite.com) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 300 | [apple.com/iphone-16-pro/](https://apple.com/iphone-16-pro/) | 🟡 Partial |  |  | **MINI-BOSS** Scroll-linked animations, sticky canvas sequences, high-res video scrubbing, and complex CSS transforms. **Sweep** · Both redirected to the current iPhone page. Neither exposed a canvas or video for the challenge. |
 
 ## Tier 4
 
@@ -370,108 +392,108 @@ Hydration, complex state management, responsive images (`srcset`/`picture`), car
 
 Bidirectional (BiDi) text layout, vertical writing modes, CJK font fallback, complex HarfBuzz shaping, and massive webfont subsets.
 
-| # | Website | Status | Notes |
-| ---: | --- | --- | --- |
-| 301 | [yahoo.co.jp](https://yahoo.co.jp) | 🟡 Partial | Links 20 / 20. |
-| 302 | [rakuten.co.jp](https://rakuten.co.jp) | 🟡 Partial | Browser reported no live page. Chromium returned page data. |
-| 303 | [amazon.co.jp](https://amazon.co.jp) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 304 | [mercari.com/jp/](https://mercari.com/jp/) | 🟡 Partial | Browser showed a verification prompt. |
-| 305 | [kakaku.com](https://kakaku.com) | 🟡 Partial | The Shift_JIS title contained replacement characters. [#1049](https://github.com/lucid-softworks/browser/issues/1049) |
-| 306 | [tabelog.com](https://tabelog.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 307 | [cookpad.com](https://cookpad.com) | 🟡 Partial | Links 80 / 135. Navigation was recorded only in Chromium. |
-| 308 | [hatena.ne.jp](https://hatena.ne.jp) | 🟡 Partial | Links 0 / 476. |
-| 309 | [ameblo.jp](https://ameblo.jp) | 🟡 Partial | The Browser URL stayed unchanged after clicking “全部教えて！と言われる美容法”. |
-| 310 | [livedoor.jp](https://livedoor.jp) | 🟡 Partial | Browser reported no live page. Chromium reported a TLS error. |
-| 311 | [fc2.com](https://fc2.com) | 🟡 Partial | Both reached the same URL via “FC2 Total Web Solutions”. Back restored the original URL in Browser. |
-| 312 | [pixiv.net](https://pixiv.net) | 🟡 Partial | Links 54 / 42. |
-| 313 | [nicovideo.jp](https://nicovideo.jp) | 🟡 Partial | The Browser request timed out. A retry returned page data. Chromium returned page data. |
-| 314 | [dmm.com](https://dmm.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “宅配レンタル”. |
-| 315 | [nhk.or.jp](https://nhk.or.jp) | 🟡 Partial | Browser reported no live page. Chromium could not resolve the hostname. |
-| 316 | [asahi.com](https://asahi.com) | 🟡 Partial | Browser reported no live page. Chromium returned page data. |
-| 317 | [yomiuri.co.jp](https://yomiuri.co.jp) | 🟡 Partial | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
-| 318 | [mainichi.jp](https://mainichi.jp) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 319 | [nikkei.com](https://nikkei.com) | 🟡 Partial | WebDriver failed during Back. |
-| 320 | [naver.com](https://naver.com) | 🟡 Partial | The Browser request timed out. A retry returned page data. Chromium returned page data. |
-| 321 | [daum.net](https://daum.net) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 322 | [kakao.com](https://kakao.com) | 🟡 Partial | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
-| 323 | [coupang.com](https://coupang.com) | 🟡 Partial | Browser showed an access or server error. |
-| 324 | [gmarket.co.kr](https://gmarket.co.kr) | 🟡 Partial | Browser showed a verification prompt. |
-| 325 | [11st.co.kr](https://11st.co.kr) | 🟡 Partial | Browser reported no live page. Chromium reported a network change. |
-| 326 | [namu.wiki](https://namu.wiki) | 🟡 Partial | Browser navigated via “최근 변경”. |
-| 327 | [dcinside.com](https://dcinside.com) | 🟡 Partial | Browser reported no live page. Chromium returned page data. |
-| 328 | [ruliweb.com](https://ruliweb.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 329 | [chosun.com](https://chosun.com) | 🟡 Partial | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
-| 330 | [joongang.co.kr](https://joongang.co.kr) | 🟡 Partial | Browser reported no live page. Chromium reported a network change. |
-| 331 | [baidu.com](https://baidu.com) | 🟡 Partial | Links 69 / 69. |
-| 332 | [qq.com](https://qq.com) | 🟡 Partial | The Browser request timed out. A retry returned page data. Chromium returned page data. |
-| 333 | [weibo.com](https://weibo.com) | 🟡 Partial | Browser returned page data. Chromium reported a network change. |
-| 334 | [zhihu.com](https://zhihu.com) | 🟡 Partial | WebDriver failed during Back. |
-| 335 | [bilibili.com](https://bilibili.com) | 🟡 Partial | Links 84 / 35. |
-| 336 | [douban.com](https://douban.com) | 🟡 Partial | Browser navigated via “下载豆瓣 App”. Back restored the original URL in Browser. |
-| 337 | [sina.com.cn](https://sina.com.cn) | 🟡 Partial | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
-| 338 | [sohu.com](https://sohu.com) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 339 | [163.com](https://163.com) | 🟡 Partial | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
-| 340 | [csdn.net](https://csdn.net) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 341 | [jianshu.com](https://jianshu.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “注册”. Chromium navigated. |
-| 342 | [xiaohongshu.com](https://xiaohongshu.com) | 🟡 Partial | Navigation aborted the WebDriver process in two fresh sessions. [#1048](https://github.com/lucid-softworks/browser/issues/1048) |
-| 343 | [douyin.com](https://douyin.com) | 🟡 Partial | The Browser request timed out. A retry returned page data. Chromium returned page data. |
-| 344 | [ptt.cc](https://ptt.cc) | 🟡 Partial | Browser reported no live page. Chromium reported a TLS error. |
-| 345 | [dcard.tw](https://dcard.tw) | 🟡 Partial | Browser showed a verification prompt. |
-| 346 | [gamer.com.tw](https://gamer.com.tw) | 🟡 Partial | Links 151 / 908. |
-| 347 | [udn.com](https://udn.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “我的新聞”. Chromium navigated. |
-| 348 | [ltn.com.tw](https://ltn.com.tw) | 🟡 Partial | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
-| 349 | [chinatimes.com](https://chinatimes.com) | 🟡 Partial | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
-| 350 | [lihkg.com](https://lihkg.com) | 🟡 Partial | The forum stayed in the loading state without a thread list. [#1051](https://github.com/lucid-softworks/browser/issues/1051) |
-| 351 | [aljazeera.net](https://aljazeera.net) | 🟡 Partial | The Arabic title loaded above a blank page. [#1052](https://github.com/lucid-softworks/browser/issues/1052) |
-| 352 | [alarabiya.net](https://alarabiya.net) | 🟡 Partial | Browser showed a verification prompt. |
-| 353 | [skynewsarabia.com](https://skynewsarabia.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “أخبار”. Chromium navigated. |
-| 354 | [youm7.com](https://youm7.com) | 🟡 Partial | WebDriver failed during the click or follow-up check. |
-| 355 | [kooora.com](https://kooora.com) | 🟡 Partial | The Browser request timed out. A retry returned page data. Chromium returned page data. |
-| 356 | [mawdoo3.com](https://mawdoo3.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “أجدد المقالات”. |
-| 357 | [souq.com](https://souq.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 358 | [noon.com](https://noon.com) | 🟡 Partial | Browser reported no live page. Chromium returned page data. |
-| 359 | [haraj.com.sa](https://haraj.com.sa) | 🟡 Partial | Links 195 / 194. Navigation was recorded only in Chromium. |
-| 360 | [ynet.co.il](https://ynet.co.il) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 361 | [walla.co.il](https://walla.co.il) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 362 | [mako.co.il](https://mako.co.il) | 🟡 Partial | Links 361 / 1. |
-| 363 | [haaretz.co.il](https://haaretz.co.il) | 🟡 Partial | The Browser URL stayed unchanged after clicking “חיפוש”. Chromium navigated. |
-| 364 | [rotter.net](https://rotter.net) | 🟡 Partial | Browser decoded Windows-1255 Hebrew as UTF-8. [#1049](https://github.com/lucid-softworks/browser/issues/1049) |
-| 365 | [digikala.com](https://digikala.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 366 | [aparat.com](https://aparat.com) | 🟡 Partial | The video homepage stalled on a placeholder header. [#1053](https://github.com/lucid-softworks/browser/issues/1053) |
-| 367 | [varzesh3.com](https://varzesh3.com) | 🟡 Partial | Browser reported no live page. Chromium could not resolve the hostname. |
-| 368 | [divar.ir](https://divar.ir) | 🟡 Partial | Links 0 / 21. Navigation was recorded only in Chromium. |
-| 369 | [timesofindia.indiatimes.com](https://timesofindia.indiatimes.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 370 | [ndtv.com](https://ndtv.com) | 🟡 Partial | Browser showed an access or server error. |
-| 371 | [bhaskar.com](https://bhaskar.com) | 🟡 Partial | Both reached the same URL via “Privacy Policy”. |
-| 372 | [jagran.com](https://jagran.com) | 🟡 Partial | Browser navigated via “राशिफल”. Back restored the original URL in Browser. |
-| 373 | [amarujala.com](https://amarujala.com) | 🟡 Partial | Browser navigated via “India News”. Back restored the original URL in Browser. |
-| 374 | [manoramaonline.com](https://manoramaonline.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 375 | [dailythanthi.com](https://dailythanthi.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 376 | [eenadu.net](https://eenadu.net) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 377 | [prothomalo.com](https://prothomalo.com) | 🟡 Partial | Links 140 / 819. Navigation was recorded only in Chromium. |
-| 378 | [pantip.com](https://pantip.com) | 🟡 Partial | Browser showed an access or server error. |
-| 379 | [sanook.com](https://sanook.com) | 🟡 Partial | Browser navigated via “เรื่องฮอต”. Back restored the original URL in Browser. |
-| 380 | [kapook.com](https://kapook.com) | 🟡 Partial | Links 504 / 1,159. |
-| 381 | [thairath.co.th](https://thairath.co.th) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 382 | [vnexpress.net](https://vnexpress.net) | 🟡 Partial | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
-| 383 | [dantri.com.vn](https://dantri.com.vn) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 384 | [tuoitre.vn](https://tuoitre.vn) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 385 | [zingnews.vn](https://zingnews.vn) | 🟡 Partial | WebDriver failed during Back. |
-| 386 | [detik.com](https://detik.com) | 🟡 Partial | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
-| 387 | [kompas.com](https://kompas.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 388 | [tribunnews.com](https://tribunnews.com) | 🟡 Partial | WebDriver failed during Back. |
-| 389 | [tokopedia.com](https://tokopedia.com) | 🟡 Partial | Browser reported no live page. Chromium returned page data. |
-| 390 | [bukalapak.com](https://bukalapak.com) | 🟡 Partial | Browser reported no live page. Chromium returned page data. |
-| 391 | [yandex.ru](https://yandex.ru) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 392 | [mail.ru](https://mail.ru) | 🟡 Partial | The Browser request timed out. A retry returned page data. Chromium returned page data. |
-| 393 | [vk.com](https://vk.com) | 🟡 Partial | The Browser request timed out. A retry returned page data. Chromium returned page data. |
-| 394 | [ok.ru](https://ok.ru) | 🟡 Partial | Links 65 / 64. Navigation was recorded only in Chromium. |
-| 395 | [avito.ru](https://avito.ru) | 🟡 Partial | The Browser request timed out. A retry returned page data. Chromium returned page data. |
-| 396 | [wildberries.ru](https://wildberries.ru) | 🟡 Partial | Links 0 / 4. |
-| 397 | [ozon.ru](https://ozon.ru) | 🟡 Partial | Browser reported no live page. Chromium returned page data. |
-| 398 | [habr.com](https://habr.com) | 🟡 Partial | Links 31 / 955. Navigation was recorded only in Chromium. |
-| 399 | [fonts.google.com](https://fonts.google.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 400 | [bilibili.com](https://bilibili.com) | 🟡 Partial | **MINI-BOSS** Dense CJK typography, floating danmaku bullet comments over HTML5 video, and heavy SPA routing. **Sweep** · Browser served English and Chromium served Chinese. Playback and danmaku were unverified. |
+| # | Website | Status | Load (ms) | First render (ms) | Notes |
+| ---: | --- | --- | ---: | ---: | --- |
+| 301 | [yahoo.co.jp](https://yahoo.co.jp) | 🟡 Partial |  |  | Links 20 / 20. |
+| 302 | [rakuten.co.jp](https://rakuten.co.jp) | 🟡 Partial |  |  | Browser reported no live page. Chromium returned page data. |
+| 303 | [amazon.co.jp](https://amazon.co.jp) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 304 | [mercari.com/jp/](https://mercari.com/jp/) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 305 | [kakaku.com](https://kakaku.com) | 🟡 Partial |  |  | The Shift_JIS title contained replacement characters. [#1049](https://github.com/lucid-softworks/browser/issues/1049) |
+| 306 | [tabelog.com](https://tabelog.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 307 | [cookpad.com](https://cookpad.com) | 🟡 Partial |  |  | Links 80 / 135. Navigation was recorded only in Chromium. |
+| 308 | [hatena.ne.jp](https://hatena.ne.jp) | 🟡 Partial |  |  | Links 0 / 476. |
+| 309 | [ameblo.jp](https://ameblo.jp) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “全部教えて！と言われる美容法”. |
+| 310 | [livedoor.jp](https://livedoor.jp) | 🟡 Partial |  |  | Browser reported no live page. Chromium reported a TLS error. |
+| 311 | [fc2.com](https://fc2.com) | 🟡 Partial |  |  | Both reached the same URL via “FC2 Total Web Solutions”. Back restored the original URL in Browser. |
+| 312 | [pixiv.net](https://pixiv.net) | 🟡 Partial |  |  | Links 54 / 42. |
+| 313 | [nicovideo.jp](https://nicovideo.jp) | 🟡 Partial |  |  | The Browser request timed out. A retry returned page data. Chromium returned page data. |
+| 314 | [dmm.com](https://dmm.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “宅配レンタル”. |
+| 315 | [nhk.or.jp](https://nhk.or.jp) | 🟡 Partial |  |  | Browser reported no live page. Chromium could not resolve the hostname. |
+| 316 | [asahi.com](https://asahi.com) | 🟡 Partial |  |  | Browser reported no live page. Chromium returned page data. |
+| 317 | [yomiuri.co.jp](https://yomiuri.co.jp) | 🟡 Partial |  |  | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
+| 318 | [mainichi.jp](https://mainichi.jp) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 319 | [nikkei.com](https://nikkei.com) | 🟡 Partial |  |  | WebDriver failed during Back. |
+| 320 | [naver.com](https://naver.com) | 🟡 Partial |  |  | The Browser request timed out. A retry returned page data. Chromium returned page data. |
+| 321 | [daum.net](https://daum.net) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 322 | [kakao.com](https://kakao.com) | 🟡 Partial |  |  | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
+| 323 | [coupang.com](https://coupang.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 324 | [gmarket.co.kr](https://gmarket.co.kr) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 325 | [11st.co.kr](https://11st.co.kr) | 🟡 Partial |  |  | Browser reported no live page. Chromium reported a network change. |
+| 326 | [namu.wiki](https://namu.wiki) | 🟡 Partial |  |  | Browser navigated via “최근 변경”. |
+| 327 | [dcinside.com](https://dcinside.com) | 🟡 Partial |  |  | Browser reported no live page. Chromium returned page data. |
+| 328 | [ruliweb.com](https://ruliweb.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 329 | [chosun.com](https://chosun.com) | 🟡 Partial |  |  | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
+| 330 | [joongang.co.kr](https://joongang.co.kr) | 🟡 Partial |  |  | Browser reported no live page. Chromium reported a network change. |
+| 331 | [baidu.com](https://baidu.com) | 🟡 Partial |  |  | Links 69 / 69. |
+| 332 | [qq.com](https://qq.com) | 🟡 Partial |  |  | The Browser request timed out. A retry returned page data. Chromium returned page data. |
+| 333 | [weibo.com](https://weibo.com) | 🟡 Partial |  |  | Browser returned page data. Chromium reported a network change. |
+| 334 | [zhihu.com](https://zhihu.com) | 🟡 Partial |  |  | WebDriver failed during Back. |
+| 335 | [bilibili.com](https://bilibili.com) | 🟡 Partial |  |  | Links 84 / 35. |
+| 336 | [douban.com](https://douban.com) | 🟡 Partial |  |  | Browser navigated via “下载豆瓣 App”. Back restored the original URL in Browser. |
+| 337 | [sina.com.cn](https://sina.com.cn) | 🟡 Partial |  |  | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
+| 338 | [sohu.com](https://sohu.com) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 339 | [163.com](https://163.com) | 🟡 Partial |  |  | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
+| 340 | [csdn.net](https://csdn.net) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 341 | [jianshu.com](https://jianshu.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “注册”. Chromium navigated. |
+| 342 | [xiaohongshu.com](https://xiaohongshu.com) | 🟡 Partial |  |  | Navigation aborted the WebDriver process in two fresh sessions. [#1048](https://github.com/lucid-softworks/browser/issues/1048) |
+| 343 | [douyin.com](https://douyin.com) | 🟡 Partial |  |  | The Browser request timed out. A retry returned page data. Chromium returned page data. |
+| 344 | [ptt.cc](https://ptt.cc) | 🟡 Partial |  |  | Browser reported no live page. Chromium reported a TLS error. |
+| 345 | [dcard.tw](https://dcard.tw) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 346 | [gamer.com.tw](https://gamer.com.tw) | 🟡 Partial |  |  | Links 151 / 908. |
+| 347 | [udn.com](https://udn.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “我的新聞”. Chromium navigated. |
+| 348 | [ltn.com.tw](https://ltn.com.tw) | 🟡 Partial |  |  | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
+| 349 | [chinatimes.com](https://chinatimes.com) | 🟡 Partial |  |  | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
+| 350 | [lihkg.com](https://lihkg.com) | 🟡 Partial |  |  | The forum stayed in the loading state without a thread list. [#1051](https://github.com/lucid-softworks/browser/issues/1051) |
+| 351 | [aljazeera.net](https://aljazeera.net) | 🟡 Partial |  |  | The Arabic title loaded above a blank page. [#1052](https://github.com/lucid-softworks/browser/issues/1052) |
+| 352 | [alarabiya.net](https://alarabiya.net) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 353 | [skynewsarabia.com](https://skynewsarabia.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “أخبار”. Chromium navigated. |
+| 354 | [youm7.com](https://youm7.com) | 🟡 Partial |  |  | WebDriver failed during the click or follow-up check. |
+| 355 | [kooora.com](https://kooora.com) | 🟡 Partial |  |  | The Browser request timed out. A retry returned page data. Chromium returned page data. |
+| 356 | [mawdoo3.com](https://mawdoo3.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “أجدد المقالات”. |
+| 357 | [souq.com](https://souq.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 358 | [noon.com](https://noon.com) | 🟡 Partial |  |  | Browser reported no live page. Chromium returned page data. |
+| 359 | [haraj.com.sa](https://haraj.com.sa) | 🟡 Partial |  |  | Links 195 / 194. Navigation was recorded only in Chromium. |
+| 360 | [ynet.co.il](https://ynet.co.il) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 361 | [walla.co.il](https://walla.co.il) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 362 | [mako.co.il](https://mako.co.il) | 🟡 Partial |  |  | Links 361 / 1. |
+| 363 | [haaretz.co.il](https://haaretz.co.il) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “חיפוש”. Chromium navigated. |
+| 364 | [rotter.net](https://rotter.net) | 🟡 Partial |  |  | Browser decoded Windows-1255 Hebrew as UTF-8. [#1049](https://github.com/lucid-softworks/browser/issues/1049) |
+| 365 | [digikala.com](https://digikala.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 366 | [aparat.com](https://aparat.com) | 🟡 Partial |  |  | The video homepage stalled on a placeholder header. [#1053](https://github.com/lucid-softworks/browser/issues/1053) |
+| 367 | [varzesh3.com](https://varzesh3.com) | 🟡 Partial |  |  | Browser reported no live page. Chromium could not resolve the hostname. |
+| 368 | [divar.ir](https://divar.ir) | 🟡 Partial |  |  | Links 0 / 21. Navigation was recorded only in Chromium. |
+| 369 | [timesofindia.indiatimes.com](https://timesofindia.indiatimes.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 370 | [ndtv.com](https://ndtv.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 371 | [bhaskar.com](https://bhaskar.com) | 🟡 Partial |  |  | Both reached the same URL via “Privacy Policy”. |
+| 372 | [jagran.com](https://jagran.com) | 🟡 Partial |  |  | Browser navigated via “राशिफल”. Back restored the original URL in Browser. |
+| 373 | [amarujala.com](https://amarujala.com) | 🟡 Partial |  |  | Browser navigated via “India News”. Back restored the original URL in Browser. |
+| 374 | [manoramaonline.com](https://manoramaonline.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 375 | [dailythanthi.com](https://dailythanthi.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 376 | [eenadu.net](https://eenadu.net) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 377 | [prothomalo.com](https://prothomalo.com) | 🟡 Partial |  |  | Links 140 / 819. Navigation was recorded only in Chromium. |
+| 378 | [pantip.com](https://pantip.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 379 | [sanook.com](https://sanook.com) | 🟡 Partial |  |  | Browser navigated via “เรื่องฮอต”. Back restored the original URL in Browser. |
+| 380 | [kapook.com](https://kapook.com) | 🟡 Partial |  |  | Links 504 / 1,159. |
+| 381 | [thairath.co.th](https://thairath.co.th) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 382 | [vnexpress.net](https://vnexpress.net) | 🟡 Partial |  |  | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
+| 383 | [dantri.com.vn](https://dantri.com.vn) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 384 | [tuoitre.vn](https://tuoitre.vn) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 385 | [zingnews.vn](https://zingnews.vn) | 🟡 Partial |  |  | WebDriver failed during Back. |
+| 386 | [detik.com](https://detik.com) | 🟡 Partial |  |  | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
+| 387 | [kompas.com](https://kompas.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 388 | [tribunnews.com](https://tribunnews.com) | 🟡 Partial |  |  | WebDriver failed during Back. |
+| 389 | [tokopedia.com](https://tokopedia.com) | 🟡 Partial |  |  | Browser reported no live page. Chromium returned page data. |
+| 390 | [bukalapak.com](https://bukalapak.com) | 🟡 Partial |  |  | Browser reported no live page. Chromium returned page data. |
+| 391 | [yandex.ru](https://yandex.ru) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 392 | [mail.ru](https://mail.ru) | 🟡 Partial |  |  | The Browser request timed out. A retry returned page data. Chromium returned page data. |
+| 393 | [vk.com](https://vk.com) | 🟡 Partial |  |  | The Browser request timed out. A retry returned page data. Chromium returned page data. |
+| 394 | [ok.ru](https://ok.ru) | 🟡 Partial |  |  | Links 65 / 64. Navigation was recorded only in Chromium. |
+| 395 | [avito.ru](https://avito.ru) | 🟡 Partial |  |  | The Browser request timed out. A retry returned page data. Chromium returned page data. |
+| 396 | [wildberries.ru](https://wildberries.ru) | 🟡 Partial |  |  | Links 0 / 4. |
+| 397 | [ozon.ru](https://ozon.ru) | 🟡 Partial |  |  | Browser reported no live page. Chromium returned page data. |
+| 398 | [habr.com](https://habr.com) | 🟡 Partial |  |  | Links 31 / 955. Navigation was recorded only in Chromium. |
+| 399 | [fonts.google.com](https://fonts.google.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 400 | [bilibili.com](https://bilibili.com) | 🟡 Partial |  |  | **MINI-BOSS** Dense CJK typography, floating danmaku bullet comments over HTML5 video, and heavy SPA routing. **Sweep** · Browser served English and Chromium served Chinese. Playback and danmaku were unverified. |
 
 ## Tier 5
 
@@ -479,108 +501,108 @@ Bidirectional (BiDi) text layout, vertical writing modes, CJK font fallback, com
 
 Strict CSP/CORS, OAuth2/SAML redirects, massive client-side routing, virtualized tables, and heavy JS frameworks.
 
-| # | Website | Status | Notes |
-| ---: | --- | --- | --- |
-| 401 | [salesforce.com](https://salesforce.com) | 🟡 Partial | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
-| 402 | [hubspot.com](https://hubspot.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 403 | [zendesk.com](https://zendesk.com) | 🟡 Partial | The Browser request timed out. A retry returned page data. Chromium returned page data. |
-| 404 | [servicenow.com](https://servicenow.com) | 🟡 Partial | Browser showed an access or server error. |
-| 405 | [workday.com](https://workday.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 406 | [sap.com](https://sap.com) | 🟡 Partial | Chromium showed an access or server error. |
-| 407 | [oracle.com](https://oracle.com) | 🟡 Partial | Browser showed an access or server error. |
-| 408 | [ibm.com](https://ibm.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 409 | [atlassian.com](https://atlassian.com) | 🟡 Partial | Links 283 / 287. The Chromium interaction check failed. |
-| 410 | [jira.atlassian.com](https://jira.atlassian.com) | 🟡 Partial | Links 83 / 106. |
-| 411 | [confluence.atlassian.com](https://confluence.atlassian.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Documentation”. |
-| 412 | [trello.com](https://trello.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 413 | [asana.com](https://asana.com) | 🟡 Partial | The Browser request timed out. A retry returned page data. Chromium returned page data. |
-| 414 | [monday.com](https://monday.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 415 | [clickup.com](https://clickup.com) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 416 | [linear.app](https://linear.app) | 🟡 Partial | The Browser URL stayed unchanged after clicking the selected link. Chromium navigated. |
-| 417 | [shortcut.com](https://shortcut.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking the selected link. |
-| 418 | [basecamp.com](https://basecamp.com) | 🟡 Partial | The Browser request timed out. A retry returned page data. Chromium returned page data. |
-| 419 | [smartsheet.com](https://smartsheet.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 420 | [airtable.com](https://airtable.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Explore the platform”. |
-| 421 | [coda.io](https://coda.io) | 🟡 Partial | The Browser request timed out. A retry returned page data. Chromium returned page data. |
-| 422 | [notion.so](https://notion.so) | 🟡 Partial | Links 98 / 95. Navigation was recorded only in Chromium. |
-| 423 | [evernote.com](https://evernote.com) | 🟡 Partial | Browser navigated via “AI Features”. Back restored the original URL in Browser. |
-| 424 | [onenote.com](https://onenote.com) | 🟡 Partial | Links 18 / 18. |
-| 425 | [dropbox.com](https://dropbox.com) | 🟡 Partial | The application root had zero height and the homepage stayed blank. [#1054](https://github.com/lucid-softworks/browser/issues/1054) |
-| 426 | [box.com](https://box.com) | 🟡 Partial | Links 197 / 185. The Chromium interaction check failed. |
-| 427 | [onedrive.live.com](https://onedrive.live.com) | 🟡 Partial | Only Chromium exposed a video element. |
-| 428 | [icloud.com](https://icloud.com) | 🟡 Partial | The redirect left only the iCloud header visible. [#1065](https://github.com/lucid-softworks/browser/issues/1065) |
-| 429 | [mega.nz](https://mega.nz) | 🟡 Partial | Both reached the same URL via “Business”. Back restored the original URL in Browser. |
-| 430 | [wetransfer.com](https://wetransfer.com) | 🟡 Partial | Only a faint logo appeared without Send or Request. [#1055](https://github.com/lucid-softworks/browser/issues/1055) |
-| 431 | [docusign.com](https://docusign.com) | 🟡 Partial | Links 164 / 205. The Chromium interaction check failed. |
-| 432 | [hellosign.com](https://hellosign.com) | 🟡 Partial | Both reached the same URL via “Developers”. Back restored the original URL in Browser. |
-| 433 | [pandadoc.com](https://pandadoc.com) | 🟡 Partial | WebDriver failed during the click or follow-up check. |
-| 434 | [stripe.com](https://stripe.com) | 🟡 Partial | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
-| 435 | [dashboard.stripe.com](https://dashboard.stripe.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Forgot your password?”. Chromium navigated. |
-| 436 | [paypal.com](https://paypal.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 437 | [squareup.com](https://squareup.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 438 | [adyen.com](https://adyen.com) | 🟡 Partial | The Browser request timed out. A retry returned page data. Chromium returned page data. |
-| 439 | [wise.com](https://wise.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Explore API integrations”. |
-| 440 | [revolut.com](https://revolut.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 441 | [coinbase.com](https://coinbase.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 442 | [binance.com](https://binance.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 443 | [kraken.com](https://kraken.com) | 🟡 Partial | WebDriver failed during the click or follow-up check. |
-| 444 | [robinhood.com](https://robinhood.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 445 | [fidelity.com](https://fidelity.com) | 🟡 Partial | Browser showed an access or server error. |
-| 446 | [schwab.com](https://schwab.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 447 | [vanguard.com](https://vanguard.com) | 🟡 Partial | Links 27 / 39. Navigation was recorded only in Chromium. |
-| 448 | [chase.com](https://chase.com) | 🟡 Partial | Both reached the same URL via “Search”. Back restored the original URL in Browser. |
-| 449 | [bankofamerica.com](https://bankofamerica.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 450 | [wellsfargo.com](https://wellsfargo.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “About Wells Fargo”. |
-| 451 | [citi.com](https://citi.com) | 🟡 Partial | Links 47 / 76. Navigation was recorded only in Chromium. |
-| 452 | [capitalone.com](https://capitalone.com) | 🟡 Partial | Both reached the same URL via “Credit Cards”. Back restored the original URL in Browser. |
-| 453 | [americanexpress.com](https://americanexpress.com) | 🟡 Partial | Links 124 / 125. The Chromium interaction check failed. |
-| 454 | [intuit.com](https://intuit.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 455 | [quickbooks.intuit.com](https://quickbooks.intuit.com) | 🟡 Partial | Browser reported no live page. Chromium returned page data. |
-| 456 | [turbotax.intuit.com](https://turbotax.intuit.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 457 | [xero.com](https://xero.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Explore the Partner Programme”. |
-| 458 | [freshbooks.com](https://freshbooks.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 459 | [gusto.com](https://gusto.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 460 | [adp.com](https://adp.com) | 🟡 Partial | Browser showed an access or server error. |
-| 461 | [console.aws.amazon.com](https://console.aws.amazon.com) | 🟡 Partial | Links 0 / 8. |
-| 462 | [portal.azure.com](https://portal.azure.com) | 🟡 Partial | Links 5 / 0. |
-| 463 | [console.cloud.google.com](https://console.cloud.google.com) | 🟡 Partial | Links 4 / 4. |
-| 464 | [cloudflare.com](https://cloudflare.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 465 | [dash.cloudflare.com](https://dash.cloudflare.com) | 🟡 Partial | The dashboard stalled before sign-in. [#1056](https://github.com/lucid-softworks/browser/issues/1056) |
-| 466 | [digitalocean.com](https://digitalocean.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Browse all products”. |
-| 467 | [linode.com](https://linode.com) | 🟡 Partial | Browser showed an access or server error. |
-| 468 | [vultr.com](https://vultr.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 469 | [heroku.com](https://heroku.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 470 | [vercel.com](https://vercel.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Docs”. |
-| 471 | [netlify.com](https://netlify.com) | 🟡 Partial | Links 94 / 97. The Chromium interaction check failed. |
-| 472 | [render.com](https://render.com) | 🟡 Partial | WebDriver failed during the click or follow-up check. |
-| 473 | [railway.app](https://railway.app) | 🟡 Partial | Both reached the same URL via “Learn more →”. Back restored the original URL in Browser. |
-| 474 | [fly.io](https://fly.io) | 🟡 Partial | WebDriver failed during Back. |
-| 475 | [supabase.com](https://supabase.com) | 🟡 Partial | Both reached the same URL via “Docs”. Back restored the original URL in Browser. |
-| 476 | [firebase.google.com](https://firebase.google.com) | 🟡 Partial | The Browser request timed out. A retry returned page data. Chromium returned page data. |
-| 477 | [mongodb.com](https://mongodb.com) | 🟡 Partial | The Browser request timed out. A retry returned page data. Chromium returned page data. |
-| 478 | [datadoghq.com](https://datadoghq.com) | 🟡 Partial | The Browser request timed out. A retry returned page data. Chromium returned page data. |
-| 479 | [newrelic.com](https://newrelic.com) | 🟡 Partial | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
-| 480 | [sentry.io](https://sentry.io) | 🟡 Partial | Browser navigated via “Error Monitoring”. Back restored the original URL in Browser. |
-| 481 | [grafana.com](https://grafana.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Explore AI models”. Chromium navigated. |
-| 482 | [kibana.elastic.co](https://kibana.elastic.co) | 🟡 Partial | Browser reported no live page. Chromium could not resolve the hostname. |
-| 483 | [splunk.com](https://splunk.com) | 🟡 Partial | Browser showed an access or server error. |
-| 484 | [pagerduty.com](https://pagerduty.com) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 485 | [postman.com](https://postman.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “What's New”. |
-| 486 | [swagger.io](https://swagger.io) | 🟡 Partial | Browser navigated via “Docs”. Back restored the original URL in Browser. |
-| 487 | [github.com](https://github.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 488 | [gitlab.com](https://gitlab.com) | 🟡 Partial | Links 187 / 190. The Chromium interaction check failed. |
-| 489 | [bitbucket.org](https://bitbucket.org) | 🟡 Partial | Links 61 / 64. |
-| 490 | [dev.azure.com](https://dev.azure.com) | 🟡 Partial | Browser reported no live page. Chromium returned page data. |
-| 491 | [docker.com](https://docker.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Products”. Chromium navigated. |
-| 492 | [hub.docker.com](https://hub.docker.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 493 | [npmjs.com](https://npmjs.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 494 | [huggingface.co](https://huggingface.co) | 🟡 Partial | Both reached the same URL via “Docs”. Back restored the original URL in Browser. |
-| 495 | [kaggle.com](https://kaggle.com) | 🟡 Partial | The title loaded but the application root stayed empty. [#1057](https://github.com/lucid-softworks/browser/issues/1057) |
-| 496 | [colab.research.google.com](https://colab.research.google.com) | 🟡 Partial | Links 2 / 2. |
-| 497 | [replit.com](https://replit.com) | 🟡 Partial | Links 98 / 100. The Chromium interaction check failed. |
-| 498 | [codesandbox.io](https://codesandbox.io) | 🟡 Partial | Both reached the same URL via “Features”. Back restored the original URL in Browser. |
-| 499 | [stackblitz.com](https://stackblitz.com) | 🟡 Partial | Links 26 / 26. |
-| 500 | [stackblitz.com](https://stackblitz.com) | 🟡 Partial | **MINI-BOSS** WebContainers running Node.js inside the browser via WebAssembly, SharedArrayBuffer, and Service Workers. **Sweep** · Both returned landing page content. WebContainers execution was unverified. |
+| # | Website | Status | Load (ms) | First render (ms) | Notes |
+| ---: | --- | --- | ---: | ---: | --- |
+| 401 | [salesforce.com](https://salesforce.com) | 🟡 Partial |  |  | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
+| 402 | [hubspot.com](https://hubspot.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 403 | [zendesk.com](https://zendesk.com) | 🟡 Partial |  |  | The Browser request timed out. A retry returned page data. Chromium returned page data. |
+| 404 | [servicenow.com](https://servicenow.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 405 | [workday.com](https://workday.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 406 | [sap.com](https://sap.com) | 🟡 Partial |  |  | Chromium showed an access or server error. |
+| 407 | [oracle.com](https://oracle.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 408 | [ibm.com](https://ibm.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 409 | [atlassian.com](https://atlassian.com) | 🟡 Partial |  |  | Links 283 / 287. The Chromium interaction check failed. |
+| 410 | [jira.atlassian.com](https://jira.atlassian.com) | 🟡 Partial |  |  | Links 83 / 106. |
+| 411 | [confluence.atlassian.com](https://confluence.atlassian.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Documentation”. |
+| 412 | [trello.com](https://trello.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 413 | [asana.com](https://asana.com) | 🟡 Partial |  |  | The Browser request timed out. A retry returned page data. Chromium returned page data. |
+| 414 | [monday.com](https://monday.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 415 | [clickup.com](https://clickup.com) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 416 | [linear.app](https://linear.app) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking the selected link. Chromium navigated. |
+| 417 | [shortcut.com](https://shortcut.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking the selected link. |
+| 418 | [basecamp.com](https://basecamp.com) | 🟡 Partial |  |  | The Browser request timed out. A retry returned page data. Chromium returned page data. |
+| 419 | [smartsheet.com](https://smartsheet.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 420 | [airtable.com](https://airtable.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Explore the platform”. |
+| 421 | [coda.io](https://coda.io) | 🟡 Partial |  |  | The Browser request timed out. A retry returned page data. Chromium returned page data. |
+| 422 | [notion.so](https://notion.so) | 🟡 Partial |  |  | Links 98 / 95. Navigation was recorded only in Chromium. |
+| 423 | [evernote.com](https://evernote.com) | 🟡 Partial |  |  | Browser navigated via “AI Features”. Back restored the original URL in Browser. |
+| 424 | [onenote.com](https://onenote.com) | 🟡 Partial |  |  | Links 18 / 18. |
+| 425 | [dropbox.com](https://dropbox.com) | 🟡 Partial |  |  | The application root had zero height and the homepage stayed blank. [#1054](https://github.com/lucid-softworks/browser/issues/1054) |
+| 426 | [box.com](https://box.com) | 🟡 Partial |  |  | Links 197 / 185. The Chromium interaction check failed. |
+| 427 | [onedrive.live.com](https://onedrive.live.com) | 🟡 Partial |  |  | Only Chromium exposed a video element. |
+| 428 | [icloud.com](https://icloud.com) | 🟡 Partial |  |  | The redirect left only the iCloud header visible. [#1065](https://github.com/lucid-softworks/browser/issues/1065) |
+| 429 | [mega.nz](https://mega.nz) | 🟡 Partial |  |  | Both reached the same URL via “Business”. Back restored the original URL in Browser. |
+| 430 | [wetransfer.com](https://wetransfer.com) | 🟡 Partial |  |  | Only a faint logo appeared without Send or Request. [#1055](https://github.com/lucid-softworks/browser/issues/1055) |
+| 431 | [docusign.com](https://docusign.com) | 🟡 Partial |  |  | Links 164 / 205. The Chromium interaction check failed. |
+| 432 | [hellosign.com](https://hellosign.com) | 🟡 Partial |  |  | Both reached the same URL via “Developers”. Back restored the original URL in Browser. |
+| 433 | [pandadoc.com](https://pandadoc.com) | 🟡 Partial |  |  | WebDriver failed during the click or follow-up check. |
+| 434 | [stripe.com](https://stripe.com) | 🟡 Partial |  |  | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
+| 435 | [dashboard.stripe.com](https://dashboard.stripe.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Forgot your password?”. Chromium navigated. |
+| 436 | [paypal.com](https://paypal.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 437 | [squareup.com](https://squareup.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 438 | [adyen.com](https://adyen.com) | 🟡 Partial |  |  | The Browser request timed out. A retry returned page data. Chromium returned page data. |
+| 439 | [wise.com](https://wise.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Explore API integrations”. |
+| 440 | [revolut.com](https://revolut.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 441 | [coinbase.com](https://coinbase.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 442 | [binance.com](https://binance.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 443 | [kraken.com](https://kraken.com) | 🟡 Partial |  |  | WebDriver failed during the click or follow-up check. |
+| 444 | [robinhood.com](https://robinhood.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 445 | [fidelity.com](https://fidelity.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 446 | [schwab.com](https://schwab.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 447 | [vanguard.com](https://vanguard.com) | 🟡 Partial |  |  | Links 27 / 39. Navigation was recorded only in Chromium. |
+| 448 | [chase.com](https://chase.com) | 🟡 Partial |  |  | Both reached the same URL via “Search”. Back restored the original URL in Browser. |
+| 449 | [bankofamerica.com](https://bankofamerica.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 450 | [wellsfargo.com](https://wellsfargo.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “About Wells Fargo”. |
+| 451 | [citi.com](https://citi.com) | 🟡 Partial |  |  | Links 47 / 76. Navigation was recorded only in Chromium. |
+| 452 | [capitalone.com](https://capitalone.com) | 🟡 Partial |  |  | Both reached the same URL via “Credit Cards”. Back restored the original URL in Browser. |
+| 453 | [americanexpress.com](https://americanexpress.com) | 🟡 Partial |  |  | Links 124 / 125. The Chromium interaction check failed. |
+| 454 | [intuit.com](https://intuit.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 455 | [quickbooks.intuit.com](https://quickbooks.intuit.com) | 🟡 Partial |  |  | Browser reported no live page. Chromium returned page data. |
+| 456 | [turbotax.intuit.com](https://turbotax.intuit.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 457 | [xero.com](https://xero.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Explore the Partner Programme”. |
+| 458 | [freshbooks.com](https://freshbooks.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 459 | [gusto.com](https://gusto.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 460 | [adp.com](https://adp.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 461 | [console.aws.amazon.com](https://console.aws.amazon.com) | 🟡 Partial |  |  | Links 0 / 8. |
+| 462 | [portal.azure.com](https://portal.azure.com) | 🟡 Partial |  |  | Links 5 / 0. |
+| 463 | [console.cloud.google.com](https://console.cloud.google.com) | 🟡 Partial |  |  | Links 4 / 4. |
+| 464 | [cloudflare.com](https://cloudflare.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 465 | [dash.cloudflare.com](https://dash.cloudflare.com) | 🟡 Partial |  |  | The dashboard stalled before sign-in. [#1056](https://github.com/lucid-softworks/browser/issues/1056) |
+| 466 | [digitalocean.com](https://digitalocean.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Browse all products”. |
+| 467 | [linode.com](https://linode.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 468 | [vultr.com](https://vultr.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 469 | [heroku.com](https://heroku.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 470 | [vercel.com](https://vercel.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Docs”. |
+| 471 | [netlify.com](https://netlify.com) | 🟡 Partial |  |  | Links 94 / 97. The Chromium interaction check failed. |
+| 472 | [render.com](https://render.com) | 🟡 Partial |  |  | WebDriver failed during the click or follow-up check. |
+| 473 | [railway.app](https://railway.app) | 🟡 Partial |  |  | Both reached the same URL via “Learn more →”. Back restored the original URL in Browser. |
+| 474 | [fly.io](https://fly.io) | 🟡 Partial |  |  | WebDriver failed during Back. |
+| 475 | [supabase.com](https://supabase.com) | 🟡 Partial |  |  | Both reached the same URL via “Docs”. Back restored the original URL in Browser. |
+| 476 | [firebase.google.com](https://firebase.google.com) | 🟡 Partial |  |  | The Browser request timed out. A retry returned page data. Chromium returned page data. |
+| 477 | [mongodb.com](https://mongodb.com) | 🟡 Partial |  |  | The Browser request timed out. A retry returned page data. Chromium returned page data. |
+| 478 | [datadoghq.com](https://datadoghq.com) | 🟡 Partial |  |  | The Browser request timed out. A retry returned page data. Chromium returned page data. |
+| 479 | [newrelic.com](https://newrelic.com) | 🟡 Partial |  |  | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
+| 480 | [sentry.io](https://sentry.io) | 🟡 Partial |  |  | Browser navigated via “Error Monitoring”. Back restored the original URL in Browser. |
+| 481 | [grafana.com](https://grafana.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Explore AI models”. Chromium navigated. |
+| 482 | [kibana.elastic.co](https://kibana.elastic.co) | 🟡 Partial |  |  | Browser reported no live page. Chromium could not resolve the hostname. |
+| 483 | [splunk.com](https://splunk.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 484 | [pagerduty.com](https://pagerduty.com) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 485 | [postman.com](https://postman.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “What's New”. |
+| 486 | [swagger.io](https://swagger.io) | 🟡 Partial |  |  | Browser navigated via “Docs”. Back restored the original URL in Browser. |
+| 487 | [github.com](https://github.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 488 | [gitlab.com](https://gitlab.com) | 🟡 Partial |  |  | Links 187 / 190. The Chromium interaction check failed. |
+| 489 | [bitbucket.org](https://bitbucket.org) | 🟡 Partial |  |  | Links 61 / 64. |
+| 490 | [dev.azure.com](https://dev.azure.com) | 🟡 Partial |  |  | Browser reported no live page. Chromium returned page data. |
+| 491 | [docker.com](https://docker.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Products”. Chromium navigated. |
+| 492 | [hub.docker.com](https://hub.docker.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 493 | [npmjs.com](https://npmjs.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 494 | [huggingface.co](https://huggingface.co) | 🟡 Partial |  |  | Both reached the same URL via “Docs”. Back restored the original URL in Browser. |
+| 495 | [kaggle.com](https://kaggle.com) | 🟡 Partial |  |  | The title loaded but the application root stayed empty. [#1057](https://github.com/lucid-softworks/browser/issues/1057) |
+| 496 | [colab.research.google.com](https://colab.research.google.com) | 🟡 Partial |  |  | Links 2 / 2. |
+| 497 | [replit.com](https://replit.com) | 🟡 Partial |  |  | Links 98 / 100. The Chromium interaction check failed. |
+| 498 | [codesandbox.io](https://codesandbox.io) | 🟡 Partial |  |  | Both reached the same URL via “Features”. Back restored the original URL in Browser. |
+| 499 | [stackblitz.com](https://stackblitz.com) | 🟡 Partial |  |  | Links 26 / 26. |
+| 500 | [stackblitz.com](https://stackblitz.com) | 🟡 Partial |  |  | **MINI-BOSS** WebContainers running Node.js inside the browser via WebAssembly, SharedArrayBuffer, and Service Workers. **Sweep** · Both returned landing page content. WebContainers execution was unverified. |
 
 ## Tier 6
 
@@ -588,108 +610,108 @@ Strict CSP/CORS, OAuth2/SAML redirects, massive client-side routing, virtualized
 
 IntersectionObserver, DOM node recycling, WebSockets, inline video autoplay, and complex CSS Grid/Flexbox.
 
-| # | Website | Status | Notes |
-| ---: | --- | --- | --- |
-| 501 | [facebook.com](https://facebook.com) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 502 | [instagram.com](https://instagram.com) | 🟡 Partial | Instagram stalled on its splash screen. [#1058](https://github.com/lucid-softworks/browser/issues/1058) |
-| 503 | [threads.net](https://threads.net) | 🟡 Partial | The signed-out feed stayed blank. [#1058](https://github.com/lucid-softworks/browser/issues/1058) |
-| 504 | [x.com](https://x.com) | 🟡 Partial | Links 20 / 17. Navigation was recorded only in Chromium. |
-| 505 | [bsky.app](https://bsky.app) | 🟡 Partial | Links 0 / 13. |
-| 506 | [mastodon.social](https://mastodon.social) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 507 | [reddit.com](https://reddit.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 508 | [old.reddit.com](https://old.reddit.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 509 | [linkedin.com](https://linkedin.com) | 🟡 Partial | Browser navigated via “Games”. Back restored the original URL in Browser. |
-| 510 | [pinterest.com](https://pinterest.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 511 | [tumblr.com](https://tumblr.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Explore”. |
-| 512 | [tiktok.com](https://tiktok.com) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 513 | [snapchat.com](https://snapchat.com) | 🟡 Partial | Browser navigated via the selected link. Back restored the original URL in Browser. |
-| 514 | [web.snapchat.com](https://web.snapchat.com) | 🟡 Partial | Links 1 / 117. Navigation was recorded only in Chromium. |
-| 515 | [quora.com](https://quora.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 516 | [medium.com](https://medium.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 517 | [substack.com](https://substack.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Culture”. Chromium navigated. |
-| 518 | [patreon.com](https://patreon.com) | 🟡 Partial | Links 169 / 169. |
-| 519 | [ko-fi.com](https://ko-fi.com) | 🟡 Partial | Both reached the same URL via “How it works”. Back restored the original URL in Browser. |
-| 520 | [buymeacoffee.com](https://buymeacoffee.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 521 | [kickstarter.com](https://kickstarter.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 522 | [indiegogo.com](https://indiegogo.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 523 | [gofundme.com](https://gofundme.com) | 🟡 Partial | Both reached the same URL via “Search”. Back restored the original URL in Browser. |
-| 524 | [goodreads.com](https://goodreads.com) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 525 | [letterboxd.com](https://letterboxd.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 526 | [rateyourmusic.com](https://rateyourmusic.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 527 | [discogs.com](https://discogs.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 528 | [last.fm](https://last.fm) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 529 | [genius.com](https://genius.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking the selected link. Chromium navigated. |
-| 530 | [imdb.com](https://imdb.com) | 🟡 Partial | Browser returned a challenge page. |
-| 531 | [rottentomatoes.com](https://rottentomatoes.com) | 🟡 Partial | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
-| 532 | [metacritic.com](https://metacritic.com) | 🟡 Partial | WebDriver failed while locating the link. |
-| 533 | [myanimelist.net](https://myanimelist.net) | 🟡 Partial | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
-| 534 | [anilist.co](https://anilist.co) | 🟡 Partial | Browser navigated via “search”. |
-| 535 | [vndb.org](https://vndb.org) | 🟡 Partial | WebDriver failed during the click or follow-up check. |
-| 536 | [howlongtobeat.com](https://howlongtobeat.com) | 🟡 Partial | Browser navigated via “Games of 2026 ▸”. Back restored the original URL in Browser. |
-| 537 | [backloggd.com](https://backloggd.com) | 🟡 Partial | Browser navigated via “Games”. Back restored the original URL in Browser. |
-| 538 | [boardgamegeek.com](https://boardgamegeek.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 539 | [strava.com](https://strava.com) | 🟡 Partial | WebDriver failed during the click or follow-up check. |
-| 540 | [alltrails.com](https://alltrails.com) | 🟡 Partial | Links 1 / 135. The Chromium interaction check failed. |
-| 541 | [komoot.com](https://komoot.com) | 🟡 Partial | Browser navigated via “Features”. Back restored the original URL in Browser. |
-| 542 | [untappd.com](https://untappd.com) | 🟡 Partial | Links 28 / 28. |
-| 543 | [vivino.com](https://vivino.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 544 | [yelp.com](https://yelp.com) | 🟡 Partial | Links 0 / 0. |
-| 545 | [tripadvisor.com](https://tripadvisor.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 546 | [foursquare.com](https://foursquare.com) | 🟡 Partial | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
-| 547 | [nextdoor.com](https://nextdoor.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Get started”. |
-| 548 | [meetup.com](https://meetup.com) | 🟡 Partial | Links 86 / 116. Navigation was recorded only in Chromium. |
-| 549 | [couchsurfing.com](https://couchsurfing.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 550 | [airbnb.com](https://airbnb.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 551 | [vrbo.com](https://vrbo.com) | 🟡 Partial | Links 1 / 49. The Chromium interaction check failed. |
-| 552 | [booking.com](https://booking.com) | 🟡 Partial | Browser returned a challenge page. |
-| 553 | [expedia.com](https://expedia.com) | 🟡 Partial | Links 1 / 51. Navigation was recorded only in Chromium. |
-| 554 | [hotels.com](https://hotels.com) | 🟡 Partial | Links 1 / 48. The Chromium interaction check failed. |
-| 555 | [agoda.com](https://agoda.com) | 🟡 Partial | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
-| 556 | [kayak.com](https://kayak.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 557 | [skyscanner.com](https://skyscanner.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 558 | [google.com/travel/flights](https://google.com/travel/flights) | 🟡 Partial | Links 93 / 4. |
-| 559 | [rome2rio.com](https://rome2rio.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 560 | [zillow.com](https://zillow.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 561 | [redfin.com](https://redfin.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 562 | [realtor.com](https://realtor.com) | 🟡 Partial | Links 2 / 2. |
-| 563 | [trulia.com](https://trulia.com) | 🟡 Partial | Links 255 / 0. |
-| 564 | [apartments.com](https://apartments.com) | 🟡 Partial | Browser showed an access or server error. |
-| 565 | [rightmove.co.uk](https://rightmove.co.uk) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 566 | [zoopla.co.uk](https://zoopla.co.uk) | 🟡 Partial | Browser showed a verification prompt. |
-| 567 | [glassdoor.com](https://glassdoor.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 568 | [indeed.com](https://indeed.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 569 | [monster.com](https://monster.com) | 🟡 Partial | Links 174 / 0. |
-| 570 | [ziprecruiter.com](https://ziprecruiter.com) | 🟡 Partial | Links 41 / 41. |
-| 571 | [wellfound.com](https://wellfound.com) | 🟡 Partial | Both reached the same URL via “For companies”. Back restored the original URL in Browser. |
-| 572 | [upwork.com](https://upwork.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 573 | [fiverr.com](https://fiverr.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 574 | [freelancer.com](https://freelancer.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 575 | [behance.net](https://behance.net) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 576 | [dribbble.com](https://dribbble.com) | 🟡 Partial | Browser returned a challenge page. |
-| 577 | [deviantart.com](https://deviantart.com) | 🟡 Partial | Both reached the same URL via “Shop”. Back restored the original URL in Browser. |
-| 578 | [artstation.com](https://artstation.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 579 | [flickr.com](https://flickr.com) | 🟡 Partial | Both reached the same URL via “Features”. Back restored the original URL in Browser. |
-| 580 | [500px.com](https://500px.com) | 🟡 Partial | Browser navigated via “Quests”. |
-| 581 | [unsplash.com](https://unsplash.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 582 | [pexels.com](https://pexels.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 583 | [imgur.com](https://imgur.com) | 🟡 Partial | Links 1 / 1. |
-| 584 | [giphy.com](https://giphy.com) | 🟡 Partial | Both reached the same URL via “Stickers”. Back restored the original URL in Browser. |
-| 585 | [tenor.com](https://tenor.com) | 🟡 Partial | Links 69 / 69. The Chromium interaction check failed. |
-| 586 | [9gag.com](https://9gag.com) | 🟡 Partial | Only Chromium exposed a video element. |
-| 587 | [knowyourmeme.com](https://knowyourmeme.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking the selected link. |
-| 588 | [urbandictionary.com](https://urbandictionary.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 589 | [stackoverflow.com](https://stackoverflow.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 590 | [stackexchange.com](https://stackexchange.com) | 🟡 Partial | Both reached the same URL via “Tour”. Back restored the original URL in Browser. |
-| 591 | [superuser.com](https://superuser.com) | 🟡 Partial | WebDriver failed during the click or follow-up check. |
-| 592 | [serverfault.com](https://serverfault.com) | 🟡 Partial | WebDriver failed during the click or follow-up check. |
-| 593 | [askubuntu.com](https://askubuntu.com) | 🟡 Partial | WebDriver failed during the click or follow-up check. |
-| 594 | [mathoverflow.net](https://mathoverflow.net) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 595 | [discourse.org](https://discourse.org) | 🟡 Partial | Both reached the same URL via “Features”. Back restored the original URL in Browser. |
-| 596 | [meta.discourse.org](https://meta.discourse.org) | 🟡 Partial | Links 2 / 179. Navigation was recorded only in Chromium. |
-| 597 | [lemmy.world](https://lemmy.world) | 🟡 Partial | Browser showed a verification prompt. |
-| 598 | [kbin.social](https://kbin.social) | 🟡 Partial | Browser reported no live page. Chromium timed out. |
-| 599 | [tinder.com](https://tinder.com) | 🟡 Partial | Links 0 / 45. Navigation was recorded only in Chromium. |
-| 600 | [facebook.com](https://facebook.com) | 🟡 Partial | **MINI-BOSS** Extreme obfuscated CSS-in-JS, Relay GraphQL streaming, massive virtualized feeds, and real-time chat overlays. **Sweep** · Browser showed an error while Chromium offered sign-in. |
+| # | Website | Status | Load (ms) | First render (ms) | Notes |
+| ---: | --- | --- | ---: | ---: | --- |
+| 501 | [facebook.com](https://facebook.com) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 502 | [instagram.com](https://instagram.com) | 🟡 Partial |  |  | Instagram stalled on its splash screen. [#1058](https://github.com/lucid-softworks/browser/issues/1058) |
+| 503 | [threads.net](https://threads.net) | 🟡 Partial |  |  | The signed-out feed stayed blank. [#1058](https://github.com/lucid-softworks/browser/issues/1058) |
+| 504 | [x.com](https://x.com) | 🟡 Partial |  |  | Links 20 / 17. Navigation was recorded only in Chromium. |
+| 505 | [bsky.app](https://bsky.app) | 🟡 Partial |  |  | Links 0 / 13. |
+| 506 | [mastodon.social](https://mastodon.social) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 507 | [reddit.com](https://reddit.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 508 | [old.reddit.com](https://old.reddit.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 509 | [linkedin.com](https://linkedin.com) | 🟡 Partial |  |  | Browser navigated via “Games”. Back restored the original URL in Browser. |
+| 510 | [pinterest.com](https://pinterest.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 511 | [tumblr.com](https://tumblr.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Explore”. |
+| 512 | [tiktok.com](https://tiktok.com) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 513 | [snapchat.com](https://snapchat.com) | 🟡 Partial |  |  | Browser navigated via the selected link. Back restored the original URL in Browser. |
+| 514 | [web.snapchat.com](https://web.snapchat.com) | 🟡 Partial |  |  | Links 1 / 117. Navigation was recorded only in Chromium. |
+| 515 | [quora.com](https://quora.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 516 | [medium.com](https://medium.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 517 | [substack.com](https://substack.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Culture”. Chromium navigated. |
+| 518 | [patreon.com](https://patreon.com) | 🟡 Partial |  |  | Links 169 / 169. |
+| 519 | [ko-fi.com](https://ko-fi.com) | 🟡 Partial |  |  | Both reached the same URL via “How it works”. Back restored the original URL in Browser. |
+| 520 | [buymeacoffee.com](https://buymeacoffee.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 521 | [kickstarter.com](https://kickstarter.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 522 | [indiegogo.com](https://indiegogo.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 523 | [gofundme.com](https://gofundme.com) | 🟡 Partial |  |  | Both reached the same URL via “Search”. Back restored the original URL in Browser. |
+| 524 | [goodreads.com](https://goodreads.com) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 525 | [letterboxd.com](https://letterboxd.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 526 | [rateyourmusic.com](https://rateyourmusic.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 527 | [discogs.com](https://discogs.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 528 | [last.fm](https://last.fm) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 529 | [genius.com](https://genius.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking the selected link. Chromium navigated. |
+| 530 | [imdb.com](https://imdb.com) | 🟡 Partial |  |  | Browser returned a challenge page. |
+| 531 | [rottentomatoes.com](https://rottentomatoes.com) | 🟡 Partial |  |  | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
+| 532 | [metacritic.com](https://metacritic.com) | 🟡 Partial |  |  | WebDriver failed while locating the link. |
+| 533 | [myanimelist.net](https://myanimelist.net) | 🟡 Partial |  |  | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
+| 534 | [anilist.co](https://anilist.co) | 🟡 Partial |  |  | Browser navigated via “search”. |
+| 535 | [vndb.org](https://vndb.org) | 🟡 Partial |  |  | WebDriver failed during the click or follow-up check. |
+| 536 | [howlongtobeat.com](https://howlongtobeat.com) | 🟡 Partial |  |  | Browser navigated via “Games of 2026 ▸”. Back restored the original URL in Browser. |
+| 537 | [backloggd.com](https://backloggd.com) | 🟡 Partial |  |  | Browser navigated via “Games”. Back restored the original URL in Browser. |
+| 538 | [boardgamegeek.com](https://boardgamegeek.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 539 | [strava.com](https://strava.com) | 🟡 Partial |  |  | WebDriver failed during the click or follow-up check. |
+| 540 | [alltrails.com](https://alltrails.com) | 🟡 Partial |  |  | Links 1 / 135. The Chromium interaction check failed. |
+| 541 | [komoot.com](https://komoot.com) | 🟡 Partial |  |  | Browser navigated via “Features”. Back restored the original URL in Browser. |
+| 542 | [untappd.com](https://untappd.com) | 🟡 Partial |  |  | Links 28 / 28. |
+| 543 | [vivino.com](https://vivino.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 544 | [yelp.com](https://yelp.com) | 🟡 Partial |  |  | Links 0 / 0. |
+| 545 | [tripadvisor.com](https://tripadvisor.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 546 | [foursquare.com](https://foursquare.com) | 🟡 Partial |  |  | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
+| 547 | [nextdoor.com](https://nextdoor.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Get started”. |
+| 548 | [meetup.com](https://meetup.com) | 🟡 Partial |  |  | Links 86 / 116. Navigation was recorded only in Chromium. |
+| 549 | [couchsurfing.com](https://couchsurfing.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 550 | [airbnb.com](https://airbnb.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 551 | [vrbo.com](https://vrbo.com) | 🟡 Partial |  |  | Links 1 / 49. The Chromium interaction check failed. |
+| 552 | [booking.com](https://booking.com) | 🟡 Partial |  |  | Browser returned a challenge page. |
+| 553 | [expedia.com](https://expedia.com) | 🟡 Partial |  |  | Links 1 / 51. Navigation was recorded only in Chromium. |
+| 554 | [hotels.com](https://hotels.com) | 🟡 Partial |  |  | Links 1 / 48. The Chromium interaction check failed. |
+| 555 | [agoda.com](https://agoda.com) | 🟡 Partial |  |  | The Browser request timed out. On retry, JavaScript stopped in Browser. Chromium returned page data. |
+| 556 | [kayak.com](https://kayak.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 557 | [skyscanner.com](https://skyscanner.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 558 | [google.com/travel/flights](https://google.com/travel/flights) | 🟡 Partial |  |  | Links 93 / 4. |
+| 559 | [rome2rio.com](https://rome2rio.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 560 | [zillow.com](https://zillow.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 561 | [redfin.com](https://redfin.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 562 | [realtor.com](https://realtor.com) | 🟡 Partial |  |  | Links 2 / 2. |
+| 563 | [trulia.com](https://trulia.com) | 🟡 Partial |  |  | Links 255 / 0. |
+| 564 | [apartments.com](https://apartments.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 565 | [rightmove.co.uk](https://rightmove.co.uk) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 566 | [zoopla.co.uk](https://zoopla.co.uk) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 567 | [glassdoor.com](https://glassdoor.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 568 | [indeed.com](https://indeed.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 569 | [monster.com](https://monster.com) | 🟡 Partial |  |  | Links 174 / 0. |
+| 570 | [ziprecruiter.com](https://ziprecruiter.com) | 🟡 Partial |  |  | Links 41 / 41. |
+| 571 | [wellfound.com](https://wellfound.com) | 🟡 Partial |  |  | Both reached the same URL via “For companies”. Back restored the original URL in Browser. |
+| 572 | [upwork.com](https://upwork.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 573 | [fiverr.com](https://fiverr.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 574 | [freelancer.com](https://freelancer.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 575 | [behance.net](https://behance.net) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 576 | [dribbble.com](https://dribbble.com) | 🟡 Partial |  |  | Browser returned a challenge page. |
+| 577 | [deviantart.com](https://deviantart.com) | 🟡 Partial |  |  | Both reached the same URL via “Shop”. Back restored the original URL in Browser. |
+| 578 | [artstation.com](https://artstation.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 579 | [flickr.com](https://flickr.com) | 🟡 Partial |  |  | Both reached the same URL via “Features”. Back restored the original URL in Browser. |
+| 580 | [500px.com](https://500px.com) | 🟡 Partial |  |  | Browser navigated via “Quests”. |
+| 581 | [unsplash.com](https://unsplash.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 582 | [pexels.com](https://pexels.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 583 | [imgur.com](https://imgur.com) | 🟡 Partial |  |  | Links 1 / 1. |
+| 584 | [giphy.com](https://giphy.com) | 🟡 Partial |  |  | Both reached the same URL via “Stickers”. Back restored the original URL in Browser. |
+| 585 | [tenor.com](https://tenor.com) | 🟡 Partial |  |  | Links 69 / 69. The Chromium interaction check failed. |
+| 586 | [9gag.com](https://9gag.com) | 🟡 Partial |  |  | Only Chromium exposed a video element. |
+| 587 | [knowyourmeme.com](https://knowyourmeme.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking the selected link. |
+| 588 | [urbandictionary.com](https://urbandictionary.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 589 | [stackoverflow.com](https://stackoverflow.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 590 | [stackexchange.com](https://stackexchange.com) | 🟡 Partial |  |  | Both reached the same URL via “Tour”. Back restored the original URL in Browser. |
+| 591 | [superuser.com](https://superuser.com) | 🟡 Partial |  |  | WebDriver failed during the click or follow-up check. |
+| 592 | [serverfault.com](https://serverfault.com) | 🟡 Partial |  |  | WebDriver failed during the click or follow-up check. |
+| 593 | [askubuntu.com](https://askubuntu.com) | 🟡 Partial |  |  | WebDriver failed during the click or follow-up check. |
+| 594 | [mathoverflow.net](https://mathoverflow.net) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 595 | [discourse.org](https://discourse.org) | 🟡 Partial |  |  | Both reached the same URL via “Features”. Back restored the original URL in Browser. |
+| 596 | [meta.discourse.org](https://meta.discourse.org) | 🟡 Partial |  |  | Links 2 / 179. Navigation was recorded only in Chromium. |
+| 597 | [lemmy.world](https://lemmy.world) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 598 | [kbin.social](https://kbin.social) | 🟡 Partial |  |  | Browser reported no live page. Chromium timed out. |
+| 599 | [tinder.com](https://tinder.com) | 🟡 Partial |  |  | Links 0 / 45. Navigation was recorded only in Chromium. |
+| 600 | [facebook.com](https://facebook.com) | 🟡 Partial |  |  | **MINI-BOSS** Extreme obfuscated CSS-in-JS, Relay GraphQL streaming, massive virtualized feeds, and real-time chat overlays. **Sweep** · Browser showed an error while Chromium offered sign-in. |
 
 ## Tier 7
 
@@ -697,108 +719,108 @@ IntersectionObserver, DOM node recycling, WebSockets, inline video autoplay, and
 
 High-DPI Canvas 2D, WebGL tile rendering, multi-touch/wheel pointer events, SVG performance, and real-time data streams.
 
-| # | Website | Status | Notes |
-| ---: | --- | --- | --- |
-| 601 | [maps.google.com](https://maps.google.com) | 🟡 Partial | Links 0 / 8. |
-| 602 | [earth.google.com/web/](https://earth.google.com/web/) | 🟡 Partial | The Google Earth wordmark tiled across the screen instead of the globe. [#1059](https://github.com/lucid-softworks/browser/issues/1059) |
-| 603 | [openstreetmap.org](https://openstreetmap.org) | 🟡 Partial | Links 33 / 42. Navigation was recorded only in Chromium. |
-| 604 | [bing.com/maps](https://bing.com/maps) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 605 | [maps.apple.com](https://maps.apple.com) | 🟡 Partial | Browser navigated via “Search”. Back restored the original URL in Browser. |
-| 606 | [mapbox.com](https://mapbox.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 607 | [leafletjs.com](https://leafletjs.com) | 🟡 Partial | Browser navigated via “Tutorials”. Back restored the original URL in Browser. |
-| 608 | [openlayers.org](https://openlayers.org) | 🟡 Partial | Both reached the same URL via “Examples”. Back restored the original URL in Browser. |
-| 609 | [arcgis.com](https://arcgis.com) | 🟡 Partial | Both reached the same URL via “Map”. Back restored the original URL in Browser. |
-| 610 | [waze.com/live-map](https://waze.com/live-map) | 🟡 Partial | Links 14 / 14. |
-| 611 | [here.com](https://here.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Learn more”. |
-| 612 | [tomtom.com](https://tomtom.com) | 🟡 Partial | Links 109 / 110. Navigation was recorded only in Chromium. |
-| 613 | [flightradar24.com](https://flightradar24.com) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 614 | [flightaware.com](https://flightaware.com) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 615 | [adsbexchange.com](https://adsbexchange.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 616 | [marinetraffic.com](https://marinetraffic.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 617 | [vesselfinder.com](https://vesselfinder.com) | 🟡 Partial | Browser navigated via “Vessels”. Back restored the original URL in Browser. |
-| 618 | [windy.com](https://windy.com) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 619 | [ventusky.com](https://ventusky.com) | 🟡 Partial | Both reached the same URL via “Forecast”. Back restored the original URL in Browser. |
-| 620 | [earth.nullschool.net](https://earth.nullschool.net) | 🟡 Partial | Links 40 / 39. |
-| 621 | [zoom.earth](https://zoom.earth) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 622 | [weather.com](https://weather.com) | 🟡 Partial | Browser returned page data. Chromium reported a network change. |
-| 623 | [accuweather.com](https://accuweather.com) | 🟡 Partial | Browser showed an access or server error. |
-| 624 | [wunderground.com](https://wunderground.com) | 🟡 Partial | Links 74 / 74. The Chromium interaction check failed. |
-| 625 | [darksky.net](https://darksky.net) | 🟡 Partial | Links 261 / 261. |
-| 626 | [lightningmaps.org](https://lightningmaps.org) | 🟡 Partial | The Browser URL stayed unchanged after clicking “About”. |
-| 627 | [blitzortung.org](https://blitzortung.org) | 🟡 Partial | Browser reported no live page. Chromium reported a TLS error. |
-| 628 | [earthquake.usgs.gov/earthquakes/map/](https://earthquake.usgs.gov/earthquakes/map/) | 🟡 Partial | The earthquake map stayed blank. [#1060](https://github.com/lucid-softworks/browser/issues/1060) |
-| 629 | [nasa.gov/eyes/](https://nasa.gov/eyes/) | 🟡 Partial | Both reached the same URL via “Games and Interactives”. Back restored the original URL in Browser. |
-| 630 | [stellarium-web.org](https://stellarium-web.org) | 🟡 Partial | Browser navigated via “Products”. Back restored the original URL in Browser. |
-| 631 | [heavens-above.com](https://heavens-above.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 632 | [n2yo.com](https://n2yo.com) | 🟡 Partial | WebDriver failed during Back. |
-| 633 | [tradingview.com](https://tradingview.com) | 🟡 Partial | WebDriver failed during Back. |
-| 634 | [finance.yahoo.com](https://finance.yahoo.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 635 | [finviz.com](https://finviz.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 636 | [coinmarketcap.com](https://coinmarketcap.com) | 🟡 Partial | WebDriver failed during the click or follow-up check. |
-| 637 | [coingecko.com](https://coingecko.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 638 | [dexscreener.com](https://dexscreener.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 639 | [uniswap.org](https://uniswap.org) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 640 | [polymarket.com](https://polymarket.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 641 | [kalshi.com](https://kalshi.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 642 | [fred.stlouisfed.org](https://fred.stlouisfed.org) | 🟡 Partial | Browser reported no live page. Chromium returned page data. |
-| 643 | [ourworldindata.org](https://ourworldindata.org) | 🟡 Partial | Both reached the same URL via “Democracy”. Back restored the original URL in Browser. |
-| 644 | [gapminder.org](https://gapminder.org) | 🟡 Partial | Both reached the same URL via “About”. Back restored the original URL in Browser. |
-| 645 | [observablehq.com](https://observablehq.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 646 | [d3js.org](https://d3js.org) | 🟡 Partial | Both reached the same URL via “Get started”. |
-| 647 | [echarts.apache.org](https://echarts.apache.org) | 🟡 Partial | Both reached the same URL via “Examples”. Back restored the original URL in Browser. |
-| 648 | [chartjs.org](https://chartjs.org) | 🟡 Partial | Both reached the same URL via “Get Started”. |
-| 649 | [highcharts.com](https://highcharts.com) | 🟡 Partial | Browser navigated via “Products”. Back restored the original URL in Browser. |
-| 650 | [plotly.com](https://plotly.com) | 🟡 Partial | Both reached the same URL via “Examples”. Back restored the original URL in Browser. |
-| 651 | [desmos.com/calculator](https://desmos.com/calculator) | 🟡 Partial | Links 1 / 1. |
-| 652 | [desmos.com/3d](https://desmos.com/3d) | 🟡 Partial | Links 2 / 1. |
-| 653 | [geogebra.org/calculator](https://geogebra.org/calculator) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 654 | [wolframalpha.com](https://wolframalpha.com) | 🟡 Partial | Both reached the same URL via “Mathematics ›”. Back restored the original URL in Browser. |
-| 655 | [symbolab.com](https://symbolab.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 656 | [mathway.com](https://mathway.com) | 🟡 Partial | WebDriver failed during Back. |
-| 657 | [overleaf.com](https://overleaf.com) | 🟡 Partial | Both reached the same URL via “Templates”. Back restored the original URL in Browser. |
-| 658 | [excalidraw.com](https://excalidraw.com) | 🟡 Partial | Links 3 / 3. |
-| 659 | [tldraw.com](https://tldraw.com) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 660 | [draw.io](https://draw.io) | 🟡 Partial | The editor failed to load after redirecting to diagrams.net. [#1061](https://github.com/lucid-softworks/browser/issues/1061) |
-| 661 | [lucidchart.com](https://lucidchart.com) | 🟡 Partial | Browser showed an access or server error. |
-| 662 | [miro.com](https://miro.com) | 🟡 Partial | The main container had zero height and the homepage stayed blank. [#1063](https://github.com/lucid-softworks/browser/issues/1063) |
-| 663 | [mural.co](https://mural.co) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Book a demo”. Chromium navigated. |
-| 664 | [whimsical.com](https://whimsical.com) | 🟡 Partial | Links 92 / 92. The Chromium interaction check failed. |
-| 665 | [figjam.com](https://figjam.com) | 🟡 Partial | Both reached the same URL via “Sample Page”. Back restored the original URL in Browser. |
-| 666 | [canva.com](https://canva.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 667 | [photopea.com](https://photopea.com) | 🟡 Partial | Links 12 / 12. |
-| 668 | [pixlr.com](https://pixlr.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Pixlr Express”. |
-| 669 | [vectr.com](https://vectr.com) | 🟡 Partial | Both reached the same URL via “About Vectr”. Back restored the original URL in Browser. |
-| 670 | [kleki.com](https://kleki.com) | 🟡 Partial | The paint canvas and layer controls never appeared. [#1062](https://github.com/lucid-softworks/browser/issues/1062) |
-| 671 | [magma.com](https://magma.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Marketplace”. Chromium navigated. |
-| 672 | [aggie.io](https://aggie.io) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Marketplace”. Chromium navigated. |
-| 673 | [piskelapp.com](https://piskelapp.com) | 🟡 Partial | Both reached the same URL via “start from scratch”. Back restored the original URL in Browser. |
-| 674 | [lospec.com/pixel-editor](https://lospec.com/pixel-editor) | 🟡 Partial | Both reached the same URL via “Gallery”. Back restored the original URL in Browser. |
-| 675 | [spline.design](https://spline.design) | 🟡 Partial | Both reached the same URL via “NewSpline 2.5”. Back restored the original URL in Browser. |
-| 676 | [tinkercad.com](https://tinkercad.com) | 🟡 Partial | Links 53 / 56. Navigation was recorded only in Chromium. |
-| 677 | [onshape.com](https://onshape.com) | 🟡 Partial | Both reached the same URL via “Why Onshape”. Back restored the original URL in Browser. |
-| 678 | [sketchfab.com](https://sketchfab.com) | 🟡 Partial | Browser returned a challenge page. |
-| 679 | [polyhaven.com](https://polyhaven.com) | 🟡 Partial | Both reached the same URL via “Gallery”. Back restored the original URL in Browser. |
-| 680 | [mixamo.com](https://mixamo.com) | 🟡 Partial | Browser reported no live page. Chromium could not resolve the hostname. |
-| 681 | [lottiefiles.com](https://lottiefiles.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 682 | [rive.app](https://rive.app) | 🟡 Partial | The main container had zero height and the homepage stayed blank. [#1063](https://github.com/lucid-softworks/browser/issues/1063) |
-| 683 | [codepen.io](https://codepen.io) | 🟡 Partial | Browser showed a verification prompt. |
-| 684 | [jsfiddle.net](https://jsfiddle.net) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Go PRO”. |
-| 685 | [jsbin.com](https://jsbin.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 686 | [glitch.com](https://glitch.com) | 🟡 Partial | Both reached the same URL via “Search”. Back restored the original URL in Browser. |
-| 687 | [shadertoy.com](https://shadertoy.com) | 🟡 Partial | Browser reported no live page. Chromium returned page data. |
-| 688 | [glslsandbox.com](https://glslsandbox.com) | 🟡 Partial | Browser reported no live page. Chromium’s connection was refused. |
-| 689 | [twigl.app](https://twigl.app) | 🟡 Partial | Links 2 / 2. |
-| 690 | [p5js.org](https://p5js.org) | 🟡 Partial | Both reached the same URL via “Tutorials”. Back restored the original URL in Browser. |
-| 691 | [editor.p5js.org](https://editor.p5js.org) | 🟡 Partial | Both reached the same URL via “Privacy Policy.”. |
-| 692 | [openprocessing.org](https://openprocessing.org) | 🟡 Partial | Links 52 / 105. The Chromium interaction check failed. |
-| 693 | [scratch.mit.edu](https://scratch.mit.edu) | 🟡 Partial | Links 74 / 74. Navigation was recorded only in Chromium. |
-| 694 | [turbowarp.org](https://turbowarp.org) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 695 | [snap.berkeley.edu](https://snap.berkeley.edu) | 🟡 Partial | Both reached the same URL via “Explore”. Back restored the original URL in Browser. |
-| 696 | [makecode.microbit.org](https://makecode.microbit.org) | 🟡 Partial | Links 0 / 3. |
-| 697 | [wokwi.com](https://wokwi.com) | 🟡 Partial | Both reached the same URL via “Pricing”. Back restored the original URL in Browser. |
-| 698 | [falstad.com/circuit/](https://falstad.com/circuit/) | 🟡 Partial | Both reached the same URL via “Examples”. Back restored the original URL in Browser. |
-| 699 | [circuitverse.org](https://circuitverse.org) | 🟡 Partial | Both reached the same URL via “Explore”. Back restored the original URL in Browser. |
-| 700 | [earth.google.com/web/](https://earth.google.com/web/) | 🟡 Partial | **MINI-BOSS** Full 3D planetary WebGL/WASM streaming engine inside a browser tab. **Sweep** · The Google Earth wordmark tiled across the screen instead of the globe. [#1059](https://github.com/lucid-softworks/browser/issues/1059) |
+| # | Website | Status | Load (ms) | First render (ms) | Notes |
+| ---: | --- | --- | ---: | ---: | --- |
+| 601 | [maps.google.com](https://maps.google.com) | 🟡 Partial |  |  | Links 0 / 8. |
+| 602 | [earth.google.com/web/](https://earth.google.com/web/) | 🟡 Partial |  |  | The Google Earth wordmark tiled across the screen instead of the globe. [#1059](https://github.com/lucid-softworks/browser/issues/1059) |
+| 603 | [openstreetmap.org](https://openstreetmap.org) | 🟡 Partial |  |  | Links 33 / 42. Navigation was recorded only in Chromium. |
+| 604 | [bing.com/maps](https://bing.com/maps) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 605 | [maps.apple.com](https://maps.apple.com) | 🟡 Partial |  |  | Browser navigated via “Search”. Back restored the original URL in Browser. |
+| 606 | [mapbox.com](https://mapbox.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 607 | [leafletjs.com](https://leafletjs.com) | 🟡 Partial |  |  | Browser navigated via “Tutorials”. Back restored the original URL in Browser. |
+| 608 | [openlayers.org](https://openlayers.org) | 🟡 Partial |  |  | Both reached the same URL via “Examples”. Back restored the original URL in Browser. |
+| 609 | [arcgis.com](https://arcgis.com) | 🟡 Partial |  |  | Both reached the same URL via “Map”. Back restored the original URL in Browser. |
+| 610 | [waze.com/live-map](https://waze.com/live-map) | 🟡 Partial |  |  | Links 14 / 14. |
+| 611 | [here.com](https://here.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Learn more”. |
+| 612 | [tomtom.com](https://tomtom.com) | 🟡 Partial |  |  | Links 109 / 110. Navigation was recorded only in Chromium. |
+| 613 | [flightradar24.com](https://flightradar24.com) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 614 | [flightaware.com](https://flightaware.com) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 615 | [adsbexchange.com](https://adsbexchange.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 616 | [marinetraffic.com](https://marinetraffic.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 617 | [vesselfinder.com](https://vesselfinder.com) | 🟡 Partial |  |  | Browser navigated via “Vessels”. Back restored the original URL in Browser. |
+| 618 | [windy.com](https://windy.com) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 619 | [ventusky.com](https://ventusky.com) | 🟡 Partial |  |  | Both reached the same URL via “Forecast”. Back restored the original URL in Browser. |
+| 620 | [earth.nullschool.net](https://earth.nullschool.net) | 🟡 Partial |  |  | Links 40 / 39. |
+| 621 | [zoom.earth](https://zoom.earth) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 622 | [weather.com](https://weather.com) | 🟡 Partial |  |  | Browser returned page data. Chromium reported a network change. |
+| 623 | [accuweather.com](https://accuweather.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 624 | [wunderground.com](https://wunderground.com) | 🟡 Partial |  |  | Links 74 / 74. The Chromium interaction check failed. |
+| 625 | [darksky.net](https://darksky.net) | 🟡 Partial |  |  | Links 261 / 261. |
+| 626 | [lightningmaps.org](https://lightningmaps.org) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “About”. |
+| 627 | [blitzortung.org](https://blitzortung.org) | 🟡 Partial |  |  | Browser reported no live page. Chromium reported a TLS error. |
+| 628 | [earthquake.usgs.gov/earthquakes/map/](https://earthquake.usgs.gov/earthquakes/map/) | 🟡 Partial |  |  | The earthquake map stayed blank. [#1060](https://github.com/lucid-softworks/browser/issues/1060) |
+| 629 | [nasa.gov/eyes/](https://nasa.gov/eyes/) | 🟡 Partial |  |  | Both reached the same URL via “Games and Interactives”. Back restored the original URL in Browser. |
+| 630 | [stellarium-web.org](https://stellarium-web.org) | 🟡 Partial |  |  | Browser navigated via “Products”. Back restored the original URL in Browser. |
+| 631 | [heavens-above.com](https://heavens-above.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 632 | [n2yo.com](https://n2yo.com) | 🟡 Partial |  |  | WebDriver failed during Back. |
+| 633 | [tradingview.com](https://tradingview.com) | 🟡 Partial |  |  | WebDriver failed during Back. |
+| 634 | [finance.yahoo.com](https://finance.yahoo.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 635 | [finviz.com](https://finviz.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 636 | [coinmarketcap.com](https://coinmarketcap.com) | 🟡 Partial |  |  | WebDriver failed during the click or follow-up check. |
+| 637 | [coingecko.com](https://coingecko.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 638 | [dexscreener.com](https://dexscreener.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 639 | [uniswap.org](https://uniswap.org) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 640 | [polymarket.com](https://polymarket.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 641 | [kalshi.com](https://kalshi.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 642 | [fred.stlouisfed.org](https://fred.stlouisfed.org) | 🟡 Partial |  |  | Browser reported no live page. Chromium returned page data. |
+| 643 | [ourworldindata.org](https://ourworldindata.org) | 🟡 Partial |  |  | Both reached the same URL via “Democracy”. Back restored the original URL in Browser. |
+| 644 | [gapminder.org](https://gapminder.org) | 🟡 Partial |  |  | Both reached the same URL via “About”. Back restored the original URL in Browser. |
+| 645 | [observablehq.com](https://observablehq.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 646 | [d3js.org](https://d3js.org) | 🟡 Partial |  |  | Both reached the same URL via “Get started”. |
+| 647 | [echarts.apache.org](https://echarts.apache.org) | 🟡 Partial |  |  | Both reached the same URL via “Examples”. Back restored the original URL in Browser. |
+| 648 | [chartjs.org](https://chartjs.org) | 🟡 Partial |  |  | Both reached the same URL via “Get Started”. |
+| 649 | [highcharts.com](https://highcharts.com) | 🟡 Partial |  |  | Browser navigated via “Products”. Back restored the original URL in Browser. |
+| 650 | [plotly.com](https://plotly.com) | 🟡 Partial |  |  | Both reached the same URL via “Examples”. Back restored the original URL in Browser. |
+| 651 | [desmos.com/calculator](https://desmos.com/calculator) | 🟡 Partial |  |  | Links 1 / 1. |
+| 652 | [desmos.com/3d](https://desmos.com/3d) | 🟡 Partial |  |  | Links 2 / 1. |
+| 653 | [geogebra.org/calculator](https://geogebra.org/calculator) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 654 | [wolframalpha.com](https://wolframalpha.com) | 🟡 Partial |  |  | Both reached the same URL via “Mathematics ›”. Back restored the original URL in Browser. |
+| 655 | [symbolab.com](https://symbolab.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 656 | [mathway.com](https://mathway.com) | 🟡 Partial |  |  | WebDriver failed during Back. |
+| 657 | [overleaf.com](https://overleaf.com) | 🟡 Partial |  |  | Both reached the same URL via “Templates”. Back restored the original URL in Browser. |
+| 658 | [excalidraw.com](https://excalidraw.com) | 🟡 Partial |  |  | Links 3 / 3. |
+| 659 | [tldraw.com](https://tldraw.com) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 660 | [draw.io](https://draw.io) | 🟡 Partial |  |  | The editor failed to load after redirecting to diagrams.net. [#1061](https://github.com/lucid-softworks/browser/issues/1061) |
+| 661 | [lucidchart.com](https://lucidchart.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 662 | [miro.com](https://miro.com) | 🟡 Partial |  |  | The main container had zero height and the homepage stayed blank. [#1063](https://github.com/lucid-softworks/browser/issues/1063) |
+| 663 | [mural.co](https://mural.co) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Book a demo”. Chromium navigated. |
+| 664 | [whimsical.com](https://whimsical.com) | 🟡 Partial |  |  | Links 92 / 92. The Chromium interaction check failed. |
+| 665 | [figjam.com](https://figjam.com) | 🟡 Partial |  |  | Both reached the same URL via “Sample Page”. Back restored the original URL in Browser. |
+| 666 | [canva.com](https://canva.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 667 | [photopea.com](https://photopea.com) | 🟡 Partial |  |  | Links 12 / 12. |
+| 668 | [pixlr.com](https://pixlr.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Pixlr Express”. |
+| 669 | [vectr.com](https://vectr.com) | 🟡 Partial |  |  | Both reached the same URL via “About Vectr”. Back restored the original URL in Browser. |
+| 670 | [kleki.com](https://kleki.com) | 🟡 Partial |  |  | The paint canvas and layer controls never appeared. [#1062](https://github.com/lucid-softworks/browser/issues/1062) |
+| 671 | [magma.com](https://magma.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Marketplace”. Chromium navigated. |
+| 672 | [aggie.io](https://aggie.io) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Marketplace”. Chromium navigated. |
+| 673 | [piskelapp.com](https://piskelapp.com) | 🟡 Partial |  |  | Both reached the same URL via “start from scratch”. Back restored the original URL in Browser. |
+| 674 | [lospec.com/pixel-editor](https://lospec.com/pixel-editor) | 🟡 Partial |  |  | Both reached the same URL via “Gallery”. Back restored the original URL in Browser. |
+| 675 | [spline.design](https://spline.design) | 🟡 Partial |  |  | Both reached the same URL via “NewSpline 2.5”. Back restored the original URL in Browser. |
+| 676 | [tinkercad.com](https://tinkercad.com) | 🟡 Partial |  |  | Links 53 / 56. Navigation was recorded only in Chromium. |
+| 677 | [onshape.com](https://onshape.com) | 🟡 Partial |  |  | Both reached the same URL via “Why Onshape”. Back restored the original URL in Browser. |
+| 678 | [sketchfab.com](https://sketchfab.com) | 🟡 Partial |  |  | Browser returned a challenge page. |
+| 679 | [polyhaven.com](https://polyhaven.com) | 🟡 Partial |  |  | Both reached the same URL via “Gallery”. Back restored the original URL in Browser. |
+| 680 | [mixamo.com](https://mixamo.com) | 🟡 Partial |  |  | Browser reported no live page. Chromium could not resolve the hostname. |
+| 681 | [lottiefiles.com](https://lottiefiles.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 682 | [rive.app](https://rive.app) | 🟡 Partial |  |  | The main container had zero height and the homepage stayed blank. [#1063](https://github.com/lucid-softworks/browser/issues/1063) |
+| 683 | [codepen.io](https://codepen.io) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 684 | [jsfiddle.net](https://jsfiddle.net) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Go PRO”. |
+| 685 | [jsbin.com](https://jsbin.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 686 | [glitch.com](https://glitch.com) | 🟡 Partial |  |  | Both reached the same URL via “Search”. Back restored the original URL in Browser. |
+| 687 | [shadertoy.com](https://shadertoy.com) | 🟡 Partial |  |  | Browser reported no live page. Chromium returned page data. |
+| 688 | [glslsandbox.com](https://glslsandbox.com) | 🟡 Partial |  |  | Browser reported no live page. Chromium’s connection was refused. |
+| 689 | [twigl.app](https://twigl.app) | 🟡 Partial |  |  | Links 2 / 2. |
+| 690 | [p5js.org](https://p5js.org) | 🟡 Partial |  |  | Both reached the same URL via “Tutorials”. Back restored the original URL in Browser. |
+| 691 | [editor.p5js.org](https://editor.p5js.org) | 🟡 Partial |  |  | Both reached the same URL via “Privacy Policy.”. |
+| 692 | [openprocessing.org](https://openprocessing.org) | 🟡 Partial |  |  | Links 52 / 105. The Chromium interaction check failed. |
+| 693 | [scratch.mit.edu](https://scratch.mit.edu) | 🟡 Partial |  |  | Links 74 / 74. Navigation was recorded only in Chromium. |
+| 694 | [turbowarp.org](https://turbowarp.org) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 695 | [snap.berkeley.edu](https://snap.berkeley.edu) | 🟡 Partial |  |  | Both reached the same URL via “Explore”. Back restored the original URL in Browser. |
+| 696 | [makecode.microbit.org](https://makecode.microbit.org) | 🟡 Partial |  |  | Links 0 / 3. |
+| 697 | [wokwi.com](https://wokwi.com) | 🟡 Partial |  |  | Both reached the same URL via “Pricing”. Back restored the original URL in Browser. |
+| 698 | [falstad.com/circuit/](https://falstad.com/circuit/) | 🟡 Partial |  |  | Both reached the same URL via “Examples”. Back restored the original URL in Browser. |
+| 699 | [circuitverse.org](https://circuitverse.org) | 🟡 Partial |  |  | Both reached the same URL via “Explore”. Back restored the original URL in Browser. |
+| 700 | [earth.google.com/web/](https://earth.google.com/web/) | 🟡 Partial |  |  | **MINI-BOSS** Full 3D planetary WebGL/WASM streaming engine inside a browser tab. **Sweep** · The Google Earth wordmark tiled across the screen instead of the globe. [#1059](https://github.com/lucid-softworks/browser/issues/1059) |
 
 ## Tier 8
 
@@ -806,108 +828,108 @@ High-DPI Canvas 2D, WebGL tile rendering, multi-touch/wheel pointer events, SVG 
 
 `contenteditable` quirks, custom canvas text rendering, CRDTs, IndexedDB, Clipboard API, and offline Service Workers.
 
-| # | Website | Status | Notes |
-| ---: | --- | --- | --- |
-| 701 | [docs.google.com](https://docs.google.com) | 🟡 Partial | Links 4 / 4. |
-| 702 | [sheets.google.com](https://sheets.google.com) | 🟡 Partial | Links 4 / 4. |
-| 703 | [slides.google.com](https://slides.google.com) | 🟡 Partial | Links 4 / 4. |
-| 704 | [drive.google.com](https://drive.google.com) | 🟡 Partial | Links 4 / 794. |
-| 705 | [mail.google.com](https://mail.google.com) | 🟡 Partial | Links 4 / 89. Navigation was recorded only in Chromium. |
-| 706 | [calendar.google.com](https://calendar.google.com) | 🟡 Partial | Links 4 / 773. |
-| 707 | [keep.google.com](https://keep.google.com) | 🟡 Partial | Links 4 / 4. |
-| 708 | [photos.google.com](https://photos.google.com) | 🟡 Partial | Browser navigated via “Overview”. Back restored the original URL in Browser. |
-| 709 | [contacts.google.com](https://contacts.google.com) | 🟡 Partial | Links 4 / 4. |
-| 710 | [translate.google.com](https://translate.google.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 711 | [office.com](https://office.com) | 🟡 Partial | Links 207 / 206. |
-| 712 | [word.office.com](https://word.office.com) | 🟡 Partial | The Office redirect ended on a splash screen. [#1064](https://github.com/lucid-softworks/browser/issues/1064) |
-| 713 | [excel.office.com](https://excel.office.com) | 🟡 Partial | The Office redirect ended on a splash screen. [#1064](https://github.com/lucid-softworks/browser/issues/1064) |
-| 714 | [powerpoint.office.com](https://powerpoint.office.com) | 🟡 Partial | The Office redirect ended on a splash screen. [#1064](https://github.com/lucid-softworks/browser/issues/1064) |
-| 715 | [outlook.live.com](https://outlook.live.com) | 🟡 Partial | Links 0 / 108. |
-| 716 | [outlook.office.com](https://outlook.office.com) | 🟡 Partial | Links 0 / 5. |
-| 717 | [icloud.com/pages](https://icloud.com/pages) | 🟡 Partial | The redirect left only the iCloud header visible. [#1065](https://github.com/lucid-softworks/browser/issues/1065) |
-| 718 | [icloud.com/numbers](https://icloud.com/numbers) | 🟡 Partial | The redirect left only the iCloud header visible. [#1065](https://github.com/lucid-softworks/browser/issues/1065) |
-| 719 | [icloud.com/keynote](https://icloud.com/keynote) | 🟡 Partial | The redirect left only the iCloud header visible. [#1065](https://github.com/lucid-softworks/browser/issues/1065) |
-| 720 | [proton.me](https://proton.me) | 🟡 Partial | The Browser URL stayed unchanged after clicking the selected link. |
-| 721 | [mail.proton.me](https://mail.proton.me) | 🟡 Partial | Links 3 / 6. |
-| 722 | [tuta.com](https://tuta.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Pricing”. Chromium navigated. |
-| 723 | [fastmail.com](https://fastmail.com) | 🟡 Partial | Both reached the same URL via “Learn more”. Back restored the original URL in Browser. |
-| 724 | [mail.yahoo.com](https://mail.yahoo.com) | 🟡 Partial | Links 5 / 5. |
-| 725 | [zoho.com/mail](https://zoho.com/mail) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 726 | [zoho.com/docs](https://zoho.com/docs) | 🟡 Partial | Browser showed an access or server error. |
-| 727 | [cryptpad.fr](https://cryptpad.fr) | 🟡 Partial | Links 0 / 22. Navigation was recorded only in Chromium. |
-| 728 | [nextcloud.com](https://nextcloud.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking the selected link. |
-| 729 | [owncloud.com](https://owncloud.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 730 | [figma.com](https://figma.com) | 🟡 Partial | Both reached the same URL via “Pricing”. Back restored the original URL in Browser. |
-| 731 | [framer.com](https://framer.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 732 | [webflow.com](https://webflow.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 733 | [wix.com](https://wix.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 734 | [squarespace.com](https://squarespace.com) | 🟡 Partial | WebDriver failed during the click or follow-up check. |
-| 735 | [bubble.io](https://bubble.io) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 736 | [retool.com](https://retool.com) | 🟡 Partial | Both reached the same URL via “Book a demoBook a demo”. Back restored the original URL in Browser. |
-| 737 | [appsmith.com](https://appsmith.com) | 🟡 Partial | Only Chromium exposed a video element. |
-| 738 | [wordpress.com](https://wordpress.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 739 | [ghost.org](https://ghost.org) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 740 | [medium.com/new-story](https://medium.com/new-story) | 🟡 Partial | Browser showed a verification prompt. |
-| 741 | [hackmd.io](https://hackmd.io) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 742 | [stackedit.io](https://stackedit.io) | 🟡 Partial | Both reached the same URL via “Start writing”. Back restored the original URL in Browser. |
-| 743 | [dillinger.io](https://dillinger.io) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 744 | [obsidian.md](https://obsidian.md) | 🟡 Partial | Both reached the same URL via “Pricing”. Back restored the original URL in Browser. |
-| 745 | [roamresearch.com](https://roamresearch.com) | 🟡 Partial | Links 10 / 10. |
-| 746 | [logseq.com](https://logseq.com) | 🟡 Partial | The homepage showed only a solid background. [#1067](https://github.com/lucid-softworks/browser/issues/1067) |
-| 747 | [craft.do](https://craft.do) | 🟡 Partial | Both reached the same URL via “Imagine”. Back restored the original URL in Browser. |
-| 748 | [workflowy.com](https://workflowy.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 749 | [dynalist.io](https://dynalist.io) | 🟡 Partial | Browser navigated via “Live demo”. Back restored the original URL in Browser. |
-| 750 | [todoist.com](https://todoist.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 751 | [ticktick.com](https://ticktick.com) | 🟡 Partial | Both reached the same URL via “Features”. Back restored the original URL in Browser. |
-| 752 | [things.app](https://things.app) | 🟡 Partial | Both reached the same URL via “Features”. Back restored the original URL in Browser. |
-| 753 | [any.do](https://any.do) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 754 | [habitica.com](https://habitica.com) | 🟡 Partial | Links 37 / 37. |
-| 755 | [toggl.com](https://toggl.com) | 🟡 Partial | Links 273 / 273. Navigation was recorded only in Chromium. |
-| 756 | [clockify.me](https://clockify.me) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 757 | [calendly.com](https://calendly.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 758 | [cal.com](https://cal.com) | 🟡 Partial | Both reached the same URL via “Enterprise”. Back restored the original URL in Browser. |
-| 759 | [doodle.com](https://doodle.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Learn More”. |
-| 760 | [when2meet.com](https://when2meet.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “About When2meet”. |
-| 761 | [typeform.com](https://typeform.com) | 🟡 Partial | WebDriver failed during Back. |
-| 762 | [surveymonkey.com](https://surveymonkey.com) | 🟡 Partial | Links 212 / 212. |
-| 763 | [forms.google.com](https://forms.google.com) | 🟡 Partial | Links 4 / 4. |
-| 764 | [tally.so](https://tally.so) | 🟡 Partial | Both reached the same URL via “Pricing”. Back restored the original URL in Browser. |
-| 765 | [jotform.com](https://jotform.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 766 | [airtable.com/app](https://airtable.com/app) | 🟡 Partial | Links 164 / 164. |
-| 767 | [baserow.io](https://baserow.io) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 768 | [nocodb.com](https://nocodb.com) | 🟡 Partial | Both reached the same URL via “Pricing”. Back restored the original URL in Browser. |
-| 769 | [grist.com](https://grist.com) | 🟡 Partial | Links 0 / 0. |
-| 770 | [rows.com](https://rows.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking the selected link. |
-| 771 | [quadratic.hq](https://quadratic.hq) | 🟡 Partial | Browser reported no live page. Chromium could not resolve the hostname. |
-| 772 | [hex.tech](https://hex.tech) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 773 | [deepnote.com](https://deepnote.com) | 🟡 Partial | Links 103 / 103. Navigation was recorded only in Chromium. |
-| 774 | [jupyter.org/try](https://jupyter.org/try) | 🟡 Partial | Both reached the same URL via “About”. Back restored the original URL in Browser. |
-| 775 | [vscode.dev](https://vscode.dev) | 🟡 Partial | The editor stalled on its loading screen. [#1066](https://github.com/lucid-softworks/browser/issues/1066) |
-| 776 | [github.dev](https://github.dev) | 🟡 Partial | The editor stalled on its loading screen. [#1066](https://github.com/lucid-softworks/browser/issues/1066) |
-| 777 | [gitpod.io](https://gitpod.io) | 🟡 Partial | Links 6 / 6. |
-| 778 | [idx.google.com](https://idx.google.com) | 🟡 Partial | Links 34 / 34. |
-| 779 | [cursor.com](https://cursor.com) | 🟡 Partial | Both reached the same URL via “Cursor”. Back restored the original URL in Browser. |
-| 780 | [chatgpt.com](https://chatgpt.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “New chat”. Chromium navigated. |
-| 781 | [claude.ai](https://claude.ai) | 🟡 Partial | Browser showed a verification prompt. |
-| 782 | [gemini.google.com](https://gemini.google.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 783 | [perplexity.ai](https://perplexity.ai) | 🟡 Partial | Browser showed a verification prompt. |
-| 784 | [poe.com](https://poe.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 785 | [character.ai](https://character.ai) | 🟡 Partial | Only Chromium exposed a video element. |
-| 786 | [midjourney.com](https://midjourney.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 787 | [leonardo.ai](https://leonardo.ai) | 🟡 Partial | Browser showed a verification prompt. |
-| 788 | [runwayml.com](https://runwayml.com) | 🟡 Partial | Links 248 / 309. The Chromium interaction check failed. |
-| 789 | [suno.com](https://suno.com) | 🟡 Partial | Browser navigated via “Careers”. Back restored the original URL in Browser. |
-| 790 | [udio.com](https://udio.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 791 | [elevenlabs.io](https://elevenlabs.io) | 🟡 Partial | Browser navigated via “Enterprise”. Back restored the original URL in Browser. |
-| 792 | [descript.com](https://descript.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Features”. |
-| 793 | [kapwing.com](https://kapwing.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking the selected link. |
-| 794 | [clipchamp.com](https://clipchamp.com) | 🟡 Partial | Links 158 / 158. |
-| 795 | [veed.io](https://veed.io) | 🟡 Partial | Browser navigated via “Ads & templates”. Back restored the original URL in Browser. |
-| 796 | [wevideo.com](https://wevideo.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Customer Stories”. |
-| 797 | [soundtrap.com](https://soundtrap.com) | 🟡 Partial | Both reached the same URL via “Features”. Back restored the original URL in Browser. |
-| 798 | [bandlab.com](https://bandlab.com) | 🟡 Partial | Links 33 / 57. Navigation was recorded only in Chromium. |
-| 799 | [audiotool.com](https://audiotool.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 800 | [figma.com](https://figma.com) | 🟡 Partial | **MINI-BOSS** Custom C++/WASM 2D/WebGL rendering engine, multiplayer CRDT sync, and complex keyboard/pointer capture. **Sweep** · Both opened Pricing. Collaborative editing was unverified. |
+| # | Website | Status | Load (ms) | First render (ms) | Notes |
+| ---: | --- | --- | ---: | ---: | --- |
+| 701 | [docs.google.com](https://docs.google.com) | 🟡 Partial |  |  | Links 4 / 4. |
+| 702 | [sheets.google.com](https://sheets.google.com) | 🟡 Partial |  |  | Links 4 / 4. |
+| 703 | [slides.google.com](https://slides.google.com) | 🟡 Partial |  |  | Links 4 / 4. |
+| 704 | [drive.google.com](https://drive.google.com) | 🟡 Partial |  |  | Links 4 / 794. |
+| 705 | [mail.google.com](https://mail.google.com) | 🟡 Partial |  |  | Links 4 / 89. Navigation was recorded only in Chromium. |
+| 706 | [calendar.google.com](https://calendar.google.com) | 🟡 Partial |  |  | Links 4 / 773. |
+| 707 | [keep.google.com](https://keep.google.com) | 🟡 Partial |  |  | Links 4 / 4. |
+| 708 | [photos.google.com](https://photos.google.com) | 🟡 Partial |  |  | Browser navigated via “Overview”. Back restored the original URL in Browser. |
+| 709 | [contacts.google.com](https://contacts.google.com) | 🟡 Partial |  |  | Links 4 / 4. |
+| 710 | [translate.google.com](https://translate.google.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 711 | [office.com](https://office.com) | 🟡 Partial |  |  | Links 207 / 206. |
+| 712 | [word.office.com](https://word.office.com) | 🟡 Partial |  |  | The Office redirect ended on a splash screen. [#1064](https://github.com/lucid-softworks/browser/issues/1064) |
+| 713 | [excel.office.com](https://excel.office.com) | 🟡 Partial |  |  | The Office redirect ended on a splash screen. [#1064](https://github.com/lucid-softworks/browser/issues/1064) |
+| 714 | [powerpoint.office.com](https://powerpoint.office.com) | 🟡 Partial |  |  | The Office redirect ended on a splash screen. [#1064](https://github.com/lucid-softworks/browser/issues/1064) |
+| 715 | [outlook.live.com](https://outlook.live.com) | 🟡 Partial |  |  | Links 0 / 108. |
+| 716 | [outlook.office.com](https://outlook.office.com) | 🟡 Partial |  |  | Links 0 / 5. |
+| 717 | [icloud.com/pages](https://icloud.com/pages) | 🟡 Partial |  |  | The redirect left only the iCloud header visible. [#1065](https://github.com/lucid-softworks/browser/issues/1065) |
+| 718 | [icloud.com/numbers](https://icloud.com/numbers) | 🟡 Partial |  |  | The redirect left only the iCloud header visible. [#1065](https://github.com/lucid-softworks/browser/issues/1065) |
+| 719 | [icloud.com/keynote](https://icloud.com/keynote) | 🟡 Partial |  |  | The redirect left only the iCloud header visible. [#1065](https://github.com/lucid-softworks/browser/issues/1065) |
+| 720 | [proton.me](https://proton.me) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking the selected link. |
+| 721 | [mail.proton.me](https://mail.proton.me) | 🟡 Partial |  |  | Links 3 / 6. |
+| 722 | [tuta.com](https://tuta.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Pricing”. Chromium navigated. |
+| 723 | [fastmail.com](https://fastmail.com) | 🟡 Partial |  |  | Both reached the same URL via “Learn more”. Back restored the original URL in Browser. |
+| 724 | [mail.yahoo.com](https://mail.yahoo.com) | 🟡 Partial |  |  | Links 5 / 5. |
+| 725 | [zoho.com/mail](https://zoho.com/mail) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 726 | [zoho.com/docs](https://zoho.com/docs) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 727 | [cryptpad.fr](https://cryptpad.fr) | 🟡 Partial |  |  | Links 0 / 22. Navigation was recorded only in Chromium. |
+| 728 | [nextcloud.com](https://nextcloud.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking the selected link. |
+| 729 | [owncloud.com](https://owncloud.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 730 | [figma.com](https://figma.com) | 🟡 Partial |  |  | Both reached the same URL via “Pricing”. Back restored the original URL in Browser. |
+| 731 | [framer.com](https://framer.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 732 | [webflow.com](https://webflow.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 733 | [wix.com](https://wix.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 734 | [squarespace.com](https://squarespace.com) | 🟡 Partial |  |  | WebDriver failed during the click or follow-up check. |
+| 735 | [bubble.io](https://bubble.io) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 736 | [retool.com](https://retool.com) | 🟡 Partial |  |  | Both reached the same URL via “Book a demoBook a demo”. Back restored the original URL in Browser. |
+| 737 | [appsmith.com](https://appsmith.com) | 🟡 Partial |  |  | Only Chromium exposed a video element. |
+| 738 | [wordpress.com](https://wordpress.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 739 | [ghost.org](https://ghost.org) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 740 | [medium.com/new-story](https://medium.com/new-story) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 741 | [hackmd.io](https://hackmd.io) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 742 | [stackedit.io](https://stackedit.io) | 🟡 Partial |  |  | Both reached the same URL via “Start writing”. Back restored the original URL in Browser. |
+| 743 | [dillinger.io](https://dillinger.io) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 744 | [obsidian.md](https://obsidian.md) | 🟡 Partial |  |  | Both reached the same URL via “Pricing”. Back restored the original URL in Browser. |
+| 745 | [roamresearch.com](https://roamresearch.com) | 🟡 Partial |  |  | Links 10 / 10. |
+| 746 | [logseq.com](https://logseq.com) | 🟡 Partial |  |  | The homepage showed only a solid background. [#1067](https://github.com/lucid-softworks/browser/issues/1067) |
+| 747 | [craft.do](https://craft.do) | 🟡 Partial |  |  | Both reached the same URL via “Imagine”. Back restored the original URL in Browser. |
+| 748 | [workflowy.com](https://workflowy.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 749 | [dynalist.io](https://dynalist.io) | 🟡 Partial |  |  | Browser navigated via “Live demo”. Back restored the original URL in Browser. |
+| 750 | [todoist.com](https://todoist.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 751 | [ticktick.com](https://ticktick.com) | 🟡 Partial |  |  | Both reached the same URL via “Features”. Back restored the original URL in Browser. |
+| 752 | [things.app](https://things.app) | 🟡 Partial |  |  | Both reached the same URL via “Features”. Back restored the original URL in Browser. |
+| 753 | [any.do](https://any.do) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 754 | [habitica.com](https://habitica.com) | 🟡 Partial |  |  | Links 37 / 37. |
+| 755 | [toggl.com](https://toggl.com) | 🟡 Partial |  |  | Links 273 / 273. Navigation was recorded only in Chromium. |
+| 756 | [clockify.me](https://clockify.me) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 757 | [calendly.com](https://calendly.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 758 | [cal.com](https://cal.com) | 🟡 Partial |  |  | Both reached the same URL via “Enterprise”. Back restored the original URL in Browser. |
+| 759 | [doodle.com](https://doodle.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Learn More”. |
+| 760 | [when2meet.com](https://when2meet.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “About When2meet”. |
+| 761 | [typeform.com](https://typeform.com) | 🟡 Partial |  |  | WebDriver failed during Back. |
+| 762 | [surveymonkey.com](https://surveymonkey.com) | 🟡 Partial |  |  | Links 212 / 212. |
+| 763 | [forms.google.com](https://forms.google.com) | 🟡 Partial |  |  | Links 4 / 4. |
+| 764 | [tally.so](https://tally.so) | 🟡 Partial |  |  | Both reached the same URL via “Pricing”. Back restored the original URL in Browser. |
+| 765 | [jotform.com](https://jotform.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 766 | [airtable.com/app](https://airtable.com/app) | 🟡 Partial |  |  | Links 164 / 164. |
+| 767 | [baserow.io](https://baserow.io) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 768 | [nocodb.com](https://nocodb.com) | 🟡 Partial |  |  | Both reached the same URL via “Pricing”. Back restored the original URL in Browser. |
+| 769 | [grist.com](https://grist.com) | 🟡 Partial |  |  | Links 0 / 0. |
+| 770 | [rows.com](https://rows.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking the selected link. |
+| 771 | [quadratic.hq](https://quadratic.hq) | 🟡 Partial |  |  | Browser reported no live page. Chromium could not resolve the hostname. |
+| 772 | [hex.tech](https://hex.tech) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 773 | [deepnote.com](https://deepnote.com) | 🟡 Partial |  |  | Links 103 / 103. Navigation was recorded only in Chromium. |
+| 774 | [jupyter.org/try](https://jupyter.org/try) | 🟡 Partial |  |  | Both reached the same URL via “About”. Back restored the original URL in Browser. |
+| 775 | [vscode.dev](https://vscode.dev) | 🟡 Partial |  |  | The editor stalled on its loading screen. [#1066](https://github.com/lucid-softworks/browser/issues/1066) |
+| 776 | [github.dev](https://github.dev) | 🟡 Partial |  |  | The editor stalled on its loading screen. [#1066](https://github.com/lucid-softworks/browser/issues/1066) |
+| 777 | [gitpod.io](https://gitpod.io) | 🟡 Partial |  |  | Links 6 / 6. |
+| 778 | [idx.google.com](https://idx.google.com) | 🟡 Partial |  |  | Links 34 / 34. |
+| 779 | [cursor.com](https://cursor.com) | 🟡 Partial |  |  | Both reached the same URL via “Cursor”. Back restored the original URL in Browser. |
+| 780 | [chatgpt.com](https://chatgpt.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “New chat”. Chromium navigated. |
+| 781 | [claude.ai](https://claude.ai) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 782 | [gemini.google.com](https://gemini.google.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 783 | [perplexity.ai](https://perplexity.ai) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 784 | [poe.com](https://poe.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 785 | [character.ai](https://character.ai) | 🟡 Partial |  |  | Only Chromium exposed a video element. |
+| 786 | [midjourney.com](https://midjourney.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 787 | [leonardo.ai](https://leonardo.ai) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 788 | [runwayml.com](https://runwayml.com) | 🟡 Partial |  |  | Links 248 / 309. The Chromium interaction check failed. |
+| 789 | [suno.com](https://suno.com) | 🟡 Partial |  |  | Browser navigated via “Careers”. Back restored the original URL in Browser. |
+| 790 | [udio.com](https://udio.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 791 | [elevenlabs.io](https://elevenlabs.io) | 🟡 Partial |  |  | Browser navigated via “Enterprise”. Back restored the original URL in Browser. |
+| 792 | [descript.com](https://descript.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Features”. |
+| 793 | [kapwing.com](https://kapwing.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking the selected link. |
+| 794 | [clipchamp.com](https://clipchamp.com) | 🟡 Partial |  |  | Links 158 / 158. |
+| 795 | [veed.io](https://veed.io) | 🟡 Partial |  |  | Browser navigated via “Ads & templates”. Back restored the original URL in Browser. |
+| 796 | [wevideo.com](https://wevideo.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Customer Stories”. |
+| 797 | [soundtrap.com](https://soundtrap.com) | 🟡 Partial |  |  | Both reached the same URL via “Features”. Back restored the original URL in Browser. |
+| 798 | [bandlab.com](https://bandlab.com) | 🟡 Partial |  |  | Links 33 / 57. Navigation was recorded only in Chromium. |
+| 799 | [audiotool.com](https://audiotool.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 800 | [figma.com](https://figma.com) | 🟡 Partial |  |  | **MINI-BOSS** Custom C++/WASM 2D/WebGL rendering engine, multiplayer CRDT sync, and complex keyboard/pointer capture. **Sweep** · Both opened Pricing. Collaborative editing was unverified. |
 
 ## Tier 9
 
@@ -915,108 +937,108 @@ High-DPI Canvas 2D, WebGL tile rendering, multi-touch/wheel pointer events, SVG 
 
 WebGL2, WebGPU, WASM SIMD/Threads, WebAudio API, Pointer Lock API, Gamepad API, and 60+ FPS frame pacing.
 
-| # | Website | Status | Notes |
-| ---: | --- | --- | --- |
-| 801 | [threejs.org/examples/](https://threejs.org/examples/) | 🟡 Partial | Browser navigated via “three.js”. Back restored the original URL in Browser. |
-| 802 | [babylonjs.com](https://babylonjs.com) | 🟡 Partial | Links 88 / 88. |
-| 803 | [playcanvas.com](https://playcanvas.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Games”. |
-| 804 | [aframe.io](https://aframe.io) | 🟡 Partial | Browser navigated via “Docs”. Back restored the original URL in Browser. |
-| 805 | [webgpu.github.io/webgpu-samples/](https://webgpu.github.io/webgpu-samples/) | 🟡 Partial | Both reached the same URL via “helloTriangle”. |
-| 806 | [madebyevan.com/webgl-water/](https://madebyevan.com/webgl-water/) | 🟡 Partial | Browser navigated via “Evan Wallace”. Back restored the original URL in Browser. |
-| 807 | [slowroads.io](https://slowroads.io) | 🟡 Partial | Links 46 / 46. |
-| 808 | [bruno-simon.com](https://bruno-simon.com) | 🟡 Partial | Links 19 / 19. |
-| 809 | [neal.fun](https://neal.fun) | 🟡 Partial | Browser showed a verification prompt. |
-| 810 | [neal.fun/infinite-craft/](https://neal.fun/infinite-craft/) | 🟡 Partial | Browser showed a verification prompt. |
-| 811 | [poki.com](https://poki.com) | 🟡 Partial | Browser navigated via “Chess Pro”. Back restored the original URL in Browser. |
-| 812 | [crazygames.com](https://crazygames.com) | 🟡 Partial | Browser navigated via “Hot Games”. Back restored the original URL in Browser. |
-| 813 | [itch.io](https://itch.io) | 🟡 Partial | Both reached the same URL via “Browse Games”. Back restored the original URL in Browser. |
-| 814 | [newgrounds.com](https://newgrounds.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 815 | [kongregate.com](https://kongregate.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 816 | [armor-games.com](https://armor-games.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 817 | [miniclip.com](https://miniclip.com) | 🟡 Partial | Both reached the same URL via “Games”. |
-| 818 | [coolmathgames.com](https://coolmathgames.com) | 🟡 Partial | Browser navigated via “Strategy”. Back restored the original URL in Browser. |
-| 819 | [krunker.io](https://krunker.io) | 🟡 Partial | Links 3 / 3. |
-| 820 | [shellshock.io](https://shellshock.io) | 🟡 Partial | The progress screen never reached the game menu. [#1068](https://github.com/lucid-softworks/browser/issues/1068) |
-| 821 | [venge.io](https://venge.io) | 🟡 Partial | Links 3 / 6. |
-| 822 | [ev.io](https://ev.io) | 🟡 Partial | Links 21 / 21. |
-| 823 | [1v1.lol](https://1v1.lol) | 🟡 Partial | Browser reported no live page. Chromium could not resolve the hostname. |
-| 824 | [slither.io](https://slither.io) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 825 | [agar.io](https://agar.io) | 🟡 Partial | Links 5 / 1,480. |
-| 826 | [diep.io](https://diep.io) | 🟡 Partial | A black canvas appeared without the game mode selector. [#1069](https://github.com/lucid-softworks/browser/issues/1069) |
-| 827 | [arras.io](https://arras.io) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 828 | [surviv.io](https://surviv.io) | 🟡 Partial | Links 27 / 27. |
-| 829 | [zombsroyale.io](https://zombsroyale.io) | 🟡 Partial | Links 0 / 0. |
-| 830 | [moomoo.io](https://moomoo.io) | 🟡 Partial | Browser showed a verification prompt. |
-| 831 | [paper-io.com](https://paper-io.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 832 | [hole-io.com](https://hole-io.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 833 | [skribbl.io](https://skribbl.io) | 🟡 Partial | Links 6 / 1,481. |
-| 834 | [garticphone.com](https://garticphone.com) | 🟡 Partial | Only Chromium exposed a video element. |
-| 835 | [codenames.game](https://codenames.game) | 🟡 Partial | Links 10 / 23. |
-| 836 | [colonist.io](https://colonist.io) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 837 | [boardgamearena.com](https://boardgamearena.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 838 | [lichess.org](https://lichess.org) | 🟡 Partial | Links 105 / 105. The Chromium interaction check failed. |
-| 839 | [chess.com](https://chess.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Play”. Chromium navigated. |
-| 840 | [online-go.com](https://online-go.com) | 🟡 Partial | The spinner never gave way to Play and Learn. [#1070](https://github.com/lucid-softworks/browser/issues/1070) |
-| 841 | [tetris.com/play-tetris](https://tetris.com/play-tetris) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 842 | [tetr.io](https://tetr.io) | 🟡 Partial | Links 32 / 32. The Chromium interaction check failed. |
-| 843 | [jstris.jezevec10.com](https://jstris.jezevec10.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 844 | [oshawa.io](https://oshawa.io) | 🟡 Partial | Browser showed a verification prompt. |
-| 845 | [geoguessr.com](https://geoguessr.com) | 🟡 Partial | Links 21 / 23. The Chromium interaction check failed. |
-| 846 | [openguessr.com](https://openguessr.com) | 🟡 Partial | Links 27 / 865. |
-| 847 | [wordle.nytimes.com](https://wordle.nytimes.com) | 🟡 Partial | Browser reported no live page. Chromium could not resolve the hostname. |
-| 848 | [context.o](https://context.o) | 🟡 Partial | Browser reported no live page. Chromium could not resolve the hostname. |
-| 849 | [redactle.net](https://redactle.net) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 850 | [cookieclicker.ee](https://cookieclicker.ee) | 🟡 Partial | Links 690 / 687. The Chromium interaction check failed. |
-| 851 | [orteil.dashnet.org/cookieclicker/](https://orteil.dashnet.org/cookieclicker/) | 🟡 Partial | Links 658 / 658. |
-| 852 | [universalpaperclips.com](https://universalpaperclips.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 853 | [adarkroom.doublespeakgames.com](https://adarkroom.doublespeakgames.com) | 🟡 Partial | Links 1 / 1. |
-| 854 | [candybox2.github.io](https://candybox2.github.io) | 🟡 Partial | Links 6 / 6. |
-| 855 | [trimps.github.io](https://trimps.github.io) | 🟡 Partial | Links 0 / 0. |
-| 856 | [kittensgame.com](https://kittensgame.com) | 🟡 Partial | The game stayed on the loading screen. [#1071](https://github.com/lucid-softworks/browser/issues/1071) |
-| 857 | [melvoridle.com](https://melvoridle.com) | 🟡 Partial | Links 10 / 10. |
-| 858 | [runescape.com](https://runescape.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 859 | [oldschool.runescape.com](https://oldschool.runescape.com) | 🟡 Partial | Browser navigated via “World Select”. Back restored the original URL in Browser. |
-| 860 | [habbo.com](https://habbo.com) | 🟡 Partial | Links 58 / 61. The Chromium interaction check failed. |
-| 861 | [clubpenguinlegacy.com](https://clubpenguinlegacy.com) | 🟡 Partial | Browser reported no live page. Chromium could not resolve the hostname. |
-| 862 | [roblox.com](https://roblox.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 863 | [classic.minecraft.net](https://classic.minecraft.net) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 864 | [eaglercraft.com](https://eaglercraft.com) | 🟡 Partial | Both reached the same URL via “News”. Back restored the original URL in Browser. |
-| 865 | [dos.zone](https://dos.zone) | 🟡 Partial | Links 242 / 242. |
-| 866 | [js-dos.com](https://js-dos.com) | 🟡 Partial | Links 47 / 18. Navigation was recorded only in Chromium. |
-| 867 | [archive.org/details/softwarelibrary_msdos_games](https://archive.org/details/softwarelibrary_msdos_games) | 🟡 Partial | Links 0 / 0. |
-| 868 | [emulatorjs.org](https://emulatorjs.org) | 🟡 Partial | The Browser URL stayed unchanged after clicking “Documentation”. Chromium navigated. |
-| 869 | [webrcade.com](https://webrcade.com) | 🟡 Partial | Links 31 / 31. |
-| 870 | [ruffle.rs/demo/](https://ruffle.rs/demo/) | 🟡 Partial | The demo showed a black viewport without the file or sample selectors. [#1072](https://github.com/lucid-softworks/browser/issues/1072) |
-| 871 | [copy.sh/v86/](https://copy.sh/v86/) | 🟡 Partial | Links 115 / 115. Navigation was recorded only in Chromium. |
-| 872 | [bellard.org/jslinux/](https://bellard.org/jslinux/) | 🟡 Partial | Both reached the same URL via “News”. Back restored the original URL in Browser. |
-| 873 | [webvm.io](https://webvm.io) | 🟡 Partial | The sidebar appeared but the terminal stayed black. [#1073](https://github.com/lucid-softworks/browser/issues/1073) |
-| 874 | [daedalos.com](https://daedalos.com) | 🟡 Partial | Browser reported no live page. Chromium reported a TLS error. |
-| 875 | [windows93.net](https://windows93.net) | 🟡 Partial | Links 0 / 0. |
-| 876 | [poolsuite.net](https://poolsuite.net) | 🟡 Partial | The player interface never appeared. [#1074](https://github.com/lucid-softworks/browser/issues/1074) |
-| 877 | [chrome.google.com/webstore](https://chrome.google.com/webstore) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 878 | [musiclab.chromeexperiments.com](https://musiclab.chromeexperiments.com) | 🟡 Partial | The Browser URL stayed unchanged after clicking “About”. Chromium navigated. |
-| 879 | [learningmusic.ableton.com](https://learningmusic.ableton.com) | 🟡 Partial | Links 92 / 92. |
-| 880 | [learningsynths.ableton.com](https://learningsynths.ableton.com) | 🟡 Partial | Links 1 / 77. |
-| 881 | [beepbox.co](https://beepbox.co) | 🟡 Partial | Links 8 / 9. |
-| 882 | [jummb.us](https://jummb.us) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 883 | [onlinesequencer.net](https://onlinesequencer.net) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 884 | [strudel.cc](https://strudel.cc) | 🟡 Partial | The Browser URL stayed unchanged after clicking “learn”. Chromium navigated. |
-| 885 | [tidalcycles.org](https://tidalcycles.org) | 🟡 Partial | Both reached the same URL via “Documentation”. |
-| 886 | [hydra.ojack.xyz](https://hydra.ojack.xyz) | 🟡 Partial | Links 9 / 9. |
-| 887 | [patatap.com](https://patatap.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 888 | [incredibox.com](https://incredibox.com) | 🟡 Partial | Both reached the same URL via “Demo”. Back restored the original URL in Browser. |
-| 889 | [radio.garden](https://radio.garden) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 890 | [driveandlisten.herokuapp.com](https://driveandlisten.herokuapp.com) | 🟡 Partial | Links 0 / 0. |
-| 891 | [window-swap.com](https://window-swap.com) | 🟡 Partial | Links 19 / 19. The Chromium interaction check failed. |
-| 892 | [mynoise.net](https://mynoise.net) | 🟡 Partial | The Browser URL stayed unchanged after clicking “The Catalog”. Chromium navigated. |
-| 893 | [asoftmurmur.com](https://asoftmurmur.com) | 🟡 Partial | Both reached the same URL via “About”. Back restored the original URL in Browser. |
-| 894 | [rainymood.com](https://rainymood.com) | 🟡 Partial | Links 115 / 115. The Chromium interaction check failed. |
-| 895 | [fast.com](https://fast.com) | 🟡 Partial | Links 38 / 38. |
-| 896 | [speedtest.net](https://speedtest.net) | 🟡 Partial | Links 81 / 84. The Chromium interaction check failed. |
-| 897 | [waveform.com/tools/bufferbloat](https://waveform.com/tools/bufferbloat) | 🟡 Partial | Both reached the same URL via “Contact”. Back restored the original URL in Browser. |
-| 898 | [browserbench.org/Speedometer3.0/](https://browserbench.org/Speedometer3.0/) | 🟡 Partial | Both reached the same URL via “About Speedometer”. Back restored the original URL in Browser. |
-| 899 | [browserbench.org/JetStream/](https://browserbench.org/JetStream/) | 🟡 Partial | Both reached the same URL via “JetStream 3.0”. Back restored the original URL in Browser. |
-| 900 | [copy.sh/v86/](https://copy.sh/v86/) | 🟡 Partial | **MINI-BOSS** Full x86 CPU emulator running Linux/Windows in real-time via WebAssembly JIT compilation. **Sweep** · The Buildroot profile stayed on configuration. Chromium reached the Linux serial console. [#1075](https://github.com/lucid-softworks/browser/issues/1075) |
+| # | Website | Status | Load (ms) | First render (ms) | Notes |
+| ---: | --- | --- | ---: | ---: | --- |
+| 801 | [threejs.org/examples/](https://threejs.org/examples/) | 🟡 Partial |  |  | Browser navigated via “three.js”. Back restored the original URL in Browser. |
+| 802 | [babylonjs.com](https://babylonjs.com) | 🟡 Partial |  |  | Links 88 / 88. |
+| 803 | [playcanvas.com](https://playcanvas.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Games”. |
+| 804 | [aframe.io](https://aframe.io) | 🟡 Partial |  |  | Browser navigated via “Docs”. Back restored the original URL in Browser. |
+| 805 | [webgpu.github.io/webgpu-samples/](https://webgpu.github.io/webgpu-samples/) | 🟡 Partial |  |  | Both reached the same URL via “helloTriangle”. |
+| 806 | [madebyevan.com/webgl-water/](https://madebyevan.com/webgl-water/) | 🟡 Partial |  |  | Browser navigated via “Evan Wallace”. Back restored the original URL in Browser. |
+| 807 | [slowroads.io](https://slowroads.io) | 🟡 Partial |  |  | Links 46 / 46. |
+| 808 | [bruno-simon.com](https://bruno-simon.com) | 🟡 Partial |  |  | Links 19 / 19. |
+| 809 | [neal.fun](https://neal.fun) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 810 | [neal.fun/infinite-craft/](https://neal.fun/infinite-craft/) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 811 | [poki.com](https://poki.com) | 🟡 Partial |  |  | Browser navigated via “Chess Pro”. Back restored the original URL in Browser. |
+| 812 | [crazygames.com](https://crazygames.com) | 🟡 Partial |  |  | Browser navigated via “Hot Games”. Back restored the original URL in Browser. |
+| 813 | [itch.io](https://itch.io) | 🟡 Partial |  |  | Both reached the same URL via “Browse Games”. Back restored the original URL in Browser. |
+| 814 | [newgrounds.com](https://newgrounds.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 815 | [kongregate.com](https://kongregate.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 816 | [armor-games.com](https://armor-games.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 817 | [miniclip.com](https://miniclip.com) | 🟡 Partial |  |  | Both reached the same URL via “Games”. |
+| 818 | [coolmathgames.com](https://coolmathgames.com) | 🟡 Partial |  |  | Browser navigated via “Strategy”. Back restored the original URL in Browser. |
+| 819 | [krunker.io](https://krunker.io) | 🟡 Partial |  |  | Links 3 / 3. |
+| 820 | [shellshock.io](https://shellshock.io) | 🟡 Partial |  |  | The progress screen never reached the game menu. [#1068](https://github.com/lucid-softworks/browser/issues/1068) |
+| 821 | [venge.io](https://venge.io) | 🟡 Partial |  |  | Links 3 / 6. |
+| 822 | [ev.io](https://ev.io) | 🟡 Partial |  |  | Links 21 / 21. |
+| 823 | [1v1.lol](https://1v1.lol) | 🟡 Partial |  |  | Browser reported no live page. Chromium could not resolve the hostname. |
+| 824 | [slither.io](https://slither.io) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 825 | [agar.io](https://agar.io) | 🟡 Partial |  |  | Links 5 / 1,480. |
+| 826 | [diep.io](https://diep.io) | 🟡 Partial |  |  | A black canvas appeared without the game mode selector. [#1069](https://github.com/lucid-softworks/browser/issues/1069) |
+| 827 | [arras.io](https://arras.io) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 828 | [surviv.io](https://surviv.io) | 🟡 Partial |  |  | Links 27 / 27. |
+| 829 | [zombsroyale.io](https://zombsroyale.io) | 🟡 Partial |  |  | Links 0 / 0. |
+| 830 | [moomoo.io](https://moomoo.io) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 831 | [paper-io.com](https://paper-io.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 832 | [hole-io.com](https://hole-io.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 833 | [skribbl.io](https://skribbl.io) | 🟡 Partial |  |  | Links 6 / 1,481. |
+| 834 | [garticphone.com](https://garticphone.com) | 🟡 Partial |  |  | Only Chromium exposed a video element. |
+| 835 | [codenames.game](https://codenames.game) | 🟡 Partial |  |  | Links 10 / 23. |
+| 836 | [colonist.io](https://colonist.io) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 837 | [boardgamearena.com](https://boardgamearena.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 838 | [lichess.org](https://lichess.org) | 🟡 Partial |  |  | Links 105 / 105. The Chromium interaction check failed. |
+| 839 | [chess.com](https://chess.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Play”. Chromium navigated. |
+| 840 | [online-go.com](https://online-go.com) | 🟡 Partial |  |  | The spinner never gave way to Play and Learn. [#1070](https://github.com/lucid-softworks/browser/issues/1070) |
+| 841 | [tetris.com/play-tetris](https://tetris.com/play-tetris) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 842 | [tetr.io](https://tetr.io) | 🟡 Partial |  |  | Links 32 / 32. The Chromium interaction check failed. |
+| 843 | [jstris.jezevec10.com](https://jstris.jezevec10.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 844 | [oshawa.io](https://oshawa.io) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 845 | [geoguessr.com](https://geoguessr.com) | 🟡 Partial |  |  | Links 21 / 23. The Chromium interaction check failed. |
+| 846 | [openguessr.com](https://openguessr.com) | 🟡 Partial |  |  | Links 27 / 865. |
+| 847 | [wordle.nytimes.com](https://wordle.nytimes.com) | 🟡 Partial |  |  | Browser reported no live page. Chromium could not resolve the hostname. |
+| 848 | [context.o](https://context.o) | 🟡 Partial |  |  | Browser reported no live page. Chromium could not resolve the hostname. |
+| 849 | [redactle.net](https://redactle.net) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 850 | [cookieclicker.ee](https://cookieclicker.ee) | 🟡 Partial |  |  | Links 690 / 687. The Chromium interaction check failed. |
+| 851 | [orteil.dashnet.org/cookieclicker/](https://orteil.dashnet.org/cookieclicker/) | 🟡 Partial |  |  | Links 658 / 658. |
+| 852 | [universalpaperclips.com](https://universalpaperclips.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 853 | [adarkroom.doublespeakgames.com](https://adarkroom.doublespeakgames.com) | 🟡 Partial |  |  | Links 1 / 1. |
+| 854 | [candybox2.github.io](https://candybox2.github.io) | 🟡 Partial |  |  | Links 6 / 6. |
+| 855 | [trimps.github.io](https://trimps.github.io) | 🟡 Partial |  |  | Links 0 / 0. |
+| 856 | [kittensgame.com](https://kittensgame.com) | 🟡 Partial |  |  | The game stayed on the loading screen. [#1071](https://github.com/lucid-softworks/browser/issues/1071) |
+| 857 | [melvoridle.com](https://melvoridle.com) | 🟡 Partial |  |  | Links 10 / 10. |
+| 858 | [runescape.com](https://runescape.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 859 | [oldschool.runescape.com](https://oldschool.runescape.com) | 🟡 Partial |  |  | Browser navigated via “World Select”. Back restored the original URL in Browser. |
+| 860 | [habbo.com](https://habbo.com) | 🟡 Partial |  |  | Links 58 / 61. The Chromium interaction check failed. |
+| 861 | [clubpenguinlegacy.com](https://clubpenguinlegacy.com) | 🟡 Partial |  |  | Browser reported no live page. Chromium could not resolve the hostname. |
+| 862 | [roblox.com](https://roblox.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 863 | [classic.minecraft.net](https://classic.minecraft.net) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 864 | [eaglercraft.com](https://eaglercraft.com) | 🟡 Partial |  |  | Both reached the same URL via “News”. Back restored the original URL in Browser. |
+| 865 | [dos.zone](https://dos.zone) | 🟡 Partial |  |  | Links 242 / 242. |
+| 866 | [js-dos.com](https://js-dos.com) | 🟡 Partial |  |  | Links 47 / 18. Navigation was recorded only in Chromium. |
+| 867 | [archive.org/details/softwarelibrary_msdos_games](https://archive.org/details/softwarelibrary_msdos_games) | 🟡 Partial |  |  | Links 0 / 0. |
+| 868 | [emulatorjs.org](https://emulatorjs.org) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “Documentation”. Chromium navigated. |
+| 869 | [webrcade.com](https://webrcade.com) | 🟡 Partial |  |  | Links 31 / 31. |
+| 870 | [ruffle.rs/demo/](https://ruffle.rs/demo/) | 🟡 Partial |  |  | The demo showed a black viewport without the file or sample selectors. [#1072](https://github.com/lucid-softworks/browser/issues/1072) |
+| 871 | [copy.sh/v86/](https://copy.sh/v86/) | 🟡 Partial |  |  | Links 115 / 115. Navigation was recorded only in Chromium. |
+| 872 | [bellard.org/jslinux/](https://bellard.org/jslinux/) | 🟡 Partial |  |  | Both reached the same URL via “News”. Back restored the original URL in Browser. |
+| 873 | [webvm.io](https://webvm.io) | 🟡 Partial |  |  | The sidebar appeared but the terminal stayed black. [#1073](https://github.com/lucid-softworks/browser/issues/1073) |
+| 874 | [daedalos.com](https://daedalos.com) | 🟡 Partial |  |  | Browser reported no live page. Chromium reported a TLS error. |
+| 875 | [windows93.net](https://windows93.net) | 🟡 Partial |  |  | Links 0 / 0. |
+| 876 | [poolsuite.net](https://poolsuite.net) | 🟡 Partial |  |  | The player interface never appeared. [#1074](https://github.com/lucid-softworks/browser/issues/1074) |
+| 877 | [chrome.google.com/webstore](https://chrome.google.com/webstore) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 878 | [musiclab.chromeexperiments.com](https://musiclab.chromeexperiments.com) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “About”. Chromium navigated. |
+| 879 | [learningmusic.ableton.com](https://learningmusic.ableton.com) | 🟡 Partial |  |  | Links 92 / 92. |
+| 880 | [learningsynths.ableton.com](https://learningsynths.ableton.com) | 🟡 Partial |  |  | Links 1 / 77. |
+| 881 | [beepbox.co](https://beepbox.co) | 🟡 Partial |  |  | Links 8 / 9. |
+| 882 | [jummb.us](https://jummb.us) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 883 | [onlinesequencer.net](https://onlinesequencer.net) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 884 | [strudel.cc](https://strudel.cc) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “learn”. Chromium navigated. |
+| 885 | [tidalcycles.org](https://tidalcycles.org) | 🟡 Partial |  |  | Both reached the same URL via “Documentation”. |
+| 886 | [hydra.ojack.xyz](https://hydra.ojack.xyz) | 🟡 Partial |  |  | Links 9 / 9. |
+| 887 | [patatap.com](https://patatap.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 888 | [incredibox.com](https://incredibox.com) | 🟡 Partial |  |  | Both reached the same URL via “Demo”. Back restored the original URL in Browser. |
+| 889 | [radio.garden](https://radio.garden) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 890 | [driveandlisten.herokuapp.com](https://driveandlisten.herokuapp.com) | 🟡 Partial |  |  | Links 0 / 0. |
+| 891 | [window-swap.com](https://window-swap.com) | 🟡 Partial |  |  | Links 19 / 19. The Chromium interaction check failed. |
+| 892 | [mynoise.net](https://mynoise.net) | 🟡 Partial |  |  | The Browser URL stayed unchanged after clicking “The Catalog”. Chromium navigated. |
+| 893 | [asoftmurmur.com](https://asoftmurmur.com) | 🟡 Partial |  |  | Both reached the same URL via “About”. Back restored the original URL in Browser. |
+| 894 | [rainymood.com](https://rainymood.com) | 🟡 Partial |  |  | Links 115 / 115. The Chromium interaction check failed. |
+| 895 | [fast.com](https://fast.com) | 🟡 Partial |  |  | Links 38 / 38. |
+| 896 | [speedtest.net](https://speedtest.net) | 🟡 Partial |  |  | Links 81 / 84. The Chromium interaction check failed. |
+| 897 | [waveform.com/tools/bufferbloat](https://waveform.com/tools/bufferbloat) | 🟡 Partial |  |  | Both reached the same URL via “Contact”. Back restored the original URL in Browser. |
+| 898 | [browserbench.org/Speedometer3.0/](https://browserbench.org/Speedometer3.0/) | 🟡 Partial |  |  | Both reached the same URL via “About Speedometer”. Back restored the original URL in Browser. |
+| 899 | [browserbench.org/JetStream/](https://browserbench.org/JetStream/) | 🟡 Partial |  |  | Both reached the same URL via “JetStream 3.0”. Back restored the original URL in Browser. |
+| 900 | [copy.sh/v86/](https://copy.sh/v86/) | 🟡 Partial |  |  | **MINI-BOSS** Full x86 CPU emulator running Linux/Windows in real-time via WebAssembly JIT compilation. **Sweep** · The Buildroot profile stayed on configuration. Chromium reached the Linux serial console. [#1075](https://github.com/lucid-softworks/browser/issues/1075) |
 
 ## Tier 10
 
@@ -1024,105 +1046,200 @@ WebGL2, WebGPU, WASM SIMD/Threads, WebAudio API, Pointer Lock API, Gamepad API, 
 
 WebRTC (audio/video/data channels), Media Source Extensions (MSE), Encrypted Media Extensions (EME/Widevine), Shadow DOM, Custom Elements, and hardware-accelerated video decoding.
 
-| # | Website | Status | Notes |
-| ---: | --- | --- | --- |
-| 901 | [web.whatsapp.com](https://web.whatsapp.com) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 902 | [web.telegram.org](https://web.telegram.org) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 903 | [discord.com/app](https://discord.com/app) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 904 | [app.slack.com](https://app.slack.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 905 | [teams.microsoft.com](https://teams.microsoft.com) | 🟡 Partial | Teams stalled before Microsoft sign-in. [#1076](https://github.com/lucid-softworks/browser/issues/1076) |
-| 906 | [meet.google.com](https://meet.google.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 907 | [zoom.us/wc](https://zoom.us/wc) | 🟡 Partial | Links 1 / 1. |
-| 908 | [webex.com](https://webex.com) | 🟡 Partial | Browser showed an access or server error. |
-| 909 | [jitsi.org](https://jitsi.org) | 🟡 Partial | Both reached the same URL via “About”. Back restored the original URL in Browser. |
-| 910 | [meet.jit.si](https://meet.jit.si) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 911 | [whereby.com](https://whereby.com) | 🟡 Partial | The homepage stayed blank with a zero-height main container. [#1078](https://github.com/lucid-softworks/browser/issues/1078) |
-| 912 | [gather.town](https://gather.town) | 🟡 Partial | Only Chromium exposed a video element. |
-| 913 | [spatial.io](https://spatial.io) | 🟡 Partial | Only Chromium exposed a canvas. |
-| 914 | [vdo.ninja](https://vdo.ninja) | 🟡 Partial | Only Chromium exposed a video element. |
-| 915 | [streamyard.com](https://streamyard.com) | 🟡 Partial | Both reached the same URL via “Contact”. Back restored the original URL in Browser. |
-| 916 | [restream.io](https://restream.io) | 🟡 Partial | Both reached the same URL via “About”. Back restored the original URL in Browser. |
-| 917 | [riverside.fm](https://riverside.fm) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 918 | [zencastr.com](https://zencastr.com) | 🟡 Partial | Both reached the same URL via “AI Philosophy”. Back restored the original URL in Browser. |
-| 919 | [loom.com](https://loom.com) | 🟡 Partial | Links 24 / 88. Navigation was recorded only in Chromium. |
-| 920 | [element.io](https://element.io) | 🟡 Partial | Both reached the same URL via “Blog”. Back restored the original URL in Browser. |
-| 921 | [app.element.io](https://app.element.io) | 🟡 Partial | The welcome screen never appeared. [#1077](https://github.com/lucid-softworks/browser/issues/1077) |
-| 922 | [mattermost.com](https://mattermost.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 923 | [rocket.chat](https://rocket.chat) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 924 | [zulip.com](https://zulip.com) | 🟡 Partial | Links 169 / 169. The Chromium interaction check failed. |
-| 925 | [guilded.gg](https://guilded.gg) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 926 | [revolt.chat](https://revolt.chat) | 🟡 Partial | Both reached the same URL via “Blog”. Back restored the original URL in Browser. |
-| 927 | [messenger.com](https://messenger.com) | 🟡 Partial | Links 1 / 65. The Chromium interaction check failed. |
-| 928 | [chat.google.com](https://chat.google.com) | 🟡 Partial | Links 4 / 811. |
-| 929 | [voice.google.com](https://voice.google.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 930 | [skype.com](https://skype.com) | 🟡 Partial | Links 12 / 12. |
-| 931 | [open.spotify.com](https://open.spotify.com) | 🟡 Partial | Links 0 / 325. Navigation was recorded only in Chromium. |
-| 932 | [music.apple.com](https://music.apple.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 933 | [music.youtube.com](https://music.youtube.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 934 | [music.amazon.com](https://music.amazon.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 935 | [tidal.com](https://tidal.com) | 🟡 Partial | Links 0 / 0. |
-| 936 | [deezer.com](https://deezer.com) | 🟡 Partial | Links 81 / 82. The Chromium interaction check failed. |
-| 937 | [soundcloud.com](https://soundcloud.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 938 | [bandcamp.com](https://bandcamp.com) | 🟡 Partial | Links 160 / 192. The Chromium interaction check failed. |
-| 939 | [mixcloud.com](https://mixcloud.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 940 | [pandora.com](https://pandora.com) | 🟡 Partial | Both reached the same URL via “About”. Back restored the original URL in Browser. |
-| 941 | [iheart.com](https://iheart.com) | 🟡 Partial | Links 0 / 0. |
-| 942 | [tunein.com](https://tunein.com) | 🟡 Partial | Both reached the same URL via “News & Talk”. Back restored the original URL in Browser. |
-| 943 | [audible.com](https://audible.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 944 | [pocketcasts.com](https://pocketcasts.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 945 | [overcast.fm](https://overcast.fm) | 🟡 Partial | Both reached the same URL via “Podcaster Info”. Back restored the original URL in Browser. |
-| 946 | [netflix.com](https://netflix.com) | 🟡 Partial | Links 22 / 30. |
-| 947 | [disneyplus.com](https://disneyplus.com) | 🟡 Partial | Links 0 / 50. |
-| 948 | [hulu.com](https://hulu.com) | 🟡 Partial | Links 0 / 46. |
-| 949 | [max.com](https://max.com) | 🟡 Partial | Links 39 / 43. The Chromium interaction check failed. |
-| 950 | [primevideo.com](https://primevideo.com) | 🟡 Partial | WebDriver failed during Back. |
-| 951 | [tv.apple.com](https://tv.apple.com) | 🟡 Partial | Links 428 / 210. |
-| 952 | [peacocktv.com](https://peacocktv.com) | 🟡 Partial | Links 1 / 1. |
-| 953 | [paramountplus.com](https://paramountplus.com) | 🟡 Partial | Links 42 / 43. |
-| 954 | [discoveryplus.com](https://discoveryplus.com) | 🟡 Partial | Browser showed an access or server error. |
-| 955 | [espn.com/watch](https://espn.com/watch) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 956 | [dazn.com](https://dazn.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 957 | [fubo.tv](https://fubo.tv) | 🟡 Partial | Links 1 / 1. |
-| 958 | [sling.com](https://sling.com) | 🟡 Partial | Links 1 / 1. |
-| 959 | [tv.youtube.com](https://tv.youtube.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 960 | [crunchyroll.com](https://crunchyroll.com) | 🟡 Partial | Links 189 / 13. Navigation was recorded only in Chromium. |
-| 961 | [hidive.com](https://hidive.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 962 | [mubi.com](https://mubi.com) | 🟡 Partial | Only Chromium exposed a video element. |
-| 963 | [criterionchannel.com](https://criterionchannel.com) | 🟡 Partial | Links 23 / 27. The Chromium interaction check failed. |
-| 964 | [shudder.com](https://shudder.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 965 | [britbox.com](https://britbox.com) | 🟡 Partial | Links 7 / 9. |
-| 966 | [acorn.tv](https://acorn.tv) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 967 | [curiositystream.com](https://curiositystream.com) | 🟡 Partial | Links 26 / 28. |
-| 968 | [nebula.tv](https://nebula.tv) | 🟡 Partial | Only Chromium exposed a video element. |
-| 969 | [dropout.tv](https://dropout.tv) | 🟡 Partial | Links 81 / 84. The Chromium interaction check failed. |
-| 970 | [floatplane.com](https://floatplane.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 971 | [tubitv.com](https://tubitv.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 972 | [pluto.tv](https://pluto.tv) | 🟡 Partial | Links 151 / 182. The Chromium interaction check failed. |
-| 973 | [plex.tv](https://plex.tv) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 974 | [app.plex.tv](https://app.plex.tv) | 🟡 Partial | Links 68 / 69. |
-| 975 | [vimeo.com](https://vimeo.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 976 | [dailymotion.com](https://dailymotion.com) | 🟡 Partial | The video feed never appeared. [#1081](https://github.com/lucid-softworks/browser/issues/1081) |
-| 977 | [rumble.com](https://rumble.com) | 🟡 Partial | Browser showed a verification prompt. |
-| 978 | [odysee.com](https://odysee.com) | 🟡 Partial | The application container stayed empty. [#1082](https://github.com/lucid-softworks/browser/issues/1082) |
-| 979 | [peertube.tv](https://peertube.tv) | 🟡 Partial | Links 10 / 119. Navigation was recorded only in Chromium. |
-| 980 | [kick.com](https://kick.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 981 | [trovo.live](https://trovo.live) | 🟡 Partial | Browser reported no live page. Chromium could not resolve the hostname. |
-| 982 | [dl.live](https://dl.live) | 🟡 Partial | Browser reported no live page. Chromium could not resolve the hostname. |
-| 983 | [afreecatv.com](https://afreecatv.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 984 | [chzzk.naver.com](https://chzzk.naver.com) | 🟡 Partial | The Browser request timed out. Chromium returned page data. |
-| 985 | [twitch.tv](https://twitch.tv) | 🟡 Partial | Placeholders remained instead of the player and navigation. Playback and chat were blocked. [#1079](https://github.com/lucid-softworks/browser/issues/1079) |
-| 986 | [xbox.com/play](https://xbox.com/play) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 987 | [play.geforcenow.com](https://play.geforcenow.com) | 🟡 Partial | The NVIDIA splash screen never reached the startup prompt. [#1083](https://github.com/lucid-softworks/browser/issues/1083) |
-| 988 | [luna.amazon.com](https://luna.amazon.com) | 🟡 Partial | Browser returned no body text. Chromium returned text. |
-| 989 | [parsec.app](https://parsec.app) | 🟡 Partial | Both reached the same URL via “Pricing”. Back restored the original URL in Browser. |
-| 990 | [shadow.tech](https://shadow.tech) | 🟡 Partial | Links 117 / 117. The Chromium interaction check failed. |
-| 991 | [moonlight-stream.org](https://moonlight-stream.org) | 🟡 Partial | Links 66 / 66. |
-| 992 | [stadia.google.com](https://stadia.google.com) | 🟡 Partial | Historical Boss **Sweep** · Links 5 / 5. |
-| 993 | [store.google.com](https://store.google.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 994 | [cloud.google.com](https://cloud.google.com) | 🟡 Partial | JavaScript stopped in Browser. Chromium returned page data. |
-| 995 | [studio.youtube.com](https://studio.youtube.com) | 🟡 Partial | Links 4 / 4. |
-| 996 | [kids.youtube.com](https://kids.youtube.com) | 🟡 Partial | Links 89 / 89. |
-| 997 | [shorts.youtube.com](https://shorts.youtube.com) | 🟡 Partial | Browser reported no live page. Chromium could not resolve the hostname. |
-| 998 | [twitch.tv](https://twitch.tv) | 🟡 Partial | **PENULTIMATE BOSS** Low-latency HLS/MSE video, extreme WebSocket chat DOM thrashing, animated emotes, and heavy React state. **Sweep** · Placeholders remained instead of the player and navigation. Playback and chat were blocked. [#1079](https://github.com/lucid-softworks/browser/issues/1079) |
-| 999 | [netflix.com](https://netflix.com) | 🟡 Partial | **CO-FINAL BOSS** Strict EME/Widevine DRM, adaptive 4K HDR MSE streaming, custom subtitle rendering, and hardware-accelerated compositing. **Sweep** · The UK homepage omitted the heading and email form. DRM playback was unverified. [#1080](https://github.com/lucid-softworks/browser/issues/1080) |
-| 1000 | [youtube.com](https://youtube.com) | 🟡 Partial | **THE FINAL BOSS** Polymer/Lit Web Components, deep Shadow DOM trees, Custom Elements, Media Source Extensions (MSE), EME/DRM, AV1/VP9/H.264 hardware decoding, massive JavaScript bundles, live chat DOM thrashing, Service Workers, Ambient Mode canvas blur, and relentless SPA navigation. Earlier homepage checks did not verify playback or live chat. **Sweep** · JavaScript stopped on both Browser attempts. Chromium showed the signed-out homepage. [#509](https://github.com/lucid-softworks/browser/issues/509) |
+| # | Website | Status | Load (ms) | First render (ms) | Notes |
+| ---: | --- | --- | ---: | ---: | --- |
+| 901 | [web.whatsapp.com](https://web.whatsapp.com) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 902 | [web.telegram.org](https://web.telegram.org) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 903 | [discord.com/app](https://discord.com/app) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 904 | [app.slack.com](https://app.slack.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 905 | [teams.microsoft.com](https://teams.microsoft.com) | 🟡 Partial |  |  | Teams stalled before Microsoft sign-in. [#1076](https://github.com/lucid-softworks/browser/issues/1076) |
+| 906 | [meet.google.com](https://meet.google.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 907 | [zoom.us/wc](https://zoom.us/wc) | 🟡 Partial |  |  | Links 1 / 1. |
+| 908 | [webex.com](https://webex.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 909 | [jitsi.org](https://jitsi.org) | 🟡 Partial |  |  | Both reached the same URL via “About”. Back restored the original URL in Browser. |
+| 910 | [meet.jit.si](https://meet.jit.si) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 911 | [whereby.com](https://whereby.com) | 🟡 Partial |  |  | The homepage stayed blank with a zero-height main container. [#1078](https://github.com/lucid-softworks/browser/issues/1078) |
+| 912 | [gather.town](https://gather.town) | 🟡 Partial |  |  | Only Chromium exposed a video element. |
+| 913 | [spatial.io](https://spatial.io) | 🟡 Partial |  |  | Only Chromium exposed a canvas. |
+| 914 | [vdo.ninja](https://vdo.ninja) | 🟡 Partial |  |  | Only Chromium exposed a video element. |
+| 915 | [streamyard.com](https://streamyard.com) | 🟡 Partial |  |  | Both reached the same URL via “Contact”. Back restored the original URL in Browser. |
+| 916 | [restream.io](https://restream.io) | 🟡 Partial |  |  | Both reached the same URL via “About”. Back restored the original URL in Browser. |
+| 917 | [riverside.fm](https://riverside.fm) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 918 | [zencastr.com](https://zencastr.com) | 🟡 Partial |  |  | Both reached the same URL via “AI Philosophy”. Back restored the original URL in Browser. |
+| 919 | [loom.com](https://loom.com) | 🟡 Partial |  |  | Links 24 / 88. Navigation was recorded only in Chromium. |
+| 920 | [element.io](https://element.io) | 🟡 Partial |  |  | Both reached the same URL via “Blog”. Back restored the original URL in Browser. |
+| 921 | [app.element.io](https://app.element.io) | 🟡 Partial |  |  | The welcome screen never appeared. [#1077](https://github.com/lucid-softworks/browser/issues/1077) |
+| 922 | [mattermost.com](https://mattermost.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 923 | [rocket.chat](https://rocket.chat) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 924 | [zulip.com](https://zulip.com) | 🟡 Partial |  |  | Links 169 / 169. The Chromium interaction check failed. |
+| 925 | [guilded.gg](https://guilded.gg) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 926 | [revolt.chat](https://revolt.chat) | 🟡 Partial |  |  | Both reached the same URL via “Blog”. Back restored the original URL in Browser. |
+| 927 | [messenger.com](https://messenger.com) | 🟡 Partial |  |  | Links 1 / 65. The Chromium interaction check failed. |
+| 928 | [chat.google.com](https://chat.google.com) | 🟡 Partial |  |  | Links 4 / 811. |
+| 929 | [voice.google.com](https://voice.google.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 930 | [skype.com](https://skype.com) | 🟡 Partial |  |  | Links 12 / 12. |
+| 931 | [open.spotify.com](https://open.spotify.com) | 🟡 Partial |  |  | Links 0 / 325. Navigation was recorded only in Chromium. |
+| 932 | [music.apple.com](https://music.apple.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 933 | [music.youtube.com](https://music.youtube.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 934 | [music.amazon.com](https://music.amazon.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 935 | [tidal.com](https://tidal.com) | 🟡 Partial |  |  | Links 0 / 0. |
+| 936 | [deezer.com](https://deezer.com) | 🟡 Partial |  |  | Links 81 / 82. The Chromium interaction check failed. |
+| 937 | [soundcloud.com](https://soundcloud.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 938 | [bandcamp.com](https://bandcamp.com) | 🟡 Partial |  |  | Links 160 / 192. The Chromium interaction check failed. |
+| 939 | [mixcloud.com](https://mixcloud.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 940 | [pandora.com](https://pandora.com) | 🟡 Partial |  |  | Both reached the same URL via “About”. Back restored the original URL in Browser. |
+| 941 | [iheart.com](https://iheart.com) | 🟡 Partial |  |  | Links 0 / 0. |
+| 942 | [tunein.com](https://tunein.com) | 🟡 Partial |  |  | Both reached the same URL via “News & Talk”. Back restored the original URL in Browser. |
+| 943 | [audible.com](https://audible.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 944 | [pocketcasts.com](https://pocketcasts.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 945 | [overcast.fm](https://overcast.fm) | 🟡 Partial |  |  | Both reached the same URL via “Podcaster Info”. Back restored the original URL in Browser. |
+| 946 | [netflix.com](https://netflix.com) | 🟡 Partial |  |  | Links 22 / 30. |
+| 947 | [disneyplus.com](https://disneyplus.com) | 🟡 Partial |  |  | Links 0 / 50. |
+| 948 | [hulu.com](https://hulu.com) | 🟡 Partial |  |  | Links 0 / 46. |
+| 949 | [max.com](https://max.com) | 🟡 Partial |  |  | Links 39 / 43. The Chromium interaction check failed. |
+| 950 | [primevideo.com](https://primevideo.com) | 🟡 Partial |  |  | WebDriver failed during Back. |
+| 951 | [tv.apple.com](https://tv.apple.com) | 🟡 Partial |  |  | Links 428 / 210. |
+| 952 | [peacocktv.com](https://peacocktv.com) | 🟡 Partial |  |  | Links 1 / 1. |
+| 953 | [paramountplus.com](https://paramountplus.com) | 🟡 Partial |  |  | Links 42 / 43. |
+| 954 | [discoveryplus.com](https://discoveryplus.com) | 🟡 Partial |  |  | Browser showed an access or server error. |
+| 955 | [espn.com/watch](https://espn.com/watch) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 956 | [dazn.com](https://dazn.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 957 | [fubo.tv](https://fubo.tv) | 🟡 Partial |  |  | Links 1 / 1. |
+| 958 | [sling.com](https://sling.com) | 🟡 Partial |  |  | Links 1 / 1. |
+| 959 | [tv.youtube.com](https://tv.youtube.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 960 | [crunchyroll.com](https://crunchyroll.com) | 🟡 Partial |  |  | Links 189 / 13. Navigation was recorded only in Chromium. |
+| 961 | [hidive.com](https://hidive.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 962 | [mubi.com](https://mubi.com) | 🟡 Partial |  |  | Only Chromium exposed a video element. |
+| 963 | [criterionchannel.com](https://criterionchannel.com) | 🟡 Partial |  |  | Links 23 / 27. The Chromium interaction check failed. |
+| 964 | [shudder.com](https://shudder.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 965 | [britbox.com](https://britbox.com) | 🟡 Partial |  |  | Links 7 / 9. |
+| 966 | [acorn.tv](https://acorn.tv) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 967 | [curiositystream.com](https://curiositystream.com) | 🟡 Partial |  |  | Links 26 / 28. |
+| 968 | [nebula.tv](https://nebula.tv) | 🟡 Partial |  |  | Only Chromium exposed a video element. |
+| 969 | [dropout.tv](https://dropout.tv) | 🟡 Partial |  |  | Links 81 / 84. The Chromium interaction check failed. |
+| 970 | [floatplane.com](https://floatplane.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 971 | [tubitv.com](https://tubitv.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 972 | [pluto.tv](https://pluto.tv) | 🟡 Partial |  |  | Links 151 / 182. The Chromium interaction check failed. |
+| 973 | [plex.tv](https://plex.tv) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 974 | [app.plex.tv](https://app.plex.tv) | 🟡 Partial |  |  | Links 68 / 69. |
+| 975 | [vimeo.com](https://vimeo.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 976 | [dailymotion.com](https://dailymotion.com) | 🟡 Partial |  |  | The video feed never appeared. [#1081](https://github.com/lucid-softworks/browser/issues/1081) |
+| 977 | [rumble.com](https://rumble.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
+| 978 | [odysee.com](https://odysee.com) | 🟡 Partial |  |  | The application container stayed empty. [#1082](https://github.com/lucid-softworks/browser/issues/1082) |
+| 979 | [peertube.tv](https://peertube.tv) | 🟡 Partial |  |  | Links 10 / 119. Navigation was recorded only in Chromium. |
+| 980 | [kick.com](https://kick.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 981 | [trovo.live](https://trovo.live) | 🟡 Partial |  |  | Browser reported no live page. Chromium could not resolve the hostname. |
+| 982 | [dl.live](https://dl.live) | 🟡 Partial |  |  | Browser reported no live page. Chromium could not resolve the hostname. |
+| 983 | [afreecatv.com](https://afreecatv.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 984 | [chzzk.naver.com](https://chzzk.naver.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 985 | [twitch.tv](https://twitch.tv) | 🟡 Partial |  |  | Placeholders remained instead of the player and navigation. Playback and chat were blocked. [#1079](https://github.com/lucid-softworks/browser/issues/1079) |
+| 986 | [xbox.com/play](https://xbox.com/play) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 987 | [play.geforcenow.com](https://play.geforcenow.com) | 🟡 Partial |  |  | The NVIDIA splash screen never reached the startup prompt. [#1083](https://github.com/lucid-softworks/browser/issues/1083) |
+| 988 | [luna.amazon.com](https://luna.amazon.com) | 🟡 Partial |  |  | Browser returned no body text. Chromium returned text. |
+| 989 | [parsec.app](https://parsec.app) | 🟡 Partial |  |  | Both reached the same URL via “Pricing”. Back restored the original URL in Browser. |
+| 990 | [shadow.tech](https://shadow.tech) | 🟡 Partial |  |  | Links 117 / 117. The Chromium interaction check failed. |
+| 991 | [moonlight-stream.org](https://moonlight-stream.org) | 🟡 Partial |  |  | Links 66 / 66. |
+| 992 | [stadia.google.com](https://stadia.google.com) | 🟡 Partial |  |  | Historical Boss **Sweep** · Links 5 / 5. |
+| 993 | [store.google.com](https://store.google.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 994 | [cloud.google.com](https://cloud.google.com) | 🟡 Partial |  |  | JavaScript stopped in Browser. Chromium returned page data. |
+| 995 | [studio.youtube.com](https://studio.youtube.com) | 🟡 Partial |  |  | Links 4 / 4. |
+| 996 | [kids.youtube.com](https://kids.youtube.com) | 🟡 Partial |  |  | Links 89 / 89. |
+| 997 | [shorts.youtube.com](https://shorts.youtube.com) | 🟡 Partial |  |  | Browser reported no live page. Chromium could not resolve the hostname. |
+| 998 | [twitch.tv](https://twitch.tv) | 🟡 Partial |  |  | **PENULTIMATE BOSS** Low-latency HLS/MSE video, extreme WebSocket chat DOM thrashing, animated emotes, and heavy React state. **Sweep** · Placeholders remained instead of the player and navigation. Playback and chat were blocked. [#1079](https://github.com/lucid-softworks/browser/issues/1079) |
+| 999 | [netflix.com](https://netflix.com) | 🟡 Partial |  |  | **CO-FINAL BOSS** Strict EME/Widevine DRM, adaptive 4K HDR MSE streaming, custom subtitle rendering, and hardware-accelerated compositing. **Sweep** · The UK homepage omitted the heading and email form. DRM playback was unverified. [#1080](https://github.com/lucid-softworks/browser/issues/1080) |
+| 1000 | [youtube.com](https://youtube.com) | 🟡 Partial |  |  | **THE FINAL BOSS** Polymer/Lit Web Components, deep Shadow DOM trees, Custom Elements, Media Source Extensions (MSE), EME/DRM, AV1/VP9/H.264 hardware decoding, massive JavaScript bundles, live chat DOM thrashing, Service Workers, Ambient Mode canvas blur, and relentless SPA navigation. Earlier homepage checks did not verify playback or live chat. **Sweep** · JavaScript stopped on both Browser attempts. Chromium showed the signed-out homepage. [#509](https://github.com/lucid-softworks/browser/issues/509) |
+
+## Tier 11
+
+**Native Web3 TLDs & Decentralized Protocols**
+
+Enter each target as shown. Record the resolver or gateway used and whether the browser resolved the name or URI natively. For ENS, check the `contenthash` multicodec prefix and any wildcard or CCIP-Read lookup. For IPFS, check that root-relative assets load and that different CIDs have separate origins.
+
+| # | Website | Status | Load (ms) | First render (ms) | Notes |
+| ---: | --- | --- | ---: | ---: | --- |
+| 1001 | [vitalik.eth](https://vitalik.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1002 | [ens.eth](https://ens.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1003 | [uniswap.eth](https://uniswap.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1004 | [aave.eth](https://aave.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1005 | [compound.eth](https://compound.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1006 | [makerdao.eth](https://makerdao.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1007 | [curve.eth](https://curve.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1008 | [balancer.fi.eth](https://balancer.fi.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1009 | [sushi.eth](https://sushi.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1010 | [1inch.eth](https://1inch.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1011 | [gitcoin.eth](https://gitcoin.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1012 | [rotki.eth](https://rotki.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1013 | [planetable.eth](https://planetable.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1014 | [esteroids.eth](https://esteroids.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1015 | [almonit.eth](https://almonit.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1016 | [brantly.eth](https://brantly.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1017 | [nick.eth](https://nick.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1018 | [ricmoo.eth](https://ricmoo.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1019 | [pooltogether.eth](https://pooltogether.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1020 | [synthetix.eth](https://synthetix.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1021 | [yearn.eth](https://yearn.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1022 | [nexusmutual.eth](https://nexusmutual.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1023 | [tornado.eth](https://tornado.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1024 | [snapshot.eth](https://snapshot.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1025 | [eth.limo](https://eth.limo) | ⚪ Untested |  |  | Check the ENS gateway homepage over HTTPS. |
+| 1026 | [brad.crypto](https://brad.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1027 | [sandy.crypto](https://sandy.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1028 | [matt.crypto](https://matt.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1029 | [ud.crypto](https://ud.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1030 | [unstoppable.crypto](https://unstoppable.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1031 | [pomelo.crypto](https://pomelo.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1032 | [myeth.crypto](https://myeth.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1033 | [wallet.crypto](https://wallet.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1034 | [defi.crypto](https://defi.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1035 | [nft.crypto](https://nft.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1036 | [web3.x](https://web3.x) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1037 | [metaverses.nft](https://metaverses.nft) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1038 | [gaming.wallet](https://gaming.wallet) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1039 | [polygon.polygon](https://polygon.polygon) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1040 | [satoshi.bitcoin](https://satoshi.bitcoin) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1041 | [kava.crypto](https://kava.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1042 | [chainlink.crypto](https://chainlink.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1043 | [brave.crypto](https://brave.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1044 | [opera.crypto](https://opera.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1045 | [cloudflare.crypto](https://cloudflare.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1046 | [bonfida.sol](https://bonfida.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1047 | [toly.sol](https://toly.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1048 | [solana.sol](https://solana.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1049 | [jupiter.sol](https://jupiter.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1050 | [raydium.sol](https://raydium.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1051 | [phantom.sol](https://phantom.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1052 | [magic-eden.sol](https://magic-eden.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1053 | [tensor.sol](https://tensor.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1054 | [drift.sol](https://drift.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1055 | [marinade.sol](https://marinade.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1056 | [jito.sol](https://jito.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1057 | [helius.sol](https://helius.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1058 | [backpack.sol](https://backpack.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1059 | [step.sol](https://step.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1060 | [orca.sol](https://orca.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1061 | [welcome.nb/](https://welcome.nb/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1062 | [proofofconcept/](https://proofofconcept/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1063 | [alphasec/](https://alphasec/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1064 | [sinpapeles/](https://sinpapeles/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1065 | [impervious/](https://impervious/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1066 | [namebase/](https://namebase/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1067 | [bobwallet/](https://bobwallet/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1068 | [niami/](https://niami/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1069 | [shake/](https://shake/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1070 | [hns/](https://hns/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1071 | [dweb/](https://dweb/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1072 | [p2p/](https://p2p/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1073 | [decentralized/](https://decentralized/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1074 | [sovereign/](https://sovereign/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1075 | [root/](https://root/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1076 | [ipfs://bafybeiemxf5abjwjbikoz4mc3a3dla6ual3jsgpdr4cjr3oz3evfyavhwq/wiki/Vincent_van_Gogh.html](ipfs://bafybeiemxf5abjwjbikoz4mc3a3dla6ual3jsgpdr4cjr3oz3evfyavhwq/wiki/Vincent_van_Gogh.html) | ⚪ Untested |  |  | Open the Vincent van Gogh article by CIDv1 and follow a relative link. |
+| 1077 | [ipfs://QmXoypizjW3WknFiJnKLwHCnL72vedxjQkDDP1mXWo6uco/wiki/](ipfs://QmXoypizjW3WknFiJnKLwHCnL72vedxjQkDDP1mXWo6uco/wiki/) | ⚪ Untested |  |  | Open the CIDv0 wiki path with its trailing slash. |
+| 1078 | [ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi](ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi) | ⚪ Untested |  |  | Check CIDv1 retrieval and content integrity. |
+| 1079 | [ipfs://bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lly](ipfs://bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lly) | ⚪ Untested |  |  | Check CIDv1 retrieval and content integrity. |
+| 1080 | [ipns://docs.ipfs.tech](ipns://docs.ipfs.tech) | ⚪ Untested |  |  | Follow DNSLink records through any nested IPNS names. |
+| 1081 | [ipns://en.wikipedia-on-ipfs.org](ipns://en.wikipedia-on-ipfs.org) | ⚪ Untested |  |  | Follow DNSLink records through any nested IPNS names. |
+| 1082 | [ipns://vitalik.eth](ipns://vitalik.eth) | ⚪ Untested |  |  | Compare IPNS navigation with the corresponding ENS name. |
+| 1083 | [ipns://uniswap.eth](ipns://uniswap.eth) | ⚪ Untested |  |  | Compare IPNS navigation with the corresponding ENS name. |
+| 1084 | [ar://bNbA3TEQVL60xlgpscixruntBvZhf7p546s-2-6_x28](ar://bNbA3TEQVL60xlgpscixruntBvZhf7p546s-2-6_x28) | ⚪ Untested |  |  | Load the Arweave transaction by ID. |
+| 1085 | [ar://f-6-9-4-2-0-arweave-permacast-app](ar://f-6-9-4-2-0-arweave-permacast-app) | ⚪ Untested |  |  | Check error handling for a short Arweave transaction ID. |
+| 1086 | [bzz://65571288a7846266693954399722316370003995479109359333000181515218](bzz://65571288a7846266693954399722316370003995479109359333000181515218) | ⚪ Untested |  |  | Check Swarm retrieval and chunk verification. |

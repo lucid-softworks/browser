@@ -97,7 +97,7 @@ fn operation(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
 }
 pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     let list = ctx.make_array(vec![]);
-    ctx.member_set(g, "__perfObservers", list)?;
+    set_host_value(ctx, "__perfObservers", list)?;
     let ctor = constructor(ctx, "PerformanceObserver", 1, |ctx, obj, args| {
         let list = ctx.make_array(vec![]);
         ctx.member_set(obj, "__types", list)?;

@@ -7,6 +7,8 @@ pub(crate) mod forms;
 enum Kind {
     Check,
     Radio,
+    Command,
+    Popover,
     Submit,
     Reset,
     Link,
@@ -48,6 +50,28 @@ fn interactive(ctx: &mut Ctx, el: &Value) -> bool {
         _ => false,
     }
 }
+fn queue_script_link(ctx: &mut Ctx, href: &Value) -> Js<()> {
+    let loc = global(ctx, "location")?;
+    let base = ctx.member_get(&loc, "href")?;
+    let Ok(parsed) = resolve(ctx, href, &base) else {
+        return Ok(());
+    };
+    let Some(source) = parsed.strip_prefix("javascript:") else {
+        return Ok(());
+    };
+    let code = call(ctx, "decodeURIComponent", &[Value::str(source)])
+        .unwrap_or_else(|_| Value::str(source));
+    let task = ctx.new_native_fn(
+        "",
+        0,
+        Rc::new(|ctx, _, args| {
+            let _ = call(ctx, "eval", args);
+            Ok(Undefined)
+        }),
+    );
+    schedule(ctx, task, &[Undefined, code])
+}
+
 fn kind(ctx: &mut Ctx, el: &Value, descendants: &[Value]) -> Js<Option<Kind>> {
     if ctx.member_get(el, "nodeType")?.as_num_opt() != Some(1.) || has(ctx, el, "disabled") {
         return Ok(None);
@@ -58,11 +82,23 @@ fn kind(ctx: &mut Ctx, el: &Value, descendants: &[Value]) -> Js<Option<Kind>> {
             "radio" => Some(Radio),
             "submit" | "image" => Some(Submit),
             "reset" => Some(Reset),
+            "button" if has(ctx, el, "popovertarget") => Some(Popover),
             _ => None,
         },
+        "button"
+            if has(ctx, el, "commandfor")
+                && !matches!(control_type(ctx, el, "").as_str(), "submit" | "reset") =>
+        {
+            if control_type(ctx, el, "") != "button" && forms::owner(ctx, el)?.boolean_value(ctx) {
+                Some(Inert)
+            } else {
+                Some(Command)
+            }
+        }
         "button" => match control_type(ctx, el, "submit").as_str() {
             "submit" => Some(Submit),
             "reset" => Some(Reset),
+            _ if has(ctx, el, "popovertarget") => Some(Popover),
             _ => None,
         },
         "a" | "area" if has(ctx, el, "href") => Some(Link),
@@ -93,6 +129,7 @@ fn set_checked(ctx: &mut Ctx, el: &Value, checked: bool) -> Js<()> {
         return Ok(());
     };
     let state = host_state(ctx);
+    state.doc.borrow_mut().get_mut(id).checkedness = Some(checked);
     if checked {
         style_query::set_dom_attribute(&state, id, "checked".into(), String::new());
     } else {
@@ -100,13 +137,11 @@ fn set_checked(ctx: &mut Ctx, el: &Value, checked: bool) -> Js<()> {
     }
     Ok(())
 }
-fn radio_group(ctx: &mut Ctx, el: &Value) -> Js<Vec<Value>> {
+pub(super) fn radio_group(ctx: &mut Ctx, el: &Value) -> Js<Vec<Value>> {
     let form = forms::owner(ctx, el)?;
-    let scope = if form.boolean_value(ctx) {
-        form.clone()
-    } else {
-        global(ctx, "document")?
-    };
+    // Group membership depends on both root and form owner. Controls with
+    // a form attribute need not be descendants of their form.
+    let scope = invoke(ctx, el, "getRootNode", &[])?;
     let name = attr(ctx, el, "name")?;
     let list = invoke(
         ctx,
@@ -167,6 +202,66 @@ fn send(ctx: &mut Ctx, el: &Value, kind: &str, bubbles: bool, cancelable: bool) 
         let _ = invoke(ctx, el, "dispatchEvent", &[e]);
     }
 }
+fn invoke_command(ctx: &mut Ctx, button: &Value) -> Js<()> {
+    let target = ctx.member_get(button, "commandForElement")?;
+    if !flag(ctx, button, "isConnected")? || target.as_obj().is_none() {
+        return Ok(());
+    }
+    // Resolve both the command and its target before listeners can mutate the button.
+    let command = field(ctx, button, "command")?;
+    let op = match &*command {
+        "show-modal" => "showModal",
+        "close" => "close",
+        "request-close" => "requestClose",
+        "show-popover" => "showPopover",
+        "hide-popover" => "hidePopover",
+        "toggle-popover" => "togglePopover",
+        _ if command.starts_with("--") => "",
+        _ => return Ok(()),
+    };
+    let popover = op.ends_with("Popover");
+    if !op.is_empty() && !popover && tag(ctx, &target) != "dialog" {
+        return Ok(());
+    }
+    if popover && field(ctx, &target, "namespaceURI")?.as_ref() != "http://www.w3.org/1999/xhtml" {
+        return Ok(());
+    }
+    let init = object(
+        ctx,
+        &[
+            ("source", button.clone()),
+            ("command", Value::str(command)),
+            ("cancelable", Bool(true)),
+            ("composed", Bool(true)),
+        ],
+    )?;
+    if !crate::events::dispatch::command(ctx, &target, &init)?.boolean_value(ctx)
+        || !flag(ctx, &target, "isConnected")?
+        || op.is_empty()
+    {
+        return Ok(());
+    }
+    if popover {
+        if has(ctx, &target, "popover") {
+            elements::popover(ctx, &target, op, &Undefined, button)?;
+        }
+        return Ok(());
+    }
+    let id = aria::receiver(ctx, &target)?;
+    if host_state(ctx).doc.borrow().open_popovers.contains(&id)
+        || (op == "showModal") == has(ctx, &target, "open")
+    {
+        return Ok(());
+    }
+    let value = attr(ctx, button, "value")?;
+    let args = if matches!(value, Null | Undefined) {
+        &[][..]
+    } else {
+        std::slice::from_ref(&value)
+    };
+    elements::controls::dialog(ctx, target, op, args)?;
+    Ok(())
+}
 impl Activation {
     pub(crate) fn finish(self, ctx: &mut Ctx, canceled: bool) -> Js<()> {
         if canceled {
@@ -178,16 +273,28 @@ impl Activation {
         let el = self.el;
         match self.kind {
             Inert => {}
+            Command => invoke_command(ctx, &el)?,
             Check | Radio => {
                 for name in ["input", "change"] {
                     send(ctx, &el, name, true, false);
                 }
             }
-            Submit | Reset => {
+            Submit | Reset | Popover => {
                 let form = forms::owner(ctx, &el)?;
-                if self.kind == Submit {
+                if self.kind == Popover || !form.boolean_value(ctx) {
+                    let target = ctx.member_get(&el, "popoverTargetElement")?;
+                    if target.as_obj().is_some() && has(ctx, &target, "popover") {
+                        let action = field(ctx, &el, "popoverTargetAction")?;
+                        let op = match &*action {
+                            "show" => "showPopover",
+                            "hide" => "hidePopover",
+                            _ => "togglePopover",
+                        };
+                        elements::popover(ctx, &target, op, &Undefined, &el)?;
+                    }
+                } else if self.kind == Submit {
                     forms::submit(ctx, &form, &el, true)?;
-                } else if form.boolean_value(ctx) {
+                } else {
                     send(ctx, &form, "reset", false, true);
                 }
             }
@@ -242,6 +349,30 @@ impl Activation {
                     href = attr(ctx, &el, "href")?;
                 }
                 if href.boolean_value(ctx) {
+                    // Pointer, keyboard and programmatic clicks share this default
+                    // action. Script URLs run in the current realm and must not
+                    // also enqueue a network navigation.
+                    if let Value::Str(url) = &href {
+                        if url
+                            .get(.."javascript:".len())
+                            .is_some_and(|s| s.eq_ignore_ascii_case("javascript:"))
+                        {
+                            return queue_script_link(ctx, &href);
+                        }
+                        if crate::activate_blank_link(url) {
+                            return Ok(());
+                        }
+                    }
+                    if matches!(attr(ctx, &el, "target")?, Value::Str(t) if t.eq_ignore_ascii_case("_top"))
+                    {
+                        let doc = global(ctx, "document")?;
+                        let base = ctx.member_get(&doc, "baseURI")?;
+                        if let Ok(dest) = resolve(ctx, &href, &base) {
+                            if crate::iframe::follow_frameset_link(ctx, &dest) {
+                                return Ok(());
+                            }
+                        }
+                    }
                     let loc = global(ctx, "location")?;
                     ctx.member_set(&loc, "href", href)?;
                 }
@@ -282,7 +413,7 @@ pub(crate) fn report(ctx: &mut Ctx, error: Value) -> Js<()> {
 
 pub(super) mod keyboard;
 fn pick(ctx: &mut Ctx, el: &Value, id: &Value, index: &Value) -> Js<Option<bool>> {
-    let list = invoke(ctx, el, "querySelectorAll", &[Value::str("option")])?;
+    let list = ctx.member_get(el, "options")?;
     let options = items(ctx, &list)?;
     let Some(i) = index
         .as_num_opt()
@@ -294,19 +425,8 @@ fn pick(ctx: &mut Ctx, el: &Value, id: &Value, index: &Value) -> Js<Option<bool>
     let Some(selected) = options.get(i) else {
         return Ok(None);
     };
-    let was_selected = has(ctx, selected, "selected");
-    for (j, opt) in options.iter().enumerate() {
-        if i == j {
-            let _ = invoke(
-                ctx,
-                opt,
-                "setAttribute",
-                &[Value::str("selected"), Value::str("")],
-            );
-        } else {
-            let _ = invoke(ctx, opt, "removeAttribute", &[Value::str("selected")]);
-        }
-    }
+    let was_selected = flag(ctx, selected, "selected")?;
+    ctx.member_set(el, "selectedIndex", Num(i as f64))?;
     let mut value = attr(ctx, selected, "value")?;
     if matches!(value, Null | Undefined) {
         value = Value::str(
@@ -366,12 +486,12 @@ fn control(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
         }
         match control_type(ctx, &el, "").as_str() {
             "checkbox" => {
-                let on = has(ctx, &el, "checked");
+                let on = flag(ctx, &el, "checked")?;
                 set_checked(ctx, &el, !on)?;
             }
             "radio" => {
                 for item in radio_group(ctx, &el)? {
-                    let _ = invoke(ctx, &item, "removeAttribute", &[Value::str("checked")]);
+                    set_checked(ctx, &item, false)?;
                 }
                 set_checked(ctx, &el, true)?;
             }
@@ -395,7 +515,7 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
         ("__setSelectIndex", 2),
     ] {
         let f = ctx.new_native_fn(op, n, Rc::new(move |ctx, _, args| control(ctx, op, args)));
-        hidden(ctx, g, op, f)?;
+        set_host_value(ctx, op, f)?;
     }
     keyboard::install(ctx, g)
 }

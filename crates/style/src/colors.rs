@@ -1,9 +1,8 @@
 use crate::*;
 
 /// Parse a color to opaque `(r, g, b)`. Supports hex (`#rgb`/`#rgba`/`#rrggbb`/`#rrggbbaa`),
-/// named colors, and the functional forms `rgb()`/`rgba()`, `hsl()`/`hsla()`, `oklch()`,
-/// `oklab()`, and `lab()`. Alpha is parsed but dropped (treated as opaque). Returns `None` if
-/// unrecognized.
+/// named colors, and the functional forms `rgb()`/`rgba()`, `hsl()`/`hsla()`, `oklch()`, and
+/// `oklab()` and `lab()`. Alpha is parsed but dropped (treated as opaque). Returns `None` if unrecognized.
 ///
 /// `current` supplies the value of `currentColor`; `inherited` supplies the value used for
 /// `inherit`. Keywords `transparent`/`initial` return `None` (caller treats as "no change /
@@ -16,6 +15,14 @@ pub(crate) fn parse_color_ctx(
     let v = val.trim();
     let lower = v.to_ascii_lowercase();
 
+    if lower.starts_with("color-mix(") {
+        let (c, _) = crate::color_mix::compute(&lower, current)?;
+        return Some((c.r, c.g, c.b));
+    }
+    if lower.starts_with("lab(") {
+        let (c, _) = crate::absolute_color::compute(&lower, crate::cascade::root_em())?;
+        return Some((c.r, c.g, c.b));
+    }
     // Keywords.
     match lower.as_str() {
         "currentcolor" => return Some(current),
@@ -54,6 +61,12 @@ pub(crate) fn parse_color(val: &str) -> Option<(u8, u8, u8)> {
 pub fn parse_rgba_ctx(val: &str, current: (u8, u8, u8), inherited: (u8, u8, u8)) -> Option<Rgba> {
     let v = val.trim();
     let lower = v.to_ascii_lowercase();
+    if lower.starts_with("color-mix(") {
+        return crate::color_mix::compute(&lower, current).map(|(c, _)| c);
+    }
+    if lower.starts_with("lab(") {
+        return crate::absolute_color::compute(&lower, crate::cascade::root_em()).map(|(c, _)| c);
+    }
     match lower.as_str() {
         "currentcolor" => {
             return Some(Rgba {
@@ -208,28 +221,6 @@ pub(crate) fn parse_color_function(func: &str, inner: &str) -> Option<(u8, u8, u
             let b = parse_number(toks[2])?;
             Some(oklab_to_srgb(l, a, b))
         }
-        "lab" => {
-            let mut parts = inner.split('/');
-            let main_part = parts.next()?.trim();
-            let alpha_part = parts.next();
-            if parts.next().is_some() || main_part.contains(',') {
-                return None;
-            }
-            let lab_toks: Vec<&str> = main_part
-                .split_whitespace()
-                .filter(|t| !t.is_empty())
-                .collect();
-            if lab_toks.len() != 3 {
-                return None;
-            }
-            let l = parse_lab_lightness(lab_toks[0])?;
-            let a = parse_lab_axis(lab_toks[1])?;
-            let b = parse_lab_axis(lab_toks[2])?;
-            if let Some(alpha) = alpha_part {
-                parse_lab_alpha(alpha)?;
-            }
-            Some(lab_to_srgb(l, a, b))
-        }
         _ => None,
     }
 }
@@ -278,102 +269,13 @@ pub(crate) fn parse_percent_or_unit(tok: &str) -> Option<f32> {
     tok.trim().parse::<f32>().ok()
 }
 
-pub(crate) fn parse_lab_lightness(tok: &str) -> Option<f32> {
-    let t = tok.trim();
-    if t.eq_ignore_ascii_case("none") {
-        return Some(0.0);
-    }
-    let v = if let Some(p) = t.strip_suffix('%') {
-        p.trim().parse::<f32>().ok()?
-    } else {
-        t.parse::<f32>().ok()?
-    };
-    Some(v.clamp(0.0, 100.0))
-}
-
-pub(crate) fn parse_lab_axis(tok: &str) -> Option<f32> {
-    let t = tok.trim();
-    if t.eq_ignore_ascii_case("none") {
-        return Some(0.0);
-    }
-    if let Some(p) = t.strip_suffix('%') {
-        return p.trim().parse::<f32>().ok().map(|v| v * 1.25);
-    }
-    t.parse::<f32>().ok()
-}
-
-pub(crate) fn parse_lab_alpha(tok: &str) -> Option<f32> {
-    let t = tok.trim();
-    if t.is_empty() || t.contains(',') || t.split_whitespace().count() != 1 {
-        return None;
-    }
-    if t.eq_ignore_ascii_case("none") {
-        return Some(0.0);
-    }
-    let (num_str, divisor) = match t.strip_suffix('%') {
-        Some(p) => (p, 100.0),
-        None => (t, 1.0),
-    };
-    if num_str.is_empty() || num_str.ends_with('.') || num_str.contains('%') {
-        return None;
-    }
-    let v = num_str.parse::<f32>().ok()?;
-    if !v.is_finite() {
-        return None;
-    }
-    Some((v / divisor).clamp(0.0, 1.0))
-}
-
-/// CIE Lab (D50: L 0..100, a, b) → sRGB 8-bit using CSS Color 4 D50→D65 Bradford adaptation
-/// and linear-sRGB matrix, clamped to `[0, 255]`.
-pub(crate) fn lab_to_srgb(l: f32, a: f32, b: f32) -> (u8, u8, u8) {
-    const EPSILON: f32 = 216.0 / 24389.0;
-    const KAPPA: f32 = 24389.0 / 27.0;
-    const D50: [f32; 3] = [0.3457 / 0.3585, 1.0, (1.0 - 0.3457 - 0.3585) / 0.3585];
-
-    let fy = (l + 16.0) / 116.0;
-    let fx = a / 500.0 + fy;
-    let fz = fy - b / 200.0;
-
-    let fx3 = fx * fx * fx;
-    let xr = if fx3 > EPSILON {
-        fx3
-    } else {
-        (116.0 * fx - 16.0) / KAPPA
-    };
-    let yr = if l > KAPPA * EPSILON {
-        fy * fy * fy
-    } else {
-        l / KAPPA
-    };
-    let fz3 = fz * fz * fz;
-    let zr = if fz3 > EPSILON {
-        fz3
-    } else {
-        (116.0 * fz - 16.0) / KAPPA
-    };
-
-    let x50 = xr * D50[0];
-    let y50 = yr * D50[1];
-    let z50 = zr * D50[2];
-
-    // Bradford chromatic adaptation D50 → D65.
-    let x65 = 0.955_473_4 * x50 - 0.023_098_537 * y50 + 0.063_259_31 * z50;
-    let y65 = -0.028_369_707 * x50 + 1.009_995_5 * y50 + 0.021_041_399 * z50;
-    let z65 = 0.012_314_002 * x50 - 0.020_507_696 * y50 + 1.330_366 * z50;
-
-    // CIE XYZ (D65) → linear sRGB.
-    let lr = (12831.0 / 3959.0) * x65 - (329.0 / 214.0) * y65 - (1974.0 / 3959.0) * z65;
-    let lg = -(851_781.0 / 878_810.0) * x65
-        + (1_648_619.0 / 878_810.0) * y65
-        + (36_519.0 / 878_810.0) * z65;
-    let lb = (705.0 / 12_673.0) * x65 - (2585.0 / 12_673.0) * y65 + (705.0 / 667.0) * z65;
-
-    (srgb_encode(lr), srgb_encode(lg), srgb_encode(lb))
-}
-
 /// HSL (h in degrees, s/l in 0..1) → sRGB 8-bit.
 pub(crate) fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (u8, u8, u8) {
+    let [r, g, b] = hsl_to_srgb(h, s, l).map(|n| (n * 255.).round() as u8);
+    (r, g, b)
+}
+
+pub(crate) fn hsl_to_srgb(h: f32, s: f32, l: f32) -> [f32; 3] {
     let h = ((h % 360.0) + 360.0) % 360.0;
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
     let x = c * (1.0 - (((h / 60.0) % 2.0) - 1.0).abs());
@@ -386,11 +288,7 @@ pub(crate) fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (u8, u8, u8) {
         4 => (x, 0.0, c),
         _ => (c, 0.0, x),
     };
-    (
-        (((r1 + m) * 255.0).round()).clamp(0.0, 255.0) as u8,
-        (((g1 + m) * 255.0).round()).clamp(0.0, 255.0) as u8,
-        (((b1 + m) * 255.0).round()).clamp(0.0, 255.0) as u8,
-    )
+    [r1 + m, g1 + m, b1 + m]
 }
 
 /// OKLCH (L 0..1, C chroma, H degrees) → sRGB 8-bit.
@@ -402,6 +300,11 @@ pub(crate) fn oklch_to_srgb(l: f32, c: f32, h: f32) -> (u8, u8, u8) {
 /// OKLab (L 0..1, a, b) → sRGB 8-bit. Uses the standard OKLab→linear-sRGB matrices, then the
 /// sRGB transfer function, clamped to [0, 255].
 pub(crate) fn oklab_to_srgb(l: f32, a: f32, b: f32) -> (u8, u8, u8) {
+    let [r, g, b] = oklab_to_linear(l, a, b).map(srgb_encode);
+    (r, g, b)
+}
+
+pub(crate) fn oklab_to_linear(l: f32, a: f32, b: f32) -> [f32; 3] {
     // OKLab → LMS' (cube of intermediate).
     let l_ = l + 0.396_337_78 * a + 0.215_803_76 * b;
     let m_ = l - 0.105_561_346 * a - 0.063_854_17 * b;
@@ -416,44 +319,175 @@ pub(crate) fn oklab_to_srgb(l: f32, a: f32, b: f32) -> (u8, u8, u8) {
     let lg = -1.268_438 * lc + 2.609_757_4 * mc - 0.341_319_38 * sc;
     let lb = -0.004_196_086 * lc - 0.703_418_6 * mc + 1.707_614_7 * sc;
 
-    (srgb_encode(lr), srgb_encode(lg), srgb_encode(lb))
+    [lr, lg, lb]
 }
 
 /// Linear sRGB component (0..1, may be out of range) → gamma-encoded 8-bit, clamped.
 pub(crate) fn srgb_encode(c: f32) -> u8 {
-    let c = c.clamp(0.0, 1.0);
+    (srgb_transfer(c.clamp(0., 1.)) * 255.).round() as u8
+}
+
+/// Extended sRGB retains negative and out-of-gamut values during conversion.
+pub(crate) fn srgb_transfer(c: f32) -> f32 {
+    let sign = c.signum();
+    let c = c.abs();
     let v = if c <= 0.003_130_8 {
         12.92 * c
     } else {
         1.055 * c.powf(1.0 / 2.4) - 0.055
     };
-    (v * 255.0).round().clamp(0.0, 255.0) as u8
+    sign * v
 }
 
 pub(crate) fn parse_named_color(lower: &str) -> Option<(u8, u8, u8)> {
-    let named = match lower {
+    named_color(lower).or_else(|| system_color(lower))
+}
+
+/// CSS Color 4 named sRGB colors, keyed by their ASCII-lowercase spelling.
+/// The transparent and currentColor keywords have separate alpha and inheritance rules.
+pub fn named_color(lower: &str) -> Option<(u8, u8, u8)> {
+    Some(match lower {
+        "aliceblue" => (240, 248, 255),
+        "antiquewhite" => (250, 235, 215),
+        "aqua" | "cyan" => (0, 255, 255),
+        "aquamarine" => (127, 255, 212),
+        "azure" => (240, 255, 255),
+        "beige" => (245, 245, 220),
+        "bisque" => (255, 228, 196),
         "black" => (0, 0, 0),
-        "white" => (255, 255, 255),
-        "red" => (255, 0, 0),
-        "green" => (0, 128, 0),
-        "lime" => (0, 255, 0),
+        "blanchedalmond" => (255, 235, 205),
         "blue" => (0, 0, 255),
-        "gray" | "grey" => (128, 128, 128),
-        "silver" => (192, 192, 192),
-        "yellow" => (255, 255, 0),
-        "orange" => (255, 165, 0),
-        "purple" => (128, 0, 128),
-        "cyan" | "aqua" => (0, 255, 255),
-        "magenta" | "fuchsia" => (255, 0, 255),
-        "maroon" => (128, 0, 0),
-        "navy" => (0, 0, 128),
-        "teal" => (0, 128, 128),
-        "olive" => (128, 128, 0),
-        "pink" => (255, 192, 203),
+        "blueviolet" => (138, 43, 226),
         "brown" => (165, 42, 42),
-        _ => return system_color(lower),
-    };
-    Some(named)
+        "burlywood" => (222, 184, 135),
+        "cadetblue" => (95, 158, 160),
+        "chartreuse" => (127, 255, 0),
+        "chocolate" => (210, 105, 30),
+        "coral" => (255, 127, 80),
+        "cornflowerblue" => (100, 149, 237),
+        "cornsilk" => (255, 248, 220),
+        "crimson" => (220, 20, 60),
+        "darkblue" => (0, 0, 139),
+        "darkcyan" => (0, 139, 139),
+        "darkgoldenrod" => (184, 134, 11),
+        "darkgray" | "darkgrey" => (169, 169, 169),
+        "darkgreen" => (0, 100, 0),
+        "darkkhaki" => (189, 183, 107),
+        "darkmagenta" => (139, 0, 139),
+        "darkolivegreen" => (85, 107, 47),
+        "darkorange" => (255, 140, 0),
+        "darkorchid" => (153, 50, 204),
+        "darkred" => (139, 0, 0),
+        "darksalmon" => (233, 150, 122),
+        "darkseagreen" => (143, 188, 143),
+        "darkslateblue" => (72, 61, 139),
+        "darkslategray" | "darkslategrey" => (47, 79, 79),
+        "darkturquoise" => (0, 206, 209),
+        "darkviolet" => (148, 0, 211),
+        "deeppink" => (255, 20, 147),
+        "deepskyblue" => (0, 191, 255),
+        "dimgray" | "dimgrey" => (105, 105, 105),
+        "dodgerblue" => (30, 144, 255),
+        "firebrick" => (178, 34, 34),
+        "floralwhite" => (255, 250, 240),
+        "forestgreen" => (34, 139, 34),
+        "fuchsia" | "magenta" => (255, 0, 255),
+        "gainsboro" => (220, 220, 220),
+        "ghostwhite" => (248, 248, 255),
+        "gold" => (255, 215, 0),
+        "goldenrod" => (218, 165, 32),
+        "gray" | "grey" => (128, 128, 128),
+        "green" => (0, 128, 0),
+        "greenyellow" => (173, 255, 47),
+        "honeydew" => (240, 255, 240),
+        "hotpink" => (255, 105, 180),
+        "indianred" => (205, 92, 92),
+        "indigo" => (75, 0, 130),
+        "ivory" => (255, 255, 240),
+        "khaki" => (240, 230, 140),
+        "lavender" => (230, 230, 250),
+        "lavenderblush" => (255, 240, 245),
+        "lawngreen" => (124, 252, 0),
+        "lemonchiffon" => (255, 250, 205),
+        "lightblue" => (173, 216, 230),
+        "lightcoral" => (240, 128, 128),
+        "lightcyan" => (224, 255, 255),
+        "lightgoldenrodyellow" => (250, 250, 210),
+        "lightgray" | "lightgrey" => (211, 211, 211),
+        "lightgreen" => (144, 238, 144),
+        "lightpink" => (255, 182, 193),
+        "lightsalmon" => (255, 160, 122),
+        "lightseagreen" => (32, 178, 170),
+        "lightskyblue" => (135, 206, 250),
+        "lightslategray" | "lightslategrey" => (119, 136, 153),
+        "lightsteelblue" => (176, 196, 222),
+        "lightyellow" => (255, 255, 224),
+        "lime" => (0, 255, 0),
+        "limegreen" => (50, 205, 50),
+        "linen" => (250, 240, 230),
+        "maroon" => (128, 0, 0),
+        "mediumaquamarine" => (102, 205, 170),
+        "mediumblue" => (0, 0, 205),
+        "mediumorchid" => (186, 85, 211),
+        "mediumpurple" => (147, 112, 219),
+        "mediumseagreen" => (60, 179, 113),
+        "mediumslateblue" => (123, 104, 238),
+        "mediumspringgreen" => (0, 250, 154),
+        "mediumturquoise" => (72, 209, 204),
+        "mediumvioletred" => (199, 21, 133),
+        "midnightblue" => (25, 25, 112),
+        "mintcream" => (245, 255, 250),
+        "mistyrose" => (255, 228, 225),
+        "moccasin" => (255, 228, 181),
+        "navajowhite" => (255, 222, 173),
+        "navy" => (0, 0, 128),
+        "oldlace" => (253, 245, 230),
+        "olive" => (128, 128, 0),
+        "olivedrab" => (107, 142, 35),
+        "orange" => (255, 165, 0),
+        "orangered" => (255, 69, 0),
+        "orchid" => (218, 112, 214),
+        "palegoldenrod" => (238, 232, 170),
+        "palegreen" => (152, 251, 152),
+        "paleturquoise" => (175, 238, 238),
+        "palevioletred" => (219, 112, 147),
+        "papayawhip" => (255, 239, 213),
+        "peachpuff" => (255, 218, 185),
+        "peru" => (205, 133, 63),
+        "pink" => (255, 192, 203),
+        "plum" => (221, 160, 221),
+        "powderblue" => (176, 224, 230),
+        "purple" => (128, 0, 128),
+        "rebeccapurple" => (102, 51, 153),
+        "red" => (255, 0, 0),
+        "rosybrown" => (188, 143, 143),
+        "royalblue" => (65, 105, 225),
+        "saddlebrown" => (139, 69, 19),
+        "salmon" => (250, 128, 114),
+        "sandybrown" => (244, 164, 96),
+        "seagreen" => (46, 139, 87),
+        "seashell" => (255, 245, 238),
+        "sienna" => (160, 82, 45),
+        "silver" => (192, 192, 192),
+        "skyblue" => (135, 206, 235),
+        "slateblue" => (106, 90, 205),
+        "slategray" | "slategrey" => (112, 128, 144),
+        "snow" => (255, 250, 250),
+        "springgreen" => (0, 255, 127),
+        "steelblue" => (70, 130, 180),
+        "tan" => (210, 180, 140),
+        "teal" => (0, 128, 128),
+        "thistle" => (216, 191, 216),
+        "tomato" => (255, 99, 71),
+        "turquoise" => (64, 224, 208),
+        "violet" => (238, 130, 238),
+        "wheat" => (245, 222, 179),
+        "white" => (255, 255, 255),
+        "whitesmoke" => (245, 245, 245),
+        "yellow" => (255, 255, 0),
+        "yellowgreen" => (154, 205, 50),
+        _ => return None,
+    })
 }
 
 /// CSS system colors (a light-theme palette). Only resolved when forced colors mode is active —

@@ -3,7 +3,10 @@
 use super::*;
 
 pub(super) enum Endpoint {
-    Frame { auxiliary: bool },
+    Frame {
+        auxiliary: bool,
+        same_origin_parent: Option<Value>,
+    },
     Worker,
 }
 
@@ -18,14 +21,14 @@ pub(super) fn install(ctx: &mut Ctx, id: u32, endpoint: Endpoint) -> Result<(), 
         Rc::new(move |ctx, _, args| {
             if !stopped.get() {
                 let global = ctx.global_this();
-                let send = ctx.member_get(
-                    &global,
+                let send = host_get(
+                    ctx,
                     if worker {
                         "__workerPostToParent"
                     } else {
                         "__framePostToParent"
                     },
-                )?;
+                );
                 ctx.invoke(
                     send,
                     global,
@@ -39,8 +42,28 @@ pub(super) fn install(ctx: &mut Ctx, id: u32, endpoint: Endpoint) -> Result<(), 
         }),
     );
     let source = match endpoint {
-        Endpoint::Frame { auxiliary } => {
-            let page = Value::Obj(ctx.new_object());
+        Endpoint::Frame {
+            auxiliary,
+            same_origin_parent,
+        } => {
+            let cross_origin = !auxiliary
+                && same_origin_parent.as_ref().is_none_or(|parent| {
+                    matches!(
+                        ctx.realm_value_for_host(parent, "browser.crossOriginFrame"),
+                        Some(Value::Bool(true))
+                    )
+                });
+            ctx.set_realm_value_for_host(
+                &global,
+                "browser.crossOriginFrame",
+                Value::Bool(cross_origin),
+            );
+            // Keep the child-specific postMessage endpoint while permitting same-origin
+            // lookup of the embedding window's methods and document.
+            let page = match same_origin_parent {
+                Some(parent) => ctx.new_object_with_proto(&parent),
+                None => Value::Obj(ctx.new_object()),
+            };
             ctx.member_set(&page, "postMessage", post)?;
             ctx.member_set(&page, "closed", Value::Bool(false))?;
             let interfaces = wrappers::Interfaces::new(ctx)?;
@@ -138,5 +161,5 @@ pub(super) fn install(ctx: &mut Ctx, id: u32, endpoint: Endpoint) -> Result<(), 
             Ok(Value::Undefined)
         }),
     );
-    ctx.member_set(&global, key, accept)
+    set_host_value(ctx, key, accept)
 }

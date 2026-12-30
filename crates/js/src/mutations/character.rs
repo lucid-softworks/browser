@@ -37,18 +37,13 @@ pub(crate) fn replace(ctx: &mut Ctx, n: NodeId, offset: usize, count: usize, ins
         ))
     };
     call(ctx, "__setTextContent", &[number(n), value])?;
+    // Appending cannot move an endpoint. Complete any other relocation
+    // before scheduling observers, which can themselves edit the node.
+    if offset < length {
+        let added = len(ctx, &insert)?;
+        environment::ranges::live::replace_data(ctx, n, offset, count, added)?;
+    }
     notify(ctx, "__scheduleMODelivery", &[])?;
-    let added = len(ctx, &insert)?;
-    notify(
-        ctx,
-        "__rangesReplaceData",
-        &[
-            number(n),
-            Num(offset as f64),
-            Num(count as f64),
-            Num(added as f64),
-        ],
-    )?;
     Ok(Undefined)
 }
 pub(super) fn normalize(ctx: &mut Ctx, root: NodeId) -> Js {

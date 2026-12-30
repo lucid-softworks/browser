@@ -163,7 +163,7 @@ pub(super) fn start(ctx: &mut Ctx, args: &[Value], intercept: bool) -> Js {
     if url.contains('<') && url.contains(['\n', '\r', '\t']) {
         return Err(failed(ctx));
     }
-    let method = option(ctx, &opts, &Undefined, "method", "GET")?.to_uppercase();
+    let method = normalize_method(&option(ctx, &opts, &Undefined, "method", "GET")?);
     let no_body = matches!(method.as_str(), "GET" | "HEAD");
     if request && no_body && !matches!(ctx.member_get(&opts, "body")?, Null | Undefined) {
         return Err(ctx.make_error("TypeError", "GET and HEAD requests cannot have a body"));

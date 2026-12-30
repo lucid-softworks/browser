@@ -16,14 +16,20 @@ fn number(n: NodeId) -> Value {
 fn optional(n: Option<NodeId>) -> Value {
     n.map_or(Num(-1.), number)
 }
+fn host_or_global(ctx: &mut Ctx, g: &Value, name: &str) -> Js {
+    if name.starts_with("__") {
+        return Ok(host_get(ctx, name));
+    }
+    ctx.member_get(g, name)
+}
 fn call(ctx: &mut Ctx, name: &str, args: &[Value]) -> Js {
     let g = ctx.global_this();
-    let f = ctx.member_get(&g, name)?;
+    let f = host_or_global(ctx, &g, name)?;
     ctx.invoke(f, g, args)
 }
 fn notify(ctx: &mut Ctx, name: &str, args: &[Value]) -> Js<()> {
     let g = ctx.global_this();
-    let f = ctx.member_get(&g, name)?;
+    let f = host_or_global(ctx, &g, name)?;
     if f.is_callable() {
         ctx.invoke(f, g, args)?;
     }
@@ -52,7 +58,7 @@ fn ty(ctx: &mut Ctx, n: NodeId) -> i32 {
     primitives::node_type(&host_state(ctx).doc.borrow().get(n).data)
 }
 fn id(ctx: &mut Ctx, v: &Value) -> Js<Option<NodeId>> {
-    if v.as_obj().is_none() {
+    if v.as_obj().is_none() || !ctx.has_own_value(v, &Value::str("__node"))? {
         return Ok(None);
     }
     let raw = ctx.member_get(v, "__node")?;
@@ -184,7 +190,7 @@ fn insert(ctx: &mut Ctx, p: NodeId, n: NodeId, before: Option<NodeId>) -> Js<()>
         "__scriptOnInsert",
     ] {
         let g = ctx.global_this();
-        let f = ctx.member_get(&g, hook)?;
+        let f = host_or_global(ctx, &g, hook)?;
         if !f.is_callable() {
             continue;
         }
@@ -320,7 +326,9 @@ fn clone_node(ctx: &mut Ctx, n: NodeId, deep: bool) -> Js {
         }
     }
     notify(ctx, "__scriptCloneState", &[number(n), raw])?;
-    creation::document::wrap(ctx, new)
+    let clone = creation::document::wrap(ctx, new)?;
+    environment::custom::upgrade_builtins(ctx, new)?;
+    Ok(clone)
 }
 // A blank frame shares the parent arena, but nodes created there retain
 // their creation realm even after adoption into another document.
@@ -338,6 +346,19 @@ fn mutation_error(ctx: &mut Ctx, parent: NodeId, name: &str) -> Value {
         .unwrap_or_else(|| ctx.global_this());
     exception_in(ctx, &view, name)
 }
+pub(crate) fn remove_child(ctx: &mut Ctx, parent: NodeId, child: Value) -> Js<()> {
+    modify(ctx, parent, "removeChild", &[child]).map(|_| ())
+}
+
+pub(crate) fn insert_before(
+    ctx: &mut Ctx,
+    parent: NodeId,
+    child: Value,
+    reference: Value,
+) -> Js<()> {
+    modify(ctx, parent, "insertBefore", &[child, reference]).map(|_| ())
+}
+
 fn modify(ctx: &mut Ctx, p: NodeId, op: &str, args: &[Value]) -> Js {
     let child = arg(args, 0);
     let Some(n) = local(ctx, child)? else {
@@ -427,6 +448,12 @@ fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
         return modify(ctx, p, op, args);
     }
     let n = require(ctx, &obj)?;
+    if (op == "splitText" && !matches!(ty(ctx, n), 3 | 4))
+        || (matches!(op, "append" | "prepend" | "replaceChildren")
+            && !matches!(ty(ctx, n), 1 | 9 | 11))
+    {
+        return Err(ctx.make_error("TypeError", "Illegal invocation"));
+    }
     match op {
         "compareDocumentPosition" => {
             let id = require(ctx, other)?;
@@ -444,6 +471,7 @@ fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
         | "remove" => variadic(ctx, n, op, args),
         "hasAttributes"
         | "getHTML"
+        | "setHTML"
         | "setHTMLUnsafe"
         | "closest"
         | "insertAdjacentHTML"
@@ -489,7 +517,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             n,
             Rc::new(move |ctx, _, args| helper(ctx, name, args)),
         );
-        wrappers::hidden(ctx, &g, name, f)?;
+        set_host_value(ctx, name, f)?;
     }
     let string = ctx.member_get(&g, "String")?;
     let proto = ctx.member_get(&string, "prototype")?;
@@ -501,6 +529,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             &[
                 ("getHTML", 0),
                 ("hasAttributes", 0),
+                ("setHTML", 1),
                 ("setHTMLUnsafe", 1),
                 ("closest", 1),
                 ("insertAdjacentHTML", 2),
@@ -526,7 +555,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             ][..],
         ),
         (
-            "Element DocumentFragment",
+            "Element DocumentFragment Document",
             &[("append", 0), ("prepend", 0), ("replaceChildren", 0)][..],
         ),
         (

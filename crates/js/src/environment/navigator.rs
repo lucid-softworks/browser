@@ -3,7 +3,8 @@ use super::*;
 const PROPERTIES: [&str; 5] = ["address", "email", "icon", "name", "tel"];
 
 fn activation(ctx: &mut Ctx, sticky: bool) -> Js {
-    let Num(stamp) = global(ctx, "__uaStamp")? else {
+    let Some(Num(stamp)) = ctx.realm_value_for_host(&ctx.global_this(), "browser.activationStamp")
+    else {
         return Ok(Bool(false));
     };
     if sticky {
@@ -16,6 +17,18 @@ fn activation(ctx: &mut Ctx, sticky: bool) -> Js {
         invoke(ctx, &date, "now", &[])?
     };
     Ok(Bool(now.as_num_opt().unwrap_or_default() - stamp < 5000.))
+}
+/// Consumption expires transient activation while retaining sticky activation.
+pub(super) fn consume_activation(ctx: &mut Ctx) -> Js<bool> {
+    if !activation(ctx, false)?.boolean_value(ctx) {
+        return Ok(false);
+    }
+    ctx.set_realm_value_for_host(
+        &ctx.global_this(),
+        "browser.activationStamp",
+        Num(f64::NEG_INFINITY),
+    );
+    Ok(true)
 }
 fn deliver(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     let [mock, list, properties, Bool(multiple), resolve, ..] = args else {
@@ -140,6 +153,7 @@ fn operation(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
             Ok(p) => Ok(p),
             Err(e) => promise(ctx, Err(e)),
         },
+        "javaEnabled" => Ok(Bool(false)),
         "watchPosition" => Ok(Num(0.)),
         "sendBeacon" => {
             let base = global(ctx, "location")
@@ -217,7 +231,7 @@ pub(crate) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
             ("busy", Bool(false)),
         ],
     )?;
-    ctx.member_set(g, "__contactsMock", mock)?;
+    set_host_value(ctx, "__contactsMock", mock)?;
     let ctor = constructor(ctx, "WebContactsTest", 0, |_, _, _| Ok(Undefined))?;
     let p = ctx.member_get(&ctor, "prototype")?;
     methods(ctx, &p, &[("setSelectedContacts", 1)], |ctx, _, _, args| {
@@ -270,6 +284,7 @@ pub(crate) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
         ctx,
         &nav,
         &[
+            ("javaEnabled", 0),
             ("sendBeacon", 1),
             ("registerProtocolHandler", 0),
             ("unregisterProtocolHandler", 0),

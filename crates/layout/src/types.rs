@@ -70,12 +70,16 @@ pub enum ImageFit {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaintStyle {
     pub color: (u8, u8, u8),
+    pub color_alpha: u8,
+    pub text_fill: Option<style::Rgba>,
     pub font_size: f32,
     pub font_weight: f32,
     pub italic: bool,
     pub background_color: Option<(u8, u8, u8)>,
     /// Background alpha is independent of the opacity of the whole element.
     pub background_alpha: u8,
+    /// Table rows are flattened during layout. Paint their color behind each cell.
+    pub row_background: Option<style::Rgba>,
     pub border_color: (u8, u8, u8),
     pub border_colors: Option<[style::Rgba; 4]>,
     /// `border-collapse` (inherited from the table). On a collapsed table the painter draws cell
@@ -94,11 +98,15 @@ pub struct PaintStyle {
     pub is_single_line_input: bool,
     /// Video element displaying its poster before playback.
     pub is_video_poster: bool,
-    /// Centered aspect-preserving image fit. None stretches to the content box.
+    /// Computed color operations on replaced image content.
+    pub image_filters: Option<Box<[style::ColorMatrix]>>,
+    /// Aspect-preserving image fit. None stretches to the content box.
     pub image_fit: Option<ImageFit>,
     /// Iframes have an independent viewport, without an intrinsic aspect ratio.
     pub is_iframe: bool,
     pub is_svg: bool,
+    /// An SVG with an intrinsic ratio but neither intrinsic dimension.
+    pub svg_ratio_only: bool,
     /// Ratio for sizing an image with one percentage dimension and one auto dimension.
     pub auto_image_ratio: Option<f32>,
     /// Draw an underline under text runs (`text-decoration: underline`).
@@ -116,6 +124,8 @@ pub struct PaintStyle {
     /// `word-break` mode. Read by inline layout to decide which soft-wrap opportunities exist inside
     /// a text run — notably whether an ideographic run may break at all.
     pub word_break: style::WordBreak,
+    /// Allow an emergency break inside a run that cannot fit on its own line.
+    pub emergency_wrap: bool,
     /// Per-box opacity (0.0..=1.0); the painter multiplies painted alpha by this (and threads it
     /// to the subtree). 1.0 = fully opaque.
     pub opacity: f32,
@@ -151,8 +161,14 @@ pub struct PaintStyle {
 /// so unstyled boxes (the overwhelming majority) carry only a null pointer and never allocate.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaintExtras {
+    pub modal_backdrop: Option<style::Rgba>,
+    pub clip_rect: Option<[Option<f32>; 4]>,
+    /// Position of fitted image content within the content box. Defaults to center.
+    pub object_position: Option<(style::BgLen, style::BgLen)>,
     /// Explicit tile geometry for a non-repeating gradient.
     pub gradient_tile: Option<([style::BgLen; 2], (style::BgLen, style::BgLen))>,
+    /// Restrict the background paint to glyph coverage.
+    pub clip_to_text: bool,
     /// A `background-image` gradient (linear/radial), if any. Painted as the box's background.
     pub background_gradient: Option<style::Gradient>,
     /// `box-shadow` layers, painted back-to-front. Empty = none.
@@ -171,21 +187,27 @@ pub struct PaintExtras {
     /// A `mask-image` source (the icon technique), if any. When set, the painter composites the
     /// box's background through the mask's opaque (alpha) pixels. `None` = unmasked.
     pub mask_image: Option<style::MaskImage>,
+    pub backdrop_blur: f32,
+    /// Single invert() applied to the rendered subtree.
+    pub invert: f32,
     pub mask_gradient: Option<Box<style::Gradient>>,
-    /// A `background-image: url(...)` layer, if any. The engine fetches/decodes it and composes a
+    /// URL background layers in front-to-back CSS order. The engine fetches/decodes it and composes a
     /// per-box bitmap (honoring size/repeat/position) the painter blits as the background.
-    pub background_image: Option<style::BgImage>,
+    pub background_images: Vec<style::BgImage>,
 }
 
 impl Default for PaintStyle {
     fn default() -> Self {
         PaintStyle {
             color: (0, 0, 0),
+            color_alpha: 255,
+            text_fill: None,
             font_size: 0.0,
             font_weight: 400.,
             italic: false,
             background_color: None,
             background_alpha: 255,
+            row_background: None,
             border_colors: None,
             border_color: (0, 0, 0),
             border_collapse: style::BorderCollapse::Separate,
@@ -195,9 +217,11 @@ impl Default for PaintStyle {
             is_button: false,
             is_single_line_input: false,
             is_video_poster: false,
+            image_filters: None,
             image_fit: None,
             is_iframe: false,
             is_svg: false,
+            svg_ratio_only: false,
             auto_image_ratio: None,
             underline: false,
             underline_style: Default::default(),
@@ -206,6 +230,7 @@ impl Default for PaintStyle {
             vertical_align: style::VerticalAlign::Baseline,
             white_space: style::WhiteSpace::Normal,
             word_break: style::WordBreak::Normal,
+            emergency_wrap: false,
             opacity: 1.0,
             visible: true,
             pointer_events_none: false,
@@ -304,8 +329,21 @@ pub struct LayoutBox {
     pub may_overflow_vertically: bool,
     /// Preserve flex/grid item stack levels when moved to an ancestor paint context.
     pub(crate) stacked_item: bool,
+    pub(crate) empty_anchor: bool,
+    /// A collapsed separator after an atomic inline, consumed only if another item follows on the line.
+    pub(crate) trailing_space: bool,
+    /// CSS pixels available below a sticky box in its original containing block.
+    pub(crate) sticky_travel: f32,
+    /// The eligible inline behind pointer-transparent text, or the
+    /// inline whose anonymous block contains this in-flow block. Its
+    /// margins still hit the inline even though the boxes are laid out as siblings.
+    pub(crate) split_inline_parent: Option<dom::NodeId>,
     /// Block layout found no in-flow content separating the vertical margins.
     pub(crate) children_collapse_through: bool,
+    /// Parent and child bottom margins awaiting the used min-height check.
+    pub(crate) pending_bottom_collapse: Option<(f32, f32)>,
+    /// Widest option label plus the dropdown indicator, in CSS pixels.
+    pub(crate) select_width: Option<f32>,
     /// Preferred character count and whether the input reserves search decoration space.
     pub(crate) input_size: Option<(u16, bool)>,
     /// Textarea columns and rows. Only the control itself has these, never its value or caret.
@@ -322,6 +360,8 @@ pub struct LayoutBox {
     pub used_margins: Option<[f32; 4]>,
     /// Width in CSS pixels for an explicit ch length.
     pub measured_ch_width: Option<f32>,
+    /// The selected face's measured limit overrides the cascade's half-em estimate.
+    pub(crate) measured_ch_max_width: Option<f32>,
     /// Resolved grid line positions for grid containers, used by abspos grid children.
     pub grid_geometry: Option<GridGeometry>,
     /// Keep generated boxes out of DOM geometry while retaining their computed style.
@@ -334,7 +374,55 @@ pub(crate) enum GeneratedPseudo {
     After(dom::NodeId),
 }
 
+/// Distinguish generated boxes from their originating element in paint caches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BoxOrigin {
+    Element(dom::NodeId),
+    Before(dom::NodeId),
+    After(dom::NodeId),
+}
+
 impl LayoutBox {
+    /// Text inside a pointer-transparent span can still hit the enclosing
+    /// inline. Split block margins are handled separately by HitRegions.
+    pub fn pointer_node(&self) -> Option<dom::NodeId> {
+        if self.style.accepts_pointer_events() {
+            self.node
+        } else if matches!(self.content, BoxContent::Text(_)) {
+            self.split_inline_parent
+        } else {
+            None
+        }
+    }
+
+    pub fn origin(&self) -> Option<BoxOrigin> {
+        match self.generated_pseudo {
+            Some(GeneratedPseudo::Before(id)) => Some(BoxOrigin::Before(id)),
+            Some(GeneratedPseudo::After(id)) => Some(BoxOrigin::After(id)),
+            None => self.node.map(BoxOrigin::Element),
+        }
+    }
+
+    /// Resolve CSS clip against the positioned box's border edges.
+    pub fn clip_rect(&self) -> Option<Rect> {
+        let [top, right, bottom, left] = self.style.extras.as_ref()?.clip_rect?;
+        let b = self.dimensions.border_box();
+        let x = left.unwrap_or(0.);
+        let y = top.unwrap_or(0.);
+        Some(Rect {
+            x: b.x + x,
+            y: b.y + y,
+            width: (right.unwrap_or(b.width) - x).max(0.),
+            height: (bottom.unwrap_or(b.height) - y).max(0.),
+        })
+    }
+
+    pub(crate) fn max_width(&self, cs: &style::ComputedStyle) -> Option<style::SizeConstraint> {
+        self.measured_ch_max_width
+            .map(style::SizeConstraint::Px)
+            .or(cs.max_width)
+    }
+
     pub fn new(content: BoxContent, style: PaintStyle, node: Option<dom::NodeId>) -> Self {
         LayoutBox {
             dimensions: Dimensions::default(),
@@ -344,25 +432,57 @@ impl LayoutBox {
             children: Vec::new(),
             may_overflow_vertically: false,
             stacked_item: false,
+            empty_anchor: false,
+            trailing_space: false,
+            sticky_travel: 0.,
+            split_inline_parent: None,
             children_collapse_through: false,
+            pending_bottom_collapse: None,
+            select_width: None,
             input_size: None,
             textarea_grid: None,
             used_insets: None,
             used_margins: None,
             measured_ch_width: None,
+            measured_ch_max_width: None,
             grid_geometry: None,
             generated_pseudo: None,
         }
     }
 }
 
+/// Horizontal advance and ink rectangle relative to the left alphabetic origin.
+/// The ink rectangle uses layout coordinates (positive y down).
+#[derive(Default)]
+pub struct TextMetrics {
+    pub width: f32,
+    pub ink: Option<Rect>,
+    pub ascent: f32,
+    pub descent: f32,
+}
+
 /// How the layout engine measures text. Implemented by the engine over its font so layout
 /// stays decoupled from font rasterization.
 pub trait TextMeasurer {
+    /// Detailed metrics, when glyph outlines are available to the measurer.
+    fn text_metrics(
+        &self,
+        _text: &str,
+        _px: f32,
+        _weight: f32,
+        _family: Option<&str>,
+    ) -> Option<TextMetrics> {
+        None
+    }
+
     /// Advance width (px) of `text` rendered at `px` size and CSS weight. `family` is the
     /// computed `font-family` list (e.g. `"Ahem"`, `"Arial, sans-serif"`); the measurer selects the
     /// first matching loaded face, falling back to the system font when `None` / unmatched.
     fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32;
+    /// Distance from baseline to the top of x, or CSS's half-em fallback.
+    fn x_height(&self, px: f32, _weight: f32, _family: Option<&str>) -> f32 {
+        px * 0.5
+    }
     /// The line height (px) for text rendered at `px` size in `family` (see [`Self::text_width`]).
     fn line_height(&self, px: f32, family: Option<&str>) -> f32;
 }

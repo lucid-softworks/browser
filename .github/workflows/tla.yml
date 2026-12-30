@@ -1,0 +1,44 @@
+name: TLA+ models
+
+on:
+  pull_request:
+    paths:
+      - 'docs/tla/*.tla'
+      - 'docs/tla/*.cfg'
+      - '.github/workflows/tla.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'docs/tla/*.tla'
+      - 'docs/tla/*.cfg'
+      - '.github/workflows/tla.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tla-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Download and verify Everystate
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/mattzcarey/everystate/releases/download/v0.4.14/everystate-linux-x64.tar.gz -o everystate.tar.gz
+          echo 'ea859928a337615de7eb28498c0788bdbe705238134728af9c25c62d435dcb6e  everystate.tar.gz' | sha256sum --check
+          tar -xzf everystate.tar.gz everystate
+      - name: Check all models
+        working-directory: docs/tla
+        run: |
+          for model in *.tla; do
+            echo "Checking $model"
+            "$RUNNER_TEMP/everystate" "$model"
+          done

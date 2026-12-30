@@ -263,10 +263,16 @@ fn frame(ctx: &mut Ctx, _: Value, _: &[Value]) -> Js {
         let b = Rect::read(ctx, &bounds, KEYS)?;
         let x = b.x.max(0.);
         let y = b.y.max(0.);
-        let w = (root.w.min(b.x + b.w) - x).max(0.);
-        let h = (root.h.min(b.y + b.h) - y).max(0.);
-        let visible = w > 0. && h > 0. && flag(ctx, &el, "isConnected")?;
-        let ratio = if visible { w * h / (b.w * b.h) } else { 0. };
+        let w = root.w.min(b.x + b.w) - x;
+        let h = root.h.min(b.y + b.h) - y;
+        let visible = w >= 0. && h >= 0. && flag(ctx, &el, "isConnected")?;
+        let ratio = if !visible {
+            0.
+        } else if b.w * b.h == 0. {
+            1.
+        } else {
+            w * h / (b.w * b.h)
+        };
         let thresholds = ctx.member_get(&obj, "thresholds")?;
         let mut level = 0;
         for v in items(ctx, &thresholds)? {
@@ -340,7 +346,7 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
         ("__deliverObservations", 1, deliver),
     ] {
         let f = ctx.new_native_fn(name, n, Rc::new(f));
-        hidden(ctx, g, name, f)?;
+        set_host_value(ctx, name, f)?;
     }
     Ok(())
 }

@@ -1,6 +1,7 @@
 //! Partial HTML updates. Stream writers keep the original insertion point
 //! across chunks, including after removing a replaceWith target.
 use super::*;
+use crate::environment::sanitizer::Config;
 fn drop_all(ctx: &mut Ctx, div: &Value, selector: Value) -> Js<()> {
     let list = invoke(ctx, div, "querySelectorAll", &[selector])?;
     for el in items(ctx, &list)? {
@@ -50,6 +51,13 @@ fn insert(ctx: &mut Ctx, dest: &Value, reference: &Value, frag: Value) -> Js<()>
 }
 fn apply(ctx: &mut Ctx, node: Value, args: &[Value], pos: &str, safe: bool, stream: bool) -> Js {
     let opts = arg(args, usize::from(!stream));
+    // Decode and validate before clearing children or removing a replacement
+    // target. Later changes to the supplied sanitizer cannot affect this writer.
+    let config = if stream {
+        Some(Config::stream_options(ctx, opts, safe)?)
+    } else {
+        None
+    };
     let frag = if stream {
         Undefined
     } else {
@@ -92,18 +100,64 @@ fn apply(ctx: &mut Ctx, node: Value, args: &[Value], pos: &str, safe: bool, stre
     if !stream {
         return Ok(Undefined);
     }
-    let write = ctx.new_native_fn(
-        "write",
-        1,
-        Rc::new(move |ctx, dest, args| {
-            let frag = fragment(ctx, arg(args, 2), safe, arg(args, 1))?;
-            insert(ctx, &dest, arg(args, 0), frag)?;
-            Ok(Undefined)
-        }),
-    );
-    let write = bind(ctx, write, &[dest, reference, opts.clone()])?;
-    let sink = object(ctx, &[("write", write)])?;
-    noop(ctx, &sink, "close")?;
+    let config = Rc::new(config.unwrap());
+    let pending = Rc::new(std::cell::RefCell::new(String::new()));
+    let emitted = Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
+    let context = tag(ctx, &dest);
+    let sink = Value::Obj(ctx.new_object());
+    for close in [false, true] {
+        let key = if close { "close" } else { "write" };
+        let pending = pending.clone();
+        let config = config.clone();
+        let emitted = emitted.clone();
+        let context = context.clone();
+        let callback = ctx.new_native_fn(
+            key,
+            usize::from(!close),
+            Rc::new(move |ctx, dest, args| {
+                if !close {
+                    let chunk = primitives::decode_lumen_string(&ctx.coerce_string(arg(args, 1))?);
+                    pending.borrow_mut().push_str(&chunk);
+                }
+                let (markup, open) = {
+                    let mut text = pending.borrow_mut();
+                    let (len, open) = if close {
+                        (text.len(), false)
+                    } else {
+                        html::complete_fragment_prefix(&text, &context)
+                    };
+                    if open {
+                        (text.clone(), true)
+                    } else if len == 0 {
+                        return Ok(Undefined);
+                    } else {
+                        (text.drain(..len).collect::<String>(), false)
+                    }
+                };
+                let doc = global(ctx, "document")?;
+                let frag = invoke(ctx, &doc, "createDocumentFragment", &[])?;
+                let raw = ctx.member_get(&frag, "__node")?;
+                let id = wrappers::node_id(ctx, &raw).ok_or(Undefined)?;
+                let state = host_state(ctx);
+                config.append_stream(
+                    &mut state.doc.borrow_mut(),
+                    id,
+                    &markup,
+                    &context,
+                    safe,
+                    &mut emitted.borrow_mut(),
+                );
+                if !open {
+                    emitted.borrow_mut().clear();
+                }
+                state.bump_dom_version();
+                insert(ctx, &dest, arg(args, 0), frag)?;
+                Ok(Undefined)
+            }),
+        );
+        let bound = bind(ctx, callback, &[dest.clone(), reference.clone()])?;
+        hidden(ctx, &sink, key, bound)?;
+    }
     let ctor = global(ctx, "WritableStream")?;
     ctx.construct_value(ctor, &[sink])
 }

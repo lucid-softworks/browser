@@ -132,6 +132,23 @@ impl Chrome {
             .on_edit(|s: &mut Browser| &mut s.address)
             .on_input_key(shortcuts)
             .on_submit(|s: &mut Browser, tx| s.navigate(tx));
+        let identity = if snapshot.is_some_and(|s| s.verified_ipfs) {
+            text("Verified IPFS").key("ipfs").font(type_::LABEL).color(self.accent)
+                .help("The document matches its IPFS identifier. External resources may come from other sites.")
+        } else if let Some(gateway) = snapshot.and_then(|s| s.gateway.as_ref()) {
+            let detail = format!(
+                "Browser trusts {} to serve this site. Content is not independently verified.",
+                gateway.provider
+            );
+            text("Gateway")
+                .key("gateway")
+                .font(type_::LABEL)
+                .color(self.accent)
+                .label(detail.clone())
+                .help(detail)
+        } else {
+            icon(&GLOBE, 16.0).color(self.muted)
+        };
         let toggle = if state.sidebar_open {
             "Hide tabs"
         } else {
@@ -180,7 +197,7 @@ impl Chrome {
                     .center_y()
                     .fill(self.surface)
                     .focus_within_ring(2.0, 1.0, self.accent)
-                    .child(icon(&GLOBE, 16.0).color(self.muted))
+                    .child(identity)
                     .child(address)
                     .child(
                         self.control("go", &FORWARD, true, |s, tx| s.navigate(tx))

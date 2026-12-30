@@ -51,7 +51,8 @@ fn prescan(bytes: &[u8]) -> Option<&'static Encoding> {
     None
 }
 
-pub(super) fn parse_bytes(bytes: &[u8], content_type: &str) -> Document {
+/// Decode a complete HTML response using its BOM, HTTP charset or meta declaration.
+pub fn parse_bytes(bytes: &[u8], content_type: &str) -> Document {
     let (encoding, skip) = Encoding::for_bom(bytes).unwrap_or_else(|| {
         (
             charset(content_type)

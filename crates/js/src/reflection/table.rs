@@ -46,6 +46,8 @@ pub(super) const GLOBALS: &[Attr] = &[
     ),
     Attr("autofocus", "autofocus", Flag),
     Attr("tabIndex", "tabindex", TabIndex),
+    Attr("headingOffset", "headingoffset", Unsigned(0)),
+    Attr("headingReset", "headingreset", Flag),
 ];
 pub(super) fn attributes(tag: &str) -> &'static [Attr] {
     match tag {
@@ -169,7 +171,6 @@ pub(super) fn attributes(tag: &str) -> &'static [Attr] {
             Attr("accept", "accept", Text),
             Attr("alt", "alt", Text),
             Attr("autocomplete", "autocomplete", Text),
-            Attr("checked", "checked", Flag),
             Attr("defaultChecked", "checked", Flag),
             Attr("dirName", "dirname", Text),
             Attr("disabled", "disabled", Flag),
@@ -294,7 +295,8 @@ pub(super) fn attributes(tag: &str) -> &'static [Attr] {
         ],
         "option" => &[
             Attr("disabled", "disabled", Flag),
-            Attr("label", "label", Text),
+            Attr("text", "", OptionText),
+            Attr("label", "label", OptionValue),
             Attr("defaultSelected", "selected", Flag),
             Attr("selected", "selected", Flag),
             Attr("value", "value", OptionValue),
@@ -316,17 +318,18 @@ pub(super) fn attributes(tag: &str) -> &'static [Attr] {
         "output" | "map" | "slot" => &[Attr("name", "name", Text)],
         "progress" => &[Attr("max", "max", PositiveFloat)],
         "meter" => &[
-            Attr("value", "value", Float),
-            Attr("min", "min", Float),
-            Attr("max", "max", Float),
-            Attr("low", "low", Float),
-            Attr("high", "high", Float),
-            Attr("optimum", "optimum", Float),
+            Attr("value", "value", Meter),
+            Attr("min", "min", Meter),
+            Attr("max", "max", Meter),
+            Attr("low", "low", Meter),
+            Attr("high", "high", Meter),
+            Attr("optimum", "optimum", Meter),
         ],
         "img" => &[
             Attr("alt", "alt", Text),
             Attr("src", "src", Url),
             Attr("srcset", "srcset", Text),
+            Attr("sizes", "sizes", Text),
             Attr(
                 "fetchPriority",
                 "fetchpriority",
@@ -377,6 +380,11 @@ pub(super) fn attributes(tag: &str) -> &'static [Attr] {
         ],
         "iframe" => &[
             Attr("src", "src", FrameUrl),
+            Attr(
+                "loading",
+                "loading",
+                Keywords(&["lazy", "eager"], Some("eager"), Some("eager")),
+            ),
             Attr("srcdoc", "srcdoc", FrameDoc),
             Attr("name", "name", Text),
             Attr("allowFullscreen", "allowfullscreen", Flag),
@@ -643,6 +651,7 @@ pub(super) fn attributes(tag: &str) -> &'static [Attr] {
             Attr("type", "type", Text),
             Attr("noModule", "nomodule", Flag),
             Attr("charset", "charset", Text),
+            Attr("async", "async", Flag),
             Attr("defer", "defer", Flag),
             Attr(
                 "crossOrigin",
@@ -657,7 +666,8 @@ pub(super) fn attributes(tag: &str) -> &'static [Attr] {
             Attr("cite", "cite", Url),
             Attr("dateTime", "datetime", Text),
         ],
-        "details" | "dialog" => &[Attr("open", "open", Flag)],
+        "details" => &[Attr("open", "open", Flag), Attr("name", "name", Text)],
+        "dialog" => &[Attr("open", "open", Flag)],
         "table" => &[
             Attr("align", "align", Text),
             Attr("border", "border", Text),

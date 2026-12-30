@@ -15,10 +15,6 @@ const DOM_INTERFACES: &[&str] = &[
     "CSSRuleList",
     "DOMRect",
     "DOMRectReadOnly",
-    "DOMPoint",
-    "DOMPointReadOnly",
-    "DOMMatrix",
-    "DOMMatrixReadOnly",
     "DOMQuad",
     "DOMException",
     "DOMParser",
@@ -34,7 +30,6 @@ const DOM_INTERFACES: &[&str] = &[
     "StylePropertyMap",
     "Selection",
     "TextMetrics",
-    "ValidityState",
     "HTMLFormControlsCollection",
     "RadioNodeList",
     "NodeIterator",
@@ -47,12 +42,16 @@ const CSS_INTERFACES: &[(&str, Option<&str>)] = &[
     ("CSSRule", None),
     ("CSSStyleRule", Some("CSSRule")),
     ("CSSGroupingRule", Some("CSSRule")),
+    ("CSSScopeRule", Some("CSSGroupingRule")),
     ("CSSConditionRule", Some("CSSGroupingRule")),
     ("CSSMediaRule", Some("CSSConditionRule")),
     ("CSSSupportsRule", Some("CSSConditionRule")),
     ("CSSContainerRule", Some("CSSConditionRule")),
     ("CSSImportRule", Some("CSSRule")),
     ("CSSFontFaceRule", Some("CSSRule")),
+    ("CSSPropertyRule", Some("CSSRule")),
+    ("CSSPositionTryRule", Some("CSSRule")),
+    ("CSSPositionTryDescriptors", Some("CSSStyleDeclaration")),
     ("CSSCounterStyleRule", Some("CSSRule")),
     ("CSSPageRule", Some("CSSGroupingRule")),
     ("CSSKeyframesRule", Some("CSSRule")),
@@ -79,7 +78,9 @@ const RULE_TYPES: &[(&str, u8)] = &[
 
 pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     let classes = Interfaces::new(ctx)?;
+    classes.install(ctx, "ElementInternals", None, false)?;
     classes.install(ctx, "HTMLElement", Some("Element"), false)?;
+    classes.install(ctx, "ValidityState", None, false)?;
     wrappers::install_html(ctx, &classes)?;
     collections::files::install(ctx)?;
     classes.install(ctx, "MathMLElement", Some("Element"), false)?;
@@ -95,9 +96,13 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     for &name in DOM_INTERFACES {
         classes.install(ctx, name, None, false)?;
     }
+    environment::matrix::install(ctx)?;
+    environment::matrix::coordinates::install(ctx)?;
     svg_interfaces::install(ctx)?;
+    events::handlers::install_global_properties(ctx)?;
     reflection::tokens::install(ctx)?;
     traversal::install(ctx)?;
+    environment::scroll::quads::install(ctx)?;
     for &(name, parent) in CSS_INTERFACES {
         classes.install(ctx, name, parent, false)?;
     }

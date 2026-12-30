@@ -1,6 +1,11 @@
 //! Live DOMStringMap access to an element's data-* attributes.
 use super::*;
 fn dataset(ctx: &mut Ctx, el: Value, _: &[Value]) -> Js {
+    let state = reflection::wrapper_state(ctx, &el)?;
+    let cached = ctx.member_get(&state, "dataset")?;
+    if !matches!(cached, Undefined) {
+        return Ok(cached);
+    }
     let id = number(ctx, &el, "__node")?;
     let handler = Value::Obj(ctx.new_object());
     for (op, n) in [("get", 3), ("has", 2), ("set", 4), ("deleteProperty", 2)] {
@@ -51,7 +56,7 @@ fn dataset(ctx: &mut Ctx, el: Value, _: &[Value]) -> Js {
     let proxy = global(ctx, "Proxy")?;
     let target = Value::Obj(ctx.new_object());
     let value = ctx.construct_value(proxy, &[target, handler])?;
-    hidden(ctx, &el, "dataset", value.clone())?;
+    ctx.member_set(&state, "dataset", value.clone())?;
     Ok(value)
 }
 pub(crate) fn install(ctx: &mut Ctx, proto: &Value) {

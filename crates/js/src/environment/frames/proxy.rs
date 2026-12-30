@@ -37,7 +37,7 @@ pub(super) fn location(ctx: &mut Ctx, el: &Value) -> Js {
                 } else {
                     let loc = frame_get(ctx, &el, "location")?;
                     if loc.as_obj().is_some() {
-                        let _ = ctx.member_set(&loc, &key, args[2].clone());
+                        ctx.member_set(&loc, &key, args[2].clone())?;
                     }
                 }
                 return Ok(Bool(true));
@@ -181,11 +181,30 @@ pub(super) fn window(ctx: &mut Ctx, el: Value, id: Value) -> Js {
     Ok(win)
 }
 fn write(ctx: &mut Ctx, doc: Value, op: &'static str, args: &[Value]) -> Js {
-    let body = ctx.member_get(&doc, "body")?;
-    if op == "open" {
-        invoke(ctx, &body, "replaceChildren", &[])?;
-        return Ok(doc);
+    if matches!(op, "open" | "close") {
+        let view = ctx.member_get(&doc, "defaultView")?;
+        let el = ctx.member_get(&view, "frameElement")?;
+        let current = ctx.member_get(&el, "__cdocWrap")?;
+        if !ctx.values_strict_equal(&current, &doc) {
+            return Ok(if op == "open" { doc } else { Undefined });
+        }
+        if op == "open" {
+            let generation = navigation::begin_load(ctx, &el)?;
+            hidden(ctx, &doc, "__writeGeneration", Num(generation))?;
+            let body = ctx.member_get(&doc, "body")?;
+            invoke(ctx, &body, "replaceChildren", &[])?;
+            return Ok(doc);
+        }
+
+        // Only an active writer can complete a load. A navigation or a later
+        // open supersedes it, even if its load task is already queued.
+        if let Num(generation) = ctx.member_get(&doc, "__writeGeneration")? {
+            hidden(ctx, &doc, "__writeGeneration", Undefined)?;
+            navigation::finish_load(ctx, &el, generation, true, false)?;
+        }
+        return Ok(Undefined);
     }
+    let body = ctx.member_get(&doc, "body")?;
     let mut html = String::new();
     for v in args {
         if !matches!(v, Null | Undefined) {
@@ -231,10 +250,9 @@ fn blank_document(ctx: &mut Ctx, el: &Value) -> Js {
     methods(
         ctx,
         &doc,
-        &[("open", 0), ("write", 1), ("writeln", 1)],
+        &[("open", 0), ("write", 1), ("writeln", 1), ("close", 0)],
         write,
     )?;
-    noop(ctx, &doc, "close")?;
     hidden(ctx, el, "__cdoc", doc.clone())?;
     Ok(doc)
 }

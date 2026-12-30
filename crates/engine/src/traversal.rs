@@ -17,19 +17,28 @@ impl layout::TextMeasurer for FontMeasurer<'_> {
         .pick(family, weight);
         // Synthetic bold overpaints the same run at an offset. It changes ink
         // bounds, not advances. Real weight axes are handled by the font.
-        font.shape_run(text, px, weight, 0., None)
-            .unwrap_or_else(|| {
-                let mut prev = None;
-                let mut width = 0.;
-                for ch in text.chars() {
-                    if let Some(left) = prev {
-                        width += font.kerning(left, ch, px);
+        let mut total = 0.;
+        font::emoji::runs(text, |text, emoji| {
+            if emoji.is_some() {
+                total += px;
+                return;
+            }
+            total += font
+                .shape_run(text, px, weight, 0., None)
+                .unwrap_or_else(|| {
+                    let mut prev = None;
+                    let mut width = 0.;
+                    for ch in text.chars() {
+                        if let Some(left) = prev {
+                            width += font.kerning(left, ch, px);
+                        }
+                        width += font.advance(ch, px);
+                        prev = Some(ch);
                     }
-                    width += font.advance(ch, px);
-                    prev = Some(ch);
-                }
-                width
-            })
+                    width
+                });
+        });
+        total
     }
 
     fn line_height(&self, px: f32, family: Option<&str>) -> f32 {
@@ -37,25 +46,119 @@ impl layout::TextMeasurer for FontMeasurer<'_> {
             system: self.font,
             faces: self.faces,
         }
-        .web_face(family)
+        .family_face(family)
         .unwrap_or(self.font)
         .normal_line_height(px)
     }
 }
 
-/// Immutable font handles for the script worker, shared without borrowing the engine.
+/// Script-driven layout can repeat within a single frame. Keep measured runs
+/// with their page's font set. Replacing that set also drops these widths.
+#[derive(Default)]
+pub(crate) struct RunWidths {
+    entries: std::sync::Mutex<HashMap<RunKey, f32>>,
+}
+
+#[derive(Eq, PartialEq, Hash)]
+struct RunKey {
+    text: Box<str>,
+    family: Option<Box<str>>,
+    px: u32,
+    weight: u32,
+}
+
+impl RunWidths {
+    fn measure(
+        &self,
+        text: &str,
+        px: f32,
+        weight: f32,
+        family: Option<&str>,
+        compute: impl FnOnce() -> f32,
+    ) -> f32 {
+        // Bound both the number and the size of retained strings.
+        if text.len() > 128 || family.is_some_and(|name| name.len() > 128) {
+            return compute();
+        }
+        let key = RunKey {
+            text: text.into(),
+            family: family.map(Into::into),
+            px: px.to_bits(),
+            weight: weight.to_bits(),
+        };
+        if let Some(&width) = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return width;
+        }
+        let width = compute();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.len() >= 4096 {
+            entries.clear();
+        }
+        entries.insert(key, width);
+        width
+    }
+}
+
+#[test]
+fn repeated_layout_reuses_only_matching_font_runs() {
+    let widths = RunWidths::default();
+    let calls = std::cell::Cell::new(0);
+    let measure = |text, px, weight, family| {
+        widths.measure(text, px, weight, family, || {
+            calls.set(calls.get() + 1);
+            calls.get() as f32
+        })
+    };
+    for _ in 0..3 {
+        assert_eq!(measure("Docs", 16., 400., Some("Inter")), 1.);
+    }
+    assert_eq!(measure("Docs", 16., 700., Some("Inter")), 2.);
+    assert_eq!(measure("Docs", 18., 400., Some("Inter")), 3.);
+    assert_eq!(measure("Docs", 16., 400., None), 4.);
+    assert_eq!(measure("Blog", 16., 400., Some("Inter")), 5.);
+    let long = "x".repeat(129);
+    assert_eq!(measure(&long, 16., 400., None), 6.);
+    assert_eq!(measure(&long, 16., 400., None), 7.);
+}
+
+/// Immutable font handles shared between script-driven and rendering layout.
 pub(crate) struct PageMeasurer {
+    pub(crate) widths: RunWidths,
     pub(crate) font: SystemFont,
     pub(crate) faces: HashMap<String, SystemFont>,
 }
 
 impl layout::TextMeasurer for PageMeasurer {
-    fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
-        FontMeasurer {
-            font: &self.font,
+    fn text_metrics(
+        &self,
+        text: &str,
+        px: f32,
+        weight: f32,
+        family: Option<&str>,
+    ) -> Option<layout::TextMetrics> {
+        let font = Fonts {
+            system: &self.font,
             faces: &self.faces,
         }
-        .text_width(text, px, weight, family)
+        .pick(family, weight);
+        font.web_font()
+            .unwrap_or(&self.font)
+            .text_metrics(text, px, weight)
+    }
+
+    fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
+        self.widths.measure(text, px, weight, family, || {
+            FontMeasurer {
+                font: &self.font,
+                faces: &self.faces,
+            }
+            .text_width(text, px, weight, family)
+        })
     }
 
     fn line_height(&self, px: f32, family: Option<&str>) -> f32 {
@@ -65,6 +168,14 @@ impl layout::TextMeasurer for PageMeasurer {
         }
         .line_height(px, family)
     }
+
+    fn x_height(&self, px: f32, weight: f32, family: Option<&str>) -> f32 {
+        Fonts {
+            system: &self.font,
+            faces: &self.faces,
+        }
+        .x_height(family, weight, &self.font, px)
+    }
 }
 
 /// Hit-test a layout subtree at layout coordinates `(x, y)`, returning the DOM node of the
@@ -72,14 +183,22 @@ impl layout::TextMeasurer for PageMeasurer {
 /// searched first in reverse paint order so the deepest / topmost box wins; a box's own border box is
 /// its hit area.
 pub(crate) fn deepest_node_at(b: &layout::LayoutBox, x: f32, y: f32) -> Option<dom::NodeId> {
-    deepest_box_at(b, x, y)?.node
+    deepest_box_at(b, x, y)?.pointer_node()
 }
 
 pub(crate) fn deepest_box_at(b: &layout::LayoutBox, x: f32, y: f32) -> Option<&layout::LayoutBox> {
-    let target = b
-        .node
-        .filter(|_| b.style.accepts_pointer_events())
-        .map(|_| b);
+    // Clips and child coordinates are expressed in this box's layout space.
+    let (x, y) = if let Some(transform) = crate::painter::Affine::for_box(b) {
+        transform.unmap(x, y)?
+    } else {
+        (x, y)
+    };
+    if let Some(r) = b.clip_rect() {
+        if x < r.x || x >= r.x + r.width || y < r.y || y >= r.y + r.height {
+            return None;
+        }
+    }
+    let target = b.pointer_node().map(|_| b);
     // A clipping box prevents descendants outside its padding box from receiving pointer input.
     if b.style.clips_overflow {
         let r = b.dimensions.padding_box();
@@ -95,6 +214,14 @@ pub(crate) fn deepest_box_at(b: &layout::LayoutBox, x: f32, y: f32) -> Option<&l
     for c in b.children.iter().rev() {
         if let Some(n) = deepest_box_at(c, x, y) {
             return Some(n);
+        }
+        // The modal backdrop intercepts clicks outside the panel.
+        if c.style
+            .extras
+            .as_ref()
+            .is_some_and(|e| e.modal_backdrop.is_some())
+        {
+            return Some(c);
         }
     }
     let r = b.dimensions.border_box();
@@ -128,26 +255,9 @@ pub(crate) fn translate_scroll_descendants(
     false
 }
 
-/// Collect the descendant `<option>` ids of a `<select>` depth-first (including those nested in
-/// `<optgroup>`). Mirrors the layout crate's `selected_option_text` walk so the option order /
-/// indices agree between what we render and what the dropdown menu offers.
+/// Use the same ownership boundaries as the DOM collections and layout.
 pub(crate) fn collect_options(doc: &dom::Document, select_id: dom::NodeId) -> Vec<dom::NodeId> {
-    let mut out = Vec::new();
-    fn walk(doc: &dom::Document, id: dom::NodeId, out: &mut Vec<dom::NodeId>) {
-        for &child in &doc.get(id).children {
-            if child.0 >= doc.len() {
-                continue;
-            }
-            if let dom::NodeData::Element(el) = &doc.get(child).data {
-                if el.tag.eq_ignore_ascii_case("option") {
-                    out.push(child);
-                }
-            }
-            walk(doc, child, out);
-        }
-    }
-    walk(doc, select_id, &mut out);
-    out
+    doc.select_options(select_id)
 }
 
 /// Collapsed text content of an `<option>` (its descendant text nodes, whitespace-collapsed) — the
@@ -178,13 +288,16 @@ pub(crate) fn selected_option_index(
     select_id: dom::NodeId,
     options: &[dom::NodeId],
 ) -> usize {
-    // 1. An <option selected>.
-    for (i, &opt) in options.iter().enumerate() {
-        if let dom::NodeData::Element(el) = &doc.get(opt).data {
-            if el.attrs.contains_key("selected") {
-                return i;
-            }
-        }
+    let selected = doc
+        .selected_options(select_id)
+        .first()
+        .and_then(|id| options.iter().position(|o| o == id))
+        .unwrap_or(0);
+    if options
+        .iter()
+        .any(|&id| doc.get(id).selectedness.is_some() || doc.option_default_selected(id))
+    {
+        return selected;
     }
     // 2. The option whose value matches the select's `value`.
     if let dom::NodeData::Element(sel) = &doc.get(select_id).data {
@@ -202,8 +315,7 @@ pub(crate) fn selected_option_index(
             }
         }
     }
-    // 3. The first option.
-    0
+    selected
 }
 
 /// Kind of observer a target belongs to.
@@ -484,6 +596,7 @@ pub(crate) fn scale_layout_tree(b: &mut layout::LayoutBox, s: f32) {
     }
     if let Some(ext) = b.style.extras.as_deref_mut() {
         ext.border_radius *= s;
+        ext.backdrop_blur *= s;
         for sh in &mut ext.box_shadows {
             sh.dx *= s;
             sh.dy *= s;
@@ -536,28 +649,7 @@ pub(crate) fn collect_used_insets(b: &layout::LayoutBox, out: &mut HashMap<usize
     }
 }
 
-/// Gather used margins and measured grid tracks for CSSOM in one traversal.
-pub(crate) fn collect_used_geometry(
-    b: &layout::LayoutBox,
-    out: &mut HashMap<usize, [f32; 4]>,
-    tracks: &mut HashMap<usize, [Vec<f32>; 2]>,
-    inv: f32,
-) {
-    if let (Some(node), Some(grid)) = (b.node, &b.grid_geometry) {
-        tracks.insert(
-            node.0,
-            grid.tracks
-                .each_ref()
-                .map(|axis| axis.iter().map(|size| size * inv).collect()),
-        );
-    }
-    if let (Some(node), Some(margins)) = (b.node, b.used_margins) {
-        out.entry(node.0).or_insert(margins);
-    }
-    for c in &b.children {
-        collect_used_geometry(c, out, tracks, inv);
-    }
-}
+pub(crate) use layout::collect_used_geometry;
 
 /// Standalone layout pass that produces the per-node rect table (CSS px, document-absolute) for a
 /// `doc` + `styles`, WITHOUT touching `Engine` state. Used to seed the JS session's `layout_rects`
@@ -595,8 +687,19 @@ pub(crate) fn compute_initial_rects(
         .collect();
     collect_canvas_intrinsics(doc, &mut intrinsic_sizes);
     let (computed, _root_scheme_dark) = style::cascade_with_root_scheme(doc, styles, is_dark);
-    let mut root =
-        layout::layout_document(doc, &computed, vw, vh, &measurer, &intrinsic_sizes, None);
+    let vector_ratios = vector_image_ratios(images);
+    let mut root = layout::layout_document_with_images(
+        doc,
+        &computed,
+        vw,
+        vh,
+        &measurer,
+        layout::ImageMetrics {
+            sizes: &intrinsic_sizes,
+            vector_ratios: &vector_ratios,
+        },
+        None,
+    );
     // CSS px → device px, matching `ensure_layout`. `collect_node_rects` below then yields device px,
     // which the `inv` (1/scale) factor converts back to the CSS px the JS session stores.
     scale_layout_tree(&mut root, scale);
@@ -632,9 +735,12 @@ pub(crate) fn compute_initial_rects(
         rects: rect_list,
         applied_scroll: HashMap::new(),
         naturals,
+        vector_ratios,
         insets: inset_list,
         margins: margin_list,
         grid_tracks,
+        scroll_x_css: 0.,
+        doc_width_css: layout::document_scroll_width(&root, &computed) * inv,
         scroll_y_css: 0.,
         doc_height_css: content_h * inv,
         hit_regions: layout::HitRegions::from_layout(&root, inv),
@@ -646,9 +752,9 @@ pub(crate) fn compute_initial_rects(
 /// and a `mask-image` in their paint extras qualify.
 pub(crate) fn collect_mask_targets(
     b: &layout::LayoutBox,
-    out: &mut Vec<(dom::NodeId, layout::Rect, style::MaskImage)>,
+    out: &mut Vec<(layout::BoxOrigin, layout::Rect, style::MaskImage)>,
 ) {
-    if let Some(node) = b.node {
+    if let Some(node) = b.origin() {
         if let Some(mask) = b.style.extras.as_deref().and_then(|e| e.mask_image.clone()) {
             out.push((node, b.dimensions.border_box(), mask));
         }
@@ -658,19 +764,17 @@ pub(crate) fn collect_mask_targets(
     }
 }
 
-/// Collect (node, border-box rect, BgImage) for every box carrying a `background-image: url(...)`.
-pub(crate) fn collect_bg_targets(
-    b: &layout::LayoutBox,
-    out: &mut Vec<(dom::NodeId, layout::Rect, style::BgImage)>,
-) {
-    if let Some(node) = b.node {
+/// Each box paints its layers together, with the first CSS image on top.
+pub(crate) type BackgroundTarget = (layout::BoxOrigin, layout::Dimensions, Vec<style::BgImage>);
+pub(crate) fn collect_bg_targets(b: &layout::LayoutBox, out: &mut Vec<BackgroundTarget>) {
+    if let Some(node) = b.origin() {
         if let Some(bg) = b
             .style
             .extras
             .as_deref()
-            .and_then(|e| e.background_image.clone())
+            .filter(|e| !e.background_images.is_empty())
         {
-            out.push((node, b.dimensions.border_box(), bg));
+            out.push((node, b.dimensions, bg.background_images.clone()));
         }
     }
     for c in &b.children {
@@ -678,18 +782,155 @@ pub(crate) fn collect_bg_targets(
     }
 }
 
+// A secure page already has an HTTPS endpoint for its own origin. Upgrade
+// legacy background URLs before the network cache lookup and redirect handling.
+fn background_request_url(base: &str, url: &str) -> Option<String> {
+    let abs = resolve_url(base, url)?;
+    if let Some(rest) = abs.strip_prefix("http://") {
+        let page = wurl::Url::parse(base).ok()?;
+        if page.scheme() == "https" {
+            let secure = wurl::Url::parse(&format!("https://{rest}")).ok()?;
+            if secure.origin() == page.origin() {
+                return Some(secure.href());
+            }
+        }
+    }
+    Some(abs)
+}
+
+#[test]
+fn secure_backgrounds_upgrade_only_matching_origins() {
+    let page = "https://example.org/docs/";
+    for (url, expected) in [
+        (
+            "http://example.org//tile.png?q=1",
+            "https://example.org//tile.png?q=1",
+        ),
+        (
+            "http://example.org:8080/tile.png",
+            "http://example.org:8080/tile.png",
+        ),
+        (
+            "http://example.org.other/tile.png",
+            "http://example.org.other/tile.png",
+        ),
+        ("tile.png", "https://example.org/docs/tile.png"),
+    ] {
+        assert_eq!(background_request_url(page, url).as_deref(), Some(expected));
+    }
+    assert_eq!(
+        background_request_url("http://example.org/", "tile.png").as_deref(),
+        Some("http://example.org/tile.png")
+    );
+}
+
+/// Overlap independent network reads, keeping at most one image batch in
+/// flight. Decode on the calling thread, including SVG text and font access.
+pub(crate) fn load_bg_sources(
+    missing: &[&String],
+    base: &str,
+    font: Option<&SystemFont>,
+    sources: &mut HashMap<String, ImageSource>,
+) {
+    let mut requests = Vec::new();
+    for &url in missing {
+        if url.trim().starts_with("data:") || missing.len() == 1 {
+            if let Some(image) = load_bg_source(url, base, font) {
+                sources.insert(url.clone(), image);
+            }
+        } else if let Some(abs) = background_request_url(base, url.trim()) {
+            requests.push((url, abs));
+        }
+    }
+    for batch in requests.chunks(MAX_CONCURRENT_IMAGE_FETCHES) {
+        std::thread::scope(|scope| {
+            let pending: Vec<_> = batch
+                .iter()
+                .map(|&(url, ref abs)| {
+                    let observer = net::NetworkObserver::current();
+                    let request = scope.spawn(move || {
+                        let _guard = observer.enter();
+                        net::fetch(abs)
+                    });
+                    (url, abs, request)
+                })
+                .collect();
+            for (url, abs, request) in pending {
+                let Ok(Ok(response)) = request.join() else {
+                    continue;
+                };
+                if let Some(image) =
+                    decode_image_source_with_font(&response.body, &response.content_type, abs, font)
+                {
+                    sources.insert(url.clone(), image);
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn background_requests_overlap_before_either_response() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::time::{Duration, Instant};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let start = Instant::now();
+        let mut clients = Vec::new();
+        while clients.len() < 2 && start.elapsed() < Duration::from_secs(5) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                        line.clear();
+                    }
+                    clients.push(stream);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2"/></svg>"#;
+        for mut client in clients {
+            write!(client,"HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{svg}",svg.len()).unwrap();
+        }
+    });
+    let mut images = HashMap::new();
+    load_bg_sources(
+        &[&"a.svg".to_owned(), &"b.svg".to_owned()],
+        &base,
+        None,
+        &mut images,
+    );
+    server.join().unwrap();
+    assert_eq!(images.len(), 2);
+}
+
 /// Fetch + decode a `background-image` source `url` (resolved against `base`) into a decoded RGBA
 /// image at natural size. Handles `data:` URLs and http(s); SVG is rasterized at its intrinsic size
-/// (via [`decode_any_image`]). Returns `None` on fetch/decode failure.
-pub(crate) fn load_bg_source(url: &str, base: &str) -> Option<DecodedImage> {
+/// with its unrounded intrinsic ratio retained for sizing. Returns `None` on fetch/decode failure.
+pub(crate) fn load_bg_source(
+    url: &str,
+    base: &str,
+    font: Option<&SystemFont>,
+) -> Option<ImageSource> {
     let url = url.trim();
     if url.starts_with("data:") {
         let bytes = decode_data_url(url)?;
-        return decode_any_image(&bytes, "", url);
+        return decode_image_source_with_font(&bytes, "", url, font);
     }
-    let abs = resolve_url(base, url)?;
+    let abs = background_request_url(base, url)?;
     let resp = net::fetch(&abs).ok()?;
-    decode_any_image(&resp.body, &resp.content_type, &abs)
+    decode_image_source_with_font(&resp.body, &resp.content_type, &abs, font)
 }
 
 /// Resolve a [`style::BgLen`] against a box extent (px) and the image's natural extent. `auto`
@@ -703,31 +944,48 @@ pub(crate) fn resolve_bg_len(l: style::BgLen, box_extent: f32) -> Option<f32> {
     }
 }
 
+/// Choose the constrained axis first so even extreme ratios never require
+/// allocating a bitmap at the concrete object size.
+pub(crate) fn fit_size(ratio: Option<f32>, bw: f32, bh: f32, fit: style::BgSize) -> (f32, f32) {
+    let Some(ratio) = ratio.filter(|r| r.is_finite() && *r > 0.) else {
+        return (bw, bh);
+    };
+    if (bw >= bh * ratio) == matches!(fit, style::BgSize::Cover) {
+        (bw, bw / ratio)
+    } else {
+        (bh * ratio, bh)
+    }
+}
+
 /// The rendered tile size (px) for a background image in a `box_w`×`box_h` box, per `background-size`.
 pub(crate) fn bg_tile_size(
-    src: &DecodedImage,
+    src: &ImageSource,
     box_w: u32,
     box_h: u32,
     size: style::BgSize,
 ) -> (f32, f32) {
-    let (sw, sh) = (src.w.max(1) as f32, src.h.max(1) as f32);
+    let (sw, sh) = (src.bitmap.w.max(1) as f32, src.bitmap.h.max(1) as f32);
     let (bw, bh) = (box_w as f32, box_h as f32);
-    match size {
-        style::BgSize::Auto => (sw, sh),
-        style::BgSize::Cover => {
-            let s = (bw / sw).max(bh / sh);
-            (sw * s, sh * s)
-        }
-        style::BgSize::Contain => {
-            let s = (bw / sw).min(bh / sh);
-            (sw * s, sh * s)
-        }
-        style::BgSize::Exact(x, y) => match (resolve_bg_len(x, bw), resolve_bg_len(y, bh)) {
-            (Some(w), Some(h)) => (w, h),
-            (Some(w), None) => (w, sh * (w / sw)), // height auto: keep aspect
-            (None, Some(h)) => (sw * (h / sh), h), // width auto: keep aspect
-            (None, None) => (sw, sh),
-        },
+    let dimensions = match size {
+        style::BgSize::Auto => (None, None),
+        style::BgSize::Cover | style::BgSize::Contain => return fit_size(src.ratio, bw, bh, size),
+        style::BgSize::Exact(x, y) => (resolve_bg_len(x, bw), resolve_bg_len(y, bh)),
+        style::BgSize::Calculated(expr) => expr.resolve(bw, bh),
+    };
+    // The decoded bitmap can be rounded or capped independently on each
+    // axis. Auto sizing follows the source's intrinsic aspect ratio.
+    let ratio = src
+        .ratio
+        .filter(|r| r.is_finite() && *r > 0.)
+        .unwrap_or(sw / sh);
+    match dimensions {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, w / ratio),
+        (None, Some(h)) => (h * ratio, h),
+        // A viewBox supplies a ratio, not a CSS pixel size. Fit it into
+        // the positioning area when neither axis is specified.
+        (None, None) if src.ratio_only => fit_size(src.ratio, bw, bh, style::BgSize::Contain),
+        (None, None) => (sw, sh),
     }
 }
 
@@ -743,36 +1001,94 @@ pub(crate) fn bg_offset(pos: style::BgLen, box_extent: f32, tile: f32) -> f32 {
     }
 }
 
+/// Draw back to front into one straight-alpha bitmap. A failed fetch
+/// leaves the layers above and below it intact.
+pub(crate) fn compose_layers(
+    sources: &HashMap<String, ImageSource>,
+    w: u32,
+    h: u32,
+    border: layout::Edges,
+    layers: &[style::BgImage],
+) -> Option<DecodedImage> {
+    let mut available = layers
+        .iter()
+        .rev()
+        .filter_map(|layer| Some((sources.get(&layer.url)?, layer)));
+    let (source, back) = available.next()?;
+    let mut result = compose_background(source, w, h, border, back);
+    for (source, layer) in available {
+        paint_background_layer(&mut result, source, border, layer);
+    }
+    Some(result)
+}
+
+fn composite_pixel(dst: &mut [u8], src: &[u8], lighten: bool) {
+    if src[3] == 0 {
+        return;
+    }
+    if dst[3] == 0 || (src[3] == 255 && !lighten) {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let sa = src[3] as u32;
+    let da = dst[3] as u32;
+    let a = sa * 255 + da * (255 - sa);
+    for i in 0..3 {
+        let s = src[i] as u32;
+        let d = dst[i] as u32;
+        let blend = if lighten { s.max(d) } else { s };
+        let color = s * sa * (255 - da) + blend * sa * da + d * da * (255 - sa);
+        dst[i] = ((color + a / 2) / a) as u8;
+    }
+    dst[3] = ((a + 127) / 255) as u8;
+}
+
 /// Compose a `box_w`×`box_h` RGBA bitmap with `src` placed per `background-size`/`-repeat`/
 /// `-position`. Pixels outside the placed/tiled image stay transparent (so the box's background
 /// color shows through when the painter blits this source-over). Nearest-neighbour sampling.
 pub(crate) fn compose_background(
-    src: &DecodedImage,
+    source: &ImageSource,
     box_w: u32,
     box_h: u32,
+    border: layout::Edges,
     bg: &style::BgImage,
 ) -> DecodedImage {
-    let box_w = box_w.clamp(1, 8192);
-    let box_h = box_h.clamp(1, 8192);
-    let mut out = vec![0u8; (box_w as usize) * (box_h as usize) * 4];
+    let w = box_w.clamp(1, 8192);
+    let h = box_h.clamp(1, 8192);
+    let mut image = DecodedImage {
+        vector_ratio: None,
+        animation: None,
+        rgba: vec![0; w as usize * h as usize * 4],
+        w,
+        h,
+    };
+    paint_background_layer(&mut image, source, border, bg);
+    image
+}
+
+fn paint_background_layer(
+    image: &mut DecodedImage,
+    source: &ImageSource,
+    border: layout::Edges,
+    bg: &style::BgImage,
+) {
+    let (box_w, box_h) = (image.w, image.h);
+    let out = &mut image.rgba;
+    let src = &source.bitmap;
     if src.w == 0 || src.h == 0 {
-        return DecodedImage {
-            rgba: out,
-            w: box_w,
-            h: box_h,
-        };
+        return;
     }
-    let (tw, th) = bg_tile_size(src, box_w, box_h, bg.size);
+    // The bitmap covers the border box, but default background-origin
+    // resolves size and position against the padding box.
+    let width = (box_w as f32 - border.left - border.right).round().max(0.) as u32;
+    let height = (box_h as f32 - border.top - border.bottom).round().max(0.) as u32;
+    let (tw, th) = bg_tile_size(source, width, height, bg.size.clone());
     if tw < 1.0 || th < 1.0 {
-        return DecodedImage {
-            rgba: out,
-            w: box_w,
-            h: box_h,
-        };
+        return;
     }
     let (off_x, off_y) = (
-        bg_offset(bg.position.0, box_w as f32, tw),
-        bg_offset(bg.position.1, box_h as f32, th),
+        border.left + bg_offset(bg.position.0, width as f32, tw),
+        border.top + bg_offset(bg.position.1, height as f32, th),
     );
     let (rep_x, rep_y) = match bg.repeat {
         style::BgRepeat::Repeat => (true, true),
@@ -780,6 +1096,56 @@ pub(crate) fn compose_background(
         style::BgRepeat::RepeatY => (false, true),
         style::BgRepeat::NoRepeat => (false, false),
     };
+    // A large, non-repeating SVG need not be stretched from its thumbnail.
+    // Render the visible intersection in strips so temporary surfaces
+    // never require more pixels than the bounded image sample.
+    if let Some(vector) = source.vector.as_ref().filter(|_| {
+        !rep_x
+            && !rep_y
+            && (tw > src.w as f32 || th > src.h as f32)
+            && tw.is_finite()
+            && th.is_finite()
+    }) {
+        let x = off_x.ceil().max(0.) as u32;
+        let y = off_y.ceil().max(0.) as u32;
+        let w = box_w.min((off_x + tw).ceil() as u32).saturating_sub(x);
+        let h = box_h.min((off_y + th).ceil() as u32).saturating_sub(y);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let strip_w = w.min(svg::MAX_DIM);
+        let strip_h = (resources::SVG_SAMPLE_EDGE.pow(2) / strip_w).min(svg::MAX_DIM);
+        for dy in (0..h).step_by(strip_h as usize) {
+            for dx in (0..w).step_by(strip_w as usize) {
+                let left = x + dx;
+                let top = y + dy;
+                let region = svg::RasterRegion {
+                    size: (strip_w.min(w - dx), strip_h.min(h - dy)),
+                    viewport: (tw, th),
+                    offset: (off_x - left as f32, off_y - top as f32),
+                };
+                let crop = svg::rasterize_region(
+                    &vector.doc,
+                    vector.root,
+                    region,
+                    vector.font.as_ref(),
+                    None,
+                );
+                for (row, pixels) in crop.rgba.chunks_exact(crop.w as usize * 4).enumerate() {
+                    let start = ((top as usize + row) * box_w as usize + left as usize) * 4;
+                    for (dst, src) in out[start..]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(pixels.as_chunks::<4>().0)
+                    {
+                        composite_pixel(dst, src, bg.lighten);
+                    }
+                }
+            }
+        }
+        return;
+    }
     for oy in 0..box_h {
         // Tile-local y for this row (wrapped when repeating; skipped when outside a non-repeated tile).
         let mut ty = oy as f32 - off_y;
@@ -799,13 +1165,8 @@ pub(crate) fn compose_background(
             let sx = (((tx / tw) * src.w as f32) as u32).min(src.w - 1);
             let si = ((sy * src.w + sx) * 4) as usize;
             let di = ((oy * box_w + ox) * 4) as usize;
-            out[di..di + 4].copy_from_slice(&src.rgba[si..si + 4]);
+            composite_pixel(&mut out[di..di + 4], &src.rgba[si..si + 4], bg.lighten);
         }
-    }
-    DecodedImage {
-        rgba: out,
-        w: box_w,
-        h: box_h,
     }
 }
 
@@ -880,6 +1241,8 @@ pub(crate) fn rasterize_mask_coverage(
             match svg_id {
                 Some(id) => svg::rasterize_svg(&doc, id, out_w, out_h, font, None),
                 None => DecodedImage {
+                    vector_ratio: None,
+                    animation: None,
                     rgba: vec![0; (out_w * out_h * 4) as usize],
                     w: out_w,
                     h: out_h,
@@ -891,6 +1254,8 @@ pub(crate) fn rasterize_mask_coverage(
             let mut rgba = vec![0u8; (out_w * out_h * 4) as usize];
             if img.w == 0 || img.h == 0 {
                 return DecodedImage {
+                    vector_ratio: None,
+                    animation: None,
                     rgba,
                     w: out_w,
                     h: out_h,
@@ -930,6 +1295,8 @@ pub(crate) fn rasterize_mask_coverage(
                 }
             }
             DecodedImage {
+                vector_ratio: None,
+                animation: None,
                 rgba,
                 w: out_w,
                 h: out_h,
@@ -1059,7 +1426,11 @@ pub(crate) fn is_editable_text_field(doc: &dom::Document, id: dom::NodeId) -> bo
         return true;
     }
     if !el.tag.eq_ignore_ascii_case("input") {
-        return false;
+        return el.attrs.get("contenteditable").is_some_and(|value| {
+            value.is_empty()
+                || value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("plaintext-only")
+        });
     }
     let ty = el
         .attrs
@@ -1142,4 +1513,166 @@ pub(crate) fn find_tag(doc: &dom::Document, root: dom::NodeId, tag: &str) -> Opt
         }
     }
     None
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+    use style::{BgImage, BgLen, BgRepeat, BgSize};
+    #[test]
+    fn auto_background_fits_a_ratio_only_svg_in_the_positioning_area() {
+        let svg = br#"<svg viewBox="0 0 100 100"></svg>"#;
+        let source = decode_image_source(svg, "image/svg+xml", "").unwrap();
+        assert_eq!(bg_tile_size(&source, 48, 60, BgSize::Auto), (48., 48.));
+        let sized = br#"<svg width="100" height="100" viewBox="0 0 100 100"></svg>"#;
+        let source = decode_image_source(sized, "image/svg+xml", "").unwrap();
+        assert_eq!(bg_tile_size(&source, 48, 60, BgSize::Auto), (100., 100.));
+    }
+
+    #[test]
+    fn nested_background_sizes_resolve_against_each_positioning_area() {
+        style::set_viewport_metrics(1280., 800., 1.);
+        let doc = html::parse(
+            r#"<div style="--h:100svh;--share:1;
+           background-size:max(100%,calc(max(100%,min(235%,1.2 * max(calc(var(--h) + 0px),640px))) * var(--share))) auto;
+           background-position:center calc(100% + 0px);background-repeat:no-repeat"></div>"#,
+        );
+        let node = find_tag(&doc, doc.root(), "div").unwrap();
+        let styles = style::cascade(&doc, &[]);
+        let cs = &styles[&node];
+        let bg = BgImage {
+            lighten: false,
+            url: String::new(),
+            size: cs.background_size.clone(),
+            repeat: cs.background_repeat,
+            position: cs.background_position,
+        };
+        let svg = br#"<svg width="999" height="749.25" viewBox="0 0 2000 1500">
+            <rect width="2000" height="500" fill="red"/>
+            <rect y="500" width="2000" height="1000" fill="lime"/></svg>"#;
+        let source = decode_image_source(svg, "image/svg+xml", "").unwrap();
+        for (width, expected) in [(1248, 1248.), (720, 960.), (320, 752.)] {
+            let (w, h) = bg_tile_size(&source, width, 800, bg.size.clone());
+            assert!((w - expected).abs() < 0.01, "width {width}: {w}");
+            assert!((h - expected * 0.75).abs() < 0.01);
+        }
+        let painted = compose_background(&source, 1248, 800, layout::Edges::default(), &bg);
+        let pixel = |y: usize| &painted.rgba[4 * (1248 * y + 624)..][..4];
+        assert_eq!(pixel(40), [255, 0, 0, 255]);
+        assert_eq!(pixel(780), [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn centered_wide_svg_background_preserves_single_pixel_detail() {
+        let svg = br#"<svg viewBox="0 0 6000 300"><rect x="3000" width="1" height="100%" fill="red"/></svg>"#;
+        let source = decode_image_source(svg, "image/svg+xml", "").unwrap();
+        let bg = BgImage {
+            lighten: false,
+            url: String::new(),
+            size: BgSize::Exact(BgLen::Px(6000.), BgLen::Px(300.)),
+            repeat: BgRepeat::NoRepeat,
+            position: (BgLen::Pct(0.5), BgLen::Px(4.)),
+        };
+        let painted = compose_background(&source, 100, 320, layout::Edges::default(), &bg);
+        let alpha = |x: usize, y: usize| painted.rgba[(y * 100 + x) * 4 + 3];
+        assert_eq!([alpha(49, 4), alpha(50, 4), alpha(51, 4)], [0, 255, 0]);
+        assert_eq!([alpha(50, 3), alpha(50, 303), alpha(50, 304)], [0, 255, 0]);
+    }
+
+    #[test]
+    fn svg_background_strips_use_the_same_viewport() {
+        let svg = br#"<svg viewBox="0 0 5000 300"><rect x="4095" width="2" height="100%" fill="red"/></svg>"#;
+        let source = decode_image_source(svg, "image/svg+xml", "").unwrap();
+        let bg = BgImage {
+            lighten: false,
+            url: String::new(),
+            size: BgSize::Exact(BgLen::Px(5000.), BgLen::Px(300.)),
+            repeat: BgRepeat::NoRepeat,
+            position: (BgLen::Px(0.), BgLen::Px(0.)),
+        };
+        let painted = compose_background(&source, 5000, 300, layout::Edges::default(), &bg);
+        for y in [0, 255, 256, 299] {
+            let alpha = |x: usize| painted.rgba[(y * 5000 + x) * 4 + 3];
+            assert_eq!(
+                [alpha(4094), alpha(4095), alpha(4096), alpha(4097)],
+                [0, 255, 255, 0]
+            );
+        }
+    }
+
+    #[test]
+    fn svg_cover_retains_partial_dimensions_ratio_beyond_raster_limits() {
+        let bg = BgImage {
+            lighten: false,
+            url: String::new(),
+            size: BgSize::Cover,
+            repeat: BgRepeat::NoRepeat,
+            position: (BgLen::Pct(0.), BgLen::Pct(0.)),
+        };
+        for (axis, view_box, ratio) in [
+            ("height", "1 2147483647", 1. / 2147483648.),
+            ("width", "2147483647 1", 2147483648.),
+        ] {
+            let svg = format!(
+                r#"<svg {axis}="8px" viewBox="0 0 {view_box}" preserveAspectRatio="none">
+              <rect width="100%" height="100%" fill="lime"/>
+            </svg>"#
+            );
+            let source = decode_image_source(svg.as_bytes(), "image/svg+xml", "").unwrap();
+            for (bw, bh) in [(256, 768), (768, 256)] {
+                let (tw, th) = bg_tile_size(&source, bw, bh, bg.size.clone());
+                assert_eq!(tw / th, ratio);
+                assert!(tw >= bw as f32 && th >= bh as f32);
+                assert!(tw == bw as f32 || th == bh as f32);
+                let painted = compose_background(&source, bw, bh, layout::Edges::default(), &bg);
+                assert!(painted
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|p| *p == [0, 255, 0, 255]));
+            }
+        }
+    }
+
+    #[test]
+    fn svg_cover_positions_percentage_rectangles_from_the_padding_edge() {
+        let svg = br#"<svg height="16" viewBox="0 0 4 16" preserveAspectRatio="none">
+            <rect width="100%" height="50%" fill="lime"/>
+            <rect y="50%" width="100%" height="50%" fill="aqua"/>
+        </svg>"#;
+        let source = decode_image_source(svg, "image/svg+xml", "").unwrap();
+        let bg = BgImage {
+            lighten: false,
+            url: String::new(),
+            size: BgSize::Cover,
+            repeat: BgRepeat::NoRepeat,
+            position: (BgLen::Pct(0.), BgLen::Pct(0.)),
+        };
+        let border = layout::Edges {
+            top: 1.,
+            left: 1.,
+            right: 1.,
+            bottom: 1.,
+        };
+        let painted = compose_background(&source, 10, 26, border, &bg);
+        // An 8x24 positioning area yields an 8x32 tile beginning at (1,1).
+        let pixel = |x: usize, y: usize| &painted.rgba[4 * (10 * y + x)..][..4];
+        assert_eq!(pixel(0, 1), [0, 0, 0, 0]);
+        assert_eq!(pixel(1, 16), [0, 255, 0, 255]);
+        assert_eq!(pixel(1, 17), [0, 255, 255, 255]);
+    }
+
+    #[test]
+    fn svg_cover_uses_definite_dimensions_then_viewbox_then_positioning_area() {
+        for (attrs, tile) in [
+            (r#"width="16" height="8" viewBox="0 0 4 16""#, (200., 100.)),
+            (r#"width="50%" height="8" viewBox="0 0 4 16""#, (100., 400.)),
+            (r#"height="8""#, (100., 100.)),
+        ] {
+            let svg = format!("<svg {attrs}></svg>");
+            let source = decode_image_source(svg.as_bytes(), "image/svg+xml", "").unwrap();
+            assert_eq!(bg_tile_size(&source, 100, 100, BgSize::Cover), tile);
+        }
+    }
 }

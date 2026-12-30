@@ -1,0 +1,21 @@
+[package]
+name = "browser-ipfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cid = "0.11.3"
+libp2p = { version = "0.56", default-features = false, features = ["tokio", "tcp", "noise", "yamux"] }
+libp2p-stream = "0.4.0-alpha"
+prost = "0.14"
+unsigned-varint = { version = "0.8", features = ["futures"] }
+sha2 = "0.11"
+rust-unixfs = { version = "0.6", default-features = false }
+rust-ipns = { version = "0.9", default-features = false, features = ["ed25519"] }
+percent-encoding = "2"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "time"] }
+
+[lints]
+workspace = true

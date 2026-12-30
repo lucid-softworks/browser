@@ -88,6 +88,7 @@ pub(super) fn modify(ctx: &mut Ctx, el: &Value, id: NodeId, attr: &Value, removi
     };
     let state = host_state(ctx);
     style_query::set_dom_attribute(&state, id, key.clone(), value);
+    svg_interfaces::members::list_changed(ctx, el, &key)?;
     state
         .attribute_names
         .borrow_mut()
@@ -113,7 +114,7 @@ fn access(ctx: &mut Ctx, attr: Value, op: &str, args: &[Value]) -> Js {
             if op == "isSameNode" {
                 return Ok(Bool(false));
             }
-            let f = ctx.member_get(&ctx.global_this(), "__nodesEqual")?;
+            let f = host_get(ctx, "__nodesEqual");
             return ctx.invoke(f, Undefined, &[attr, a.clone()]);
         }
         _ => {}
@@ -153,7 +154,8 @@ fn access(ctx: &mut Ctx, attr: Value, op: &str, args: &[Value]) -> Js {
     let id = element(ctx, &owner)?;
     let key = field(ctx, &b, "key")?.unwrap_or_default();
     if let Some(v) = v {
-        style_query::set_dom_attribute(&host_state(ctx), id, key, v);
+        style_query::set_dom_attribute(&host_state(ctx), id, key.clone(), v);
+        svg_interfaces::members::list_changed(ctx, &owner, &key)?;
         return Ok(Undefined);
     }
     Ok(match read(ctx, id, &key) {
@@ -206,6 +208,14 @@ fn create(ctx: &mut Ctx, name: Name, value: Value) -> Js {
         let f = ctx.member_get(&methods, op)?;
         wrappers::hidden(ctx, &attr, op, f)?;
     }
+    wrappers::hidden(ctx, &attr, "parentNode", Null)?;
+    let empty = ctx.new_native_fn(
+        "emptyChildren",
+        0,
+        Rc::new(|ctx, _, _| Ok(ctx.make_array(vec![]))),
+    );
+    let children = environment::call(ctx, "__makeNodeList", &[empty])?;
+    wrappers::hidden(ctx, &attr, "childNodes", children)?;
     let ctor = ctx.member_get(&ctx.global_this(), "Attr")?;
     if ctor.is_callable() {
         let proto = ctx.member_get(&ctor, "prototype")?;
@@ -279,7 +289,11 @@ pub(super) fn factories(ctx: &mut Ctx, g: &Value) -> Js<()> {
                 create(ctx, name, initial)
             }),
         );
-        wrappers::hidden(ctx, if n == 5 { g } else { &doc }, op, f)?;
+        if n == 5 {
+            set_host_value(ctx, op, f)?;
+        } else {
+            wrappers::hidden(ctx, &doc, op, f)?;
+        }
     }
     Ok(())
 }

@@ -45,7 +45,12 @@ pub(crate) fn element_vars(
             continue;
         }
         let origin = if entry.origin == 0 { 0 } else { 2 };
-        entries.push((origin, entry.compiled.specificity, entry.order, entry.decls));
+        entries.push((
+            origin,
+            entry.compiled.specificity,
+            entry.order,
+            index.rules[entry.order].declarations.as_slice(),
+        ));
     }
     // Inline style vars too.
     let inline_decls: Vec<(String, String)> = el
@@ -68,94 +73,177 @@ pub(crate) fn element_vars(
     vars
 }
 
-/// A missing substitution invalidates the winning declaration at computed
-/// value time. For color this means inheritance, even over a UA link rule.
-pub(crate) fn resolve_declaration_value(
+mod conditional;
+
+type Supports = fn(&str, &str) -> bool;
+thread_local! {
+    static SUPPORTS: std::cell::Cell<Option<Supports>> = const {std::cell::Cell::new(None)};
+}
+/// Use CSSOM's declaration grammar for supports() without a dependency on the script engine.
+pub fn set_supports_declaration(check: Supports) {
+    SUPPORTS.set(Some(check));
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Environment<'a> {
+    vars: &'a HashMap<String, String>,
+    parent: Option<&'a HashMap<String, String>>,
+    element: Option<&'a dom::ElementData>,
+    font_size: f32,
+}
+
+impl<'a> Environment<'a> {
+    pub(crate) fn element(
+        vars: &'a HashMap<String, String>,
+        parent: &'a HashMap<String, String>,
+        element: &'a dom::ElementData,
+        font_size: f32,
+    ) -> Self {
+        Self {
+            vars,
+            parent: Some(parent),
+            element: Some(element),
+            font_size,
+        }
+    }
+    pub(crate) fn custom(self, name: &'a str, value: &str) -> Option<String> {
+        resolve_vars_depth(value, self, &mut vec![name], 0).ok()
+    }
+
+    pub(crate) fn declaration(self, prop: &str, value: &str) -> String {
+        match resolve_vars_depth(value, self, &mut Vec::new(), 0) {
+            Ok(value) => value,
+            Err(_) if prop == "color" => "unset".into(),
+            Err(_) => String::new(),
+        }
+    }
+}
+
+pub fn resolve_declaration_value(
     prop: &str,
     value: &str,
     vars: &HashMap<String, String>,
 ) -> String {
-    let resolved = resolve_vars(value, vars);
-    if prop == "color" && resolved.trim().is_empty() && value.contains("var(") {
-        "unset".into()
-    } else {
-        resolved
+    Environment {
+        vars,
+        parent: None,
+        element: None,
+        font_size: 16.,
     }
+    .declaration(prop, value)
 }
 
-/// Cyclic variables are invalid. Only a reference outside the cycle may use a fallback.
 pub(crate) fn resolve_vars(value: &str, vars: &HashMap<String, String>) -> String {
-    resolve_vars_depth(value, vars, &mut Vec::new(), 0).unwrap_or_default()
+    resolve_declaration_value("", value, vars)
 }
 
 const VAR_MAX_DEPTH: usize = 32;
 
-/// Errors identify the first active variable in a cycle, so a fallback inside
-/// the cycle cannot disguise it. Other invalid values fail at the current level.
+fn ident(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii()
+}
+
+/// Keep the active variable stack across conditions and selected branches. Quoted
+/// functions and non-selected branches must never introduce dependencies.
 fn resolve_vars_depth<'a>(
     value: &str,
-    vars: &'a HashMap<String, String>,
+    env: Environment<'a>,
     active: &mut Vec<&'a str>,
     depth: usize,
 ) -> Result<String, usize> {
-    if !value.contains("var(") {
-        return Ok(value.to_string());
+    if !value.contains("var(") && !value.contains("if(") {
+        return Ok(value.to_owned());
     }
     if depth >= VAR_MAX_DEPTH {
         return Err(active.len());
     }
-    let chars: Vec<char> = value.chars().collect();
     let mut out = String::with_capacity(value.len());
-    let mut i = 0;
-    while i < chars.len() {
-        // Detect `var(` at a token boundary.
-        if chars[i] == 'v'
-            && chars[i..].len() >= 4
-            && chars[i + 1] == 'a'
-            && chars[i + 2] == 'r'
-            && chars[i + 3] == '('
-        {
-            // Find the matching close paren for this `var(`.
-            let args_start = i + 4;
-            let mut j = args_start;
-            let mut pdepth = 1i32;
-            while j < chars.len() && pdepth > 0 {
-                match chars[j] {
-                    '(' => pdepth += 1,
-                    ')' => pdepth -= 1,
-                    _ => {}
-                }
-                if pdepth == 0 {
-                    break;
-                }
-                j += 1;
+    let mut chars = value.char_indices().peekable();
+    let mut quote = None;
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' {
+            out.push(c);
+            if let Some((_, next)) = chars.next() {
+                out.push(next)
             }
-            // chars[j] is the matching ')'.
-            let args: String = chars[args_start..j].iter().collect();
-            let replacement = resolve_one_var(&args, vars, active, depth)?;
-            out.push_str(&replacement);
-            i = j + 1; // skip past ')'
             continue;
         }
-        out.push(chars[i]);
-        i += 1;
+        if let Some(q) = quote {
+            if q == c {
+                quote = None
+            }
+            out.push(c);
+            continue;
+        }
+        if matches!(c, '"' | '\'') {
+            quote = Some(c)
+        }
+        let rest = &value[i..];
+        let conditional = rest.starts_with("if(");
+        if (!conditional && !rest.starts_with("var(")) || value[..i].ends_with(ident) {
+            out.push(c);
+            continue;
+        }
+        let start = i + if conditional { 3 } else { 4 };
+        let mut level = 0;
+        let mut end = None;
+        while let Some((j, ch)) = chars.next() {
+            if ch == '\\' {
+                chars.next();
+                continue;
+            }
+            if let Some(q) = quote {
+                if ch == q {
+                    quote = None
+                }
+                continue;
+            }
+            match ch {
+                '"' | '\'' => quote = Some(ch),
+                '(' => level += 1,
+                ')' => {
+                    level -= 1;
+                    if level == 0 {
+                        end = Some(j);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let end = end.ok_or(active.len())?;
+        let args = &value[start..end];
+        let replacement = if conditional {
+            conditional::choose(args, env, active, depth + 1)?
+        } else {
+            resolve_one_var(args, env, active, depth)?
+        };
+        if conditional && out.ends_with(ident) && replacement.starts_with(ident) {
+            out.push_str("/**/")
+        }
+        out.push_str(&replacement);
+        // Adjacent substitutions still represent distinct CSS tokens. Without
+        // a separator, two signed percentages can parse as one subtraction.
+        if value[end + 1..].starts_with("var(") {
+            out.push(' ');
+        }
     }
     Ok(out)
 }
 
 fn resolve_one_var<'a>(
     args: &str,
-    vars: &'a HashMap<String, String>,
+    env: Environment<'a>,
     active: &mut Vec<&'a str>,
     depth: usize,
 ) -> Result<String, usize> {
     let (name, fallback) = split_first_comma(args);
-    if let Some((key, value)) = vars.get_key_value(name.trim()) {
+    if let Some((key, value)) = env.vars.get_key_value(name.trim()) {
         if let Some(start) = active.iter().position(|&k| k == key) {
             return Err(start);
         }
         active.push(key);
-        let result = resolve_vars_depth(value, vars, active, depth + 1);
+        let result = resolve_vars_depth(value, env, active, depth + 1);
         active.pop();
         match result {
             Ok(resolved) => return Ok(resolved),
@@ -164,7 +252,7 @@ fn resolve_one_var<'a>(
         }
     }
     let fallback = fallback.ok_or(active.len())?;
-    resolve_vars_depth(fallback.trim(), vars, active, depth + 1)
+    resolve_vars_depth(fallback.trim(), env, active, depth + 1)
 }
 
 /// Split `s` at the first top-level comma (not inside nested parens). Returns `(before, after)`.

@@ -14,7 +14,7 @@ fn image_key(doc: &dom::Document) -> u64 {
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     for i in 0..doc.len() {
         if let dom::NodeData::Element(el) = &doc.get(dom::NodeId(i)).data {
-            if matches!(el.tag.as_str(), "img" | "object" | "embed") {
+            if matches!(el.tag.as_str(), "img" | "object" | "embed") || el.is_image_input() {
                 i.hash(&mut hash);
                 el.attrs.get("src").hash(&mut hash);
                 el.attrs.get("data").hash(&mut hash);
@@ -25,6 +25,59 @@ fn image_key(doc: &dom::Document) -> u64 {
 }
 
 impl Engine {
+    pub(crate) fn scroll_frame(&mut self, id: dom::NodeId, dy: f32) -> bool {
+        let Some(frame) = self.frame_renderers.get_mut(&id) else {
+            return false;
+        };
+        let child = &mut frame.engine;
+        let Some(cache) = &child.layout_cache else {
+            return false;
+        };
+        if cache.viewport_scroll_hidden {
+            return false;
+        }
+        let next = cache.clamp_scroll_y((child.scroll_y + dy).max(0.));
+        if next == child.scroll_y {
+            return false;
+        }
+        child.scroll_y = next;
+        let _host = child.js_context.enter();
+        js::set_pending_scroll(next / child.scale);
+        true
+    }
+
+    /// Map a frame-local WebDriver client rectangle into the window viewport for hit testing.
+    pub fn webdriver_rect_in(&self, frames: &[u64], handle: usize) -> Option<layout::Rect> {
+        let rect = self
+            .session
+            .as_ref()?
+            .webdriver_rect_in(frames.last().copied(), handle)?;
+        self.window_rect(frames, rect)
+    }
+
+    fn window_rect(&self, frames: &[u64], rect: layout::Rect) -> Option<layout::Rect> {
+        let Some((&generation, remaining)) = frames.split_first() else {
+            return Some(rect);
+        };
+        let (node, frame) = self
+            .frame_renderers
+            .iter()
+            .find(|(_, f)| f.generation == generation)?;
+        let child = &frame.engine;
+        let local = child.window_rect(remaining, rect)?;
+        let mut boxes = HashMap::new();
+        collect_content_rects(&self.layout_cache.as_ref()?.root, &mut boxes);
+        let content = boxes.get(&node.0)?;
+        let sx = content.width / child.vp_w as f32 / self.scale;
+        let sy = content.height / child.vp_h as f32 / self.scale;
+        Some(layout::Rect {
+            x: (content.x - self.scroll_x) / self.scale + local.x * sx,
+            y: (content.y - self.scroll_y) / self.scale + local.y * sy,
+            width: local.width * sx,
+            height: local.height * sy,
+        })
+    }
+
     /// Descend through the painted content boxes. Border and padding still
     /// belong to the embedding document. Return viewport CSS pixels in the
     /// innermost frame, whose bitmap may be scaled to fit the replaced box.
@@ -36,10 +89,14 @@ impl Engine {
         if self.frame_renderers.is_empty() {
             return None;
         }
-        let hit = deepest_box_at(&self.layout_cache.as_ref()?.root, x, y + self.scroll_y)?;
+        let hit = deepest_box_at(
+            &self.layout_cache.as_ref()?.root,
+            x + self.scroll_x,
+            y + self.scroll_y,
+        )?;
         let frame = self.frame_renderers.get(&hit.node?)?;
         let rect = hit.dimensions.content;
-        let dx = x - rect.x;
+        let dx = x + self.scroll_x - rect.x;
         let dy = y + self.scroll_y - rect.y;
         if dx < 0. || dy < 0. || dx >= rect.width || dy >= rect.height {
             return None;
@@ -63,6 +120,11 @@ impl Engine {
 
     pub(crate) fn advance_videos(&mut self, now: Instant) -> bool {
         let mut dirty = self.videos.advance(now);
+        if let LoadState::Loaded { images, .. } = &mut self.state {
+            for image in images.values_mut() {
+                dirty |= gif::advance(image, now);
+            }
+        }
         for frame in self.frame_renderers.values_mut() {
             dirty |= frame.engine.advance_videos(now);
         }
@@ -101,7 +163,7 @@ impl Engine {
     pub(crate) fn has_frame_content(&self) -> bool {
         !self.frame_renderers.is_empty()
             || matches!(&self.state, LoadState::Loaded { doc: Some(doc), .. }
-            if (0..doc.len()).any(|i| matches!(&doc.get(dom::NodeId(i)).data, dom::NodeData::Element(el) if el.tag == "iframe")))
+            if (0..doc.len()).any(|i| matches!(&doc.get(dom::NodeId(i)).data, dom::NodeData::Element(el) if matches!(el.tag.as_str(), "iframe" | "frame"))))
     }
 
     pub(crate) fn update_frame_bitmaps(&mut self) {
@@ -150,6 +212,7 @@ impl Engine {
             let child = &mut renderer.engine;
             child.js_context = snapshot.host;
             child.open_audio = self.open_audio;
+            child.background_media = self.background_media;
             if child.is_dark != self.is_dark {
                 child.layout_cache = None;
             }
@@ -170,6 +233,7 @@ impl Engine {
                     &snapshot.doc,
                     &base_url(&snapshot.doc, &snapshot.url),
                     child.open_audio,
+                    child.background_media,
                 );
                 child.state = LoadState::Loaded {
                     url: snapshot.url,
@@ -182,12 +246,15 @@ impl Engine {
                 child.layout_cache = None;
                 renderer.version = Some(snapshot.version);
             }
+            child.scroll_x = snapshot.scroll_x * self.scale;
             child.scroll_y = snapshot.scroll_y * self.scale;
             child.frame_canvas_lists = Some(snapshot.canvas_lists);
             child.frame_scroll_offsets = Some(snapshot.element_scroll_offsets);
             child.frame_snapshots = Some(snapshot.children);
             let frame = child.render();
             let bitmap = DecodedImage {
+                vector_ratio: None,
+                animation: None,
                 w: frame.width,
                 h: frame.height,
                 rgba: frame.pixels.clone(),
@@ -231,6 +298,46 @@ mod tests {
         let i = y * fb.stride as usize + x * 4;
         [fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2]]
     }
+    #[test]
+    fn wheel_scrolls_the_frame_under_the_pointer() {
+        let mut e = page(
+            r#"<frameset cols="50,*"><frame srcdoc="left"><frame srcdoc="<body style='margin:0'><div style='height:900px'>top</div>"></frameset>"#,
+        );
+        e.render();
+        e.scroll_at(100., 50., 80.);
+        e.scroll_at(100., 50., 20.);
+        e.render();
+        assert_eq!(
+            e.console_eval("[scrollY,frames[0].scrollY,frames[1].scrollY].join()"),
+            "0,0,100"
+        );
+    }
+
+    #[test]
+    fn nested_frameset_paints_and_targets_the_top_from_a_map() {
+        let child = r##"<body style="margin:0;background:red"><img width="100" height="80" usemap="#nav" src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='100'%20height='80'/%3E"><map name="nav"><area shape="rect" coords="10,10,40,40" href="https://example.org/notes" target="_top"></map>"##;
+        let mut e = page(&format!(
+            r#"<html><head><title>Frames</title></head><frameset rows="40,*"><noframes>fallback</noframes>
+            <frameset cols="50,*"><frame srcdoc="left"><frame srcdoc="right"></frameset>
+            <frame srcdoc="{}"></frameset></html>"#,
+            escape(child)
+        ));
+        assert_eq!(pixel(e.render(), 155, 112), [255, 0, 0]);
+        assert_eq!(
+            e.console_eval("document.body.tagName + ',' + window.length"),
+            "FRAMESET,3"
+        );
+        assert_eq!(e.console_eval("Array.from(document.querySelectorAll('frame'),f=>{let r=f.getBoundingClientRect();return [r.x,r.y,r.width,r.height]}).join('|')"),"0,0,50,40|56,0,144,40|0,46,200,114");
+        e.dispatch_click(60., 66.);
+        assert!(e.take_navigation_request().is_none());
+        e.render();
+        e.dispatch_click(20., 66.);
+        assert_eq!(
+            e.take_navigation_request(),
+            Some(("https://example.org/notes".into(), false))
+        );
+    }
+
     #[test]
     fn iframe_pointer_sequence_uses_child_coordinates_and_bubbles_only_inside() {
         let child = r#"<body style="margin:0"><button style="width:80px;height:60px">Go</button>
@@ -338,6 +445,42 @@ mod tests {
             "255,0,0,255"
         );
     }
+    #[test]
+    fn lazy_iframe_waits_for_scroll_then_loads_once() {
+        let mut e = page(
+            r#"<body style="margin:0"><div style="height:900px"></div>
+            <iframe loading="LaZy" style="width:80px;height:60px;border:0" srcdoc="<body style='margin:0;background:lime'>"
+                onload="document.body.setAttribute('data-loaded', (document.body.getAttribute('data-loaded') || '') + 'x')"></iframe>"#,
+        );
+        e.render();
+        e.tick();
+        assert_eq!(e.body_attr("data-loaded"), None);
+        e.scroll_by(900.);
+        for _ in 0..4 {
+            e.render();
+            e.tick();
+        }
+        assert_eq!(e.body_attr("data-loaded").as_deref(), Some("x"));
+        assert_eq!(pixel(e.render(), 30, 130), [0, 255, 0]);
+    }
+
+    #[test]
+    fn lazy_iframe_switching_to_eager_loads_the_latest_source_offscreen() {
+        let mut e = page(
+            r#"<body><div style="height:900px"></div>
+            <iframe loading="lazy" srcdoc="old"></iframe>
+            <script>
+            const f = document.querySelector('iframe');
+            f.onload = () => document.body.setAttribute('data-loaded', f.contentDocument.body.textContent);
+            f.srcdoc = '<body>new</body>';
+            f.loading = 'eager';
+            </script>"#,
+        );
+        e.render();
+        e.tick();
+        assert_eq!(e.body_attr("data-loaded").as_deref(), Some("new"));
+    }
+
     #[test]
     fn iframe_lazy_image_loads_once_after_intersection() {
         let child = r#"<body style="margin:0;background:red">

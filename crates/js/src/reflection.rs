@@ -20,6 +20,7 @@ enum Kind {
     FrameUrl,
     FrameDoc,
     OptionValue,
+    OptionText,
     Natural,
     ImageSize,
     NullToEmpty,
@@ -36,7 +37,7 @@ enum Kind {
     Positive(u32),
     Fallback(u32),
     Clamped(u32, u32),
-    Float,
+    Meter,
     PositiveFloat,
     // Canonical keywords and the missing and invalid value defaults.
     Keywords(
@@ -130,20 +131,89 @@ fn receiver(ctx: &mut Ctx, obj: &Value) -> Js<dom::NodeId> {
         .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))
 }
 
-fn root(ctx: &Ctx, key: &str) -> Value {
+pub(crate) fn checked_receiver(ctx: &mut Ctx, obj: &Value, class: &str) -> Js<dom::NodeId> {
+    let id = receiver(ctx, obj)?;
+    if ctx.has_own_value(obj, &Value::str("__node"))?
+        && matches!(&host_state(ctx).doc.borrow().get(id).data, dom::NodeData::Element(e)
+            if class == "Element" || (e.namespace.as_deref().unwrap_or(HTML) == HTML
+                && (class == "HTMLElement" || wrappers::html_interface(&e.tag) == class)))
+    {
+        Ok(id)
+    } else {
+        Err(ctx.make_error("TypeError", "Illegal invocation"))
+    }
+}
+
+pub(super) fn root(ctx: &Ctx, key: &str) -> Value {
     ctx.realm_value_for_host(&ctx.global_this(), key)
         .expect("HTML reflection intrinsic")
 }
 
-fn resolve(ctx: &mut Ctx, input: &str) -> Js<String> {
-    let page = ctx.member_get(&ctx.global_this(), "__pageURL")?;
-    let page = page.to_rust_string_lossy(ctx);
-    let base = primitives::document_base_url(&host_state(ctx).doc.borrow(), &page);
-    Ok(wurl::resolve(input, &base).unwrap_or_else(|| input.to_owned()))
+fn resolve(ctx: &mut Ctx, input: &str) -> Js<Option<wurl::Url>> {
+    let page = crate::environment::location::document_url(ctx);
+    let state = host_state(ctx);
+    let doc = state.doc.borrow();
+    let base = wurl::Url::parse(&primitives::document_base_url(&doc, &page)).ok();
+    let encoding = doc.source_encoding.unwrap_or("UTF-8");
+    Ok(wurl::Url::parse_in_document(input, base.as_ref(), encoding).ok())
 }
 
-fn get(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr) -> Js {
-    let id = receiver(ctx, &obj)?;
+// Compute each exposed value from the current attributes. Clamping must not
+// overwrite the supplied values when the range subsequently widens.
+fn meter(el: &dom::ElementData, attr: &str) -> f64 {
+    let read = |name: &str| el.attrs.get(name).and_then(|s| number(s, true));
+    let min = read("min").unwrap_or(0.);
+    let max = read("max").unwrap_or(1.).max(min);
+    let low = || read("low").unwrap_or(min).clamp(min, max);
+    match attr {
+        "min" => min,
+        "max" => max,
+        "low" => low(),
+        "high" => read("high").unwrap_or(max).clamp(low(), max),
+        "optimum" => read("optimum").unwrap_or(min.midpoint(max)).clamp(min, max),
+        _ => read("value").unwrap_or(0.).clamp(min, max),
+    }
+}
+
+/// Collect the current descendant text before collapsing HTML spaces, so
+/// boundaries between adjacent text nodes do not introduce extra spaces.
+pub(crate) fn option_text(ctx: &mut Ctx, id: dom::NodeId) -> Js {
+    let state = host_state(ctx);
+    let doc = state.doc.borrow();
+    let mut pending = doc.get(id).children.clone();
+    pending.reverse();
+    let mut text = String::new();
+    while let Some(node) = pending.pop() {
+        let child = doc.get(node);
+        match &child.data {
+            dom::NodeData::Text(s) | dom::NodeData::Cdata(s) => text.push_str(s),
+            dom::NodeData::Element(e) => {
+                if matches!(e.tag.as_str(), "img" | "script") {
+                    // The arena stores both HTML and explicit null namespaces
+                    // as None. Creation metadata distinguishes the latter.
+                    let meta = creation::document::metadata(ctx, node)?;
+                    let null_ns = meta.as_obj().is_some()
+                        && matches!(ctx.member_get(&meta, "namespaceURI")?, Null);
+                    let ns = e.namespace.as_deref().unwrap_or(HTML);
+                    if (ns == HTML && !null_ns)
+                        || (ns == "http://www.w3.org/2000/svg" && e.tag == "script")
+                    {
+                        continue;
+                    }
+                }
+                pending.extend(child.children.iter().rev().copied());
+            }
+            _ => {}
+        }
+    }
+    Ok(js_str(
+        ctx,
+        &text.split_ascii_whitespace().collect::<Vec<_>>().join(" "),
+    ))
+}
+
+fn get(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, class: &str) -> Js {
+    let id = checked_receiver(ctx, &obj, class)?;
     let raw = match &host_state(ctx).doc.borrow().get(id).data {
         dom::NodeData::Element(el) => el.attrs.get(attr).cloned(),
         _ => None,
@@ -188,12 +258,9 @@ fn get(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr) -> Js {
                 .unwrap_or_default();
             Num((if width { w } else { h }) as u32 as f64)
         }
-        OptionValue if raw.is_none() => {
-            let text = ctx.member_get(&obj, "textContent")?;
-            let text = text.to_rust_string_lossy(ctx);
-            js_str(ctx, text.trim())
-        }
-        Text | NullToEmpty | FrameDoc | OptionValue => js_str(ctx, s),
+        OptionValue if raw.is_some() => js_str(ctx, s),
+        OptionText | OptionValue => option_text(ctx, id)?,
+        Text | NullToEmpty | FrameDoc => js_str(ctx, s),
         Nonce => {
             let slot = ctx.invoke(root(ctx, "nonce.get"), root(ctx, "nonce.map"), &[obj])?;
             if matches!(slot, Undefined) {
@@ -205,12 +272,12 @@ fn get(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr) -> Js {
         Flag => Bool(raw.is_some()),
         Url | FrameUrl if raw.is_none() => Value::str(""),
         Url | FrameUrl | Action => {
-            let value = resolve(ctx, s)?;
+            let value = resolve(ctx, s)?.map_or_else(|| s.to_owned(), |url| url.href());
             js_str(ctx, &value)
         }
         LinkPart => {
             let parsed = if raw.is_some() {
-                wurl::Url::parse(&resolve(ctx, s)?).ok()
+                resolve(ctx, s)?
             } else {
                 None
             };
@@ -237,7 +304,14 @@ fn get(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr) -> Js {
         Clamped(min, max) => Num(integer()
             .filter(|n| *n >= 0.)
             .map_or(1., |x| x.clamp(min as f64, max as f64))),
-        Float => Num(number(s, true).unwrap_or(0.)),
+        Meter => {
+            let state = host_state(ctx);
+            let doc = state.doc.borrow();
+            let dom::NodeData::Element(el) = &doc.get(id).data else {
+                unreachable!()
+            };
+            Num(meter(el, attr))
+        }
         PositiveFloat => Num(number(s, true).filter(|x| *x > 0.).unwrap_or(1.)),
         Keywords(keys, missing, invalid) => {
             let keyword = match raw.as_deref() {
@@ -254,8 +328,8 @@ fn get(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr) -> Js {
     })
 }
 
-fn set(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, v: &Value) -> Js {
-    let id = receiver(ctx, &obj)?;
+fn set(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, class: &str, v: &Value) -> Js {
+    let id = checked_receiver(ctx, &obj, class)?;
     let string = |ctx: &mut Ctx| {
         ctx.coerce_string(v)
             .map(|s| primitives::decode_lumen_string(&s))
@@ -308,18 +382,30 @@ fn set(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, v: &Value) -> Js
                 return Ok(Undefined);
             }
             let value = string(ctx)?;
-            let href = get(ctx, obj.clone(), Attr("href", "href", Url))?;
+            let href = get(ctx, obj.clone(), Attr("href", "href", Url), class)?;
             let Ok(mut url) = wurl::Url::parse(&href.to_rust_string_lossy(ctx)) else {
                 return Ok(Undefined);
             };
-            url.set(name, &value);
+            if name == "search" {
+                url.set_search(&value, host_state(ctx).doc.borrow().source_encoding);
+            } else {
+                url.set(name, &value);
+            }
             url.href()
+        }
+        OptionText => {
+            let text = Value::str(ctx.coerce_string(v)?);
+            ctx.member_set(&obj, "textContent", text)?;
+            return Ok(Undefined);
         }
         Text | NullToEmpty | Url | Action | FrameDoc | FrameUrl | OptionValue | Keywords(..) => {
             string(ctx)?
         }
-        Float | PositiveFloat => {
+        Meter | PositiveFloat => {
             let n = ctx.coerce_number(v)?;
+            if matches!(kind, Meter) && !n.is_finite() {
+                return Err(ctx.make_error("TypeError", "Expected a finite meter value"));
+            }
             if matches!(kind, PositiveFloat) && (n <= 0. || n.is_nan()) {
                 return Ok(Undefined);
             }
@@ -342,19 +428,24 @@ fn set(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, v: &Value) -> Js
             }
         }
     };
-    if attr == "src"
-        && matches!(&state.doc.borrow().get(id).data,dom::NodeData::Element(el) if el.tag=="video")
+    if (attr == "src"
+        && matches!(&state.doc.borrow().get(id).data,dom::NodeData::Element(el) if matches!(el.tag.as_str(), "audio" | "video")))
+        || (attr == "type"
+            && matches!(&state.doc.borrow().get(id).data,dom::NodeData::Element(el) if el.tag=="input"))
     {
         return ctx.invoke(
             root(ctx, "reflection.set"),
             obj,
-            &[Value::str("src"), Value::from_string(value)],
+            &[Value::str(attr), Value::from_string(value)],
         );
     }
     style_query::set_dom_attribute(&state, id, attr.into(), value);
-    if matches!(kind, FrameUrl | FrameDoc) {
+    if matches!(kind, FrameUrl | FrameDoc)
+        || (attr == "loading"
+            && matches!(&state.doc.borrow().get(id).data,dom::NodeData::Element(e) if e.tag=="iframe"))
+    {
         let global = ctx.global_this();
-        let load = ctx.member_get(&global, "__loadFrameEl")?;
+        let load = host_get(ctx, "__loadFrameEl");
         if load.is_callable() {
             if matches!(kind, FrameUrl) {
                 ctx.member_set(&obj, "__frameLoadedKey", Undefined)?;
@@ -387,58 +478,43 @@ fn index_error(ctx: &mut Ctx) -> Js {
     )?)
 }
 
-fn accessors(ctx: &Ctx, spec: Attr) -> (Value, Value) {
+fn accessors(ctx: &Ctx, spec: Attr, class: &'static str) -> (Value, Value) {
     let name = spec.0;
     let getter = ctx.new_native_fn(
         &format!("get {name}"),
         0,
-        Rc::new(move |ctx, obj, _| get(ctx, obj, spec)),
+        Rc::new(move |ctx, obj, _| get(ctx, obj, spec, class)),
     );
     let setter = ctx.new_native_fn(
         &format!("set {name}"),
         1,
-        Rc::new(move |ctx, obj, args| set(ctx, obj, spec, args.first().unwrap_or(&Undefined))),
+        Rc::new(move |ctx, obj, args| {
+            set(ctx, obj, spec, class, args.first().unwrap_or(&Undefined))
+        }),
     );
     (getter, setter)
 }
 
-pub(super) fn apply_html(ctx: &mut Ctx, obj: &Value, tag: &str) -> Js {
-    let specs = table::attributes(tag);
-    if specs.is_empty() {
-        return Ok(Undefined);
+// Store lazy per-wrapper state off the JS object, including for sealed nodes.
+pub(crate) fn wrapper_state(ctx: &mut Ctx, obj: &Value) -> Js {
+    let map = root(ctx, "browser.wrapperState");
+    let state = ctx.invoke(
+        root(ctx, "nonce.get"),
+        map.clone(),
+        std::slice::from_ref(obj),
+    )?;
+    if !matches!(state, Undefined) {
+        return Ok(state);
     }
-    let cache = root(ctx, "reflection.accessors");
-    for &spec in specs {
-        let name = spec.0;
-        // The form control bindings already own live value/selection accessors.
-        if ctx.has_own_value(obj, &Value::str(name))? {
-            continue;
-        }
-        let key = format!("{tag}.{name}");
-        let pair = ctx.member_get(&cache, &key)?;
-        let (get, set) = if matches!(pair, Undefined) {
-            let (get, set) = accessors(ctx, spec);
-            let pair = ctx.make_array(vec![get.clone(), set.clone()]);
-            ctx.member_set(&cache, &key, pair)?;
-            (get, set)
-        } else {
-            (ctx.member_get(&pair, "0")?, ctx.member_get(&pair, "1")?)
-        };
-        ctx.define_accessor_value(
-            obj,
-            name,
-            Some(get),
-            (!matches!(spec.2, Natural)).then_some(set),
-            true,
-        );
-    }
-    Ok(Undefined)
+    let state = ctx.new_object_with_proto(&Null);
+    ctx.invoke(root(ctx, "nonce.set"), map, &[obj.clone(), state.clone()])?;
+    Ok(state)
 }
 
 pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Js<()> {
-    let cache = ctx.new_object_with_proto(&Null);
-    ctx.set_realm_value_for_host(global, "reflection.accessors", cache);
     let weak = ctx.member_get(global, "WeakMap")?;
+    let state = ctx.construct_value(weak.clone(), &[])?;
+    ctx.set_realm_value_for_host(global, "browser.wrapperState", state);
     let map = ctx.construct_value(weak, &[])?;
     for (key, method) in [("nonce.get", "get"), ("nonce.set", "set")] {
         let f = ctx.member_get(&map, method)?;
@@ -457,12 +533,52 @@ pub(super) fn globals(ctx: &mut Ctx, element: &Value, html: &Value) -> Js<()> {
         let method = ctx.member_get(element, name)?;
         ctx.set_realm_value_for_host(&global, key, method);
     }
+    // One representative per interface. Sibling tags such as td and th
+    // share the same prototype and attribute schema.
+    for tag in [
+        "a", "q", "data", "time", "br", "hr", "pre", "ol", "ul", "li", "dl", "menu", "dir", "form",
+        "fieldset", "legend", "caption", "label", "input", "button", "select", "optgroup",
+        "option", "textarea", "output", "map", "slot", "progress", "meter", "img", "iframe",
+        "embed", "object", "param", "video", "audio", "source", "track", "canvas", "area", "base",
+        "link", "meta", "style", "script", "ins", "details", "dialog", "table", "col", "tbody",
+        "tr", "td", "marquee", "frame", "font",
+    ] {
+        let class = wrappers::html_interface(tag);
+        debug_assert_ne!(class, "HTMLElement");
+        let ctor = ctx.member_get(&global, class)?;
+        let proto = ctx.member_get(&ctor, "prototype")?;
+        for &spec in table::attributes(tag) {
+            let (get, set) = accessors(ctx, spec, class);
+            ctx.define_accessor_value(
+                &proto,
+                spec.0,
+                Some(get),
+                (!matches!(spec.2, Natural)).then_some(set),
+                true,
+            );
+        }
+    }
+    let template = ctx.member_get(&global, "HTMLTemplateElement")?;
+    let template = ctx.member_get(&template, "prototype")?;
+    for spec in [
+        Attr(
+            "shadowRootMode",
+            "shadowrootmode",
+            Keywords(&["open", "closed"], Some(""), Some("")),
+        ),
+        Attr("shadowRootDelegatesFocus", "shadowrootdelegatesfocus", Flag),
+        Attr("shadowRootClonable", "shadowrootclonable", Flag),
+        Attr("shadowRootSerializable", "shadowrootserializable", Flag),
+    ] {
+        let (get, set) = accessors(ctx, spec, "HTMLTemplateElement");
+        ctx.define_accessor_value(&template, spec.0, Some(get), Some(set), true);
+    }
     for &spec in table::GLOBALS {
-        let target = match spec.0 {
-            "nonce" | "autofocus" | "tabIndex" => element,
-            _ => html,
+        let (target, class) = match spec.0 {
+            "nonce" | "autofocus" | "tabIndex" => (element, "Element"),
+            _ => (html, "HTMLElement"),
         };
-        let (get, set) = accessors(ctx, spec);
+        let (get, set) = accessors(ctx, spec, class);
         ctx.define_accessor_value(target, spec.0, Some(get), Some(set), true);
     }
     Ok(())

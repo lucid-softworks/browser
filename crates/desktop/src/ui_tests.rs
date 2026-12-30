@@ -364,11 +364,38 @@ fn collapsed_sidebar_returns_space_to_the_page_and_keeps_new_tab_available() {
 }
 
 #[test]
+fn narrow_windows_collapse_once_and_restore_the_wide_sidebar_preference() {
+    let mut runtime = runtime(2.0);
+    let resize = |runtime: &mut Runtime<Browser>, width| {
+        runtime.set_viewport((width, 480.0), 2.0);
+        settle(runtime);
+    };
+    resize(&mut runtime, 800.0);
+    assert!(runtime.find("tabs").is_some());
+    resize(&mut runtime, 799.0);
+    assert!(runtime.find("tabs").is_none());
+    assert_eq!(runtime.state.viewport.0, 799 - 16);
+    click(&mut runtime, "new-tab");
+    click(&mut runtime, "sidebar-toggle");
+    resize(&mut runtime, 680.0);
+    assert!(runtime.find("tabs").is_some());
+    click(&mut runtime, "sidebar-toggle");
+    resize(&mut runtime, 800.0);
+    assert!(runtime.find("tabs").is_some());
+    click(&mut runtime, "sidebar-toggle");
+    resize(&mut runtime, 640.0);
+    resize(&mut runtime, 1000.0);
+    assert!(runtime.find("tabs").is_none());
+}
+
+#[test]
 fn overflowing_sidebar_reveals_the_active_tab_at_minimum_window_size() {
     let mut runtime = app()
         .init(|| Browser::new("about:blank".into(), true))
         .headless_runtime((640.0, 400.0), Env::new(true, 1.0));
     settle(&mut runtime);
+    assert!(runtime.find("tabs").is_none());
+    click(&mut runtime, "sidebar-toggle");
     for _ in 0..9 {
         click(&mut runtime, "new-tab");
     }
@@ -425,18 +452,23 @@ fn start_controls_fit_the_minimum_desktop_window() {
             .init(|| Browser::new(String::new(), true))
             .headless_runtime((640.0, 400.0), Env::new(dark, 1.0));
         settle(&mut runtime);
-        for key in [
-            "start-search",
-            "shortcut-Google",
-            "shortcut-Wikipedia",
-            "shortcut-GitHub",
-            "shortcut-YouTube",
-        ] {
-            let (x, y) = runtime.find(key).unwrap();
-            assert!(
-                (224.0..632.0).contains(&x) && (52.0..376.0).contains(&y),
-                "{key} at {x}, {y}"
-            );
+        for left in [8.0, 224.0] {
+            if left == 224.0 {
+                click(&mut runtime, "sidebar-toggle");
+            }
+            for key in [
+                "start-search",
+                "shortcut-Google",
+                "shortcut-Wikipedia",
+                "shortcut-GitHub",
+                "shortcut-YouTube",
+            ] {
+                let (x, y) = runtime.find(key).unwrap();
+                assert!(
+                    (left..632.0).contains(&x) && (52.0..376.0).contains(&y),
+                    "{key} at {x}, {y}"
+                );
+            }
         }
     }
 }
@@ -478,4 +510,24 @@ fn network_panel_filters_selects_and_isolates_tabs_and_reloads() {
     assert!(runtime.find("request-0").is_none());
     click(&mut runtime, "tools-console");
     assert!(runtime.find("console-input").is_some());
+}
+
+#[test]
+fn script_dialog_routes_actions_to_the_affected_tab() {
+    let mut runtime = runtime(1.0);
+    for (key, decision) in [
+        ("script-wait", engine::ScriptDecision::Wait),
+        ("script-stop", engine::ScriptDecision::Stop),
+    ] {
+        let (reply, rx) = std::sync::mpsc::channel();
+        runtime.state.tabs[0].script_prompt = Some(reply);
+        runtime.state.add_tab("about:blank".into());
+        settle(&mut runtime);
+        assert!(runtime.find("script-dialog").is_none());
+        runtime.state.activate(0);
+        settle(&mut runtime);
+        click(&mut runtime, key);
+        assert_eq!(rx.try_recv(), Ok(decision));
+        assert!(runtime.find("script-dialog").is_none());
+    }
 }

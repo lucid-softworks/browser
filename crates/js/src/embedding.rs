@@ -1,6 +1,39 @@
 //! The small Lumen embedding boundary used by native browser callbacks.
 use crate::*;
 
+// Native handles are opaque to script. Keep arena indices scoped to the
+// owning realm even if a caller borrows a getter from a different window.
+#[derive(Clone, Copy)]
+pub(crate) struct HandleRealm(u64);
+
+impl HandleRealm {
+    pub(crate) fn current(ctx: &Ctx) -> Self {
+        *ctx.realm_resource_for_host::<Self>(&ctx.global_this())
+            .expect("installed realm")
+    }
+
+    pub(crate) fn target(self, proto: &Value, kind: u8, index: u32) -> Value {
+        lumen::embed::HostHandle::new(proto, kind, self.0 | u64::from(index)).into_value()
+    }
+
+    pub(crate) fn index(self, ctx: &Ctx, target: &Value, kind: u8) -> Option<u32> {
+        let id = ctx.host_handle_id(target, kind)?;
+        (id >> 32 == self.0 >> 32).then_some(id as u32)
+    }
+}
+
+pub(crate) const NODE_LIST_HANDLE: u8 = 0x80;
+pub(crate) const COMPUTED_HANDLE: u8 = 0x81;
+pub(crate) const SNAPSHOT_HANDLE: u8 = 0x82;
+
+pub(crate) fn native_target(ctx: &Ctx, proto: &Value, kind: u8, index: u32) -> Value {
+    HandleRealm::current(ctx).target(proto, kind, index)
+}
+
+pub(crate) fn native_index(ctx: &Ctx, target: &Value, kind: u8) -> Option<u32> {
+    HandleRealm::current(ctx).index(ctx, target, kind)
+}
+
 pub(crate) fn register_host_state(ctx: &mut Ctx, global: &Value, state: Rc<HostState>) {
     // The host's evalScript performs GlobalDeclarationInstantiation, unlike indirect eval,
     // which would lose top-level lexical declarations between successive script elements.
@@ -35,6 +68,10 @@ pub(crate) fn register_host_state(ctx: &mut Ctx, global: &Value, state: Rc<HostS
         .member_get(global, "Boolean")
         .ok()
         .expect("Boolean intrinsic");
+    static NEXT_REALM: AtomicU64 = AtomicU64::new(1);
+    let realm = NEXT_REALM.fetch_add(1, Ordering::Relaxed);
+    assert!(u32::try_from(realm).is_ok());
+    ctx.set_realm_resource_for_host(global, Rc::new(HandleRealm(realm << 32)));
     ctx.set_realm_resource_for_host(global, state);
     for (key, value) in [("browser.eval", eval), ("browser.boolean", boolean)] {
         ctx.set_realm_value_for_host(global, key, value);
@@ -51,6 +88,49 @@ pub(crate) fn host_state_opt(ctx: &mut Ctx) -> Option<Rc<HostState>> {
 pub(crate) fn host_state(ctx: &mut Ctx) -> Rc<HostState> {
     host_state_opt(ctx).expect("browser host state installed for realm")
 }
+
+const HOST_TABLE: &str = "browser.hostTable";
+
+fn host_table(ctx: &mut Ctx, global: &Value) -> Value {
+    match ctx.realm_value_for_host(global, HOST_TABLE) {
+        Some(table) => table,
+        None => {
+            let table = ctx.new_object_with_proto(&Value::Null);
+            ctx.set_realm_value_for_host(global, HOST_TABLE, table.clone());
+            table
+        }
+    }
+}
+
+/// Read a host-only realm value: internal primitives and state that page scripts must not reach.
+pub(crate) fn host_value(ctx: &mut Ctx, key: &str) -> Option<Value> {
+    let global = ctx.global_this();
+    let table = ctx.realm_value_for_host(&global, HOST_TABLE)?;
+    ctx.member_get(&table, key).ok()
+}
+
+/// Read a host-only realm value, yielding `undefined` when absent.
+pub(crate) fn host_get(ctx: &mut Ctx, key: &str) -> Value {
+    host_value(ctx, key).unwrap_or(Value::Undefined)
+}
+
+/// Store a host-only realm value. Unlike `member_set`, page scripts cannot read or overwrite it.
+pub(crate) fn set_host_value(ctx: &mut Ctx, key: &str, value: Value) -> Result<(), Value> {
+    let global = ctx.global_this();
+    let table = host_table(ctx, &global);
+    ctx.member_set(&table, key, value)
+}
+
+/// Unit-test harness only: expose the host table under a non-`__` name so tests can invoke and
+/// stub internal primitives without putting them on the page global. Never compiled into the
+/// library or shipped binaries.
+#[cfg(test)]
+pub(crate) fn expose_host_table_for_tests(ctx: &mut Ctx) {
+    let global = ctx.global_this();
+    let table = host_table(ctx, &global);
+    let _ = ctx.member_set(&global, "hostTestBridge", table);
+}
+
 /// Execute a script using private host intrinsics captured before author scripts run.
 pub(crate) fn eval_value(ctx: &mut Ctx, source: &str) -> Result<Value, Value> {
     let global = ctx.global_this();

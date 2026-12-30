@@ -3,11 +3,24 @@
 use super::*;
 use wurl::Url;
 
+struct Entry {
+    href: String,
+    scroll: Option<(f32, f32)>,
+}
+
+impl Entry {
+    fn remember_scroll(&mut self, ctx: &mut Ctx) {
+        let state = host_state(ctx);
+        self.scroll = (!crate::manual_scroll_restoration())
+            .then(|| (state.viewport_scroll_x.get(), state.viewport_scroll_y.get()));
+    }
+}
+
 #[derive(Default)]
 struct Location {
     current: RefCell<Option<Url>>,
     initial: RefCell<String>,
-    entries: RefCell<Vec<String>>,
+    entries: RefCell<Vec<Entry>>,
     index: std::cell::Cell<usize>,
     offset: std::cell::Cell<usize>,
     detached: Option<lumen::embed::WeakObject>,
@@ -16,11 +29,76 @@ fn main_location(ctx: &Ctx) -> Rc<Location> {
     ctx.realm_resource_for_host(&ctx.global_this())
         .expect("window location")
 }
+pub(super) fn file_document(ctx: &Ctx) -> bool {
+    main_location(ctx).initial.borrow().starts_with("file:")
+}
+/// Same-document history can change the fallback URL without fetching a page.
+pub(crate) fn document_url(ctx: &Ctx) -> String {
+    main_location(ctx).href()
+}
+
+pub(crate) fn origin(ctx: &Ctx) -> String {
+    main_location(ctx)
+        .current
+        .borrow()
+        .as_ref()
+        .map_or_else(|| "null".into(), Url::origin)
+}
+
 fn emit(ctx: &mut Ctx, class: &str, kind: &str, dict: Value) -> Js {
     let ctor = global(ctx, class)?;
     let event = ctx.construct_value(ctor, &[Value::str(kind), dict])?;
     call(ctx, "dispatchEvent", &[event])
 }
+pub(crate) fn update_target(ctx: &mut Ctx, href: &str) {
+    let state = host_state(ctx);
+    let mut doc = state.doc.borrow_mut();
+    let target = href
+        .split_once('#')
+        .filter(|(_, f)| !f.is_empty())
+        .and_then(|(_, fragment)| {
+            doc.find_fragment(fragment).or_else(|| {
+                fragment
+                    .contains('%')
+                    .then(|| doc.find_fragment(&primitives::percent_decode_str(fragment)))
+                    .flatten()
+            })
+        });
+    if doc.fragment_target() != target {
+        doc.set_fragment_target(target);
+        drop(doc);
+        state.bump_dom_version();
+    }
+}
+
+// Fragment navigation runs after synchronous handlers may have changed
+// which panel is visible. Use document coordinates from the updated tree.
+fn scroll_fragment(ctx: &mut Ctx, href: &str) -> bool {
+    update_target(ctx, href);
+    let Some((_, fragment)) = href.split_once('#') else {
+        return true;
+    };
+    if fragment.is_empty() {
+        set_pending_scroll(0.);
+        return true;
+    }
+    let state = host_state(ctx);
+    let id = state.doc.borrow().fragment_target();
+    if let Some(id) = id {
+        crate::forced_layout::ensure_layout_fresh(&state);
+        let Some(&(_, y, _, _)) = state.layout_rects.borrow().get(&id.0) else {
+            return false;
+        };
+        let margin = crate::style_query::with_computed_style(&state, id, |s| {
+            s.map_or(0., style::ComputedStyle::scroll_margin_top)
+        });
+        set_pending_scroll((y - margin).max(0.));
+    } else if fragment.eq_ignore_ascii_case("top") {
+        set_pending_scroll(0.);
+    }
+    true
+}
+
 fn notify(ctx: &mut Ctx, old: &str, new: &str) -> Js<()> {
     let history = global(ctx, "history")?;
     let state = ctx.member_get(&history, "state")?;
@@ -29,6 +107,9 @@ fn notify(ctx: &mut Ctx, old: &str, new: &str) -> Js<()> {
     if !fragment_change(old, new) {
         return Ok(());
     }
+    // A delegated click can set the hash before a later listener reveals
+    // the target. Retry a boxless target once after the hashchange handlers.
+    let deferred = (!scroll_fragment(ctx, new)).then(|| new.to_owned());
     let dict = object(
         ctx,
         &[("oldURL", Value::str(old)), ("newURL", Value::str(new))],
@@ -36,7 +117,15 @@ fn notify(ctx: &mut Ctx, old: &str, new: &str) -> Js<()> {
     let f = ctx.new_native_fn(
         "",
         0,
-        Rc::new(|ctx, dict, _| emit(ctx, "HashChangeEvent", "hashchange", dict)),
+        Rc::new(move |ctx, dict, _| {
+            let result = emit(ctx, "HashChangeEvent", "hashchange", dict)?;
+            if let Some(href) = &deferred {
+                if document_url(ctx) == *href && crate::host_context::pending_scroll().is_none() {
+                    scroll_fragment(ctx, href);
+                }
+            }
+            Ok(result)
+        }),
     );
     let cb = bind(ctx, f, &[dict])?;
     call(ctx, "setTimeout", &[cb, Num(0.)])?;
@@ -61,20 +150,39 @@ pub(crate) fn traverse_history_entry(ctx: &mut Ctx, target: &str, delta: isize) 
     };
     let href = url.href();
     let next = location.index.get().checked_add_signed(delta);
-    if let Some(i) = next.filter(|&i| delta != 0 && location.entries.borrow().get(i) == Some(&href))
-    {
+    let mut restore = None;
+    if let Some(i) = next.filter(|&i| {
+        delta != 0
+            && location
+                .entries
+                .borrow()
+                .get(i)
+                .is_some_and(|entry| entry.href == href)
+    }) {
         let states = collections::root(ctx, "history.states");
         let state = ctx.member_get(&states, &i.to_string())?;
         let history = collections::root(ctx, "window.history");
         ctx.member_set(&history, "state", state)?;
+        let mut entries = location.entries.borrow_mut();
+        entries[location.index.get()].remember_scroll(ctx);
+        restore = entries[i].scroll;
         location.index.set(i);
     } else if !fragment_change(&old, &href) {
         return Ok(Bool(false));
+    } else if delta != 0 && !href.contains('#') {
+        // Returning from another document can recreate the realm at a
+        // fragment. With no local entry or target, start at the origin.
+        restore = Some((0., 0.));
     }
     location.current.replace(Some(url));
     let doc = global(ctx, "document")?;
     update_doc(ctx, &doc, &href)?;
     notify(ctx, &old, &href)?;
+    // A saved reading position takes precedence over the fragment target.
+    if let Some((x, y)) = restore.filter(|_| !crate::manual_scroll_restoration()) {
+        crate::set_pending_scroll_x(x);
+        set_pending_scroll(y);
+    }
     Ok(Bool(true))
 }
 fn update_doc(ctx: &mut Ctx, doc: &Value, href: &str) -> Js<()> {
@@ -89,10 +197,14 @@ impl Location {
         let len = {
             let mut entries = self.entries.borrow_mut();
             if replace {
-                entries[i] = href.to_owned();
+                entries[i].href = href.to_owned();
             } else {
                 entries.truncate(i);
-                entries.push(href.to_owned());
+                entries[self.index.get()].remember_scroll(ctx);
+                entries.push(Entry {
+                    href: href.to_owned(),
+                    scroll: None,
+                });
             }
             entries.len()
         };
@@ -157,6 +269,20 @@ impl Location {
             "toString" => return Ok(self.get(ctx, "href")),
             "reload" if self.detached.is_some() => return Ok(Undefined),
             "reload" => self.current.borrow().clone(),
+            "protocol" => {
+                let value = primitives::decode_lumen_string(&ctx.coerce_string(a)?);
+                let current = self.current.borrow();
+                let Some(old) = current.as_ref() else {
+                    return Ok(Undefined);
+                };
+                let next = old
+                    .with_protocol(&value)
+                    .ok_or_else(|| exception(ctx, "SyntaxError", "Invalid URL scheme"))?;
+                if !matches!(next.scheme(), "http" | "https") || old.scheme() == next.scheme() {
+                    return Ok(Undefined);
+                }
+                Some(next)
+            }
             "hash" | "search" => {
                 let value = primitives::decode_lumen_string(&ctx.coerce_string(a)?);
                 let mut u = self.current.borrow().clone();
@@ -189,7 +315,7 @@ impl Location {
         ] {
             let loc = self.clone();
             let get = ctx.new_native_fn(name, 0, Rc::new(move |ctx, _, _| Ok(loc.get(ctx, name))));
-            let set = (matches!(name, "href" | "hash")
+            let set = (matches!(name, "href" | "hash" | "protocol")
                 || name == "search" && self.detached.is_none())
             .then(|| {
                 let loc = self.clone();
@@ -223,6 +349,20 @@ fn open(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
                 &format!("Unable to open a window with invalid URL '{s}'."),
             ));
         };
+        // A link handler can cancel the default action and explicitly open
+        // the same destination without an opener. Consume the click's single
+        // matching tab request instead of creating an invisible proxy realm.
+        if let (Some(target), Some(features)) = (args.get(1), args.get(2)) {
+            if ctx.coerce_string(target)?.eq_ignore_ascii_case("_blank")
+                && ctx
+                    .coerce_string(features)?
+                    .split(',')
+                    .any(|feature| feature.trim().eq_ignore_ascii_case("noopener"))
+                && crate::activate_blank_link(&u.href())
+            {
+                return Ok(Null);
+            }
+        }
         let win = call(ctx, "__makeOpenedWindow", &[Value::str(u.href())])?;
         if win.boolean_value(ctx) {
             return Ok(win);
@@ -288,7 +428,7 @@ fn history(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
     Ok(Undefined)
 }
 fn base_uri(ctx: &mut Ctx, doc: Value, _: &[Value]) -> Js {
-    let base = main_location(ctx).initial.borrow().clone();
+    let base = document_url(ctx);
     if let Ok(el) = invoke(ctx, &doc, "querySelector", &[Value::str("base[href]")]) {
         if el.boolean_value(ctx) {
             if let Ok(value) = invoke(ctx, &el, "getAttribute", &[Value::str("href")]) {
@@ -309,7 +449,10 @@ pub(crate) fn bind_page(ctx: &mut Ctx) -> Js<()> {
     let href = loc.href();
     let doc = global(ctx, "document")?;
     update_doc(ctx, &doc, &href)?;
-    loc.entries.replace(vec![href.clone()]);
+    loc.entries.replace(vec![Entry {
+        href: href.clone(),
+        scroll: None,
+    }]);
     loc.index.set(0);
     let (offset, length) = initial_history_position();
     loc.offset.set(offset);
@@ -360,7 +503,34 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     let proto = prototype(ctx, "History")?;
     let h = ctx.new_object_with_proto(&proto);
     ctx.member_set(&h, "length", Num(1.))?;
-    ctx.member_set(&h, "scrollRestoration", Value::str("auto"))?;
+    let get = ctx.new_native_fn(
+        "scrollRestoration",
+        0,
+        Rc::new(|ctx, _, _| {
+            let _host = enter_host(ctx);
+            Ok(Value::str(if crate::manual_scroll_restoration() {
+                "manual"
+            } else {
+                "auto"
+            }))
+        }),
+    );
+    let set = ctx.new_native_fn(
+        "scrollRestoration",
+        1,
+        Rc::new(|ctx, _, args| {
+            let _host = enter_host(ctx);
+            if let Value::Str(mode) = arg(args, 0) {
+                match mode.as_str() {
+                    "auto" => crate::set_manual_scroll_restoration(false),
+                    "manual" => crate::set_manual_scroll_restoration(true),
+                    _ => {}
+                }
+            }
+            Ok(Undefined)
+        }),
+    );
+    ctx.define_accessor_value(&h, "scrollRestoration", Some(get), Some(set), true);
     ctx.member_set(&h, "state", Null)?;
     ctx.set_realm_value_for_host(g, "window.history", h.clone());
     methods(

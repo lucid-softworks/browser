@@ -8,6 +8,13 @@ mod cors;
 mod fetch;
 mod xhr;
 type Headers = BTreeMap<String, String>;
+// Fetch normalizes only these six methods. Extension methods are case-sensitive.
+pub(super) fn normalize_method(method: &str) -> String {
+    match method.to_ascii_uppercase().as_str() {
+        m @ ("DELETE" | "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT") => m.to_owned(),
+        _ => method.to_owned(),
+    }
+}
 struct Request {
     method: String,
     url: String,
@@ -18,6 +25,7 @@ struct Request {
     origin: String,
     cross: bool,
     hops: u8,
+    preflight: cors::Preflight,
 }
 struct Envelope {
     status: i32,
@@ -26,6 +34,7 @@ struct Envelope {
     headers: Headers,
     text: String,
     binary: Option<String>,
+    bytes: Option<Vec<u8>>,
 }
 fn failed(ctx: &mut Ctx) -> Value {
     ctx.make_error("TypeError", "Failed to fetch")
@@ -34,6 +43,54 @@ fn json_headers(headers: &Headers) -> Value {
     Value::str(serde_json::to_string(headers).unwrap())
 }
 impl Envelope {
+    fn pending(ctx: &mut Ctx, key: &str, job: &Value, fallback: &Value) -> Js<Self> {
+        let native = crate::host_state(ctx)
+            .fetch_responses
+            .borrow_mut()
+            .remove(key);
+        let Some(crate::FetchResponse::Http {
+            status,
+            status_text,
+            url,
+            headers,
+            content_type,
+            body,
+        }) = native
+        else {
+            return Self::parse(ctx, fallback);
+        };
+        let mut headers: Headers = headers
+            .into_iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v))
+            .collect();
+        if !content_type.is_empty() {
+            headers.entry("content-type".into()).or_insert(content_type);
+        }
+        let mut env = Self {
+            status: status.into(),
+            status_text,
+            url,
+            headers,
+            bytes: None,
+            text: String::new(),
+            binary: None,
+        };
+        if flag(ctx, job, "xhr")? {
+            // XHR also exposes responseText. Preserve the original bytes when
+            // replacement characters would make the text conversion lossy.
+            match String::from_utf8(body) {
+                Ok(text) => env.text = text,
+                Err(err) => {
+                    env.text = String::from_utf8_lossy(err.as_bytes()).into_owned();
+                    env.binary = Some(primitives::base64_encode(err.as_bytes()));
+                }
+            }
+        } else {
+            env.bytes = Some(body);
+        }
+        Ok(env)
+    }
+
     fn parse(ctx: &mut Ctx, value: &Value) -> Js<Self> {
         let Value::Str(raw) = value else {
             return Err(failed(ctx));
@@ -59,6 +116,7 @@ impl Envelope {
             url: text("url"),
             headers,
             text: text("body"),
+            bytes: None,
             binary: json["bodyBase64"].as_str().map(str::to_owned),
         })
     }
@@ -71,7 +129,9 @@ impl Envelope {
     }
     fn response(self, ctx: &mut Ctx, req: &Request) -> Js {
         let h = self.headers(ctx)?;
-        let body = if let Some(raw) = self.binary {
+        let body = if let Some(bytes) = self.bytes {
+            blob::view(ctx, &bytes)?
+        } else if let Some(raw) = self.binary {
             let data = primitives::base64_decode(&raw).ok_or_else(|| failed(ctx))?;
             blob::view(ctx, &data)?
         } else {
@@ -93,7 +153,11 @@ impl Envelope {
                 ("redirected", Bool(req.hops != 0)),
             ],
         )?;
-        ctx.construct_value(root(ctx, "response.ctor"), &[body, opts])
+        // The network owns this fresh view. Only caller-supplied BodyInit values
+        // need the defensive copy performed by the public Response constructor.
+        let response = ctx.construct_value(root(ctx, "response.ctor"), &[Null, opts])?;
+        ctx.member_set(&response, "__body", body)?;
+        Ok(response)
     }
 }
 fn complete(ctx: &mut Ctx, job: &Value, req: &Request, result: Js<Envelope>) -> Js {
@@ -110,7 +174,7 @@ fn complete(ctx: &mut Ctx, job: &Value, req: &Request, result: Js<Envelope>) -> 
         Err(e) => invoke(ctx, job, "reject", &[e]),
     }
 }
-fn step(ctx: &mut Ctx, job: Value, req: Request, body: Value) -> Js {
+fn step(ctx: &mut Ctx, job: Value, mut req: Request, body: Value) -> Js {
     if flag(ctx, &job, "settled")? {
         return Ok(Undefined);
     }
@@ -118,6 +182,7 @@ fn step(ctx: &mut Ctx, job: Value, req: Request, body: Value) -> Js {
         Ok(id) => id.to_rust_string_lossy(ctx),
         Err(e) => return complete(ctx, &job, &req, Err(e)),
     };
+    let key = id.clone();
     let state = RefCell::new(Some(req));
     let f = ctx.new_native_fn(
         "",
@@ -129,7 +194,8 @@ fn step(ctx: &mut Ctx, job: Value, req: Request, body: Value) -> Js {
             if flag(ctx, &job, "settled")? {
                 return Ok(Undefined);
             }
-            match Envelope::parse(ctx, arg(args, 1)).and_then(|env| req.process(ctx, env)) {
+            let response = Envelope::pending(ctx, &key, &job, arg(args, 1));
+            match response.and_then(|env| req.process(ctx, env)) {
                 Ok(None) => step(ctx, job, req, arg(args, 0).clone()),
                 Ok(Some(env)) => complete(ctx, &job, &req, Ok(env)),
                 Err(e) => complete(ctx, &job, &req, Err(e)),
@@ -142,6 +208,9 @@ fn step(ctx: &mut Ctx, job: Value, req: Request, body: Value) -> Js {
 }
 pub(super) fn pending(ctx: &mut Ctx, id: &str, callback: Value) -> Js<()> {
     ctx.member_set(&root(ctx, "network.pending"), id, callback)
+}
+pub(crate) fn deliver_native(ctx: &mut Ctx, key: &str) -> Js {
+    deliver(ctx, Undefined, "__resolveFetch", &[Value::str(key)])
 }
 fn deliver(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
     let key = arg(args, 0).to_rust_string_lossy(ctx);

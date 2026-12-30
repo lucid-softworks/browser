@@ -12,11 +12,8 @@ struct FloatRect {
 /// earlier ones (wrapping down when a row is full) and in-flow content can be narrowed to the gap
 /// the floats leave. Coordinates are absolute (the same space layout boxes use).
 ///
-/// This is a deliberately self-contained model: each block container that lays out its children
-/// owns its own context, so floats stay within their parent rather than escaping to an ancestor
-/// formatting context. That covers the dominant authoring pattern — self-contained float grids and
-/// "float beside text" inside a clearfix/`inline-block`/`overflow` wrapper — without the
-/// complexity of cross-container float propagation.
+/// Blocks can borrow an outer band and return local placements when their
+/// floats participate in the enclosing formatting context.
 #[derive(Default)]
 pub(crate) struct FloatCtx {
     /// Left content edge of the formatting context (floats can't go left of this).
@@ -25,6 +22,10 @@ pub(crate) struct FloatCtx {
     right_edge: f32,
     lefts: Vec<FloatRect>,
     rights: Vec<FloatRect>,
+    /// Prefix borrowed from ancestor blocks for line wrapping and clearance.
+    /// Only locally placed floats contribute to this block's auto height.
+    inherited_left: usize,
+    inherited_right: usize,
 }
 
 impl FloatCtx {
@@ -34,7 +35,25 @@ impl FloatCtx {
             right_edge,
             lefts: Vec::new(),
             rights: Vec::new(),
+            inherited_left: 0,
+            inherited_right: 0,
         }
+    }
+
+    pub(crate) fn inherit_floats(&mut self, outer: &Self) {
+        self.lefts.extend_from_slice(&outer.lefts);
+        self.rights.extend_from_slice(&outer.rights);
+        self.inherited_left = self.lefts.len();
+        self.inherited_right = self.rights.len();
+    }
+
+    pub(crate) fn export_local_to(&self, parent: &mut Self) {
+        parent
+            .lefts
+            .extend_from_slice(&self.lefts[self.inherited_left..]);
+        parent
+            .rights
+            .extend_from_slice(&self.rights[self.inherited_right..]);
     }
 
     /// True if no floats have been placed (the common case — lets callers skip all float work).
@@ -107,7 +126,9 @@ impl FloatCtx {
         let (x, y) = loop {
             let (l, r) = self.band(y, height);
             let avail = r - l;
-            if avail >= width || avail >= (self.right_edge - self.left_edge) {
+            // Compare the same rounded edge that intrinsic sizing used when summing widths.
+            // Subtracting the occupied span can lose enough precision to wrap an exact fit.
+            if l + width <= r || avail >= (self.right_edge - self.left_edge) {
                 // Fits in this band (or the band is already the full width — nothing more to gain
                 // by dropping further, so place it and let it overflow).
                 let x = match side {
@@ -144,9 +165,9 @@ impl FloatCtx {
     /// The lowest bottom edge of any placed float (or `fallback` when empty) — used so a container
     /// grows tall enough to contain its floats.
     pub(crate) fn max_bottom(&self, fallback: f32) -> f32 {
-        self.lefts
+        self.lefts[self.inherited_left..]
             .iter()
-            .chain(self.rights.iter())
+            .chain(self.rights[self.inherited_right..].iter())
             .map(|f| f.bottom)
             .fold(fallback, f32::max)
     }

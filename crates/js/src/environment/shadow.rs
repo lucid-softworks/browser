@@ -3,21 +3,126 @@
 use super::*;
 mod adopted;
 
+// Use the factory metadata for createElementNS. The arena represents both
+// an ordinary HTML element and an explicitly null namespace as None.
+fn eligible(ctx: &mut Ctx, host: &Value) -> Js<bool> {
+    let raw = ctx.member_get(host, "__node")?;
+    let id = wrappers::node_id(ctx, &raw)
+        .ok_or_else(|| ctx.make_error("TypeError", "Expected an element"))?;
+    let meta = creation::document::metadata(ctx, id)?;
+    if meta.as_obj().is_some() {
+        return Ok(
+            matches!(ctx.member_get(&meta, "namespaceURI")?, Value::Str(ns) if &*ns=="http://www.w3.org/1999/xhtml")
+                && eligible_name(&field(ctx, &meta, "localName")?),
+        );
+    }
+    let state = host_state(ctx);
+    let doc = state.doc.borrow();
+    let dom::NodeData::Element(el) = &doc.get(id).data else {
+        return Err(ctx.make_error("TypeError", "Expected an element"));
+    };
+    Ok(matches!(
+        el.namespace.as_deref(),
+        None | Some("http://www.w3.org/1999/xhtml")
+    ) && eligible_name(&el.tag))
+}
+
+fn eligible_name(name: &str) -> bool {
+    matches!(
+        name,
+        "article"
+            | "aside"
+            | "blockquote"
+            | "body"
+            | "div"
+            | "footer"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "main"
+            | "nav"
+            | "p"
+            | "section"
+            | "span"
+    ) || (name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.contains('-')
+        && name.chars().all(|c| {
+            c.is_ascii_lowercase()
+                || c.is_ascii_digit()
+                || matches!(c, '.' | '_' | '-')
+                || !c.is_ascii()
+        })
+        && !matches!(
+            name,
+            "annotation-xml"
+                | "color-profile"
+                | "font-face"
+                | "font-face-src"
+                | "font-face-uri"
+                | "font-face-format"
+                | "font-face-name"
+                | "missing-glyph"
+        ))
+}
+
 fn attach(ctx: &mut Ctx, host: Value, args: &[Value]) -> Js {
+    if !eligible(ctx, &host)? {
+        return Err(exception(
+            ctx,
+            "NotSupportedError",
+            "This element cannot host a shadow root",
+        ));
+    }
+    let init = dictionary(ctx, arg(args, 0))?;
+    let mode = field(ctx, &init, "mode")?;
+    if !matches!(mode.as_ref(), "open" | "closed") {
+        return Err(ctx.make_error("TypeError", "Invalid shadow root mode"));
+    }
     let existing = ctx.member_get(&host, "__shadow")?;
     if existing.as_obj().is_some() {
+        if !flag(ctx, &existing, "__declarative")? || field(ctx, &existing, "mode")? != mode {
+            return Err(exception(
+                ctx,
+                "NotSupportedError",
+                "This host already has a shadow root",
+            ));
+        }
+        // Hydration reuses a matching declarative root exactly once.
+        ctx.member_set(&existing, "innerHTML", Value::str(""))?;
+        ctx.member_set(&existing, "__declarative", Bool(false))?;
         return Ok(existing);
     }
+    let options = Options {
+        delegates: flag(ctx, &init, "delegatesFocus")?,
+        clonable: flag(ctx, &init, "clonable")?,
+        serializable: flag(ctx, &init, "serializable")?,
+        manual: matches!(ctx.member_get(&init,"slotAssignment")?,Value::Str(s) if s.as_ref()=="manual"),
+    };
+    create_root(ctx, host, &mode, options, false)
+}
+
+struct Options {
+    delegates: bool,
+    clonable: bool,
+    serializable: bool,
+    manual: bool,
+}
+
+fn create_root(ctx: &mut Ctx, host: Value, mode: &str, options: Options, declarative: bool) -> Js {
     let doc = global(ctx, "document")?;
     let root = invoke(ctx, &doc, "createElement", &[Value::str("div")])?;
-    let frag = prototype(ctx, "DocumentFragment")?;
-    let lookup = ctx.member_get(&frag, "getElementById")?;
-    hidden(ctx, &root, "getElementById", lookup)?;
-    let g = ctx.global_this();
+    let proto = prototype(ctx, "ShadowRoot")?;
+    collections::reflect(ctx, "setPrototypeOf", &[root.clone(), proto])?;
+    wrappers::getter(ctx, &root, "nodeType", Num(11.));
+    wrappers::getter(ctx, &root, "nodeName", Value::str("#document-fragment"));
     let mut ids = global(ctx, "__shadowRootIds")?;
     if ids.as_obj().is_none() {
         ids = ctx.new_object_with_proto(&Null);
-        hidden(ctx, &g, "__shadowRootIds", ids.clone())?;
+        set_host_value(ctx, "__shadowRootIds", ids.clone())?;
     }
     let raw = ctx.member_get(&root, "__node")?;
     let id = wrappers::node_id(ctx, &raw).ok_or(Undefined)?;
@@ -25,20 +130,23 @@ fn attach(ctx: &mut Ctx, host: Value, args: &[Value]) -> Js {
     let parent = ctx.member_get(&host, "__node")?;
     call(ctx, "__appendChild", &[parent, raw])?;
     hidden(ctx, &root, "host", host.clone())?;
-    let init = dictionary(ctx, arg(args, 0))?;
-    let mode = ctx.member_get(&init, "mode")?;
-    let has_mode = mode.boolean_value(ctx);
-    hidden(
+    host_state(ctx).doc.borrow_mut().get_mut(id).is_shadow_root = true;
+    wrappers::getter(ctx, &root, "mode", Value::str(mode));
+    wrappers::getter(ctx, &root, "delegatesFocus", Bool(options.delegates));
+    wrappers::getter(ctx, &root, "clonable", Bool(options.clonable));
+    wrappers::getter(ctx, &root, "serializable", Bool(options.serializable));
+    wrappers::getter(
         ctx,
         &root,
-        "mode",
-        if has_mode { mode } else { Value::str("open") },
-    )?;
+        "slotAssignment",
+        Value::str(if options.manual { "manual" } else { "named" }),
+    );
+    hidden(ctx, &root, "__declarative", Bool(declarative))?;
     let seq = global(ctx, "__shadowHostSeq")?
         .as_num_opt()
         .unwrap_or_default()
         + 1.;
-    hidden(ctx, &g, "__shadowHostSeq", Num(seq))?;
+    set_host_value(ctx, "__shadowHostSeq", Num(seq))?;
     invoke(
         ctx,
         &host,
@@ -60,6 +168,76 @@ fn attach(ctx: &mut Ctx, host: Value, args: &[Value]) -> Js {
     hidden(ctx, &host, "__shadow", root.clone())?;
     Ok(root)
 }
+/// Consume declarations only for document parsing and setHTMLUnsafe. Walk
+/// in tree order, skipping inert templates and already attached shadow trees.
+pub(crate) fn declarations(ctx: &mut Ctx, root: dom::NodeId) -> Js<()> {
+    let state = host_state(ctx);
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let (parent, mode, options) = {
+            let doc = state.doc.borrow();
+            let node = doc.get(id);
+            if id != root && node.is_shadow_root {
+                continue;
+            }
+            let template = match &node.data {
+                dom::NodeData::Element(e) if e.tag == "template" => e,
+                _ => {
+                    stack.extend(node.children.iter().rev().copied());
+                    continue;
+                }
+            };
+            let Some(parent) = node.parent else {
+                continue;
+            };
+            // In a fragment, only a host created by this parse can receive a root.
+            // The context element is not part of the parsed markup.
+            if id == root || parent == root {
+                continue;
+            }
+            let Some(mode) = template.attrs.get("shadowrootmode") else {
+                continue;
+            };
+            let mode = mode.to_ascii_lowercase();
+            if !matches!(mode.as_str(), "open" | "closed")
+                || !matches!(doc.get(parent).data, dom::NodeData::Element(_))
+            {
+                continue;
+            }
+            (
+                parent,
+                mode,
+                Options {
+                    delegates: template.attrs.contains_key("shadowrootdelegatesfocus"),
+                    clonable: template.attrs.contains_key("shadowrootclonable"),
+                    serializable: template.attrs.contains_key("shadowrootserializable"),
+                    manual: template
+                        .attrs
+                        .get("shadowrootslotassignment")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("manual")),
+                },
+            )
+        };
+        let host = creation::document::wrap(ctx, parent)?;
+        if !eligible(ctx, &host)? || ctx.member_get(&host, "__shadow")?.as_obj().is_some() {
+            continue;
+        }
+        let shadow = create_root(ctx, host, &mode, options, true)?;
+        let raw = ctx.member_get(&shadow, "__node")?;
+        let target = wrappers::node_id(ctx, &raw).ok_or(Undefined)?;
+        let mut doc = state.doc.borrow_mut();
+        doc.get_mut(parent).children.retain(|&child| child != id);
+        doc.get_mut(id).parent = None;
+        let children = std::mem::take(&mut doc.get_mut(id).children);
+        for &child in &children {
+            doc.get_mut(child).parent = Some(target);
+        }
+        stack.extend(children.iter().rev().copied());
+        doc.get_mut(target).children = children;
+    }
+    Ok(())
+}
+
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let doc = global(ctx, "document")?;
     adopted::install(ctx, &doc)?;
@@ -67,6 +245,22 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         let proto = prototype(ctx, name)?;
         adopted::accessors(ctx, &proto);
     }
+    // The render tree still uses an element as its shadow subtree container.
+    // Keep its native child queries and innerHTML on the ShadowRoot interface.
+    let shadow = prototype(ctx, "ShadowRoot")?;
+    node_properties::install(ctx, &shadow, node_properties::Interface::Element);
+    let active = ctx.new_native_fn(
+        "get activeElement",
+        0,
+        Rc::new(|ctx, obj, _| {
+            let raw = ctx.member_get(&obj, "__node")?;
+            let root = wrappers::node_id(ctx, &raw)
+                .ok_or_else(|| ctx.make_error("TypeError", "Expected a shadow root"))?;
+            focus::active(ctx, Some(root))
+        }),
+    );
+    ctx.define_accessor_value(&shadow, "activeElement", Some(active), None, true);
+    collections::queries::install_methods(ctx, &shadow, 1)?;
     let proto = prototype(ctx, "Element")?;
     let f = ctx.new_native_fn("attachShadow", 1, Rc::new(attach));
     hidden(ctx, &proto, "attachShadow", f)?;
@@ -88,6 +282,9 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     Ok(())
 }
 fn scoped(css: &str, host: &str) -> String {
+    scoped_group(css, host, 0)
+}
+fn scoped_group(css: &str, host: &str, level: usize) -> String {
     let mut result = String::new();
     let mut rest = css;
     while let Some(i) = rest.find('{') {
@@ -123,6 +320,21 @@ fn scoped(css: &str, host: &str) -> String {
                 }
                 _ => {}
             }
+        }
+        if ["@media", "@supports", "@container", "@layer"]
+            .iter()
+            .any(|at| selector.starts_with(at))
+            && rest[..end].ends_with('}')
+        {
+            result.push_str(selector);
+            result.push('{');
+            // Avoid recursing without bound on deeply nested grouping rules.
+            if level < 64 {
+                result.push_str(&scoped_group(&rest[i + 1..end - 1], host, level + 1));
+            }
+            result.push_str("}\n");
+            rest = &rest[end..];
+            continue;
         }
         if selector.starts_with('@') {
             result.push_str(selector)

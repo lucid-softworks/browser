@@ -1,10 +1,19 @@
 //! CSSOM selector serialization. Namespace bindings are local to a stylesheet.
 use super::{syntax::*, tables::*};
 use std::collections::HashMap;
+#[derive(Default, PartialEq)]
+enum Context {
+    #[default]
+    Ordinary,
+    ScopeStart,
+    ScopeEnd,
+}
 #[derive(Default)]
 pub(super) struct Namespaces {
+    context: Context,
     pub default: Option<String>,
     pub prefixes: HashMap<String, String>,
+    strict: bool,
 }
 pub(super) fn namespace(s: &str) -> (&str, &str) {
     let s = s.trim();
@@ -21,7 +30,10 @@ pub(super) fn namespace(s: &str) -> (&str, &str) {
         .trim();
     (prefix, quoted(uri).unwrap_or(uri))
 }
-fn ident(s: &str) -> Option<&str> {
+pub(super) fn dashed_ident(s: &str) -> bool {
+    s.starts_with("--") && s.len() > 2 && ident(s) == Some(s)
+}
+pub(super) fn ident(s: &str) -> Option<&str> {
     let mut end = 0;
     let mut it = s.char_indices().peekable();
     while let Some((i, c)) = it.next() {
@@ -52,70 +64,59 @@ fn ident(s: &str) -> Option<&str> {
     let id = &s[..end];
     (!matches!(id, "" | "-")).then_some(id)
 }
-fn nth(s: &str) -> Option<String> {
-    let s = s
-        .split_whitespace()
-        .collect::<String>()
-        .to_ascii_lowercase();
-    match s.as_str() {
-        "even" => return Some("2n".into()),
-        "odd" => return Some("2n+1".into()),
-        _ => {}
+/// Drop malformed structural pseudo-classes even when a sheet was parsed
+/// from text, without requiring support for every surrounding selector.
+pub(super) fn valid_nth(selector: &str) -> bool {
+    let clean = css::strip_comments(selector);
+    let mut rest = clean.as_ref();
+    while let Some(i) = find(rest, ':') {
+        rest = &rest[i + 1..];
+        let Some(name) = ident(rest) else { continue };
+        let name = name.to_ascii_lowercase();
+        if !matches!(
+            name.as_str(),
+            "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type"
+        ) {
+            continue;
+        }
+        let Some(raw) = rest[name.len()..].strip_prefix('(') else {
+            return false;
+        };
+        let Some(end) = find(raw, ')') else {
+            return false;
+        };
+        let arg = &raw[..end];
+        let formula = if matches!(name.as_str(), "nth-child" | "nth-last-child") {
+            // Preserve a following selector list, which is not part of An+B.
+            arg.split_ascii_whitespace()
+                .find(|word| word.eq_ignore_ascii_case("of"))
+                .and_then(|word| arg.split_once(word))
+                .map_or(arg, |(formula, _)| formula)
+        } else {
+            arg
+        };
+        if style::parse_nth(formula).is_none() {
+            return false;
+        }
+        rest = &raw[end + 1..];
     }
-    let Some((a, b)) = s.split_once('n') else {
-        return Some(s.parse::<i64>().ok()?.to_string());
-    };
-    let a = match a {
-        "" | "+" => 1,
-        "-" => -1,
-        _ => a.parse::<i64>().ok()?,
-    };
-    let b = if b.is_empty() {
-        0
-    } else if b.starts_with(['+', '-']) {
-        b.parse::<i64>().ok()?
-    } else {
-        return None;
-    };
-    let mut out = match a {
-        0 => return Some(b.to_string()),
-        1 => "n".into(),
-        -1 => "-n".into(),
-        _ => format!("{a}n"),
-    };
-    if b != 0 {
-        out.push_str(&format!("{b:+}"))
-    }
-    Some(out)
+    true
 }
 fn attribute(s: &str) -> Option<String> {
     let mut name = s.trim();
     let mut tail = String::new();
     if let Some(i) = find(name, '=') {
-        let mut value = name[i + 1..].trim();
+        let (value, flag) = style::attribute_selector_value(&name[i + 1..])?;
         name = name[..i].trim_end();
         if name.ends_with(['~', '|', '^', '$', '*']) {
             tail.push(name.chars().last()?);
             name = &name[..name.len() - 1];
         }
         tail.push('=');
-        let mut flag = None;
-        if let Some((v, f)) = value.rsplit_once(char::is_whitespace) {
-            if matches!(f, "i" | "I" | "s" | "S") {
-                flag = Some(f);
-                value = v.trim_end()
-            }
-        }
-        if let Some(v) = quoted(value).filter(|v| v.len() + 2 == value.len()) {
-            tail.push_str(&quote(&unescape(v)))
-        } else if ident(value) == Some(value) || numeric(value).is_some() {
-            tail.push_str(&quote(value))
-        } else {
-            return None;
-        }
-        if let Some(f) = flag {
+        tail.push_str(&quote(&value));
+        if let Some(flag) = flag {
             tail.push(' ');
-            tail.push_str(&f.to_ascii_lowercase())
+            tail.push(flag);
         }
     }
     let (pre, local) = name.split_once('|').unwrap_or(("", name));
@@ -134,6 +135,26 @@ fn attribute(s: &str) -> Option<String> {
     out.push_str(&tail);
     Some(out)
 }
+/// Check attribute blocks without imposing the serializer's supported
+/// pseudo-classes or namespace bindings on stylesheet rule parsing.
+pub(super) fn valid_attributes(selector: &str) -> bool {
+    let selector = css::strip_comments(selector);
+    let mut rest = selector.as_ref();
+    while let Some(start) = find(rest, '[') {
+        let raw = &rest[start + 1..];
+        let Some(end) = find(raw, ']') else {
+            return false;
+        };
+        if attribute(&raw[..end]).is_none() {
+            return false;
+        }
+        rest = &raw[end + 1..];
+        if ident(rest).is_some() {
+            return false;
+        }
+    }
+    true
+}
 fn part(s: &str) -> Option<&str> {
     if s.starts_with('*') {
         Some("*")
@@ -142,8 +163,27 @@ fn part(s: &str) -> Option<&str> {
     }
 }
 impl Namespaces {
+    pub(super) fn scope(s: &str, limit: bool) -> Option<String> {
+        Self {
+            context: if limit {
+                Context::ScopeEnd
+            } else {
+                Context::ScopeStart
+            },
+            ..Self::default()
+        }
+        .normalize(s)
+    }
     pub fn normalize(&self, s: &str) -> Option<String> {
-        self.list(s, 0)
+        self.list(css::strip_comments(s).trim(), 0)
+    }
+    pub(super) fn supported(s: &str) -> bool {
+        Self {
+            strict: true,
+            ..Self::default()
+        }
+        .normalize(s)
+        .is_some()
     }
     fn list(&self, s: &str, depth: usize) -> Option<String> {
         if depth > 48 {
@@ -168,6 +208,12 @@ impl Namespaces {
                 continue;
             }
             if matches!(c, '>' | '+' | '~') {
+                if out.is_empty() && self.context == Context::ScopeEnd && depth == 0 {
+                    out.push(c);
+                    out.push(' ');
+                    s = s[1..].trim_start();
+                    continue;
+                }
                 if out.is_empty() || out.ends_with(' ') {
                     return None;
                 }
@@ -178,6 +224,10 @@ impl Namespaces {
                 continue;
             }
             match c {
+                '&' if self.context == Context::ScopeEnd => {
+                    out.push('&');
+                    s = &s[1..];
+                }
                 '.' | '#' => {
                     let name = ident(&s[1..])?;
                     out.push(c);
@@ -197,6 +247,7 @@ impl Namespaces {
                     s = &s[if double { 2 } else { 1 }..];
                     let name = ident(s)?.to_ascii_lowercase();
                     s = &s[name.len()..];
+                    let functional = s.starts_with('(');
                     let arg = if let Some(raw) = s.strip_prefix('(') {
                         let i = find(raw, ')')?;
                         s = &raw[i + 1..];
@@ -204,6 +255,31 @@ impl Namespaces {
                     } else {
                         ""
                     };
+                    if self.context != Context::Ordinary
+                        && (double || PSEUDO_ELEMENTS.contains(&name.as_str()))
+                    {
+                        return None;
+                    }
+                    if name.starts_with("view-transition") {
+                        if !double || depth != 0 {
+                            return None;
+                        }
+                        out.push_str("::");
+                        out.push_str(&style::view_transition_pseudo(
+                            &name,
+                            functional.then_some(arg),
+                            s,
+                        )?);
+                        break;
+                    }
+                    if name == "slotted" {
+                        if !double || !functional || depth != 0 {
+                            return None;
+                        }
+                        out.push_str("::");
+                        out.push_str(&style::slotted_pseudo(arg, s, self.strict)?);
+                        break;
+                    }
                     if PSEUDO_ELEMENTS.contains(&name.as_str()) && arg.is_empty() {
                         out.push_str("::");
                         out.push_str(&name);
@@ -216,7 +292,24 @@ impl Namespaces {
                     out.push_str(&name);
                     let arg = match name.as_str() {
                         "not" | "is" | "where" | "has" => self.list(arg, depth + 1)?,
-                        n if n.starts_with("nth-") => nth(arg)?,
+                        "host" if functional => {
+                            // :host() takes one compound selector, not a selector list.
+                            if split(arg, |c| {
+                                c.is_whitespace() || matches!(c, ',' | '>' | '+' | '~')
+                            })
+                            .len()
+                                != 1
+                            {
+                                return None;
+                            }
+                            self.list(arg, depth + 1)?
+                        }
+                        "heading" if functional => style::heading_levels(arg)?
+                            .iter()
+                            .map(i32::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        n if n.starts_with("nth-") => style::parse_nth(arg)?.to_string(),
                         _ => arg.to_string(),
                     };
                     if !arg.is_empty() {
@@ -264,4 +357,15 @@ fn serialize() {
     );
     assert!(ns.normalize("unknown|div").is_none());
     assert!(ns.normalize(".a >").is_none());
+}
+
+#[test]
+fn shadow_host_selectors() {
+    let ns = Namespaces::default();
+    for valid in [":host", ":host(.ready) img", ":host([title=\"a b\"])"] {
+        assert_eq!(ns.normalize(valid).as_deref(), Some(valid));
+    }
+    for invalid in [":host()", ":host(a,b)", ":host(a > b)", "::host"] {
+        assert_eq!(ns.normalize(invalid), None);
+    }
 }

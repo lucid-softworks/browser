@@ -1,4 +1,5 @@
 use crate::*;
+mod image_map;
 
 impl Engine {
     /// Receive ordered pushState and replaceState edits for the host's session history.
@@ -28,11 +29,15 @@ impl Engine {
     /// Take a navigation requested by page script or an uncancelled link/form activation.
     /// The host owns its history and loads the destination after the event has completed.
     pub fn take_navigation_request(&mut self) -> Option<(String, bool)> {
+        self.take_navigation_with_body()
+            .map(|(url, replace, _)| (url, replace))
+    }
+    pub fn take_navigation_with_body(&mut self) -> Option<(String, bool, Option<String>)> {
         let _host = self.js_context.enter();
         if let LoadState::Failed { url, retry, .. } = &mut self.state {
-            return std::mem::take(retry).then(|| (url.clone(), true));
+            return std::mem::take(retry).then(|| (url.clone(), true, None));
         }
-        js::take_pending_navigation()
+        js::take_navigation_with_body()
     }
 
     /// Traverse a fragment history entry in the existing JS realm. Return false when the host
@@ -48,6 +53,7 @@ impl Engine {
             return false;
         };
         let (changed, snapshot, console) = session.traverse_history_entry(url, delta);
+        self.apply_pending_scroll();
         self.adopt_session_result(snapshot, console);
         if !changed {
             return false;
@@ -66,17 +72,7 @@ impl Engine {
     /// when there's no cached layout, no DOM, no box hit, no enclosing link, or the href can't be
     /// resolved to a fetchable URL or an external mail link.
     pub fn link_at(&self, x: f32, y: f32) -> Option<String> {
-        // SAME constants as render/paint_box (no engine inset).
-        let left = 0.0;
-        let header_h = 0.0;
-
-        let cache = self.layout_cache.as_ref()?;
-        // Device pixels -> layout coordinates.
-        let lx = x - left;
-        let ly = y - (header_h - self.scroll_y);
-
-        // Find the deepest box containing the point that carries a DOM node.
-        self.link_for_node(deepest_node_at(&cache.root, lx, ly)?)
+        self.link_for_node(self.mouse_target(x, y)?)
     }
 
     /// The link eligible for activation by pressing Enter.
@@ -101,7 +97,7 @@ impl Engine {
         let mut cur = Some(node);
         while let Some(id) = cur {
             if let dom::NodeData::Element(el) = &doc.get(id).data {
-                if el.tag.eq_ignore_ascii_case("a") {
+                if matches!(el.tag.as_str(), "a" | "area") {
                     if let Some(href) = el.attrs.get("href") {
                         if !href.trim().is_empty() {
                             if href
@@ -123,29 +119,159 @@ impl Engine {
         None
     }
 
+    pub fn take_new_tab_request(&self) -> Option<String> {
+        let _host = self.js_context.enter();
+        js::take_new_tab_request()
+    }
+
+    fn ordinary_link(&self, node: dom::NodeId, new_tab: bool) -> Option<String> {
+        let LoadState::Loaded {
+            doc: Some(doc),
+            url,
+            ..
+        } = &self.state
+        else {
+            return None;
+        };
+        let mut cur = Some(node);
+        let mut link = None;
+        while let Some(id) = cur {
+            let n = doc.get(id);
+            cur = n.parent;
+            let dom::NodeData::Element(el) = &n.data else {
+                continue;
+            };
+            if el.attrs.contains_key("inert")
+                || el
+                    .attrs
+                    .get("contenteditable")
+                    .is_some_and(|v| !v.eq_ignore_ascii_case("false"))
+            {
+                return None;
+            }
+            if link.is_some() {
+                continue;
+            }
+            match el.tag.as_str() {
+                "button" | "input" | "select" | "textarea" | "label" | "summary" | "iframe" => {
+                    return None
+                }
+                "audio" | "video" if el.attrs.contains_key("controls") => return None,
+                "a" => link = Some(el),
+                _ => {}
+            }
+        }
+        let link = link?;
+        if link.attrs.contains_key("download") || link.attrs.contains_key("disabled") {
+            return None;
+        }
+        let target = link
+            .attrs
+            .get("target")
+            .map(String::as_str)
+            .or_else(|| base_attribute(doc, "target"))
+            .unwrap_or_default();
+        if !(if new_tab {
+            target.eq_ignore_ascii_case("_blank")
+        } else {
+            target.is_empty() || target.eq_ignore_ascii_case("_self")
+        }) {
+            return None;
+        }
+        let href = link.attrs.get("href")?;
+        let dest = resolve_url(&base_url(doc, url), href)?;
+        if dest.starts_with("file:") && !url.starts_with("file:") {
+            return None;
+        }
+        Some(dest)
+    }
+
     // Text fragments retain their DOM node for selection. Mouse events
     // over a painted label target its enclosing element, just like elementFromPoint.
     pub(crate) fn mouse_target(&self, x: f32, y: f32) -> Option<dom::NodeId> {
         let root = &self.layout_cache.as_ref()?.root;
-        let mut id = deepest_node_at(root, x, y + self.scroll_y)?;
+        let hit = deepest_box_at(root, x + self.scroll_x, y + self.scroll_y)?;
+        let mut id = hit.pointer_node()?;
         let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
             return None;
         };
         while !matches!(doc.get(id).data, dom::NodeData::Element(_)) {
             id = doc.get(id).parent?;
         }
+        if let dom::NodeData::Element(img) = &doc.get(id).data {
+            if img.tag == "img" {
+                if let Some(name) = img.attrs.get("usemap").and_then(|s| s.strip_prefix('#')) {
+                    let r = hit.dimensions.content;
+                    if let Some(area) = image_map::hit(
+                        doc,
+                        name,
+                        (x + self.scroll_x - r.x) / self.scale,
+                        (y + self.scroll_y - r.y) / self.scale,
+                    ) {
+                        return Some(area);
+                    }
+                }
+            }
+        }
         Some(id)
+    }
+
+    /// Save offsets in CSS pixels so a scale change while away preserves the location.
+    pub fn history_scroll(&self) -> Option<(f32, f32)> {
+        let _host = self.js_context.enter();
+        (!js::manual_scroll_restoration())
+            .then_some((self.scroll_x / self.scale, self.scroll_y / self.scale))
+    }
+
+    pub fn restore_history_scroll(&mut self, position: Option<(f32, f32)>) {
+        let _host = self.js_context.enter();
+        if let Some((x, y)) = position.filter(|_| !js::manual_scroll_restoration()) {
+            self.scroll_x = x * self.scale;
+            self.scroll_y = y * self.scale;
+        }
+    }
+
+    /// Horizontal wheel motion in device pixels.
+    pub fn scroll_horizontal(&mut self, dx: f32) {
+        if dx.is_finite()
+            && !self
+                .layout_cache
+                .as_ref()
+                .is_some_and(|c| c.viewport_x_hidden)
+        {
+            self.scroll_x = (self.scroll_x + dx).max(0.);
+        }
     }
 
     /// Scroll the innermost movable container under the pointer, chaining to the
     /// viewport at its limits. Coordinates and delta are in device pixels.
     pub fn scroll_at(&mut self, x: f32, y: f32, dy: f32) {
-        if !dy.is_finite() || dy == 0.0 {
+        self.scroll_axis_at(x, y, dy, false);
+    }
+
+    pub fn scroll_horizontal_at(&mut self, x: f32, y: f32, dx: f32) {
+        self.scroll_axis_at(x, y, dx, true);
+    }
+
+    fn scroll_axis_at(&mut self, x: f32, y: f32, delta: f32, horizontal: bool) {
+        let overflow = if horizontal {
+            "overflow-x"
+        } else {
+            "overflow-y"
+        };
+        if !delta.is_finite() || delta == 0.0 {
             return;
         }
         // Input can arrive in batches before the next paint.
         if self.layout_cache.is_none() && self.session.is_some() {
             self.render();
+        }
+        if !horizontal && !self.frame_renderers.is_empty() {
+            if let Some(id) = self.mouse_target(x, y) {
+                if self.scroll_frame(id, delta) {
+                    return;
+                }
+            }
         }
         let _host = self.js_context.enter();
         let mut ids = Vec::new();
@@ -163,7 +289,7 @@ impl Engine {
                 }
                 if cache.styles.get(&id).is_some_and(|style| {
                     style.overflow_scrollport
-                        && matches!(style.get_property("overflow-y").as_str(), "auto" | "scroll")
+                        && matches!(style.get_property(overflow).as_str(), "auto" | "scroll")
                 }) {
                     ids.push(id.0);
                 }
@@ -171,18 +297,19 @@ impl Engine {
             }
         }
         if let Some(session) = self.session.as_ref().filter(|_| !ids.is_empty()) {
-            let (moved, mut snapshot, lines) = session.scroll_elements(&ids, dy / self.scale);
+            let (moved, mut snapshot, lines) =
+                session.scroll_elements(&ids, delta / self.scale, horizontal);
             if moved {
                 snapshot.prune_invalid();
-                if let LoadState::Loaded { doc, console, .. } = &mut self.state {
-                    *doc = Some(snapshot);
-                    console.extend(lines);
-                    self.layout_cache = None;
-                }
+                self.adopt_frame_snapshot(snapshot, lines);
                 return;
             }
         }
-        self.scroll_by(dy);
+        if horizontal {
+            self.scroll_horizontal(delta);
+        } else {
+            self.scroll_by(delta);
+        }
     }
 
     /// Dispatch a raw mouse event of `kind` (e.g. "mousedown", "mouseup", "dblclick",
@@ -252,7 +379,7 @@ impl Engine {
         if let Some((generation, node, cx, cy)) = self.frame_mouse_target(x, y) {
             return self.send_mouse("click", Some(generation), node, cx, cy);
         }
-        // Hit-test in layout (document) coordinates: header_h = 0, left = 0, so add scroll_y.
+        // Hit-test in layout (document) coordinates: add both viewport offsets.
         let Some(node) = self.mouse_target(x, y) else {
             return false;
         };
@@ -264,7 +391,21 @@ impl Engine {
         // clientX/clientY are logical (CSS) px relative to the viewport.
         let cx = (x / self.scale) as f64;
         let cy = (y / self.scale) as f64;
+        // A stopped realm cannot deliver events or run activation behavior. Only
+        // fall back for a subsequent click, never for one that ran a handler.
+        if session.execution_stopped() {
+            let Some(url) = self.ordinary_link(node, false) else {
+                return false;
+            };
+            return js::queue_stopped_link(url);
+        }
+        // Allow one matching link action during this click, including explicit noopener opens.
+        js::set_blank_link(
+            self.ordinary_link(node, true)
+                .filter(|s| s.starts_with("https://") || s.starts_with("http://")),
+        );
         let (mut snapshot, mut console) = session.dispatch_event(node.0, "click", cx, cy);
+        js::set_blank_link(None);
         snapshot.prune_invalid();
 
         // New text focus: the nearest ancestor-or-self of the hit node that is an editable text
@@ -347,8 +488,8 @@ impl Engine {
             LoadState::Loaded { doc: Some(d), .. } => d,
             _ => return None,
         };
-        // Same hit-test mapping as dispatch_click: layout coords add scroll_y.
-        let node = deepest_node_at(&cache.root, x, y + self.scroll_y)?;
+        // Same hit-test mapping as dispatch_click: layout coords add both scroll offsets.
+        let node = deepest_node_at(&cache.root, x + self.scroll_x, y + self.scroll_y)?;
 
         // Nearest ancestor-or-self <select>.
         let mut cur = Some(node);
@@ -378,7 +519,7 @@ impl Engine {
         let r = rects.get(&select_id.0)?;
         Some(SelectHit {
             node_id: select_id.0,
-            x: fnum(r.x),
+            x: fnum(r.x - self.scroll_x),
             y: fnum(r.y - self.scroll_y),
             width: fnum(r.width),
             height: fnum(r.height),
@@ -411,21 +552,21 @@ impl Engine {
 
     /// Begin a text selection at viewport-relative device pixel `(x, y)`: set the anchor (and the
     /// focus, so it starts collapsed) to that DOCUMENT-space point. The caller passes the SAME
-    /// pre-scroll coordinates it would pass to [`dispatch_click`]; the engine folds in `scroll_y`
+    /// pre-scroll coordinates it would pass to [`dispatch_click`]; the engine folds in both scroll offsets
     /// here so the stored point is in document space and stays valid as the page scrolls.
     pub fn selection_start(&mut self, x: f32, y: f32) {
         let p = Point {
-            x,
+            x: x + self.scroll_x,
             y: y + self.scroll_y,
         };
         self.selection = Some((p, p));
     }
 
     /// Extend the active selection's focus to viewport-relative device pixel `(x, y)` (document
-    /// space after folding in `scroll_y`), keeping the anchor fixed. No-op if no selection exists.
+    /// space after folding in the viewport offsets), keeping the anchor fixed. No-op if no selection exists.
     pub fn selection_extend(&mut self, x: f32, y: f32) {
         let p = Point {
-            x,
+            x: x + self.scroll_x,
             y: y + self.scroll_y,
         };
         if let Some((anchor, _)) = self.selection {
@@ -556,7 +697,7 @@ impl Engine {
         self.sync_script_focus();
         let _host = self.js_context.enter();
         let node = match self.layout_cache.as_ref() {
-            Some(cache) => deepest_node_at(&cache.root, x, y + self.scroll_y),
+            Some(cache) => deepest_node_at(&cache.root, x + self.scroll_x, y + self.scroll_y),
             None => None,
         };
         // Unchanged target: no-op (hover stays cheap; we avoid per-pixel churn).
@@ -688,16 +829,26 @@ impl Engine {
 
     /// Deliver a physical key press. Tab may start at the document without a focused control.
     pub fn dispatch_key(&mut self, key: &str, code: &str) -> bool {
-        self.dispatch_key_inner(key, code, false)
+        self.dispatch_key_input(key, code, KeyInput::default())
     }
 
     /// False hands focus back to the shell at the edge of the document.
     pub fn dispatch_tab(&mut self, backward: bool) -> bool {
-        self.dispatch_key_inner("Tab", "Tab", backward)
+        self.dispatch_key_input(
+            "Tab",
+            "Tab",
+            KeyInput {
+                shift: backward,
+                ..Default::default()
+            },
+        )
     }
 
-    fn dispatch_key_inner(&mut self, key: &str, code: &str, shift: bool) -> bool {
+    pub fn dispatch_key_input(&mut self, key: &str, code: &str, input: KeyInput) -> bool {
         if let LoadState::Failed { retry, focused, .. } = &mut self.state {
+            if input.action == KeyAction::Up {
+                return false;
+            }
             if key == "Tab" {
                 *focused = !*focused;
                 return *focused;
@@ -714,7 +865,7 @@ impl Engine {
         }
         let node = match self.focused_node {
             Some(n) => n,
-            None if key == "Tab" => dom::NodeId(0),
+            None if key == "Tab" || input.action != KeyAction::Press => dom::NodeId(0),
             None => return false,
         };
         let session = match &self.session {
@@ -722,9 +873,9 @@ impl Engine {
             None => return false,
         };
         let (mut snapshot, console, leave_page) =
-            session.dispatch_key_with_shift(node.0, key, code, shift);
+            session.dispatch_key_input(node.0, key, code, input);
         snapshot.prune_invalid();
-        if key == "Enter" {
+        if key == "Enter" && input.action != KeyAction::Up && node.0 != 0 {
             self.focus_value = node_value(&snapshot, node);
         }
 
@@ -780,8 +931,13 @@ impl Engine {
         // …) which are served from the engine-pushed `layout_rects`. Headless drivers (e.g. the WPT
         // runner) never call `render()`, so without this the rect table would stay empty and those
         // reads return 0/null. Cheap when the cache is already valid (`ensure_layout` → false, no push).
+        let images_changed = self.poll_lazy_images();
+        let animating = self.animations.running();
+        if animating {
+            self.layout_cache = None;
+        }
         self.prepare_script_layout();
-        let mut dirty = self.advance_videos(Instant::now());
+        let mut dirty = self.advance_videos(Instant::now()) || animating || images_changed;
         dirty |= self.deliver_stylesheet_events();
         let session = match &self.session {
             Some(s) => s,
@@ -790,24 +946,7 @@ impl Engine {
         // `None` => nothing was due this tick; cheap no-op (no snapshot clone, no re-render).
         if let Some((mut snapshot, console)) = session.tick() {
             snapshot.prune_invalid();
-            if let LoadState::Loaded {
-                doc, console: c, ..
-            } = &mut self.state
-            {
-                // Scheduler tasks can run without changing the document.
-                // Still paint canvas and selection updates, but keep layout
-                // when the DOM is shared and no control needs a caret update.
-                if self.focused_node.is_some()
-                    || !doc
-                        .as_ref()
-                        .is_some_and(|old| old.shares_snapshot(&snapshot))
-                {
-                    self.layout_cache = None;
-                }
-                *doc = Some(snapshot);
-                c.extend(console);
-                dirty = true;
-            }
+            dirty |= self.adopt_frame_snapshot(snapshot, console);
         }
         // Re-evaluate IntersectionObserver/ResizeObserver geometry against the current scroll
         // offset + viewport every tick. As the user scrolls, scroll_y changes and previously
@@ -829,17 +968,26 @@ impl Engine {
 
     /// Apply a JS-requested scroll (`window.scrollTo` / `element.scrollIntoView`): the JS native
     /// stored a document-CSS-px target; convert to device px and move the scroll offset. Returns
-    /// whether the offset changed (so the caller re-renders). The render clamps to the page height.
+    /// whether the offset changed (so the caller re-renders). The render clamps to the document extent.
     pub(crate) fn apply_pending_scroll(&mut self) -> bool {
         let _host = self.js_context.enter();
+        let mut changed = false;
+        if let Some(x_css) = js::take_pending_scroll_x() {
+            let x = x_css * self.scale;
+            if x != self.scroll_x {
+                self.scroll_x = x;
+                changed = true;
+            }
+        }
         if let Some(y_css) = js::take_pending_scroll() {
+            self.fragment_anchor = None;
             let y = (y_css * self.scale).max(0.0);
             if (y - self.scroll_y).abs() > 0.5 {
                 self.scroll_y = y;
                 return true;
             }
         }
-        false
+        changed
     }
 
     /// Compute IntersectionObserver / ResizeObserver geometry for the page's observed targets and,
@@ -869,21 +1017,28 @@ impl Engine {
         // Make sure layout reflects the current viewport, then map NodeId -> border-box rect.
         let dw = ((self.vp_w as f32) * self.scale).round().max(1.0) as u32;
         let dh = ((self.vp_h as f32) * self.scale).round().max(1.0) as u32;
-        self.ensure_layout(dw, dh, 0.0);
-        let cache = match &self.layout_cache {
-            Some(c) => c,
-            None => return false,
+        if self.ensure_layout(dw, dh, 0.0) {
+            self.push_layout_rects();
+        }
+        let Some(cache) = self.layout_cache.as_mut() else {
+            return false;
         };
-        let mut rects: HashMap<usize, layout::Rect> = HashMap::new();
-        collect_node_rects(&cache.root, &self.state, &cache.styles, &mut rects);
+        let rects = cache
+            .observer_rects
+            .get_or_insert_with(|| match &self.state {
+                LoadState::Loaded { doc: Some(doc), .. } => {
+                    layout::node_rects(&cache.root, doc, &cache.styles)
+                }
+                _ => HashMap::new(),
+            });
 
         // Viewport visible region in layout (device-px) coords.
         let root_w = dw as f32;
         let root_h = dh as f32;
         let view_top = self.scroll_y;
         let view_bottom = self.scroll_y + root_h;
-        let view_left = 0.0_f32;
-        let view_right = root_w;
+        let view_left = self.scroll_x;
+        let view_right = view_left + root_w;
 
         // Build the delivery JSON, recording only changed/initial observations.
         let mut items: Vec<String> = Vec::new();
@@ -906,9 +1061,16 @@ impl Engine {
                     let iw = (ix1 - ix0).max(0.0);
                     let ih = (iy1 - iy0).max(0.0);
                     let overlap = iw * ih;
-                    let elem_area = (rect.width * rect.height).max(1.0);
-                    let is_intersecting = overlap > 0.0;
-                    let ratio = (overlap / elem_area).clamp(0.0, 1.0);
+                    // Touching edges intersect, including zero-area scroll sentinels.
+                    let is_intersecting = ix1 >= ix0 && iy1 >= iy0;
+                    let elem_area = rect.width * rect.height;
+                    let ratio = if elem_area > 0.0 {
+                        (overlap / elem_area).clamp(0.0, 1.0)
+                    } else if is_intersecting {
+                        1.0
+                    } else {
+                        0.0
+                    };
                     let key = (t.observer_id, t.node_id);
                     let changed = match self.prev_intersecting.get(&key) {
                         Some(&prev) => prev != is_intersecting,
@@ -958,16 +1120,38 @@ impl Engine {
         };
         let (mut snapshot, console) = session.deliver_observations(&arr);
         snapshot.prune_invalid();
-        if let LoadState::Loaded {
-            doc, console: c, ..
+        self.adopt_frame_snapshot(snapshot, console)
+    }
+
+    // Scroll handlers, timers and observers can schedule paint without
+    // touching a connected node. Keep their logs and detached DOM changes
+    // without discarding the layout. A focused text control can move its
+    // caret without changing any attribute.
+    pub(crate) fn adopt_frame_snapshot(
+        &mut self,
+        snapshot: dom::Document,
+        console: Vec<String>,
+    ) -> bool {
+        let LoadState::Loaded {
+            doc,
+            console: lines,
+            ..
         } = &mut self.state
+        else {
+            return false;
+        };
+        if self
+            .focused_node
+            .is_some_and(|id| id.0 < snapshot.len() && is_editable_text_field(&snapshot, id))
         {
-            *doc = Some(snapshot);
-            c.extend(console);
-            self.layout_cache = None; // callbacks may have mutated the DOM
-            true
-        } else {
-            false
+            self.layout_cache = None;
+        } else if let (Some(cache), Some(old)) = (&mut self.layout_cache, doc.as_ref()) {
+            if cache.before_edits.is_none() && !old.shares_snapshot(&snapshot) {
+                cache.before_edits = doc.take();
+            }
         }
+        *doc = Some(snapshot);
+        lines.extend(console);
+        true
     }
 }

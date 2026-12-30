@@ -24,6 +24,8 @@
 
 use dom::{Document, ElementData, NodeData, NodeId};
 
+mod srcset;
+pub use srcset::image_source;
 pub mod xml;
 pub use xml::parse_xml;
 
@@ -104,6 +106,55 @@ fn integration_point(el: &ElementData, child: &str) -> bool {
     }
 }
 
+/// DOM local name of a parser-created element. The tree builder uses folded
+/// names for matching end tags and checking integration points. Expose HTML's
+/// adjusted SVG names to DOM consumers without changing that internal key.
+pub fn element_local_name(el: &ElementData) -> &str {
+    if el.namespace.as_deref() != Some(SVG_NS) {
+        return &el.tag;
+    }
+    match el.tag.as_str() {
+        "altglyph" => "altGlyph",
+        "altglyphdef" => "altGlyphDef",
+        "altglyphitem" => "altGlyphItem",
+        "animatecolor" => "animateColor",
+        "animatemotion" => "animateMotion",
+        "animatetransform" => "animateTransform",
+        "clippath" => "clipPath",
+        "feblend" => "feBlend",
+        "fecolormatrix" => "feColorMatrix",
+        "fecomponenttransfer" => "feComponentTransfer",
+        "fecomposite" => "feComposite",
+        "feconvolvematrix" => "feConvolveMatrix",
+        "fediffuselighting" => "feDiffuseLighting",
+        "fedisplacementmap" => "feDisplacementMap",
+        "fedistantlight" => "feDistantLight",
+        "fedropshadow" => "feDropShadow",
+        "feflood" => "feFlood",
+        "fefunca" => "feFuncA",
+        "fefuncb" => "feFuncB",
+        "fefuncg" => "feFuncG",
+        "fefuncr" => "feFuncR",
+        "fegaussianblur" => "feGaussianBlur",
+        "feimage" => "feImage",
+        "femerge" => "feMerge",
+        "femergenode" => "feMergeNode",
+        "femorphology" => "feMorphology",
+        "feoffset" => "feOffset",
+        "fepointlight" => "fePointLight",
+        "fespecularlighting" => "feSpecularLighting",
+        "fespotlight" => "feSpotLight",
+        "fetile" => "feTile",
+        "feturbulence" => "feTurbulence",
+        "foreignobject" => "foreignObject",
+        "glyphref" => "glyphRef",
+        "lineargradient" => "linearGradient",
+        "radialgradient" => "radialGradient",
+        "textpath" => "textPath",
+        tag => tag,
+    }
+}
+
 /// The SVG foreign-content attribute case-adjustment table (HTML spec §13.2.6.5 "adjust SVG
 /// attributes"). The HTML tokenizer lowercases all attribute names, but SVG defines many camelCase
 /// attribute names (`attributeName`, `viewBox`, `gradientUnits`, …); inside SVG content the parser
@@ -175,8 +226,8 @@ fn adjust_svg_attr_name(lower: &str) -> Option<&'static str> {
 
 /// Elements that never have children and need no end tag.
 const VOID_ELEMENTS: &[&str] = &[
-    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
-    "track", "wbr",
+    "area", "base", "br", "col", "embed", "frame", "hr", "img", "input", "link", "meta", "param",
+    "source", "track", "wbr",
 ];
 
 /// Elements whose content is raw text (not parsed as HTML): markup inside is literal
@@ -197,7 +248,8 @@ const METADATA_ELEMENTS: &[&str] = &[
     "title",
 ];
 
-fn is_void(tag: &str) -> bool {
+/// Whether an HTML local name is a void element in HTML and XML serialization.
+pub fn is_void(tag: &str) -> bool {
     VOID_ELEMENTS.contains(&tag)
 }
 
@@ -237,7 +289,71 @@ pub fn parse(html: &str) -> Document {
     Parser::new(html).run()
 }
 
+/// Return a boundary after a complete top-level element or comment. Keep
+/// unfinished tokens, text references and open subtrees for the next write.
+/// Using the tree builder avoids treating delimiters inside attributes, raw
+/// text or nested elements as independent fragments.
+pub fn complete_fragment_prefix(html: &str, context: &str) -> (usize, bool) {
+    if is_rawtext(context) || is_rcdata(context) || context == "plaintext" || !html.contains('>') {
+        return (0, false);
+    }
+    let mut parser = Parser::new(html);
+    parser.ensure_body();
+    parser.context = Some(context);
+    parser.doc.quirks_mode = false;
+    let mut complete = 0;
+    let mut open = false;
+    let mut count = parser.doc.len();
+    parser.consume_tokens(|p, start| {
+        // A complete start tag can be published before its children arrive.
+        // Do not expose a truncated attribute, comment or raw-text token.
+        let token = &p.input[start..p.pos];
+        open = p.current_parent().0 >= count
+            && token.starts_with(b"<")
+            && token.ends_with(b">")
+            && !is_rawtext(p.tag_of(p.current_parent()))
+            && !is_rcdata(p.tag_of(p.current_parent()));
+        count = p.doc.len();
+        if Some(p.current_parent()) != p.body || !p.pending_formatting.is_empty() {
+            return;
+        }
+        if (token.starts_with(b"</") && token.ends_with(b">"))
+            || (token.starts_with(b"<!--") && token.ends_with(b"-->"))
+        {
+            complete = p.pos;
+        }
+    });
+    (complete, open && complete == 0)
+}
+
+/// Parse into a disposable arena with the receiving element as the context.
+/// Keep the synthetic document skeleton separate from the fragment contents.
+/// If table wrappers will be replaced by their children, there is no table
+/// insertion anchor for fostered content. Append it in token order instead.
+pub fn parse_fragment(html: &str, context: &str, unwrap_tables: bool) -> Document {
+    let mut parser = Parser::new(html);
+    parser.ensure_body();
+    parser.doc.quirks_mode = false;
+    parser.context = Some(context);
+    parser.unwrap_tables = unwrap_tables;
+    if is_rawtext(context) || context == "plaintext" {
+        parser.text_buf.push_str(html);
+        parser.pos = html.len();
+    } else if is_rcdata(context) {
+        while parser.pos < html.len() {
+            parser.consume_text_until_lt();
+            if parser.pos < html.len() {
+                parser.text_buf.push('<');
+                parser.pos += 1;
+            }
+        }
+    }
+    parser.run()
+}
+
 mod decoding;
+mod entities;
+pub use decoding::parse_bytes;
 
 /// Retain original bytes until the response headers and encoding declaration are available.
 /// A snapshot can end inside a multibyte character without affecting the final parse.
@@ -288,6 +404,9 @@ struct Parser<'a> {
     head: Option<NodeId>,
     /// The `<body>` element once created.
     body: Option<NodeId>,
+    context: Option<&'a str>,
+    unwrap_tables: bool,
+    pending_formatting: Vec<ElementData>,
 }
 
 impl<'a> Parser<'a> {
@@ -304,6 +423,9 @@ impl<'a> Parser<'a> {
             html: None,
             head: None,
             body: None,
+            context: None,
+            unwrap_tables: false,
+            pending_formatting: Vec::new(),
         }
     }
 
@@ -446,8 +568,9 @@ impl<'a> Parser<'a> {
         body
     }
 
-    fn run(mut self) -> Document {
+    fn consume_tokens(&mut self, mut consumed: impl FnMut(&Self, usize)) {
         while self.pos < self.input.len() {
+            let start = self.pos;
             let c = self.input[self.pos];
             if c == b'<' {
                 // Possible tag/comment/doctype. Peek ahead.
@@ -465,16 +588,25 @@ impl<'a> Parser<'a> {
                     self.parse_end_tag();
                 } else if self.peek_at(1) == Some(b'!') || self.peek_at(1) == Some(b'?') {
                     self.flush_text();
-                    // HTML treats processing instructions and unknown declarations as
-                    // bogus comments. Preserve their data (including a leading '?');
-                    // template libraries use these nodes as insertion markers.
-                    self.pos += if self.peek_at(1) == Some(b'!') { 2 } else { 1 };
+                    let instruction = self.peek_at(1) == Some(b'?');
+                    self.pos += if instruction { 1 } else { 2 };
                     let start = self.pos;
                     self.consume_until_byte(b'>');
                     let content = String::from_utf8_lossy(&self.input[start..self.pos])
                         .replace('\0', "\u{fffd}");
-                    self.doc
-                        .append_child(self.current_parent(), NodeData::Comment(content));
+                    // Unknown declarations and invalid targets are bogus comments.
+                    // Preserve the initial '?' for template marker comments.
+                    let node = if instruction {
+                        match processing_instruction(&content[1..]) {
+                            Some(_) if self.pos == self.input.len() => break,
+                            Some(pi) => NodeData::ProcessingInstruction(pi),
+                            None if content == "?" && self.pos == self.input.len() => break,
+                            None => NodeData::Comment(content),
+                        }
+                    } else {
+                        NodeData::Comment(content)
+                    };
+                    self.doc.append_child(self.current_parent(), node);
                     self.consume_byte(); // the '>'
                 } else {
                     // A stray '<' that doesn't begin a markup construct: literal text.
@@ -485,7 +617,12 @@ impl<'a> Parser<'a> {
                 // Text. Accumulate decoded characters until the next '<'.
                 self.consume_text_until_lt();
             }
+            consumed(self, start);
         }
+    }
+
+    fn run(mut self) -> Document {
+        self.consume_tokens(|_, _| {});
         self.flush_text();
         // Guarantee the full skeleton even for empty / comment-only / head-only input so
         // `document.body` is never null. `ensure_body` synthesizes head (if missing) then body.
@@ -566,13 +703,13 @@ impl<'a> Parser<'a> {
     /// Decode a character reference starting at the current `&` into `text_buf`. On any
     /// malformed reference, the literal `&` (and consumed chars) pass through.
     fn consume_entity_into_text(&mut self) {
-        let decoded = self.read_entity();
+        let decoded = self.read_entity(false);
         self.text_buf.push_str(&decoded);
     }
 
     /// Read a character reference at the cursor (which is on `&`). Advances the cursor and
     /// returns the decoded string, or the literal text if it is not a valid reference.
-    fn read_entity(&mut self) -> String {
+    fn read_entity(&mut self, in_attribute: bool) -> String {
         debug_assert_eq!(self.peek_at(0), Some(b'&'));
         let amp_start = self.pos;
         self.pos += 1; // consume '&'
@@ -612,27 +749,10 @@ impl<'a> Parser<'a> {
             };
         }
 
-        // Named reference: read ASCII alphanumerics.
-        let name_start = self.pos;
-        while let Some(c) = self.peek_at(0) {
-            if c.is_ascii_alphanumeric() {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        if self.pos == name_start {
-            return self.literal_from(amp_start);
-        }
-        let name = std::str::from_utf8(&self.input[name_start..self.pos]).unwrap_or("");
-        if let Some(replacement) = named_entity(name) {
-            // Consume an optional trailing semicolon.
-            if self.peek_at(0) == Some(b';') {
-                self.pos += 1;
-            }
-            replacement.to_string()
+        if let Some((len, replacement)) = entities::lookup(&self.input[self.pos..], in_attribute) {
+            self.pos += len;
+            replacement.to_owned()
         } else {
-            // Unknown entity: pass through literally (the '&' + name we consumed).
             self.literal_from(amp_start)
         }
     }
@@ -642,6 +762,87 @@ impl<'a> Parser<'a> {
         std::str::from_utf8(&self.input[start..self.pos])
             .unwrap_or("")
             .to_string()
+    }
+
+    /// In a fragment, foster non-table content just before the nearest table.
+    /// Leave the open-element stack intact so children follow their foster parent.
+    fn fragment_insert(&mut self, data: NodeData, foster: bool) -> NodeId {
+        let parent = self.current_parent();
+        if self.context.is_some()
+            && foster
+            && matches!(
+                self.tag_of(parent),
+                "table" | "tr" | "thead" | "tbody" | "tfoot"
+            )
+        {
+            for &id in self.open.iter().rev() {
+                match self.tag_of(id) {
+                    "template" => break,
+                    "table" => {
+                        if self.unwrap_tables {
+                            return self.doc.append_child(id, data);
+                        }
+                        if let Some(dst) = self.doc.get(id).parent {
+                            let node = self.doc.alloc(data, Some(dst));
+                            let children = &mut self.doc.get_mut(dst).children;
+                            let at = children
+                                .iter()
+                                .rposition(|&n| n == id)
+                                .unwrap_or(children.len());
+                            children.insert(at, node);
+                            return node;
+                        }
+                        break;
+                    }
+                    _ => (),
+                }
+            }
+        }
+        self.doc.append_child(parent, data)
+    }
+
+    fn fragment_table_start(&mut self, tag: &str) {
+        if !matches!(tag, "td" | "th" | "tr" | "col") {
+            return;
+        }
+        let Some(context) = self.context else { return };
+        let mut name = context;
+        for (index, &id) in self.open.iter().enumerate().rev() {
+            match self.tag_of(id) {
+                "template" | "td" | "th" => return,
+                "tr" | "thead" | "tbody" | "tfoot" | "table" | "colgroup" => {
+                    name = match self.tag_of(id) {
+                        "table" => "table",
+                        "tr" => "tr",
+                        "colgroup" => "colgroup",
+                        _ => "tbody",
+                    };
+                    self.open.truncate(index + 1);
+                    break;
+                }
+                _ => (),
+            }
+        }
+        let row =
+            matches!(name, "table" | "tbody" | "thead" | "tfoot") && matches!(tag, "td" | "th");
+        if name == "table" {
+            let group = self.doc.append_element(
+                self.current_parent(),
+                if tag == "col" { "colgroup" } else { "tbody" },
+            );
+            self.open.push(group);
+        }
+        if row {
+            let tr = self.doc.append_element(self.current_parent(), "tr");
+            self.open.push(tr);
+        }
+    }
+
+    fn reconstruct_formatting(&mut self) {
+        for el in std::mem::take(&mut self.pending_formatting) {
+            let id = self.fragment_insert(NodeData::Element(el), true);
+            self.open.push(id);
+        }
     }
 
     fn flush_text(&mut self) {
@@ -665,9 +866,10 @@ impl<'a> Parser<'a> {
                 self.ensure_body();
             }
         }
+        self.reconstruct_formatting();
         let text = std::mem::take(&mut self.text_buf);
-        let parent = self.current_parent();
-        self.doc.append_child(parent, NodeData::Text(text));
+        let foster = !text.trim().is_empty();
+        self.fragment_insert(NodeData::Text(text), foster);
     }
 
     // ---- comments / doctype ----
@@ -789,7 +991,7 @@ impl<'a> Parser<'a> {
     fn parse_start_tag(&mut self) {
         // cursor on '<'
         self.pos += 1;
-        let tag = self.read_tag_name();
+        let mut tag = self.read_tag_name();
         if tag.is_empty() {
             // Shouldn't happen given the caller's check, but be defensive.
             return;
@@ -800,6 +1002,7 @@ impl<'a> Parser<'a> {
         loop {
             self.skip_whitespace();
             match self.peek_at(0) {
+                None if self.context.is_some() => return,
                 None => break,
                 Some(b'>') => {
                     self.pos += 1;
@@ -853,6 +1056,19 @@ impl<'a> Parser<'a> {
                 // An explicit <head>: ensure it (creating html first), make it current.
                 let head = self.ensure_head();
                 self.merge_attrs(head, attrs);
+                return;
+            }
+            // A top-level frameset occupies the document's body slot. Nested
+            // framesets go through the ordinary element insertion path.
+            "frameset"
+                if self.body.is_none()
+                    && !self.open.iter().any(|&id| self.tag_of(id) == "template") =>
+            {
+                let body = self.ensure_body();
+                if let NodeData::Element(el) = &mut self.doc.get_mut(body).data {
+                    el.tag = tag;
+                    el.attrs = attrs;
+                }
                 return;
             }
             "body" => {
@@ -962,6 +1178,20 @@ impl<'a> Parser<'a> {
             _ => {}
         }
 
+        if tag == "br" {
+            self.reconstruct_formatting();
+        }
+        self.fragment_table_start(&tag);
+        // A cell directly in a table or row group implies a new row.
+        if matches!(tag.as_str(), "td" | "th")
+            && matches!(
+                self.tag_of(self.current_parent()),
+                "table" | "tbody" | "thead" | "tfoot"
+            )
+        {
+            let row = self.doc.append_element(self.current_parent(), "tr");
+            self.open.push(row);
+        }
         let parent = self.current_parent();
         let namespace = match &self.doc.get(parent).data {
             NodeData::Element(el) if el.namespace.is_some() && !integration_point(el, &tag) => {
@@ -971,6 +1201,11 @@ impl<'a> Parser<'a> {
             _ if tag == "math" => Some(MATHML_NS.to_string()),
             _ => None,
         };
+        // HTML reprocesses the legacy <image> start tag as the void <img>.
+        // Resolve the namespace first so SVG images keep their own semantics.
+        if namespace.is_none() && tag == "image" {
+            tag = "img".into();
+        }
         // Inside SVG content, restore the camelCase of SVG's adjusted attribute names (the tokenizer
         // lowercases them). Rebuild the map preserving insertion order; later duplicates keep the
         // first-wins behavior of the original map.
@@ -992,14 +1227,32 @@ impl<'a> Parser<'a> {
         };
 
         let is_foreign = namespace.is_some();
-        let node = self.doc.append_child(
-            parent,
+        let foster = !matches!(
+            tag.as_str(),
+            "caption"
+                | "col"
+                | "colgroup"
+                | "tbody"
+                | "thead"
+                | "tfoot"
+                | "tr"
+                | "td"
+                | "th"
+                | "script"
+                | "style"
+                | "template"
+        ) && !(tag == "input"
+            && attrs
+                .get("type")
+                .is_some_and(|v| v.eq_ignore_ascii_case("hidden")));
+        let node = self.fragment_insert(
             NodeData::Element(ElementData {
                 value: None,
                 tag: tag.clone(),
                 attrs,
                 namespace,
             }),
+            foster,
         );
 
         if is_void(&tag) || (self_closing && is_foreign) {
@@ -1050,7 +1303,12 @@ impl<'a> Parser<'a> {
         if attrs.is_empty() {
             return;
         }
-        if let NodeData::Element(e) = &mut self.doc.get_mut(node).data {
+        // Structural elements can be allocated before their start tag.
+        let current = self.doc.get_mut(node);
+        if current.is_value.is_none() {
+            current.is_value = attrs.get("is").map(|v| v.as_str().into());
+        }
+        if let NodeData::Element(e) = &mut current.data {
             for (k, v) in attrs {
                 e.attrs.entry(k).or_insert(v);
             }
@@ -1072,7 +1330,7 @@ impl<'a> Parser<'a> {
             }
             if rcdata && self.peek_at(0) == Some(b'&') {
                 content.push_str(std::str::from_utf8(&self.input[seg..self.pos]).unwrap_or(""));
-                let decoded = self.read_entity();
+                let decoded = self.read_entity(false);
                 content.push_str(&decoded);
                 seg = self.pos;
             } else {
@@ -1103,57 +1361,70 @@ impl<'a> Parser<'a> {
             )
     }
 
-    /// The simple adoption agency case where the current paragraph is the direct
-    /// child of a misnested formatting element. Move the paragraph after that
-    /// element and wrap its existing contents in a clone. Subsequent text stays
-    /// inside the paragraph, outside the formatting that just ended.
-    fn adopt_paragraph(&mut self, idx: usize) -> bool {
-        if self.open.len() != idx + 2 {
+    /// Handle a misnested formatting end tag across a block. Move the block
+    /// after the formatting element and wrap its existing contents in a clone.
+    /// Formatting inside that block resumes on the next run of inline content.
+    fn adopt_block(&mut self, idx: usize) -> bool {
+        let Some(&child) = self.open.get(idx + 1) else {
+            return false;
+        };
+        let formatting = self.open[idx];
+        let direct = matches!(self.tag_of(child), "p" | "center" | "div" | "blockquote");
+        let block_idx = if direct { idx + 1 } else { self.open.len() - 1 };
+        let block = self.open[block_idx];
+        let trailing = &self.open[block_idx + 1..];
+        if !trailing.iter().all(|&id| {
+            matches!(&self.doc.get(id).data,
+            NodeData::Element(el) if is_formatting(el))
+        }) {
             return false;
         }
-        let formatting = self.open[idx];
-        let paragraph = self.open[idx + 1];
+        // In fragments a special block can be separated from the formatting
+        // element by inline wrappers. Keep those wrappers in their old parent.
+        if !direct
+            && (self.context.is_none()
+                || !matches!(
+                    self.tag_of(block),
+                    "p" | "article" | "aside" | "div" | "section" | "nav" | "main" | "blockquote"
+                )
+                || self.open[idx + 1..self.open.len() - 1].iter().any(|&id| {
+                    matches!(
+                        self.tag_of(id),
+                        "table" | "td" | "th" | "template" | "div" | "p"
+                    )
+                }))
+        {
+            return false;
+        }
+        let block_parent = self.open[block_idx - 1];
         let NodeData::Element(el) = &self.doc.get(formatting).data else {
             return false;
         };
-        if el.namespace.is_some()
-            || !matches!(
-                el.tag.as_str(),
-                "a" | "b"
-                    | "big"
-                    | "code"
-                    | "em"
-                    | "font"
-                    | "i"
-                    | "nobr"
-                    | "s"
-                    | "small"
-                    | "strike"
-                    | "strong"
-                    | "tt"
-                    | "u"
-            )
-            || self.tag_of(paragraph) != "p"
-            || self.doc.get(formatting).children.last() != Some(&paragraph)
-        {
+        if !is_formatting(el) || self.doc.get(block_parent).children.last() != Some(&block) {
             return false;
         }
         let Some(parent) = self.doc.get(formatting).parent else {
             return false;
         };
-        // The open paragraph is the last child, since insertion is append-only.
+        // The open block is the last child, since insertion is append-only.
         let copy = el.clone();
-        self.doc.get_mut(formatting).children.pop();
-        self.doc.get_mut(parent).children.push(paragraph);
-        self.doc.get_mut(paragraph).parent = Some(parent);
+        self.doc.get_mut(block_parent).children.pop();
+        self.doc.get_mut(parent).children.push(block);
+        self.doc.get_mut(block).parent = Some(parent);
 
-        let contents = std::mem::take(&mut self.doc.get_mut(paragraph).children);
-        let wrapper = self.doc.append_child(paragraph, NodeData::Element(copy));
+        let contents = std::mem::take(&mut self.doc.get_mut(block).children);
+        let wrapper = self.doc.append_child(block, NodeData::Element(copy));
         for &child in &contents {
             self.doc.get_mut(child).parent = Some(wrapper);
         }
         self.doc.get_mut(wrapper).children = contents;
-        self.open.remove(idx);
+        for &id in trailing {
+            if let NodeData::Element(el) = &self.doc.get(id).data {
+                self.pending_formatting.push(el.clone());
+            }
+        }
+        self.open.truncate(idx);
+        self.open.push(block);
         true
     }
 
@@ -1234,20 +1505,58 @@ impl<'a> Parser<'a> {
             return;
         }
 
+        if let Some(index) = self.pending_formatting.iter().rposition(|el| el.tag == tag) {
+            self.pending_formatting.remove(index);
+            return;
+        }
         // Find nearest matching open element.
         if let Some(idx) = self
             .open
             .iter()
             .rposition(|&id| matches!(&self.doc.get(id).data, NodeData::Element(e) if e.tag == tag))
         {
+            // A stray row or cell closer inside a nested table must not
+            // match an open element belonging to an enclosing table.
+            if matches!(
+                tag.as_str(),
+                "tr" | "td" | "th" | "thead" | "tbody" | "tfoot"
+            ) && self.open[idx + 1..]
+                .iter()
+                .any(|&id| matches!(self.tag_of(id), "table" | "template"))
+            {
+                return;
+            }
             // Don't pop past the body element: a stray `</div>` must never unwind body/html.
             let floor = self
                 .body
                 .and_then(|b| self.open.iter().rposition(|&id| id == b))
                 .map(|i| i + 1)
                 .unwrap_or(0);
-            if idx >= floor && !self.adopt_paragraph(idx) {
-                // Pop everything above it, plus the match itself.
+            if idx >= floor && !self.adopt_block(idx) {
+                // Formatting popped by a misnested closer is reconstructed
+                // when text resumes. Compare original token attributes here,
+                // before the fragment sanitizer can remove any of them.
+                if self.context.is_some() {
+                    for &id in &self.open[idx + 1..] {
+                        let NodeData::Element(e) = &self.doc.get(id).data else {
+                            continue;
+                        };
+                        if !is_formatting(e) {
+                            continue;
+                        }
+                        let same =
+                            |other: &&ElementData| other.tag == e.tag && other.attrs == e.attrs;
+                        if self.pending_formatting.iter().filter(same).count() >= 3 {
+                            let index = self
+                                .pending_formatting
+                                .iter()
+                                .position(|other| same(&other))
+                                .unwrap();
+                            self.pending_formatting.remove(index);
+                        }
+                        self.pending_formatting.push(e.clone());
+                    }
+                }
                 self.open.truncate(idx);
             }
         }
@@ -1317,7 +1626,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             if c == b'&' {
-                out.push_str(&self.read_entity());
+                out.push_str(&self.read_entity(true));
             } else {
                 let start = self.pos;
                 while self.pos < self.input.len()
@@ -1333,304 +1642,55 @@ impl<'a> Parser<'a> {
     }
 }
 
+fn processing_instruction(input: &str) -> Option<dom::ProcessingInstructionData> {
+    let input = input.strip_suffix('?').unwrap_or(input);
+    let space = |c| matches!(c, ' ' | '\t' | '\r' | '\n' | '\x0c');
+    let end = input.find(|c| space(c) || c == '?').unwrap_or(input.len());
+    let (target, data) = input.split_at(end);
+    if !target.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        || !target
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        || target.eq_ignore_ascii_case("xml")
+        || target.eq_ignore_ascii_case("xml-stylesheet")
+    {
+        return None;
+    }
+    Some(dom::ProcessingInstructionData {
+        target: target.to_owned(),
+        data: data
+            .trim_start_matches(space)
+            .replace("\r\n", "\n")
+            .replace('\r', "\n"),
+    })
+}
+
 fn is_tag_name_start(c: u8) -> bool {
     c.is_ascii_alphabetic()
 }
 
-fn is_tag_name_char(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'-' || c == b':' || c == b'_'
+fn is_formatting(el: &ElementData) -> bool {
+    el.namespace.is_none()
+        && matches!(
+            el.tag.as_str(),
+            "a" | "b"
+                | "big"
+                | "code"
+                | "em"
+                | "font"
+                | "i"
+                | "nobr"
+                | "s"
+                | "small"
+                | "strike"
+                | "strong"
+                | "tt"
+                | "u"
+        )
 }
 
-/// Decode a named character reference. Returns `None` for unknown names.
-///
-/// Covers the comprehensive HTML5 named character reference set: core, Latin-1
-/// supplement (accented letters, typography, currency), mathematical operators,
-/// Greek letters, arrows, and miscellaneous symbols. Unknown names return `None`
-/// so the tokenizer can pass them through literally.
-fn named_entity(name: &str) -> Option<&'static str> {
-    Some(match name {
-        // --- Core ---
-        "amp" => "&",
-        "lt" => "<",
-        "gt" => ">",
-        "quot" => "\"",
-        "apos" => "'",
-        "nbsp" => "\u{00A0}",
-
-        // --- Latin-1 punctuation & symbols ---
-        "iexcl" => "\u{00A1}",
-        "cent" => "\u{00A2}",
-        "pound" => "\u{00A3}",
-        "curren" => "\u{00A4}",
-        "yen" => "\u{00A5}",
-        "brvbar" => "\u{00A6}",
-        "sect" => "\u{00A7}",
-        "uml" => "\u{00A8}",
-        "copy" => "\u{00A9}",
-        "ordf" => "\u{00AA}",
-        "laquo" => "\u{00AB}",
-        "not" => "\u{00AC}",
-        "shy" => "\u{00AD}",
-        "reg" => "\u{00AE}",
-        "macr" => "\u{00AF}",
-        "deg" => "\u{00B0}",
-        "plusmn" => "\u{00B1}",
-        "sup2" => "\u{00B2}",
-        "sup3" => "\u{00B3}",
-        "acute" => "\u{00B4}",
-        "micro" => "\u{00B5}",
-        "para" => "\u{00B6}",
-        "middot" => "\u{00B7}",
-        "cedil" => "\u{00B8}",
-        "sup1" => "\u{00B9}",
-        "ordm" => "\u{00BA}",
-        "raquo" => "\u{00BB}",
-        "frac14" => "\u{00BC}",
-        "frac12" => "\u{00BD}",
-        "frac34" => "\u{00BE}",
-        "iquest" => "\u{00BF}",
-        "times" => "\u{00D7}",
-        "divide" => "\u{00F7}",
-
-        // --- Latin-1 accented letters (uppercase) ---
-        "Agrave" => "\u{00C0}",
-        "Aacute" => "\u{00C1}",
-        "Acirc" => "\u{00C2}",
-        "Atilde" => "\u{00C3}",
-        "Auml" => "\u{00C4}",
-        "Aring" => "\u{00C5}",
-        "AElig" => "\u{00C6}",
-        "Ccedil" => "\u{00C7}",
-        "Egrave" => "\u{00C8}",
-        "Eacute" => "\u{00C9}",
-        "Ecirc" => "\u{00CA}",
-        "Euml" => "\u{00CB}",
-        "Igrave" => "\u{00CC}",
-        "Iacute" => "\u{00CD}",
-        "Icirc" => "\u{00CE}",
-        "Iuml" => "\u{00CF}",
-        "ETH" => "\u{00D0}",
-        "Ntilde" => "\u{00D1}",
-        "Ograve" => "\u{00D2}",
-        "Oacute" => "\u{00D3}",
-        "Ocirc" => "\u{00D4}",
-        "Otilde" => "\u{00D5}",
-        "Ouml" => "\u{00D6}",
-        "Oslash" => "\u{00D8}",
-        "Ugrave" => "\u{00D9}",
-        "Uacute" => "\u{00DA}",
-        "Ucirc" => "\u{00DB}",
-        "Uuml" => "\u{00DC}",
-        "Yacute" => "\u{00DD}",
-        "THORN" => "\u{00DE}",
-        "szlig" => "\u{00DF}",
-
-        // --- Latin-1 accented letters (lowercase) ---
-        "agrave" => "\u{00E0}",
-        "aacute" => "\u{00E1}",
-        "acirc" => "\u{00E2}",
-        "atilde" => "\u{00E3}",
-        "auml" => "\u{00E4}",
-        "aring" => "\u{00E5}",
-        "aelig" => "\u{00E6}",
-        "ccedil" => "\u{00E7}",
-        "egrave" => "\u{00E8}",
-        "eacute" => "\u{00E9}",
-        "ecirc" => "\u{00EA}",
-        "euml" => "\u{00EB}",
-        "igrave" => "\u{00EC}",
-        "iacute" => "\u{00ED}",
-        "icirc" => "\u{00EE}",
-        "iuml" => "\u{00EF}",
-        "eth" => "\u{00F0}",
-        "ntilde" => "\u{00F1}",
-        "ograve" => "\u{00F2}",
-        "oacute" => "\u{00F3}",
-        "ocirc" => "\u{00F4}",
-        "otilde" => "\u{00F5}",
-        "ouml" => "\u{00F6}",
-        "oslash" => "\u{00F8}",
-        "ugrave" => "\u{00F9}",
-        "uacute" => "\u{00FA}",
-        "ucirc" => "\u{00FB}",
-        "uuml" => "\u{00FC}",
-        "yacute" => "\u{00FD}",
-        "thorn" => "\u{00FE}",
-        "yuml" => "\u{00FF}",
-
-        // --- Latin Extended / letterlike ---
-        "OElig" => "\u{0152}",
-        "oelig" => "\u{0153}",
-        "Scaron" => "\u{0160}",
-        "scaron" => "\u{0161}",
-        "Yuml" => "\u{0178}",
-        "fnof" => "\u{0192}",
-        "circ" => "\u{02C6}",
-        "tilde" => "\u{02DC}",
-
-        // --- Greek (uppercase) ---
-        "Alpha" => "\u{0391}",
-        "Beta" => "\u{0392}",
-        "Gamma" => "\u{0393}",
-        "Delta" => "\u{0394}",
-        "Epsilon" => "\u{0395}",
-        "Zeta" => "\u{0396}",
-        "Eta" => "\u{0397}",
-        "Theta" => "\u{0398}",
-        "Iota" => "\u{0399}",
-        "Kappa" => "\u{039A}",
-        "Lambda" => "\u{039B}",
-        "Mu" => "\u{039C}",
-        "Nu" => "\u{039D}",
-        "Xi" => "\u{039E}",
-        "Omicron" => "\u{039F}",
-        "Pi" => "\u{03A0}",
-        "Rho" => "\u{03A1}",
-        "Sigma" => "\u{03A3}",
-        "Tau" => "\u{03A4}",
-        "Upsilon" => "\u{03A5}",
-        "Phi" => "\u{03A6}",
-        "Chi" => "\u{03A7}",
-        "Psi" => "\u{03A8}",
-        "Omega" => "\u{03A9}",
-
-        // --- Greek (lowercase) ---
-        "alpha" => "\u{03B1}",
-        "beta" => "\u{03B2}",
-        "gamma" => "\u{03B3}",
-        "delta" => "\u{03B4}",
-        "epsilon" => "\u{03B5}",
-        "zeta" => "\u{03B6}",
-        "eta" => "\u{03B7}",
-        "theta" => "\u{03B8}",
-        "iota" => "\u{03B9}",
-        "kappa" => "\u{03BA}",
-        "lambda" => "\u{03BB}",
-        "mu" => "\u{03BC}",
-        "nu" => "\u{03BD}",
-        "xi" => "\u{03BE}",
-        "omicron" => "\u{03BF}",
-        "pi" => "\u{03C0}",
-        "rho" => "\u{03C1}",
-        "sigmaf" => "\u{03C2}",
-        "sigma" => "\u{03C3}",
-        "tau" => "\u{03C4}",
-        "upsilon" => "\u{03C5}",
-        "phi" => "\u{03C6}",
-        "chi" => "\u{03C7}",
-        "psi" => "\u{03C8}",
-        "omega" => "\u{03C9}",
-        "thetasym" => "\u{03D1}",
-        "upsih" => "\u{03D2}",
-        "piv" => "\u{03D6}",
-
-        // --- General punctuation / typography ---
-        "ensp" => "\u{2002}",
-        "emsp" => "\u{2003}",
-        "thinsp" => "\u{2009}",
-        "zwnj" => "\u{200C}",
-        "zwj" => "\u{200D}",
-        "lrm" => "\u{200E}",
-        "rlm" => "\u{200F}",
-        "ndash" => "\u{2013}",
-        "mdash" => "\u{2014}",
-        "lsquo" => "\u{2018}",
-        "rsquo" => "\u{2019}",
-        "sbquo" => "\u{201A}",
-        "ldquo" => "\u{201C}",
-        "rdquo" => "\u{201D}",
-        "bdquo" => "\u{201E}",
-        "dagger" => "\u{2020}",
-        "Dagger" => "\u{2021}",
-        "bull" => "\u{2022}",
-        "hellip" => "\u{2026}",
-        "permil" => "\u{2030}",
-        "prime" => "\u{2032}",
-        "Prime" => "\u{2033}",
-        "lsaquo" => "\u{2039}",
-        "rsaquo" => "\u{203A}",
-        "oline" => "\u{203E}",
-        "frasl" => "\u{2044}",
-        "euro" => "\u{20AC}",
-
-        // --- Letterlike symbols ---
-        "weierp" => "\u{2118}",
-        "image" => "\u{2111}",
-        "real" => "\u{211C}",
-        "trade" => "\u{2122}",
-        "alefsym" => "\u{2135}",
-
-        // --- Arrows ---
-        "larr" => "\u{2190}",
-        "uarr" => "\u{2191}",
-        "rarr" => "\u{2192}",
-        "darr" => "\u{2193}",
-        "harr" => "\u{2194}",
-        "crarr" => "\u{21B5}",
-        "lArr" => "\u{21D0}",
-        "uArr" => "\u{21D1}",
-        "rArr" => "\u{21D2}",
-        "dArr" => "\u{21D3}",
-        "hArr" => "\u{21D4}",
-
-        // --- Mathematical operators ---
-        "forall" => "\u{2200}",
-        "part" => "\u{2202}",
-        "exist" => "\u{2203}",
-        "empty" => "\u{2205}",
-        "nabla" => "\u{2207}",
-        "isin" => "\u{2208}",
-        "notin" => "\u{2209}",
-        "ni" => "\u{220B}",
-        "prod" => "\u{220F}",
-        "sum" => "\u{2211}",
-        "minus" => "\u{2212}",
-        "lowast" => "\u{2217}",
-        "radic" => "\u{221A}",
-        "prop" => "\u{221D}",
-        "infin" => "\u{221E}",
-        "ang" => "\u{2220}",
-        "and" => "\u{2227}",
-        "or" => "\u{2228}",
-        "cap" => "\u{2229}",
-        "cup" => "\u{222A}",
-        "int" => "\u{222B}",
-        "there4" => "\u{2234}",
-        "sim" => "\u{223C}",
-        "cong" => "\u{2245}",
-        "asymp" => "\u{2248}",
-        "ne" => "\u{2260}",
-        "equiv" => "\u{2261}",
-        "le" => "\u{2264}",
-        "ge" => "\u{2265}",
-        "sub" => "\u{2282}",
-        "sup" => "\u{2283}",
-        "nsub" => "\u{2284}",
-        "sube" => "\u{2286}",
-        "supe" => "\u{2287}",
-        "oplus" => "\u{2295}",
-        "otimes" => "\u{2297}",
-        "perp" => "\u{22A5}",
-        "sdot" => "\u{22C5}",
-
-        // --- Miscellaneous technical ---
-        "lceil" => "\u{2308}",
-        "rceil" => "\u{2309}",
-        "lfloor" => "\u{230A}",
-        "rfloor" => "\u{230B}",
-        "lang" => "\u{2329}",
-        "rang" => "\u{232A}",
-
-        // --- Geometric / misc symbols ---
-        "loz" => "\u{25CA}",
-        "spades" => "\u{2660}",
-        "clubs" => "\u{2663}",
-        "hearts" => "\u{2665}",
-        "diams" => "\u{2666}",
-        "star" => "\u{2606}",
-
-        _ => return None,
-    })
+fn is_tag_name_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'-' || c == b':' || c == b'_'
 }
 
 #[cfg(test)]
@@ -1719,6 +1779,19 @@ mod tests {
     }
 
     #[test]
+    fn image_alias_is_void_only_in_html() {
+        let doc = parse("<IMAGE src=photo.jpg srcset='small.jpg 320w'></image>caption<svg><image href='art.png'/><foreignObject><image src=icon.png></foreignObject></svg>");
+        let body = children(&doc, body_of(&doc));
+        assert!(matches!(&doc.get(body[0]).data, NodeData::Element(el)
+            if el.tag=="img" && el.attrs.get("src").map(String::as_str)==Some("photo.jpg") && el.attrs.get("srcset").map(String::as_str)==Some("small.jpg 320w")));
+        assert_eq!(text_of(&doc, body[1]), Some("caption"));
+        let svg = children(&doc, body[2]);
+        assert!(matches!(&doc.get(svg[0]).data,NodeData::Element(el)
+            if el.tag=="image" && el.namespace.as_deref()==Some(SVG_NS)));
+        assert_eq!(tag_of(&doc, children(&doc, svg[1])[0]), "img");
+    }
+
+    #[test]
     fn void_element_has_no_children_and_siblings_attach() {
         let doc = parse("<div><img src=x>after</div>");
         let div = children(&doc, body_of(&doc))[0];
@@ -1751,11 +1824,28 @@ mod tests {
     }
 
     #[test]
+    fn legacy_references_use_the_longest_match_and_respect_attribute_boundaries() {
+        let doc = parse(
+            r#"<textarea title='&AMP &AMP1 &notit; &copy= &copy;X &copy!' data-x=&ampX>&AMP &notin; &notit; &apos &copy= &AMp;</textarea>"#,
+        );
+        let area = children(&doc, body_of(&doc))[0];
+        let NodeData::Element(el) = &doc.get(area).data else {
+            panic!("expected textarea")
+        };
+        assert_eq!(el.attrs["title"], "& &AMP1 &notit; &copy= ©X ©!");
+        assert_eq!(el.attrs["data-x"], "&ampX");
+        assert_eq!(
+            text_of(&doc, children(&doc, area)[0]),
+            Some("& ∉ ¬it; &apos ©= &AMp;")
+        );
+    }
+
+    #[test]
     fn unknown_entity_passes_through() {
-        let doc = parse("<p>5 &notreal; x</p>");
+        let doc = parse("<p>5 &unknown; x</p>");
         let p = children(&doc, body_of(&doc))[0];
         let t = children(&doc, p)[0];
-        assert_eq!(text_of(&doc, t), Some("5 &notreal; x"));
+        assert_eq!(text_of(&doc, t), Some("5 &unknown; x"));
     }
 
     #[test]
@@ -1767,6 +1857,29 @@ mod tests {
             NodeData::Comment(s) => assert_eq!(s, " hello "),
             other => panic!("expected comment, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn processing_instructions_preserve_target_case_and_normalize_data() {
+        let doc =
+            parse("<div><?_Foo-2  a\r\nb\0??><?t><?XML-stylesheet?><?bad=target?><?unfinished");
+        let div = children(&doc, body_of(&doc))[0];
+        let nodes = children(&doc, div);
+        assert_eq!(nodes.len(), 4);
+        let NodeData::ProcessingInstruction(pi) = &doc.get(nodes[0]).data else {
+            panic!("expected instruction")
+        };
+        assert_eq!(pi.target, "_Foo-2");
+        assert_eq!(pi.data, "a\nb\u{fffd}?");
+        assert!(
+            matches!(&doc.get(nodes[1]).data, NodeData::ProcessingInstruction(pi) if pi.target == "t" && pi.data.is_empty())
+        );
+        assert!(
+            matches!(&doc.get(nodes[2]).data, NodeData::Comment(data) if data == "?XML-stylesheet?")
+        );
+        assert!(
+            matches!(&doc.get(nodes[3]).data, NodeData::Comment(data) if data == "?bad=target?")
+        );
     }
 
     #[test]
@@ -2052,6 +2165,26 @@ mod tests {
     }
 
     #[test]
+    fn stray_nested_row_closer_keeps_following_content_in_the_outer_cell() {
+        for group in ["", "<tbody>"] {
+            let doc = parse(&format!("<table><tr><td><table>{group}<tr><td>A</td></tr></tr><td>B<td>C</tr></table><p>after</p></td></tr></table>"));
+            let table = children(&doc, body_of(&doc))[0];
+            let outer = children(&doc, children(&doc, table)[0])[0];
+            let contents = children(&doc, outer);
+            assert_eq!(tag_of(&doc, contents[1]), "p");
+            let parent = if group.is_empty() {
+                contents[0]
+            } else {
+                children(&doc, contents[0])[0]
+            };
+            let rows = children(&doc, parent);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(tag_of(&doc, rows[1]), "tr");
+            assert_eq!(children(&doc, rows[1]).len(), 2);
+        }
+    }
+
+    #[test]
     fn omitted_table_end_tags_close_cells_and_rows_in_the_nearest_table() {
         let doc = parse(
             "<table><tr><th>A<td><b>B<td>C<tr><td><table><tr><td>D<td>E</table><td>F</table>",
@@ -2087,6 +2220,21 @@ mod tests {
             assert!(tables.into_iter().all(|id| tag_of(&doc, id) == "table"));
             assert_eq!(tag_of(&doc, body[1]), "p");
         }
+    }
+
+    #[test]
+    fn formatting_across_a_center_keeps_the_break_inside_the_block() {
+        let doc = parse("<b><center><font color=green>title</b></a><br>links</center>");
+        let body = children(&doc, body_of(&doc));
+        assert_eq!(body.len(), 2);
+        let center = body[1];
+        assert_eq!(tag_of(&doc, center), "center");
+        let runs = children(&doc, center);
+        assert_eq!(tag_of(&doc, runs[0]), "b");
+        assert_eq!(tag_of(&doc, runs[1]), "font");
+        let links = children(&doc, runs[1]);
+        assert_eq!(tag_of(&doc, links[0]), "br");
+        assert_eq!(text_of(&doc, links[1]), Some("links"));
     }
 
     #[test]

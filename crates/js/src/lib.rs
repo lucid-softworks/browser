@@ -12,6 +12,7 @@ pub(crate) use embedding::*;
 use execution::{
     controlled_engine, execution_budget, ExecutionControl, EXECUTION_BUDGET, EXECUTION_STOPPED,
 };
+pub use execution::{ScriptDecision, ScriptPrompt};
 mod realms;
 mod reflection;
 pub(crate) use realms::*;
@@ -25,13 +26,16 @@ pub(crate) use std::rc::Rc;
 pub(crate) use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) use std::sync::mpsc::{Receiver, Sender};
 pub(crate) use std::sync::Arc;
+mod transport;
+pub use transport::FetchResponse;
 /// Host request callback receiving method, URL, body bytes and JSON headers.
-pub type RequestFetcher = Arc<dyn Fn(&str, &str, &[u8], &str) -> Option<String> + Send + Sync>;
+pub type RequestFetcher =
+    Arc<dyn Fn(&str, &str, &[u8], &str) -> Option<FetchResponse> + Send + Sync>;
 
 /// A completion delivered from a background request thread back to the worker: `(request id,
-/// response-envelope JSON or None on transport error)`. Drained on the worker thread inside
+/// response or None on transport error)`. Drained on the worker thread inside
 /// [`drain_event_loop`] to resolve/reject the pending JS `fetch()` promise.
-type FetchCompletion = (u64, Option<String>);
+type FetchCompletion = (u64, Option<FetchResponse>);
 
 /// A WebSocket event delivered from a background socket thread to the worker: `(socket id, kind,
 /// payload)`. kind `0`=open, `1`=text, `2`=binary(base64), `3`=close("code:reason"), `4`=error.
@@ -45,10 +49,11 @@ type WsEvent = (u64, u8, String);
 type WsOut = (u8, String);
 
 /// Host WebSocket connector (built by the engine, mirroring `request_fetcher`): given
-/// `(url, id, ws_evt_tx)` it spawns the socket thread and returns the per-socket outgoing sender,
+/// `(url, protocols, id, ws_evt_tx)` it spawns the socket thread and returns the per-socket outgoing sender,
 /// or `Err` if the thread couldn't start. Crosses the crate boundary with PRIMITIVE tuples only.
-type WsConnector =
-    Arc<dyn Fn(String, u64, Sender<WsEvent>) -> Result<Sender<WsOut>, String> + Send + Sync>;
+type WsConnector = Arc<
+    dyn Fn(String, String, u64, Sender<WsEvent>) -> Result<Sender<WsOut>, String> + Send + Sync,
+>;
 
 /// A JS execution result: the value rendered as a string (if any) plus any console output
 /// captured during execution.
@@ -92,6 +97,7 @@ struct HostState {
     linked_css: RefCell<LinkedCss>,
     clock_origin: Cell<std::time::Instant>,
     doc: SharedDoc,
+    webdriver_roots: RefCell<HashMap<dom::NodeId, u64>>,
     attribute_names: RefCell<HashMap<dom::NodeId, HashMap<String, creation::Name>>>,
     // Bidirectional template element ↔ content fragment IDs. No JS wrappers are retained.
     template_pairs: RefCell<HashMap<dom::NodeId, dom::NodeId>>,
@@ -108,7 +114,7 @@ struct HostState {
     fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>>,
     /// Host network capability for arbitrary-method requests (method, url, body, headers-JSON),
     /// backing the `__request` native primitive that powers JS `fetch()` with method/headers/body.
-    /// Returns a JSON response *envelope* (see `engine`'s builder) or `None` on transport error.
+    /// Returns an owned response or `None` on transport error.
     /// Distinct from `fetcher` (a GET-only body fetcher) which module loading still relies on.
     /// No-DOM / `run_with_dom` paths install a no-op that always returns `None`.
     ///
@@ -121,6 +127,8 @@ struct HostState {
     /// so storing it in the (non-`Send`) `HostState` is fine. The matching `Receiver` is owned by
     /// the worker thread and drained inside [`drain_event_loop`].
     fetch_tx: Sender<FetchCompletion>,
+    /// Native responses live only for the synchronous invocation of the pending callback.
+    fetch_responses: RefCell<HashMap<String, FetchResponse>>,
     /// Monotonic id source for async `fetch()` requests (handed to JS so it can correlate the
     /// completion). `Atomic` only for `Send`-ability of the closure capture; logically single-thread.
     next_fetch_id: AtomicU64,
@@ -137,6 +145,7 @@ struct HostState {
     ws_evt_tx: Sender<WsEvent>,
     /// Per-socket outgoing senders, keyed by socket id. `__wsSend`/`__wsClose` look up the id here;
     /// a close (kind 3) event removes the entry. The socket thread closes when its receiver drops.
+    ws_connecting: RefCell<std::collections::HashSet<u64>>,
     ws_senders: RefCell<HashMap<u64, Sender<WsOut>>>,
     /// Monotonic id source for WebSocket connections (handed to JS so it can correlate events).
     next_ws_id: AtomicU64,
@@ -152,6 +161,7 @@ struct HostState {
     /// inline style on a probe element and immediately reads it back via `getComputedStyle`, so
     /// invalidate-on-mutation is essential for the read to reflect the write.
     dom_version: Cell<u64>,
+    query_index: RefCell<style::QueryIndex>,
     /// Moves with every change that may alter the names `document` exposes: a subtree holding a
     /// named iframe, embed, form, img or object came, went or moved, or one of those got another
     /// `id` or `name`. `__documentNamedInvalidate` scans the document again only when it moved.
@@ -161,6 +171,7 @@ struct HostState {
     /// `dom_version`. Computed entirely in-Session (the JS thread holds the DOM while the engine is
     /// blocked, so we cannot reach the engine's cascade — we run `style::cascade` here ourselves).
     computed_cache: RefCell<Option<style_query::CachedCascade>>,
+    previous_class_style: RefCell<Option<style_query::ClassSnapshot>>,
     /// Individual clipped fragments in paint order, in document CSS pixels.
     hit_regions: RefCell<layout::HitRegions>,
     /// Per-line document CSS rectangles for wrapped inline elements.
@@ -193,17 +204,15 @@ struct HostState {
     /// `layout_rects`. `(natural_width, natural_height)` in CSS px from the decoded bitmap. Read by
     /// the `__naturalSize` primitive backing `img.naturalWidth` / `img.naturalHeight`. Empty until
     /// the first push; a missing/broken image has no entry (reports 0).
+    vector_ratios: RefCell<HashMap<dom::NodeId, f32>>,
     image_natural: RefCell<HashMap<usize, (f32, f32)>>,
     /// Child-frame image completions queued for the next event-loop turn.
     frame_image_loads: RefCell<Vec<usize>>,
-    /// Rasterized RGBA pixels of each `<canvas>` (and decoded `<img>`), keyed by node id, pushed by
-    /// the engine after it rasterizes the display lists. `(width, height, rgba8)` — straight-alpha,
-    /// row-major, 4 bytes/pixel. Backs `ctx.getImageData` and `ctx.drawImage` sizing checks. Empty
-    /// until the first push; reflects the PREVIOUS frame's pixels (a one-render lag — `getImageData`
-    /// after a draw sees the right pixels on the next render).
-    canvas_pixels: RefCell<HashMap<usize, (u32, u32, Vec<u8>)>>,
-    /// Vertical scroll offset (CSS px) at the last push. `__rect` subtracts this to make
-    /// `getBoundingClientRect` viewport-relative. No horizontal scroll is tracked.
+    /// Rendered canvas prefixes for synchronous 2D readback in this realm.
+    canvas_pixels: RefCell<environment::canvas::Readbacks>,
+    /// Document extents and offsets in CSS pixels. Client rectangles subtract both offsets.
+    viewport_scroll_x: Cell<f32>,
+    doc_width: Cell<f32>,
     viewport_scroll_y: Cell<f32>,
     /// Full document content height (CSS px) at the last push. Reported as
     /// `documentElement.scrollHeight` / `body.scrollHeight` so pages that size off the page height work.
@@ -219,6 +228,12 @@ struct HostState {
 }
 
 impl HostState {
+    // Keep virtual timers from racing ahead of a handshake. An open socket
+    // may live indefinitely and must not hold the load drain open.
+    fn waiting_on_network(&self) -> bool {
+        self.in_flight.get() != 0 || !self.ws_connecting.borrow().is_empty()
+    }
+
     fn author_sheets(&self, doc: &dom::Document) -> Rc<[css::Stylesheet]> {
         collect_author_sheets(
             doc,
@@ -246,7 +261,7 @@ impl HostState {
             Rc::new(|_| None),
             Arc::new(|_, _, _, _| None),
             tx,
-            Arc::new(|_, _, _| Err("no WebSocket connector".to_string())),
+            Arc::new(|_, _, _, _| Err("no WebSocket connector".to_string())),
             ws_tx,
             Arc::new(move |_| fb_get.lock().map(|g| g.clone()).unwrap_or_default()),
             Arc::new(move |_, v| {
@@ -278,6 +293,7 @@ impl HostState {
         cookie_setter: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
     ) -> Rc<Self> {
         Rc::new(HostState {
+            webdriver_roots: RefCell::default(),
             pip_activation: Cell::new(false),
             pip_sequence: Cell::new(0),
             linked_css: RefCell::default(),
@@ -292,17 +308,21 @@ impl HostState {
             fetcher,
             request_fetcher,
             fetch_tx,
+            fetch_responses: RefCell::default(),
             next_fetch_id: AtomicU64::new(1),
             in_flight: Cell::new(0),
             ws_connector,
             ws_evt_tx,
+            ws_connecting: RefCell::default(),
             ws_senders: RefCell::new(HashMap::new()),
             next_ws_id: AtomicU64::new(1),
             mutations: RefCell::new(Vec::new()),
             observers_active: Cell::new(false),
             dom_version: Cell::new(0),
+            query_index: RefCell::default(),
             document_names_version: Cell::new(0),
             computed_cache: RefCell::new(None),
+            previous_class_style: RefCell::default(),
             hit_regions: RefCell::default(),
             inline_fragments: RefCell::default(),
             layout_rects: RefCell::new(HashMap::new()),
@@ -313,9 +333,12 @@ impl HostState {
             used_insets: RefCell::new(HashMap::new()),
             grid_tracks: RefCell::default(),
             used_margins: RefCell::new(HashMap::new()),
+            vector_ratios: RefCell::default(),
             image_natural: RefCell::new(HashMap::new()),
             frame_image_loads: RefCell::default(),
-            canvas_pixels: RefCell::new(HashMap::new()),
+            canvas_pixels: RefCell::default(),
+            viewport_scroll_x: Cell::new(0.),
+            doc_width: Cell::new(0.),
             viewport_scroll_y: Cell::new(0.0),
             doc_height: Cell::new(0.0),
             page_url: RefCell::new(String::new()),
@@ -622,6 +645,34 @@ mod tests {
     }
 
     #[test]
+    fn structured_clone_copies_data_from_custom_class_instances() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            class LocationData {
+                constructor(path) { this.path = path; }
+                get inherited() { throw new Error("prototype getter invoked"); }
+                describe() { return this.path; }
+            }
+            const locationData = new LocationData("/workspace");
+            const copy = structuredClone({ items: [locationData], active: locationData });
+            let rejected = false;
+            locationData.callback = () => {};
+            try { structuredClone(locationData); }
+            catch (e) { rejected = e.name === "DataCloneError"; }
+            [copy.active.path, copy.active === copy.items[0], copy.active !== locationData,
+             Object.getPrototypeOf(copy.active) === Object.prototype,
+             !("describe" in copy.active), rejected].join("|")
+            "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(
+            out.value.as_deref(),
+            Some("/workspace|true|true|true|true|true")
+        );
+    }
+
+    #[test]
     fn clone_preserves_buffer_aliases_and_defers_transfer_until_success() {
         let out = env_eval(
             "https://example.com/",
@@ -678,7 +729,7 @@ mod tests {
                    var invalid=!internals.checkValidity() && internals.form===f && c.__formValue==='answer';
                    var a=p.animate([{opacity:0},{opacity:1}],100000); var tracked=p.getAnimations()[0]===a && document.getAnimations()[0]===a; a.cancel();
                    var vt=document.startViewTransition(function(){document.body.setAttribute('data-vt','ran')});
-                   [shown,p.style.display,log.join(','),invalid,tracked,vt.types instanceof Set].join('|')"#
+                   [shown,getComputedStyle(p).display,log.join(','),invalid,tracked,vt.types instanceof Set].join('|')"#
                     .to_string(),
                 "document.body.getAttribute('data-vt')".to_string(),
             ],
@@ -1019,6 +1070,79 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_frame_attribute_methods_use_the_receivers_document() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"(() => {
+            const frame=document.createElement('iframe');
+            document.head.appendChild(frame);
+            const {Element: ForeignElement, Document: ForeignDocument}=frame.contentWindow;
+            const {getAttribute, setAttribute, removeAttribute}=ForeignElement.prototype;
+            const {createElement}=ForeignDocument.prototype;
+            frame.remove();
+            const script=createElement.call(document,'script');
+            if (script.ownerDocument!==document) return 'foreign';
+            Element.prototype.getAttribute=() => 'overridden';
+            setAttribute.call(script,'src','/page.js');
+            const src=getAttribute.call(script,'src');
+            removeAttribute.call(script,'src');
+            return [src,getAttribute.call(script,'src')===null].join();
+        })()"#,
+        );
+        assert_eq!(out.value.as_deref(), Some("/page.js,true"), "{out:?}");
+    }
+
+    #[test]
+    fn document_script_and_storage_descriptors_support_native_method_wrappers() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"(() => {
+            const descriptor = Object.getOwnPropertyDescriptor;
+            for (const key of ["getElementsByTagName", "getElementsByTagNameNS", "getElementsByClassName"]) {
+                const method = descriptor(Document.prototype, key)?.value;
+                if (typeof method !== "function" || descriptor(document, key) || document[key] !== method) return key;
+            }
+            for (const [proto,keys] of [
+                [Document.prototype, ["createElement", "createElementNS", "append", "prepend", "write", "cookie", "getElementsByTagName"]],
+                [Node.prototype, ["parentElement"]],
+                [Element.prototype, ["tagName"]],
+                [HTMLScriptElement.prototype, ["src", "type", "defer", "async"]],
+                [HTMLIFrameElement.prototype, ["src", "height"]],
+                [Storage.prototype, ["setItem", "removeItem"]]
+            ]) {
+                for (const key of keys) {
+                    const desc = descriptor(proto,key);
+                    if (!desc || !desc.configurable) return key;
+                }
+            }
+            let seen = "";
+            const create = Document.prototype.createElement;
+            Document.prototype.createElement = function(...args) {
+                seen += args[0];
+                return create.apply(this,args);
+            };
+            const script = document.createElement("script");
+            script.extra = 1;
+            if (Object.keys(script).join() !== "extra") return "enumeration";
+            const src = descriptor(HTMLScriptElement.prototype,"src");
+            Object.defineProperty(HTMLScriptElement.prototype, "src", {
+                ...src, set(url){ seen += ":" + url; src.set.call(this,url); }
+            });
+            script.src = "/app.js";
+            if (script.src !== "https://example.test/app.js") return script.src;
+            if (descriptor(Element.prototype,"tagName").get.call(script) !== "SCRIPT") return "tag";
+            const set = Storage.prototype.setItem;
+            set.call(sessionStorage,"test","s");
+            set.call(localStorage,"test","l");
+            const result = seen+":"+sessionStorage.test+localStorage.test;
+            Storage.prototype.removeItem.call(localStorage,"test");
+            return result;
+        })()"#,
+        );
+        assert_eq!(out.value.as_deref(), Some("script:/app.js:sl"), "{out:?}");
+    }
+
+    #[test]
     fn prototype_child_getters_support_repeated_toolbar_updates() {
         let (doc, _) = doc_with_body("");
         let (_, out) = run_with_dom(
@@ -1083,6 +1207,25 @@ mod tests {
     }
 
     #[test]
+    fn late_definition_upgrades_hosts_in_closed_shadow_roots() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const root = document.body.attachShadow({mode: 'closed'});
+            root.innerHTML = '<nested-host></nested-host>';
+            customElements.define('nested-host', class extends HTMLElement {
+                constructor() {
+                    super();
+                    this.attachShadow({mode: 'open'}).innerHTML = '<button>nested</button>';
+                }
+            });
+            root.querySelector('nested-host').shadowRoot.querySelector('button').textContent
+        "#,
+        );
+        assert_eq!(out.value.as_deref(), Some("nested"), "{out:?}");
+    }
+
+    #[test]
     fn selectors_do_not_cross_shadow_roots() {
         let (doc, _) = doc_with_body("");
         let (_, out) = run_with_dom(
@@ -1131,6 +1274,59 @@ mod tests {
         );
         assert_eq!(out[0].error, None, "{:?}", out[0]);
         assert_eq!(out[0].value.as_deref(), Some("true|updated|updated"));
+    }
+
+    #[test]
+    fn queued_scripts_check_their_document_at_execution() {
+        let (session, _, outputs) = Session::new(
+            html::parse("<body><iframe></iframe></body>"),
+            vec![r#"
+                var events = [];
+                const other = document.implementation.createHTMLDocument('');
+                function prepare(name, module) {
+                    const parent = document.createElement('div');
+                    const script = document.createElement('script');
+                    script.id = name;
+                    if (module) script.type = 'module';
+                    script.src = '/' + name + '.js';
+                    script.onload = () => events.push(name + ':load');
+                    script.onerror = () => events.push(name + ':error');
+                    parent.appendChild(script);
+                    document.body.appendChild(parent);
+                    return parent;
+                }
+                other.body.appendChild(prepare('away', false));
+                const detached = prepare('detached', true);
+                other.body.appendChild(detached);
+                detached.remove();
+                const frame = document.querySelector('iframe').contentDocument;
+                frame.body.appendChild(prepare('adopted', true));
+                const back = prepare('back', true);
+                other.body.appendChild(back);
+                document.body.appendChild(back);
+                prepare('removed', false).remove();
+            "#
+            .into()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.com/",
+            Box::new(|url| {
+                let name = url
+                    .strip_prefix("https://example.com/")?
+                    .strip_suffix(".js")?;
+                Some((format!("events.push('{name}');"), "text/javascript".into()))
+            }),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(outputs.iter().all(|o| o.error.is_none()), "{outputs:?}");
+        assert_eq!(
+            session.repl_eval("events.join('|')").0,
+            "back|back:load|removed|removed:load"
+        );
     }
 
     #[test]
@@ -1199,6 +1395,116 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_script_referrer_uses_document_origin_and_respects_policy() {
+        let (session, _, outputs) = Session::new(
+            html::parse("<head><base href='https://assets.test/'></head><body></body>"),
+            vec![r#"
+            var events = [];
+            function add(src, policy) {
+                let s = document.createElement('script');
+                s.src = src;
+                if (policy) s.setAttribute('referrerpolicy', policy);
+                document.head.appendChild(s);
+            }
+            add('first.js');
+            add('second.js','no-referrer');
+            add('http://cdn.test/plain.js');
+            "#
+            .into()],
+            Vec::new(),
+            HashMap::new(),
+            "https://site.test:8443/private?query#anchor",
+            Box::new(|_| Some(("events.push('omitted')".into(), "text/javascript".into()))),
+            Arc::new(|_, url, _, headers| {
+                assert_eq!(url, "https://assets.test/first.js");
+                assert_eq!(headers, r#"{"Referer":"https://site.test:8443/"}"#);
+                Some(FetchResponse::Http {
+                    status: 200,
+                    status_text: "OK".into(),
+                    url: url.into(),
+                    content_type: "text/javascript".into(),
+                    headers: vec![],
+                    body: b"events.push('origin')".to_vec(),
+                })
+            }),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(outputs.iter().all(|out| out.error.is_none()), "{outputs:?}");
+        assert_eq!(
+            session.repl_eval("events.join('|')").0,
+            "origin|omitted|omitted"
+        );
+    }
+
+    #[test]
+    fn legacy_java_probe_reports_no_plugin() {
+        assert_eq!(
+            env_eval("https://example.com/", "navigator.javaEnabled()")
+                .value
+                .as_deref(),
+            Some("false")
+        );
+    }
+
+    #[test]
+    fn legacy_expiry_dates_match_local_midnight() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"new Date("07/01/2020").getTime() === new Date(2020, 6, 1).getTime()"#,
+        );
+        assert_eq!(out.value.as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn window_load_waits_for_dynamic_modules_and_failed_scripts() {
+        let script = r#"
+            window.order = [];
+            window.setTimeout = () => { throw new Error('page timer called'); };
+            document.addEventListener('DOMContentLoaded', () => order.push('dom'));
+            const module = document.createElement('script');
+            module.type = 'module';
+            module.src = '/frontend.js';
+            module.onload = () => order.push('module');
+            document.head.appendChild(module);
+        "#;
+        let (session, _, _) = Session::new(
+            html::parse("<body></body>"),
+            vec![script.into()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.com/",
+            Box::new(|url| {
+                (url == "https://example.com/frontend.js").then(|| {
+                    (
+                        r#"
+                    window.order.push(document.readyState);
+                    window.addEventListener('load', () => window.order.push(document.readyState));
+                    Promise.resolve().then(() => {
+                        const missing = document.createElement('script');
+                        missing.src = '/missing.js';
+                        missing.onerror = () => window.order.push('error');
+                        document.head.appendChild(missing);
+                    });
+                "#
+                        .into(),
+                        "text/javascript".into(),
+                    )
+                })
+            }),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        let (value, _, _) = session.repl_eval("order.join('|')");
+        assert_eq!(value, "dom|interactive|module|error|complete");
+    }
+
+    #[test]
     fn dynamic_classic_scripts_execute_once_with_current_script() {
         let doc = html::parse("<body></body>");
         let (session, _, outputs) = Session::new(
@@ -1259,9 +1565,9 @@ mod tests {
             vec![r#"
             var input = document.getElementById('f'), values = [];
             input.addEventListener('change', () => values.push(input.value));
-            __handleKeyInput(input.__node, 'a', 'KeyA');
-            __handleKeyInput(input.__node, 'Enter', 'Enter');
-            __handleKeyInput(input.__node, 'Enter', 'Enter');
+            hostTestBridge.__handleKeyInput(input.__node, 'a', 'KeyA');
+            hostTestBridge.__handleKeyInput(input.__node, 'Enter', 'Enter');
+            hostTestBridge.__handleKeyInput(input.__node, 'Enter', 'Enter');
             values.join('|')
         "#
             .into()],
@@ -1414,6 +1720,32 @@ mod tests {
     }
 
     #[test]
+    fn screen_orientation_accepts_and_removes_viewport_change_listeners() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const orientation=screen.orientation;
+            const changes=[];
+            function changed(e){changes.push(e.target===orientation)}
+            for(const [object,event] of [[visualViewport,'resize'],[orientation,'change'],[window,'focus']]){
+                object.addEventListener(event,changed);
+            }
+            orientation.dispatchEvent(new Event('change'));
+            orientation.removeEventListener('change',changed);
+            orientation.dispatchEvent(new Event('change'));
+            [orientation instanceof ScreenOrientation, orientation instanceof EventTarget,
+             orientation===screen.orientation, orientation.type, orientation.angle,
+             changes.length, changes[0]].join()
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true,true,true,landscape-primary,0,1,true")
+        );
+    }
+
+    #[test]
     fn visual_viewport_tracks_desktop_size_and_dispatches_resize() {
         let (session, _, outputs) = Session::new(
             html::parse("<body></body>"),
@@ -1439,7 +1771,7 @@ mod tests {
             )
             .0;
         assert_eq!(metrics, "true|true|true|true|1|0|0|0|0");
-        session.set_viewport_scroll(80.);
+        session.set_viewport_scroll(0., 80.);
         assert_eq!(
             session.repl_eval("vp.pageTop + ':' + vp.offsetTop").0,
             "80:0"
@@ -1544,13 +1876,40 @@ mod tests {
             var b = document.getElementById('b'), log = [];
             ['mousedown', 'mouseup', 'click'].forEach(type => b.addEventListener(type,
                 e => log.push([e.type, e.button, e.buttons, e.which].join(':'))));
-            ['mousedown', 'mouseup', 'click'].forEach(type => __dispatchSyntheticEvent(b.__node, type, {button:0}));
+            ['mousedown', 'mouseup', 'click'].forEach(type => hostTestBridge.__dispatchSyntheticEvent(b.__node, type, {button:0}));
             log.join('|')
         "#.into()], "https://example.com/");
         assert_eq!(out[0].error, None, "{:?}", out[0]);
         assert_eq!(
             out[0].value.as_deref(),
             Some("mousedown:0:1:1|mouseup:0:0:1|click:0:0:1")
+        );
+    }
+
+    #[test]
+    fn text_decoder_validates_labels_and_uses_the_resolved_encoding() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const rejects = label => {
+                try { new TextDecoder(label); } catch (e) { return e instanceof RangeError; }
+                return false;
+            };
+            const bad = ['unknown', '', '  ', null, 'replacement', 'iso-2022-cn',
+                         '\vutf8', 'utf8\u00a0', '\x00utf8', 'utf8\u2028', 'utf 8'];
+            const decoder = new TextDecoder('\t\n\r\f LaTiN1 ');
+            const wide = new TextDecoder('UTF-16');
+            [bad.every(rejects), new TextDecoder(undefined).encoding,
+             new TextDecoder({toString: () => ' uTf8 '}).encoding, decoder.encoding,
+             decoder.decode(new Uint8Array([128])), wide.encoding,
+             wide.decode(new Uint8Array([255,254,65]), {stream:true}) +
+             wide.decode(new Uint8Array([0]))].join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|utf-8|utf-8|windows-1252|€|utf-16le|A"),
+            "{out:?}"
         );
     }
 
@@ -1612,6 +1971,67 @@ mod tests {
         assert_eq!(
             out[0].value.as_deref(),
             Some("ei_full:3:5|ei_tight:1:1|ei_surr:2:4|ei_nofit:0:0|dec:hé|bad:\u{fffd}|bom:A|ibom:2|fatal:true|stream:0:é")
+        );
+    }
+
+    #[test]
+    fn scoped_queries_bind_the_receiver_in_an_independent_xml_document() {
+        let (doc, _) = doc_with_body("");
+        let script = r#"
+            const feed = new DOMParser().parseFromString(
+                "<feed><entry><title>A</title><html><title>B</title></html></entry></feed>",
+                "application/xml"
+            );
+            const entries = feed.querySelectorAll(":root > entry");
+            const entry = entries[0];
+            [
+                entries.length,
+                feed.querySelectorAll(":root").length,
+                feed.querySelector(":scope > entry") === entry,
+                entry.querySelector(":scope > title").textContent,
+                entry.querySelectorAll(":is(:scope) > title").length,
+                entry.matches(":scope"),
+                entry.matches(":root"),
+                document.querySelector(":root") === document.documentElement
+            ].join("|")
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("1|1|true|A|1|true|false|true"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn borrowed_document_queries_and_traversal_use_the_parsed_tree() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const inert = document.createElement("template").content.ownerDocument;
+                const parsed = new DOMParser().parseFromString(
+                    "<body><main class='box'>Loading</main></body>", "text/html"
+                );
+                const body = inert.getElementsByTagName.call(parsed, "body")[0];
+                const list = inert.getElementsByClassName.call(parsed, "box");
+                const main = inert.querySelector.call(parsed, "main");
+                const it = inert.createNodeIterator.call(parsed, body, NodeFilter.SHOW_ELEMENT);
+                const walker = parsed.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+                const first = it.nextNode(), next = it.nextNode();
+                const copy = main.cloneNode(true);
+                body.appendChild(copy);
+                [body === parsed.body, first === body, next === main, list.length,
+                    walker.nextNode().data, document.querySelector("main") === null,
+                    inert.querySelectorAll("main").length].join("|")
+            "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].error, None, "{out:?}");
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|true|true|2|Loading|true|0")
         );
     }
 
@@ -1792,6 +2212,103 @@ mod tests {
         assert!(v.contains("ser-round:ok"), "xmlserializer roundtrip: {}", v);
         assert!(v.contains("frag:ok"), "createDocumentFragment: {}", v);
         assert!(v.contains("resp-like:ok"), "responseXML-like: {}", v);
+    }
+
+    #[test]
+    fn indexeddb_deactivates_after_listener_microtasks_and_yields_to_timers() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const open = indexedDB.open("checkpoints");
+            open.onupgradeneeded = () => open.result.createObjectStore("items");
+            open.onsuccess = () => {
+                const db = open.result;
+                const store = db.transaction("items").objectStore("items");
+                function probe(label, s) {
+                    try { s.get(1); console.log(label, "active"); }
+                    catch (e) { console.log(label, e.name); }
+                }
+                probe("creation", store);
+                Promise.resolve().then(() => queueMicrotask(() => probe("nested", store)));
+                let other, count = 0;
+                const request = store.get(1);
+                request.addEventListener("success", () => {
+                    other = db.transaction("items").objectStore("items");
+                    Promise.resolve().then(() => probe("promise", other));
+                });
+                request.addEventListener("success", () => {
+                    probe("own", store);
+                    probe("other", other);
+                    function spin() {
+                        if (++count < 4) store.get(1).onsuccess = spin;
+                    }
+                    spin();
+                    setTimeout(() => {
+                        console.log("timer", count);
+                        probe("timer", store);
+                    }, 0);
+                });
+            };
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.console,
+            [
+                "creation active",
+                "nested active",
+                "promise active",
+                "own active",
+                "other TransactionInactiveError",
+                "timer 1",
+                "timer TransactionInactiveError"
+            ]
+        );
+    }
+
+    #[test]
+    fn indexeddb_aborted_upgrade_does_not_report_open_success() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const open = indexedDB.open("abort-upgrade");
+            open.onupgradeneeded = () => {
+                const tx = open.transaction;
+                tx.onabort = () => console.log("aborted");
+                tx.abort();
+            };
+            open.onsuccess = () => console.log("unexpected success");
+            open.onerror = () => console.log(open.error.name, open.transaction === null);
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.console, ["aborted", "AbortError true"]);
+    }
+
+    #[test]
+    fn indexeddb_upgrade_waits_for_requests_but_deactivates_before_the_next_task() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const open = indexedDB.open("upgrade-checkpoint");
+            open.onupgradeneeded = () => {
+                const store = open.result.createObjectStore("items");
+                Promise.resolve().then(() => {
+                    store.put("value", 1).onsuccess = () => console.log("written");
+                });
+                setTimeout(() => {
+                    try { store.get(1); }
+                    catch (error) { console.log(error.name); }
+                }, 0);
+            };
+            open.onsuccess = () => console.log("opened", open.transaction === null);
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.console,
+            ["TransactionInactiveError", "written", "opened true"]
+        );
     }
 
     #[test]
@@ -2265,14 +2782,14 @@ mod tests {
                     step("fragment", function () { var f = document.createDocumentFragment(); f.appendChild(kept); box.appendChild(f); }, "IMG");
                     step("range", function () { var g = document.createRange(); g.selectNodeContents(box); g.deleteContents(); }, "none");
 
-                    var before = __documentNamesVersion();
+                    var before = hostTestBridge.__documentNamesVersion();
                     for (var i = 0; i < 50; i++) {
                       var row = document.createElement("div"); row.id = "row" + i;
                       row.innerHTML = "<img src=a.png><form></form><a name=pay>x</a>";
                       box.appendChild(row);
                     }
                     box.replaceChildren();
-                    r.push("unnamed rows scan nothing:" + (__documentNamesVersion() === before));
+                    r.push("unnamed rows scan nothing:" + (hostTestBridge.__documentNamesVersion() === before));
                     r.join("|")"#
                 .to_string()],
             "https://example.com/",
@@ -2297,10 +2814,11 @@ mod tests {
                     var b = document.createElement("span"); b.textContent = "B";
                     p.append(a); p.prepend(b);
                     r.push("pre:" + p.firstChild.textContent + ":" + p.lastChild.textContent);
-                    var inp = document.createElement("input"); inp.setAttribute("step", "2"); inp.value = "5";
+                    var inp = document.createElement("input"); inp.type = "number";
+                    inp.setAttribute("value", "5"); inp.setAttribute("step", "2"); inp.value = "5";
                     inp.stepUp(); r.push("up:" + inp.value);
                     inp.stepDown(3); r.push("down:" + inp.value);
-                    inp.value = "hello"; inp.select(); r.push("sel:" + inp.selectionStart + ":" + inp.selectionEnd);
+                    inp.type = "text"; inp.value = "hello"; inp.select(); r.push("sel:" + inp.selectionStart + ":" + inp.selectionEnd);
                     inp.setSelectionRange(1, 3); r.push("ssr:" + inp.selectionStart + ":" + inp.selectionEnd);
                     var v = document.createElement("video");
                     r.push("play:" + (typeof v.play().then) + ":" + v.addTextTrack("subtitles").kind);
@@ -2577,7 +3095,7 @@ mod tests {
             "https://example.test/",
             r#"
             let a=document.createElement("link"),b=document.createElement("link");
-            let descriptor=el=>Object.getOwnPropertyDescriptor(el,"href");
+            let descriptor=el=>Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),"href");
             a.nonce="secret";
             b.setAttribute("nonce","attribute");
             descriptor(a).set.call(b,"/styles.css");
@@ -2843,6 +3361,284 @@ mod tests {
     }
 
     #[test]
+    fn aria_string_reflection_maps_names_and_keeps_elements_separate() {
+        // The ARIA name table is shared by every element, so check the lowercased content attribute
+        // names, both directions, null removal, and that two elements don't share state.
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_with_dom(
+            doc,
+            vec![r#"var r = [];
+                    var a = document.createElement("div"), b = document.createElement("input");
+                    r.push(a.ariaLabel === null);
+                    a.ariaLabel = "one"; b.ariaBrailleRoleDescription = "two";
+                    r.push(a.getAttribute("aria-label"));
+                    r.push(b.getAttribute("aria-brailleroledescription"));
+                    r.push(b.ariaLabel === null);
+                    b.setAttribute("aria-colindextext", "three");
+                    r.push(b.ariaColIndexText);
+                    r.push(a.ariaColIndexText === null);
+                    a.ariaLabel = null;
+                    r.push(a.hasAttribute("aria-label"));
+                    r.push("ariaValueText" in a);
+                    r.join("|")"#
+                .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|one|two|true|three|true|false|true")
+        );
+    }
+
+    #[test]
+    fn reflected_attributes_live_on_interface_prototypes() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    var r = [];
+                    var own = function (o, k) { return Object.prototype.hasOwnProperty.call(o, k); };
+                    var div = document.createElement("div"), td = document.createElement("td");
+                    // Declared once, by the interface that owns them.
+                    r.push(!own(div, "title") && own(HTMLElement.prototype, "title"));
+                    r.push(!own(div, "ariaLabel") && own(Element.prototype, "ariaLabel"));
+                    r.push(!own(td, "colSpan") && own(HTMLTableCellElement.prototype, "colSpan"));
+                    r.push(!("colSpan" in div));
+                    // Each element still reads and writes its own attributes.
+                    var other = document.createElement("td");
+                    td.colSpan = 3; other.title = "t";
+                    r.push(td.getAttribute("colspan") === "3" && other.colSpan === 1 && td.title === "");
+                    // Attributes with their own behaviour keep it.
+                    var input = document.createElement("input");
+                    input.value = "typed"; input.name = "n";
+                    r.push(input.value === "typed" && input.getAttribute("name") === "n");
+                    // The namespace, not the tag name, decides which attributes an element has.
+                    var svgA = document.createElementNS("http://www.w3.org/2000/svg", "a");
+                    r.push(!("title" in svgA) && "tabIndex" in svgA && "ariaLabel" in svgA);
+                    var feFuncR = document.createElementNS("http://www.w3.org/2000/svg", "feFuncR");
+                    r.push(feFuncR instanceof SVGElement && "ariaLabel" in feFuncR);
+                    r.push(!("ariaLabel" in document.createTextNode("x")));
+                    // An attribute has no meaning without an element.
+                    try { HTMLElement.prototype.title; r.push(false); } catch (e) { r.push(e instanceof TypeError); }
+                    return r.join(",");
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true,true,true,true,true,true,true,true,true,true"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn reflected_accessors_refuse_elements_of_other_interfaces() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    var r = [];
+                    function accessor(ctor, name) { return Object.getOwnPropertyDescriptor(ctor.prototype, name); }
+                    function refuses(f) { try { f(); return false; } catch (e) { return e instanceof TypeError; } }
+                    var span = accessor(HTMLTableCellElement, "colSpan").set;
+                    var div = document.createElement("div");
+                    r.push("div:" + refuses(function () { span.call(div, 3); }) + ":" + div.hasAttribute("colspan"));
+                    var original = Object.getPrototypeOf(HTMLDivElement.prototype);
+                    try {
+                        Object.setPrototypeOf(HTMLDivElement.prototype, HTMLTableCellElement.prototype);
+                        if (!refuses(function () { span.call(div, 3); }) || div.hasAttribute("colspan")) return "forged interface";
+                    } finally {
+                        Object.setPrototypeOf(HTMLDivElement.prototype, original);
+                    }
+                    var row = document.createElement("tr");
+                    ["td", "th"].forEach(function (tag) { span.call(row.appendChild(document.createElement(tag)), 3); });
+                    r.push(row.innerHTML);
+                    // What the element is counts, not the prototype that script gave its wrapper.
+                    Object.setPrototypeOf(div, HTMLTableCellElement.prototype);
+                    r.push("as td:" + refuses(function () { div.colSpan = 3; }) + ":" + div.hasAttribute("colspan"));
+                    Object.setPrototypeOf(row.firstChild, null);
+                    span.call(row.firstChild, 4);
+                    r.push(row.innerHTML);
+                    // Neither is an object that inherits from an element that element.
+                    var td = document.createElement("td");
+                    r.push("heir:" + refuses(function () { span.call(Object.create(td), 3); }) + ":" + td.hasAttribute("colspan"));
+                    // An element implements the interfaces its own one inherits from, and no others.
+                    var svg = document.createElementNS("http://www.w3.org/2000/svg", "a");
+                    var title = accessor(HTMLElement, "title").get, label = accessor(Element, "ariaLabel").get;
+                    r.push("title:" + title.call(row) + ":" + refuses(function () { title.call(svg); }));
+                    r.push("ariaLabel:" + label.call(row) + ":" + label.call(svg));
+                    r.push("others:" + [document.createTextNode("x"), document, {}, null].every(function (o) {
+                        return refuses(function () { label.call(o); });
+                    }));
+                    // Elements found through a collection may still be waiting for their members.
+                    var body = document.body;
+                    body.innerHTML = "<table><tr><td></td><td></td><td></td><th></th></tr></table><p></p><p></p>";
+                    span.call(body.getElementsByTagName("td")[2], 5);
+                    r.push("found:" + body.querySelectorAll("td")[2].colSpan);
+                    r.push("found p:" + refuses(function () { span.call(body.getElementsByTagName("p")[1], 5); }));
+                    return r.join("|");
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some(
+                "div:true:false|<td colspan=\"3\"></td><th colspan=\"3\"></th>|as td:true:false|\
+                 <td colspan=\"4\"></td><th colspan=\"3\"></th>|heir:true:false|title::true|ariaLabel:null:null|\
+                 others:true|found:5|found p:true"
+            ),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn elements_keep_their_interface_when_a_page_reuses_its_name() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                var HTMLTableCellElement = function () {}, HTMLElement = {}, SVGAElement = null;
+                window.Element = function Element() {};
+                var td = document.createElement("td"), custom = document.createElement("x-a");
+                var a = document.createElementNS("http://www.w3.org/2000/svg", "a");
+                td.colSpan = 3; custom.title = "t"; a.ariaLabel = "l";
+                [td.outerHTML, custom.getAttribute("title"), a.getAttribute("aria-label")].join("|");
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("<td colspan=\"3\"></td>|t|l"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn aria_element_references_work_on_non_extensible_elements() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    var r = [];
+                    var label = document.body.appendChild(document.createElement("span"));
+                    label.id = "name";
+                    var el = Object.preventExtensions(document.body.appendChild(document.createElement("div")));
+                    r.push(el.ariaLabelledByElements === null && el.ariaActiveDescendantElement === null);
+                    el.ariaLabelledByElements = [label];
+                    el.ariaActiveDescendantElement = label;
+                    r.push(el.ariaLabelledByElements[0] === label && el.ariaActiveDescendantElement === label);
+                    r.push(el.ariaLabelledByElements === el.ariaLabelledByElements);
+                    el.setAttribute("aria-labelledby", "nobody");
+                    r.push(el.ariaLabelledByElements.length === 0);
+                    el.setAttribute("aria-labelledby", "name");
+                    r.push(el.ariaLabelledByElements[0] === label);
+                    return r.join("|");
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|true|true|true|true"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn option_constructor_keeps_default_and_live_selection_independent() {
+        let (_, out) = run_with_dom(
+            html::parse("<select></select>"),
+            vec![r#"
+                const a = new Option("One", "1", true);
+                const b = new Option("Two", undefined, false, true);
+                const c = new Option(null, null);
+                const result = [Option.prototype === HTMLOptionElement.prototype,
+                    a instanceof Option, a.defaultSelected, a.selected, b.selected,
+                    b.hasAttribute("value"), b.value, c.text, c.value, new Option().childNodes.length];
+                const select = document.querySelector("select");
+                select.add(a);
+                select.appendChild(b);
+                result.push(select.options.length, select.value);
+                try { Option(); } catch (e) { result.push(e.name); }
+                result.join("|")
+            "#.to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|true|true|false|true|false|Two|null|null|0|2|Two|TypeError"),
+            "{:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn image_constructor_returns_an_insertable_img_element() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                var img = new Image(3, 4);
+                img.alt = "a"; img.src = "x.png";
+                document.body.appendChild(img);
+                [img.tagName, img instanceof HTMLImageElement, Image.prototype === HTMLImageElement.prototype,
+                 img.width, img.height, img.src, new Image().complete, img.complete,
+                 document.body.innerHTML].join("|");
+            "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some(
+                "IMG|true|true|3|4|https://example.com/x.png|true|false|\
+                 <img width=\"3\" height=\"4\" alt=\"a\" src=\"x.png\">"
+            ),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn custom_element_class_can_define_a_reflected_attribute() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                customElements.define("x-card", class extends HTMLElement {
+                    get title() { return "card:" + (this.getAttribute("title") || ""); }
+                    set title(v) { this.setAttribute("title", v + "!"); }
+                });
+                var card = document.createElement("x-card");
+                card.title = "a";
+                card.title + "|" + card.getAttribute("title");
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("card:a!|a!"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
     fn aria_element_reflection_single_and_array() {
         // ARIA element reflection: ariaActiveDescendantElement (single Element) and the
         // FrozenArray<Element> family. Covers content-attribute fallback, IDL set emptying the
@@ -2930,6 +3726,153 @@ mod tests {
     }
 
     #[test]
+    fn attributes_and_child_collections_work_on_non_extensible_nodes() {
+        // These are created on first read, which may come after script has made the wrapper
+        // non-extensible.
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r##"
+                (function () {
+                    var r = [], xlink = "http://www.w3.org/1999/xlink";
+                    var el = Object.preventExtensions(document.createElement("div"));
+                    var map = el.attributes;
+                    r.push(map === el.attributes && map.length === 0);
+                    el.setAttributeNS(xlink, "xlink:href", "#a");
+                    r.push(map.length === 1 && map[0].namespaceURI === xlink && map[0].localName === "href");
+                    r.push(map.getNamedItemNS(xlink, "href") === map[0] && el.getAttributeNS(xlink, "href") === "#a");
+                    el.setAttributeNS(xlink, "xlink:href", "#b");
+                    r.push(map[0].value === "#b");
+                    el.removeAttributeNS(xlink, "href");
+                    r.push(map.length === 0 && map === el.attributes);
+                    [el, Object.preventExtensions(document.createDocumentFragment())].forEach(function (node) {
+                        var children = node.children, childNodes = node.childNodes;
+                        r.push(children === node.children && childNodes === node.childNodes);
+                        node.append("text", document.createElement("b"));
+                        r.push(children.length === 1 && childNodes.length === 2);
+                    });
+                    r.push(!Object.isExtensible(el));
+                    return r.join("|");
+                })();
+            "##
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value,
+            Some(["true"; 10].join("|")),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn node_members_refuse_receivers_of_other_interfaces() {
+        let doc = html::parse("<!doctype html><html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    function refuses(f) { try { f(); return false; } catch (e) { return e instanceof TypeError; } }
+                    function accessor(ctor, name) { return Object.getOwnPropertyDescriptor(ctor.prototype, name); }
+                    var text = document.createTextNode("x"), div = document.createElement("div");
+                    var fragment = document.createDocumentFragment();
+                    var content = document.createElement("template").content, other = document.implementation.createHTMLDocument("t");
+                    return [
+                      refuses(function () { accessor(Element, "innerHTML").set.call(text, "<b></b>"); }) && !text.hasChildNodes(),
+                      refuses(function () { accessor(Element, "attributes").get.call(text); }),
+                      refuses(function () { Element.prototype.setAttribute.call(fragment, "a", "b"); }),
+                      refuses(function () { accessor(CharacterData, "data").set.call(div, "x"); }) && div.innerHTML === "",
+                      refuses(function () { Text.prototype.splitText.call(document.createComment("x"), 0); }),
+                      refuses(function () { accessor(DocumentType, "name").get.call(div); }),
+                      refuses(function () { DocumentFragment.prototype.append.call(text, "y"); }) && text.data === "x",
+                      refuses(function () { Node.prototype.contains.call({}, div); }),
+                      // An object that inherits from a node is not that node, whether wrap made it or not.
+                      refuses(function () { Element.prototype.setAttribute.call(Object.create(div), "id", "changed"); }) && !div.hasAttribute("id"),
+                      refuses(function () { accessor(Node, "textContent").set.call(Object.create(div), "x"); }) && div.innerHTML === "",
+                      refuses(function () { Node.prototype.appendChild.call(Object.create(content), text); }) && !content.hasChildNodes(),
+                      refuses(function () { accessor(Node, "childNodes").get.call(Object.create(other)); }) && other.childNodes.length > 0,
+                      // Node's own members take every node, documents included.
+                      Node.prototype.contains.call(document, document.body),
+                      accessor(Node, "nodeType").get.call(document) === 9,
+                      accessor(DocumentType, "name").get.call(document.doctype) === "html"
+                    ].join("|");
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value,
+            Some(["true"; 15].join("|")),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn nodes_keep_their_members_when_a_page_reuses_an_interface_name() {
+        let doc = html::parse("<html><body>text<!--comment--><p>p</p></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                var Text = function () {}, Comment = {}, Node = null;
+                window.Element = window.HTMLParagraphElement = function () {};
+                var parts = Array.prototype.slice.call(document.body.childNodes);
+                parts.push(document.createTextNode("new"), document.createDocumentFragment());
+                parts.map(function (n) { return [n.nodeType, n.nodeValue, n.childNodes.length].join(":"); }).join("|");
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("3:text:0|8:comment:0|1::1|3:new:0|11::0"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn template_content_inherits_members_that_act_on_the_template_children() {
+        // The content fragment is not made by wrap, and its children are kept on the template.
+        let doc =
+            html::parse("<html><body><i></i><template><p>a</p>b</template><b></b></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r##"
+                (function () {
+                    var template = document.querySelector("template"), content = template.content;
+                    function inherited(name) {
+                        return (Object.getOwnPropertyDescriptor(Node.prototype, name) ||
+                            Object.getOwnPropertyDescriptor(DocumentFragment.prototype, name)).get.call(content);
+                    }
+                    for (const key of ["parentNode", "parentElement", "previousSibling", "nextSibling"]) {
+                        if (inherited(key) !== null) return key;
+                    }
+                    var r = [inherited("nodeType") === 11 && inherited("nodeName") === "#document-fragment"];
+                    r.push(inherited("childNodes").length === 2 && inherited("textContent") === "ab");
+                    r.push(inherited("firstChild") === content.firstChild, inherited("children").length === 1);
+                    r.push(content.contains(content.lastChild), content.hasChildNodes());
+                    content.replaceChildren(document.createElement("i"));
+                    r.push(template.innerHTML === "<i></i>" && content.childNodes.length === 1);
+                    document.body.appendChild(content);
+                    r.push(document.body.lastChild.tagName === "I" && !content.hasChildNodes());
+                    return r.join("|");
+                })();
+            "##
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value,
+            Some(["true"; 8].join("|")),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
     fn create_attribute_lowercases_in_html_document() {
         let (doc, _) = doc_with_body("");
         let (_doc, out) = run_with_dom(
@@ -2941,6 +3884,67 @@ mod tests {
         );
         assert_eq!(out[0].error, None, "{:?}", out[0]);
         assert_eq!(out[0].value.as_deref(), Some("foo|foo||foo||"));
+    }
+
+    #[test]
+    fn node_members_live_on_interface_prototypes() {
+        let doc = html::parse("<html><body><div id=a>x<p id=b></p></div></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    var r = [];
+                    var a = document.getElementById("a"), b = document.getElementById("b"), text = a.firstChild;
+                    // A wrapper has nothing of its own for script to see.
+                    r.push(Object.keys(a).length === 0 && Object.keys(text).length === 0);
+                    r.push("getAttribute" in Element.prototype && !("getAttribute" in text));
+                    r.push("data" in CharacterData.prototype && !("data" in a) && "splitText" in Text.prototype);
+                    r.push("querySelector" in DocumentFragment.prototype && !("querySelector" in text));
+                    // Attribute nodes, namespaced attributes and collections stay per element.
+                    a.setAttributeNS("urn:x", "x:k", "1"); a.setAttribute("k", "2");
+                    r.push(a.getAttributeNS("urn:x", "k") === "1" && a.getAttribute("x:k") === "1" && a.getAttribute("k") === "2");
+                    r.push(!b.hasAttribute("k") && b.attributes.length === 1 && a.attributes === a.attributes);
+                    r.push(a.getAttributeNode("k") === a.attributes.k && a.attributes.k.ownerElement === a);
+                    r.push(a.childNodes === a.childNodes && a.childNodes !== b.childNodes && a.children[0] === b);
+                    // Interface methods work on any receiver, and reject what isn't a node.
+                    Node.prototype.appendChild.call(b, document.createTextNode("y"));
+                    r.push(b.textContent === "y" && a.lastChild === b && text.nextSibling === b);
+                    [function () { Node.prototype.nodeType; },
+                     function () { Element.prototype.getAttribute.call({}, "id"); },
+                     function () { Node.prototype.appendChild.call({}, b); },
+                     function () { a.appendChild({}); }].forEach(function (f) {
+                        try { f(); r.push(false); } catch (e) { r.push(e instanceof TypeError); }
+                    });
+                    // An override on the interface is used, as is one in a custom element class.
+                    var original = Element.prototype.setAttribute;
+                    Element.prototype.setAttribute = function (n, v) { return original.call(this, n, v + "!"); };
+                    b.setAttribute("q", "1"); Element.prototype.setAttribute = original;
+                    r.push(b.getAttribute("q") === "1!");
+                    customElements.define("x-list", class extends HTMLElement { append(v) { this.last = v; } });
+                    var list = document.createElement("x-list"); list.append("item");
+                    r.push(list.last === "item" && list.childNodes.length === 0);
+                    // Nodes outside the arena answer too.
+                    var bare = new Document(), attr = a.getAttributeNode("k");
+                    r.push(bare.nodeType === 9 && bare.childNodes.length === 0);
+                    r.push(attr.parentNode === null && attr.childNodes.length === 0);
+                    var copy = document.importNode(attr);
+                    r.push(copy !== attr && copy.name === "k" && copy.value === "2" && copy.ownerElement === null);
+                    var pi = document.createProcessingInstruction("t", 'a="1"');
+                    r.push(typeof pi.getAttribute === "function" && !("attributes" in pi));
+                    b.setAttributeNS("urn:x", "toString", "1");
+                    r.push(typeof b.attributes.toString === "function");
+                    return r.indexOf(false) + "/" + r.length;
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("-1/20"),
+            "err: {:?}",
+            out[0].error
+        );
     }
 
     #[test]
@@ -2962,6 +3966,58 @@ mod tests {
         assert_eq!(
             out[0].value.as_deref(),
             Some("1|http://www.w3.org/2000/svg|2")
+        );
+    }
+
+    #[test]
+    fn element_members_live_on_interface_prototypes() {
+        let doc = html::parse("<html><body><div id=a><p id=b></p></div></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    var r = [];
+                    var own = function (o, k) { return Object.prototype.hasOwnProperty.call(o, k); };
+                    var a = document.getElementById("a"), b = document.getElementById("b");
+                    ["classList", "dataset", "scrollTop", "getBoundingClientRect", "onclick",
+                     "addEventListener", "ownerDocument"].forEach(function (k) {
+                        r.push(!own(a, k) && k in a);
+                    });
+                    // Listener state is per element, and handlers still run in tree order.
+                    var log = [];
+                    a.addEventListener("click", function () { log.push("a"); });
+                    b.onclick = function () { log.push("b"); };
+                    r.push(a.onclick === null && HTMLElement.prototype.hasOwnProperty("onclick"));
+                    b.click();
+                    r.push(log.join("") === "ba");
+                    // Per-element objects keep their identity and don't leak between elements.
+                    a.classList.add("x"); a.dataset.k = "v"; a.style.color = "red";
+                    r.push(a.classList === a.classList && b.className === "" && b.dataset.k === undefined);
+                    r.push(a.dataset === a.dataset && a.style === a.style && b.style.color === "");
+                    // Members only exist where the interface has them.
+                    var text = document.createTextNode("t");
+                    r.push(!("classList" in text) && !("onclick" in text) && "addEventListener" in text);
+                    r.push(!("submit" in a) && "submit" in document.createElement("form"));
+                    r.push(!("play" in a) && "play" in document.createElement("video"));
+                    // Patching the interface reaches every element, as analytics scripts expect.
+                    var click = Element.prototype.click;
+                    Element.prototype.click = function () { log.push("patched"); return click.call(this); };
+                    b.click(); Element.prototype.click = click;
+                    r.push(log.join() === "b,a,patched,b,a");
+                    try { EventTarget.prototype.addEventListener.call({}, "x", function () {}); r.push(false); }
+                    catch (e) { r.push(e instanceof TypeError); }
+                    try { Element.prototype.classList; r.push(false); } catch (e) { r.push(e instanceof TypeError); }
+                    return r.indexOf(false) + "/" + r.length;
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("-1/17"),
+            "err: {:?}",
+            out[0].error
         );
     }
 
@@ -3076,6 +4132,191 @@ mod tests {
     }
 
     #[test]
+    fn listeners_work_on_non_extensible_nodes() {
+        // Nodes get their listener and handler maps on first use, which may come after a page has
+        // made the wrapper non-extensible.
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    var r = [];
+                    [document.createElement("div"), document.createTextNode("t")].forEach(function (node) {
+                        Object.preventExtensions(node);
+                        var calls = [];
+                        function note(ev) { calls.push(ev.type + (ev.currentTarget === node && this === node)); }
+                        node.addEventListener("a", note);
+                        node.addEventListener("b", note, { once: true });
+                        ["a", "b", "b"].forEach(function (type) { node.dispatchEvent(new Event(type)); });
+                        node.removeEventListener("a", note);
+                        node.dispatchEvent(new Event("a"));
+                        r.push(calls.join(" "));
+                    });
+                    var el = Object.preventExtensions(document.createElement("div")), clicks = 0;
+                    function handler() { clicks++; }
+                    r.push(el.onclick === null);
+                    el.onclick = handler;
+                    el.click();
+                    r.push(el.onclick === handler && clicks === 1);
+                    el.onclick = null;
+                    el.click();
+                    r.push(el.onclick === null && clicks === 1);
+                    r.push(Object.isExtensible(el));
+                    return r.join("|");
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("atrue btrue|atrue btrue|true|true|true|false"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn listeners_are_refused_for_objects_that_inherit_from_a_target() {
+        let doc = html::parse("<html><body><i></i><i></i></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    function refuses(f) { try { f(); return false; } catch (e) { return e instanceof TypeError; } }
+                    var proto = EventTarget.prototype, onclick = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "onclick");
+                    var el = document.createElement("div"), proxyCalls = 0;
+                    var proxy = new Proxy(el, {});
+                    if (!refuses(function () {
+                        proto.addEventListener.call(proxy, "x", function () { proxyCalls++; });
+                    })) return "accepted proxy";
+                    el.dispatchEvent(new Event("x"));
+                    if (proxyCalls !== 0) return "proxy registered a listener";
+                    var items = document.getElementsByTagName("i");
+                    var first = items[0], second = items[1], calls = 0;
+                    proto.addEventListener.call(second, "x", function () { calls++; });
+                    second.dispatchEvent(new Event("x"));
+                    if (calls !== 1 || first === second) return "deferred receiver";
+                    // A node without listeners, one that may have some, and targets that are no nodes.
+                    return [document.createElement("div"), document.body, new EventTarget(), window].map(function (target) {
+                        var calls = 0, heir = Object.create(target);
+                        function cb() { calls++; }
+                        var refused = refuses(function () { proto.addEventListener.call(heir, "x", cb); });
+                        target.dispatchEvent(new Event("x"));
+                        var early = calls;
+                        target.addEventListener("x", cb);
+                        refused = refused && refuses(function () { proto.removeEventListener.call(heir, "x", cb); }) &&
+                          refuses(function () { proto.dispatchEvent.call(heir, new Event("x")); });
+                        target.dispatchEvent(new Event("x"));
+                        target.removeEventListener("x", cb);
+                        return [refused, early, calls].join(":");
+                    }).concat([
+                        refuses(function () { onclick.get.call(Object.create(document.body)); }),
+                        refuses(function () { onclick.set.call(Object.create(document.body), function () {}); }) && document.body.onclick === null
+                    ]).join("|");
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true:0:1|true:0:1|true:0:1|true:0:1|true|true"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn style_class_list_and_dataset_work_on_non_extensible_elements() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    var el = Object.preventExtensions(document.createElement("div"));
+                    el.style.color = "red"; el.classList.add("a"); el.dataset.kind = "k";
+                    return [el.style === el.style, el.classList === el.classList, el.dataset === el.dataset,
+                      el.style.color, el.className, el.getAttribute("data-kind")].join("|");
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|true|true|red|a|k"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn element_members_refuse_receivers_of_other_interfaces() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    function refuses(f) { try { f(); return false; } catch (e) { return e instanceof TypeError; } }
+                    function get(proto, name, o) { return Object.getOwnPropertyDescriptor(proto, name).get.call(o); }
+                    var text = document.createTextNode("x"), div = document.createElement("div");
+                    var input = document.createElement("input"), sent = 0;
+                    input.type = "number"; div.value = "1"; input.value = "1";
+                    document.body.addEventListener("submit", function () { sent++; });
+                    return [
+                      refuses(function () { Element.prototype.getBoundingClientRect.call(text); }),
+                      refuses(function () { get(Element.prototype, "classList", text); }),
+                      refuses(function () { get(Element.prototype, "clientWidth", document); }),
+                      refuses(function () { HTMLInputElement.prototype.stepUp.call(div); }) && div.value === "1",
+                      refuses(function () { HTMLFormElement.prototype.requestSubmit.call(document.body.appendChild(div)); }) && sent === 0,
+                      refuses(function () { EventTarget.prototype.addEventListener.call({}, "a", function () {}); }),
+                      ["focus", "blur", "scrollIntoView", "checkVisibility"].filter(function (name) {
+                        return !refuses(function () { Element.prototype[name].call(text); });
+                      }).join(),
+                      refuses(function () { HTMLInputElement.prototype.setSelectionRange.call(div, 0, 1); }) && !("selectionStart" in div),
+                      (HTMLInputElement.prototype.stepUp.call(input), input.value)
+                    ].join("|");
+                })();
+            "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|true|true|true|true|true||true|2"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn listener_identity_includes_type_and_capture_and_preserves_insertion_order() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const target = new EventTarget(), log = [];
+            const first = () => log.push("a");
+            const second = () => log.push("b");
+            target.addEventListener("x", first);
+            target.addEventListener("x", first, {once:true});
+            target.addEventListener("x", second);
+            target.addEventListener("x", first, true);
+            target.addEventListener("y", first);
+            target.dispatchEvent(new Event("x"));
+            target.dispatchEvent(new Event("x"));
+            target.removeEventListener("x", first);
+            target.addEventListener("x", first);
+            target.dispatchEvent(new Event("x"));
+            target.dispatchEvent(new Event("y"));
+            log.join("")
+        "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(out.value.as_deref(), Some("aabaababaa"));
+    }
+
+    #[test]
     fn event_dispatch_handles_listener_replacement_and_passive_cancelation() {
         let out = env_eval(
             "https://example.test/",
@@ -3186,6 +4427,32 @@ mod tests {
     }
 
     #[test]
+    fn mouse_derived_events_preserve_fractional_coordinates() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const init = { clientX: -0.333333333333, clientY: 0.444444444444,
+                    screenX: 1.125, screenY: -2.25, pageX: 3, offsetY: 12 };
+                const events = [new PointerEvent("pointerdown", init),
+                    new PointerEvent("click", init), new MouseEvent("mousemove", init),
+                    new DragEvent("drag", init), new WheelEvent("wheel", init)];
+                const legacy = document.createEvent("MouseEvents");
+                legacy.initMouseEvent("mousemove", true, true, null, 0, init.screenX, init.screenY,
+                    init.clientX, init.clientY);
+                events.push(legacy);
+                events.every(e => e.clientX === init.clientX && e.clientY === init.clientY &&
+                    e.x === e.clientX && e.y === e.clientY && e.screenX === init.screenX &&
+                    e.screenY === init.screenY && e.pageX === e.x && e.pageY === e.y &&
+                    e.offsetX === e.x && e.offsetY === e.y)
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].value.as_deref(), Some("true"), "{:?}", out[0]);
+    }
+
+    #[test]
     fn mouse_event_init_and_instanceof_chain() {
         let (doc, _) = doc_with_body("");
         let (_doc, out) = run_with_dom(
@@ -3259,6 +4526,44 @@ mod tests {
         );
         assert_eq!(out[0].error, None, "{:?}", out[0]);
         assert_eq!(out[0].value.as_deref(), Some("0|false|1|true"));
+    }
+
+    #[test]
+    fn global_handlers_are_accessors_with_independent_callbacks() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const owners = [window, Document.prototype, HTMLElement.prototype, SVGElement.prototype];
+                const accessors = owners.every(owner => {
+                    const d = Object.getOwnPropertyDescriptor(owner, "onabort");
+                    return typeof d.get === "function" && typeof d.set === "function" && d.enumerable;
+                });
+                const targets = [window, document, document.createElement("meta"),
+                    document.createElementNS("http://www.w3.org/2000/svg", "g")];
+                let calls = 0;
+                const handlers = targets.map(target => e => {
+                    if (e.currentTarget === target) calls++;
+                });
+                const defaults = targets.every(target => target.onabort === null);
+                targets.forEach((target, i) => target.onabort = handlers[i]);
+                const assigned = targets.every((target, i) => target.onabort === handlers[i]);
+                for (const target of targets) {
+                    target.dispatchEvent(new Event("abort"));
+                    target.onabort = null;
+                    target.dispatchEvent(new Event("abort"));
+                }
+                [accessors, "onabort" in Element.prototype, "onclick" in Node.prototype,
+                    defaults, assigned, calls].join("|")
+            "#.into()],
+            "https://example.com/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|false|false|true|true|4"),
+            "{:?}",
+            out[0]
+        );
     }
 
     #[test]
@@ -3507,6 +4812,45 @@ mod tests {
         assert_eq!(text_content(&doc, p), "new");
     }
 
+    #[test]
+    fn canvas_clip_preserves_destination_during_copy_and_xor() {
+        const GREEN: [u8; 4] = [0, 255, 0, 255];
+        const RED: [u8; 4] = [255, 0, 0, 255];
+        const CLEAR: [u8; 4] = [0; 4];
+        for (mode, inside) in [("copy", [RED, CLEAR]), ("xor", [CLEAR, GREEN])] {
+            let js = r#"
+                const ctx = document.querySelector('canvas').getContext('2d');
+                ctx.fillStyle = 'lime';
+                ctx.fillRect(0,0,4,1);
+                ctx.save();
+                ctx.globalCompositeOperation = 'MODE';
+                ctx.globalCompositeOperation = 'invalid';
+                ctx.rect(1,0,2,1);
+                ctx.clip();
+                ctx.fillStyle = 'red';
+                ctx.fillRect(0,0,2,1);
+                ctx.restore();
+                const data = ctx.getImageData(0,0,4,1).data;
+                JSON.stringify([ctx.globalCompositeOperation, Array.from(data), hostTestBridge.__canvasLists()]);
+            "#
+            .replace("MODE", mode);
+            let (_, out) = run_with_dom(
+                html::parse("<canvas width='4' height='1'></canvas>"),
+                vec![js],
+                "https://example.com/",
+            );
+            assert_eq!(out[0].error, None, "{out:?}");
+            let result: serde_json::Value =
+                serde_json::from_str(out[0].value.as_deref().unwrap()).unwrap();
+            assert_eq!(result[0], "source-over");
+            let expected = [GREEN, inside[0], inside[1], GREEN].concat();
+            assert_eq!(result[1], serde_json::json!(expected), "{mode} readback");
+            let lists = paint::canvas::parse_canvas_lists(&result[2].to_string());
+            let image = paint::canvas::rasterize_canvas(&lists[0], None, &HashMap::new());
+            assert_eq!(image.rgba, expected, "{mode} frame");
+        }
+    }
+
     /// A <canvas> drawImage/clip/dashed-stroke/putImageData records the expected display-list
     /// commands (the engine rasterizes these; tested in the engine crate).
     #[test]
@@ -3537,7 +4881,7 @@ mod tests {
             var id = ctx.createImageData(2, 2);
             for (var i = 0; i < id.data.length; i += 4) { id.data[i] = 255; id.data[i+3] = 255; }
             ctx.putImageData(id, 5, 5);
-            JSON.stringify((globalThis.__canvasLists||function(){return[]})());
+            JSON.stringify((hostTestBridge.__canvasLists||function(){return[]})());
         "#;
         let (_doc, out) = run_with_dom(doc, vec![src.to_string()], "https://example.com/");
         assert_eq!(out[0].error, None, "{:?}", out[0]);
@@ -3576,7 +4920,7 @@ mod tests {
             c.fill(copy);
             c.clip(p);
             c.fill();
-            JSON.stringify(__canvasLists());
+            JSON.stringify(hostTestBridge.__canvasLists());
         "#;
         let (_, out) = run_with_dom(
             html::parse("<canvas></canvas>"),
@@ -3593,6 +4937,100 @@ mod tests {
         ] {
             assert!(list.contains(expected), "{list}");
         }
+    }
+
+    #[test]
+    fn canvas_round_rect_keeps_a_closed_outline_and_a_separate_current_point() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const c=new OffscreenCanvas(100,50).getContext('2d');
+            c.translate(2,3);
+            c.moveTo(3,4);
+            c.roundRect(10,20,100,50,[new DOMPoint(40,20),0,{x:10,y:5},0]);
+            c.fill();
+            c.lineTo(11,21);
+            c.stroke();
+            const [old,outline,tail]=c.__list[1].polylines;
+            const p=new Path2D();
+            p.roundRect(100,50,-100,-50,40);
+            p.lineTo(99,49);
+            c.stroke(p);
+            const [flipped,end]=c.__list[2].polylines;
+            [old,outline.slice(0,4),outline.slice(-2),tail,flipped.slice(0,2),end].join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("5,7|52,23,112,23|52,23|12,23,13,24|77,53|102,53,101,52"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn canvas_round_rect_invalid_radii_do_not_change_the_path() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const c=new OffscreenCanvas(100,50).getContext('2d');
+            c.moveTo(1,2);
+            const errors=[];
+            for(const r of [[],[1,2,3,4,5],-1,{x:1,y:-2},[new DOMPoint(-2,3)],0n,{x:0n}]){
+                try{c.roundRect(0,0,100,50,r)}catch(e){errors.push(e.name)}
+            }
+            c.roundRect(Infinity,0,10,10,1);
+            c.roundRect(0,0,10,10,[NaN]);
+            c.roundRect(0,0,10,10,[{get x(){c.lineTo(3,4);return -Infinity}}]);
+            c.lineTo(5,6);c.stroke();
+            errors.join(',')+'|'+JSON.stringify(c.__list[0].polylines)
+        "#,
+        );
+        assert_eq!(out.value.as_deref(),Some("RangeError,RangeError,RangeError,RangeError,RangeError,TypeError,TypeError|[[1,2,3,4,5,6]]"),"{out:?}");
+    }
+
+    #[test]
+    fn canvas_round_rect_rasterizes_corners_and_the_following_round_cap() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const c=new OffscreenCanvas(100,50).getContext('2d');
+            const pixel=(x,y)=>c.getImageData(x,y,1,1).data.join(',');
+            c.fillStyle='#f00';c.fillRect(0,0,100,50);
+            c.fillStyle='#0f0';c.roundRect(0,0,100,50,[{x:40,y:20},0]);c.fill();
+            const result=[pixel(1,1),pixel(98,1),pixel(98,48),pixel(1,48)];
+            c.beginPath();c.strokeStyle='#0f0';c.lineWidth=450;
+            c.save();c.lineCap='round';c.roundRect(150,150,2000,2000,0);
+            c.lineTo(160,160);c.stroke();c.restore();
+            result.push(pixel(1,1),pixel(98,48),c.lineCap);
+            result.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("255,0,0,255|0,255,0,255|255,0,0,255|0,255,0,255|0,255,0,255|0,255,0,255|butt"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn canvas_round_rect_closing_join_and_degenerate_edges() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const c=new OffscreenCanvas(100,50).getContext('2d');
+            c.lineWidth=200;c.strokeStyle='#0f0';c.roundRect(100,50,100,100);c.stroke();
+            const pixel=()=>c.getImageData(50,25,1,1).data.join(',');
+            const result=[pixel()];
+            c.beginPath();c.strokeStyle='#f00';
+            c.roundRect(50,25,0,0);c.roundRect(100,25,1000,0);c.stroke();
+            result.push(pixel());result.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("0,255,0,255|0,255,0,255"),
+            "{out:?}"
+        );
     }
 
     #[test]
@@ -3811,6 +5249,22 @@ mod tests {
     }
 
     #[test]
+    fn author_import_conditions_participate_in_computed_style() {
+        let fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>> =
+            Rc::new(|_| Some(("p { width: 73px }".into(), "text/css".into())));
+        let mut cache = LinkedCss::default();
+        for media in ["screen", "print", "screen"] {
+            let doc = html::parse(&format!(
+                "<style>@import 'size.css' print; @import 'size.css' {media};</style><p>text</p>"
+            ));
+            let node = find_by_tag(&doc, doc.root(), "p").unwrap();
+            let sheets = collect_author_sheets(&doc, &fetcher, "https://example.test/", &mut cache);
+            let styles = style::cascade(&doc, &sheets);
+            assert_eq!(styles[&node].width, (media == "screen").then_some(73.));
+        }
+    }
+
+    #[test]
     fn author_sheets_reuse_only_matching_ordered_parse_inputs() {
         let fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>> = Rc::new(|_| None);
         let mut cache = LinkedCss::default();
@@ -3900,6 +5354,55 @@ mod tests {
     }
 
     #[test]
+    fn typed_values_can_be_constructed_before_property_tests_are_registered() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const keyword = new CSSKeywordValue('initial');
+                const variable = new CSSUnparsedValue([' ', new CSSVariableReferenceValue('--x')]);
+                const sum = new CSSMathSum(CSS.px(1), new CSSUnitValue(2, 'em'));
+                const turn = new CSSRotate(new CSSUnitValue(45, 'deg'));
+                const transform = new CSSTransformValue([new CSSTranslate(CSS.px(1), CSS.px(2)), turn]);
+                [keyword instanceof CSSStyleValue, CSS.px(1) instanceof CSSNumericValue,
+                    keyword, variable, sum, transform].join('|');
+            "#.to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|true|initial| var(--x)|calc(1px + 2em)|translate(1px, 2px) rotate(45deg)")
+        );
+    }
+
+    #[test]
+    fn inline_style_map_shares_the_live_declaration() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const el = document.createElement('div');
+                const map = el.attributeStyleMap;
+                map.set('width', CSS.px(12));
+                const width = el.style.width;
+                el.style.width = '50%';
+                const value = map.get('width');
+                let invalid = false;
+                try { map.set('width', new CSSUnitValue(1, 'deg')) } catch(e) { invalid = e instanceof TypeError; }
+                [width, map === el.attributeStyleMap, value instanceof CSSUnitValue,
+                    value.value, value.unit, invalid, el.style.width].join('|');
+            "#.to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("12px|true|true|50|percent|true|50%")
+        );
+    }
+
+    #[test]
     fn inline_style_serializes_values_canonically() {
         // The inline CSSStyleDeclaration normalizes numeric tokens (leading zero, negative zero) and
         // `url()` quoting, per the CSSOM "serialize a value" rules.
@@ -3922,6 +5425,26 @@ mod tests {
         assert_eq!(
             out[0].value.as_deref(),
             Some(r#"0.5%|-0.1em|0px|url("http://localhost/")"#)
+        );
+    }
+
+    #[test]
+    fn webkit_transform_writes_the_standard_transform() {
+        let (mut doc, body) = doc_with_body("");
+        doc.append_element(body, "div");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            var s = document.querySelector('div').style;
+            s.webkitTransform = 'translate(-600px, 0px)';
+            [s.transform, s.getPropertyValue('-webkit-transform')].join('|');
+        "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("translate(-600px, 0px)|translate(-600px, 0px)")
         );
     }
 
@@ -4152,7 +5675,7 @@ mod tests {
     }
 
     #[test]
-    fn computed_style_untracked_property_is_empty() {
+    fn computed_cursor_defaults_to_auto_and_untracked_transition_is_empty() {
         let (mut doc, body) = doc_with_body("");
         doc.append_element(body, "div");
         let (_doc, out) = run_with_dom(
@@ -4165,7 +5688,7 @@ mod tests {
             "https://example.com/",
         );
         assert_eq!(out[0].error, None, "{:?}", out[0]);
-        assert_eq!(out[0].value.as_deref(), Some(","));
+        assert_eq!(out[0].value.as_deref(), Some("auto,"));
     }
 
     #[test]
@@ -5444,6 +6967,23 @@ mod tests {
     }
 
     #[test]
+    fn parsed_document_has_independent_live_collections() {
+        let (doc, _) = doc_with_body("");
+        let (_,out) = run_with_dom(doc,vec![r#"
+            const page = new DOMParser().parseFromString('<html><head><script></script></head><body><a href="/">Home</a><img><form></form></body></html>', 'text/html');
+            const scripts = page.scripts;
+            const other = document.implementation.createHTMLDocument();
+            const links = other.links;
+            const result = [scripts === page.scripts, [...scripts].length, document.scripts.length, page.images.length, page.forms.length, page.plugins === page.embeds];
+            other.body.append(page.links[0]);
+            document.head.append(...page.head.children);
+            result.concat([links.length, page.links.length, scripts.length, document.scripts.length]).join('|')
+        "#.to_string()],"https://example.com/");
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("true|1|0|1|1|true|1|0|0|1"));
+    }
+
+    #[test]
     fn parsed_doctype_is_document_doctype() {
         // The parser produces a DocumentType node named "html" for `<!DOCTYPE html>`.
         let doc = html::parse("<!DOCTYPE html><html><head></head><body></body></html>");
@@ -5526,13 +7066,14 @@ mod tests {
             var classThrows = false;
             try { link.classList.supports('anything'); } catch (e) { classThrows = e instanceof TypeError; }
             [link.relList.supports('stylesheet'), link.relList.supports('STYLESHEET'),
-             link.relList.supports('modulepreload'), link.relList.supports('unknown'),
+             link.relList.supports('modulepreload'), link.relList.supports('MODULEPRELOAD'),
+             document.createElement('a').relList.supports('modulepreload'), link.relList.supports('unknown'),
              document.createElement('a').relList.supports('unknown'), classThrows].join('|')
         "#.into()], "https://example.com/");
         assert_eq!(out[0].error, None, "{:?}", out[0]);
         assert_eq!(
             out[0].value.as_deref(),
-            Some("true|true|false|false|false|true")
+            Some("true|true|true|true|false|false|false|true")
         );
     }
 
@@ -5547,11 +7088,11 @@ mod tests {
                     if(e.type === cancel) e.preventDefault();
                 });
             });
-            __handleKeyInput(input.__node, 'a', 'KeyA');
+            hostTestBridge.__handleKeyInput(input.__node, 'a', 'KeyA');
             cancel = 'keypress';
-            __handleKeyInput(input.__node, 'Enter', 'Enter');
+            hostTestBridge.__handleKeyInput(input.__node, 'Enter', 'Enter');
             cancel = 'keydown';
-            __handleKeyInput(input.__node, 'b', 'KeyB');
+            hostTestBridge.__handleKeyInput(input.__node, 'b', 'KeyB');
             input.value + '|' + events.join(',')
         "#.into()], "https://example.com/");
         assert_eq!(out[0].error, None, "{:?}", out[0]);
@@ -5649,6 +7190,32 @@ mod tests {
     }
 
     #[test]
+    fn fragment_links_follow_history_url_before_activation() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const a = document.createElement('a');
+                a.href = '#abstract';
+                history.pushState({}, '', '/articles/123/');
+                const pushed = [document.baseURI, a.href];
+                history.replaceState({}, '', '/articles/456/');
+                pushed.concat([a.baseURI, a.href]).join('|')
+            "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some(concat!(
+                "https://example.com/articles/123/|https://example.com/articles/123/#abstract|",
+                "https://example.com/articles/456/|https://example.com/articles/456/#abstract"
+            ))
+        );
+    }
+
+    #[test]
     fn node_base_uri_tracks_the_document_base_url() {
         let (doc, _body) = doc_with_body("");
         let (_doc, out) = run_with_dom(
@@ -5724,6 +7291,63 @@ mod tests {
     }
 
     #[test]
+    fn character_data_edits_update_shared_live_ranges_before_observer_delivery() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const text = document.createTextNode("abcdefghij");
+            const other = document.createTextNode("other");
+            function range(node, start, end) {
+                const r = document.createRange();
+                r.setStart(node, start);
+                r.setEnd(node, end);
+                return r;
+            }
+            const outer = range(text, 2, 8);
+            const inner = range(text, 4, 5);
+            const untouched = range(other, 1, 3);
+            function report() {
+                const offsets = (r, node) => {
+                    if (r.startContainer !== node || r.endContainer !== node)
+                        throw new Error("range changed containers");
+                    return r.startOffset + "-" + r.endOffset;
+                };
+                console.log(offsets(outer, text), offsets(inner, text), offsets(untouched, other));
+            }
+            let deliveries = 0;
+            const observer = new MutationObserver(() => {
+                report();
+                if (++deliveries === 1) {
+                    text.textContent = "reset";
+                    queueMicrotask(() => console.log("after reset"));
+                }
+            });
+            observer.observe(text, {characterData: true});
+            text.insertData(0, "🙂");
+            report();
+            text.replaceData(5, 3, "X");
+            report();
+            text.deleteData(0, 2);
+            report();
+            text.appendData("!");
+            text.deleteData(7, 1);
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.console,
+            [
+                "4-10 6-7 1-3",
+                "4-8 5-5 1-3",
+                "2-6 3-3 1-3",
+                "2-6 3-3 1-3",
+                "0-0 0-0 1-3",
+                "after reset"
+            ]
+        );
+    }
+
+    #[test]
     fn replace_child_with_itself_runs_live_range_mutation_steps() {
         let (doc, _body) = doc_with_body("");
         let (_doc, out) = run_with_dom(
@@ -5789,6 +7413,24 @@ mod tests {
             ].every(Boolean)
         "#,
             "media-ranges",
+        );
+        assert_eq!(out.value.as_deref(), Some("true"), "{:?}", out.error);
+    }
+
+    #[test]
+    fn audio_play_pause_and_seek_are_per_element() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const a = new Audio("silent.mp3"), other = new Audio();
+            document.body.appendChild(a);
+            a.play();
+            const playing = !a.paused && other.paused;
+            a.pause();
+            a.currentTime = 1;
+            [playing, a.paused, a.currentTime === 1, other.currentTime === 0,
+             a.canPlayType('audio/mpeg') === 'maybe', a.canPlayType('audio/ogg') === ''].every(Boolean)
+        "#,
         );
         assert_eq!(out.value.as_deref(), Some("true"), "{:?}", out.error);
     }
@@ -5976,7 +7618,7 @@ mod tests {
               d.style.cssText = 'position:absolute; top:7px;';
               document.body.appendChild(d);
               // Re-run the named-global install (the env install ran before this script created #widget).
-              __installNamedGlobals();
+              hostTestBridge.__installNamedGlobals();
               var byName = (typeof widget === 'object' && widget !== null) ? widget.id : '(none)';
               var top = getComputedStyle(widget).top;
               byName + ',' + top
@@ -6520,7 +8162,7 @@ mod tests {
                listenerCount++; validEvent = validEvent && event instanceof Event && \
                  event.target === ws && event.currentTarget === ws && event.data === 'hello'; \
              }); \
-             __wsDeliver(ws.__wsid, 1, 'hello'); \
+             hostTestBridge.__wsDeliver(ws.__wsid, 1, 'hello'); \
              [onCount, listenerCount, validEvent].join(',')",
         );
         assert_eq!(out.error, None, "{out:?}");
@@ -6645,6 +8287,75 @@ mod tests {
         assert_eq!(
             attr_of(&doc, body, "data-deleted").as_deref(),
             Some("true:true")
+        );
+    }
+
+    #[test]
+    fn broadcast_channels_share_an_origin_with_unsandboxed_srcdoc_only() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const incoming = new BroadcastChannel("events");
+                const messages = [];
+                incoming.onmessage = e => {
+                    messages.push(e.origin + ':' + e.data);
+                    document.body.setAttribute("data-messages", messages.join());
+                };
+                for (const name of ["same", "opaque"]) {
+                    const iframe = document.createElement("iframe");
+                    if (name === "opaque") iframe.setAttribute("sandbox", "allow-scripts");
+                    iframe.srcdoc = "<script>new BroadcastChannel('events').postMessage('" + name + "')<" + "/script>";
+                    document.body.appendChild(iframe);
+                }
+            "#.into()],
+            "https://example.test/",
+        );
+        assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+        assert_eq!(
+            attr_of(&doc, body, "data-messages").as_deref(),
+            Some("https://example.test:same")
+        );
+    }
+
+    #[test]
+    fn broadcast_channel_queues_independent_messages_and_honors_close() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const sender = new BroadcastChannel("demo");
+                const first = new BroadcastChannel("demo");
+                const last = new BroadcastChannel("demo");
+                const closed = new BroadcastChannel("demo");
+                const unrelated = new BroadcastChannel("another");
+                const log = [];
+                const b = document.body;
+                const unexpected = () => b.setAttribute("data-wrong", "yes");
+                sender.onmessage = unrelated.onmessage = closed.onmessage = unexpected;
+                first.onmessage = e => { log.push(e.origin, e.data.n); e.data.n = 9; };
+                last.addEventListener("message", e => {
+                    log.push(e.data.n, e.target === last, last instanceof EventTarget);
+                    b.setAttribute("data-log", log.join());
+                });
+                const payload = {n: 1};
+                sender.postMessage(payload);
+                payload.n = 2;
+                closed.close();
+                closed.close();
+                try { closed.postMessage(null); } catch(e) { log.push(e.name); }
+                try { sender.postMessage(() => 1); } catch(e) { log.push(e.name); }
+                log.push(sender.name);
+                sender.close();
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+        assert_eq!(attr_of(&doc, body, "data-wrong"), None);
+        assert_eq!(
+            attr_of(&doc, body, "data-log").as_deref(),
+            Some("InvalidStateError,DataCloneError,demo,https://example.com,1,1,true,true")
         );
     }
 
@@ -6901,6 +8612,39 @@ mod tests {
         "#,
         );
         assert_eq!(out.value.as_deref(),Some("rgb(255, 0, 0)|16|3|true|rgb(0, 255, 0)|stroke|0.5|true|true|true|NoModificationAllowedError|16"),"{out:?}");
+    }
+
+    #[test]
+    fn svg_list_items_follow_attributes_until_detached() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const el=n=>document.createElementNS('http://www.w3.org/2000/svg',n);
+            const t=el("text"), group=el("g"), pts=el("polyline");
+            t.setAttribute("rotate","10 20"); const list=t.rotate.baseVal;
+            const first=list.getItem(0), second=list.getItem(1);
+            t.setAttribute("rotate","40 50"); const log=[first===list.getItem(0),first.value];
+            t.setAttribute("rotate","60"); t.setAttribute("rotate","5 6");
+            first.value=7; second.value=99;
+            log.push(t.getAttribute("rotate"),second===list.getItem(1),second.value);
+            pts.setAttribute("points","0,1 2,3"); const p=pts.points.getItem(1);
+            pts.setAttributeNS(null,"points","4,5 6,7"); p.x=9;
+            log.push(p.y,pts.getAttribute("points"));
+            group.setAttribute("transform","translate(3 4)");
+            const transform=group.transform.baseVal.getItem(0),matrix=transform.matrix;
+            group.setAttribute("transform","scale(5)");
+            log.push(transform.matrix===matrix,matrix.a);
+            matrix.e=8; log.push(group.getAttribute("transform"));
+            group.setAttribute("transform","scale(2),");
+            log.push(group.transform.baseVal.length,matrix.a);
+            log.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|40|7 6|false|99|7|4 5 9 7|true|5|matrix(5 0 0 5 8 0)|0|5"),
+            "{out:?}"
+        );
     }
 
     #[test]
@@ -7227,10 +8971,10 @@ mod tests {
             };
             document.cookie='a=1';
             cookieStore.set('b','2');
-            globalThis.__startFetch=()=>123;
+            hostTestBridge.__startFetch =()=>123;
             fetch('/test');
-            __setCookie('a=3');
-            __resolveFetch(123,JSON.stringify({ok:true,status:200,body:''}));
+            hostTestBridge.__setCookie('a=3');
+            hostTestBridge.__resolveFetch(123,JSON.stringify({ok:true,status:200,body:''}));
             cookieStore.get({url:'/other'}).catch(e=>document.body.setAttribute('data-error',e.name));
         "#.into()],"https://x/");
         assert_eq!(out[0].error, None);
@@ -7654,8 +9398,8 @@ mod tests {
             let entry;
             const io = new IntersectionObserver(entries => { entry = entries[0] });
             io.observe(document.body);
-            const item = __observedTargets()[0];
-            __deliverObservations([{...item, x:1,y:2,width:40,height:20,rootW:320,rootH:200,
+            const item = hostTestBridge.__observedTargets()[0];
+            hostTestBridge.__deliverObservations([{...item, x:1,y:2,width:40,height:20,rootW:320,rootH:200,
                 isIntersecting:true, ix:1,iy:2,iw:20,ih:20,intersectionRatio:0.5}]);
             io.disconnect();
             illegal && branded && "isIntersecting" in proto &&
@@ -7763,7 +9507,7 @@ mod tests {
             doc,
             vec![r#"
             const log = [];
-            __recordResourceTiming("first", "css");
+            hostTestBridge.__recordResourceTiming("first", "css");
             const po = new PerformanceObserver(function(list, observer) {
                 const e = list.getEntries()[0];
                 log.push([this === po, observer === po, e.name,
@@ -7772,7 +9516,7 @@ mod tests {
                 document.body.setAttribute("log", log.join("|"));
             });
             po.observe({type:"resource", buffered:true});
-            __recordResourceTiming("second", "css");
+            hostTestBridge.__recordResourceTiming("second", "css");
             performance.clearResourceTimings();
             log.push("sync");
         "#
@@ -7796,7 +9540,7 @@ mod tests {
             "https://example.com/",
             "var po = new PerformanceObserver(function(){}); \
              po.observe({type:'resource', buffered:true}); \
-             globalThis.__recordResourceTiming('https://example.com/r.png', 'css'); \
+             hostTestBridge.__recordResourceTiming('https://example.com/r.png', 'css'); \
              var e = performance.getEntriesByType('resource'); \
              [e.length, e[0] && e[0].name, e[0] && e[0].entryType, \
               PerformanceObserver.supportedEntryTypes.indexOf('resource') >= 0].join('|')",
@@ -8123,6 +9867,188 @@ mod tests {
     }
 
     #[test]
+    fn compact_query_lists_keep_index_and_prototype_semantics() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const main = document.createElement('main');
+            main.innerHTML = '<section><b></b></section>';
+            const first = main.firstElementChild;
+            const empty = main.querySelectorAll('section:has(i)');
+            const one = main.querySelectorAll('section:has(b)');
+            const other = main.querySelectorAll(' section:has(b) ');
+            const length = Object.getOwnPropertyDescriptor(NodeList.prototype, 'length').get;
+            Object.defineProperty(one, 'length', {value: 9});
+            first.remove();
+            let receiver;
+            Object.setPrototypeOf(other, {get length(){receiver=this; return 7}});
+            [empty.item(0) === null, !(0 in empty), one[0] === first, one.item(0) === first,
+             Object.keys(one).join(), length.call(one), one.length, other.length, receiver === other,
+             Object.getOwnPropertyDescriptor(other, '0').value === first,
+             Reflect.set(one, '0', main), Reflect.deleteProperty(one, '0'),
+             Reflect.get(one, '0', {}) === first, main.querySelectorAll('section:has(b)').length].join('|')
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|true|true|true|0|1|9|7|true|true|false|false|true|0")
+        );
+    }
+
+    #[test]
+    fn native_style_handle_stays_live_after_property_enumeration() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const el = document.createElement('div');
+            document.body.appendChild(el);
+            el.style.opacity = '0.5';
+            const style = getComputedStyle(el);
+            const count = style.length;
+            el.style.opacity = '0.75';
+            [style !== getComputedStyle(el), count > 0, style.item(0) === style[0],
+             style.opacity, style.getPropertyValue('opacity')].join('|')
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.as_deref(), Some("true|true|true|0.75|0.75"));
+    }
+
+    #[test]
+    fn shared_query_lists_keep_membership_and_independent_properties() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const host = document.createElement('main');
+            host.innerHTML = '<i class="row"></i>'.repeat(12);
+            const first = host.querySelectorAll('.row');
+            const second = host.querySelectorAll('.row');
+            first.extra = 7;
+            const last = host.lastElementChild;
+            last.remove();
+            for (let i = 0; i < 32; i++) {
+                host.querySelectorAll(i % 2 ? 'i' : '*.row');
+            }
+            const fresh = host.querySelectorAll('.row');
+            const original = first[11];
+            Object.setPrototypeOf(first, {get length(){ return this.extra }});
+            [first !== second, first.length, second.length, !second.extra,
+             original === last, second.item(11) === last, !Reflect.deleteProperty(second, "11"), fresh.length,
+             Array.from(second).length, Object.keys(second).length].join('|')
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|7|12|true|true|true|true|11|12|12")
+        );
+    }
+
+    #[test]
+    fn has_snapshots_are_independent_and_refresh_after_edits() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const host = document.createElement('main');
+            host.innerHTML = '<div><i class="hit"></i></div><div><i></i></div>';
+            const query = () => host.querySelectorAll('div:has(.hit)');
+            const a = query(), b = query();
+            a.extra = 1;
+            const first = host.firstElementChild, second = host.lastElementChild;
+            second.appendChild(first.firstElementChild);
+            const c = query();
+            second.lastElementChild.className = 'miss';
+            const d = query();
+            [a !== b, !b.extra, a.length, b.item(0) === first, a[0] === first,
+             c.length, Array.from(c)[0] === second, d.length].join('|')
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.as_deref(), Some("true|true|1|true|true|1|true|0"));
+    }
+
+    #[test]
+    fn static_node_list_keeps_snapshot_when_length_is_replaced() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+                const host = document.createElement("div");
+                const nodes = ["a", "b", "c"].map(id => {
+                    const span = document.createElement("span");
+                    span.id = id;
+                    host.appendChild(span);
+                    return span;
+                });
+                const length = Object.getOwnPropertyDescriptor(NodeList.prototype, "length").get;
+                const list = host.querySelectorAll("span");
+                host.appendChild(nodes[0]);
+                const find = () => Array.prototype.indexOf.call(list, nodes[2]);
+                const original = find();
+                Object.defineProperty(list, "length", {get() {return 1}});
+                const short = find();
+                const inherited = host.querySelectorAll("span");
+                Object.setPrototypeOf(inherited, {get length() {return 1}});
+                const inheritedIndex = Array.prototype.indexOf.call(inherited, nodes[2]);
+
+                const marker = {};
+                Object.defineProperty(NodeList.prototype, "length", {get() {throw marker}});
+                const next = host.querySelectorAll("span");
+                let caught = false;
+                try { Array.prototype.indexOf.call(next, nodes[2]); }
+                catch (e) { caught = e === marker; }
+                [original, short, inheritedIndex, caught, length.call(next), list[2] === nodes[2],
+                 next[0] === nodes[1], next.item(1) === nodes[2],
+                 next[2] === nodes[0], next.item(3) === null].join("|")
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.value.as_deref(),
+            Some("2|-1|-1|true|3|true|true|true|true|true")
+        );
+    }
+
+    #[test]
+    fn document_all_is_distinct_from_missing_values_and_tracks_the_document() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const all = document.all;
+            const result = document.createElement('section');
+            const missing = ({}).hideContents;
+            result.hidden = missing === all ? 'unexpected' : missing;
+            const before = all.length;
+            result.id = 'match';
+            document.body.appendChild(result);
+            const second = document.createElement('input');
+            second.name = 'match';
+            document.body.appendChild(second);
+            const matches = all.match;
+            const checks = [
+                !result.hidden, typeof all === 'undefined', !all,
+                all == null, all == undefined, all !== undefined, all !== null,
+                all === document.all, all instanceof HTMLAllCollection,
+                all.length === before + 2, all[0] === document.documentElement,
+                all.item('0') === all(0), all() === null, all('absent') === null,
+                matches instanceof HTMLCollection, matches.length === 2,
+                matches[0] === result, all.namedItem('match')[1] === second
+            ];
+            second.remove();
+            checks.push(matches.length === 1, all('match') === result, all.match === result);
+            result.id = "undefined";
+            checks.push(all.item.length === 0, all.item(undefined) === null,
+                all(undefined) === null, all.namedItem(undefined) === result);
+            try { all.namedItem(); checks.push(false); }
+            catch (err) { checks.push(err instanceof TypeError); }
+            checks.map((ok,i)=>ok ? '' : i+'!').join('')
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.as_deref(), Some(""));
+    }
+
+    #[test]
     fn node_list_and_html_collection_have_correct_brand_and_liveness() {
         let out = env_eval(
             "https://example.com/",
@@ -8393,7 +10319,7 @@ mod tests {
 
     /// A WebSocket connector that always errs (default for tests not exercising `WebSocket`).
     fn no_ws() -> WsConnector {
-        Arc::new(|_url, _id, _evt| Err("no WebSocket connector".to_string()))
+        Arc::new(|_url, _protocols, _id, _evt| Err("no WebSocket connector".to_string()))
     }
 
     fn noop_cookie_get() -> Arc<dyn Fn(&str) -> String + Send + Sync> {
@@ -8684,7 +10610,7 @@ mod tests {
             );
             Some(
                     r#"{"ok":true,"status":200,"statusText":"OK","url":"https://x/data.json","contentType":"application/json","body":"{\"score\": 99}"}"#
-                        .to_string(),
+                        .to_string().into(),
                 )
         });
 
@@ -8740,6 +10666,271 @@ mod tests {
     }
 
     #[test]
+    fn fetch_file_scheme_from_remote_origin_is_rejected() {
+        // A remote (https) origin must not read local files: fetch("file://…") rejects with a
+        // TypeError and the host request fetcher is never reached.
+        let entry = "https://x/app.js".to_string();
+        let mut modules = std::collections::HashMap::new();
+        modules.insert(
+            entry.clone(),
+            r#"fetch("file:///etc/passwd").then(
+                r => console.log("unexpected:" + r.status),
+                e => console.log("caught:" + e.name)
+            );"#
+            .to_string(),
+        );
+
+        let reached = Arc::new(std::sync::Mutex::new(false));
+        let seen = reached.clone();
+        let request_fetcher: crate::RequestFetcher = Arc::new(move |_m, _u, _b, _h| {
+            *seen.lock().unwrap() = true;
+            None
+        });
+
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_modules(
+            doc,
+            "https://x/",
+            vec![entry],
+            modules,
+            no_fetch(),
+            request_fetcher,
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        let console = all_console(&out);
+        assert!(out.iter().all(|o| o.error.is_none()), "errors: {out:?}");
+        assert!(
+            console.iter().any(|l| l == "caught:TypeError"),
+            "console was {console:?}"
+        );
+        assert!(
+            !*reached.lock().unwrap(),
+            "the host request fetcher must not run for a file:// target"
+        );
+    }
+
+    #[test]
+    fn fetch_file_scheme_from_file_origin_is_allowed() {
+        // A `file:` document may still fetch other `file:` URLs (the local-scheme rule permits a
+        // matching initiator), so the fix must not over-block local page fetches.
+        let entry = "file:///tmp/app.js".to_string();
+        let mut modules = std::collections::HashMap::new();
+        modules.insert(
+            entry.clone(),
+            r#"fetch("file:///tmp/data.txt").then(r => r.text()).then(t => console.log("got:" + t));"#
+                .to_string(),
+        );
+
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            assert_eq!(u, "file:///tmp/data.txt");
+            Some(
+                r#"{"ok":true,"status":200,"statusText":"OK","url":"file:///tmp/data.txt","contentType":"text/plain","body":"hello"}"#
+                    .into(),
+            )
+        });
+
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_modules(
+            doc,
+            "file:///tmp/",
+            vec![entry],
+            modules,
+            no_fetch(),
+            request_fetcher,
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        let console = all_console(&out);
+        assert!(out.iter().all(|o| o.error.is_none()), "errors: {out:?}");
+        assert!(
+            console.iter().any(|l| l == "got:hello"),
+            "console was {console:?}"
+        );
+    }
+
+    #[test]
+    fn internal_request_primitives_reject_file_from_remote_origin() {
+        // Calling the host primitives directly must not bypass the local-scheme rule: a remote
+        // (https) page cannot read local files through __request, __fetch, or __startFetch.
+        let entry = "https://x/app.js".to_string();
+        let mut modules = std::collections::HashMap::new();
+        modules.insert(
+            entry.clone(),
+            r#"
+            const req = hostTestBridge.__request("GET", "file:///etc/passwd", "", "{}");
+            const fetched = hostTestBridge.__fetch("file:///etc/passwd");
+            const started = hostTestBridge.__startFetch("GET", "file:///etc/passwd", "", "{}");
+            console.log(JSON.stringify([
+                typeof globalThis.__request, typeof globalThis.__fetch, typeof globalThis.__startFetch,
+                req, fetched, started
+            ]));
+        "#
+            .to_string(),
+        );
+
+        let fetches = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_fetches = fetches.clone();
+        let fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send> =
+            Box::new(move |u: &str| {
+                seen_fetches.lock().unwrap().push(u.to_string());
+                Some(("SECRET".to_string(), "text/plain".to_string()))
+            });
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_requests = requests.clone();
+        let request_fetcher: crate::RequestFetcher = Arc::new(move |_m, u, _b, _h| {
+            seen_requests.lock().unwrap().push(u.to_string());
+            Some("SECRET".into())
+        });
+
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_modules(
+            doc,
+            "https://x/",
+            vec![entry],
+            modules,
+            fetcher,
+            request_fetcher,
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        let console = all_console(&out);
+        assert!(out.iter().all(|o| o.error.is_none()), "errors: {out:?}");
+        assert!(
+            console
+                .iter()
+                .any(|l| l == r#"["undefined","undefined","undefined",null,null,null]"#),
+            "console was {console:?}"
+        );
+        assert!(
+            fetches.lock().unwrap().is_empty(),
+            "the host fetcher must not run for a file:// target: {:?}",
+            fetches.lock().unwrap()
+        );
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "the host request fetcher must not run for a file:// target: {:?}",
+            requests.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn internal_request_primitives_allow_file_from_file_origin() {
+        // A file: document may still call the primitives for file: targets.
+        let entry = "file:///tmp/app.js".to_string();
+        let mut modules = std::collections::HashMap::new();
+        modules.insert(
+            entry.clone(),
+            r#"console.log("req=" + hostTestBridge.__request("GET", "file:///tmp/data.txt", "", "{}"));"#
+                .to_string(),
+        );
+
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            assert_eq!(u, "file:///tmp/data.txt");
+            Some(
+                r#"{"ok":true,"status":200,"statusText":"OK","url":"file:///tmp/data.txt","contentType":"text/plain","body":"hello"}"#
+                    .into(),
+            )
+        });
+
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_modules(
+            doc,
+            "file:///tmp/",
+            vec![entry],
+            modules,
+            no_fetch(),
+            request_fetcher,
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        let console = all_console(&out);
+        assert!(out.iter().all(|o| o.error.is_none()), "errors: {out:?}");
+        assert!(
+            console
+                .iter()
+                .any(|l| l.starts_with("req={") && l.contains("hello")),
+            "console was {console:?}"
+        );
+    }
+
+    #[test]
+    fn cors_preflight_settles_once_before_load_timeouts() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let fetcher: crate::RequestFetcher = Arc::new(move |method, url, _, raw| {
+            let path = url.rsplit('/').next().unwrap();
+            let headers: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let requested = headers["Access-Control-Request-Method"]
+                .as_str()
+                .unwrap_or_default();
+            let accept = headers["Accept"].as_str().unwrap_or_default();
+            seen.lock()
+                .unwrap()
+                .push(format!("{path}:{method}:{requested}:{accept}"));
+            if method == "OPTIONS" {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                if path == "network" {
+                    return None;
+                }
+                let status = if path == "redirect" { 307 } else { 200 };
+                let allow = if path == "denied" { "PATCH" } else { "patch" };
+                return Some(
+                    serde_json::json!({
+                        "status": status, "headers": [
+                            ["Access-Control-Allow-Origin", "*"],
+                            ["Access-Control-Allow-Methods", allow],
+                            ["Access-Control-Max-Age", "0"],
+                            ["Location", "https://other.test/moved"]
+                        ]
+                    })
+                    .to_string()
+                    .into(),
+                );
+            }
+            Some(r#"{"status":200,"headers":[["Access-Control-Allow-Origin","*"]]}"#.into())
+        });
+        let (session, _, out) = Session::new(
+            html::parse("<body></body>"),
+            vec![r#"
+                var events = [];
+                const timer = setTimeout(() => events.push('timeout'), 2000);
+                Promise.all(['ok', 'denied', 'redirect', 'network'].map(path =>
+                    fetch(new Request('https://other.test/' + path, {method:'patch'}))
+                        .then(r => r.status, e => e.name)
+                )).then(results => { clearTimeout(timer); events.push(...results); });
+            "#
+            .into()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.test/",
+            no_fetch(),
+            fetcher,
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+        assert_eq!(
+            session.repl_eval("events.join('|')").0,
+            "200|TypeError|TypeError|TypeError"
+        );
+        let mut requests = calls.lock().unwrap().clone();
+        requests.sort();
+        assert_eq!(
+            requests,
+            [
+                "denied:OPTIONS:patch:*/*",
+                "network:OPTIONS:patch:*/*",
+                "ok:OPTIONS:patch:*/*",
+                "ok:patch::",
+                "redirect:OPTIONS:patch:*/*"
+            ]
+        );
+    }
+
+    #[test]
     fn async_fetch_resolves_during_init_drain() {
         // The async fetch() must complete during Session::new's init drain even though the host
         // request takes time: the request runs on a background thread and the drain keeps looping
@@ -8759,7 +10950,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
             Some(
                     r#"{"ok":true,"status":200,"statusText":"OK","url":"https://x/a","contentType":"text/plain","body":"AA"}"#
-                        .to_string(),
+                        .to_string().into(),
                 )
         });
         let (_session, snapshot, out) = Session::new(
@@ -8818,7 +11009,7 @@ mod tests {
         let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
             Some(format!(
                 r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"// worker"}}"#
-            ))
+            ).into())
         });
         let (_session, snapshot, out) = Session::new(
             doc,
@@ -8878,7 +11069,7 @@ mod tests {
             };
             Some(format!(
                 r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{worker_body}"}}"#
-            ))
+            ).into())
         });
         let (_session, snapshot, out) = Session::new(
             doc,
@@ -8899,6 +11090,37 @@ mod tests {
             _ => None,
         };
         assert_eq!(reply.as_deref(), Some("pong:ping"));
+    }
+
+    #[test]
+    fn worker_interfaces_are_only_exposed_in_the_worker_realm() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const names = ['WorkerGlobalScope', 'DedicatedWorkerGlobalScope',
+                               'WorkerNavigator', 'WorkerLocation'];
+                const src = `
+                    const role = self.name;
+                    onmessage = ({data}) => postMessage([
+                        role, data.every(name => typeof self[name] === 'function'),
+                        self instanceof WorkerGlobalScope,
+                        self instanceof DedicatedWorkerGlobalScope
+                    ]);
+                `;
+                const worker = new Worker(URL.createObjectURL(new Blob([src])), {name: "pool-member"});
+                worker.onmessage = e => document.body.setAttribute('data-reply',
+                    [names.every(name => !(name in window)), ...e.data].join());
+                worker.postMessage(names);
+            "#
+            .into()],
+            "https://example.com/app/",
+        );
+        assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+        assert_eq!(
+            attr_of(&doc, body, "data-reply").as_deref(),
+            Some("true,pool-member,true,true,true")
+        );
     }
 
     #[test]
@@ -8930,7 +11152,7 @@ mod tests {
             };
             Some(format!(
                 r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
-            ))
+            ).into())
         });
         let (_session, snapshot, out) = Session::new(
             doc,
@@ -8982,7 +11204,7 @@ mod tests {
             };
             Some(format!(
                 r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
-            ))
+            ).into())
         });
         let (_session, snapshot, out) = Session::new(
             doc,
@@ -9283,7 +11505,7 @@ mod tests {
             entry.clone(),
             r#"
                 var a = document.body.appendChild(document.createElement('a'));
-                a.href = 'javascript:globalThis.ranGood = 7';
+                a.href = 'javascript:globalThis.ranGood = (globalThis.ranGood || 0) + 7';
                 a.click();
                 a.href = 'javascript://test:test/%0aglobalThis.ranBad = 1';
                 a.click();
@@ -9322,6 +11544,33 @@ mod tests {
             attr("data-bad").as_deref(),
             Some("undefined"),
             "invalid-host javascript: URL does not execute"
+        );
+    }
+
+    #[test]
+    fn named_details_close_peers_in_the_same_tree() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            document.body.innerHTML = '<details name="nav" open><summary>A</summary></details><section><details name="nav"><summary>B</summary></details></section><details open></details>';
+            const [a,b,c] = document.querySelectorAll("details");
+            b.querySelector("summary").click();
+            const result = [a.open,b.open,c.open];
+            a.open = true;
+            result.push(a.open,b.open);
+            c.name = "nav";
+            result.push(c.open,a.open);
+            const detached = document.createElement("details");
+            detached.name = "nav";
+            detached.open = true;
+            result.push(detached.open,a.open);
+            result.join()
+        "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(
+            out.value.as_deref(),
+            Some("false,true,true,true,false,false,true,true,true")
         );
     }
 
@@ -9392,6 +11641,35 @@ mod tests {
             "true,/home,parent",
             "{outputs:?}"
         );
+    }
+
+    #[test]
+    fn blank_frame_document_close_completes_each_write_once() {
+        let page = html::parse("<body></body>");
+        let script = r#"
+            const frame = document.body.appendChild(document.createElement("iframe"));
+            const doc = frame.contentDocument;
+            let loads = 0;
+            frame.onload = () => {
+                console.log(++loads, frame.contentDocument.body.textContent);
+                if (loads === 1) {
+                    doc.open();
+                    doc.write("<p>next</p>");
+                    doc.close();
+                }
+            };
+            doc.open();
+            doc.write("superseded");
+            doc.close();
+            doc.open();
+            doc.write("<ruby>a<rt>b</ruby>");
+            doc.close();
+            doc.close();
+            console.log("closed");
+        "#;
+        let (_, results) = run_with_dom(page, vec![script.to_owned()], "https://example.test/");
+        assert_eq!(results[0].error, None, "{results:?}");
+        assert_eq!(results[0].console, ["closed", "1 ab", "2 next"]);
     }
 
     #[test]
@@ -9608,6 +11886,72 @@ mod tests {
     }
 
     #[test]
+    fn frame_stylesheet_discovery_reuses_completed_links_before_load() {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resources = requests.clone();
+        let fetch = Box::new(move |url: &str| {
+            resources.lock().unwrap().push(url.to_owned());
+            let (css, mime) = if url.ends_with("wrong.css") {
+                ("body { width: 90px }", "text/plain")
+            } else {
+                ("body { width: 37px }", "text/css")
+            };
+            Some((css.to_owned(), mime.to_owned()))
+        });
+        let frames = requests.clone();
+        let transport: crate::RequestFetcher = Arc::new(move |_, url, _, _| {
+            let body = if url.ends_with("frame.html") {
+                r#"<body>
+                    <script src="blocking.js"></script>
+                    <link rel="alternate stylesheet" href="untitled.css">
+                    <link rel="stylesheet" type="text/plain" href="unsupported.css">
+                    <link rel="stylesheet" disabled href="disabled.css">
+                    <link rel="stylesheet" title="rejected" href="wrong.css">
+                    <link rel="stylesheet" title="preferred" href="active.css">
+                    <script>
+                        getComputedStyle(document.body).width;
+                        document.body.className = 'changed';
+                        window.measured = getComputedStyle(document.body).width;
+                    </script>"#
+            } else {
+                frames.lock().unwrap().push(url.to_owned());
+                ""
+            };
+            Some(
+                serde_json::json!({"url":url,"body":body,"status":200})
+                    .to_string()
+                    .into(),
+            )
+        });
+        let (session, _, results) = Session::new(
+            html::parse("<body></body>"),
+            vec![r#"
+                var events = [];
+                const f = document.createElement('iframe');
+                f.onload = () => events.push(f.contentDocument.readyState, f.contentWindow.measured);
+                f.src = 'sub/frame.html';
+                document.body.appendChild(f);
+                addEventListener('load', () => events.push('parent'));
+            "#.into()],
+            Vec::new(), HashMap::new(), "https://example.test/", fetch, transport,
+            no_ws(), noop_cookie_get(), noop_cookie_set(), None,
+        );
+        assert!(results.iter().all(|o| o.error.is_none()), "{results:?}");
+        assert_eq!(
+            requests.lock().unwrap().as_slice(),
+            [
+                "https://example.test/sub/wrong.css",
+                "https://example.test/sub/active.css",
+                "https://example.test/sub/blocking.js"
+            ]
+        );
+        assert_eq!(
+            session.repl_eval("events.sort().join('|')").0,
+            "37px|complete|parent"
+        );
+    }
+
+    #[test]
     fn iframe_explicit_origin_policy_reaches_request_and_child_document() {
         let (doc, body) = doc_with_body("");
         let entry = "https://parent.test/app.js".to_string();
@@ -9724,7 +12068,7 @@ mod tests {
                 let body = "<!doctype html><html><body><script>self.addEventListener('message', function (e) { parent.postMessage('echo:' + e.data, '*'); });<\\/script></body></html>";
                 Some(format!(
                     r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
-                ))
+                ).into())
             } else {
                 None
             }
@@ -9760,6 +12104,69 @@ mod tests {
     }
 
     #[test]
+    fn parent_requests_keep_their_origin_when_a_frame_runs_scripts() {
+        let (doc, body) = doc_with_body("");
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = requests.clone();
+        let transport: crate::RequestFetcher = Arc::new(move |_method, url, _, _| {
+            let body = if url.ends_with("frame.html") {
+                "<script>(async () => { await 0; await fetch('/child'); })();</script>"
+            } else {
+                log.lock().unwrap().push(url.to_string());
+                if url.ends_with("/products") {
+                    "Palette"
+                } else {
+                    "ok"
+                }
+            };
+            Some(serde_json::json!({"status":200, "ok":true, "url":url, "body":body, "contentType":"text/html"}).to_string().into())
+        });
+        let source = r#"
+            Promise.resolve().then(() => fetch('/catalog'));
+            const frame=document.createElement('iframe');
+            (async () => {
+                await 0;
+                const response = await fetch("/products");
+                const link = document.createElement("a");
+                link.textContent = await response.text();
+                document.body.appendChild(link);
+            })();
+            const saved = window.setTimeout;
+            window.setTimeout = () => { throw new Error("page timer"); };
+            frame.src='https://child.test/obsolete';
+            document.body.appendChild(frame);
+            if (typeof frame.contentWindow.document.open !== "function") throw Error("no initial document");
+            frame.src='https://child.test/frame.html';
+            window.setTimeout = saved;
+        "#;
+        let (_session, snapshot, out) = Session::new(
+            doc,
+            vec![source.into()],
+            vec![],
+            std::collections::HashMap::<String, String>::new(),
+            "https://parent.test/",
+            no_fetch(),
+            transport,
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+        assert_eq!(text_content(&snapshot, body), "Palette");
+        let mut requests = requests.lock().unwrap().clone();
+        requests.sort();
+        assert_eq!(
+            requests,
+            [
+                "https://child.test/child",
+                "https://parent.test/catalog",
+                "https://parent.test/products"
+            ]
+        );
+    }
+
+    #[test]
     fn iframe_async_fetch_then_postmessage_roundtrips() {
         // A cross-origin frame that, on receiving an OBJECT message, does an async CORS fetch and
         // posts the result back to the parent — the wpt/cors remote-origin pattern (page -> frame ->
@@ -9786,12 +12193,12 @@ mod tests {
                 let body = "<!doctype html><html><body><script>self.addEventListener('message', function (e) { var k = e.data.key; var x = new XMLHttpRequest(); x.open('GET', 'https://x/data.txt', true); x.onload = function(){ parent.postMessage('got:' + k + ':' + x.responseText, '*'); }; x.onerror = function(){ parent.postMessage('err', '*'); }; x.send(); });<\\/script></body></html>";
                 Some(format!(
                     r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
-                ))
+                ).into())
             } else if u.ends_with("data.txt") {
                 // ACAO:* so the cross-origin fetch passes the CORS check.
                 Some(format!(
                     r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/plain","headers":[["access-control-allow-origin","*"]],"body":"HELLO"}}"#
-                ))
+                ).into())
             } else {
                 None
             }
@@ -9845,7 +12252,7 @@ mod tests {
                 let body = "<!doctype html><html><body><script>self.addEventListener('message', function (e) { e.source.postMessage('echo:' + e.data, '*'); });<\\/script></body></html>";
                 Some(format!(
                     r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
-                ))
+                ).into())
             } else {
                 None
             }
@@ -9927,6 +12334,70 @@ mod tests {
     }
 
     #[test]
+    fn srcdoc_overrides_and_restores_a_live_blob_frame() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const frame = document.createElement("iframe");
+            frame.src = URL.createObjectURL(new Blob(["src"], {type:"text/html"}));
+            let loads = 0;
+            frame.onload = () => {
+                const doc = frame.contentDocument;
+                console.log(doc.location.protocol, doc.body.textContent);
+                switch (++loads) {
+                    case 1: frame.setAttribute("srcdoc", "first"); break;
+                    case 2: frame.srcdoc = "second"; break;
+                    case 3: frame.removeAttribute("srcdoc"); break;
+                }
+            };
+            document.body.appendChild(frame);
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.console,
+            ["blob: src", "about: first", "about: second", "blob: src"]
+        );
+    }
+
+    #[test]
+    fn html_blob_navigation_replaces_the_frame_document() {
+        let script = r##"
+            const frame = document.body.appendChild(document.createElement("iframe"));
+            const url = text => URL.createObjectURL(new Blob([text], {type: "text/html;charset=utf-8"}));
+            const first = url("Test");
+            const second = url("<p>One<p>Two");
+            let count = 0;
+            frame.onload = () => {
+                const doc = frame.contentDocument;
+                doc.normalize();
+                if (++count === 1) {
+                    console.log(new URL(first).origin, doc.body.textContent);
+                    URL.revokeObjectURL(first);
+                    frame.src = second + "#part";
+                } else {
+                    const paragraphs = doc.querySelectorAll("p");
+                    console.log(paragraphs.length, paragraphs[0].textContent, paragraphs[1].textContent);
+                    URL.revokeObjectURL(second);
+                    frame.src = first;
+                }
+            };
+            frame.onerror = () => console.log("revoked");
+            frame.src = first;
+        "##;
+        let (_, results) = run_with_dom(
+            html::parse("<body></body>"),
+            vec![script.to_owned()],
+            "https://example.test/",
+        );
+        assert_eq!(results[0].error, None, "{results:?}");
+        assert_eq!(
+            results[0].console,
+            ["https://example.test Test", "2 One Two", "revoked"]
+        );
+    }
+
+    #[test]
     fn iframe_contentdocument_queries_loaded_realm() {
         // Setting iframe.src navigates the frame; contentDocument exposes the loaded realm's parsed
         // document, so querySelector finds its content and the anchor decomposition works.
@@ -9952,7 +12423,7 @@ mod tests {
                     "<!doctype html><html><body><a href='http://h/p?q=1#frag'>x</a></body></html>";
                 Some(format!(
                     r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
-                ))
+                ).into())
             } else {
                 None
             }
@@ -10120,7 +12591,7 @@ mod tests {
                 let frame = r#"<!doctype html><title>Range test iframe</title><body><p id='marker' data-value='copied'>inside</p><script>window.readImported = function () { var n = document.querySelector('#marker'); return n && n.getAttribute('data-value') + ':' + n.textContent; }; window.exportedRange = document.createRange(); window.makeRange = function () { var n = document.querySelector('#marker').firstChild; var r = document.createRange(); r.setStart(n, window.rangeStart); r.setEnd(n, window.rangeStart + 1); window.testRange = r; };</script></body>"#;
                 Some(format!(
                     r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{frame}"}}"#
-                ))
+                ).into())
             } else {
                 None
             }
@@ -10193,11 +12664,11 @@ mod tests {
                 return None;
             };
             if u.ends_with("data.txt") {
-                Some(body)
+                Some(body.into())
             } else {
                 Some(format!(
                     r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
-                ))
+                ).into())
             }
         });
         let (_session, snapshot, out) = Session::new(
@@ -10249,10 +12720,290 @@ mod tests {
     }
 
     #[test]
+    fn dedicated_worker_instantiates_wasm_without_changing_page_instances() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                // (module (func (export "answer") (result i32) i32.const 42))
+                const bytes = Uint8Array.of(
+                    0,97,115,109,1,0,0,0, 1,5,1,96,0,1,127, 3,2,1,0,
+                    7,10,1,6,97,110,115,119,101,114,0,0, 10,6,1,4,0,65,42,11
+                );
+                const page = new WebAssembly.Instance(new WebAssembly.Module(bytes));
+                const src = `
+                    const initial = typeof WebAssembly;
+                    onmessage = async e => {
+                        WebAssembly.workerOnly = true;
+                        const {instance} = await WebAssembly.instantiate(Uint8Array.from(e.data));
+                        postMessage([initial, instance.exports.answer(), typeof __wasm]);
+                    };
+                `;
+                const worker = new Worker(URL.createObjectURL(new Blob([src], {type:'text/javascript'})));
+                worker.onmessage = e => document.body.setAttribute('data-reply',
+                    [...e.data, page.exports.answer(), typeof WebAssembly.workerOnly].join());
+                worker.postMessage(Array.from(bytes));
+            "#.into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(
+            attr_of(&doc, body, "data-reply").as_deref(),
+            Some("object,42,undefined,42,undefined")
+        );
+    }
+
+    #[test]
+    fn worker_wasm_imports_share_live_memory_with_existing_views() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const src = `
+                    // Store 7 at address zero, call f, then read that address.
+                    const bytes = Uint8Array.of(
+                        0,97,115,109,1,0,0,0,1,8,2,96,0,0,96,0,1,127,
+                        2,9,1,3,101,110,118,1,102,0,0,3,2,1,1,5,3,1,0,1,
+                        7,9,2,1,109,2,0,1,103,0,1,10,18,1,16,0,65,0,65,
+                        7,58,0,0,16,0,65,0,45,0,0,11
+                    );
+                    let seen;
+                    const {m,g} = new WebAssembly.Instance(new WebAssembly.Module(bytes), {
+                        env: {f() {seen = view[0]; view[0] = 9;}}
+                    }).exports;
+                    const view = new Uint8Array(m.buffer);
+                    const result = g();
+                    postMessage([seen,result,view[0]].join(','));
+                `;
+                const worker = new Worker(URL.createObjectURL(new Blob([src], {type:'text/javascript'})));
+                worker.onmessage = e => document.body.setAttribute('data-reply', e.data);
+            "#.into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(attr_of(&doc, body, "data-reply").as_deref(), Some("7,9,9"));
+    }
+
+    #[test]
+    fn worker_initializes_exported_wasm_externrefs() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const src = `
+                    // (module (table (export "t") 1 5 externref))
+                    const bytes = Uint8Array.of(0,97,115,109,1,0,0,0,
+                        4,5,1,111,1,1,5, 7,5,1,1,116,1,0);
+                    const {t} = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+                    const offset = t.grow(4);
+                    const values = [undefined, null, true, false];
+                    values.forEach((value, i) => t.set(offset + i, value));
+                    postMessage(offset === 1 && values.every((value, i) => t.get(offset + i) === value));
+                `;
+                const worker = new Worker(URL.createObjectURL(new Blob([src], {type:'text/javascript'})));
+                worker.onmessage = e => document.body.setAttribute('data-reply', String(e.data));
+            "#.into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(attr_of(&doc, body, "data-reply").as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn worker_wasm_import_can_reenter_a_branching_table_function() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const src = `
+                    // Import f(i32) and export it alongside g(i32). The table entry g
+                    // selects 7 or 9 with if/else, then branches out of its block.
+                    const bytes = Uint8Array.of(
+                        0,97,115,109,1,0,0,0, 1,6,1,96,1,127,1,127,
+                        2,9,1,3,101,110,118,1,102,0,0, 3,2,1,0,
+                        7,9,2,1,102,0,0,1,103,0,1,
+                        10,24,1,22,0,2,64,32,0,4,127,65,7,5,65,9,11,33,0,12,0,0,11,32,0,11
+                    );
+                    const table = new WebAssembly.Table({element:'anyfunc', initial:1});
+                    const {f,g} = new WebAssembly.Instance(new WebAssembly.Module(bytes), {
+                        env: {f: x => table.get(0)(x)}
+                    }).exports;
+                    table.set(0,g);
+                    postMessage([f(1), f(0)].join(','));
+                `;
+                const worker = new Worker(URL.createObjectURL(new Blob([src], {type:'text/javascript'})));
+                worker.onmessage = e => document.body.setAttribute('data-reply', e.data);
+            "#.into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(attr_of(&doc, body, "data-reply").as_deref(), Some("7,9"));
+    }
+
+    #[test]
+    fn nested_worker_messages_use_the_creating_realm() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                function url(code) {
+                    return URL.createObjectURL(new Blob([code], {type:'text/javascript'}));
+                }
+                const inner = url("onmessage = e => postMessage('inner:' + e.data)");
+                const outer = new Worker(url(`
+                    const child = new Worker(${JSON.stringify(inner)});
+                    child.onmessage = e => postMessage('reply:' + e.data);
+                    onmessage = e => child.postMessage('outer:' + e.data);
+                `));
+                outer.onmessage = e => document.body.setAttribute('data-reply', e.data);
+                outer.postMessage('ping');
+            "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(
+            attr_of(&doc, body, "data-reply").as_deref(),
+            Some("reply:inner:outer:ping")
+        );
+    }
+
+    #[test]
+    fn blob_worker_fetch_uses_creator_origin_for_cors() {
+        let (doc, body) = doc_with_body("");
+        let entry = "https://example.test/app.js".to_string();
+        let script = r#"
+            const src = `fetch('https://cdn.test/module.wasm')
+                .then(r => r.arrayBuffer())
+                .then(b => postMessage(b.byteLength), () => postMessage('failed'))`;
+            const worker = new Worker(URL.createObjectURL(new Blob([src])));
+            worker.onmessage = e => document.body.setAttribute('data-bytes', e.data);
+        "#;
+        let fetcher: crate::RequestFetcher = Arc::new(|_, url, _, headers| {
+            let headers: serde_json::Value = serde_json::from_str(headers).ok()?;
+            if url != "https://cdn.test/module.wasm" || headers["Origin"] != "https://example.test"
+            {
+                return None;
+            }
+            Some(r#"{"status":200,"headers":[["Access-Control-Allow-Origin","https://example.test"]],"bodyBase64":"AGFzbQ=="}"#.into())
+        });
+        let (_session, snapshot, out) = Session::new(
+            doc,
+            vec![],
+            vec![entry.clone()],
+            std::collections::HashMap::from([(entry, script.to_string())]),
+            "https://example.test/",
+            no_fetch(),
+            fetcher,
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(out.iter().all(|o| o.error.is_none()), "errors: {out:?}");
+        assert_eq!(attr_of(&snapshot, body, "data-bytes").as_deref(), Some("4"));
+    }
+
+    #[test]
+    fn starting_a_worker_preserves_pending_page_microtasks() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const page = document.body;
+                let phase = 'creating';
+                (async () => {
+                    await 0;
+                    page.setAttribute('data-page', phase + ':' + typeof document);
+                })();
+                const src = "onmessage = e => postMessage(e.data + ':' + typeof document)";
+                const url = URL.createObjectURL(new Blob([src]));
+                const worker = new Worker(url);
+                URL.revokeObjectURL(url);
+                worker.onmessage = e => page.setAttribute('data-worker', e.data);
+                worker.postMessage('started');
+                phase = 'ready';
+            "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(
+            attr_of(&doc, body, "data-page").as_deref(),
+            Some("ready:object")
+        );
+        assert_eq!(
+            attr_of(&doc, body, "data-worker").as_deref(),
+            Some("started:undefined")
+        );
+    }
+
+    #[test]
+    fn worker_object_urls_preserve_origin_until_revoked() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const code = 'postMessage([origin, location.origin, location.protocol].join("|"))';
+            const blob = new Blob([code], {type:'text/javascript;charset=utf-8'});
+            const url = URL.createObjectURL(blob);
+            const live = new Worker(url);
+            live.onmessage = e => document.body.setAttribute('data-worker', e.data);
+            URL.revokeObjectURL(url);
+            const dead = new Worker(url);
+            dead.onerror = () => document.body.setAttribute('data-revoked', 'yes');
+            const opaque = new Worker('data:text/javascript,' + encodeURIComponent(code));
+            opaque.onmessage = e => document.body.setAttribute('data-opaque', e.data);
+        "#
+            .into()],
+            "https://example.test:8443/path",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(
+            attr_of(&doc, body, "data-worker").as_deref(),
+            Some("https://example.test:8443|https://example.test:8443|blob:")
+        );
+        assert_eq!(attr_of(&doc, body, "data-revoked").as_deref(), Some("yes"));
+        assert_eq!(
+            attr_of(&doc, body, "data-opaque").as_deref(),
+            Some("null|null|data:")
+        );
+    }
+
+    #[test]
+    fn worker_schedulers_do_not_select_document_mutation_observers() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const src = `
+                    function schedule(callback) {
+                        if (typeof MutationObserver !== "function") {
+                            Promise.resolve().then(callback);
+                            return;
+                        }
+                        const node = document.createTextNode("before");
+                        new MutationObserver(callback).observe(node, {characterData: true});
+                        node.data = "after";
+                    }
+                    schedule(() => postMessage([typeof document, typeof MutationRecord]));
+                `;
+                const worker = new Worker(URL.createObjectURL(new Blob([src])));
+                worker.onmessage = e => document.body.setAttribute("data-reply",
+                    [typeof MutationObserver, typeof MutationRecord, ...e.data].join());
+            "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].error, None, "{out:?}");
+        assert_eq!(
+            attr_of(&doc, body, "data-reply").as_deref(),
+            Some("function,function,undefined,undefined")
+        );
+    }
+
+    #[test]
     fn dedicated_worker_from_blob_object_url() {
-        // `new Worker(URL.createObjectURL(new Blob([src])))` — an inline (blob/data:) worker. The
-        // page decodes the data: URL and hands the source to the worker context directly. The worker
-        // reports back its performance.timeOrigin type, proving it ran with a working environment.
         let (doc, body) = doc_with_body("");
         let entry = "https://x/app.js".to_string();
         let mut modules = std::collections::HashMap::new();
@@ -10314,7 +13065,7 @@ mod tests {
             };
             Some(format!(
                 r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
-            ))
+            ).into())
         });
         let (_session, snapshot, out) = Session::new(
             doc,
@@ -10512,7 +13263,7 @@ mod tests {
             };
             Some(format!(
                 r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
-            ))
+            ).into())
         });
         let (_session, snapshot, out) = Session::new(
             doc,
@@ -10571,7 +13322,7 @@ mod tests {
             let seg = u.rsplit('/').next().unwrap_or("");
             Some(format!(
                 r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/plain","body":"{seg}"}}"#
-            ))
+            ).into())
         });
         let (_session, snapshot, out) = Session::new(
             doc,
@@ -10748,7 +13499,7 @@ mod tests {
         let (doc, _) = doc_with_body("");
         let (_,out)=run_with_dom(doc,vec![r#"
             const sent = [];
-            globalThis.__startFetch = function(method, url, body, headers) {
+            hostTestBridge.__startFetch = function(method, url, body, headers) {
                 sent.push([method, url, body, JSON.parse(headers)["x-test"]].join("|"));
                 return sent.length;
             };
@@ -10775,7 +13526,7 @@ mod tests {
             doc,
             vec![r#"
             const sent = [];
-            globalThis.__startFetch = function(method, url, body, headers) {
+            hostTestBridge.__startFetch = function(method, url, body, headers) {
                 sent.push([method, body, JSON.parse(headers)["x-test"]].join(":"));
                 return sent.length;
             };
@@ -10878,12 +13629,12 @@ mod tests {
         let out = env_eval(
             "https://x/",
             r#"
-            let calls=0;globalThis.__startFetch=()=>++calls;
+            let calls=0;hostTestBridge.__startFetch =()=>++calls;
             const x=new XMLHttpRequest();let loads=[];
             x.onload=()=>loads.push(x.responseText);
             x.open('GET','/one');x.send();x.open('GET','/two');x.send();
-            __resolveFetch(1,JSON.stringify({body:'old'}));
-            __resolveFetch(2,JSON.stringify({body:'new'}));
+            hostTestBridge.__resolveFetch(1,JSON.stringify({body:'old'}));
+            hostTestBridge.__resolveFetch(2,JSON.stringify({body:'new'}));
             [x.status,loads.join()].join('|')
         "#,
         );
@@ -11027,7 +13778,7 @@ mod tests {
             assert_eq!(url, "https://x/submit");
             Some(
                     r#"{"ok":true,"status":201,"statusText":"Created","url":"https://x/submit","contentType":"text/plain","body":"done"}"#
-                        .to_string(),
+                        .to_string().into(),
                 )
         });
         let (doc, _) = doc_with_body("");
@@ -11082,7 +13833,7 @@ mod tests {
                 );
                 Some(
                     r#"{"ok":true,"status":200,"statusText":"OK","url":"https://x/u","contentType":"text/plain","body":"ok"}"#
-                        .to_string(),
+                        .to_string().into(),
                 )
             },
         );
@@ -11289,6 +14040,99 @@ mod tests {
     }
 
     #[test]
+    fn sibling_dynamic_imports_start_before_waiting_for_sources() {
+        use std::sync::{Arc, Condvar, Mutex};
+        let entry = "https://x/start.js".to_owned();
+        let mut modules = ModuleSources::from(std::collections::HashMap::from([(
+            entry.clone(), r#"
+                const [a,b,c] = await Promise.all([import('./a.js'), import('./b.js'), import('./a.js')]);
+                console.log(a.name+','+b.name+','+(a===c));
+            "#.to_owned(),
+        )]));
+        let gate = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
+        let log = gate.clone();
+        modules.preload = Some(Arc::new(move |url| {
+            let (calls, wake) = &*log;
+            let mut guard = calls.lock().unwrap();
+            guard.push(url.to_owned());
+            wake.notify_all();
+            let (calls, _) = wake
+                .wait_timeout_while(guard, std::time::Duration::from_secs(3), |v| v.len() < 2)
+                .unwrap();
+            (calls.len() >= 2).then(|| format!("export const name='{url}';"))
+        }));
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_modules(
+            doc,
+            "https://x/",
+            vec![entry],
+            modules,
+            Box::new(|_| None),
+            no_request(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        assert_eq!(
+            all_console(&out),
+            ["https://x/a.js,https://x/b.js,true"],
+            "{out:?}"
+        );
+        assert_eq!(gate.0.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn inserted_modulepreloads_share_dynamic_import_sources_without_running_them() {
+        let entry = "https://x/start.js".to_owned();
+        let mut modules = ModuleSources::from(std::collections::HashMap::from([(
+            entry.clone(), r#"
+                for (const href of ["./part.js", "/part.js", "https://other.test/x.js", "./retry.js"]) {
+                    const link = document.createElement("link");
+                    link.rel = "modulepreload";
+                    link.href = href;
+                    document.head.appendChild(link);
+                }
+                console.log("before:" + globalThis.loaded);
+                const part = await import("./part.js");
+                const retry = await import("./retry.js");
+                console.log("ready:" + part.name + retry.name);
+            "#.to_owned(),
+        )]));
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = requests.clone();
+        modules.preload = Some(std::sync::Arc::new(move |url| {
+            log.lock().unwrap().push(url.to_owned());
+            (url == "https://x/part.js")
+                .then(|| "globalThis.loaded=true;export const name='Sign in';".to_owned())
+        }));
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_modules(
+            doc,
+            "https://x/",
+            vec![entry],
+            modules,
+            Box::new(|url| {
+                (url == "https://x/retry.js").then(|| {
+                    (
+                        "export const name=' Book a demo';".to_owned(),
+                        "text/javascript".to_owned(),
+                    )
+                })
+            }),
+            no_request(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        let mut requested = requests.lock().unwrap().clone();
+        requested.sort();
+        assert_eq!(requested, ["https://x/part.js", "https://x/retry.js"]);
+        assert_eq!(
+            all_console(&out),
+            ["before:undefined", "ready:Sign in Book a demo"],
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn dynamic_import_of_on_demand_fetched_module_resolves() {
         // Module A is in the pre-fetched map and dynamically imports B at runtime. B is provided
         // ONLY by the fetcher (not in `modules`), simulating browserscore's per-feature modules
@@ -11366,6 +14210,30 @@ mod tests {
         );
         assert_eq!(out.error, None, "{out:?}");
         assert_eq!(out.value.as_deref(), Some("object|1|a { color: red; }"));
+    }
+
+    #[test]
+    fn cssom_priority_loop_keeps_indices_and_refreshes_rule_text() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            var el = document.createElement('style');
+            document.head.appendChild(el);
+            el.textContent = 'div { opacity: 1 !important } .panel div {height:100%; opacity:0.6; top:0px; position:fixed}';
+            var r = el.sheet.cssRules[1], s = r.style;
+            var before = r.cssText;
+            for (let i=0; i<s.length; i++) {
+                let key = s.item(i);
+                s.setProperty(key, s.getPropertyValue(key), 'important');
+            }
+            [s.item(1), s.getPropertyPriority('opacity'), r.cssText.includes('0.6 !important'), el.textContent.includes('0.6 !important')].join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("opacity|important|true|true"),
+            "{out:?}"
+        );
     }
 
     #[test]
@@ -11809,6 +14677,163 @@ mod tests {
     }
 
     #[test]
+    fn select_wrappers_update_live_selected_options_without_changing_defaults() {
+        let doc = html::parse(
+            "<select><button><selectedcontent></selectedcontent></button><option selected>A</option><div><option selected>B</option></div></select>",
+        );
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const s=document.querySelector('select'), selected=s.selectedOptions;
+            const content=s.querySelector('selectedcontent');
+            const report=()=>Array.from(selected,o=>o.textContent).join('')+':'+content.textContent;
+            const log=[selected===s.selectedOptions,report()];
+            const wrapper=document.createElement('div');
+            wrapper.innerHTML='<span><option selected>C</option></span>';
+            s.prepend(wrapper);
+            log.push(report(),s.value,s.selectedIndex,s.options[2].defaultSelected,s.options[2].selected);
+            s.options[1].selected=true;
+            s.append(document.createElement('div'));
+            log.push(report(),s.selectedIndex,s.options[0].defaultSelected,s.options[0].matches(':checked'));
+            s.multiple=true;
+            s.options[0].selected=true;
+            log.push(Array.from(selected,o=>o.textContent).join(''));
+            s.multiple=false;
+            s.innerHTML='<option selected>X</option><div><option selected>Y</option></div>';
+            log.push(s.value,s.selectedIndex);
+            log.join('|')
+        "#.into()],
+            "https://example.test/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|B:B|C:C|C|0|true|false|A:A|1|true|false|CA|Y|1"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn select_disabled_state_stops_at_nested_control_boundaries() {
+        let doc = html::parse(
+            "<style>option{color:black}option:disabled{color:gray}</style><select><optgroup><div><option>A</option></div></optgroup></select>",
+        );
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const s=document.querySelector('select'), group=s.firstChild, option=s.options[0];
+            const style=getComputedStyle(option), log=[style.color];
+            group.disabled=true;
+            log.push(style.color,option.matches(':disabled'),option.disabled);
+            group.disabled=false;
+            log.push(style.color);
+            s.disabled=true;
+            const nested=document.createElement('optgroup');
+            group.append(nested);
+            const child=document.createElement('option');
+            nested.append(child);
+            log.push(s.options.length,group.matches(':disabled'),option.matches(':disabled'),nested.matches(':disabled'),child.matches(':disabled'));
+            log.join('|')
+        "#.into()],
+            "https://example.test/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("rgb(0, 0, 0)|rgb(128, 128, 128)|true|false|rgb(0, 0, 0)|1|true|true|false|false"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn live_table_collections_follow_section_and_cell_moves() {
+        let doc = html::parse("<body><table id=t><tfoot><tr></tr></tfoot><tbody><tr><th>A</th><td>B</td></tr></tbody><thead><tr></tr></thead></table>");
+        let script = r#"
+            const t = document.getElementById('t'), bodies = t.tBodies, rows = t.rows;
+            const b = bodies[0], r = b.rows[0], cells = r.cells, cell = cells[1];
+            const a = [bodies === t.tBodies, rows instanceof HTMLCollection, rows.length,
+                rows[0] === t.tHead.rows[0], rows[2] === t.tFoot.rows[0],
+                r.rowIndex, r.sectionRowIndex, cell.cellIndex];
+            r.insertCell(0);
+            a.push(cells.length, cell.cellIndex);
+            t.tHead.appendChild(r);
+            a.push(b.rows.length, r.sectionRowIndex, rows[1] === r);
+            t.tHead = null;
+            a.push(rows.length, r.rowIndex, r.sectionRowIndex);
+            t.tHead = document.createElement('thead');
+            t.tHead.insertRow();
+            a.push(rows.length, t.firstElementChild === t.tHead);
+            try { t.tFoot = b } catch(e) { a.push(e.name) }
+            b.remove();
+            a.push(bodies.length);
+            a.join('|')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|true|3|true|true|1|0|1|3|2|0|1|true|1|-1|1|2|true|HierarchyRequestError|0"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn table_insertions_use_section_order_and_ignore_non_cells() {
+        let doc = html::parse("<body><table id=t><tfoot><tr></tr></tfoot><tbody></tbody><thead><tr></tr></thead></table>");
+        let script = r#"
+            const t = document.getElementById('t'), b = t.querySelector('tbody');
+            const result = [t.insertRow(0).parentNode.tagName, t.insertRow(-1).parentNode.tagName];
+            const row = b.insertRow();
+            row.appendChild(document.createTextNode(' '));
+            const h = document.createElement('th');
+            row.appendChild(h);
+            const first = row.insertCell(0);
+            const last = row.insertCell();
+            result.push(first.tagName, first.nextSibling === h, h.nextSibling === last);
+            const empty = document.createElement('table');
+            for (const fn of [()=>empty.insertRow(1), ()=>row.insertCell(-2), ()=>b.insertRow(2),
+                              ()=>HTMLTableElement.prototype.insertRow.call(row)]) {
+                try { fn() } catch(e) { result.push(e.name) }
+            }
+            result.push(empty.childNodes.length, empty.insertRow().parentNode.tagName);
+            result.join('|')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(out[0].value.as_deref(), Some("THEAD|TFOOT|TD|true|true|IndexSizeError|IndexSizeError|IndexSizeError|TypeError|0|TBODY"), "{out:?}");
+    }
+
+    #[test]
+    fn select_add_resolves_indices_inside_groups_and_preserves_selected_options() {
+        let doc = html::parse("<body><select id=s></select>");
+        let script = r#"
+            const s = document.getElementById('s'), opts = s.options;
+            function option(text) {
+                const o = document.createElement('option');
+                o.text = text;
+                return o;
+            }
+            const group = document.createElement('optgroup');
+            const b = option('B');
+            group.appendChild(b);
+            s.add(group);
+            const a = option('A');
+            opts.add(a, 0);
+            const c = option('C');
+            c.selected = true;
+            s.add(c, -1);
+            s.add(b, a);
+            s.add(a, a);
+            const result = [opts.length, opts[0] === b, a.parentNode === group, s.value, s.selectedIndex];
+            try { s.add(option('D'), document.body); } catch (e) { result.push(e.name); }
+            try { s.add(document.createElement('div')); } catch (e) { result.push(e.name); }
+            result.join('|')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("3|true|true|C|2|NotFoundError|TypeError"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn select_options_remain_live_across_mutation_and_selection() {
         let doc = html::parse(
             "<html><body><select id=s><option value=a>A</option></select></body></html>",
@@ -12008,11 +15033,11 @@ mod tests {
             const log = [];
             if (!proto.addEventListener) proto.addEventListener = () => {};
             const onChange = event => log.push(event.matches);
-            __viewportChanged(300, 600, 1);
+            hostTestBridge.__viewportChanged(300, 600, 1);
             proto.addEventListener.call(query, 'change', onChange);
-            __viewportChanged(900, 600, 1);
+            hostTestBridge.__viewportChanged(900, 600, 1);
             proto.removeListener.call(query, onChange);
-            __viewportChanged(300, 600, 1);
+            hostTestBridge.__viewportChanged(300, 600, 1);
             !('addEventListener' in {}) && proto === MediaQueryList.prototype &&
                 proto === Object.getPrototypeOf(matchMedia("print")) &&
                 query instanceof EventTarget && log.join(',') === 'true'
@@ -12027,14 +15052,14 @@ mod tests {
         let out = env_eval(
             "https://example.test/",
             r#"
-            __viewportChanged(400,800,1);
+            hostTestBridge.__viewportChanged(400,800,1);
             const log=[], q=matchMedia("print, only screen and (min-width: 40em) and (min-resolution:192dpi)");
             function second(e){log.push(e.target===q)}
             q.addListener(function(e){log.push(e.matches);q.removeEventListener('change',second)});
             q.addListener(second);
-            __viewportChanged(800,400,2);
-            __viewportChanged(801,400,2);
-            __viewportChanged(801,400,1);
+            hostTestBridge.__viewportChanged(800,400,2);
+            hostTestBridge.__viewportChanged(801,400,2);
+            hostTestBridge.__viewportChanged(801,400,1);
             log.push(q.matches,outerWidth,matchMedia("not screen and (orientation: portrait)").matches);
             log.join('|')
         "#,
@@ -12092,7 +15117,7 @@ mod tests {
             .unwrap();
         let result = eval_source(
             ctx,
-            &format!("__finishImage({}); probeFailed", id.0),
+            &format!("hostTestBridge.__finishImage({}); probeFailed", id.0),
             "finish-image",
         );
         assert_eq!(result.value.as_deref(), Some("true"));
@@ -12711,6 +15736,84 @@ mod tests {
         );
         assert_eq!(out.error, None, "{out:?}");
         assert_eq!(out.value.as_deref(), Some("NotFoundError|8"));
+    }
+
+    #[test]
+    fn page_globals_cannot_shadow_host_network_primitives() {
+        // Writing __request/__fetch/__startFetch/__pageURL on globalThis must not affect the
+        // browser's own transport or relative-URL resolution (they use host storage + page_url).
+        let entry = "https://x/app.js".to_string();
+        let mut modules = std::collections::HashMap::new();
+        modules.insert(
+            entry.clone(),
+            r#"
+            globalThis.__request = () => "spoof";
+            globalThis.__fetch = () => "spoof";
+            globalThis.__startFetch = () => 1;
+            globalThis.__pageURL = "https://evil.test/";
+            fetch("relative.json").then(r => r.text()).then(t => console.log("got:" + t));
+        "#
+            .to_string(),
+        );
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rec = seen.clone();
+        let request_fetcher: crate::RequestFetcher = Arc::new(move |_m, u, _b, _h| {
+            rec.lock().unwrap().push(u.to_string());
+            Some(
+                r#"{"ok":true,"status":200,"statusText":"OK","url":"https://x/relative.json","contentType":"text/plain","body":"real"}"#
+                    .into(),
+            )
+        });
+
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_modules(
+            doc,
+            "https://x/",
+            vec![entry],
+            modules,
+            no_fetch(),
+            request_fetcher,
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        let console = all_console(&out);
+        assert!(out.iter().all(|o| o.error.is_none()), "errors: {out:?}");
+        assert!(
+            console.iter().any(|l| l == "got:real"),
+            "console was {console:?}"
+        );
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &["https://x/relative.json".to_string()],
+            "page-spoofed base or primitive was used"
+        );
+    }
+
+    #[test]
+    fn internal_host_primitives_are_not_on_the_page_global() {
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+            console.log(JSON.stringify(Object.getOwnPropertyNames(globalThis).filter(k => k.startsWith("__")).sort()));
+            console.log(typeof globalThis.__fetch, typeof globalThis.__request, typeof globalThis.__startFetch);
+        "#
+            .into()],
+            "https://example.test/",
+        );
+        let console = all_console(&out);
+        assert!(out.iter().all(|o| o.error.is_none()), "errors: {out:?}");
+        assert_eq!(
+            console.first().map(String::as_str),
+            Some("[]"),
+            "console was {console:?}"
+        );
+        assert_eq!(
+            console.get(1).map(String::as_str),
+            Some("undefined undefined undefined"),
+            "console was {console:?}"
+        );
     }
 
     #[test]

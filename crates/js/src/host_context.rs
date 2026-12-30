@@ -12,20 +12,52 @@ use std::{
 #[derive(Clone)]
 pub struct HostContext(Arc<Mutex<HostData>>);
 
+pub enum FontSource {
+    Urls(Vec<String>),
+    Bytes(Vec<u8>),
+}
+
+pub enum FontAction {
+    Load {
+        id: usize,
+        family: String,
+        weight: (u16, u16),
+        source: FontSource,
+    },
+    Activate {
+        id: usize,
+        active: bool,
+    },
+}
+pub type FontLoader = Arc<dyn Fn(&HostContext, FontAction) -> bool + Send + Sync>;
+
+pub(crate) fn font_action(action: FontAction) -> bool {
+    let loader = with_data(|d| d.font_loader.clone());
+    loader.is_some_and(|load| load(&HostContext::current(), action))
+}
+
 struct HostData {
+    script_prompt: Option<crate::ScriptPrompt>,
+    font_loader: Option<FontLoader>,
     execution: crate::ExecutionControl,
     spare: Option<crate::session::Spare>,
     shutdown: bool,
+    defer_startup_tasks: bool,
     metrics: (u32, u32, f32),
+    window_position: Arc<Mutex<(i32, i32)>>,
     dark: bool,
     isolated: bool,
     response_size: u32,
     selection: Option<(usize, u32, usize, u32)>,
     highlights: Vec<(usize, String)>,
+    manual_scroll_restoration: bool,
+    scroll_x: Option<f32>,
     scroll: Option<f32>,
     history_position: (usize, usize),
     history_changes: Option<Vec<(String, bool)>>,
-    navigation: Option<(String, bool)>,
+    navigation: Option<(String, bool, Option<String>)>,
+    blank_link: Option<String>,
+    new_tab: Option<String>,
     interaction: (Option<usize>, Option<usize>),
     revision: u64,
     font: Option<Arc<fontdue::Font>>,
@@ -35,23 +67,31 @@ struct HostData {
 impl Default for HostContext {
     fn default() -> Self {
         Self(Arc::new(Mutex::new(HostData {
+            script_prompt: None,
             execution: crate::ExecutionControl::default(),
             spare: None,
             shutdown: false,
+            defer_startup_tasks: false,
             metrics: (1200, 780, 2.0),
+            window_position: Arc::default(),
             dark: false,
             isolated: false,
             response_size: 0,
             selection: None,
             highlights: Vec::new(),
+            manual_scroll_restoration: false,
+            scroll_x: None,
             scroll: None,
             navigation: None,
+            blank_link: None,
+            new_tab: None,
             history_position: (0, 1),
             history_changes: None,
             interaction: (None, None),
             revision: 0,
             font: None,
             page_measurer: None,
+            font_loader: None,
         })))
     }
 }
@@ -68,6 +108,35 @@ pub struct HostContextGuard {
 }
 
 impl HostContext {
+    pub fn set_script_prompt(&self, prompt: crate::ScriptPrompt) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .script_prompt = Some(prompt);
+    }
+    pub(crate) fn script_prompt(&self) -> Option<crate::ScriptPrompt> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .script_prompt
+            .clone()
+    }
+
+    /// The owner schedules live turns and wants the initial snapshot before queued tasks run.
+    pub fn defer_startup_tasks(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .defer_startup_tasks = true;
+    }
+
+    pub(crate) fn startup_tasks_deferred(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .defer_startup_tasks
+    }
+
     /// Subscribe to synchronous history edits. Hosts that do not consume them never queue any.
     pub fn track_history(&self, index: usize, length: usize) {
         let mut data = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -84,12 +153,25 @@ impl HostContext {
             .unwrap_or_default()
     }
 
+    pub fn set_font_loader(&self, loader: FontLoader) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).font_loader = Some(loader);
+    }
+
     /// Use this document's font selection for synchronous layout. Child
     /// documents have their own font sets and do not inherit this snapshot.
     pub fn set_page_measurer(&self, measurer: Option<Arc<dyn layout::TextMeasurer + Send + Sync>>) {
         let mut data = self.0.lock().unwrap_or_else(|e| e.into_inner());
         data.page_measurer = measurer;
         data.revision += 1;
+    }
+
+    /// Share the current document's measurements with the host layout pass.
+    pub fn page_measurer(&self) -> Option<Arc<dyn layout::TextMeasurer + Send + Sync>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .page_measurer
+            .clone()
     }
 
     /// A child document shares browser settings and cancellation, but owns its viewport and outputs.
@@ -101,6 +183,7 @@ impl HostContext {
             data.execution = parent.execution.clone();
             data.shutdown = parent.shutdown;
             data.metrics = (width.max(1), height.max(1), parent.metrics.2);
+            data.window_position = parent.window_position.clone();
             data.dark = parent.dark;
             data.isolated = parent.isolated;
             data.font = parent.font.clone();
@@ -213,20 +296,68 @@ pub(crate) fn add_active_highlight(node: usize, name: String) {
 pub fn active_highlights() -> Vec<(usize, String)> {
     with_data(|d| d.highlights.clone())
 }
+pub(crate) fn pending_scroll() -> Option<f32> {
+    with_data(|d| d.scroll)
+}
+pub fn manual_scroll_restoration() -> bool {
+    with_data(|d| d.manual_scroll_restoration)
+}
+pub fn set_manual_scroll_restoration(manual: bool) {
+    with_data(|d| d.manual_scroll_restoration = manual);
+}
+pub fn take_pending_scroll_x() -> Option<f32> {
+    with_data(|d| d.scroll_x.take())
+}
+pub(crate) fn set_pending_scroll_x(x: f32) {
+    with_data(|d| d.scroll_x = Some(x));
+}
 pub fn take_pending_scroll() -> Option<f32> {
     with_data(|d| d.scroll.take())
 }
-pub(crate) fn set_pending_scroll(y: f32) {
+pub fn set_pending_scroll(y: f32) {
     with_data(|d| d.scroll = Some(y));
+}
+/// Limit new tabs to the link under a host-dispatched pointer click.
+pub fn set_blank_link(url: Option<String>) {
+    with_data(|d| d.blank_link = url);
+}
+pub(crate) fn activate_blank_link(href: &str) -> bool {
+    with_data(|d| {
+        if d.blank_link.as_deref() != Some(href) || d.shutdown {
+            return false;
+        }
+        d.new_tab = d.blank_link.take();
+        true
+    })
+}
+pub fn take_new_tab_request() -> Option<String> {
+    with_data(|d| d.new_tab.take())
 }
 /// Take a top-level page navigation request: destination and whether to replace history.
 pub fn take_pending_navigation() -> Option<(String, bool)> {
+    take_navigation_with_body().map(|(url, replace, _)| (url, replace))
+}
+/// A form body travels with the request, never in session history.
+pub fn take_navigation_with_body() -> Option<(String, bool, Option<String>)> {
     with_data(|d| d.navigation.take())
+}
+pub(crate) fn submit_post(url: String, body: String) {
+    with_data(|d| d.navigation = Some((url, false, Some(body))));
+}
+/// Do not overwrite an outstanding navigation or start another during shutdown.
+pub fn queue_stopped_link(url: String) -> bool {
+    with_data(|d| {
+        if d.shutdown || d.navigation.is_some() || !d.execution.is_cancelled() {
+            return false;
+        }
+        d.navigation = Some((url, false, None));
+        true
+    })
 }
 /// Let a navigation already requested by a load handler take precedence.
 pub fn queue_document_refresh(url: String) {
     with_data(|d| {
-        d.navigation.get_or_insert((url, true));
+        d.navigation.get_or_insert((url, true, None));
     });
 }
 pub(crate) fn initial_history_position() -> (usize, usize) {
@@ -240,7 +371,14 @@ pub(crate) fn record_history_change(url: String, replace: bool) {
     });
 }
 pub(crate) fn set_pending_navigation(url: String, replace: bool) {
-    with_data(|d| d.navigation = Some((url, replace)));
+    with_data(|d| d.navigation = Some((url, replace, None)));
+}
+// Frames have separate viewports but move with their top-level window.
+pub fn set_window_position(x: i32, y: i32) {
+    with_data(|d| *d.window_position.lock().unwrap_or_else(|e| e.into_inner()) = (x, y));
+}
+pub(crate) fn window_position() -> (i32, i32) {
+    with_data(|d| *d.window_position.lock().unwrap_or_else(|e| e.into_inner()))
 }
 pub fn set_device_metrics(width: u32, height: u32, ratio: f32) {
     with_data(|d| {
@@ -276,6 +414,8 @@ pub fn set_interaction_state(hover: Option<usize>, focus: Option<usize>) {
 pub(crate) fn set_script_focus(id: Option<usize>) {
     let hover = with_data(|d| d.interaction.0);
     set_interaction_state(hover, id);
+    // Selector queries can run before the next layout synchronizes styles.
+    style::set_interaction_state(hover, id);
 }
 
 pub(crate) fn focused_node() -> Option<usize> {
@@ -305,17 +445,32 @@ pub(crate) fn font() -> Option<Arc<fontdue::Font>> {
     with_data(|d| d.font.clone())
 }
 
+pub(crate) fn style_context_current(state: &crate::HostState) -> bool {
+    with_data(|d| d.revision == state.style_context_revision.get())
+}
+
 /// Install session settings on the JS thread before computing styles or geometry. A settings
 /// change invalidates caches even when the DOM itself has not changed.
 pub(crate) fn sync_style_context(state: &crate::HostState) {
     let (metrics, dark, interaction, revision) =
         with_data(|d| (d.metrics, d.dark, d.interaction, d.revision));
     style::set_viewport_metrics(metrics.0 as f32, metrics.1 as f32, metrics.2);
+    style::set_font_unit_resolver(|cs, unit| {
+        let metrics = page_measurer()?;
+        let family = cs.font_family.as_deref();
+        Some(match unit {
+            "ch" => metrics.text_width("0", cs.font_size, cs.font_weight, family),
+            "ex" => metrics.x_height(cs.font_size, cs.font_weight, family),
+            _ => return None,
+        })
+    });
     style::set_color_scheme_dark(dark);
     style::set_interaction_state(interaction.0, interaction.1);
+    style::set_supports_declaration(crate::environment::cssom::supports_declaration);
     style::set_document_base_url(Some(&state.page_url.borrow()));
     if state.style_context_revision.replace(revision) != revision {
         *state.computed_cache.borrow_mut() = None;
+        state.previous_class_style.borrow_mut().take();
         state.rects_dom_version.set(u64::MAX);
     }
 }

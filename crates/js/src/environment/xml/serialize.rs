@@ -112,8 +112,8 @@ impl Writer {
                 attr(&mut self.out, &q, &value);
             }
         }
-        if empty && ns != HTML {
-            self.out.push_str("/>");
+        if empty && (ns != HTML || html::is_void(&local)) {
+            self.out.push_str(if ns == HTML { " />" } else { "/>" });
             self.bindings.truncate(base);
             return Ok(None);
         }
@@ -125,7 +125,7 @@ enum Step {
     Node(Value),
     Close(String, usize),
 }
-pub(super) fn serialize(ctx: &mut Ctx, node: &Value) -> Js {
+pub(crate) fn serialize(ctx: &mut Ctx, node: &Value) -> Js {
     let mut w = Writer {
         out: String::new(),
         bindings: vec![("xml".into(), "http://www.w3.org/XML/1998/namespace".into())],

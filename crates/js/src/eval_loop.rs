@@ -81,10 +81,11 @@ pub(crate) fn prepare_environment(scope: &mut Ctx, url: &str) -> Result<(), &'st
 fn configure_page(scope: &mut Ctx, url: &str) -> Result<(), &'static str> {
     let global = scope.global_this();
     let page_url = js_str(scope, url);
-    scope
-        .member_set(&global, "__pageURL", page_url)
-        .map_err(|_| "browser bootstrap: set URL")?;
+    set_host_value(scope, "__pageURL", page_url).map_err(|_| "browser bootstrap: set URL")?;
     *host_state(scope).page_url.borrow_mut() = url.to_string();
+    if url.contains('#') {
+        environment::location::update_target(scope, url);
+    }
     let (vw, vh, dpr) = device_metrics();
     for (name, num) in [
         ("innerWidth", vw),
@@ -92,12 +93,19 @@ fn configure_page(scope: &mut Ctx, url: &str) -> Result<(), &'static str> {
         ("innerHeight", vh),
         ("outerHeight", vh),
         ("devicePixelRatio", dpr),
-        ("__responseBodySize", response_body_size() as f64),
     ] {
         scope
             .member_set(&global, name, Value::Num(num))
             .map_err(|_| "browser bootstrap: set metrics")?;
     }
+    set_host_value(
+        scope,
+        "__responseBodySize",
+        Value::Num(response_body_size() as f64),
+    )
+    .map_err(|_| "browser bootstrap: set metrics")?;
+    #[cfg(test)]
+    crate::expose_host_table_for_tests(scope);
     Ok(())
 }
 
@@ -107,10 +115,13 @@ pub(crate) fn bind_page(scope: &mut Ctx, url: &str) -> Result<(), &'static str> 
     environment::performance::bind_page(scope).map_err(|_| "page binding")?;
     environment::pip::install(scope).map_err(|_| "Picture-in-Picture")?;
     environment::locks::install(scope).map_err(|_| "Web Locks")?;
+    environment::clipboard::install(scope).map_err(|_| "ClipboardItem")?;
     // A prewarmed realm starts at about:blank. Open the origin bucket only
     // after the browser has synchronized location with the navigation.
     storage::install(scope).map_err(|_| "Web Storage")?;
     scripts::install(scope).map_err(|_| "script state")?;
+    let root = host_state(scope).doc.borrow().root();
+    environment::shadow::declarations(scope, root).map_err(|_| "declarative shadow DOM")?;
     collections::queries::window_names(scope).map_err(|_| "named globals")?;
     Ok(())
 }
@@ -135,6 +146,9 @@ pub(crate) struct RenderTurns;
 /// Script evaluation and input commands retain a single task boundary.
 pub(crate) struct HostTick;
 
+/// Startup can include several host callbacks before the first live turn.
+struct AwaitingFirstTick;
+
 /// The first live drain shares its operation deadline with all page scripts.
 pub(crate) struct LoadStart(pub(crate) std::time::Instant);
 
@@ -149,6 +163,13 @@ pub(crate) fn eval_source(scope: &mut Ctx, source: &str, name: &str) -> EvalOutp
     })
 }
 
+/// All realms share Lumen's job queue. End transaction creation scopes
+/// only once the entire queue (including nested promise jobs) has drained.
+pub(crate) fn microtask_checkpoint(ctx: &mut Ctx) {
+    ctx.drain_microtasks_for_host();
+    indexeddb::end_checkpoint(ctx);
+}
+
 /// Every host operation receives the same microtask checkpoint and console
 /// capture as a script evaluated in the persistent realm.
 pub(crate) fn run_operation(
@@ -157,7 +178,7 @@ pub(crate) fn run_operation(
 ) -> EvalOutput {
     host_state(scope).console.borrow_mut().clear();
     let result = run(scope);
-    scope.drain_microtasks_for_host();
+    microtask_checkpoint(scope);
     let (value, error) = if scope.execution_cancelled() {
         (None, Some(EXECUTION_STOPPED.to_string()))
     } else {
@@ -206,6 +227,7 @@ pub(crate) fn drain_event_loop(
     }
 
     crate::iframe::begin_frame_drain(scope);
+    crate::worker::begin_drain(scope);
     // Reset the per-drain interval-fired set, then fire lifecycle events
     // (readystatechange/DOMContentLoaded/load) — idempotent, so re-running on a tick costs nothing.
     call_global_fn(scope, "__beginDrain", &[]);
@@ -217,6 +239,16 @@ pub(crate) fn drain_event_loop(
     let tick = scope.op_state().take::<HostTick>().is_some();
     let initial_version = tick.then(|| host_state(scope).dom_version.get());
     let load = scope.op_state().take::<LoadStart>();
+    // Interactive hosts have their own frame clock. Leave all queued tasks
+    // and network completions pending until the first live rendering turn.
+    // Stylesheet and observer delivery can re-enter the drain after the load
+    // snapshot. They still belong to startup, even though LoadStart was taken.
+    if tick {
+        scope.op_state().take::<AwaitingFirstTick>();
+    } else if load.is_some() && crate::HostContext::current().startup_tasks_deferred() {
+        scope.op_state().put(AwaitingFirstTick);
+    }
+    let defer_tasks = scope.op_state().has::<AwaitingFirstTick>();
     let start = load
         .as_ref()
         .map_or_else(std::time::Instant::now, |load| load.0);
@@ -227,10 +259,17 @@ pub(crate) fn drain_event_loop(
     let mut budget = idle_budget;
     let mut iterations = 0usize;
     let mut did_work = false;
+    // One socket budget per interactive turn, including the final sweep.
+    // A timer that schedules another timer may otherwise consume a new
+    // batch on every pass through this loop before the host can paint.
+    let mut ws_evt_rx = ws_evt_rx;
     // Outstanding async fetches across all dedicated workers (updated each pass by pump_workers); the
     // loop stays alive on the network budget while either the page or a worker has requests pending.
     let mut worker_in_flight = 0usize;
     loop {
+        if defer_tasks {
+            break;
+        }
         if scope.execution_cancelled() {
             if let Some(last) = results.last_mut() {
                 last.error = Some(EXECUTION_STOPPED.to_string());
@@ -241,15 +280,18 @@ pub(crate) fn drain_event_loop(
         // checkpoint so the `.then` chains progress within this same drain.
         if resolve_completed_fetches(scope, fetch_rx) {
             did_work = true;
-            scope.drain_microtasks_for_host();
+            microtask_checkpoint(scope);
         }
 
         // Opportunistically deliver any pending WebSocket events (non-blocking). A socket is
         // long-lived, so this never gates the loop (no `in_flight`); events simply arrive within
         // ~one drain pass. A delivered handler may queue microtasks, so checkpoint after.
         if deliver_ws_events(scope, ws_evt_rx) {
+            if render_turn {
+                ws_evt_rx = None;
+            }
             did_work = true;
-            scope.drain_microtasks_for_host();
+            microtask_checkpoint(scope);
         }
 
         let page_in_flight = host_state_opt(scope)
@@ -260,7 +302,11 @@ pub(crate) fn drain_event_loop(
         // ticks cheap. Worker fetches resolve inside pump_workers below, which also reports the live
         // worker in-flight count.
         let in_flight = page_in_flight + worker_in_flight;
-        budget = if in_flight > 0 {
+        // Sequential dynamic imports can yield through timers between fetches.
+        // Keep the network budget during startup while imports make progress.
+        budget = if in_flight > 0
+            || (load.is_some() && crate::modules::loading_modules(scope, idle_budget))
+        {
             network_budget
         } else {
             idle_budget
@@ -269,7 +315,7 @@ pub(crate) fn drain_event_loop(
             break;
         }
         // Run any pending Lumen microtasks/promise jobs first.
-        scope.drain_microtasks_for_host();
+        microtask_checkpoint(scope);
 
         // Then run one due timer/microtask from the JS event loop, and advance any dedicated
         // workers' loops (their queued message deliveries / fetches / timers run in their own
@@ -282,16 +328,16 @@ pub(crate) fn drain_event_loop(
         // The microtask queue is shared by all realms. Finish the page task
         // before a child frame or worker can drain it against its own globals.
         if ran {
-            scope.drain_microtasks_for_host();
+            microtask_checkpoint(scope);
         }
         let (wran, wif) = pump_realms(scope);
         worker_in_flight = wif;
         iterations += 1;
         if render_turn {
             did_work |= ran || wran;
-            scope.drain_microtasks_for_host();
+            microtask_checkpoint(scope);
             // Let cooperative schedulers resume work within this frame.
-            // Yield at a DOM change or a pending animation frame, and keep
+            // Yield at a DOM change or a due animation frame, and keep
             // the microtask checkpoint above between individual tasks.
             if tick
                 && ran
@@ -299,7 +345,7 @@ pub(crate) fn drain_event_loop(
                 && iterations < EVENT_LOOP_CAP
                 && start.elapsed() < std::time::Duration::from_millis(12)
                 && initial_version == Some(host_state(scope).dom_version.get())
-                && !timers::has_frame(scope)
+                && !timers::frame_due(scope)
             {
                 continue;
             }
@@ -311,7 +357,7 @@ pub(crate) fn drain_event_loop(
             {
                 iterations += 1;
                 did_work = true;
-                scope.drain_microtasks_for_host();
+                microtask_checkpoint(scope);
             }
             break;
         }
@@ -320,7 +366,7 @@ pub(crate) fn drain_event_loop(
         } else {
             // Nothing left in the page loop; one more microtask checkpoint in case the last timer
             // queued a job, and one more worker pump in case a microtask queued worker work.
-            scope.drain_microtasks_for_host();
+            microtask_checkpoint(scope);
             let (wran2, wif2) = pump_realms(scope);
             worker_in_flight = wif2;
             if run_due_timers(scope) || wran2 {
@@ -333,7 +379,7 @@ pub(crate) fn drain_event_loop(
                         Ok(completion) => {
                             deliver_fetch_completion(scope, completion);
                             did_work = true;
-                            scope.drain_microtasks_for_host();
+                            microtask_checkpoint(scope);
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                         // All senders gone (shouldn't happen mid-flight): stop waiting.
@@ -353,26 +399,27 @@ pub(crate) fn drain_event_loop(
 
     // Even when a live load yields before its first timer, finish promise
     // jobs queued by lifecycle listeners or the last task.
-    if load.is_some() {
-        scope.drain_microtasks_for_host();
+    if load.is_some() || defer_tasks {
+        microtask_checkpoint(scope);
     }
 
     // One final sweep: settle any completions that landed after the loop's last check, then run a
     // microtask checkpoint so their `.then` chains progress before we snapshot.
-    if resolve_completed_fetches(scope, fetch_rx) {
+    if !defer_tasks && resolve_completed_fetches(scope, fetch_rx) {
         did_work = true;
-        scope.drain_microtasks_for_host();
+        microtask_checkpoint(scope);
     }
     // Same final sweep for WebSocket events that arrived after the loop's last pass.
-    if deliver_ws_events(scope, ws_evt_rx) {
+    if !defer_tasks && deliver_ws_events(scope, ws_evt_rx) {
         did_work = true;
-        scope.drain_microtasks_for_host();
+        microtask_checkpoint(scope);
     }
 
     // The final sweeps must not restart a backlog after a live load yielded.
     // Pending callbacks remain in the same realm for subsequent render turns.
     let can_run_task = || {
-        !render_turn
+        !defer_tasks
+            && !render_turn
             && (load.is_none() || (iterations < EVENT_LOOP_CAP && start.elapsed() < budget))
     };
 
@@ -388,13 +435,13 @@ pub(crate) fn drain_event_loop(
         let mut rounds = 0usize;
         while rounds < 64 && has_mutations(scope) {
             call_global_fn(scope, "__deliverMutations", &[]);
-            scope.drain_microtasks_for_host();
+            microtask_checkpoint(scope);
             // A callback may have scheduled timers; let one round of due work run so e.g. a
             // setTimeout(0) inside an observer still progresses within this drain.
             if can_run_task() {
                 run_due_timers(scope);
             }
-            scope.drain_microtasks_for_host();
+            microtask_checkpoint(scope);
             did_work = true;
             rounds += 1;
         }
@@ -407,9 +454,9 @@ pub(crate) fn drain_event_loop(
         let mut rounds = 0usize;
         while can_run_task() {
             let (w, wif) = pump_realms(scope);
-            scope.drain_microtasks_for_host();
+            microtask_checkpoint(scope);
             let p = can_run_task() && run_due_timers(scope);
-            scope.drain_microtasks_for_host();
+            microtask_checkpoint(scope);
             if w || p {
                 did_work = true;
             }
@@ -438,8 +485,8 @@ pub(crate) fn drain_event_loop(
     }
     // Collect timer/microtask errors recorded JS-side.
     let mut extra: Vec<String> = Vec::new();
-    let global = scope.global_this();
-    if let Ok(errors) = scope.member_get(&global, "__timerErrors") {
+    let errors = host_get(scope, "__timerErrors");
+    {
         let len = scope
             .member_get(&errors, "length")
             .ok()
@@ -473,21 +520,41 @@ pub(crate) fn run_due_timers(scope: &mut Ctx) -> bool {
     timers::run_phase(scope, "")
 }
 
-/// Drain all currently-available background fetch completions (non-blocking `try_recv`) and settle
+/// Drain available background fetch completions (non-blocking `try_recv`) and settle
 /// each one's JS promise. Returns whether any completion was delivered. No-op when `fetch_rx` is
 /// `None` (the no-DOM / eval paths that never start async fetches).
 pub(crate) fn resolve_completed_fetches(
     scope: &mut Ctx,
     fetch_rx: Option<&Receiver<FetchCompletion>>,
 ) -> bool {
+    // Reserve half the 12 ms task window for non-network work on live tabs.
+    let budget = scope
+        .op_state()
+        .has::<RenderTurns>()
+        .then_some(std::time::Duration::from_millis(6));
+    drain_fetches(scope, fetch_rx, budget)
+}
+
+fn drain_fetches(
+    scope: &mut Ctx,
+    fetch_rx: Option<&Receiver<FetchCompletion>>,
+    budget: Option<std::time::Duration>,
+) -> bool {
     let rx = match fetch_rx {
         Some(rx) => rx,
         None => return false,
     };
+    // Building a Response decodes its body. A service worker precaching a
+    // large application can keep this queue full for seconds. Leave time
+    // for the promise checkpoint and rendering, then resume in FIFO order.
+    let start = std::time::Instant::now();
     let mut any = false;
     while let Ok(completion) = rx.try_recv() {
         deliver_fetch_completion(scope, completion);
         any = true;
+        if budget.is_some_and(|limit| start.elapsed() >= limit) {
+            break;
+        }
     }
     any
 }
@@ -500,7 +567,17 @@ pub(crate) fn deliver_fetch_completion(scope: &mut Ctx, completion: FetchComplet
         state.in_flight.set(state.in_flight.get().saturating_sub(1));
     }
     match env {
-        Some(envelope) => {
+        Some(response @ crate::FetchResponse::Http { .. }) => {
+            let state = host_state(scope);
+            let key = id.to_string();
+            state
+                .fetch_responses
+                .borrow_mut()
+                .insert(key.clone(), response);
+            let _ = crate::environment::network::deliver_native(scope, &key);
+            state.fetch_responses.borrow_mut().remove(&key);
+        }
+        Some(crate::FetchResponse::Json(envelope)) => {
             let envelope = js_str(scope, &envelope);
             call_global_fn(scope, "__resolveFetch", &[Value::Num(id as f64), envelope]);
         }
@@ -519,7 +596,11 @@ pub(crate) fn deliver_ws_events(scope: &mut Ctx, ws_evt_rx: Option<&Receiver<WsE
         Some(rx) => rx,
         None => return false,
     };
-    let mut any = false;
+    // An active socket can refill the queue faster than handlers drain it.
+    // Let live tabs paint between bursts, leaving remaining events in order.
+    let interactive = scope.op_state().has::<RenderTurns>();
+    let start = std::time::Instant::now();
+    let mut delivered = 0;
     while let Ok((id, kind, payload)) = rx.try_recv() {
         // On close, drop the outgoing sender for this id (the socket thread is finishing).
         if kind == 3 {
@@ -528,18 +609,48 @@ pub(crate) fn deliver_ws_events(scope: &mut Ctx, ws_evt_rx: Option<&Receiver<WsE
             }
         }
         deliver_ws_event(scope, id, kind, &payload);
-        any = true;
+        microtask_checkpoint(scope);
+        delivered += 1;
+        if interactive
+            && (delivered >= 64 || start.elapsed() >= std::time::Duration::from_millis(4))
+        {
+            break;
+        }
     }
-    any
+    delivered > 0
 }
 
 /// Dispatch one WebSocket event to JS by calling `__wsDeliver(id, kind, payload)` with the payload
 /// as a string argument (so user-controlled message data can't break out of a source literal).
 pub(crate) fn deliver_ws_event(scope: &mut Ctx, id: u64, kind: u8, payload: &str) {
+    if matches!(kind, 0 | 3 | 4) {
+        if let Some(state) = host_state_opt(scope) {
+            state.ws_connecting.borrow_mut().remove(&id);
+        }
+    }
     let payload = js_str(scope, payload);
     call_global_fn(
         scope,
         "__wsDeliver",
         &[Value::Num(id as f64), Value::Num(kind as f64), payload],
     );
+}
+
+#[test]
+fn a_fetch_sweep_leaves_later_responses_queued_when_the_frame_budget_expires() {
+    let mut engine = lumen::Engine::new();
+    let ctx = engine.ctx();
+    let (tx, rx) = std::sync::mpsc::channel();
+    for id in 1..=3 {
+        tx.send((id, None)).unwrap();
+    }
+    // A live turn always makes progress, even with no time left.
+    assert!(drain_fetches(
+        ctx,
+        Some(&rx),
+        Some(std::time::Duration::ZERO)
+    ));
+    assert_eq!(rx.try_recv().unwrap().0, 2);
+    assert!(drain_fetches(ctx, Some(&rx), None));
+    assert!(!drain_fetches(ctx, Some(&rx), None));
 }

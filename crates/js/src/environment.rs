@@ -10,20 +10,25 @@ pub(super) mod body;
 pub(super) mod cache;
 pub(super) mod canvas;
 pub(super) mod channel;
+pub(super) mod clear;
+pub(super) mod clipboard;
 pub(super) mod clone;
 pub(super) mod cookies;
 pub(crate) mod cssom;
 pub(super) mod custom;
 pub(super) mod dataset;
 pub(super) mod documents;
+mod editing;
 pub(super) mod elements;
 pub(super) mod focus;
 pub(super) mod form;
 pub(super) mod frames;
 pub(super) mod headers;
+pub(super) mod input;
 pub(crate) mod lifecycle;
 pub(super) mod location;
 pub(super) mod locks;
+pub(super) mod matrix;
 pub(super) mod media;
 pub(super) mod mse;
 pub(crate) use media::time_ranges;
@@ -36,6 +41,7 @@ pub(super) mod performance;
 pub(super) mod pip;
 pub(super) mod points;
 pub(super) mod ranges;
+pub(crate) mod sanitizer;
 pub(super) mod scroll;
 pub(super) mod service;
 pub(super) mod shadow;
@@ -55,6 +61,11 @@ fn arg(args: &[Value], i: usize) -> &Value {
     args.get(i).unwrap_or(&Undefined)
 }
 pub(crate) fn global(ctx: &mut Ctx, name: &str) -> Js {
+    // Host-only primitives and state live in realm host storage; internal `__` names never
+    // resolve from the page global, so page scripts can neither read nor shadow them.
+    if name.starts_with("__") {
+        return Ok(host_get(ctx, name));
+    }
     ctx.member_get(&ctx.global_this(), name)
 }
 pub(crate) fn invoke(ctx: &mut Ctx, obj: &Value, op: &str, args: &[Value]) -> Js {
@@ -62,7 +73,12 @@ pub(crate) fn invoke(ctx: &mut Ctx, obj: &Value, op: &str, args: &[Value]) -> Js
     ctx.invoke(f, obj.clone(), args)
 }
 pub(crate) fn call(ctx: &mut Ctx, name: &str, args: &[Value]) -> Js {
-    invoke(ctx, &ctx.global_this(), name, args)
+    let g = ctx.global_this();
+    if name.starts_with("__") {
+        let f = host_get(ctx, name);
+        return ctx.invoke(f, g, args);
+    }
+    invoke(ctx, &g, name, args)
 }
 pub(crate) fn object(ctx: &mut Ctx, fields: &[(&str, Value)]) -> Js {
     let o = Value::Obj(ctx.new_object());
@@ -90,7 +106,7 @@ fn readonly(ctx: &mut Ctx, obj: &Value, k: &str, v: Value) -> Js<()> {
 fn flag(ctx: &mut Ctx, obj: &Value, k: &str) -> Js<bool> {
     Ok(ctx.member_get(obj, k)?.boolean_value(ctx))
 }
-fn exception(ctx: &mut Ctx, name: &str, msg: &str) -> Value {
+pub(crate) fn exception(ctx: &mut Ctx, name: &str, msg: &str) -> Value {
     match global(ctx, "DOMException")
         .and_then(|f| ctx.construct_value(f, &[Value::str(msg), Value::str(name)]))
     {
@@ -122,7 +138,11 @@ fn methods(
             n,
             Rc::new(move |ctx, obj, args| run(ctx, obj, name, args)),
         );
-        ctx.member_set(obj, name, f)?;
+        if name.starts_with("__") && ctx.values_strict_equal(obj, &ctx.global_this()) {
+            set_host_value(ctx, name, f)?;
+        } else {
+            ctx.member_set(obj, name, f)?;
+        }
     }
     Ok(())
 }
@@ -178,21 +198,41 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         hidden(ctx, &p, "substr", f)?;
     }
     location::install(ctx, &g)?;
+    sanitizer::install(ctx, &g)?;
     viewport::install(ctx, &g)?;
     lifecycle::install(ctx, &g)?;
     activation::install(ctx, &g)?;
-    let orientation = object(
-        ctx,
-        &[
-            ("type", Value::str("landscape-primary")),
-            ("angle", Num(0.)),
-        ],
-    )?;
+    wrappers::Interfaces::new(ctx)?.install(ctx, "ScreenOrientation", Some("EventTarget"), true)?;
+    let orientation = instance(ctx, "ScreenOrientation")?;
+    const ORIENTATION: &str = "screen.orientation";
+    ctx.set_realm_value_for_host(&g, ORIENTATION, orientation.clone());
+    events::handlers::init_listeners(ctx, &orientation)?;
+    ctx.member_set(&orientation, "onchange", Null)?;
+    let proto = prototype(ctx, "ScreenOrientation")?;
+    // The desktop screen is fixed, even when its window is resized.
+    for (key, value) in [
+        ("type", Value::str("landscape-primary")),
+        ("angle", Num(0.)),
+    ] {
+        let get = ctx.new_native_fn(
+            &format!("get {key}"),
+            0,
+            Rc::new(move |ctx, this, _| {
+                if !ctx.values_strict_equal(&this, &collections::root(ctx, ORIENTATION)) {
+                    return Err(ctx.make_error("TypeError", "Illegal invocation"));
+                }
+                Ok(value.clone())
+            }),
+        );
+        ctx.define_accessor_value(&proto, key, Some(get), None, true);
+    }
     let screen = object(
         ctx,
         &[
             ("width", Num(1512.)),
             ("height", Num(982.)),
+            ("availLeft", Num(0.)),
+            ("availTop", Num(0.)),
             ("availWidth", Num(1512.)),
             ("availHeight", Num(944.)),
             ("colorDepth", Num(24.)),

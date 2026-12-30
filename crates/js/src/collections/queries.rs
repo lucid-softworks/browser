@@ -3,9 +3,10 @@
 use super::*;
 use creation::document::wrap;
 use dom::{NodeData, NodeId};
+use lumen::embed::WeakObject;
 
-fn scoped(ctx: &mut Ctx, root: NodeId, ids: Vec<NodeId>) -> Js<Vec<NodeId>> {
-    let shadows = ctx.member_get(&ctx.global_this(), "__shadowRootIds")?;
+pub(crate) fn scoped(ctx: &mut Ctx, root: NodeId, ids: Vec<NodeId>) -> Js<Vec<NodeId>> {
+    let shadows = host_get(ctx, "__shadowRootIds");
     if matches!(shadows, Undefined | Null) {
         return Ok(ids);
     }
@@ -29,9 +30,148 @@ fn scoped(ctx: &mut Ctx, root: NodeId, ids: Vec<NodeId>) -> Js<Vec<NodeId>> {
     }
     Ok(out)
 }
-fn select(ctx: &mut Ctx, id: NodeId, selector: &str, all: bool) -> Js {
-    let ids = query_within(&host_state(ctx).doc.borrow(), id, selector);
-    let ids = scoped(ctx, id, ids)?;
+// All query methods in one realm share a single entry. The realm roots
+// the current handler separately, so native callbacks never retain JS objects.
+struct QueryCache {
+    entry: RefCell<Option<Rc<SnapshotKey>>>,
+    snapshots: RefCell<Vec<Snapshot>>,
+    cursor: Cell<usize>,
+}
+
+impl QueryCache {
+    fn for_realm(ctx: &mut Ctx) -> Rc<Self> {
+        let global = ctx.global_this();
+        if let Some(cache) = ctx.realm_resource_for_host::<Self>(&global) {
+            return cache;
+        }
+        let cache = Rc::new(Self {
+            entry: RefCell::default(),
+            snapshots: RefCell::default(),
+            cursor: Cell::new(0),
+        });
+        ctx.set_realm_resource_for_host(&global, cache.clone());
+        cache
+    }
+}
+
+struct SnapshotKey {
+    owner: std::rc::Weak<HostState>,
+    version: u64,
+    root: NodeId,
+    selector: String,
+    list: SnapshotList,
+}
+
+// Each proxy keeps its handler alive. A slot can be reused only after
+// every list exposing these IDs (and the realm cache) has released it.
+struct Snapshot {
+    handler: WeakObject,
+    ids: Vec<NodeId>,
+}
+
+impl QueryCache {
+    fn register(&self, handler: WeakObject, ids: Vec<NodeId>) -> Option<u32> {
+        let mut entries = self.snapshots.borrow_mut();
+        // Incrementally sweep instead of walking every retained list when
+        // a document keeps many old query results alive.
+        for _ in 0..entries.len().min(4) {
+            let slot = self.cursor.get();
+            self.cursor.set((slot + 1) % entries.len());
+            if entries[slot].handler.upgrade().is_none() {
+                entries[slot] = Snapshot { handler, ids };
+                return u32::try_from(slot).ok();
+            }
+        }
+        let slot = u32::try_from(entries.len()).ok()?;
+        entries.push(Snapshot { handler, ids });
+        Some(slot)
+    }
+}
+
+pub(super) fn snapshot_len(ctx: &Ctx, slot: u32) -> Option<usize> {
+    let cache = ctx.realm_resource_for_host::<QueryCache>(&ctx.global_this())?;
+    let entries = cache.snapshots.borrow();
+    Some(entries.get(slot as usize)?.ids.len())
+}
+
+pub(super) fn snapshot_record(ctx: &mut Ctx, slot: u32) -> Js {
+    let cache = QueryCache::for_realm(ctx);
+    let entries = cache.snapshots.borrow();
+    let entry = entries
+        .get(slot as usize)
+        .ok_or_else(|| ctx.make_error("TypeError", "Invalid NodeList"))?;
+    let handler = entry
+        .handler
+        .upgrade()
+        .ok_or_else(|| ctx.make_error("TypeError", "Detached NodeList"))?;
+    // The handler is private and has a null-terminated intrinsic prototype
+    // chain. No author code can run while materializing this array.
+    if matches!(ctx.member_get(&handler, "items")?, Undefined) {
+        let array = primitives::js_id_array(ctx, &entry.ids);
+        ctx.member_set(&handler, "items", array)?;
+    }
+    Ok(handler)
+}
+
+struct SnapshotList {
+    realm: HandleRealm,
+    prototype: WeakObject,
+    constructor: WeakObject,
+    handler: WeakObject,
+    kind: u8,
+    index: u32,
+}
+
+impl SnapshotList {
+    fn create(&self, ctx: &mut Ctx) -> Js {
+        let proto = self.prototype.upgrade().expect("NodeList prototype");
+        let target = self.realm.target(&proto, self.kind, self.index);
+        ctx.construct_value(
+            self.constructor.upgrade().expect("Proxy constructor"),
+            &[target, self.handler.upgrade().expect("NodeList handler")],
+        )
+    }
+}
+
+fn select(ctx: &mut Ctx, cache: &QueryCache, id: NodeId, selector: &str, all: bool) -> Js {
+    // A prewarmed realm installs these methods before it binds the real
+    // page. Always consult the current host state, even on a cache hit.
+    let state = host_state(ctx);
+    let version = state.dom_version.get();
+    // Keep a single immutable snapshot per realm. Each call still returns
+    // a fresh NodeList, with independent own properties and prototype.
+    // Attaching a shadow tree bumps the DOM version. Only store snapshots
+    // from unshadowed documents, and check the generation before reusing one.
+    if all {
+        let entry = cache.entry.borrow().clone();
+        if let Some(k) = entry.filter(|k| {
+            k.version == version
+                && std::ptr::eq(k.owner.as_ptr(), Rc::as_ptr(&state))
+                && k.root == id
+                && (k.selector == selector
+                    || (!selector.contains('\\') && k.selector == selector.trim()))
+        }) {
+            return k.list.create(ctx);
+        }
+    }
+    let unshadowed = matches!(host_get(ctx, "__shadowRootIds"), Undefined | Null);
+    let reusable = all && unshadowed;
+    let snapshot = {
+        let doc = state.doc.borrow();
+        let target = doc.fragment_target();
+        if !all && unshadowed {
+            style::query_first(&doc, id, selector, target)
+        } else if reusable && id == doc.root() {
+            state
+                .query_index
+                .borrow_mut()
+                .query(&doc, version, selector, target)
+        } else {
+            style::query_snapshot(&doc, id, selector, target)
+        }
+    }
+    .ok_or_else(|| environment::exception(ctx, "SyntaxError", "Invalid selector"))?;
+    let ids = scoped(ctx, id, snapshot.nodes)?;
     if !all {
         return if let Some(n) = ids.first() {
             wrap(ctx, *n)
@@ -39,14 +179,53 @@ fn select(ctx: &mut Ctx, id: NodeId, selector: &str, all: bool) -> Js {
             Ok(Null)
         };
     }
-    let mut values = Vec::with_capacity(ids.len());
-    for n in ids {
-        values.push(wrap(ctx, n)?);
+    // Store arena IDs just like live HTML collections. Materialize element
+    // wrappers only on indexed access, enumeration or iteration.
+    // Zero means empty. A single ID fits in the target's native slot.
+    let inline = match ids.as_slice() {
+        [] => Some(0),
+        [id] => u32::try_from(id.0).ok().and_then(|n| n.checked_add(1)),
+        _ => None,
+    };
+    let (kind, index, handler) = if let Some(index) = inline {
+        let key = if index == 0 {
+            "collections.compact"
+        } else {
+            "collections.indexed"
+        };
+        (NODE_LIST_HANDLE, index, root(ctx, key))
+    } else {
+        let handler = ctx.new_object_with_proto(&root(ctx, "collections.indexed"));
+        let slot = cache
+            .register(WeakObject::new(&handler).unwrap(), ids)
+            .ok_or_else(|| ctx.make_error("RangeError", "Too many live NodeLists"))?;
+        (SNAPSHOT_HANDLE, slot, handler)
+    };
+    let list = SnapshotList {
+        realm: HandleRealm::current(ctx),
+        prototype: WeakObject::new(&root(ctx, "NodeList")).unwrap(),
+        constructor: WeakObject::new(&root(ctx, "collections.proxy")).unwrap(),
+        handler: WeakObject::new(&handler).unwrap(),
+        kind,
+        index,
+    };
+    let result = list.create(ctx)?;
+    if reusable && snapshot.tree_only {
+        let key = if selector.contains('\\') {
+            selector
+        } else {
+            selector.trim()
+        };
+        *cache.entry.borrow_mut() = Some(Rc::new(SnapshotKey {
+            owner: Rc::downgrade(&state),
+            version,
+            root: id,
+            selector: key.to_owned(),
+            list,
+        }));
+        ctx.set_realm_value_for_host(&ctx.global_this(), "collections.snapshot", handler);
     }
-    let bag = ctx.new_object_with_proto(&Null);
-    let array = ctx.make_array(values);
-    ctx.member_set(&bag, "items", array)?;
-    proxy(ctx, "NodeList", bag)
+    Ok(result)
 }
 fn live(ctx: &mut Ctx, id: NodeId, op: &'static str, args: &[Value]) -> Js {
     let arg = args.first().unwrap_or(&Undefined);
@@ -98,12 +277,6 @@ fn live(ctx: &mut Ctx, id: NodeId, op: &'static str, args: &[Value]) -> Js {
     make(ctx, "HTMLCollection", true, &[resolver])
 }
 pub(crate) fn install_methods(ctx: &mut Ctx, target: &Value, kind: i32) -> Js<()> {
-    let document_id = if kind == 9 {
-        let raw = ctx.member_get(target, "__node")?;
-        wrappers::node_id(ctx, &raw).unwrap_or(NodeId(0))
-    } else {
-        NodeId(0)
-    };
     for (op, n) in [
         ("querySelector", 1),
         ("querySelectorAll", 1),
@@ -114,35 +287,57 @@ pub(crate) fn install_methods(ctx: &mut Ctx, target: &Value, kind: i32) -> Js<()
         if kind == 11 && !op.starts_with("query") {
             continue;
         }
+        let cache = QueryCache::for_realm(ctx);
+        let document =
+            (kind == 9).then(|| WeakObject::new(&root(ctx, "collections.document")).unwrap());
         let f = ctx.new_native_fn(
             op,
             n,
             Rc::new(move |ctx, obj, args| {
-                let mut id = document_id;
-                if kind != 9 {
+                // A method borrowed from another document (including a
+                // template's inert owner) operates on the receiver's tree.
+                let mut id = if document
+                    .as_ref()
+                    .and_then(WeakObject::upgrade)
+                    .is_some_and(|doc| ctx.values_strict_equal(&obj, &doc))
+                {
+                    NodeId(0)
+                } else {
                     let number = ctx.member_get(&obj, "__node")?;
-                    id = wrappers::node_id(ctx, &number)
+                    wrappers::node_id(ctx, &number)
                         .filter(|id| {
                             primitives::node_type(&host_state(ctx).doc.borrow().get(*id).data)
                                 == kind
                         })
-                        .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))?;
-                    if args.is_empty() {
-                        return Err(ctx.make_error("TypeError", "Missing required argument"));
-                    }
-                    if kind == 11 {
-                        let source = ctx.member_get(&obj, "__templateSource")?;
-                        id = wrappers::node_id(ctx, &source).unwrap_or(id);
-                    }
+                        .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))?
+                };
+                if !op.starts_with("query") && args.is_empty() {
+                    return Err(ctx.make_error("TypeError", "Missing required argument"));
+                }
+                if kind == 11 {
+                    let source = ctx.member_get(&obj, "__templateSource")?;
+                    id = wrappers::node_id(ctx, &source).unwrap_or(id);
                 }
                 if op.starts_with("query") {
-                    let selector = ctx.coerce_string(args.first().unwrap_or(&Undefined))?;
-                    select(
-                        ctx,
-                        id,
-                        &primitives::decode_lumen_string(&selector),
-                        op == "querySelectorAll",
-                    )
+                    let arg = args
+                        .first()
+                        .ok_or_else(|| ctx.make_error("TypeError", "A selector is required"))?;
+                    let coerced;
+                    let selector: &str = match arg {
+                        Value::Str(text) => text,
+                        _ => {
+                            coerced = ctx.coerce_string(arg)?;
+                            &coerced
+                        }
+                    };
+                    let decoded;
+                    let text = if selector.is_ascii() {
+                        selector
+                    } else {
+                        decoded = primitives::decode_lumen_string(selector);
+                        &decoded
+                    };
+                    select(ctx, &cache, id, text, op == "querySelectorAll")
                 } else {
                     live(ctx, id, op, args)
                 }
@@ -324,17 +519,62 @@ fn invalidate(ctx: &mut Ctx, _: Value, _: &[Value]) -> Js {
     named.names.replace(names);
     Ok(Undefined)
 }
+/// Cache live lists per document, including DOMParser results. Only the
+/// document root ID is captured by the resolver, so moving a subtree
+/// between documents updates both collections without retaining the tree.
+pub(crate) fn install_document_lists(ctx: &mut Ctx, doc: &Value, id: NodeId) -> Js<()> {
+    let bag = ctx.new_object_with_proto(&Null);
+    ctx.member_set(&bag, "root", Num(id.0 as f64))?;
+    remember(ctx, "collections.documents", doc, &bag)?;
+    for name in [
+        "images",
+        "embeds",
+        "plugins",
+        "links",
+        "forms",
+        "scripts",
+        "anchors",
+        "applets",
+        "styleSheets",
+    ] {
+        let key = if name == "plugins" { "embeds" } else { name };
+        let getter = ctx.new_native_fn(
+            &format!("get {name}"),
+            0,
+            Rc::new(move |ctx, doc, _| {
+                let bag = record(ctx, "collections.documents", &doc)?;
+                let current = ctx.member_get(&bag, key)?;
+                if !matches!(current, Undefined) {
+                    return Ok(current);
+                }
+                let raw = ctx.member_get(&bag, "root")?;
+                let id = wrappers::node_id(ctx, &raw).ok_or(Undefined)?;
+                let resolver =
+                    ctx.new_native_fn(key, 0, Rc::new(move |ctx, _, _| legacy(ctx, key, id)));
+                let list = if key == "styleSheets" {
+                    make(ctx, "StyleSheetList", false, &[resolver, Bool(true)])?
+                } else {
+                    make(ctx, "HTMLCollection", true, &[resolver])?
+                };
+                ctx.member_set(&bag, key, list.clone())?;
+                Ok(list)
+            }),
+        );
+        ctx.define_accessor_value(doc, name, Some(getter), None, true);
+    }
+    Ok(())
+}
+
 pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let f = ctx.new_native_fn(
         "__installNamedGlobals",
         0,
         Rc::new(|ctx, _, _| window_names(ctx)),
     );
-    ctx.member_set(&ctx.global_this(), "__installNamedGlobals", f)?;
+    set_host_value(ctx, "__installNamedGlobals", f)?;
     let g = ctx.global_this();
     let doc = ctx.member_get(&g, "document")?;
     ctx.set_realm_value_for_host(&g, "collections.document", doc.clone());
-    install_methods(ctx, &doc, 9)?;
     let get = ctx.new_native_fn(
         "getElementById",
         1,
@@ -350,41 +590,10 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         }),
     );
     wrappers::hidden(ctx, &doc, "getElementById", get)?;
-    for name in [
-        "images",
-        "embeds",
-        "plugins",
-        "links",
-        "forms",
-        "scripts",
-        "anchors",
-        "applets",
-        "styleSheets",
-    ] {
-        let key = if name == "plugins" { "embeds" } else { name };
-        if name != "plugins" {
-            let resolver = ctx.new_native_fn(
-                key,
-                0,
-                Rc::new(move |ctx, _, _| legacy(ctx, key, NodeId(0))),
-            );
-            let list = if name == "styleSheets" {
-                make(ctx, "StyleSheetList", false, &[resolver, Bool(true)])?
-            } else {
-                make(ctx, "HTMLCollection", true, &[resolver])?
-            };
-            ctx.set_realm_value_for_host(&g, key, list);
-        }
-        let getter = ctx.new_native_fn(
-            &format!("get {name}"),
-            0,
-            Rc::new(move |ctx, _, _| Ok(root(ctx, key))),
-        );
-        ctx.define_accessor_value(&doc, name, Some(getter), None, true);
-    }
+    install_document_lists(ctx, &doc, NodeId(0))?;
     ctx.set_realm_resource_for_host(&g, Rc::new(Named::default()));
     let f = ctx.new_native_fn("__documentNamedInvalidate", 0, Rc::new(invalidate));
-    wrappers::hidden(ctx, &g, "__documentNamedInvalidate", f)?;
+    set_host_value(ctx, "__documentNamedInvalidate", f)?;
     invalidate(ctx, Undefined, &[])?;
     Ok(())
 }

@@ -23,6 +23,9 @@ fn loop_time(ctx: &mut Ctx, queue: &RefCell<Clock>) -> f64 {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
+    HostTask,
+    Media,
+    PostedMessage,
     Timeout,
     Interval,
     Frame,
@@ -42,9 +45,12 @@ struct Task {
 #[derive(Default)]
 struct Clock {
     next_id: u64,
+    last_posted: bool,
+    last_media: bool,
     tasks: Vec<Task>,
     free: Vec<usize>,
     virtual_ms: f64,
+    network_wait: Option<std::time::Instant>,
     real_start: Option<f64>,
     frame_deadline: Option<f64>,
     frame_time: Option<f64>,
@@ -75,6 +81,24 @@ impl Clock {
         } else {
             now
         };
+        // An append must not sit behind a page's entire timer backlog.
+        // Alternate ready media tasks with other sources, preserving the
+        // independent rotation between posted messages and timers.
+        let priority = |task: &Task| {
+            if phase != "task" || task.when > now {
+                0
+            } else if task.kind == Kind::Media {
+                if self.last_media {
+                    1
+                } else {
+                    4
+                }
+            } else if (task.kind == Kind::PostedMessage) != self.last_posted {
+                3
+            } else {
+                2
+            }
+        };
         let (index, task) = self
             .tasks
             .iter()
@@ -88,8 +112,13 @@ impl Clock {
                         _ => true,
                     }
             })
-            .min_by(|(_, a), (_, b)| a.when.total_cmp(&b.when).then(a.id.cmp(&b.id)))?;
-        if self.real_start.is_some() {
+            .min_by(|(_, a), (_, b)| {
+                priority(b)
+                    .cmp(&priority(a))
+                    .then_with(|| a.when.total_cmp(&b.when))
+                    .then(a.id.cmp(&b.id))
+            })?;
+        if self.real_start.is_some() || self.network_wait.is_some() {
             if task.when > now {
                 return None;
             }
@@ -100,6 +129,12 @@ impl Clock {
                 return None;
             }
             self.virtual_ms = now.max(task.when);
+        }
+        if phase == "task" {
+            self.last_media = task.kind == Kind::Media;
+            if !self.last_media {
+                self.last_posted = task.kind == Kind::PostedMessage;
+            }
         }
         if task.kind == Kind::Interval {
             self.tasks[index].fired = true;
@@ -114,22 +149,64 @@ impl Clock {
     }
 }
 
+pub(super) fn is_realtime(ctx: &Ctx) -> bool {
+    clock(ctx).borrow().real_start.is_some()
+}
+
+pub(super) fn enter_realtime(ctx: &mut Ctx) {
+    let time = wall_time(ctx);
+    clock(ctx).borrow_mut().enter_realtime(time);
+}
+
+pub(super) fn begin_turn(ctx: &Ctx, global: &Value) {
+    if let Some(clock) = ctx.realm_resource_for_host::<RefCell<Clock>>(global) {
+        clock.borrow_mut().begin();
+    }
+}
+
 fn clock(ctx: &Ctx) -> Rc<RefCell<Clock>> {
     ctx.realm_resource_for_host(&ctx.global_this())
         .expect("realm timer clock")
 }
-pub(super) fn has_frame(ctx: &Ctx) -> bool {
-    clock(ctx)
+/// A pending frame is not a reason to idle while tasks are already runnable.
+/// Drop the clock borrow before consulting a potentially script-defined Date.now.
+pub(super) fn frame_due(ctx: &mut Ctx) -> bool {
+    let queue = clock(ctx);
+    let earliest = queue
         .borrow()
         .tasks
         .iter()
-        .any(|task| task.kind == Kind::Frame)
+        .filter(|task| task.kind == Kind::Frame)
+        .map(|task| task.when)
+        .min_by(f64::total_cmp);
+    earliest.is_some_and(|when| when <= loop_time(ctx, &queue))
 }
 
 fn roots(ctx: &Ctx) -> Value {
     ctx.realm_value_for_host(&ctx.global_this(), "browser.timerSlots")
         .expect("realm timer slots")
 }
+/// Queue a host task alongside timers, without exposing a cancellable timer.
+pub(super) fn queue_task(ctx: &mut Ctx, callback: Value) -> Result<(), Value> {
+    schedule(ctx, Kind::HostTask, &[callback]).map(|_| ())
+}
+
+/// Root the script wrapper and source arguments in the native task queue.
+/// Page timers can be overridden or cancelled independently of script loads.
+pub(super) fn queue_script(ctx: &mut Ctx, callback: Value, args: &[Value]) -> Result<(), Value> {
+    let mut values = vec![callback, Value::Num(0.)];
+    values.extend_from_slice(args);
+    schedule(ctx, Kind::HostTask, &values).map(|_| ())
+}
+
+pub(super) fn queue_media(ctx: &mut Ctx, callback: Value) -> Result<(), Value> {
+    schedule(ctx, Kind::Media, &[callback]).map(|_| ())
+}
+
+pub(super) fn queue_message(ctx: &mut Ctx, callback: Value) -> Result<(), Value> {
+    schedule(ctx, Kind::PostedMessage, &[callback]).map(|_| ())
+}
+
 fn schedule(ctx: &mut Ctx, kind: Kind, args: &[Value]) -> Result<Value, Value> {
     let mut callback = args.first().cloned().unwrap_or(Value::Undefined);
     let global = ctx.global_this();
@@ -185,7 +262,12 @@ fn clear(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
     if let Some(id) = args.first().and_then(Value::as_num_opt) {
         let queue = clock(ctx);
         let mut q = queue.borrow_mut();
-        if let Some(i) = q.tasks.iter().position(|task| task.id as f64 == id) {
+        if let Some(i) = q.tasks.iter().position(|task| {
+            !matches!(
+                task.kind,
+                Kind::HostTask | Kind::Media | Kind::PostedMessage
+            ) && task.id as f64 == id
+        }) {
             let task = q.tasks.swap_remove(i);
             q.free.push(task.slot);
             drop(q);
@@ -200,11 +282,9 @@ pub(super) fn report(ctx: &mut Ctx, error: &Value) {
         Ok(v @ Value::Str(_)) => v,
         _ => Value::str(error.to_rust_string_lossy(ctx)),
     };
-    let global = ctx.global_this();
-    if let Ok(errors) = ctx.member_get(&global, "__timerErrors") {
-        if let Ok(push) = ctx.member_get(&errors, "push") {
-            let _ = ctx.invoke(push, errors, &[message]);
-        }
+    let errors = host_get(ctx, "__timerErrors");
+    if let Ok(push) = ctx.member_get(&errors, "push") {
+        let _ = ctx.invoke(push, errors, &[message]);
     }
 }
 
@@ -216,6 +296,17 @@ fn run(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
     };
     if queue.borrow().tasks.is_empty() {
         return Ok(Value::Bool(false));
+    }
+    if queue.borrow().real_start.is_none() {
+        // During load, do not jump past network completions in this page or a
+        // worker. Real elapsed time still makes timeouts and aborts runnable.
+        let waiting = host_state(ctx).waiting_on_network() || worker::has_pending_network(ctx);
+        let mut q = queue.borrow_mut();
+        let now = std::time::Instant::now();
+        if let Some(last) = q.network_wait.take() {
+            q.virtual_ms += now.duration_since(last).as_secs_f64() * 1000.;
+        }
+        q.network_wait = waiting.then_some(now);
     }
     let now = loop_time(ctx, &queue);
     let Some(task) = queue.borrow_mut().due(phase, now) else {
@@ -256,7 +347,7 @@ fn run(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
             }
             t
         };
-        ctx.member_set(&global, "__frameTime", Value::Num(time))?;
+        set_host_value(ctx, "__frameTime", Value::Num(time))?;
         arguments.push(Value::Num(time));
     }
     if let Err(error) = ctx.invoke(callback, Value::Undefined, &arguments) {
@@ -334,10 +425,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Result<(), Value> {
                 let queue = clock(ctx);
                 match name {
                     "__beginDrain" => queue.borrow_mut().begin(),
-                    "__enterRealtime" => {
-                        let time = wall_time(ctx);
-                        queue.borrow_mut().enter_realtime(time);
-                    }
+                    "__enterRealtime" => enter_realtime(ctx),
                     "__loopNow" => return Ok(Value::Num(loop_time(ctx, &queue))),
                     _ => {
                         let start = loop_time(ctx, &queue);
@@ -378,6 +466,59 @@ pub(super) fn run_phase(ctx: &mut Ctx, phase: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn posted_messages_and_timers_take_turns_without_reordering_either_source() {
+        let mut clock = Clock::default();
+        clock.enter_realtime(0.);
+        for id in 1..=6 {
+            clock.tasks.push(Task {
+                id,
+                slot: id as usize,
+                argc: 0,
+                kind: if id <= 3 {
+                    Kind::Timeout
+                } else {
+                    Kind::PostedMessage
+                },
+                delay: 0.,
+                when: id as f64,
+                fired: false,
+            });
+        }
+        let order: Vec<_> = (0..6).map(|_| clock.due("task", 10.).unwrap().id).collect();
+        assert_eq!(order, [4, 1, 5, 2, 6, 3]);
+    }
+
+    #[test]
+    fn media_tasks_keep_fifo_order_and_cannot_starve_other_sources() {
+        let mut clock = Clock::default();
+        clock.enter_realtime(0.);
+        for (slot, kind) in [
+            Kind::Timeout,
+            Kind::Timeout,
+            Kind::PostedMessage,
+            Kind::Media,
+            Kind::Media,
+            Kind::Media,
+            Kind::Media,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            clock.tasks.push(Task {
+                id: slot as u64,
+                slot,
+                argc: 0,
+                kind,
+                delay: 0.,
+                when: slot as f64,
+                fired: false,
+            });
+        }
+        let order: Vec<_> = (0..7).map(|_| clock.due("task", 6.).unwrap().id).collect();
+        assert_eq!(order, [3, 2, 4, 0, 5, 1, 6]);
+    }
 
     #[test]
     fn overdue_interval_yields_to_already_queued_tasks() {

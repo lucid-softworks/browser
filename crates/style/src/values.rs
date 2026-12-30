@@ -229,9 +229,26 @@ pub enum AlignSelf {
 /// A grid track size.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TrackSize {
+    /// minmax(<length>, auto)
+    MinAuto(f32),
+    /// minmax(<length>, min-content)
+    MinIntrinsic(f32),
+    /// minmax(<length>, max-content)
+    MaxIntrinsic(f32),
+    /// minmax(min-content, <length>)
+    MinContentCapped(f32),
+    /// minmax(max-content, <length>)
+    MaxContentCapped(f32),
+    MaxContent,
     MinContent,
     /// minmax(0, <length>)
     Capped(f32),
+    /// A minmax track whose upper bound needs the grid's percentage basis.
+    PercentRange {
+        min: f32,
+        pct: f32,
+        offset: f32,
+    },
     /// minmax(<length>, <length>) with a nonzero minimum.
     FixedRange(f32, f32),
     /// minmax(auto, <length>)
@@ -244,6 +261,13 @@ pub enum TrackSize {
     Auto,
     AutoRepeatFill(f32),
     AutoRepeatFit(f32),
+    AutoRepeatMinFr {
+        fit: bool,
+        min: f32,
+        fr: f32,
+    },
+    /// Empty auto-fit track after placement. Unlike a 0px track it has no gutter.
+    Collapsed,
 }
 
 /// A grid line placement: `(start_line, GridSpan)`. Lines are 1-based as in CSS.
@@ -328,11 +352,14 @@ pub struct UnderlineStyle {
 pub struct ComputedStyle {
     /// Canonical computed values for CSSOM-facing properties that do not yet affect layout.
     pub extra_properties: HashMap<String, String>,
+    /// Candidate styles for named position fallbacks, evaluated only on overflow.
+    pub position_tries: Option<Arc<[ComputedStyle]>>,
     /// `direction` / `writing-mode` (both inherited); used for the CSSOM resolved value of insets.
     pub direction: Direction,
     pub writing_mode: WritingMode,
     /// Text color (r, g, b).
     pub color: (u8, u8, u8),
+    pub color_alpha: u8,
     /// Background color, if any (r, g, b). `None` means transparent.
     pub background_color: Option<(u8, u8, u8)>,
     /// Alpha (0..=255) of `background_color`. Forced colors replaces the RGB with Canvas but keeps
@@ -379,6 +406,8 @@ pub struct ComputedStyle {
     pub extra_colors: Option<Box<std::collections::HashMap<String, (u8, u8, u8)>>>,
     /// Font size in pixels.
     pub font_size: f32,
+    /// The medium keyword follows the generic family across inheritance.
+    pub font_size_medium: bool,
     /// The specified `font-family` list, serialized to CSSOM canonical form (quoting normalized).
     /// `None` = the UA/initial default (reported as the empty string). Inherited.
     pub font_family: Option<String>,
@@ -391,14 +420,20 @@ pub struct ComputedStyle {
     /// Whether this element participates in block flow (`display: block`) vs inline.
     /// Derived from [`display`](Self::display); kept for existing readers.
     pub display_block: bool,
+    /// Hypothetical outer display for absolute positioning, before blockification.
+    pub static_position_block: bool,
     /// The full display mode. Drives layout dispatch.
     pub display: Display,
+    /// Canonical display spelling when the formatting context alone loses information.
+    pub display_detail: Option<&'static str>,
     /// Nearest box-generating ancestor, for blockification across display:contents.
     pub box_parent_display: Display,
     /// CSS `box-sizing`: whether `width`/`height` include padding+border. Not inherited.
     pub box_sizing: BoxSizing,
     /// CSS `visibility`. Inherited.
     pub visibility: Visibility,
+    /// Legacy CSS clip rectangle, in top/right/bottom/left order. None edges are auto.
+    pub clip_rect: Option<Box<[Option<f32>; 4]>>,
     /// CSS `position`. Not inherited.
     pub position: Position,
     /// CSS `float`. Not inherited.
@@ -427,9 +462,15 @@ pub struct ComputedStyle {
     pub width_pct: Option<f32>,
     /// Pixel term of a percentage-based calc() width.
     pub width_pct_offset: f32,
+    /// Percentage comparisons need the containing block before selecting a branch.
+    pub width_math: Option<Box<str>>,
     /// Font-relative counts resolved using the selected face at layout time.
     pub width_ch: Option<f32>,
+    pub max_width_ch: Option<f32>,
     pub margin_ch: [f32; 4],
+    /// Percentage points, in top, right, bottom, left order.
+    pub margin_pct: [Option<f32>; 4],
+    pub margin_math: Option<Box<math::MarginExpressions>>,
     /// `height` as a fraction; resolved against the containing block's (definite) content height.
     pub height_pct: Option<f32>,
     /// Pixel term of a percentage-based calc() height.
@@ -437,6 +478,8 @@ pub struct ComputedStyle {
     /// Whether CSS explicitly supplied each size, including `auto`. Replaced elements use this to
     /// distinguish CSS `height:auto` from a missing declaration that may use the HTML attribute.
     pub width_authored: bool,
+    pub width_min_content: bool,
+    pub width_max_content: bool,
     pub height_authored: bool,
     /// Physical intrinsic-size substitutes used when size containment suppresses an axis.
     pub contain_intrinsic_width: Option<f32>,
@@ -462,7 +505,7 @@ pub struct ComputedStyle {
     pub max_height: Option<SizeConstraint>,
     /// Margin thicknesses (px). Not inherited. `auto` margins resolve to 0 here; see `margin_auto`.
     pub margin: Edges,
-    /// A UA top margin eligible for suppression at the start of a quirks body.
+    /// A UA top margin eligible for suppression at the start of a quirks body or cell.
     pub quirky_margin_top: bool,
     /// A default paragraph margin that can be discarded at a quirks cell's end.
     pub quirky_margin_bottom: bool,
@@ -533,6 +576,7 @@ pub struct ComputedStyle {
     // --- Multi-column layout ---
     /// `column-count` (from `column-count` or the `columns` shorthand). `None` = `auto`.
     pub column_count: Option<u32>,
+    pub column_width: Option<f32>,
     /// `break-before: column` — this box starts a new column.
     pub break_before_column: bool,
     /// `break-after: column` — the next sibling starts a new column.
@@ -543,6 +587,8 @@ pub struct ComputedStyle {
     pub caption_side_bottom: bool,
 
     // --- Grid container properties ---
+    /// The grid formatting context packs items along the untracked axis.
+    pub grid_lanes: bool,
     pub grid_template_columns: Vec<TrackSize>,
     pub grid_areas: Option<Arc<GridAreas>>,
     pub grid_template_rows: Vec<TrackSize>,
@@ -611,6 +657,8 @@ pub struct ComputedStyle {
     pub transform: Option<[f32; 6]>,
     /// Contributions of border-box width and height to (dx, dy), in column-major order.
     pub transform_percent: [f32; 4],
+    /// Individual 2D translation, x/y pixels followed by border-box fractions.
+    pub translate: Option<[f32; 4]>,
     /// `transform-origin` as fractions of the box's own size (x, y); default (0.5, 0.5). Used to
     /// pivot the `transform`. Not inherited.
     pub transform_origin: (f32, f32),
@@ -627,6 +675,10 @@ pub struct ComputedStyle {
     pub content: Option<String>,
     /// Foreground of the placeholder, independent of the field value.
     pub placeholder_color: Option<Rgba>,
+    /// Style for the first typographic letter, applied when building inline runs.
+    pub first_letter: Option<Box<ComputedStyle>>,
+    /// Present for modal dialogs, including a transparent backdrop.
+    pub modal_backdrop: Option<Rgba>,
     /// Computed style of the `::before` pseudo-element, set only when a matching `::before` rule
     /// supplied a `content`. Boxed to keep `ComputedStyle` small. Inherits from this element.
     pub before: Option<Box<ComputedStyle>>,
@@ -713,6 +765,8 @@ pub(crate) fn parse_color_scheme(val: &str) -> Option<ColorScheme> {
 pub enum TextAlign {
     /// Legacy HTML centering also positions tables within the block.
     LegacyCenter,
+    /// HTML right alignment also positions descendant tables.
+    LegacyRight,
     Start,
     End,
     Left,
@@ -836,7 +890,7 @@ pub enum BgLen {
 }
 
 /// `background-size`.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum BgSize {
     /// Natural image size (`auto` / unset).
     #[default]
@@ -847,6 +901,25 @@ pub enum BgSize {
     Contain,
     /// Explicit per-axis size (px / percentage / `auto`).
     Exact(BgLen, BgLen),
+    /// Comparisons involving percentages need the final positioning area.
+    Calculated(std::sync::Arc<CalculatedBgSize>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalculatedBgSize {
+    pub(crate) metrics: crate::math::Metrics,
+    pub(crate) axes: [String; 2],
+}
+
+impl CalculatedBgSize {
+    pub fn resolve(&self, width: f32, height: f32) -> (Option<f32>, Option<f32>) {
+        let axis = |token: &str, basis| match token {
+            "auto" => None,
+            "0" => Some(0.),
+            _ => self.metrics.length(token, Some(basis)).map(|v| v.max(0.)),
+        };
+        (axis(&self.axes[0], width), axis(&self.axes[1], height))
+    }
 }
 
 /// `background-repeat`.
@@ -859,13 +932,10 @@ pub enum BgRepeat {
     NoRepeat,
 }
 
-/// A resolved `background-image: url(...)` layer for painting. Gradients use `background_gradient`;
-/// this is only for raster/SVG image sources. Multiple comma-separated layers collapse to the first.
-/// `position` is each axis as a fraction 0..1 (the CSS percentage convention: the image's f-point
-/// aligns to the box's f-point). Out of scope: explicit length positions/sizes, multiple layers,
-/// `background-attachment`, `background-origin`/`-clip` (painted in the border box).
+/// A resolved URL background layer, including the longhands that apply to it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BgImage {
+    pub lighten: bool,
     /// The image source url (quotes stripped, `var()` resolved): a `data:` URL or a URL to fetch.
     pub url: String,
     pub size: BgSize,
@@ -899,6 +969,37 @@ pub enum TextTransform {
     Uppercase,
     Lowercase,
     Capitalize,
+    MathAuto,
+}
+
+/// CSS math-auto substitutes just a single character, never part of a
+/// multi-letter identifier. The Greek capital theta symbol occupies the
+/// gap at U+03A2, and italic h lives in Letterlike Symbols.
+pub fn math_auto(s: &str) -> Option<char> {
+    let mut chars = s.chars();
+    let c = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    char::from_u32(match c {
+        'h' => 0x210e,
+        'A'..='Z' => 0x1d434 + (c as u32 - 'A' as u32),
+        'a'..='z' => 0x1d44e + (c as u32 - 'a' as u32),
+        'ı' => 0x1d6a4,
+        'ȷ' => 0x1d6a5,
+        'Α'..='Ρ' | 'Σ'..='Ω' => 0x1d6e2 + (c as u32 - 0x391),
+        'ϴ' => 0x1d6f3,
+        '∇' => 0x1d6fb,
+        'α'..='ω' => 0x1d6fc + (c as u32 - 0x3b1),
+        '∂' => 0x1d715,
+        'ϵ' => 0x1d716,
+        'ϑ' => 0x1d717,
+        'ϰ' => 0x1d718,
+        'ϕ' => 0x1d719,
+        'ϱ' => 0x1d71a,
+        'ϖ' => 0x1d71b,
+        _ => return None,
+    })
 }
 
 /// CSS `white-space` processing mode. Inherits. Controls whitespace collapsing and whether the
@@ -914,6 +1015,8 @@ pub enum WhiteSpace {
     Pre,
     /// Preserve spaces and newlines; DO wrap long lines too.
     PreWrap,
+    /// Preserve spaces, count them at line ends, and allow wrapping after each.
+    BreakSpaces,
     /// Collapse runs of spaces/tabs (like `normal`) but preserve newlines as forced breaks.
     PreLine,
 }
@@ -921,13 +1024,16 @@ pub enum WhiteSpace {
 impl WhiteSpace {
     /// Whether runs of spaces are preserved (not collapsed) under this mode.
     pub fn preserves_spaces(self) -> bool {
-        matches!(self, WhiteSpace::Pre | WhiteSpace::PreWrap)
+        matches!(
+            self,
+            WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces
+        )
     }
     /// Whether `\n` in the source is a forced line break under this mode.
     pub fn preserves_newlines(self) -> bool {
         matches!(
             self,
-            WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine
+            WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces | WhiteSpace::PreLine
         )
     }
 }
@@ -963,6 +1069,8 @@ pub enum ListStyleType {
     Square,
     /// `1.`, `2.`, `3.` … (the `ol` default).
     Decimal,
+    DisclosureOpen,
+    DisclosureClosed,
     /// No marker.
     None,
 }
@@ -975,6 +1083,14 @@ pub enum SizeConstraint {
     Px(f32),
     /// A percentage of the containing block's size (0..=100 → 0.0..=1.0 already divided here).
     Pct(f32),
+    /// Mixed length and percentage, resolved against the containing block.
+    Calc { fraction: f32, px: f32 },
+    /// Compare a length with a percentage once the basis is known.
+    Compare {
+        minimum: bool,
+        fraction: f32,
+        length: f32,
+    },
 }
 
 impl SizeConstraint {
@@ -983,6 +1099,20 @@ impl SizeConstraint {
         match self {
             SizeConstraint::Px(v) => *v,
             SizeConstraint::Pct(p) => basis * p,
+            SizeConstraint::Calc { fraction, px } => (basis * fraction + px).max(0.),
+            SizeConstraint::Compare {
+                minimum,
+                fraction,
+                length,
+            } => {
+                let pct = basis * fraction;
+                if *minimum {
+                    pct.min(*length)
+                } else {
+                    pct.max(*length)
+                }
+                .max(0.)
+            }
         }
     }
 }

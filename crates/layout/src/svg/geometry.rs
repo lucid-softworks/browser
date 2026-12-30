@@ -112,6 +112,33 @@ pub fn parse_transform(s: &str) -> Affine {
         }
         let args = &s[args_start..i.min(s.len())];
         i += 1; // )
+
+        // Unlike path data, SVG matrices require six unitless numbers
+        // separated by commas or whitespace. One invalid component makes
+        // the entire transform attribute invalid, including later functions.
+        if name == "matrix" {
+            let mut values = args.split(',').flat_map(str::split_ascii_whitespace);
+            let mut matrix = [0.; 6];
+            for value in &mut matrix {
+                let Some(n) = values
+                    .next()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|n| n.is_finite())
+                else {
+                    return Affine::identity();
+                };
+                *value = n;
+            }
+            if i > bytes.len()
+                || values.next().is_some()
+                || args.split(',').any(|s| s.trim().is_empty())
+            {
+                return Affine::identity();
+            }
+            let [a, b, c, d, e, f] = matrix;
+            m = m.then(Affine { a, b, c, d, e, f });
+            continue;
+        }
         let nums = parse_numbers(args);
         let t = match name {
             "translate" => {
@@ -143,20 +170,6 @@ pub fn parse_transform(s: &str) -> Affine {
                         .then(Affine::translate(-cx, -cy))
                 } else {
                     rot
-                }
-            }
-            "matrix" => {
-                if nums.len() >= 6 {
-                    Affine {
-                        a: nums[0],
-                        b: nums[1],
-                        c: nums[2],
-                        d: nums[3],
-                        e: nums[4],
-                        f: nums[5],
-                    }
-                } else {
-                    Affine::identity()
                 }
             }
             "skewx" | "skewX" => {
@@ -282,6 +295,21 @@ pub struct PathSegment {
 }
 
 pub fn path_segments(d: &str) -> Vec<PathSegment> {
+    parse_segments(d, false)
+}
+
+/// CSS path() rejects the entire value if a command is incomplete, while
+/// SVG renders the successfully parsed prefix.
+pub fn css_path_segments(d: &str) -> Option<Vec<PathSegment>> {
+    let d = d.trim();
+    if !d.starts_with(['M', 'm']) || d.ends_with(',') {
+        return None;
+    }
+    let path = parse_segments(d, true);
+    (!path.is_empty()).then_some(path)
+}
+
+fn parse_segments(d: &str, strict: bool) -> Vec<PathSegment> {
     let mut p = PathParser::new(d);
     let mut cmd = 0;
     let mut out = Vec::new();
@@ -297,16 +325,26 @@ pub fn path_segments(d: &str) -> Vec<PathSegment> {
             b'S' | b'Q' => 4,
             b'A' => 7,
             b'Z' => 0,
+            _ if strict => return Vec::new(),
             _ => break,
         };
         let mut values = Vec::with_capacity(count);
         for i in 0..count {
             let value = if count == 7 && matches!(i, 3 | 4) {
+                if strict {
+                    p.skip_sep();
+                    if !matches!(p.b.get(p.i), Some(b'0' | b'1')) {
+                        return Vec::new();
+                    }
+                }
                 p.flag().map(f64::from)
             } else {
                 p.number().and_then(|v| v.parse::<f64>().ok())
             };
             let Some(v) = value.filter(|v| v.is_finite()) else {
+                if strict {
+                    return Vec::new();
+                }
                 return out;
             };
             values.push(v);
@@ -717,6 +755,25 @@ impl Affine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matrix_composes_all_six_components_and_rejects_invalid_lists() {
+        let matrix = parse_transform("translate(7 8) matrix(2,3 4,5 6e0,7)");
+        assert_eq!(matrix.apply(2., 3.), (29., 36.));
+        for invalid in [
+            "matrix(2 0 0 1 0 0px) translate(4 0)",
+            "scale(3) matrix(2 0 0 1 0)",
+            "matrix(2 0 0 1 0 0 5)",
+            "matrix(2,,0 0 1 0 0)",
+            "matrix(2 0 0 1 0 0",
+        ] {
+            assert_eq!(
+                parse_transform(invalid).apply(1., 2.),
+                (1., 2.),
+                "{invalid}"
+            );
+        }
+    }
 
     #[test]
     fn numeric_input_after_close_does_not_repeat_close() {

@@ -13,8 +13,7 @@
 //!
 //! ## Supported
 //! - Container: `<svg>` with `width`/`height` (px or unitless) + `viewBox="minx miny w h"`.
-//!   viewBox → box mapping is a **uniform scale-to-fit** (min of x/y scale) centered (xMidYMid meet);
-//!   `preserveAspectRatio` variants are not parsed (uniform fit only).
+//!   viewBox mapping supports the default centered fit and `preserveAspectRatio="none"`.
 //! - Shapes: `<rect>` (x/y/width/height, rx/ry), `<circle>` (cx/cy/r), `<ellipse>` (cx/cy/rx/ry),
 //!   `<line>`, `<polyline>`, `<polygon>`, `<path>`, `<text>` (x/y + text content).
 //! - Path commands: M/m L/l H/h V/v C/c S/s Q/q T/t Z/z, **and A/a elliptical arcs** (flattened).
@@ -23,22 +22,25 @@
 //! - Paint: `fill` (color | `none`, default black), `stroke` (color | `none`), `stroke-width`
 //!   (default 1), `fill-opacity` / `stroke-opacity` / `opacity`, `fill-rule` (nonzero | evenodd).
 //!
-//! ## Skipped (no-op, never crashes)
-//! `<defs>` / gradients / `<use>` / `<symbol>` / `<clipPath>` / `<mask>` / filters / patterns,
-//! `currentColor` (treated as black), CSS class/external-stylesheet styling, percentage lengths,
-//! and `preserveAspectRatio` keywords other than the default uniform fit.
+//! - Pattern fills with user-space tile coordinates, including patternTransform.
+//!
+//! ## Skipped
+//! Filters other than a single isotropic Gaussian blur, object-bounding-box patterns,
+//! `currentColor` (treated as black), external stylesheet loading, percentage lengths
+//! outside rectangle geometry, and other `preserveAspectRatio` alignments.
 
 use dom::{Document, NodeData, NodeId};
 use layout::svg::geometry::{flatten_ellipse, flatten_path, flatten_rect, parse_transform, Affine};
-pub(crate) use layout::svg::intrinsic_size;
 use layout::svg::{attr, parse_len, parse_numbers};
+pub(crate) use layout::svg::{intrinsic_ratio, intrinsic_size};
 use paint::{Color, GlyphRasterizer};
+use std::collections::HashMap;
 
 use crate::canvas::parse_css_color_pub as parse_css_color;
 use crate::font::SystemFont;
 use crate::DecodedImage;
 
-const MAX_DIM: u32 = 4096;
+pub(crate) const MAX_DIM: u32 = 4096;
 // Inherited paint state (cloned + overridden per element).
 // ----------------------------------------------------------------------------------------------
 
@@ -155,6 +157,15 @@ fn fill_subpaths(surf: &mut Surface, subpaths: &[Vec<(f32, f32)>], color: Color,
     if color.a == 0 {
         return;
     }
+    fill_sampled(surf, subpaths, evenodd, |_, _| color);
+}
+
+fn fill_sampled(
+    surf: &mut Surface,
+    subpaths: &[Vec<(f32, f32)>],
+    evenodd: bool,
+    sample: impl Fn(i32, i32) -> Color,
+) {
     let mut miny = f32::MAX;
     let mut maxy = f32::MIN;
     for p in subpaths {
@@ -168,31 +179,50 @@ fn fill_subpaths(surf: &mut Surface, subpaths: &[Vec<(f32, f32)>], color: Color,
     }
     let y0 = miny.floor().max(0.0) as i32;
     let y1 = (maxy.ceil() as i32).min(surf.h as i32);
-    // Crossing: (x, winding direction +1/-1).
+    if y1 <= y0 {
+        return;
+    }
+    // Only visit edges that straddle this pixel centre. Interpolate from the
+    // original endpoints so tall edges accumulate no rounding drift.
+    let mut edges = Vec::new();
+    for poly in subpaths {
+        let Some(&last) = poly.last() else { continue };
+        let mut a = last;
+        for &b in poly {
+            if a.1 != b.1 && a.1.is_finite() && b.1.is_finite() {
+                edges.push((a.1.min(b.1), a.1.max(b.1), a, b));
+            }
+            a = b;
+        }
+    }
+    edges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut pending = edges.as_slice();
+    let mut active = Vec::new();
     let mut xs: Vec<(f32, i32)> = Vec::new();
     for y in y0..y1 {
         let py = y as f32 + 0.5;
         xs.clear();
-        for poly in subpaths {
-            let n = poly.len();
-            if n < 2 {
-                continue;
+        while let Some(&(start, end, a, b)) = pending.first() {
+            if start > py {
+                break;
             }
-            for i in 0..n {
-                let (ax, ay) = poly[i];
-                let (bx, by) = poly[(i + 1) % n];
-                if (ay <= py && by > py) || (by <= py && ay > py) {
-                    let t = (py - ay) / (by - ay);
-                    let dir = if by > ay { 1 } else { -1 };
-                    xs.push((ax + t * (bx - ax), dir));
-                }
-            }
+            active.push((end, a, b));
+            pending = &pending[1..];
         }
+        active.retain(|&(end, (ax, ay), (bx, by))| {
+            if end <= py {
+                return false;
+            }
+            let t = (py - ay) / (by - ay);
+            let dir = if by > ay { 1 } else { -1 };
+            xs.push((ax + t * (bx - ax), dir));
+            true
+        });
         xs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         if evenodd {
             let mut i = 0;
             while i + 1 < xs.len() {
-                span(surf, xs[i].0, xs[i + 1].0, y, color);
+                span(surf, xs[i].0, xs[i + 1].0, y, &sample);
                 i += 2;
             }
         } else {
@@ -212,7 +242,7 @@ fn fill_subpaths(surf: &mut Surface, subpaths: &[Vec<(f32, f32)>], color: Color,
                         j += 1;
                     }
                     if j >= 1 {
-                        span(surf, start, xs[j - 1].0, y, color);
+                        span(surf, start, xs[j - 1].0, y, &sample);
                     }
                     wind = w2;
                     i = j;
@@ -225,11 +255,11 @@ fn fill_subpaths(surf: &mut Surface, subpaths: &[Vec<(f32, f32)>], color: Color,
 }
 
 #[inline]
-fn span(surf: &mut Surface, sx: f32, ex: f32, y: i32, color: Color) {
+fn span(surf: &mut Surface, sx: f32, ex: f32, y: i32, sample: &impl Fn(i32, i32) -> Color) {
     let sxi = sx.round().max(0.0) as i32;
     let exi = (ex.round() as i32).min(surf.w as i32);
     for x in sxi..exi {
-        surf.blend(x, y, color);
+        surf.blend(x, y, sample(x, y));
     }
 }
 
@@ -335,6 +365,14 @@ fn apply_paint(
     mut st: PaintState,
 ) -> PaintState {
     let style = attr(el, "style").map(|s| s.to_string());
+    let paint = |name| {
+        let value = prop(el, name, &style)?;
+        Some(if let Some(cs) = cs.filter(|_| value.contains("var(")) {
+            style::resolve_declaration_value(name, &value, &cs.custom_props)
+        } else {
+            value
+        })
+    };
     // SVG `currentColor` resolves to the element's CSS `color` property. Inside a visited link, the
     // computed LinkText is mapped to VisitedText for painting (matching the painter's text mapping).
     let cur_rgb = cs.map(|c| {
@@ -348,14 +386,14 @@ fn apply_paint(
     // The `color` presentation attribute updates the inherited current color (the cascade doesn't
     // carry SVG presentation attributes). Track it through the PaintState so `currentColor` on this
     // element and its descendants resolves correctly.
-    if let Some(v) = prop(el, "color", &style) {
+    if let Some(v) = paint("color") {
         let base = st.current_color.or(cascade_current);
         if let Some(c) = resolve_paint(&v, base, base) {
             st.current_color = Some(c);
         }
     }
     let current = st.current_color.or(cascade_current);
-    if let Some(v) = prop(el, "fill", &style) {
+    if let Some(v) = paint("fill") {
         if let Some(id) = paint_url_id(&v) {
             // A `url(#id)` paint (gradient/pattern): remember the ref. If it doesn't resolve to a
             // gradient we support, use the explicit fallback paint when given (e.g.
@@ -372,7 +410,7 @@ fn apply_paint(
             st.fill = resolve_paint(&v, st.fill, current);
         }
     }
-    if let Some(v) = prop(el, "stroke", &style) {
+    if let Some(v) = paint("stroke") {
         st.stroke = resolve_paint(&v, st.stroke, current);
     }
     if let Some(v) = prop(el, "stroke-width", &style) {
@@ -430,6 +468,12 @@ fn apply_paint(
                 a: 255,
             });
         }
+        // Explicitly unpainted CSS paths (e.g. an open outline) must not
+        // acquire the default black fill when the path closes for filling.
+        if let Some(fill) = cs.extra_properties.get("fill") {
+            st.fill_url = paint_url_id(fill);
+            st.fill = resolve_paint(fill, st.fill, current);
+        }
         // Forced colors: a painted fill/stroke resolves to the element's (already-forced)
         // currentColor, unless the element opted out with forced-color-adjust:none. A `url()` paint
         // (gradient/pattern) is left alone — its own stops carry the forced/system colors.
@@ -469,14 +513,80 @@ pub fn rasterize_svg(
     font: Option<&SystemFont>,
     styles: Option<&StyleMap>,
 ) -> DecodedImage {
-    let out_w = out_w.clamp(1, MAX_DIM);
-    let out_h = out_h.clamp(1, MAX_DIM);
+    rasterize_region(doc, svg_id, RasterRegion::full(out_w, out_h), font, styles)
+}
+
+/// The surface can cover just a window into a larger SVG viewport. Keep
+/// viewBox fitting and percentage lengths relative to the full viewport.
+pub(crate) struct RasterRegion {
+    pub size: (u32, u32),
+    pub viewport: (f32, f32),
+    pub offset: (f32, f32),
+}
+
+impl RasterRegion {
+    pub fn full(w: u32, h: u32) -> Self {
+        let size = (w.clamp(1, MAX_DIM), h.clamp(1, MAX_DIM));
+        Self {
+            size,
+            viewport: (size.0 as f32, size.1 as f32),
+            offset: (0., 0.),
+        }
+    }
+}
+
+pub(crate) fn rasterize_region(
+    doc: &Document,
+    svg_id: NodeId,
+    region: RasterRegion,
+    font: Option<&SystemFont>,
+    styles: Option<&StyleMap>,
+) -> DecodedImage {
+    // Standalone SVG images do not have the embedding document's cascade.
+    // Apply their own style elements without fetching external resources.
+    let embedded = if styles.is_none() {
+        let sheets = crate::collect_inline_stylesheets(doc, "about:blank");
+        (!sheets.is_empty()).then(|| style::cascade(doc, &sheets))
+    } else {
+        None
+    };
+    rasterize_with_ids(
+        &SvgIds::new(doc),
+        svg_id,
+        region,
+        font,
+        styles.or(embedded.as_ref()),
+        styles.is_none(),
+    )
+}
+
+pub(crate) fn rasterize_with_ids(
+    ids: &SvgIds<'_>,
+    svg_id: NodeId,
+    region: RasterRegion,
+    font: Option<&SystemFont>,
+    styles: Option<&StyleMap>,
+    standalone: bool,
+) -> DecodedImage {
+    let doc = ids.doc;
+    let (out_w, out_h) = region.size;
+    let (vw, vh) = region.viewport;
     let mut surf = Surface::new(out_w, out_h);
 
     let el = match &doc.get(svg_id).data {
-        NodeData::Element(e) => e,
+        // A zero viewBox extent disables rendering, even for percentage geometry.
+        NodeData::Element(e)
+            if !attr(e, "viewbox")
+                .map(parse_numbers)
+                .as_deref()
+                .is_some_and(empty_viewbox) =>
+        {
+            e
+        }
         _ => {
             return DecodedImage {
+                vector_ratio: None,
+                animation: None,
                 rgba: surf.px,
                 w: out_w,
                 h: out_h,
@@ -484,29 +594,59 @@ pub fn rasterize_svg(
         }
     };
 
-    // viewBox → device: uniform scale-to-fit (xMidYMid meet), centered.
-    let base = viewbox_affine(el, out_w as f32, out_h as f32);
+    // Map the root SVG viewport to device pixels.
+    let base = if standalone && attr(el, "viewbox").is_none() {
+        // Sampling a large image into a bounded bitmap must preserve the
+        // drawing's coordinate space, including percentage geometry.
+        let scale = |axis, extent: f32| {
+            attr(el, axis)
+                .and_then(parse_len)
+                .filter(|v| *v > 0.)
+                .map_or(1., |v| extent / v)
+        };
+        Affine::scale(scale("width", vw), scale("height", vh))
+    } else {
+        viewbox_affine(el, vw, vh)
+    };
 
     let root_state = apply_paint(
         el,
         styles.and_then(|m| m.get(&svg_id)),
         PaintState::default(),
     );
-    render_children(doc, svg_id, base, &root_state, &mut surf, font, styles, 0);
+    let mut context = RenderContext {
+        ids,
+        font,
+        styles,
+        viewport: (vw / base.a, vh / base.d),
+        active: Vec::new(),
+        clipping: false,
+        pattern_pixels: MAX_DIM * MAX_DIM,
+    };
+    let base = Affine::translate(region.offset.0, region.offset.1).then(base);
+    render_children(doc, svg_id, base, &root_state, &mut surf, &mut context, 0);
 
     DecodedImage {
+        vector_ratio: None,
+        animation: None,
         rgba: surf.px,
         w: out_w,
         h: out_h,
     }
 }
 
-/// The `viewBox` → viewport affine for an `<svg>`/`<symbol>` element: uniform scale-to-fit
-/// (xMidYMid meet) into a `out_w`×`out_h` box, centered. Identity when there's no usable viewBox.
+fn empty_viewbox(vb: &[f32]) -> bool {
+    vb.len() == 4 && (vb[2] == 0. || vb[3] == 0.)
+}
+
+/// The viewBox → viewport affine. Default to xMidYMid meet.
 fn viewbox_affine(el: &dom::ElementData, out_w: f32, out_h: f32) -> Affine {
     if let Some(vb) = attr(el, "viewbox").map(parse_numbers) {
         if vb.len() == 4 && vb[2] > 0.0 && vb[3] > 0.0 {
             let (minx, miny, vw, vh) = (vb[0], vb[1], vb[2], vb[3]);
+            if attr(el, "preserveaspectratio").is_some_and(|v| v.trim() == "none") {
+                return Affine::scale(out_w / vw, out_h / vh).then(Affine::translate(-minx, -miny));
+            }
             let scale = (out_w / vw).min(out_h / vh);
             let tx = (out_w - vw * scale) / 2.0;
             let ty = (out_h - vh * scale) / 2.0;
@@ -519,12 +659,165 @@ fn viewbox_affine(el: &dom::ElementData, out_w: f32, out_h: f32) -> Affine {
     Affine::identity()
 }
 
-/// Find the first element in the document with `id="id"` (for `<use xlink:href="#id">` resolution).
-fn find_by_id(doc: &Document, id: &str) -> Option<NodeId> {
-    (0..doc.len()).map(NodeId).find(|&n| {
-        matches!(&doc.get(n).data,
-            NodeData::Element(e) if e.attrs.get("id").map(|s| s == id).unwrap_or(false))
-    })
+/// External SVG documents are inert and scoped to one page. Fetch during
+/// resource discovery, never from the rasterizer or a nested sprite.
+#[derive(Default)]
+pub(crate) struct SpriteSheets {
+    sheets: HashMap<String, Option<Document>>,
+    uses: HashMap<NodeId, String>,
+}
+
+fn sprite_url(page: &str, base: &str, path: &str) -> Option<String> {
+    let page = wurl::Url::parse(page).ok()?;
+    let base = wurl::Url::parse(base).ok()?;
+    let url = wurl::Url::parse_with_base(path, &base).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.origin() == page.origin()
+        && url.username().is_empty()
+        && url.password().is_empty())
+    .then(|| url.href())
+}
+
+fn fetch_sprite(url: &str) -> Option<Document> {
+    // Avoid following redirects across origins, including via the body cache.
+    let response = net::request_ext(
+        "GET",
+        url,
+        None,
+        &[],
+        net::RequestOpts {
+            follow_redirects: false,
+            ..Default::default()
+        },
+    )
+    .ok()?;
+    if !(200..300).contains(&response.status)
+        || !response
+            .content_type
+            .split(';')
+            .next()?
+            .trim()
+            .eq_ignore_ascii_case("image/svg+xml")
+    {
+        return None;
+    }
+    Some(html::parse(std::str::from_utf8(&response.body).ok()?))
+}
+
+impl SpriteSheets {
+    pub(crate) fn refresh(&mut self, doc: &Document, base: &str, page: &str) {
+        self.discover(doc, base, page);
+        self.load_pending();
+    }
+
+    pub(crate) fn discover(&mut self, doc: &Document, base: &str, page: &str) -> bool {
+        self.uses.clear();
+        let mut pending = vec![(doc.root(), false)];
+        let mut live = std::collections::HashSet::new();
+        while let Some((id, mut in_svg)) = pending.pop() {
+            let node = doc.get(id);
+            if let NodeData::Element(el) = &node.data {
+                in_svg |= el.tag.eq_ignore_ascii_case("svg");
+                pending.extend(node.children.iter().rev().map(|&child| (child, in_svg)));
+                if !in_svg || !el.tag.eq_ignore_ascii_case("use") {
+                    continue;
+                }
+                let Some((path, fragment)) = attr(el, "href")
+                    .or_else(|| attr(el, "xlink:href"))
+                    .and_then(|href| href.trim().split_once('#'))
+                else {
+                    continue;
+                };
+                if path.is_empty() || fragment.is_empty() {
+                    continue;
+                }
+                if let Some(url) = sprite_url(page, base, path) {
+                    if live.len() < crate::MAX_SPRITE_SHEETS || live.contains(&url) {
+                        live.insert(url.clone());
+                        self.uses.insert(id, url);
+                    }
+                }
+            } else {
+                pending.extend(node.children.iter().rev().map(|&child| (child, in_svg)));
+            }
+        }
+        self.sheets.retain(|url, _| live.contains(url));
+        self.sheets.len() != live.len()
+    }
+
+    pub(crate) fn load_pending(&mut self) {
+        for url in self.uses.values() {
+            if !self.sheets.contains_key(url) {
+                self.sheets.insert(url.clone(), fetch_sprite(url));
+            }
+        }
+    }
+}
+
+/// Share one lazy fragment index across the SVGs in a layout pass. Borrowing
+/// the document prevents retaining stale entries across DOM mutations.
+pub(crate) struct SvgIds<'a> {
+    pub(crate) images: Option<&'a crate::PageImages>,
+    doc: &'a Document,
+    sheets: HashMap<&'a str, SvgIds<'a>>,
+    uses: Option<&'a HashMap<NodeId, String>>,
+    index: std::cell::OnceCell<std::collections::HashMap<&'a str, NodeId>>,
+}
+
+impl<'a> SvgIds<'a> {
+    pub(crate) fn new(doc: &'a Document) -> Self {
+        Self {
+            doc,
+            images: None,
+            sheets: HashMap::new(),
+            uses: None,
+            index: Default::default(),
+        }
+    }
+
+    pub(crate) fn attach_sprites(&mut self, sprites: &'a SpriteSheets) {
+        self.uses = Some(&sprites.uses);
+        for (url, doc) in &sprites.sheets {
+            if let Some(doc) = doc {
+                self.sheets.insert(url, Self::new(doc));
+            }
+        }
+    }
+
+    fn find(&self, id: &str) -> Option<NodeId> {
+        self.index
+            .get_or_init(|| {
+                // Visit connected nodes in tree order. A later duplicate or a
+                // detached template clone must never shadow the first match.
+                let mut index = std::collections::HashMap::new();
+                let mut pending = vec![self.doc.root()];
+                while let Some(node) = pending.pop() {
+                    let entry = self.doc.get(node);
+                    if let NodeData::Element(el) = &entry.data {
+                        if let Some(key) = el.id() {
+                            index.entry(key).or_insert(node);
+                        }
+                    }
+                    pending.extend(entry.children.iter().rev().copied());
+                }
+                index
+            })
+            .get(id)
+            .copied()
+    }
+}
+
+struct RenderContext<'a, 'doc> {
+    ids: &'a SvgIds<'doc>,
+    font: Option<&'a SystemFont>,
+    styles: Option<&'a StyleMap>,
+    // Percentage lengths use the nearest SVG viewport in local user units.
+    viewport: (f32, f32),
+    // Only references on the current branch are active. Siblings may reuse a resource.
+    active: Vec<NodeId>,
+    clipping: bool,
+    // Bound the combined allocation of nested pattern tiles.
+    pattern_pixels: u32,
 }
 
 /// Recurse over an element's children, rendering each shape / group. `depth` guards runaway nesting.
@@ -534,15 +827,14 @@ fn render_children(
     m: Affine,
     state: &PaintState,
     surf: &mut Surface,
-    font: Option<&SystemFont>,
-    styles: Option<&StyleMap>,
+    context: &mut RenderContext,
     depth: usize,
 ) {
     if depth > 256 {
         return;
     }
     for &child in &doc.get(parent).children {
-        render_element(doc, child, m, state, surf, font, styles, depth);
+        render_element(doc, child, m, state, surf, context, depth);
     }
 }
 
@@ -576,14 +868,13 @@ fn render_element(
     m: Affine,
     state: &PaintState,
     surf: &mut Surface,
-    font: Option<&SystemFont>,
-    styles: Option<&StyleMap>,
+    context: &mut RenderContext,
     depth: usize,
 ) {
     if depth > 256 {
         return;
     }
-    let (clip_id, mask_id, child_m) = match &doc.get(child).data {
+    let (clip_id, mask_id, child_m, blend, blur) = match &doc.get(child).data {
         NodeData::Element(el) => {
             let style = attr(el, "style").map(|s| s.to_string());
             let url_of = |name: &str| {
@@ -599,23 +890,33 @@ fn render_element(
                 Some(t) => m.then(parse_transform(t)),
                 None => m,
             };
-            (url_of("clip-path"), url_of("mask"), cm)
+            let blend = match prop(el, "mix-blend-mode", &style).as_deref() {
+                Some("screen") => Some(Blend::Screen),
+                Some("multiply") => Some(Blend::Multiply),
+                Some("soft-light") => Some(Blend::SoftLight),
+                _ => None,
+            };
+            let blur = url_of("filter").and_then(|id| blur_sigma(context.ids, &id, cm));
+            (url_of("clip-path"), url_of("mask"), cm, blend, blur)
         }
-        _ => (None, None, m),
+        _ => (None, None, m, None, None),
     };
-    if clip_id.is_none() && mask_id.is_none() {
-        render_element_body(doc, child, m, state, surf, font, styles, depth);
+    if clip_id.is_none() && mask_id.is_none() && blend.is_none() && blur.is_none() {
+        render_element_body(doc, child, m, state, surf, context, depth);
         return;
     }
     let mut temp = Surface::new(surf.w, surf.h);
-    render_element_body(doc, child, m, state, &mut temp, font, styles, depth);
+    render_element_body(doc, child, m, state, &mut temp, context, depth);
+    if let Some(sigma) = blur {
+        blur_surface(&mut temp, sigma);
+    }
     if let Some(id) = clip_id {
-        apply_clip(&mut temp, doc, &id, child_m, font, styles);
+        apply_clip(&mut temp, doc, &id, child_m, context, depth + 1);
     }
     if let Some(id) = mask_id {
-        apply_mask(&mut temp, doc, &id, child_m, font, styles);
+        apply_mask(&mut temp, doc, &id, child_m, context, depth + 1);
     }
-    composite_over(surf, &temp);
+    composite_over(surf, &temp, blend);
 }
 
 /// Multiply each pixel's alpha in `temp` by the coverage of a `<clipPath>` (rendered in white).
@@ -624,10 +925,10 @@ fn apply_clip(
     doc: &Document,
     clip_id: &str,
     m: Affine,
-    font: Option<&SystemFont>,
-    styles: Option<&StyleMap>,
+    context: &mut RenderContext,
+    depth: usize,
 ) {
-    let cid = match find_by_id(doc, clip_id) {
+    let cid = match context.ids.find(clip_id) {
         Some(n) => n,
         None => return,
     };
@@ -637,6 +938,10 @@ fn apply_clip(
         for i in (3..temp.px.len()).step_by(4) {
             temp.px[i] = 0;
         }
+        return;
+    }
+    // Ignore only the cyclic reference. The shape still contributes its silhouette.
+    if context.active.contains(&cid) {
         return;
     }
     let mut mask = Surface::new(temp.w, temp.h);
@@ -651,7 +956,12 @@ fn apply_clip(
         fill_url: None,
         ..PaintState::default()
     };
-    render_children(doc, cid, m, &white, &mut mask, font, styles, 0);
+    context.active.push(cid);
+    let clipping = context.clipping;
+    context.clipping = true;
+    render_children(doc, cid, m, &white, &mut mask, context, depth);
+    context.clipping = clipping;
+    context.active.pop();
     for i in (0..temp.px.len()).step_by(4) {
         let cov = mask.px[i + 3] as u32;
         temp.px[i + 3] = (temp.px[i + 3] as u32 * cov / 255) as u8;
@@ -664,27 +974,34 @@ fn apply_mask(
     doc: &Document,
     mask_id: &str,
     m: Affine,
-    font: Option<&SystemFont>,
-    styles: Option<&StyleMap>,
+    context: &mut RenderContext,
+    depth: usize,
 ) {
-    let mid = match find_by_id(doc, mask_id) {
+    let mid = match context.ids.find(mask_id) {
         Some(n) => n,
         None => return,
     };
     if !matches!(&doc.get(mid).data, NodeData::Element(e) if e.tag.eq_ignore_ascii_case("mask")) {
         return;
     }
+    if context.active.contains(&mid) {
+        return;
+    }
     let mut msurf = Surface::new(temp.w, temp.h);
+    context.active.push(mid);
+    let clipping = context.clipping;
+    context.clipping = false;
     render_children(
         doc,
         mid,
         m,
         &PaintState::default(),
         &mut msurf,
-        font,
-        styles,
-        0,
+        context,
+        depth,
     );
+    context.clipping = clipping;
+    context.active.pop();
     for i in (0..temp.px.len()).step_by(4) {
         let r = msurf.px[i] as u32;
         let g = msurf.px[i + 1] as u32;
@@ -697,24 +1014,111 @@ fn apply_mask(
     }
 }
 
-/// Source-over composite `src` onto `dst` (both straight-alpha RGBA, same dimensions).
-fn composite_over(dst: &mut Surface, src: &Surface) {
-    let w = dst.w as i32;
-    for i in (0..src.px.len()).step_by(4) {
-        if src.px[i + 3] == 0 {
+fn blur_sigma(ids: &SvgIds<'_>, id: &str, m: Affine) -> Option<f32> {
+    let filter = ids.doc.get(ids.find(id)?);
+    if !matches!(&filter.data, NodeData::Element(e) if e.tag.eq_ignore_ascii_case("filter")) {
+        return None;
+    }
+    let mut primitives =
+        filter
+            .children
+            .iter()
+            .filter_map(|&child| match &ids.doc.get(child).data {
+                NodeData::Element(e) => Some(e),
+                _ => None,
+            });
+    let blur = primitives.next()?;
+    if primitives.next().is_some()
+        || !blur.tag.eq_ignore_ascii_case("feGaussianBlur")
+        || attr(blur, "in").is_some_and(|input| input != "SourceGraphic")
+    {
+        return None;
+    }
+    let values = parse_numbers(attr(blur, "stdDeviation")?);
+    let sigma = match values.as_slice() {
+        [s] => *s,
+        [x, y] if x == y => *x,
+        _ => return None,
+    } * m.a.hypot(m.b);
+    (sigma.is_finite() && sigma > 0.).then_some(sigma)
+}
+
+fn blur_surface(surface: &mut Surface, sigma: f32) {
+    // Convolve premultiplied colors so neighboring transparent pixels
+    // soften the edge without turning bright highlights black.
+    for p in surface.px.as_chunks_mut::<4>().0 {
+        let a = u16::from(p[3]);
+        for c in &mut p[..3] {
+            *c = ((u16::from(*c) * a + 127) / 255) as u8;
+        }
+    }
+    let input =
+        image::RgbaImage::from_raw(surface.w, surface.h, std::mem::take(&mut surface.px)).unwrap();
+    surface.px =
+        image::imageops::fast_blur(&input, sigma.min(surface.w.max(surface.h) as f32)).into_raw();
+    for p in surface.px.as_chunks_mut::<4>().0 {
+        let a = u16::from(p[3]);
+        if let Some(a) = std::num::NonZeroU16::new(a) {
+            for c in &mut p[..3] {
+                *c = ((u16::from(*c) * 255 + a.get() / 2) / a).min(255) as u8;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Blend {
+    Screen,
+    Multiply,
+    SoftLight,
+}
+
+impl Blend {
+    fn channel(self, b: f32, s: f32) -> f32 {
+        match self {
+            Self::Screen => b + s - b * s,
+            Self::Multiply => b * s,
+            Self::SoftLight if s <= 0.5 => b - (1. - 2. * s) * b * (1. - b),
+            Self::SoftLight => {
+                let d = if b <= 0.25 {
+                    ((16. * b - 12.) * b + 4.) * b
+                } else {
+                    b.sqrt()
+                };
+                b + (2. * s - 1.) * (d - b)
+            }
+        }
+    }
+}
+
+/// Blend only the overlap, then composite the isolated shape or group.
+fn composite_over(dst: &mut Surface, src: &Surface, blend: Option<Blend>) {
+    for (d, s) in dst
+        .px
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.px.as_chunks::<4>().0)
+    {
+        if s[3] == 0 {
             continue;
         }
-        let p = (i / 4) as i32;
-        dst.blend(
-            p % w,
-            p / w,
-            Color {
-                r: src.px[i],
-                g: src.px[i + 1],
-                b: src.px[i + 2],
-                a: src.px[i + 3],
-            },
-        );
+        if d[3] == 0 {
+            d.copy_from_slice(s);
+            continue;
+        }
+        let ab = f32::from(d[3]) / 255.;
+        let a = f32::from(s[3]) / 255.;
+        let out = a + ab * (1. - a);
+        for i in 0..3 {
+            let b = f32::from(d[i]) / 255.;
+            let source = f32::from(s[i]) / 255.;
+            let mixed = blend.map_or(source, |mode| {
+                source * (1. - ab) + ab * mode.channel(b, source)
+            });
+            d[i] = ((a * mixed + ab * (1. - a) * b) / out * 255.).round() as u8;
+        }
+        d[3] = (out * 255.).round() as u8;
     }
 }
 
@@ -724,8 +1128,7 @@ fn render_element_body(
     m: Affine,
     state: &PaintState,
     surf: &mut Surface,
-    font: Option<&SystemFont>,
-    styles: Option<&StyleMap>,
+    context: &mut RenderContext,
     depth: usize,
 ) {
     if depth > 256 {
@@ -764,36 +1167,47 @@ fn render_element_body(
             Some(t) => m.then(parse_transform(t)),
             None => m,
         };
-        let child_state = apply_paint(el, styles.and_then(|mm| mm.get(&child)), state.clone());
+        // A clip uses geometry even when the referenced shape has fill="none".
+        let child_state = if context.clipping {
+            state.clone()
+        } else {
+            apply_paint(
+                el,
+                context.styles.and_then(|mm| mm.get(&child)),
+                state.clone(),
+            )
+        };
 
+        let mut paint =
+            |context: &mut RenderContext, subpaths: &[Vec<(f32, f32)>], closed: &[bool]| {
+                let pattern = child_state
+                    .fill_url
+                    .as_deref()
+                    .and_then(|id| render_pattern(doc, id, child_m, context, depth + 1));
+                let gradient = child_state
+                    .fill_url
+                    .as_deref()
+                    .and_then(|id| resolve_gradient(context.ids, id, context.styles));
+                paint_shape(
+                    gradient,
+                    surf,
+                    subpaths,
+                    closed,
+                    &child_state,
+                    &child_m,
+                    pattern.as_ref(),
+                );
+            };
         match tag.as_str() {
             "g" | "a" => {
-                render_children(
-                    doc,
-                    child,
-                    child_m,
-                    &child_state,
-                    surf,
-                    font,
-                    styles,
-                    depth + 1,
-                );
+                render_children(doc, child, child_m, &child_state, surf, context, depth + 1);
             }
             // `<switch>` renders only its first child whose conditional-processing attributes pass.
             "switch" => {
                 for &c in &doc.get(child).children {
                     if let NodeData::Element(ce) = &doc.get(c).data {
                         if conditional_ok(ce) {
-                            render_element(
-                                doc,
-                                c,
-                                child_m,
-                                &child_state,
-                                surf,
-                                font,
-                                styles,
-                                depth + 1,
-                            );
+                            render_element(doc, c, child_m, &child_state, surf, context, depth + 1);
                             break;
                         }
                     }
@@ -805,6 +1219,9 @@ fn render_element_body(
                 let x = num_attr(el, "x", 0.0);
                 let y = num_attr(el, "y", 0.0);
                 let vb = attr(el, "viewbox").map(parse_numbers);
+                if vb.as_deref().is_some_and(empty_viewbox) {
+                    return;
+                }
                 let (vw, vh) = vb
                     .as_ref()
                     .filter(|v| v.len() == 4)
@@ -812,54 +1229,128 @@ fn render_element_body(
                     .unwrap_or((0.0, 0.0));
                 let w = attr(el, "width").and_then(parse_len).unwrap_or(vw);
                 let h = attr(el, "height").and_then(parse_len).unwrap_or(vh);
+                let outer = context.viewport;
                 let inner = if w > 0.0 && h > 0.0 {
-                    child_m
-                        .then(Affine::translate(x, y))
-                        .then(viewbox_affine(el, w, h))
+                    let transform = viewbox_affine(el, w, h);
+                    context.viewport = (w / transform.a, h / transform.d);
+                    child_m.then(Affine::translate(x, y)).then(transform)
                 } else {
                     child_m.then(Affine::translate(x, y))
                 };
-                render_children(
-                    doc,
-                    child,
-                    inner,
-                    &child_state,
-                    surf,
-                    font,
-                    styles,
-                    depth + 1,
-                );
+                render_children(doc, child, inner, &child_state, surf, context, depth + 1);
+                context.viewport = outer;
             }
             // `<use xlink:href="#id">`: render the referenced element at this use's (x,y).
             "use" => {
                 let href = attr(el, "href").or_else(|| attr(el, "xlink:href"));
-                if let Some(id) = href.and_then(|h| h.trim().strip_prefix('#').map(str::to_string))
-                {
-                    if let Some(target) = find_by_id(doc, &id) {
-                        if target != child {
-                            let ux = num_attr(el, "x", 0.0);
-                            let uy = num_attr(el, "y", 0.0);
-                            let use_m = child_m.then(Affine::translate(ux, uy));
+                let Some((path, id)) = href.and_then(|h| h.trim().split_once('#')) else {
+                    return;
+                };
+                let use_m = child_m.then(Affine::translate(
+                    num_attr(el, "x", 0.),
+                    num_attr(el, "y", 0.),
+                ));
+                if path.is_empty() {
+                    if let Some(target) = context.ids.find(id) {
+                        if target != child && !context.active.contains(&target) {
+                            context.active.push(target);
                             render_element(
                                 doc,
                                 target,
                                 use_m,
                                 &child_state,
                                 surf,
-                                font,
-                                styles,
+                                context,
+                                depth + 1,
+                            );
+                            context.active.pop();
+                        }
+                    }
+                } else if let Some(ids) = context
+                    .ids
+                    .uses
+                    .and_then(|uses| uses.get(&child))
+                    .and_then(|url| context.ids.sheets.get(url.as_str()))
+                {
+                    let Some(target) = ids.find(id) else {
+                        return;
+                    };
+                    // Node IDs and author styles belong to the referenced document.
+                    let mut nested = RenderContext {
+                        ids,
+                        font: context.font,
+                        styles: None,
+                        viewport: context.viewport,
+                        active: vec![target],
+                        clipping: context.clipping,
+                        pattern_pixels: context.pattern_pixels,
+                    };
+                    if let NodeData::Element(symbol) = &ids.doc.get(target).data {
+                        if symbol.tag.eq_ignore_ascii_case("symbol") {
+                            let w = num_attr(el, "width", context.viewport.0);
+                            let h = num_attr(el, "height", context.viewport.1);
+                            if w <= 0. || h <= 0. {
+                                return;
+                            }
+                            let transform = viewbox_affine(symbol, w, h);
+                            nested.viewport = (w / transform.a, h / transform.d);
+                            let state = apply_paint(symbol, None, child_state);
+                            render_children(
+                                ids.doc,
+                                target,
+                                use_m.then(transform),
+                                &state,
+                                surf,
+                                &mut nested,
+                                depth + 1,
+                            );
+                        } else {
+                            render_element(
+                                ids.doc,
+                                target,
+                                use_m,
+                                &child_state,
+                                surf,
+                                &mut nested,
                                 depth + 1,
                             );
                         }
                     }
+                    context.pattern_pixels = nested.pattern_pixels;
                 }
             }
-            "rect" => {
-                let x = num_attr(el, "x", 0.0);
-                let y = num_attr(el, "y", 0.0);
-                let w = num_attr(el, "width", 0.0);
-                let h = num_attr(el, "height", 0.0);
+            "rect" | "image" => {
+                let length = |name, extent: f32| {
+                    attr(el, name)
+                        .and_then(|s| match s.trim().strip_suffix('%') {
+                            Some(pct) => Some(pct.parse::<f32>().ok()? / 100. * extent),
+                            None => parse_len(s),
+                        })
+                        .unwrap_or(0.)
+                };
+                let (vw, vh) = context.viewport;
+                let x = length("x", vw);
+                let y = length("y", vh);
+                let w = length("width", vw);
+                let h = length("height", vh);
                 if w <= 0.0 || h <= 0.0 {
+                    return;
+                }
+                if tag == "image" {
+                    if !context.clipping {
+                        if let Some(image) =
+                            context.ids.images.and_then(|images| images.get(&child))
+                        {
+                            draw_image(
+                                surf,
+                                image,
+                                child_m.then(Affine::translate(x, y)),
+                                (w, h),
+                                attr(el, "preserveaspectratio").unwrap_or("xMidYMid meet"),
+                                child_state.opacity,
+                            );
+                        }
+                    }
                     return;
                 }
                 let mut rx = attr(el, "rx").and_then(parse_len);
@@ -871,7 +1362,7 @@ fn render_element_body(
                     ry = rx;
                 }
                 let pts = flatten_rect(x, y, w, h, rx.unwrap_or(0.0), ry.unwrap_or(0.0), &child_m);
-                paint_shape(doc, surf, &[pts], &[true], &child_state, &child_m);
+                paint(context, &[pts], &[true]);
             }
             "circle" => {
                 let cx = num_attr(el, "cx", 0.0);
@@ -881,7 +1372,7 @@ fn render_element_body(
                     return;
                 }
                 let pts = flatten_ellipse(cx, cy, r, r, &child_m);
-                paint_shape(doc, surf, &[pts], &[true], &child_state, &child_m);
+                paint(context, &[pts], &[true]);
             }
             "ellipse" => {
                 let cx = num_attr(el, "cx", 0.0);
@@ -892,7 +1383,7 @@ fn render_element_body(
                     return;
                 }
                 let pts = flatten_ellipse(cx, cy, rx, ry, &child_m);
-                paint_shape(doc, surf, &[pts], &[true], &child_state, &child_m);
+                paint(context, &[pts], &[true]);
             }
             "line" => {
                 let x1 = num_attr(el, "x1", 0.0);
@@ -923,45 +1414,104 @@ fn render_element_body(
                     return;
                 }
                 let closed = tag == "polygon";
-                paint_shape(doc, surf, &[pts], &[closed], &child_state, &child_m);
+                paint(context, &[pts], &[closed]);
             }
             "path" => {
                 if let Some(d) = attr(el, "d") {
                     let (subpaths, closed) = flatten_path(d, &child_m);
-                    paint_shape(doc, surf, &subpaths, &closed, &child_state, &child_m);
+                    paint(context, &subpaths, &closed);
                 }
             }
             "text" | "tspan" => {
-                if let Some(font) = font {
-                    draw_text(doc, child, el, &child_m, &child_state, surf, font);
+                if let Some(font) = context.font {
+                    draw_text(
+                        doc,
+                        child,
+                        el,
+                        &child_m,
+                        &child_state,
+                        surf,
+                        font,
+                        context.styles.and_then(|map| map.get(&child)),
+                    );
                 }
                 // Recurse for nested tspans.
-                render_children(
-                    doc,
-                    child,
-                    child_m,
-                    &child_state,
-                    surf,
-                    font,
-                    styles,
-                    depth + 1,
-                );
+                render_children(doc, child, child_m, &child_state, surf, context, depth + 1);
             }
             _ => {
                 // Unknown element: recurse in case it wraps shapes (defensive, e.g. <switch>).
-                render_children(
-                    doc,
-                    child,
-                    child_m,
-                    &child_state,
-                    surf,
-                    font,
-                    styles,
-                    depth + 1,
-                );
+                render_children(doc, child, child_m, &child_state, surf, context, depth + 1);
             }
         }
     }
+}
+
+// Map device pixel centers back into the image viewport. The transformed
+// rectangle clips slice-mode images and bounds work to the visible surface.
+fn draw_image(
+    surf: &mut Surface,
+    image: &DecodedImage,
+    m: Affine,
+    (w, h): (f32, f32),
+    aspect: &str,
+    opacity: f32,
+) {
+    let det = m.a * m.d - m.b * m.c;
+    if !det.is_finite() || det == 0. || image.w == 0 || image.h == 0 {
+        return;
+    }
+    let mut parts = aspect.split_ascii_whitespace();
+    let align = parts.next().unwrap_or("xMidYMid");
+    let (mut sx, mut sy) = (w / image.w as f32, h / image.h as f32);
+    if align != "none" {
+        sx = if parts.next() == Some("slice") {
+            sx.max(sy)
+        } else {
+            sx.min(sy)
+        };
+        sy = sx;
+    }
+    let offset = |space: f32, min: &str, max: &str| {
+        if align.contains(min) {
+            0.
+        } else if align.contains(max) {
+            space
+        } else {
+            space / 2.
+        }
+    };
+    let ox = offset(w - sx * image.w as f32, "xMin", "xMax");
+    let oy = offset(h - sy * image.h as f32, "YMin", "YMax");
+    let rect = vec![
+        m.apply(0., 0.),
+        m.apply(w, 0.),
+        m.apply(w, h),
+        m.apply(0., h),
+    ];
+    fill_sampled(surf, &[rect], false, |x, y| {
+        let (x, y) = (x as f32 + 0.5 - m.e, y as f32 + 0.5 - m.f);
+        let u = ((m.d * x - m.c * y) / det - ox) / sx;
+        let v = ((m.a * y - m.b * x) / det - oy) / sy;
+        if !(0. ..image.w as f32).contains(&u) || !(0. ..image.h as f32).contains(&v) {
+            return Color {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
+            };
+        }
+        let i = (v as usize * image.w as usize + u as usize) * 4;
+        let px = &image.rgba[i..i + 4];
+        apply_alpha(
+            Color {
+                r: px[0],
+                g: px[1],
+                b: px[2],
+                a: px[3],
+            },
+            opacity,
+        )
+    });
 }
 
 /// Extract the fallback paint after a `url(...)` reference (e.g. the `currentColor` in
@@ -1037,8 +1587,9 @@ fn grad_coord(el: &dom::ElementData, name: &str, default: f32) -> f32 {
 /// Resolve a gradient element (by id) into a [`Gradient`]: its stops (following one level of
 /// `xlink:href` stop inheritance), geometry, units, and `gradientTransform`. `None` if the id isn't a
 /// gradient or has no stops.
-fn resolve_gradient(doc: &Document, id: &str) -> Option<Gradient> {
-    let node = find_by_id(doc, id)?;
+fn resolve_gradient(ids: &SvgIds<'_>, id: &str, styles: Option<&StyleMap>) -> Option<Gradient> {
+    let doc = ids.doc;
+    let node = ids.find(id)?;
     let el = match &doc.get(node).data {
         NodeData::Element(e) => e,
         _ => return None,
@@ -1057,12 +1608,12 @@ fn resolve_gradient(doc: &Document, id: &str) -> Option<Gradient> {
         .unwrap_or_else(Affine::identity);
 
     // Stops: this element's <stop> children, else inherited via xlink:href (one hop).
-    let mut stops = collect_stops(doc, node);
+    let mut stops = collect_stops(doc, node, styles);
     if stops.is_empty() {
         if let Some(href) = attr(el, "href").or_else(|| attr(el, "xlink:href")) {
             if let Some(rid) = href.trim().strip_prefix('#') {
-                if let Some(rnode) = find_by_id(doc, rid) {
-                    stops = collect_stops(doc, rnode);
+                if let Some(rnode) = ids.find(rid) {
+                    stops = collect_stops(doc, rnode, styles);
                 }
             }
         }
@@ -1094,7 +1645,7 @@ fn resolve_gradient(doc: &Document, id: &str) -> Option<Gradient> {
 }
 
 /// Collect `<stop>` children (offset + resolved color incl. stop-opacity) of a gradient element.
-fn collect_stops(doc: &Document, grad: NodeId) -> Vec<GradStop> {
+fn collect_stops(doc: &Document, grad: NodeId, styles: Option<&StyleMap>) -> Vec<GradStop> {
     let mut out = Vec::new();
     for &c in &doc.get(grad).children {
         let el = match &doc.get(c).data {
@@ -1117,8 +1668,14 @@ fn collect_stops(doc: &Document, grad: NodeId) -> Vec<GradStop> {
         let is_system = stop_color_str
             .as_deref()
             .is_some_and(|c| style::is_system_color_keyword(&c.trim().to_ascii_lowercase()));
-        let mut color = stop_color_str
-            .and_then(|c| parse_css_color(c.trim()))
+        // CSS may supply the stop through a class or custom property on
+        // the gradient definition, independently of the referencing shape.
+        let computed = styles
+            .and_then(|map| map.get(&c))
+            .and_then(|cs| cs.extra_colors.as_ref()?.get("stop-color"))
+            .map(|&(r, g, b)| Color { r, g, b, a: 255 });
+        let mut color = computed
+            .or_else(|| stop_color_str.and_then(|c| parse_css_color(c.trim())))
             .unwrap_or(Color {
                 r: 0,
                 g: 0,
@@ -1293,20 +1850,105 @@ fn fill_subpaths_gradient(
     }
 }
 
+struct Pattern {
+    tile: Surface,
+    device_to_tile: Affine,
+}
+
+impl Pattern {
+    fn sample(&self, x: i32, y: i32) -> Color {
+        let (u, v) = self.device_to_tile.apply(x as f32 + 0.5, y as f32 + 0.5);
+        let col = u.floor().rem_euclid(self.tile.w as f32) as u32;
+        let row = v.floor().rem_euclid(self.tile.h as f32) as u32;
+        let i = ((row * self.tile.w + col) * 4) as usize;
+        let px = &self.tile.px[i..];
+        Color {
+            r: px[0],
+            g: px[1],
+            b: px[2],
+            a: px[3],
+        }
+    }
+}
+
+/// Rasterize one repeating tile, then map device pixel centers back through
+/// the complete shape and pattern transforms. Reflections, translations and
+/// shears affect the paint exactly as they affect the shape.
+fn render_pattern(
+    doc: &Document,
+    id: &str,
+    m: Affine,
+    context: &mut RenderContext,
+    depth: usize,
+) -> Option<Pattern> {
+    let node = context.ids.find(id)?;
+    let NodeData::Element(el) = &doc.get(node).data else {
+        return None;
+    };
+    if !el.tag.eq_ignore_ascii_case("pattern")
+        || context.active.contains(&node)
+        || !attr(el, "patternUnits")
+            .is_some_and(|units| units.eq_ignore_ascii_case("userSpaceOnUse"))
+        || attr(el, "patternContentUnits")
+            .is_some_and(|units| units.eq_ignore_ascii_case("objectBoundingBox"))
+    {
+        return None;
+    }
+    let (width, height) = (num_attr(el, "width", 0.), num_attr(el, "height", 0.));
+    if !(width > 0. && height > 0. && width.is_finite() && height.is_finite()) {
+        return None;
+    }
+    let pattern = attr(el, "patternTransform")
+        .map(parse_transform)
+        .unwrap_or_else(Affine::identity);
+    let to_device = m.then(pattern).then(Affine::translate(
+        num_attr(el, "x", 0.),
+        num_attr(el, "y", 0.),
+    ));
+    let inverse = to_device.invert()?;
+    // Size the tile along each transformed basis vector independently.
+    let extent = |v: f32| v.ceil().clamp(1., MAX_DIM as f32) as u32;
+    let w = extent(width * to_device.a.hypot(to_device.b));
+    let h = extent(height * to_device.c.hypot(to_device.d));
+    if w == 0 || h == 0 {
+        return None;
+    }
+    context.pattern_pixels = context.pattern_pixels.checked_sub(w * h)?;
+    let mut tile = Surface::new(w, h);
+    let scale = Affine::scale(w as f32 / width, h as f32 / height);
+    let state = apply_paint(
+        el,
+        context.styles.and_then(|s| s.get(&node)),
+        PaintState::default(),
+    );
+    context.active.push(node);
+    render_children(
+        doc,
+        node,
+        scale.then(viewbox_affine(el, width, height)),
+        &state,
+        &mut tile,
+        context,
+        depth,
+    );
+    context.active.pop();
+    context.pattern_pixels += w * h;
+    Some(Pattern {
+        tile,
+        device_to_tile: scale.then(inverse),
+    })
+}
+
 /// Fill (all subpaths together, honoring fill-rule) then stroke (each subpath) a flattened shape.
 fn paint_shape(
-    doc: &Document,
+    mut gradient: Option<Gradient>,
     surf: &mut Surface,
     subpaths: &[Vec<(f32, f32)>],
     closed: &[bool],
     state: &PaintState,
     m: &Affine,
+    pattern: Option<&Pattern>,
 ) {
-    // Gradient fill takes precedence over the solid fallback when the ref resolves.
-    let mut gradient = state
-        .fill_url
-        .as_deref()
-        .and_then(|id| resolve_gradient(doc, id));
     // Forced colors: a non-system gradient stop resolves to the shape's forced currentColor (so a
     // gradient of author colors collapses to solid); system-color stops are preserved.
     if let (Some(g), Some((r, gn, b))) = (gradient.as_mut(), state.force_stops) {
@@ -1344,6 +1986,10 @@ fn paint_shape(
             state.evenodd,
             state.fill_opacity * state.opacity,
         );
+    } else if let Some(pattern) = pattern {
+        fill_sampled(surf, subpaths, state.evenodd, |x, y| {
+            apply_alpha(pattern.sample(x, y), state.fill_opacity * state.opacity)
+        });
     } else if let Some(col) = state.fill_color() {
         fill_subpaths(surf, subpaths, col, state.evenodd);
     }
@@ -1366,18 +2012,47 @@ fn draw_text(
     state: &PaintState,
     surf: &mut Surface,
     font: &SystemFont,
+    style: Option<&style::ComputedStyle>,
 ) {
     let text = collect_text(doc, node);
     if text.trim().is_empty() {
         return;
     }
-    let x = num_attr(el, "x", 0.0);
-    let y = num_attr(el, "y", 0.0);
-    let size = attr(el, "font-size")
-        .and_then(parse_len)
-        .unwrap_or(16.0)
-        .max(1.0)
-        * m.mean_scale();
+    // The first nested span starts at its parent's text position.
+    // A wrapping tspan often supplies the coordinates and the outer text
+    // element supplies the font size.
+    let (mut x, mut y, mut size) = (None, None, None);
+    let mut current = node;
+    let mut at_start = true;
+    while let NodeData::Element(span) = &doc.get(current).data {
+        if !matches!(span.tag.as_str(), "text" | "tspan") {
+            break;
+        }
+        if at_start {
+            x = x.or_else(|| attr(span, "x").and_then(parse_len));
+            y = y.or_else(|| attr(span, "y").and_then(parse_len));
+        }
+        size = size.or_else(|| {
+            prop(span, "font-size", &attr(span, "style").map(str::to_owned))
+                .as_deref()
+                .and_then(parse_len)
+        });
+        let Some(parent) = doc.get(current).parent else {
+            break;
+        };
+        at_start &= doc.get(parent).children.first() == Some(&current);
+        current = parent;
+    }
+    let (x, y) = (x.unwrap_or(0.), y.unwrap_or(0.));
+    let scale = m.mean_scale();
+    let size = size
+        .or_else(|| style.map(|s| s.font_size))
+        .unwrap_or(16.)
+        .max(1.)
+        * scale;
+    if !size.is_finite() || size > MAX_DIM as f32 {
+        return;
+    }
     let (dx, dy) = m.apply(x, y);
     let col = match state.fill_color() {
         Some(c) => c,
@@ -1388,12 +2063,24 @@ fn draw_text(
             a: 255,
         },
     };
-    let advance: f32 = text.chars().map(|ch| font.advance(ch, size)).sum();
-    let anchor = attr(el, "text-anchor").unwrap_or("start");
+    let css = |name: &str| {
+        style
+            .and_then(|s| s.extra_properties.get(name))
+            .map(String::as_str)
+    };
+    let spacing = css("word-spacing").and_then(parse_len).unwrap_or_default() * scale;
+    let gap = |ch: char| if ch == ' ' { spacing } else { 0. };
+    let advance: f32 = text
+        .chars()
+        .map(|ch| font.advance(ch, size) + gap(ch))
+        .sum();
+    let anchor = css("text-anchor")
+        .or_else(|| attr(el, "text-anchor"))
+        .unwrap_or("start");
     let mut pen = match anchor {
-        "middle" => dx - advance / 2.0,
-        "end" => dx - advance,
-        _ => dx,
+        "middle" => -advance / 2.0,
+        "end" => -advance,
+        _ => 0.,
     };
     for ch in text.chars() {
         if let Some(g) = font.rasterize(ch, size) {
@@ -1403,8 +2090,12 @@ fn draw_text(
                     if cov == 0 {
                         continue;
                     }
-                    let gx = pen as i32 + g.left + col_i as i32;
-                    let gy = dy as i32 + g.top + row as i32;
+                    // Rasterization already applied the mean scale. Carry the
+                    // remaining transform through to each glyph pixel.
+                    let u = (pen + (g.left + col_i as i32) as f32 + 0.5) / scale;
+                    let v = ((g.top + row as i32) as f32 + 0.5) / scale;
+                    let gx = (dx + m.a * u + m.c * v).floor() as i32;
+                    let gy = (dy + m.b * u + m.d * v).floor() as i32;
                     let cc = Color {
                         a: ((col.a as u16 * cov as u16) / 255) as u8,
                         ..col
@@ -1416,6 +2107,7 @@ fn draw_text(
         } else {
             pen += font.advance(ch, size);
         }
+        pen += gap(ch);
     }
 }
 
@@ -1447,6 +2139,35 @@ fn collect_text(doc: &Document, node: NodeId) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scanlines_admit_and_retire_edges_at_pixel_centres() {
+        let outer = vec![(1., -2.), (7., -2.), (7., 6.5), (1., 6.5)];
+        let inner = vec![(3., 1.5), (5., 1.5), (5., 4.5), (3., 4.5)];
+        for evenodd in [false, true] {
+            let mut surf = Surface::new(8, 8);
+            fill_subpaths(
+                &mut surf,
+                &[outer.clone(), inner.clone()],
+                Color {
+                    r: 1,
+                    g: 2,
+                    b: 3,
+                    a: 255,
+                },
+                evenodd,
+            );
+            for y in 0..8 {
+                for x in 0..8 {
+                    let hole = evenodd && (3..5).contains(&x) && (1..4).contains(&y);
+                    assert_eq!(
+                        surf.px[(y * 8 + x) * 4 + 3] != 0,
+                        (1..7).contains(&x) && y < 6 && !hole
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn parses_transform_translate_scale() {
@@ -1498,6 +2219,153 @@ mod tests {
     }
 
     #[test]
+    fn external_symbol_scopes_ids_and_inherits_use_paint() {
+        let page = "https://example.org/page";
+        let doc = html::parse(
+            r##"<svg><defs><rect id="mark" fill="red" width="8" height="8"/></defs>
+            <use href="icons.svg#mark" x="2" width="8" height="8" fill="blue"/>
+            <use xlink:href="icons.svg#mark" x="10" width="8" height="8" fill="red"/>
+            <use href="https://other.example/icons.svg#mark"/></svg>"##,
+        );
+        let mut sprites = SpriteSheets::default();
+        assert!(sprites.discover(&doc, page, page));
+        assert_eq!(sprites.uses.len(), 2);
+        let sprite = html::parse(
+            r##"<svg><defs><symbol id="mark" viewBox="0 0 4 4"><use href="#shape"/></symbol><rect id="shape" width="4" height="4"/></defs></svg>"##,
+        );
+        sprites
+            .sheets
+            .insert("https://example.org/icons.svg".into(), Some(sprite));
+        assert!(!sprites.discover(&doc, page, page));
+        let mut ids = SvgIds::new(&doc);
+        ids.attach_sprites(&sprites);
+        let image = rasterize_with_ids(
+            &ids,
+            svg_id(&doc),
+            RasterRegion::full(20, 8),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(px(&image, 1, 6).3, 0);
+        assert_eq!(px(&image, 9, 6), (0, 0, 255, 255));
+        assert_eq!(px(&image, 16, 6), (255, 0, 0, 255));
+        assert!(sprite_url(page, "https://other.example/", "icons.svg").is_none());
+        assert!(sprite_url(page, page, "file:///icons.svg").is_none());
+    }
+
+    #[test]
+    fn standalone_svg_uses_embedded_class_fill() {
+        let image = render(
+            r#"<svg viewBox="0 0 8 8"><defs><style>.logo,.text {fill:white}</style></defs><rect class="logo" width="8" height="8"/></svg>"#,
+            8,
+            8,
+        );
+        assert_eq!(px(&image, 4, 4), (255, 255, 255, 255));
+    }
+
+    #[test]
+    fn matrix_scales_and_translates_pattern_and_shape_together() {
+        for (scale, width) in [(2., 8), (0.5, 2)] {
+            let image = render(
+                &format!(
+                    r##"<svg>
+                <defs><pattern id="stripe" patternUnits="userSpaceOnUse" width="4" height="3">
+                    <rect width="2" height="3" fill="red"/>
+                    <rect x="2" width="2" height="3" fill="blue"/>
+                </pattern></defs>
+                <g transform="translate(1 1)">
+                    <rect width="4" height="3" fill="url(#stripe)" transform="matrix({scale} 0 0 1 2 1)"/>
+                </g>
+            </svg>"##
+                ),
+                12,
+                6,
+            );
+            for y in 0..6 {
+                for x in 0..12 {
+                    let expected = if !(2..5).contains(&y) || !(3..3 + width).contains(&x) {
+                        (0, 0, 0, 0)
+                    } else if x < 3 + width / 2 {
+                        (255, 0, 0, 255)
+                    } else {
+                        (0, 0, 255, 255)
+                    };
+                    assert_eq!(px(&image, x, y), expected, "scale {scale} at {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_pattern_survives_a_cyclic_child_and_sibling_reuse() {
+        let image = render(
+            r##"<svg>
+            <pattern id="p" patternUnits="userSpaceOnUse" width="2" height="2">
+                <rect width="2" height="2" fill="url(#p)"/>
+                <rect width="1" height="2" fill="blue"/>
+            </pattern>
+            <rect width="4" height="2" fill="url(#p)"/>
+            <rect width="4" height="2" fill="url(#p)" transform="matrix(-1 0 0 1 4 2)"/>
+        </svg>"##,
+            4,
+            4,
+        );
+        for y in 0..4 {
+            for x in 0..4 {
+                let opaque = (x % 2 == 0) == (y < 2);
+                assert_eq!(px(&image, x, y).3, if opaque { 255 } else { 0 });
+            }
+        }
+    }
+
+    #[test]
+    fn recursive_clips_preserve_geometry_and_allow_independent_reuse() {
+        let img = render(
+            r##"<svg>
+                <defs>
+                    <clipPath id="direct">
+                        <rect width="3" height="2" clip-path="url(#direct)"/>
+                    </clipPath>
+                    <rect id="shape" width="3" height="2" fill="none" clip-path="url(#indirect)"/>
+                    <clipPath id="indirect"><use xlink:href="#shape"/></clipPath>
+                </defs>
+                <rect width="6" height="2" fill="red" clip-path="url(#direct)"/>
+                <rect transform="translate(0 2)" width="6" height="2" fill="red" clip-path="url(#indirect)"/>
+                <rect transform="translate(0 4)" width="6" height="2" fill="red" clip-path="url(#direct)"/>
+            </svg>"##,
+            6,
+            6,
+        );
+        for y in 0..6 {
+            assert_eq!(px(&img, 1, y), (255, 0, 0, 255));
+            assert_eq!(px(&img, 4, y).3, 0);
+        }
+    }
+
+    #[test]
+    fn recursive_clips_inside_a_mask_preserve_its_luminance() {
+        let img = render(
+            r#"<svg>
+                <defs>
+                    <clipPath id="a"><rect width="4" height="4" clip-path="url(#b)"/></clipPath>
+                    <clipPath id="b"><rect width="2" height="4" clip-path="url(#a)"/></clipPath>
+                    <mask id="m">
+                        <rect width="4" height="4" clip-path="url(#a)"/>
+                        <rect width="4" height="2" fill="white" clip-path="url(#a)"/>
+                    </mask>
+                </defs>
+                <rect width="4" height="4" mask="url(#m)"/>
+            </svg>"#,
+            4,
+            4,
+        );
+        assert_eq!(px(&img, 1, 1).3, 255);
+        assert_eq!(px(&img, 3, 1).3, 0);
+        assert_eq!(px(&img, 1, 3).3, 0);
+    }
+
+    #[test]
     fn rect_circle_path_at_expected_locations() {
         // 100x100 svg: a red rect (top-left quadrant), a blue circle (top-right), a green
         // triangle path (bottom). Assert each primitive's color lands where expected, transparent
@@ -1526,6 +2394,18 @@ mod tests {
         // Empty corner is transparent.
         let (.., a) = px(&img, 95, 95);
         assert_eq!(a, 0, "empty area transparent");
+    }
+
+    #[test]
+    fn zero_viewbox_extent_disables_percentage_shapes() {
+        for vb in ["0 0 0 8", "0 0 8 0"] {
+            let img = render(
+                &format!(r#"<svg viewBox="{vb}"><rect width="100%" height="100%"/></svg>"#),
+                8,
+                8,
+            );
+            assert!(img.rgba.iter().all(|v| *v == 0));
+        }
     }
 
     #[test]
@@ -1583,6 +2463,33 @@ mod tests {
         // A point on the rim (top, y≈10) should be black-ish.
         let rim = px(&img, 50, 10);
         assert!(rim.3 > 0, "rim should be stroked");
+    }
+
+    #[test]
+    fn blends_svg_layers_and_preserves_transparent_backdrops() {
+        for (mode, expected) in [("multiply", 64), ("screen", 192), ("soft-light", 128)] {
+            let img = render(
+                &format!(
+                    r##"<svg width="20" height="20"><rect width="10" height="20" fill="#808080"/><g style="mix-blend-mode:{mode}"><rect width="20" height="20" fill="#808080"/></g></svg>"##
+                ),
+                20,
+                20,
+            );
+            assert!(px(&img, 5, 5).0.abs_diff(expected) <= 1, "{mode}");
+            assert_eq!(px(&img, 15, 5), (128, 128, 128, 255));
+        }
+    }
+
+    #[test]
+    fn gaussian_blur_spreads_alpha_without_darkening_the_source() {
+        let img = render(
+            r##"<svg width="40" height="40"><defs><filter id="f"><feGaussianBlur stdDeviation="2"/></filter></defs><rect x="10" y="10" width="20" height="20" fill="red" filter="url(#f)"/></svg>"##,
+            40,
+            40,
+        );
+        let (r, _, _, a) = px(&img, 9, 20);
+        assert!(a > 0 && a < 128);
+        assert_eq!(r, 255);
     }
 
     #[test]
@@ -1697,6 +2604,48 @@ mod tests {
             0,
             "the original defs rect is not drawn in place"
         );
+    }
+
+    #[test]
+    fn presentation_paint_resolves_inherited_variables_and_fallbacks() {
+        let doc = html::parse(
+            r#"<svg style="--ink:blue" width="20" height="10"><rect width="10" height="10" fill="var(--ink, red)"/><rect x="10" width="10" height="10" fill="var(--missing, white)"/></svg>"#,
+        );
+        let styles = style::cascade(&doc, &[]);
+        let img = rasterize_svg(&doc, svg_id(&doc), 20, 10, None, Some(&styles));
+        assert_eq!(px(&img, 5, 5), (0, 0, 255, 255));
+        assert_eq!(px(&img, 15, 5), (255, 255, 255, 255));
+    }
+
+    #[test]
+    fn css_gradient_stops_and_unfilled_outlines_preserve_the_background() {
+        let mut doc = html::parse(
+            r##"<svg width="50" height="10">
+          <defs><linearGradient id="snow"><stop offset="0" stop-color="red"/></linearGradient>
+          <linearGradient id="snow"><stop class="top" offset="0" stop-color="black"/>
+          <stop class="bottom" offset="1"/></linearGradient></defs>
+          <rect fill="url(#snow)" width="20" height="10"/>
+          <rect class="paint" x="20" width="20" height="10"/>
+          <path class="outline" d="M0 0H50V10H0Z" fill="black"/>
+        </svg>"##,
+        );
+        let stale = SvgIds::new(&doc).find("snow").unwrap();
+        let parent = doc.get(stale).parent.unwrap();
+        doc.get_mut(parent).children.retain(|&id| id != stale);
+        doc.get_mut(stale).parent = None;
+        let sheet = css::parse(
+            "svg{--ice:#cceeff}
+            .top{stop-color:white}.bottom{stop-color:var(--ice)}
+            .paint{fill:url(#snow)}.outline{fill:none;stroke:blue}",
+        );
+        let styles = style::cascade(&doc, &[sheet]);
+        let img = rasterize_svg(&doc, svg_id(&doc), 50, 10, None, Some(&styles));
+        for x in [0, 20] {
+            assert!(px(&img, x + 2, 5).0 > 240);
+            assert!(px(&img, x + 18, 5).0 < 220);
+            assert_eq!(px(&img, x + 18, 5).2, 255);
+        }
+        assert_eq!(px(&img, 45, 5).3, 0);
     }
 
     #[test]

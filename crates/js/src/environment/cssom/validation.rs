@@ -33,18 +33,24 @@ fn dimension(v: &str) -> bool {
                     || n == 0. && u.is_empty())
         })
 }
-fn color(v: &str) -> bool {
-    NAMED_COLORS_OK.contains(&v)
+pub(super) fn color(v: &str) -> bool {
+    if let Some(pair) = css::light_dark_arguments(v) {
+        return pair.iter().all(|v| plain_color(v.trim()));
+    }
+    plain_color(v)
+}
+fn plain_color(v: &str) -> bool {
+    (v.starts_with("color-mix(") && style::serialize_color_mix(v).is_some())
+        || style::named_color(v).is_some()
         || matches!(v, "transparent" | "currentcolor" | "inherit")
         || v.strip_prefix('#').is_some_and(|x| {
             matches!(x.len(), 3 | 4 | 6 | 8) && x.bytes().all(|b| b.is_ascii_hexdigit())
         })
         || v.split_once('(').is_some_and(|(f, _)| {
-            let f = f.trim_end();
-            if f == "lab" {
-                return super::normalize::normalize_lab_color(v).is_some();
+            if f.trim_end().eq_ignore_ascii_case("lab") {
+                return style::serialize_absolute_color(v).is_some();
             }
-            one("rgb rgba hsl hsla hwb lch oklab oklch color", f)
+            one("rgb rgba hsl hsla hwb lch oklab oklch color", f.trim_end())
         })
 }
 fn align(name: &str, v: &str) -> bool {
@@ -86,24 +92,167 @@ fn fit(v: &str) -> bool {
                 .is_some_and(|v| v >= 0.)
     })) && it.next().is_none()
 }
+fn will_change(value: &str) -> bool {
+    let parts = split(value, |c| c == ',');
+    parts.iter().all(|feature| {
+        style::custom_ident(feature).is_some_and(|ident| {
+            match ident.to_ascii_lowercase().as_str() {
+                "auto" => parts.len() == 1,
+                "will-change" | "none" | "all" => false,
+                _ => true,
+            }
+        })
+    })
+}
+
 pub(super) fn valid(name: &str, value: &str) -> bool {
-    let lower = value.trim().to_ascii_lowercase();
+    let lower = css::strip_comments(value).trim().to_ascii_lowercase();
     let v = lower.as_str();
     if v.is_empty() {
         return false;
     }
+    if name == "content"
+        && !wide(v)
+        && !v.contains("var(")
+        && !v.contains("env(")
+        && !v.contains("if(")
+    {
+        return super::normalize::content::serialize(value).is_some();
+    }
     if name.starts_with("--") || wide(v) || substitutions(v) {
         return true;
+    }
+    if v.contains("calc-size(") {
+        return super::normalize::size::serialize(name, v).is_some();
+    }
+    if matches!(name, "filter" | "backdrop-filter") {
+        return style::serialize_filter(value).is_some();
+    }
+    if name == "cursor" {
+        return style::serialize_cursor(value).is_some();
+    }
+    if super::image_set::handles(name, v) {
+        return super::image_set::serialize(name, value).is_some();
+    }
+    if name == "font-size-adjust" {
+        return super::normalize::font_size_adjust(v).is_some();
+    }
+    if name == "font-family" {
+        return style::serialize_font_family(value).is_some();
+    }
+    if name.starts_with("scroll-padding") {
+        return style::scroll_padding::expand(name, v, None).is_some();
+    }
+    if name == "will-change" {
+        return will_change(v);
+    }
+    if matches!(name, "grid-area" | "grid-row" | "grid-column") {
+        return shorthand::grid::expand(name, value).is_some();
+    }
+    if matches!(
+        name,
+        "grid-row-start" | "grid-column-start" | "grid-column-end" | "grid-row-end"
+    ) {
+        return shorthand::grid::line(value.trim()).is_some();
+    }
+    if name == "font" {
+        return one("caption icon menu message-box small-caption status-bar", v)
+            || style::parse_font_shorthand(value).is_some();
+    }
+    if name == "clip-path" {
+        return super::normalize::clip_path::serialize(value).is_some();
+    }
+    if name == "background-image" && v.contains("-gradient(") {
+        return style::serialize_gradient(value).is_some();
+    }
+    if name.starts_with("corner-") && name.ends_with("-shape") {
+        let tokens = words(v);
+        return (1..=shorthand(name).len().max(1)).contains(&tokens.len())
+            && tokens.iter().all(|s| shorthand::corner_shape(s).is_some());
     }
     let svg = svg_values(name);
     if !svg.is_empty() {
         return svg.contains(&v);
     }
+    // At parse time sibling-index() has a known integer type. Its actual
+    // value is resolved against the element during cascade.
+    let typed;
+    let v = if (name == "scale" || calc::has_exponential(v) || calc::has_inverse_trig(v))
+        && v.contains("sibling-index()")
+    {
+        typed = v.replace("sibling-index()", "1");
+        typed.as_str()
+    } else {
+        v
+    };
+    if v.contains("min(") || v.contains("max(") || calc::has_inverse_trig(v) {
+        let metrics = calc::Metrics::default();
+        let angle = |s: &str| metrics.dimension("rotate", s, None).is_some();
+        match name {
+            "transition-delay" => {
+                return split(v, |c| c == ',')
+                    .iter()
+                    .all(|s| metrics.dimension(name, s, None).is_some())
+            }
+            "rotate" => {
+                return match words(v).as_slice() {
+                    [a] | ["x" | "y" | "z", a] | [a, "x" | "y" | "z"] => angle(a),
+                    [x, y, z, a] => {
+                        [x, y, z].iter().all(|s| calc::number(s).is_some()) && angle(a)
+                            || [y, z, a].iter().all(|s| calc::number(s).is_some()) && angle(x)
+                    }
+                    _ => false,
+                }
+            }
+            "transform" => {
+                return words(v).iter().all(|part| {
+                    let Some((func, arg)) = part.split_once('(') else {
+                        return false;
+                    };
+                    if !matches!(func, "rotate" | "rotatex" | "rotatey" | "rotatez") {
+                        return true;
+                    }
+                    arg.strip_suffix(')')
+                        .is_some_and(|s| angle(s) || number(s) == Some(0.))
+                })
+            }
+            _ => {}
+        }
+    }
     if COLOR_LONGHANDS.contains(&name) {
         return color(v);
     }
+    if v.contains("progress(") {
+        match name {
+            "opacity" | "scale" | "order" | "column-count" | "flex-grow" | "flex-shrink" => {
+                return calc::number(v).is_some()
+            }
+            "letter-spacing" => return calc::Metrics::default().length(v, None).is_some(),
+            _ => {}
+        }
+    }
     if OPACITY_VALUED.contains(&name) {
-        return number(v.strip_suffix('%').unwrap_or(v)).is_some();
+        return number(v.strip_suffix('%').unwrap_or(v)).is_some()
+            || v.starts_with("calc(") && calc::number(v).is_some();
+    }
+    if name == "scale" {
+        return calc::scale(v, None).is_some();
+    }
+    if calc::has_step_or_sign(v)
+        && (NONNEG_LENGTH_LONGHANDS.contains(&name)
+            || matches!(
+                name,
+                "margin-left" | "margin-right" | "margin-top" | "margin-bottom" | "flex-basis"
+            ))
+    {
+        // Only the dimension matters here. Layout supplies the actual percentage basis.
+        return calc::Metrics {
+            fs: 16.,
+            rfs: 16.,
+            ..Default::default()
+        }
+        .length(v, Some(1.))
+        .is_some();
     }
     if NONNEG_LENGTH_LONGHANDS.contains(&name) {
         return one("auto min-content max-content fit-content", v)
@@ -115,9 +264,18 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
         "align-self" | "align-content" | "justify-self" | "justify-content" => align(name, v),
         "flex-basis" => one("auto content fit-content min-content max-content", v) || dimension(v),
         "flex" => shorthand::flex(v).is_some(),
+        "box-shadow" => style::serialize_box_shadow(value).is_some(),
+        "position-area" => style::position_area(v, false).is_some(),
+        "position-anchor" => v == "auto" || super::selector::dashed_ident(v),
+        "anchor-name" | "position-try-fallbacks" => {
+            v == "none"
+                || v.split(',')
+                    .all(|name| super::selector::dashed_ident(name.trim()))
+        }
         "flex-grow" | "flex-shrink" => {
             function(v, "calc") || !v.starts_with('-') && number(v).is_some()
         }
+        "transition-property" => super::normalize::transition_property(value).is_some(),
         "flex-direction" => one("row row-reverse column column-reverse", v),
         "flex-wrap" => one("nowrap wrap wrap-reverse", v),
         "flex-flow" => groups(
@@ -254,7 +412,7 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
         }
         "z-index" | "order" => {
             let digits = v.strip_prefix(['+', '-']).unwrap_or(v);
-            name == "z-index" && v == "auto"
+            name == "z-index" && (v == "auto" || v.contains('(') && calc::number(v).is_some())
                 || !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())
         }
         "fill" | "stroke" => {
@@ -273,11 +431,11 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
         "paint-order" => v == "normal" || groups(v, &["fill", "stroke", "markers"]),
         "text-anchor" => one("start middle end", v),
         "text-decoration-style" => one("solid double dotted dashed wavy", v),
-        "text-decoration-line" => {
-            one("none spelling-error grammar-error", v)
-                || groups(v, &["underline", "overline", "line-through", "blink"])
-        }
+        "text-decoration-line" => style::text_decoration_line(v).is_some(),
+        "display" => style::display_value(v).is_some(),
         "shape-margin" => dimension(v),
+        "mask" => shorthand::mask::expand(v).is_some(),
+        "background" => shorthand::background::expand(value).is_some(),
         "shape-inside" | "shape-subtract" => {
             v == "auto"
                 || words(v).iter().all(|s| {

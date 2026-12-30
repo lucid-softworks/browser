@@ -1,5 +1,8 @@
 //! Shorthand expansion and CSSOM value serialization use identical longhand order.
+pub(super) mod grid;
 use super::{calc, syntax::*, tables::*};
+pub(super) mod background;
+pub(super) mod mask;
 
 const IMAGE: [&str; 5] = ["none", "100%", "1", "0", "stretch"];
 pub(super) fn longhands(name: &str) -> &'static [&'static str] {
@@ -9,6 +12,27 @@ pub(super) fn longhands(name: &str) -> &'static [&'static str] {
         shorthand(name)
     }
 }
+pub(super) fn corner_shape(token: &str) -> Option<String> {
+    let lower = token.to_ascii_lowercase();
+    match lower.as_str() {
+        "round" | "scoop" | "bevel" | "notch" | "squircle" | "square" => Some(lower),
+        _ => {
+            let inner = lower
+                .strip_prefix("superellipse(")?
+                .strip_suffix(')')?
+                .trim();
+            let exponent = match inner {
+                "infinity" | "-infinity" => inner.to_owned(),
+                _ => number(inner)
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.to_string())
+                    .or_else(|| calc::fold(inner))?,
+            };
+            Some(format!("superellipse({exponent})"))
+        }
+    }
+}
+
 fn four(v: &str) -> Option<[&str; 4]> {
     Some(match words(v).as_slice() {
         [a] => [*a; 4],
@@ -176,8 +200,31 @@ pub(super) fn expand(name: &str, v: &str) -> Option<Vec<String>> {
     }
     let s = lower.as_str();
     let parts = match name {
+        "background" => return background::expand(v),
+        "mask" => return mask::expand(v),
         "flex" => return flex(if matches!(s, "none" | "auto") { s } else { v }),
+        "font" => {
+            let f = style::parse_font_shorthand(v)?;
+            return Some(
+                keys.iter()
+                    .map(|&key| match key {
+                        "font-style" => f.style.clone(),
+                        "font-variant-caps" => f.caps.clone(),
+                        "font-weight" => f.weight.clone(),
+                        "font-stretch" => f.stretch.clone(),
+                        "font-size" => f.size.clone(),
+                        "line-height" => f.line_height.clone(),
+                        "font-family" => f.family.clone(),
+                        _ => "normal".into(),
+                    })
+                    .collect(),
+            );
+        }
+        "grid-row" | "grid-column" | "grid-area" => return grid::expand(name, v),
         "font-variant" => return variant(s),
+        "scroll-padding" | "scroll-padding-inline" | "scroll-padding-block" => {
+            return style::scroll_padding::expand(name, v, None)
+        }
         "contain-intrinsic-size" => return intrinsic(v),
         "marker" => vec![v; 3],
         "border-image" if s == "none" => IMAGE.to_vec(),
@@ -215,7 +262,11 @@ pub(super) fn expand(name: &str, v: &str) -> Option<Vec<String>> {
                     _ => kind = Some(t),
                 }
             }
-            vec![pos, image, kind.unwrap_or("disc")]
+            return Some(vec![
+                pos.into(),
+                image.into(),
+                style::counter_style_name(kind.unwrap_or("disc")),
+            ]);
         }
         "white-space" => {
             let (mut collapse, mut wrap) = ("collapse", "wrap");
@@ -253,22 +304,28 @@ pub(super) fn expand(name: &str, v: &str) -> Option<Vec<String>> {
         },
         _ => return None,
     };
+    if name.starts_with("corner-") {
+        return parts.into_iter().map(corner_shape).collect();
+    }
     Some(parts.into_iter().map(str::to_owned).collect())
 }
 fn pair(name: &str) -> bool {
-    matches!(
-        name,
-        "contain-intrinsic-size"
-            | "overflow"
-            | "overscroll-behavior"
-            | "gap"
-            | "margin-inline"
-            | "margin-block"
-            | "padding-inline"
-            | "padding-block"
-            | "inset-inline"
-            | "inset-block"
-    )
+    name.starts_with("corner-") && shorthand(name).len() == 2
+        || matches!(
+            name,
+            "contain-intrinsic-size"
+                | "overflow"
+                | "overscroll-behavior"
+                | "gap"
+                | "margin-inline"
+                | "margin-block"
+                | "scroll-padding-block"
+                | "scroll-padding-inline"
+                | "padding-inline"
+                | "padding-block"
+                | "inset-inline"
+                | "inset-block"
+        )
 }
 fn omit(v: &[&str], defaults: &[&str], fallback: &str) -> String {
     let parts: Vec<_> = v
@@ -294,6 +351,8 @@ pub(super) fn serialize(name: &str, v: &[&str]) -> String {
         };
     }
     match name {
+        "background" => background::serialize(v),
+        "mask" => mask::serialize(v),
         "border-radius" => {
             let mut x = vec![];
             let mut y = vec![];
@@ -325,11 +384,35 @@ pub(super) fn serialize(name: &str, v: &[&str]) -> String {
                 "medium",
             )
         }
+        "grid-row" | "grid-column" | "grid-area" => grid::serialize(name, v),
         "border-image" if v == IMAGE => "none".into(),
         "border-top" | "border-right" | "border-bottom" | "border-left" | "column-rule" => {
             omit(v, &["medium", "none", "currentcolor"], "medium")
         }
         "outline" => omit(v, &["currentcolor", "none", "medium"], "medium"),
+        "font" => {
+            let [font_style, ligatures, caps, other @ .., weight, stretch, size, line_height, family] =
+                v
+            else {
+                return String::new();
+            };
+            if *ligatures != "normal"
+                || !matches!(*caps, "normal" | "small-caps")
+                || other.iter().any(|&v| v != "normal")
+            {
+                return String::new();
+            }
+            style::FontShorthand {
+                style: (*font_style).into(),
+                caps: (*caps).into(),
+                weight: (*weight).into(),
+                stretch: (*stretch).into(),
+                size: (*size).into(),
+                line_height: (*line_height).into(),
+                family: (*family).into(),
+            }
+            .serialize()
+        }
         "font-variant" => {
             let value = omit(v, &["normal"; 7], "normal");
             if v.contains(&"none") && (v[0] != "none" || value != "none") {

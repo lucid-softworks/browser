@@ -3,6 +3,7 @@
 use super::*;
 use dom::NodeId;
 use indexmap::IndexSet;
+pub(crate) mod quads;
 #[derive(Default)]
 struct Scrolled(RefCell<IndexSet<NodeId>>);
 fn scrolled(ctx: &Ctx) -> Rc<Scrolled> {
@@ -202,12 +203,17 @@ fn scroll(ctx: &mut Ctx, el: Value, op: &'static str, args: &[Value]) -> Js {
     Ok(Undefined)
 }
 fn wheel(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
+    let property = if arg(args, 2).boolean_value(ctx) {
+        "scrollLeft"
+    } else {
+        "scrollTop"
+    };
     let delta = ctx.coerce_number(arg(args, 1))?;
     for id in items(ctx, arg(args, 0))? {
         let el = call(ctx, "__nodeFor", &[id])?;
-        let old = metric(ctx, &el, "scrollTop");
-        ctx.member_set(&el, "scrollTop", Num(old + delta))?;
-        if metric(ctx, &el, "scrollTop") != old {
+        let old = metric(ctx, &el, property);
+        ctx.member_set(&el, property, Num(old + delta))?;
+        if metric(ctx, &el, property) != old {
             fire(ctx, &el)?;
             return Ok(Bool(true));
         }
@@ -255,7 +261,18 @@ fn rect(ctx: &mut Ctx, el: Value, op: &'static str, _: &[Value]) -> Js {
         }
         args.extend([Num(x), Num(y)]);
     }
-    let r = call(ctx, "__rect", &args)?;
+    let mut r = call(ctx, "__rect", &args)?;
+    if r.as_obj().is_none() {
+        if let Some(id) = wrappers::node_id(ctx, &raw) {
+            if let Some([x, y, w, h]) = crate::svg_interfaces::members::client_rect(ctx, id)? {
+                let offset = |i| match args.get(i) {
+                    Some(Num(n)) => *n,
+                    _ => 0.,
+                };
+                r = points::rect(ctx, x - offset(1), y - offset(2), w, h)?;
+            }
+        }
+    }
     let list = op == "getClientRects";
     if r.as_obj().is_none() {
         return if list {
@@ -268,6 +285,12 @@ fn rect(ctx: &mut Ctx, el: Value, op: &'static str, _: &[Value]) -> Js {
         let state = host_state(ctx);
         let fragments = wrappers::node_id(ctx, &raw).and_then(|id| {
             let parts = state.inline_fragments.borrow().get(&id.0)?.clone();
+            // Fractions and scripts have vertically separated runs inside
+            // a single atomic math box, not separate CSS line fragments.
+            if matches!(&state.doc.borrow().get(id).data, dom::NodeData::Element(e)
+                if e.tag=="math" && e.namespace.as_deref()==Some("http://www.w3.org/1998/Math/MathML")) {
+                return None;
+            }
             let (x, y, _, _) = *state.layout_rects.borrow().get(&id.0)?;
             Some((parts, x, y))
         });
@@ -292,9 +315,19 @@ fn rect(ctx: &mut Ctx, el: Value, op: &'static str, _: &[Value]) -> Js {
     ctx.member_set(&r, "toJSON", f)?;
     Ok(if list { ctx.make_array(vec![r]) } else { r })
 }
+/// Origin of an element's padding box in viewport coordinates.
+pub(crate) fn padding_edge(ctx: &mut Ctx, el: &Value, vertical: bool) -> Js<f64> {
+    let bounds = rect(ctx, el.clone(), "getBoundingClientRect", &[])?;
+    let (edge, border) = if vertical {
+        ("top", "clientTop")
+    } else {
+        ("left", "clientLeft")
+    };
+    Ok(metric(ctx, &bounds, edge) + metric(ctx, el, border))
+}
 /// Read the first client rectangle without invoking a page-provided method.
 pub(crate) fn webdriver_first_rect(ctx: &mut Ctx, handle: usize) -> Js<Option<layout::Rect>> {
-    let handles = global(ctx, "__wd_elements")?;
+    let handles = ctx.member_get(&ctx.global_this(), "__wd_elements")?;
     let element = ctx.member_get(&handles, &handle.to_string())?;
     if element.as_obj().is_none() {
         return Ok(None);
@@ -339,6 +372,7 @@ pub(crate) fn install(ctx: &mut Ctx, proto: &Value) -> Js<()> {
             k,
             if scrolling { 2 } else { 0 },
             Rc::new(move |ctx, obj, args| {
+                aria::receiver(ctx, &obj)?;
                 if scrolling {
                     scroll(ctx, obj, k, args)
                 } else {
@@ -351,8 +385,8 @@ pub(crate) fn install(ctx: &mut Ctx, proto: &Value) -> Js<()> {
             hidden(ctx, proto, "scrollTo", f)?
         }
     }
-    let f = ctx.new_native_fn("__scrollElements", 2, Rc::new(wheel));
-    hidden(ctx, &g, "__scrollElements", f)?;
+    let f = ctx.new_native_fn("__scrollElements", 3, Rc::new(wheel));
+    set_host_value(ctx, "__scrollElements", f)?;
     let f = ctx.new_native_fn("__elementScrollOffsets", 0, Rc::new(offsets));
-    hidden(ctx, &g, "__elementScrollOffsets", f)
+    set_host_value(ctx, "__elementScrollOffsets", f)
 }

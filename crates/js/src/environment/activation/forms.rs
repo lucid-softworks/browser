@@ -1,12 +1,22 @@
-//! Form ownership and GET submission in document order, including controls
+//! Form ownership and URL-encoded submission in document order, including controls
 //! associated by the form attribute outside the form subtree.
 use super::*;
 
 pub(crate) fn owner(ctx: &mut Ctx, el: &Value) -> Js {
     let name = attr(ctx, el, "form")?;
-    if name.boolean_value(ctx) {
-        let doc = global(ctx, "document")?;
-        return invoke(ctx, &doc, "getElementById", &[name]);
+    // Connected controls resolve the first matching ID in their own tree.
+    // An explicit but empty, missing or shadowed ID suppresses ancestor fallback.
+    if matches!(name, Value::Str(_)) && flag(ctx, el, "isConnected")? {
+        if !name.boolean_value(ctx) {
+            return Ok(Null);
+        }
+        let root = invoke(ctx, el, "getRootNode", &[])?;
+        let found = invoke(ctx, &root, "getElementById", &[name])?;
+        return Ok(if tag(ctx, &found) == "form" {
+            found
+        } else {
+            Null
+        });
     }
     let mut current = ctx.member_get(el, "parentNode")?;
     while current.boolean_value(ctx) {
@@ -27,23 +37,16 @@ fn form_value(ctx: &mut Ctx, form: &Value, submitter: &Value, key: &str) -> Js {
     attr(ctx, form, key)
 }
 fn add_options(ctx: &mut Ctx, params: &Value, el: &Value, name: &Value) -> Js<()> {
-    let list = invoke(ctx, el, "querySelectorAll", &[Value::str("option")])?;
-    let options = items(ctx, &list)?;
-    let mut selected = false;
-    for option in &options {
-        if flag(ctx, option, "selected")? && !flag(ctx, option, "disabled")? {
-            let v = ctx.member_get(option, "value")?;
-            invoke(ctx, params, "append", &[name.clone(), v])?;
-            selected = true;
-        }
-    }
-    if !selected && !flag(ctx, el, "multiple")? {
-        if let Some(first) = options.first() {
-            if !flag(ctx, first, "disabled")? {
-                let v = ctx.member_get(first, "value")?;
-                invoke(ctx, params, "append", &[name.clone(), v])?;
+    let list = ctx.member_get(el, "selectedOptions")?;
+    for option in items(ctx, &list)? {
+        let raw = ctx.member_get(&option, "__node")?;
+        if let Some(id) = wrappers::node_id(ctx, &raw) {
+            if host_state(ctx).doc.borrow().control_disabled(id) {
+                continue;
             }
         }
+        let value = ctx.member_get(&option, "value")?;
+        invoke(ctx, params, "append", &[name.clone(), value])?;
     }
     Ok(())
 }
@@ -64,9 +67,11 @@ pub(crate) fn submit(ctx: &mut Ctx, form: &Value, submitter: &Value, fire: bool)
         }
     }
     let method = form_value(ctx, form, submitter, "method")?;
+    let mut post = false;
     if method.boolean_value(ctx) {
         let method = ctx.coerce_string(&method)?;
-        if !method.eq_ignore_ascii_case("get") {
+        post = method.eq_ignore_ascii_case("post");
+        if !post && !method.eq_ignore_ascii_case("get") {
             let console = global(ctx, "console")?;
             invoke(
                 ctx,
@@ -129,11 +134,50 @@ pub(crate) fn submit(ctx: &mut Ctx, form: &Value, submitter: &Value, fire: bool)
         invoke(ctx, &params, "append", &[name, s])?;
     }
     let search = invoke(ctx, &params, "toString", &[])?;
+    if post {
+        let encoding = form_value(ctx, form, submitter, "enctype")?;
+        if encoding.boolean_value(ctx)
+            && !ctx
+                .coerce_string(&encoding)?
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        {
+            return Ok(());
+        }
+        let href = ctx.member_get(&dest, "href")?;
+        let Ok(target) = wurl::Url::parse(&ctx.coerce_string(&href)?) else {
+            return Ok(());
+        };
+        let Ok(source) = wurl::Url::parse(&host_state(ctx).page_url.borrow()) else {
+            return Ok(());
+        };
+        if matches!(target.scheme(), "http" | "https")
+            && source.origin() == target.origin()
+            && target.username().is_empty()
+            && target.password().is_empty()
+        {
+            crate::submit_post(target.href(), ctx.coerce_string(&search)?.to_string());
+        }
+        return Ok(());
+    }
     ctx.member_set(&dest, "search", search)?;
     let href = ctx.member_get(&dest, "href")?;
     ctx.member_set(&loc, "href", href)
 }
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
+    // Share the live association with submission and constraint validation.
+    for kind in [
+        "HTMLButtonElement",
+        "HTMLFieldSetElement",
+        "HTMLInputElement",
+        "HTMLObjectElement",
+        "HTMLOutputElement",
+        "HTMLSelectElement",
+        "HTMLTextAreaElement",
+    ] {
+        let proto = prototype(ctx, kind)?;
+        let get = ctx.new_native_fn("get form", 0, Rc::new(|ctx, el, _| owner(ctx, &el)));
+        ctx.define_accessor_value(&proto, "form", Some(get), None, true);
+    }
     let form = global(ctx, "HTMLFormElement")?;
     let proto = ctx.member_get(&form, "prototype")?;
     for op in ["submit", "requestSubmit"] {

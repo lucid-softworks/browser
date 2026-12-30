@@ -6,15 +6,18 @@ use std::sync::mpsc::Receiver;
 
 use crate::primitives::{arg_str, js_str, set_fn};
 use crate::{
-    deliver_fetch_completion, deliver_ws_event, eval_source, host_state,
+    deliver_fetch_completion, deliver_ws_event, eval_source, host_get, host_state,
     install_browser_environment, register_host_state, run_due_timers, with_realm, Ctx,
     FetchCompletion, HostState, NativeArgs, NativeReturn, Realm, SharedDoc, Value, ValueExt,
     WsEvent,
 };
 
-fn install_scope(ctx: &mut Ctx, href: &Value) -> Result<(), Value> {
+fn install_scope(ctx: &mut Ctx, href: &Value, worker_name: Value) -> Result<(), Value> {
     let g = ctx.global_this();
     let interfaces = crate::wrappers::Interfaces::new(ctx)?;
+    for name in ["WorkerNavigator", "WorkerLocation"] {
+        interfaces.install(ctx, name, None, false)?;
+    }
     let symbol = ctx.member_get(&g, "Symbol")?;
     let instance = ctx.member_get(&symbol, "hasInstance")?;
     let define = ctx
@@ -64,9 +67,14 @@ fn install_scope(ctx: &mut Ctx, href: &Value) -> Result<(), Value> {
         ctx.member_set(&location, "toString", stringify)?;
         interfaces.builtin(ctx, &g, "location", location)?;
     }
-    if !matches!(ctx.member_get(&g, "name")?, Value::Str(_)) {
-        ctx.member_set(&g, "name", Value::str(""))?;
-    }
+    // Pool workers commonly inspect their name in the first line of the
+    // script to determine whether to start more workers.
+    let getter = ctx.new_native_fn(
+        "get name",
+        0,
+        Rc::new(move |_, _, _| Ok(worker_name.clone())),
+    );
+    ctx.define_accessor_value(&g, "name", Some(getter), None, true);
     for key in ["onmessage", "onmessageerror", "onerror"] {
         ctx.member_set(&g, key, Value::Null)?;
     }
@@ -96,7 +104,7 @@ fn import_scripts(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Valu
         };
         let json = ctx.member_get(&global, "JSON")?;
         let parse = ctx.member_get(&json, "parse")?;
-        let envelope = js_str(ctx, &env);
+        let envelope = js_str(ctx, &env.into_json());
         let Ok(response) = ctx.invoke(parse, json, &[envelope]) else {
             return network_error(ctx, &format!("bad response for {address}"));
         };
@@ -136,9 +144,10 @@ struct WorkerRealm {
 
 #[derive(Default)]
 struct WorkerReg {
-    /// The page (top-level) context, so a worker's `postMessage` can re-enter it to deliver.
+    /// Fallback for the iframe bridge. Worker replies use their own parent.
     page_context: Option<Realm>,
     realms: Vec<WorkerRealm>,
+    object_urls: std::collections::HashMap<String, ObjectUrlEntry>,
 }
 
 #[derive(Clone, Default)]
@@ -155,6 +164,64 @@ fn with_workers<T>(
     callback(&registry, scope)
 }
 
+struct ObjectUrlEntry {
+    owner: usize,
+    data: Rc<ObjectUrlData>,
+}
+
+pub(crate) enum ObjectUrlData {
+    Script(String),
+    Html { bytes: Vec<u8>, mime: String },
+}
+
+/// Keep Blob bytes outside the URL. A nested realm may consume a URL created
+/// by its parent, so the registry lives alongside the session's worker realms.
+pub(crate) fn object_url(ctx: &mut Ctx, data: ObjectUrlData) -> Result<Value, Value> {
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).map_err(|_| ctx.make_error("Error", "Cannot allocate object URL"))?;
+    let origin = crate::environment::location::origin(ctx);
+    let url = format!("blob:{origin}/{:032x}", u128::from_be_bytes(id));
+    let owner = ctx.object_addr(&ctx.global_this()).expect("realm global");
+    with_workers(ctx, |r, _| {
+        r.borrow_mut().object_urls.insert(
+            url.clone(),
+            ObjectUrlEntry {
+                owner,
+                data: Rc::new(data),
+            },
+        );
+    });
+    Ok(Value::from_string(url))
+}
+
+pub(crate) fn object_url_data(ctx: &mut Ctx, url: &str) -> Option<Rc<ObjectUrlData>> {
+    let key = url.split('#').next()?;
+    let origin = crate::environment::location::origin(ctx);
+    if !key.starts_with(&format!("blob:{origin}/")) {
+        return None;
+    }
+    with_workers(ctx, |r, _| {
+        r.borrow()
+            .object_urls
+            .get(key)
+            .map(|entry| Rc::clone(&entry.data))
+    })
+}
+
+pub(crate) fn revoke_object_url(ctx: &mut Ctx, url: &str) {
+    if !url.starts_with("blob:")
+        || !url.starts_with(&format!(
+            "blob:{}/",
+            crate::environment::location::origin(ctx)
+        ))
+    {
+        return;
+    }
+    with_workers(ctx, |r, _| {
+        r.borrow_mut().object_urls.remove(url);
+    });
+}
+
 /// Register the page (top-level) context so worker → page message delivery can find it. Called once
 /// after the session context is created.
 pub(crate) fn set_page_context(scope: &mut Ctx, ctx: Realm) {
@@ -166,6 +233,7 @@ pub fn clear_workers(scope: &mut Ctx) {
     with_workers(scope, |r, _scope| {
         let mut reg = r.borrow_mut();
         reg.realms.clear();
+        reg.object_urls.clear();
         reg.page_context = None;
     });
 }
@@ -175,6 +243,10 @@ pub(crate) fn retire_children(scope: &mut Ctx, parent: &Value) {
     let parent_addr = scope.object_addr(parent);
     let retired = with_workers(scope, |r, _scope| {
         let mut reg = r.borrow_mut();
+        // URLs can be consumed from sibling realms. Revoke only entries
+        // created by this retiring realm, leaving active readers intact.
+        reg.object_urls
+            .retain(|_, entry| Some(entry.owner) != parent_addr);
         let (retired, live): (Vec<_>, Vec<_>) = std::mem::take(&mut reg.realms)
             .into_iter()
             .partition(|w| _scope.object_addr(&w.parent.global) == parent_addr);
@@ -206,13 +278,23 @@ pub(crate) fn register_worker_natives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__runWorkerScript", prim_run_worker_script);
 }
 
-/// `__workerCreate(id, scriptURL) -> bool`. Build a new worker context (full browser env + worker
-/// overlay), store it as a realm, and run its top-level script (the overlay fetches + runs it).
+/// Create the worker realm and arrange for its script to run before incoming messages.
 fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
     let id = args.get(0).number_value(scope).unwrap_or(0.0) as u32;
     let script_url = arg_str(scope, &args, 1);
+    let worker_name = match args.get(3) {
+        name @ Value::Str(_) => name,
+        _ => Value::str(""),
+    };
     // Optional inline source (e.g. a decoded data:/blob: worker) to run instead of fetching.
-    let inline_src: Option<String> = {
+    let inline_src: Option<String> = if script_url.starts_with("blob:") {
+        let data = object_url_data(scope, &script_url);
+        let Some(ObjectUrlData::Script(source)) = data.as_deref() else {
+            rv.set_bool(false);
+            return;
+        };
+        Some(source.clone())
+    } else {
         let a = args.get(2);
         if a.is_string() {
             Some(a.to_rust_string_lossy(scope))
@@ -251,9 +333,17 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
         cookie_setter,
     );
     register_host_state(scope, &ctx_global.global, state);
+    let realtime = crate::timers::is_realtime(scope);
+    let context = ctx_global.clone();
     let initialized = with_realm(scope, &ctx_global, move |cscope| {
-        if install_browser_environment(cscope, &script_url).is_err() {
+        // Each worker needs its own store before either a blob script or importScripts runs.
+        if lumen_web::install_wasm_in_realm(cscope).is_err()
+            || install_browser_environment(cscope, &script_url).is_err()
+        {
             return false;
+        }
+        if realtime {
+            crate::timers::enter_realtime(cscope);
         }
         let href = js_str(cscope, &script_url);
         if crate::eval_loop::remove_globals(
@@ -261,23 +351,50 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
             &[
                 "window",
                 "document",
+                "MutationObserver",
+                "MutationRecord",
                 "webkitURL",
                 "MediaSource",
                 "SourceBuffer",
             ],
         )
         .is_err()
-            || install_scope(cscope, &href).is_err()
+            || install_scope(cscope, &href, worker_name).is_err()
             || crate::messaging::install(cscope, id, crate::messaging::Endpoint::Worker).is_err()
         {
             return false;
         }
-        if let Some(src) = inline_src {
-            let source = js_str(cscope, &src);
-            call_global_fn(cscope, "__runWorkerScript", &[source, href]);
-        } else {
-            call_global_fn(cscope, "importScripts", &[href]);
+        // A worker script performs its own microtask checkpoint. Running it
+        // in the constructor would drain the creator's promise jobs with
+        // worker globals, before the creator's current task has returned.
+        // Keep the already resolved blob source even if its URL is revoked.
+        let start = cscope.new_native_fn(
+            "startWorker",
+            0,
+            Rc::new(move |ctx, _, _| {
+                let href = js_str(ctx, &script_url);
+                if let Some(src) = &inline_src {
+                    let source = js_str(ctx, src);
+                    call_global_fn(ctx, "__runWorkerScript", &[source, href]);
+                } else {
+                    call_global_fn(ctx, "importScripts", &[href]);
+                }
+                Ok(Value::Undefined)
+            }),
+        );
+        if crate::timers::queue_task(cscope, start).is_err() {
+            return false;
         }
+        with_workers(cscope, |r, _scope| {
+            r.borrow_mut().realms.push(WorkerRealm {
+                id,
+                context,
+                parent,
+                fetch_rx,
+                ws_evt_rx,
+                alive: true,
+            })
+        });
         true
     })
     .unwrap_or(false);
@@ -288,16 +405,6 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
         return;
     }
 
-    with_workers(scope, |r, _scope| {
-        r.borrow_mut().realms.push(WorkerRealm {
-            id,
-            context: ctx_global,
-            parent,
-            fetch_rx,
-            ws_evt_rx,
-            alive: true,
-        })
-    });
     rv.set_bool(true);
 }
 
@@ -324,11 +431,13 @@ fn prim_run_worker_script(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeRet
 fn prim_worker_post_to_worker(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
     let id = args.get(0).number_value(scope).unwrap_or(0.0) as u32;
     let value = args.get(1);
-    let ctx_g = with_workers(scope, |r, _scope| {
+    // Worker IDs are allocated independently by each owner realm.
+    let owner = scope.object_addr(&scope.global_this());
+    let ctx_g = with_workers(scope, |r, ctx| {
         r.borrow()
             .realms
             .iter()
-            .find(|w| w.id == id && w.alive)
+            .find(|w| w.id == id && w.alive && ctx.object_addr(&w.parent.global) == owner)
             .map(|w| w.context.clone())
     });
     if let Some(ctx_g) = ctx_g {
@@ -338,14 +447,23 @@ fn prim_worker_post_to_worker(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nativ
     }
 }
 
-/// `__workerPostToParent(id, value)`. Worker → page: enter the page context and deliver. Called in a
+/// `__workerPostToParent(id, value)`. Worker → page: enter the owner context and deliver. Called in a
 /// worker context.
 fn prim_worker_post_to_parent(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
     let id = args.get(0).number_value(scope).unwrap_or(0.0);
     let value = args.get(1);
-    let page_g = with_workers(scope, |r, _scope| r.borrow().page_context.clone());
-    if let Some(page_g) = page_g {
-        let _ = with_realm(scope, &page_g, move |cscope| {
+    let sender = scope.object_addr(&scope.global_this());
+    let parent = with_workers(scope, |r, ctx| {
+        r.borrow()
+            .realms
+            .iter()
+            .find(|w| {
+                w.alive && f64::from(w.id) == id && ctx.object_addr(&w.context.global) == sender
+            })
+            .map(|w| w.parent.clone())
+    });
+    if let Some(parent) = parent {
+        let _ = with_realm(scope, &parent, move |cscope| {
             call_global_fn(cscope, "__workerDeliver", &[Value::Num(id), value]);
         });
     }
@@ -378,10 +496,13 @@ pub(crate) fn page_context(scope: &mut Ctx) -> Option<Realm> {
 /// thrown exception (a misbehaving handler must not unwind through the host).
 pub(crate) fn call_global_fn(scope: &mut Ctx, name: &str, args: &[Value]) {
     let global = scope.global_this();
-    if let Ok(func) = scope.member_get(&global, name) {
-        if func.is_callable() {
-            let _ = scope.invoke(func, global, args);
-        }
+    let func = if name.starts_with("__") {
+        host_get(scope, name)
+    } else {
+        scope.member_get(&global, name).unwrap_or(Value::Undefined)
+    };
+    if func.is_callable() {
+        let _ = scope.invoke(func, global, args);
     }
 }
 
@@ -399,6 +520,44 @@ fn realm_is_active(scope: &mut Ctx, realm: &Realm) -> bool {
             .iter()
             .any(|entry| _scope.object_addr(&entry.context.global) == address)
     })
+}
+
+pub(crate) fn has_pending_network(scope: &mut Ctx) -> bool {
+    with_workers(scope, |registry, ctx| {
+        registry.borrow().realms.iter().any(|worker| {
+            worker.alive
+                && ctx
+                    .realm_resource_for_host::<HostState>(&worker.context.global)
+                    .is_some_and(|state| state.waiting_on_network())
+        })
+    })
+}
+
+/// Reset interval guards once per outer turn, never on each pump pass.
+pub(crate) fn begin_drain(scope: &mut Ctx) {
+    with_workers(scope, |r, ctx| {
+        for worker in r.borrow().realms.iter().filter(|w| w.alive) {
+            crate::timers::begin_turn(ctx, &worker.context.global);
+        }
+    });
+}
+
+/// Workers created during the page's virtual load must advance with the
+/// live session. Use each realm's own time origin without holding the registry.
+pub(crate) fn enter_realtime(scope: &mut Ctx) {
+    let realms: Vec<_> = with_workers(scope, |r, _| {
+        r.borrow()
+            .realms
+            .iter()
+            .filter(|w| w.alive)
+            .map(|w| w.context.clone())
+            .collect()
+    });
+    for realm in realms {
+        if realm_is_active(scope, &realm) {
+            let _ = with_realm(scope, &realm, crate::timers::enter_realtime);
+        }
+    }
 }
 
 pub fn pump_workers(scope: &mut Ctx) -> (bool, usize) {
@@ -427,7 +586,7 @@ pub fn pump_workers(scope: &mut Ctx) -> (bool, usize) {
         }
         let _ = with_realm(scope, &realm, move |ctx| {
             deliver_fetch_completion(ctx, completion);
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
         });
         did_work = true;
     }
@@ -437,7 +596,7 @@ pub fn pump_workers(scope: &mut Ctx) -> (bool, usize) {
         }
         let _ = with_realm(scope, &realm, move |ctx| {
             deliver_ws_event(ctx, id, kind, &payload);
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
         });
         did_work = true;
     }
@@ -448,7 +607,7 @@ pub fn pump_workers(scope: &mut Ctx) -> (bool, usize) {
         }
         if let Ok((ran, pending)) = with_realm(scope, &realm, |ctx| {
             let ran = run_due_timers(ctx);
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
             (ran, host_state(ctx).in_flight.get())
         }) {
             did_work |= ran;
@@ -464,6 +623,51 @@ mod retirement_tests {
     use crate::*;
 
     #[test]
+    fn retiring_worker_releases_only_its_own_blob_urls() {
+        let mut engine = Engine::new();
+        let ctx = engine.ctx();
+        install_host_state(
+            ctx,
+            HostState::new(Rc::new(RefCell::new(html::parse("<body></body>")))),
+        );
+        install_browser_environment(ctx, "https://example.test/").unwrap();
+        let page = Realm::current(ctx).unwrap_or_else(|_| panic!("page realm"));
+        set_page_context(ctx, page);
+
+        let output = eval_source(
+            ctx,
+            r#"
+            const keep = URL.createObjectURL(new Blob(['parent'],{type:'text/javascript'}));
+            hostTestBridge.__workerCreate(1, 'https://example.test/w.js', "URL.createObjectURL(new Blob(['x'.repeat(65536)],{type:'text/javascript'}))")
+        "#,
+            "create",
+        );
+        assert_eq!(output.value.as_deref(), Some("true"), "{output:?}");
+        // Let a queued worker initialize before inspecting its object URLs.
+        let _ = pump_workers(ctx);
+        let weak = with_workers(ctx, |r, _| {
+            let reg = r.borrow();
+            assert_eq!(reg.object_urls.len(), 2);
+            let data = reg
+                .object_urls
+                .values()
+                .map(|entry| &entry.data)
+                .find(|data| matches!(data.as_ref(), ObjectUrlData::Script(s) if s.len()==65536))
+                .unwrap();
+            Rc::downgrade(data)
+        });
+        assert!(
+            eval_source(ctx, "hostTestBridge.__workerTerminate(1)", "terminate")
+                .error
+                .is_none()
+        );
+        assert!(weak.upgrade().is_none(), "worker Blob bytes still retained");
+        with_workers(ctx, |r, _| assert_eq!(r.borrow().object_urls.len(), 1));
+        clear_workers(ctx);
+        crate::clear_frames(ctx);
+    }
+
+    #[test]
     fn terminating_workers_releases_their_host_state() {
         let mut engine = Engine::new();
         let ctx = engine.ctx();
@@ -475,8 +679,9 @@ mod retirement_tests {
         let page = Realm::current(ctx).unwrap_or_else(|_| panic!("page realm"));
         set_page_context(ctx, page);
         for _ in 0..6 {
-            let output = eval_source(ctx, "__workerCreate(1, 'https://example.test/worker.js', 'var held = new Array(1000).fill(42);')", "create");
+            let output = eval_source(ctx, "hostTestBridge.__workerCreate(1, 'https://example.test/worker.js', 'var held = new Array(1000).fill(42);')", "create");
             assert_eq!(output.value.as_deref(), Some("true"), "{output:?}");
+            assert!(pump_workers(ctx).0);
             let weak = with_workers(ctx, |r, ctx| {
                 let worker = r.borrow().realms.last().unwrap().context.clone();
                 let state = ctx
@@ -484,15 +689,81 @@ mod retirement_tests {
                     .unwrap();
                 Rc::downgrade(&state)
             });
-            assert!(eval_source(ctx, "__workerTerminate(1)", "terminate")
-                .error
-                .is_none());
+            assert!(
+                eval_source(ctx, "hostTestBridge.__workerTerminate(1)", "terminate")
+                    .error
+                    .is_none()
+            );
             ctx.collect_garbage_for_host();
             assert!(
                 weak.upgrade().is_none(),
                 "terminated worker must release host data"
             );
         }
+        clear_workers(ctx);
+        crate::clear_frames(ctx);
+    }
+    #[test]
+    fn worker_timers_follow_live_turns_after_virtual_load() {
+        let mut engine = Engine::new();
+        let ctx = engine.ctx();
+        install_host_state(
+            ctx,
+            HostState::new(Rc::new(RefCell::new(html::parse("<body></body>")))),
+        );
+        install_browser_environment(ctx, "https://example.test/").unwrap();
+        let page = Realm::current(ctx).unwrap_or_else(|_| panic!("page realm"));
+        set_page_context(ctx, page);
+
+        let output = eval_source(
+            ctx,
+            r#"
+        var messages = [];
+        const worker = new Worker(URL.createObjectURL(new Blob([`
+            const start=Date.now(); let elapsed=0, count=0;
+            Date.now=()=>start+elapsed;
+            onmessage=e=>elapsed=e.data;
+            setInterval(()=>postMessage(++count),100);
+            setTimeout(()=>postMessage('marker'),5100);
+        `], {type:'text/javascript'})));
+        worker.onmessage=e=>messages.push(e.data);
+        "#,
+            "create",
+        );
+        assert!(output.error.is_none(), "{output:?}");
+        let mut results = [output];
+        let _ = drain_runtime(&mut engine, &mut results, None, None);
+        let ctx = engine.ctx();
+        call_global_fn(ctx, "__enterRealtime", &[]);
+        enter_realtime(ctx);
+        for elapsed in [0, 100, 200, 4999, 5100, 5300] {
+            let ctx = engine.ctx();
+            assert!(
+                eval_source(ctx, &format!("worker.postMessage({elapsed})"), "advance")
+                    .error
+                    .is_none()
+            );
+            for _ in 0..4 {
+                drain_runtime(&mut engine, &mut results, None, None);
+            }
+            let seen = eval_source(engine.ctx(), "messages.join()", "check");
+            assert_eq!(
+                seen.value.as_ref().unwrap().contains("marker"),
+                elapsed >= 5100,
+                "{seen:?}"
+            );
+        }
+        let ctx = engine.ctx();
+        assert_eq!(
+            eval_source(
+                ctx,
+                "messages.filter(x=>typeof x==='number').length >= 5",
+                "count"
+            )
+            .value
+            .as_deref(),
+            Some("true")
+        );
         clear_workers(ctx);
         crate::clear_frames(ctx);
     }
@@ -512,13 +783,17 @@ mod retirement_tests {
             r#"
             var f = document.createElement('iframe');
             document.body.appendChild(f);
-            __iframeLoad(f.__node, 'about:blank', '<body>frame</body>');
-            __frameGet(f.__node, '__workerCreate')(1, 'https://example.test/outer.js',
-                '__workerCreate(1, "https://example.test/inner.js", "var held = new Array(1000).fill(42)")');
+            hostTestBridge.__iframeLoad(f.__node, 'about:blank', '<body>frame</body>');
+            hostTestBridge.__frameGet(f.__node, 'hostTestBridge').__workerCreate(
+                1, 'https://example.test/outer.js',
+                'hostTestBridge.__workerCreate(1, "https://example.test/inner.js", "var held = new Array(1000).fill(42)")');
         "#,
             "nested workers",
         );
         assert!(setup.error.is_none(), "{setup:?}");
+        // Run the outer startup task, then its nested worker.
+        assert!(pump_workers(ctx).0);
+        assert!(pump_workers(ctx).0);
         let states = with_workers(ctx, |r, ctx| {
             r.borrow()
                 .realms
@@ -532,9 +807,13 @@ mod retirement_tests {
                 .collect::<Vec<_>>()
         });
         assert_eq!(states.len(), 2);
-        assert!(eval_source(ctx, "__frameUnload(f.__node)", "discard owner")
-            .error
-            .is_none());
+        assert!(eval_source(
+            ctx,
+            "hostTestBridge.__frameUnload(f.__node)",
+            "discard owner"
+        )
+        .error
+        .is_none());
         ctx.collect_garbage_for_host();
         assert!(with_workers(ctx, |r, _ctx| r.borrow().realms.is_empty()));
         assert!(

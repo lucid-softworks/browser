@@ -13,11 +13,43 @@ const PAGE_PIXELS: u64 = 12 * 1024 * 1024;
 type Picture = (f64, Arc<DecodedImage>);
 
 #[derive(Default)]
-pub(super) struct Videos(HashMap<NodeId, Player>);
+struct Players(HashMap<NodeId, Player>);
+
+mod delivery;
+mod layer;
+pub(crate) use layer::Capture;
+pub use layer::VideoLayer;
+
+#[derive(Default)]
+pub(super) struct Videos {
+    local: Players,
+    worker: Option<delivery::Worker>,
+    presented: PageImages,
+    pub(super) layer: Option<VideoLayer>,
+}
+
+#[derive(Clone)]
+struct Source {
+    id: NodeId,
+    playing: bool,
+    url: Arc<str>,
+    stream: Option<Arc<std::sync::Mutex<dom::stream::Stream>>>,
+}
+impl Source {
+    fn same_media(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.url == other.url
+            && match (&self.stream, &other.stream) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
 
 struct Player {
     live: Option<Box<Live>>,
-    url: String,
+    url: Arc<str>,
     frames: Vec<Picture>,
     index: usize,
     elapsed: f64,
@@ -25,6 +57,12 @@ struct Player {
 }
 
 impl crate::Engine {
+    /// Keep fetch, codec and audio work off interactive hosts' page threads.
+    /// Headless navigation retains the synchronous, host-driven media clock.
+    pub fn enable_background_media(&mut self) {
+        self.background_media = true;
+    }
+
     /// Install a lazy device factory before starting playback.
     pub fn set_audio_output(&mut self, open: audio::OpenAudio) {
         self.open_audio = Some(open);
@@ -32,22 +70,38 @@ impl crate::Engine {
 
     /// Keep feeding the device when a playing tab is in the background.
     pub fn needs_audio_ticks(&self) -> bool {
-        self.videos.0.values().any(|player| {
-            player.last.is_some() && player.live.as_ref().is_some_and(|live| live.audio.active())
-        }) || self.child_needs_audio_ticks()
+        self.videos
+            .worker
+            .as_ref()
+            .is_some_and(|w| w.audio_active())
+            || self.videos.local.0.values().any(|player| {
+                player.last.is_some()
+                    && player.live.as_ref().is_some_and(|live| live.audio.active())
+            })
+            || self.child_needs_audio_ticks()
     }
 }
 
 impl Videos {
-    pub fn sync(&mut self, doc: &Document, base: &str, open: Option<audio::OpenAudio>) {
-        if doc.media_playing.is_empty() {
-            self.0.clear();
-            return;
-        }
-        let mut next = HashMap::new();
-        let mut remaining = PAGE_PIXELS;
+    pub fn resized(&self) -> bool {
+        self.worker.as_ref().is_some_and(|w| w.resized)
+    }
+    pub fn sync(
+        &mut self,
+        doc: &Document,
+        base: &str,
+        open: Option<audio::OpenAudio>,
+        background: bool,
+    ) {
+        let mut sources = Vec::new();
         for (&id, &playing) in doc.media_playing.iter() {
-            if next.len() >= 4 {
+            if !playing
+                && !self.local.0.contains_key(&id)
+                && !self.worker.as_ref().is_some_and(|w| w.contains(id))
+            {
+                continue;
+            }
+            if sources.len() >= 4 {
                 break;
             }
             let NodeData::Element(el) = &doc.get(id).data else {
@@ -60,22 +114,79 @@ impl Videos {
             if root != doc.root() {
                 continue;
             }
-            let Some(src) = el
-                .attrs
-                .get("src")
-                .map(|s| s.trim())
+            let stream = doc.media_streams.get(&id);
+            let audio_src = if el.tag == "audio" {
+                stream.and_then(|s| s.lock().ok()?.progressive_audio.clone())
+            } else {
+                None
+            };
+            let Some(src) = audio_src
+                .as_deref()
+                .or_else(|| el.attrs.get("src").map(String::as_str))
+                .map(str::trim)
                 .filter(|s| s.len() <= MAX_BYTES * 2)
             else {
                 continue;
             };
-            let stream = doc.media_streams.get(&id);
-            let url = if stream.is_some() || src.starts_with("data:") {
+            let url = if (stream.is_some() && audio_src.is_none()) || src.starts_with("data:") {
                 src.to_owned()
             } else if let Some(url) = resolve_url(base, src) {
                 url
             } else {
                 continue;
             };
+            sources.push(Source {
+                id,
+                playing,
+                url: url.into(),
+                stream: stream.cloned(),
+            });
+        }
+        if !background {
+            self.local.sync(sources, open);
+            return;
+        }
+        if sources.is_empty() {
+            self.worker = None;
+            self.presented.clear();
+            return;
+        }
+        if self.worker.is_none() {
+            self.local.0.clear();
+            self.worker = delivery::Worker::new(open);
+        }
+        if let Some(worker) = &mut self.worker {
+            worker.sync(sources, &mut self.presented);
+        }
+    }
+
+    pub fn advance(&mut self, now: Instant) -> bool {
+        if let Some(worker) = &mut self.worker {
+            worker.poll(&mut self.presented)
+        } else {
+            self.local.advance(now)
+        }
+    }
+
+    pub fn frames(&self) -> impl Iterator<Item = (NodeId, &Arc<DecodedImage>)> {
+        self.local
+            .frames()
+            .chain(self.presented.iter().map(|(&id, frame)| (id, frame)))
+    }
+}
+
+impl Players {
+    fn sync(&mut self, sources: Vec<Source>, open: Option<audio::OpenAudio>) {
+        let mut next = HashMap::new();
+        let mut remaining = PAGE_PIXELS;
+        for Source {
+            id,
+            playing,
+            url,
+            stream,
+        } in sources
+        {
+            let stream = stream.as_ref();
             let mut player = if let Some(old) = self.0.remove(&id).filter(|p| {
                 p.url == url
                     && match (&p.live, stream) {
@@ -87,7 +198,13 @@ impl Videos {
                 old
             } else if playing {
                 // Remember failures until src changes, including across unrelated reflows.
-                let live = stream.map(|s| Box::new(Live::new(s.clone(), open)));
+                let live = stream.map(|s| {
+                    let mut live = Box::new(Live::new(s.clone(), open));
+                    if s.lock().unwrap().progressive_audio.is_some() {
+                        live.feed = Some(audio::Feed::new(url.clone()));
+                    }
+                    live
+                });
                 let frames = if live.is_some() {
                     Vec::new()
                 } else {
@@ -157,7 +274,9 @@ impl Videos {
             .iter()
             .filter_map(|(&id, p)| Some((id, &p.frames.get(p.index)?.1)))
     }
+}
 
+impl Videos {
     pub fn overlay<'a>(&self, images: &'a PageImages) -> Cow<'a, PageImages> {
         let mut result = Cow::Borrowed(images);
         for (id, frame) in self.frames() {
@@ -167,7 +286,7 @@ impl Videos {
     }
 }
 
-fn load(url: &str, budget: u64) -> Option<Vec<Picture>> {
+fn media_bytes(url: &str) -> Option<Vec<u8>> {
     let bytes = if url.starts_with("data:") {
         data_payload(url)?.1
     } else {
@@ -176,6 +295,11 @@ fn load(url: &str, budget: u64) -> Option<Vec<Picture>> {
     if bytes.len() > MAX_BYTES {
         return None;
     }
+    Some(bytes)
+}
+
+fn load(url: &str, budget: u64) -> Option<Vec<Picture>> {
+    let bytes = media_bytes(url)?;
     std::panic::catch_unwind(|| decode(&bytes, budget)).ok()?
 }
 
@@ -284,28 +408,68 @@ fn rgb(frame: Frame, full: bool, hd: bool) -> Option<DecodedImage> {
     } else {
         (1.402, 0.3441, 0.7141, 1.772)
     };
-    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-    for y in 0..h {
-        for x in 0..w {
-            let i = (y / 2 * frame.chroma_width() + x / 2) as usize;
-            let luma = f32::from(*frame.y.get((y * w + x) as usize)?);
-            let luma = if full {
-                luma
-            } else {
-                (luma - 16.) * 255. / 219.
-            };
-            let scale = if full { 1. } else { 255. / 224. };
-            let u = (f32::from(*frame.u.get(i)?) - 128.) * scale;
-            let v = (f32::from(*frame.v.get(i)?) - 128.) * scale;
-            rgba.extend_from_slice(&[
-                (luma + rv * v).round() as u8,
-                (luma - gu * u - gv * v).round() as u8,
-                (luma + bu * u).round() as u8,
+    // configure() admits only eight-bit 4:2:0. Both pixels in a pair
+    // share chroma. Keep 14 fractional bits and round once at the end.
+    let width = w as usize;
+    let height = h as usize;
+    let stride = frame.chroma_width() as usize;
+    let size = width.checked_mul(height)?;
+    if width == 0
+        || height == 0
+        || frame.y.len() < size
+        || stride < width.div_ceil(2)
+        || frame.u.len().min(frame.v.len()) < stride * height.div_ceil(2)
+    {
+        return None;
+    }
+    const ONE: i32 = 1 << 14;
+    let scale = if full { 1.0 } else { 255.0 / 224.0 };
+    let coeff = |v: f64| (v * scale * f64::from(ONE)).round() as i32;
+    let (rv, gu, gv, bu) = (coeff(rv), coeff(gu), coeff(gv), coeff(bu));
+    let gain = if full { ONE } else { (255 * ONE + 109) / 219 };
+    let bias = ONE / 2 - if full { 0 } else { 16 * gain };
+    let channel = |v: i32| (v >> 14).clamp(0, 255) as u8;
+    let mut rgba = vec![0; size.checked_mul(4)?];
+    for (y, (input, output)) in frame
+        .y
+        .chunks_exact(width)
+        .zip(rgba.chunks_exact_mut(width * 4))
+        .enumerate()
+    {
+        let start = y / 2 * stride;
+        let chroma = |i: usize| {
+            let u = i32::from(frame.u[start + i]) - 128;
+            let v = i32::from(frame.v[start + i]) - 128;
+            (rv * v + bias, bias - gu * u - gv * v, bu * u + bias)
+        };
+        let pixel = |luma: u8, (red, green, blue): (i32, i32, i32)| {
+            let value = i32::from(luma) * gain;
+            [
+                channel(value + red),
+                channel(value + green),
+                channel(value + blue),
                 255,
-            ]);
+            ]
+        };
+        // Fixed-size pairs keep the odd-width tail out of the hot loop.
+        let (pairs, tail) = input.as_chunks::<2>();
+        let (out, last) = output.as_chunks_mut::<8>();
+        for (i, (&[a, b], dst)) in pairs.iter().zip(out).enumerate() {
+            let color = chroma(i);
+            dst[..4].copy_from_slice(&pixel(a, color));
+            dst[4..].copy_from_slice(&pixel(b, color));
+        }
+        if let Some(&luma) = tail.first() {
+            last.copy_from_slice(&pixel(luma, chroma(pairs.len())));
         }
     }
-    Some(DecodedImage { rgba, w, h })
+    Some(DecodedImage {
+        vector_ratio: None,
+        animation: None,
+        rgba,
+        w,
+        h,
+    })
 }
 
 /// A decoded frame shared with the native window without copying page pixels.
@@ -352,7 +516,7 @@ impl super::Engine {
             .frames()
             .find(|(node, _)| *node == id)
             .map(|(_, image)| image.clone());
-        if image.is_none() {
+        if image.is_none() && !self.videos.worker.as_ref().is_some_and(|w| w.pending(id)) {
             self.update_picture_in_picture(sequence, None);
         }
         image.map(|image| PictureInPictureFrame { sequence, image })
@@ -375,6 +539,73 @@ impl super::Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_conversion_matches_full_and_limited_range_color_matrices() {
+        for full in [true, false] {
+            for hd in [true, false] {
+                let (rv, gu, gv, bu) = if hd {
+                    (1.5748, 0.1873, 0.4681, 1.8556)
+                } else {
+                    (1.402, 0.3441, 0.7141, 1.772)
+                };
+                for (u, v) in [(0, 255), (128, 128), (60, 29), (141, 187), (255, 0)] {
+                    let frame = Frame {
+                        width: 256,
+                        height: 2,
+                        y: (0..=255).cycle().take(512).collect(),
+                        u: vec![u; 128],
+                        v: vec![v; 128],
+                        pic_order_cnt: 0,
+                        chroma_format: rust_h264::decoder::ChromaFormat::Yuv420,
+                        bit_depth: 8,
+                    };
+                    let image = rgb(frame, full, hd).unwrap();
+                    let scale = if full { 1. } else { 255. / 224. };
+                    let u = (f64::from(u) - 128.) * scale;
+                    let v = (f64::from(v) - 128.) * scale;
+                    for (i, pixel) in image.rgba.as_chunks::<4>().0.iter().enumerate() {
+                        let y = (i % 256) as f64;
+                        let y = if full { y } else { (y - 16.) * 255. / 219. };
+                        for (actual, expected) in
+                            pixel
+                                .iter()
+                                .zip([y + rv * v, y - gu * u - gv * v, y + bu * u])
+                        {
+                            assert!(actual.abs_diff(expected.round() as u8) <= 1);
+                        }
+                        assert_eq!(pixel[3], 255);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clock_crosses_timestamp_rounding_boundaries() {
+        use dom::stream::{Sample, Stream};
+        use std::sync::Mutex;
+        let mut stream = Stream {
+            position: 1.23,
+            ..Default::default()
+        };
+        // Exercise the audio-only media clock with the output device disabled.
+        stream.audio_samples = [(0.067, 1.234), (1.235, 1.501), (1.502, 1.668), (1.670, 2.)]
+            .into_iter()
+            .map(|(pts, end)| Sample {
+                pts,
+                duration: end - pts,
+                sync: true,
+                config: Default::default(),
+                data: Default::default(),
+            })
+            .collect();
+        stream.rebuild_ranges();
+        let shared = Arc::new(Mutex::new(stream));
+        let mut live = Live::new(shared.clone(), None);
+        live.advance(0.6, &mut vec![]);
+        assert_eq!(shared.lock().unwrap().position, 1.668);
+    }
 
     #[test]
     fn clip_budget_includes_all_frames() {

@@ -7,8 +7,35 @@ fn size(ctx: &mut Ctx, img: &Value) -> Js {
     let id = ctx.member_get(img, "__node")?;
     call(ctx, "__naturalSize", &[id])
 }
+fn current_src(ctx: &mut Ctx, img: Value, _: &[Value]) -> Js {
+    let raw = ctx.member_get(&img, "__node")?;
+    let id = wrappers::node_id(ctx, &raw)
+        .ok_or_else(|| ctx.make_error("TypeError", "Expected an image"))?;
+    let _host = enter_host(ctx);
+    let state = host_state(ctx);
+    // currentSrc can run before a style query has installed this window's
+    // viewport and color preference on the script thread.
+    crate::host_context::sync_style_context(&state);
+    let page = host_get(ctx, "__pageURL").to_rust_string_lossy(ctx);
+    let doc = state.doc.borrow();
+    let dom::NodeData::Element(el) = &doc.get(id).data else {
+        return Err(ctx.make_error("TypeError", "Expected an image"));
+    };
+    if el.tag != "img" {
+        return Err(ctx.make_error("TypeError", "Expected an image"));
+    }
+    let Some(source) = style::selected_image_source(&doc, id) else {
+        return Ok(Value::str(""));
+    };
+    let base = primitives::document_base_url(&doc, &page);
+    Ok(primitives::js_str(
+        ctx,
+        &wurl::resolve(source, &base).unwrap_or_default(),
+    ))
+}
+
 fn complete(ctx: &mut Ctx, img: Value, _: &[Value]) -> Js {
-    let src = invoke(ctx, &img, "getAttribute", &[Value::str("src")])?;
+    let src = current_src(ctx, img.clone(), &[])?;
     if !src.boolean_value(ctx) {
         return Ok(Bool(true));
     }
@@ -89,7 +116,7 @@ fn finish(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
             invoke(ctx, &job, "reject", &[err])?;
         }
     }
-    if invoke(ctx, &img, "hasAttribute", &[Value::str("src")])?.boolean_value(ctx) {
+    if current_src(ctx, img.clone(), &[])?.boolean_value(ctx) {
         let ev = event(ctx, "Event", if ok { "load" } else { "error" }, &[])?;
         invoke(ctx, &img, "dispatchEvent", &[ev])?;
     }
@@ -101,10 +128,12 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let ctor = ctx.new_native_fn("Image", 2, Rc::new(image));
     let html = global(ctx, "HTMLImageElement")?;
     let proto = ctx.member_get(&html, "prototype")?;
+    let getter = ctx.new_native_fn("get currentSrc", 0, Rc::new(current_src));
+    ctx.define_accessor_value(&proto, "currentSrc", Some(getter), None, true);
     ctx.set_constructor_prototype(&ctor, &proto);
     hidden(ctx, &g, "Image", ctor)?;
     let f = ctx.new_native_fn("__finishImage", 1, Rc::new(finish));
-    hidden(ctx, &g, "__finishImage", f)?;
+    set_host_value(ctx, "__finishImage", f)?;
     let ctor = ctx.new_native_fn("Audio", 0, Rc::new(audio));
     let proto = prototype(ctx, "HTMLAudioElement")?;
     ctx.set_constructor_prototype(&ctor, &proto);

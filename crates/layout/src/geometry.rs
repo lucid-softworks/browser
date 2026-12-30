@@ -1,6 +1,29 @@
 use crate::{LayoutBox, Rect};
 use std::collections::HashMap;
 
+/// Gather used margins and measured grid tracks for CSSOM in one traversal.
+pub fn collect_used_geometry(
+    b: &LayoutBox,
+    out: &mut HashMap<usize, [f32; 4]>,
+    tracks: &mut HashMap<usize, [Vec<f32>; 2]>,
+    inv: f32,
+) {
+    if let (Some(node), Some(grid)) = (b.node, &b.grid_geometry) {
+        tracks.insert(
+            node.0,
+            grid.tracks
+                .each_ref()
+                .map(|axis| axis.iter().map(|size| size * inv).collect()),
+        );
+    }
+    if let (Some(node), Some(margins)) = (b.node, b.used_margins) {
+        out.entry(node.0).or_insert(margins);
+    }
+    for c in &b.children {
+        collect_used_geometry(c, out, tracks, inv);
+    }
+}
+
 /// Move only the caret, leaving the original text runs intact for shaping and hit testing.
 /// Layout emits the focused control's caret after its value, which is also the fallback
 /// when no selection is available or the offset is past the last rendered character.
@@ -81,19 +104,56 @@ struct OverflowClips {
     absolute: bool,
 }
 
-/// Positioned overlays with a positive stack level participate in their nearest
+/// Positioned overlays can participate in the paint order of their nearest
 /// stacking context. Coordinates are absolute after layout. Move the whole
 /// subtree so hit testing and painting use the same order.
 pub(crate) fn order_for_paint(
     root: &mut LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    doc: &dom::Document,
 ) {
+    // Modal dialogs and showing popovers form independent stacking contexts above all author
+    // z-indices. Extract them before sorting so ancestor clips and transforms
+    // do not apply, then append in opening order for both paint and input.
+    let mut layer = Vec::new();
+    if !doc.open_popovers.is_empty() || !doc.modal_dialogs.is_empty() {
+        collect_top_layer(root, doc, &mut layer);
+        layer.sort_by_key(|(index, _)| *index);
+    }
+    order_context(root, styles);
+    for (_, mut panel) in layer {
+        order_context(&mut panel, styles);
+        root.children.push(panel);
+    }
+}
+
+fn collect_top_layer(
+    parent: &mut LayoutBox,
+    doc: &dom::Document,
+    layer: &mut Vec<(usize, LayoutBox)>,
+) {
+    for i in (0..parent.children.len()).rev() {
+        let child = &mut parent.children[i];
+        collect_top_layer(child, doc, layer);
+        if let Some(index) = child.node.and_then(|id| {
+            doc.open_popovers.get_index_of(&id).or_else(|| {
+                doc.modal_dialogs
+                    .get_index_of(&id)
+                    .map(|i| i + doc.open_popovers.len())
+            })
+        }) {
+            layer.push((index, parent.children.remove(i)));
+        }
+    }
+}
+
+fn order_context(root: &mut LayoutBox, styles: &HashMap<dom::NodeId, style::ComputedStyle>) {
     order_subtree(
         root,
         styles,
         true,
         OverflowClips::default(),
-        &mut Vec::new(),
+        (&mut Vec::new(), &mut Vec::new()),
         None,
         (0., 0.),
     );
@@ -104,7 +164,7 @@ fn order_subtree(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     is_context: bool,
     clips: OverflowClips,
-    overlays: &mut Vec<LayoutBox>,
+    (overlays, clipped): (&mut Vec<LayoutBox>, &mut Vec<LayoutBox>),
     mut escape: Option<&mut Vec<LayoutBox>>,
     (mut dx, mut dy): (f32, f32),
 ) {
@@ -163,6 +223,8 @@ fn order_subtree(
                 || ((s.position != Position::Static || item_parent) && s.z_index.is_some())
                 || s.opacity < 1.0
                 || s.transform.is_some()
+                || s.translate.is_some()
+                || child.style.extras.as_ref().is_some_and(|e| e.invert > 0.)
                 || s.mask_image.is_some()
         });
         // A static scrollport between an absolute box and its containing
@@ -180,15 +242,33 @@ fn order_subtree(
             None
         };
         let mut lifted = Vec::new();
+        // Keep a separate destination at the innermost overflow clip.
+        // An absolute overlay whose containing block is inside the clip
+        // can stack above later sections, but must stay under that clip.
+        let mut local = Vec::new();
         order_subtree(
             child,
             styles,
             boundary,
             descendant_clips,
-            if collect_here { &mut lifted } else { overlays },
+            (
+                if collect_here { &mut lifted } else { overlays },
+                if boxx.style.clips_overflow || is_context {
+                    &mut local
+                } else {
+                    clipped
+                },
+            ),
             child_escape,
             (dx, dy),
         );
+        // A positive z-index can lift a sticky box out of its containing
+        // block. Record its limit before the paint tree loses that ancestry.
+        if position == Position::Sticky {
+            let mb = child.dimensions.margin_box();
+            let containing = boxx.dimensions.content;
+            child.sticky_travel = (containing.y + containing.height - mb.y - mb.height).max(0.);
+        }
         // Overflow alone does not trap viewport-fixed overlays. Forward them
         // to the stacking context even when other overlays stay in this clip.
         if collect_here && !is_context {
@@ -200,16 +280,44 @@ fn order_subtree(
                 }
             }
         }
+        lifted.append(&mut local);
+        if !collect_here
+            && position == Position::Absolute
+            && clips.absolute
+            && style.is_some_and(|s| s.z_index.unwrap_or(0) > 0)
+        {
+            clipped.push(boxx.children.remove(index));
+            continue;
+        }
         if !is_context
             && style.is_some_and(|s| {
                 (s.position == Position::Fixed
                     || (s.position == Position::Absolute && !clips.absolute)
-                    || ((s.position == Position::Sticky || child.stacked_item) && !clips.sticky))
+                    || ((matches!(s.position, Position::Sticky | Position::Relative)
+                        || child.stacked_item)
+                        && !clips.sticky))
                     && s.z_index.unwrap_or(0) > 0
             })
         {
             overlays.push(boxx.children.remove(index));
             continue;
+        }
+        // Fixed boxes at stack level zero paint above ordinary flow, even
+        // through floats and static wrappers. Keep their tree order alongside
+        // other positioned children of a positioned ancestor. Overflow alone
+        // cannot clip a viewport-fixed box.
+        if !is_context
+            && position == Position::Fixed
+            && style.is_some_and(|s| s.z_index.unwrap_or(0) == 0)
+        {
+            if clips.sticky || (!positioned_parent && escape.is_none()) {
+                overlays.push(boxx.children.remove(index));
+                continue;
+            }
+            if let Some(target) = escape.as_deref_mut() {
+                target.push(boxx.children.remove(index));
+                continue;
+            }
         }
         if position == Position::Absolute {
             if let Some(target) = escape.as_deref_mut() {
@@ -243,12 +351,68 @@ fn order_subtree(
         // An explicit stack level applies to flex and grid items even
         // when they are statically positioned.
         if cs.position == Position::Static && !child.stacked_item {
-            (1, 0)
+            // A transformed or filtered element paints at stack level zero,
+            // above ordinary flow. Static non-items still ignore z-index.
+            if cs.transform.is_some()
+                || cs.translate.is_some()
+                || child.style.extras.as_ref().is_some_and(|e| e.invert > 0.)
+            {
+                (2, 0)
+            } else if !item_parent
+                && (cs.float != style::Float::None
+                    || (cs.display == Display::Block
+                        && child.dimensions.border_box().height == 0.
+                        && !child.style.clips_overflow
+                        && child.children.iter().any(|descendant| {
+                            crate::float_of(descendant, styles) != style::Float::None
+                        })))
+            {
+                // A float can protrude from an otherwise empty wrapper.
+                // Keep it above following block backgrounds for hit testing.
+                (1, 1)
+            } else {
+                (1, 0)
+            }
         } else {
             let z = cs.z_index.unwrap_or(0);
             (if z < 0 { 0 } else { 2 }, z)
         }
     });
+}
+
+/// The viewport can reach visible horizontal overflow, including out-of-flow
+/// boxes. Nested scrollports and fixed subtrees own their own overflow.
+pub fn document_scroll_width(
+    root: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> f32 {
+    let mut right = root.dimensions.margin_box().width;
+    let mut pending: Vec<_> = root.children.iter().collect();
+    while let Some(b) = pending.pop() {
+        let style = crate::style_of(b, styles);
+        if style.is_some_and(|s| s.position == style::Position::Fixed) {
+            continue;
+        }
+        // A fully clipped positioned label has geometry for DOM queries,
+        // but neither it nor its descendants extend the document scroll area.
+        if b.clip_rect()
+            .is_some_and(|clip| clip.width == 0. || clip.height == 0.)
+        {
+            continue;
+        }
+        let rect = b.dimensions.border_box();
+        right = right.max(rect.x + rect.width);
+        if !b.style.clips_overflow
+            && !style.is_some_and(|s| {
+                s.extra_properties
+                    .get("overflow-x")
+                    .is_some_and(|v| v == "clip")
+            })
+        {
+            pending.extend(&b.children);
+        }
+    }
+    right
 }
 
 /// A definite root height can be shorter than its in-flow content. Include
@@ -267,6 +431,13 @@ pub fn document_scroll_height(
     while let Some(b) = pending.pop() {
         let style = crate::style_of(b, styles);
         if style.is_some_and(|s| s.position == style::Position::Fixed) {
+            continue;
+        }
+        // A fully clipped positioned label has geometry for DOM queries,
+        // but neither it nor its descendants extend the document scroll area.
+        if b.clip_rect()
+            .is_some_and(|clip| clip.width == 0. || clip.height == 0.)
+        {
             continue;
         }
         let rect = b.dimensions.border_box();
@@ -293,14 +464,62 @@ pub fn node_rects(
     doc: &dom::Document,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> HashMap<usize, Rect> {
-    collect_rects(root, doc, styles, None)
+    collect_rects(root, doc, styles, None, false)
 }
 
 /// Document-space bounds and separate line boxes for wrapped inline elements.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ClientRects {
     pub bounds: HashMap<usize, Rect>,
     pub fragments: HashMap<usize, Vec<Rect>>,
+}
+
+/// Stationary rectangles for one layout tree and scale. Discard on any
+/// movement other than translation of the outermost fixed subtrees.
+#[derive(Default)]
+pub struct FixedScrollGeometry {
+    stationary: Option<ClientRects>,
+    shared_nodes: bool,
+}
+
+impl FixedScrollGeometry {
+    pub fn snapshot(
+        &mut self,
+        root: &LayoutBox,
+        doc: &dom::Document,
+        styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+        paths: &[Vec<usize>],
+        to_css: f32,
+    ) -> ClientRects {
+        if paths.is_empty() || self.shared_nodes {
+            return client_rects(root, doc, styles, to_css);
+        }
+        let mut result = self
+            .stationary
+            .get_or_insert_with(|| scaled_rects(root, doc, styles, to_css, true))
+            .clone();
+        for path in paths {
+            let mut node = root;
+            for &i in path {
+                node = &node.children[i];
+            }
+            let moving = client_rects(node, doc, styles, to_css);
+            // Generated boxes and split inline fragments may contribute to
+            // the same node across trees. Preserve full traversal order then.
+            if moving
+                .bounds
+                .keys()
+                .any(|id| result.bounds.contains_key(id))
+            {
+                self.stationary = None;
+                self.shared_nodes = true;
+                return client_rects(root, doc, styles, to_css);
+            }
+            result.bounds.extend(moving.bounds);
+            result.fragments.extend(moving.fragments);
+        }
+        result
+    }
 }
 
 pub fn client_rects(
@@ -309,8 +528,18 @@ pub fn client_rects(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     to_css: f32,
 ) -> ClientRects {
+    scaled_rects(root, doc, styles, to_css, false)
+}
+
+fn scaled_rects(
+    root: &LayoutBox,
+    doc: &dom::Document,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    to_css: f32,
+    skip_fixed: bool,
+) -> ClientRects {
     let mut fragments = HashMap::new();
-    let mut bounds = collect_rects(root, doc, styles, Some(&mut fragments));
+    let mut bounds = collect_rects(root, doc, styles, Some(&mut fragments), skip_fixed);
     if to_css != 1.0 {
         for r in bounds.values_mut().chain(fragments.values_mut().flatten()) {
             r.x *= to_css;
@@ -327,6 +556,7 @@ fn collect_rects(
     doc: &dom::Document,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     mut fragments: Option<&mut HashMap<usize, Vec<Rect>>>,
+    skip_fixed: bool,
 ) -> HashMap<usize, Rect> {
     fn extend(old: &mut Rect, rect: Rect) {
         let right = (old.x + old.width).max(rect.x + rect.width);
@@ -378,11 +608,26 @@ fn collect_rects(
         styles: &HashMap<dom::NodeId, style::ComputedStyle>,
         out: &mut HashMap<usize, Rect>,
         fragments: &mut Option<&mut HashMap<usize, Vec<Rect>>>,
+        skip_fixed: bool,
     ) {
+        if skip_fixed && crate::position_of(boxx, styles) == style::Position::Fixed {
+            return;
+        }
         // Outside markers share their list item's node for hit testing, but
         // their ink is not a fragment of the item's CSS border box.
         if matches!(boxx.content, crate::BoxContent::Marker(_)) {
             return;
+        }
+        // A generated block splits its inline origin into continuations.
+        // Include the intervening in-flow fragment even when visibility:hidden
+        // suppresses its ink (e.g. a spacer above a named fragment target).
+        if let Some(id) = boxx.split_inline_parent {
+            if boxx.generated_pseudo.is_some()
+                && !crate::is_out_of_flow(boxx, styles)
+                && crate::float_of(boxx, styles) == style::Float::None
+            {
+                add(out, fragments, id, boxx.dimensions.border_box());
+            }
         }
         if let Some(node) = boxx.node {
             let rect = boxx.dimensions.border_box();
@@ -402,9 +647,7 @@ fn collect_rects(
                     .is_some_and(|cs| cs.display == style::Display::Inline && !cs.display_block)
                 && matches!(
                     boxx.content,
-                    crate::BoxContent::Block
-                        | crate::BoxContent::Inline
-                        | crate::BoxContent::Anonymous
+                    crate::BoxContent::Block | crate::BoxContent::Anonymous
                 );
             if !inline_wrapper {
                 add(out, &mut None, node, rect);
@@ -416,6 +659,10 @@ fn collect_rects(
                 doc.get(node).parent
             };
             while let Some(id) = parent {
+                if doc.get(id).is_shadow_root {
+                    parent = doc.get(id).parent;
+                    continue;
+                }
                 if out_of_flow(id)
                     || !styles
                         .get(&id)
@@ -429,13 +676,18 @@ fn collect_rects(
                 parent = doc.get(id).parent;
             }
         }
+        // Editor text and caret share the input's node for hit testing.
+        // Scrolled text cannot enlarge the control's border box.
+        if boxx.style.is_single_line_input {
+            return;
+        }
         for child in &boxx.children {
-            walk(child, doc, styles, out, fragments);
+            walk(child, doc, styles, out, fragments, skip_fixed);
         }
     }
 
     let mut out = HashMap::new();
-    walk(root, doc, styles, &mut out, &mut fragments);
+    walk(root, doc, styles, &mut out, &mut fragments, skip_fixed);
     out
 }
 
@@ -461,8 +713,9 @@ impl HitRegions {
         let mut regions = Vec::new();
         let mut pending = vec![(root, None)];
         while let Some((b, clip)) = pending.pop() {
-            if let Some(id) = b.node.filter(|_| b.style.accepts_pointer_events()) {
-                let r = clipped(b.dimensions.border_box(), clip);
+            let clip = b.clip_rect().map(|r| clipped(r, clip)).or(clip);
+            let mut add = |id, rect| {
+                let r = clipped(rect, clip);
                 if r.width > 0. && r.height > 0. {
                     regions.push((
                         id,
@@ -474,6 +727,13 @@ impl HitRegions {
                         },
                     ));
                 }
+            };
+            // Register the inline's region first so the child's own border box wins.
+            if let Some(parent) = b.split_inline_parent {
+                add(parent, b.dimensions.margin_box());
+            }
+            if let Some(id) = b.node.filter(|_| b.style.accepts_pointer_events()) {
+                add(id, b.dimensions.border_box());
             }
             let clip = if b.style.clips_overflow {
                 let r = clipped(b.dimensions.padding_box(), clip);
@@ -556,12 +816,108 @@ pub fn viewport_fixed_paths(
 
 /// Adjust outermost fixed boxes for a change in viewport offset. Paths must come
 /// from the same layout tree, before any structural changes.
-pub fn offset_fixed_boxes(root: &mut LayoutBox, paths: &[Vec<usize>], dy: f32) {
+pub fn offset_fixed_boxes(root: &mut LayoutBox, paths: &[Vec<usize>], dx: f32, dy: f32) {
     for path in paths {
         let mut node = &mut *root;
         for &index in path {
             node = &mut node.children[index];
         }
-        translate_layout_subtree(node, 0., dy);
+        translate_layout_subtree(node, dx, dy);
     }
+}
+
+/// A viewport-relative sticky box. Its natural position and available travel
+/// are measured after auto-height ancestors have their final dimensions.
+pub struct StickyPath {
+    path: Vec<usize>,
+    top: f32,
+    travel: f32,
+    applied: f32,
+}
+
+pub fn viewport_sticky_paths(
+    root: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    viewport_height: f32,
+    scale: f32,
+) -> Vec<StickyPath> {
+    fn visit(
+        parent: &LayoutBox,
+        styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+        height: f32,
+        scale: f32,
+        path: &mut Vec<usize>,
+        out: &mut Vec<StickyPath>,
+    ) {
+        if crate::style_of(parent, styles)
+            .is_some_and(|s| s.overflow_scrollport || s.position == style::Position::Fixed)
+        {
+            return;
+        }
+        for (i, child) in parent.children.iter().enumerate() {
+            path.push(i);
+            if let Some(top) = crate::style_of(child, styles)
+                .filter(|s| s.position == style::Position::Sticky)
+                .and_then(|s| s.top_spec.resolve_px(height).or(s.top))
+            {
+                out.push(StickyPath {
+                    path: path.clone(),
+                    top: top * scale,
+                    travel: child.sticky_travel * scale,
+                    applied: 0.,
+                });
+            }
+            visit(child, styles, height, scale, path, out);
+            path.pop();
+        }
+    }
+    let mut paths = Vec::new();
+    if styles
+        .values()
+        .any(|s| s.position == style::Position::Sticky)
+    {
+        visit(
+            root,
+            styles,
+            viewport_height,
+            scale,
+            &mut Vec::new(),
+            &mut paths,
+        );
+    }
+    paths
+}
+
+/// Shift only the cached subtrees, leaving layout and the document scroll
+/// extent unchanged. Fixed descendants already receive their own correction.
+pub fn offset_sticky_boxes(
+    root: &mut LayoutBox,
+    paths: &mut [StickyPath],
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    scroll: f32,
+) -> bool {
+    fn shift(b: &mut LayoutBox, dy: f32, styles: &HashMap<dom::NodeId, style::ComputedStyle>) {
+        translate_box(b, 0., dy);
+        for child in &mut b.children {
+            if crate::position_of(child, styles) != style::Position::Fixed {
+                shift(child, dy, styles);
+            }
+        }
+    }
+    let mut changed = false;
+    for entry in paths {
+        let mut node = &mut *root;
+        for &i in &entry.path {
+            node = &mut node.children[i];
+        }
+        // A sticky ancestor may already have moved this box during this pass.
+        let natural = node.dimensions.margin_box().y - entry.applied;
+        let offset = (scroll + entry.top - natural).clamp(0., entry.travel);
+        if offset != entry.applied {
+            shift(node, offset - entry.applied, styles);
+            entry.applied = offset;
+            changed = true;
+        }
+    }
+    changed
 }

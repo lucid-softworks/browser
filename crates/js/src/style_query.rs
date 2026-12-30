@@ -2,10 +2,12 @@ use crate::*;
 
 pub(crate) struct CachedCascade {
     version: u64,
+    baseline: Option<(dom::Document, Rc<[css::Stylesheet]>)>,
     styles: HashMap<dom::NodeId, style::ComputedStyle>,
     scope: CascadeScope,
-    additional_branches: Vec<dom::NodeId>,
-    classes: Option<style::ClassDependencies>,
+    additional_scopes: Vec<CascadeScope>,
+    serialized: Option<(dom::NodeId, String, Value)>,
+    classes: Option<Rc<style::ClassDependencies>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -19,49 +21,65 @@ fn ensure_cascade(state: &HostState, target: CascadeScope) {
     sync_style_context(state);
     let version = state.dom_version.get();
     let mut cache = state.computed_cache.borrow_mut();
-    let current = cache.as_ref().filter(|c| c.version == version);
-    if current.is_some_and(|c| {
-        c.scope == CascadeScope::Document
-            || c.scope == target
-            || matches!(target, CascadeScope::Branch(id) if c.additional_branches.contains(&id))
-            || matches!(target, CascadeScope::Element(id) if c.styles.contains_key(&id))
-    }) {
+    if cache
+        .as_ref()
+        .filter(|c| c.version == version)
+        .is_some_and(|c| {
+            c.scope == CascadeScope::Document
+                || c.scope == target
+                || c.additional_scopes.contains(&target)
+                || matches!(target, CascadeScope::Element(id) if c.styles.contains_key(&id))
+        })
+    {
         return;
     }
     let doc = state.doc.borrow();
     let sheets = state.author_sheets(&doc);
-    // An isolated read after a mutation need not style thousands of siblings.
-    // Card scripts often read a few labels between mutations. Keep up to
-    // three small branches at this version before promoting longer scans to
-    // a document cascade. Ancestors appear in each partial map, but only
-    // explicitly cascaded branch roots guarantee complete descendant styles.
-    if let (Some(c), CascadeScope::Branch(id)) = (current, target) {
-        if matches!(c.scope, CascadeScope::Branch(_))
-            && c.additional_branches.len() < 2
-            && c.styles.len() <= doc.len() / 8
-        {
-            if let Some(styles) = style::cascade_branch(&doc, &sheets, id) {
-                let c = cache.as_mut().expect("current branch cache");
-                c.styles.extend(styles);
-                c.additional_branches.push(id);
-                return;
+    if let Some(c) = cache.as_mut() {
+        if let Some((old, previous)) = &mut c.baseline {
+            if Rc::ptr_eq(previous, &sheets) {
+                if let Some(reflow) = style::restyle_edits(&doc, old, &sheets, &mut c.styles) {
+                    if !reflow && state.rects_dom_version.get() == c.version {
+                        state.rects_dom_version.set(version);
+                    }
+                    *old = doc.clone();
+                    c.version = version;
+                    return;
+                }
             }
         }
     }
-    if current.is_none() && doc.len() >= 1024 {
+    let current = cache.as_ref().filter(|c| c.version == version);
+    // A few reads of different labels or controls after a mutation should
+    // not style thousands of unrelated siblings. Cache at most three paths
+    // or small branches before promoting a scan to a document cascade.
+    // Only Branch covers descendants, even when an ancestor is in styles.
+    if (matches!(target, CascadeScope::Element(_)) || doc.len() >= 1024)
+        && current.is_none_or(|c| c.additional_scopes.len() < 2 && c.styles.len() <= doc.len() / 8)
+    {
+        let mut classes = None;
         let partial = match target {
-            CascadeScope::Element(id) => style::cascade_ancestors(&doc, &sheets, id),
+            CascadeScope::Element(id) => {
+                style::cascade_ancestors_with_classes(&doc, &sheets, id, &mut classes)
+            }
             CascadeScope::Branch(id) => style::cascade_branch(&doc, &sheets, id),
             CascadeScope::Document => None,
         };
         if let Some(styles) = partial {
-            *cache = Some(CachedCascade {
-                version,
-                styles,
-                scope: target,
-                classes: None,
-                additional_branches: Vec::new(),
-            });
+            if let Some(c) = cache.as_mut().filter(|c| c.version == version) {
+                c.styles.extend(styles);
+                c.additional_scopes.push(target);
+            } else {
+                *cache = Some(CachedCascade {
+                    version,
+                    styles,
+                    baseline: None,
+                    scope: target,
+                    classes,
+                    additional_scopes: Vec::new(),
+                    serialized: None,
+                });
+            }
             return;
         }
     }
@@ -69,9 +87,11 @@ fn ensure_cascade(state: &HostState, target: CascadeScope) {
     *cache = Some(CachedCascade {
         version,
         styles,
+        baseline: (doc.len() >= 1024).then(|| (doc.clone(), sheets)),
         classes: Some(classes),
         scope: CascadeScope::Document,
-        additional_branches: Vec::new(),
+        additional_scopes: Vec::new(),
+        serialized: None,
     });
 }
 
@@ -244,12 +264,10 @@ pub(crate) fn collect_facade_sheets(
                 out.push('\n');
                 return;
             }
-            if e.tag.eq_ignore_ascii_case("link") {
-                if let Some(href) = e.attrs.get("href") {
-                    if let Some(css) = fetch_link_css(href, fetcher) {
-                        out.push_str(&css);
-                        out.push('\n');
-                    }
+            if let Some((href, _)) = e.stylesheet_link() {
+                if let Some(css) = fetch_link_css(href, fetcher) {
+                    out.push_str(&css);
+                    out.push('\n');
                 }
             }
         }
@@ -649,36 +667,8 @@ fn resolved_grid_tracks(
     available: f32,
     gap: f32,
     item_count: usize,
-    columns: bool,
 ) -> String {
-    let mut expanded = Vec::new();
-    for track in tracks {
-        match *track {
-            style::TrackSize::AutoRepeatFill(size) | style::TrackSize::AutoRepeatFit(size) => {
-                let repetitions = (available + gap).max(0.0) / (size + gap).max(f32::EPSILON);
-                // In an indefinite inline axis, auto-fit uses the largest whole number that fits;
-                // the block axis and auto-fill cover the minimum size with a final repetition.
-                let count = if columns && matches!(track, style::TrackSize::AutoRepeatFit(_)) {
-                    repetitions.floor()
-                } else {
-                    repetitions.ceil()
-                } as usize;
-                let count = count.max(1);
-                for index in 0..count {
-                    let used = if matches!(track, style::TrackSize::AutoRepeatFit(_))
-                        && index >= item_count
-                    {
-                        0.0
-                    } else {
-                        size
-                    };
-                    expanded.push(style::TrackSize::Px(used));
-                }
-            }
-            other => expanded.push(other),
-        }
-    }
-    layout::resolve_unmeasured_grid_tracks(expanded, available, gap)
+    layout::resolve_unmeasured_grid_tracks(tracks, available, gap, item_count)
         .into_iter()
         .map(style::serialize_px)
         .collect::<Vec<_>>()
@@ -695,6 +685,29 @@ pub(crate) fn prim_computed_style_prop(scope: &mut Ctx, args: NativeArgs, rv: &m
     // A 4th truthy arg requests the *computed* value (computedStyleMap) rather than the resolved
     // value (getComputedStyle) — they differ for colors the forced-colors override replaced.
     let raw = matches!(args.get(3), Value::Bool(true));
+    rv.set(resolved_property(scope, node, name, pseudo, raw));
+}
+
+/// A serialized value needs no thread-local CSS setup. Only properties
+/// independent of geometry are stored by resolved_property below.
+pub(crate) fn cached_property(state: &HostState, id: dom::NodeId, name: &str) -> Option<Value> {
+    let cache = state.computed_cache.borrow();
+    let current = cache.as_ref()?;
+    let (node, key, value) = current.serialized.as_ref()?;
+    (*node == id
+        && key == name
+        && current.version == state.dom_version.get()
+        && style_context_current(state))
+    .then(|| value.clone())
+}
+
+pub(crate) fn resolved_property(
+    scope: &mut Ctx,
+    node: Option<dom::NodeId>,
+    name: String,
+    pseudo: style::GcsPseudo,
+    raw: bool,
+) -> Value {
     let get = |cs: &style::ComputedStyle| {
         if raw {
             cs.get_property_computed(&name)
@@ -790,7 +803,7 @@ pub(crate) fn prim_computed_style_prop(scope: &mut Ctx, args: NativeArgs, rv: &m
                     }
                     .max(0.0);
                     let gap = if columns { cs.column_gap } else { cs.row_gap };
-                    resolved_grid_tracks(tracks, available, gap, item_count, columns)
+                    resolved_grid_tracks(tracks, available, gap, item_count)
                 })
             } else if matches!(name.as_str(), "min-width" | "min-height") {
                 with_cascade_map(&state, |doc, map| {
@@ -827,59 +840,75 @@ pub(crate) fn prim_computed_style_prop(scope: &mut Ctx, args: NativeArgs, rv: &m
                     }
                 })
             } else if let Some(is_width) = size_is_width {
-                crate::forced_layout::ensure_layout_fresh(&state);
-                with_computed_style(&state, n, |cs| {
-                    let cs = match cs {
-                        Some(c) => c,
-                        None => return String::new(),
+                // Most feature-detection probes read explicit sizes. These and
+                // fixed margins can use an ancestor cascade without laying out
+                // the whole document. Release the style borrow before reflow.
+                let (computed, edges) = with_computed_style(&state, n, |cs| {
+                    let Some(cs) = cs else {
+                        return (String::new(), None);
                     };
                     let computed = cs.get_property(&name);
-                    // A specified length is already the used value (and stays fresh between layouts);
-                    // only resolve `auto`/percentage via the laid-out box. width/height don't apply to
-                    // non-replaced inline boxes or display:none, where the computed value is reported.
-                    if computed != "auto"
+                    if (computed != "auto" && !computed.ends_with('%'))
                         || cs.display_none
-                        || matches!(cs.display, style::Display::Inline)
+                        || cs.display == style::Display::Inline
                     {
-                        return computed;
+                        return (computed, None);
                     }
-                    match state.layout_rects.borrow().get(&n.0) {
-                        Some(&(_, _, w, h)) => {
-                            let (b0, b1, p0, p1) = if is_width {
-                                (
-                                    cs.border.left,
-                                    cs.border.right,
-                                    cs.padding.left,
-                                    cs.padding.right,
-                                )
-                            } else {
-                                (
-                                    cs.border.top,
-                                    cs.border.bottom,
-                                    cs.padding.top,
-                                    cs.padding.bottom,
-                                )
-                            };
+                    let edges = if is_width {
+                        (
+                            cs.border.left,
+                            cs.border.right,
+                            cs.padding.left,
+                            cs.padding.right,
+                        )
+                    } else {
+                        (
+                            cs.border.top,
+                            cs.border.bottom,
+                            cs.padding.top,
+                            cs.padding.bottom,
+                        )
+                    };
+                    (computed, Some(edges))
+                });
+                if let Some((b0, b1, p0, p1)) = edges {
+                    crate::forced_layout::ensure_layout_fresh(&state);
+                    state
+                        .layout_rects
+                        .borrow()
+                        .get(&n.0)
+                        .map(|&(_, _, w, h)| {
                             let border_box = if is_width { w } else { h };
-                            style::serialize_px((border_box - b0 - b1 - p0 - p1).max(0.0))
-                        }
-                        None => computed,
-                    }
-                })
+                            style::serialize_px((border_box - b0 - b1 - p0 - p1).max(0.))
+                        })
+                        .unwrap_or(computed)
+                } else {
+                    computed
+                }
             } else if let Some(idx) = margin_idx {
-                // Only an `auto` margin needs the engine's resolved used value; a specified margin's
-                // computed value is always current (and not stale between layouts). Falls back to the
-                // computed value if the engine hasn't pushed a used margin yet.
-                with_computed_style(&state, n, |cs| match cs {
-                    Some(cs) if cs.margin_auto[idx] => state
+                let (computed, needs_layout) = with_computed_style(&state, n, |cs| {
+                    let Some(cs) = cs else {
+                        return (String::new(), false);
+                    };
+                    (
+                        cs.get_property(&name),
+                        cs.margin_auto[idx]
+                            || cs.margin_pct[idx].is_some()
+                            || cs.margin_ch[idx] != 0.
+                            || cs.margin_math.is_some(),
+                    )
+                });
+                if needs_layout {
+                    crate::forced_layout::ensure_layout_fresh(&state);
+                    state
                         .used_margins
                         .borrow()
                         .get(&n.0)
                         .map(|&(t, r, b, l)| style::serialize_px([t, r, b, l][idx]))
-                        .unwrap_or_else(|| cs.get_property(&name)),
-                    Some(cs) => cs.get_property(&name),
-                    None => String::new(),
-                })
+                        .unwrap_or(computed)
+                } else {
+                    computed
+                }
             } else {
                 match inset_side {
                     Some(side) => {
@@ -902,13 +931,35 @@ pub(crate) fn prim_computed_style_prop(scope: &mut Ctx, args: NativeArgs, rv: &m
                             resolved_inset_value(doc, map, n, side, used).unwrap_or_default()
                         })
                     }
+                    // Only the pure computed-value path may reuse serialization.
+                    // Used sizes, insets, grid tracks and pseudo styles above
+                    // can depend on geometry or a separate style context.
+                    None if !raw && name.len() <= 128 && !name.starts_with("--") => {
+                        ensure_cascade(&state, CascadeScope::Element(n));
+                        if let Some(cache) = state.computed_cache.borrow_mut().as_mut() {
+                            if let Some((node, key, text)) = &cache.serialized {
+                                if *node == n && *key == name {
+                                    return text.clone();
+                                }
+                            }
+                            if let Some(cs) = cache.styles.get(&n) {
+                                let value = js_str(scope, &get(cs));
+                                if let Value::Str(text) = &value {
+                                    if text.len() <= 1024 {
+                                        cache.serialized = Some((n, name, value.clone()));
+                                    }
+                                }
+                                return value;
+                            }
+                        }
+                        with_computed_style(&state, n, |cs| cs.map(get).unwrap_or_default())
+                    }
                     None => with_computed_style(&state, n, |cs| cs.map(get).unwrap_or_default()),
                 }
             }
         }
     };
-    let s = js_str(scope, &value);
-    rv.set(s);
+    js_str(scope, &value)
 }
 
 /// The computed-style property names for one element: the standard tracked longhands plus this
@@ -946,7 +997,7 @@ pub(crate) fn prim_computed_style_names(scope: &mut Ctx, args: NativeArgs, rv: &
 }
 
 fn update_image_request(state: &HostState, n: dom::NodeId, name: &str) {
-    if name != "src" {
+    if !matches!(name, "src" | "srcset" | "sizes") {
         return;
     }
     state.image_natural.borrow_mut().remove(&n.0);
@@ -975,6 +1026,53 @@ pub(crate) fn prim_set_attr(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeR
     }
 }
 
+/// Keep one small path cascade across consecutive class writes. Outside
+/// the cached path, classes can affect its styles only via selector tests.
+/// On the path require exact equality if attr(class) can read raw text.
+/// Geometry and the DOM generation are never restored.
+pub(crate) struct ClassSnapshot {
+    node: dom::NodeId,
+    class: String,
+    cascade: CachedCascade,
+}
+
+fn save_class_path(state: &HostState, node: dom::NodeId, value: &str) {
+    let version = state.dom_version.get();
+    let mut cache = state.computed_cache.borrow_mut();
+    let mut previous = state.previous_class_style.borrow_mut();
+    let restored = previous.take().filter(|old| {
+        old.node == node
+            && old.cascade.version.wrapping_add(1) == version
+            && (old.class == value
+                || ((!old.cascade.styles.contains_key(&node)
+                    || (!state.linked_css.borrow().references_attribute("class")
+                        && matches!(&state.doc.borrow().get(node).data,
+                                dom::NodeData::Element(e) if !e.attrs.contains_key("style"))))
+                    && old
+                        .cascade
+                        .classes
+                        .as_ref()
+                        .is_some_and(|deps| !deps.affected(Some(&old.class), value))))
+    });
+    if cache.as_ref().is_some_and(|c| {
+        c.version == version && matches!(c.scope, CascadeScope::Element(_)) && c.styles.len() <= 32
+    }) {
+        if let dom::NodeData::Element(e) = &state.doc.borrow().get(node).data {
+            if let Some(class) = e.attrs.get("class") {
+                *previous = Some(ClassSnapshot {
+                    node,
+                    class: class.clone(),
+                    cascade: cache.take().unwrap(),
+                });
+            }
+        }
+    }
+    if let Some(mut old) = restored {
+        old.cascade.version = version.wrapping_add(1);
+        *cache = Some(old.cascade);
+    }
+}
+
 // Keep the DOM mutation visible to live collections and observers while
 // carrying forward only geometry and styles known to be current.
 fn preserve_class_layout(state: &HostState, n: dom::NodeId, value: &str) {
@@ -986,6 +1084,9 @@ fn preserve_class_layout(state: &HostState, n: dom::NodeId, value: &str) {
     let Some(current) = cache.as_mut().filter(|c| c.version == version) else {
         return;
     };
+    if current.scope != CascadeScope::Document {
+        return;
+    }
     let Some(classes) = &current.classes else {
         return;
     };
@@ -1005,9 +1106,64 @@ fn preserve_class_layout(state: &HostState, n: dom::NodeId, value: &str) {
     }
 }
 
+// Metadata updates are still observable DOM mutations. If CSS cannot see
+// this attribute, keep the same branch styles and any already-valid layout.
+fn preserve_data_layout(state: &HostState, n: dom::NodeId, name: &str) {
+    if !name.starts_with("data-")
+        || matches!(name, "data-base-url" | "data-frame-host")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return;
+    }
+    let version = state.dom_version.get();
+    let mut cache = state.computed_cache.borrow_mut();
+    let Some(current) = cache.as_mut().filter(|c| c.version == version) else {
+        return;
+    };
+    let doc = state.doc.borrow();
+    let dom::NodeData::Element(e) = &doc.get(n).data else {
+        return;
+    };
+    if e.attrs
+        .get("style")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("attr("))
+        || state.linked_css.borrow().references_attribute(name)
+    {
+        return;
+    }
+    current.version = version.wrapping_add(1);
+    if state.rects_dom_version.get() == version {
+        state.rects_dom_version.set(current.version);
+    }
+}
+
 pub(crate) fn set_dom_attribute(state: &HostState, n: dom::NodeId, name: String, value: String) {
+    // Repeated UI state writes still enqueue an attribute mutation, but
+    // need no copy-on-write DOM page or new style generation. Keep resource
+    // requests and form state on their normal attribute-change paths.
+    if (matches!(name.as_str(), "class" | "style" | "hidden")
+        || name.starts_with("aria-")
+        || name.starts_with("data-"))
+        && matches!(&state.doc.borrow().get(n).data, dom::NodeData::Element(e)
+            if e.attrs.get(&name) == Some(&value))
+    {
+        state.record_mutation(MutationRec {
+            kind: "attributes",
+            target: n,
+            attr_name: Some(name),
+            old_value: Some(value),
+            added: Vec::new(),
+            removed: Vec::new(),
+        });
+        return;
+    }
     if name == "class" {
         preserve_class_layout(state, n, &value);
+        save_class_path(state, n, &value);
+    } else {
+        preserve_data_layout(state, n, &name);
     }
     state.bump_dom_version();
     update_image_request(state, n, &name);
@@ -1020,6 +1176,7 @@ pub(crate) fn set_dom_attribute(state: &HostState, n: dom::NodeId, name: String,
     } else {
         None
     };
+    let mut group = None;
     if let dom::NodeData::Element(e) = &mut state.doc.borrow_mut().get_mut(n).data {
         if attr_names_document(e, &name) {
             state.bump_document_names();
@@ -1027,7 +1184,29 @@ pub(crate) fn set_dom_attribute(state: &HostState, n: dom::NodeId, name: String,
         if name == "type" && !value.eq_ignore_ascii_case("file") {
             state.file_lists.borrow_mut().remove(&n);
         }
-        e.attrs.insert(name.clone(), value);
+        let previous = e.attrs.insert(name.clone(), value);
+        if e.tag == "details"
+            && ((name == "open" && previous.is_none())
+                || (name == "name"
+                    && e.attrs.contains_key("open")
+                    && previous.as_ref() != e.attrs.get("name")))
+        {
+            group = e
+                .attrs
+                .get("name")
+                .filter(|v| !v.is_empty())
+                .map(|v| (v.clone(), name == "open"));
+        }
+        if name == "type" && e.tag == "input" {
+            environment::input::type_changed(e, previous.as_deref());
+        }
+    }
+    if name == "selected" {
+        environment::elements::controls::default_selected_changed(
+            &mut state.doc.borrow_mut(),
+            n,
+            true,
+        );
     }
     state.record_mutation(MutationRec {
         kind: "attributes",
@@ -1037,6 +1216,39 @@ pub(crate) fn set_dom_attribute(state: &HostState, n: dom::NodeId, name: String,
         added: Vec::new(),
         removed: Vec::new(),
     });
+    if let Some((group, opening)) = group {
+        enforce_details_group(state, n, &group, opening);
+    }
+}
+
+// Opening a member closes its peers. An already-open element joining a
+// group instead yields to the existing member. Groups are tree-scoped.
+fn enforce_details_group(state: &HostState, id: dom::NodeId, name: &str, opening: bool) {
+    let doc = state.doc.borrow();
+    let mut root = id;
+    while let Some(parent) = doc.get(root).parent {
+        root = parent;
+    }
+    let mut close = Vec::new();
+    let mut stack = vec![root];
+    while let Some(other) = stack.pop() {
+        let node = doc.get(other);
+        if other != id
+            && matches!(&node.data, dom::NodeData::Element(e)
+            if e.tag == "details" && e.attrs.contains_key("open") && e.attrs.get("name").is_some_and(|v| v == name))
+        {
+            if !opening {
+                close.push(id);
+                break;
+            }
+            close.push(other);
+        }
+        stack.extend(node.children.iter().rev().copied());
+    }
+    drop(doc);
+    for target in close {
+        remove_dom_attribute(state, target, "open".into());
+    }
 }
 
 /// `__removeAttr(id, name)`
@@ -1049,6 +1261,17 @@ pub(crate) fn prim_remove_attr(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nati
 }
 
 pub(crate) fn remove_dom_attribute(state: &HostState, n: dom::NodeId, name: String) {
+    if !matches!(&state.doc.borrow().get(n).data, dom::NodeData::Element(e) if e.attrs.contains_key(&name))
+    {
+        return;
+    }
+    if name == "open" {
+        std::sync::Arc::make_mut(&mut state.doc.borrow_mut().modal_dialogs).shift_remove(&n);
+    }
+    if name == "popover" {
+        std::sync::Arc::make_mut(&mut state.doc.borrow_mut().open_popovers).shift_remove(&n);
+    }
+    preserve_data_layout(state, n, &name);
     state.bump_dom_version(); // invalidate getComputedStyle cache
     update_image_request(state, n, &name);
     let old = if state.observers_active.get() {
@@ -1068,7 +1291,17 @@ pub(crate) fn remove_dom_attribute(state: &HostState, n: dom::NodeId, name: Stri
         }
         // shift_remove preserves the insertion order of the remaining attributes (swap_remove,
         // the `remove` alias on IndexMap, would not — the DOM exposes attributes in order).
-        e.attrs.shift_remove(&name);
+        let previous = e.attrs.shift_remove(&name);
+        if name == "type" && e.tag == "input" {
+            environment::input::type_changed(e, previous.as_deref());
+        }
+    }
+    if name == "selected" {
+        environment::elements::controls::default_selected_changed(
+            &mut state.doc.borrow_mut(),
+            n,
+            false,
+        );
     }
     state.record_mutation(MutationRec {
         kind: "attributes",
@@ -1097,6 +1330,77 @@ pub(crate) fn prim_attr_names(scope: &mut Ctx, args: NativeArgs, rv: &mut Native
 #[cfg(test)]
 mod cascade_tests {
     use super::*;
+
+    #[test]
+    fn has_class_reuse_checks_nested_selectors_and_attribute_tests() {
+        let doc = html::parse(
+            "<style>main {width:10px} main:has(> :is(.on,.active)) {width:20px}
+          main:has([class$=wide]) {width:30px!important}</style><main><i class=off></i></main>",
+        );
+        let main = find_by_tag(&doc, doc.root(), "main").unwrap();
+        let i = find_by_tag(&doc, doc.root(), "i").unwrap();
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        let width = || with_computed_style(&state, main, |cs| cs.unwrap().width.unwrap());
+        assert_eq!(width(), 10.);
+        for (class, expected) in [
+            ("on a", 20.),
+            ("off b", 10.),
+            ("on c", 20.),
+            ("off wide", 30.),
+            ("active", 20.),
+            ("on", 20.),
+            ("on wide", 30.),
+        ] {
+            set_dom_attribute(&state, i, "class".into(), class.into());
+            assert_eq!(width(), expected, "{class}");
+        }
+    }
+
+    #[test]
+    fn class_reversal_preserves_raw_class_reads() {
+        let doc = html::parse(
+            "<style>.row.on { width: 42px } .row::before { content: attr(class) }</style>
+             <div class='row'></div>",
+        );
+        let id = find_by_tag(&doc, doc.root(), "div").unwrap();
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        for class in ["row on x", "row y", "row on z", "row w"] {
+            set_dom_attribute(&state, id, "class".into(), class.into());
+            with_computed_style(&state, id, |cs| {
+                let cs = cs.unwrap();
+                assert_eq!(cs.width, class.contains("on").then_some(42.));
+                assert_eq!(cs.before.as_ref().unwrap().content.as_deref(), Some(class));
+            });
+        }
+    }
+
+    #[test]
+    fn has_class_reversal_requires_an_unchanged_tree() {
+        let doc = html::parse(
+            "<style>main {width:10px} main:has(.on) {width:20px}</style>
+            <main><i class=off></i><b></b></main>",
+        );
+        let main = find_by_tag(&doc, doc.root(), "main").unwrap();
+        let i = find_by_tag(&doc, doc.root(), "i").unwrap();
+        let b = find_by_tag(&doc, doc.root(), "b").unwrap();
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        let width = || with_computed_style(&state, main, |cs| cs.unwrap().width.unwrap());
+        let write = |id, value: &str| set_dom_attribute(&state, id, "class".into(), value.into());
+        assert_eq!(width(), 10.);
+        for _ in 0..3 {
+            write(i, "on");
+            assert_eq!(width(), 20.);
+            write(i, "off");
+            assert_eq!(width(), 10.);
+        }
+        write(i, "on");
+        assert_eq!(width(), 20.);
+        write(b, "on");
+        write(i, "off");
+        assert_eq!(width(), 20.);
+        write(b, "off");
+        assert_eq!(width(), 10.);
+    }
 
     #[test]
     fn unreferenced_class_writes_preserve_current_layout_only() {
@@ -1188,6 +1492,73 @@ mod cascade_tests {
     }
 
     #[test]
+    fn repeated_control_state_writes_preserve_geometry_and_notify_observers() {
+        let doc = html::parse("<button aria-expanded='false'>open</button>");
+        let button = (0..doc.len())
+            .map(dom::NodeId)
+            .find(|&id| matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.tag == "button"))
+            .unwrap();
+        let snapshot = doc.clone();
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        state.observers_active.set(true);
+        let version = state.dom_version.get();
+        set_dom_attribute(&state, button, "aria-expanded".into(), "false".into());
+        remove_dom_attribute(&state, button, "hidden".into());
+        assert!(snapshot.shares_snapshot(&state.doc.borrow()));
+        assert_eq!(state.dom_version.get(), version);
+        assert_eq!(state.mutations.borrow().len(), 1);
+        assert_eq!(
+            state.mutations.borrow()[0].old_value.as_deref(),
+            Some("false")
+        );
+        set_dom_attribute(&state, button, "aria-expanded".into(), "true".into());
+        assert_ne!(state.dom_version.get(), version);
+        assert!(!snapshot.shares_snapshot(&state.doc.borrow()));
+    }
+
+    #[test]
+    fn metadata_writes_preserve_cached_styles_only_for_unreferenced_attributes() {
+        let doc = html::parse(
+            r#"<style>article[data-active] span{text-transform:uppercase} article::after{content:attr(data-caption)}</style><article><span>news</span></article>"#,
+        );
+        let article = (0..doc.len())
+            .map(dom::NodeId)
+            .find(|&id| matches!(&doc.get(id).data,dom::NodeData::Element(e) if e.tag=="article"))
+            .unwrap();
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        assert_eq!(rendered_text(&state, article).as_deref(), Some("news"));
+        state.rects_dom_version.set(state.dom_version.get());
+        let fresh =
+            || state.computed_cache.borrow().as_ref().unwrap().version == state.dom_version.get();
+        set_dom_attribute(&state, article, "data-card_index".into(), "3".into());
+        assert!(fresh());
+        assert_eq!(state.rects_dom_version.get(), state.dom_version.get());
+        remove_dom_attribute(&state, article, "data-card_index".into());
+        assert!(fresh());
+        set_dom_attribute(&state, article, "data-active".into(), "".into());
+        assert!(!fresh());
+        assert_eq!(rendered_text(&state, article).as_deref(), Some("NEWS"));
+        set_dom_attribute(&state, article, "data-caption".into(), "new".into());
+        assert!(!fresh());
+    }
+
+    #[test]
+    fn reading_a_control_style_does_not_mark_its_children_as_styled() {
+        let doc = html::parse(&format!(
+            "<style>span {{ display:none }}</style><button>play<span>hidden</span></button>{}",
+            "<aside>unrelated</aside>".repeat(1024)
+        ));
+        let button = (0..doc.len())
+            .map(dom::NodeId)
+            .find(|&id| matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.tag == "button"))
+            .unwrap();
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        with_computed_style(&state, button, |style| assert!(style.is_some()));
+        assert_eq!(rendered_text(&state, button).as_deref(), Some("play"));
+        assert!(state.computed_cache.borrow().as_ref().unwrap().styles.len() < 10);
+    }
+
+    #[test]
     fn rendered_text_caches_small_branches_and_promotes_long_scans() {
         let doc = html::parse(&format!(
             "<style>article {{ text-transform: uppercase }} span {{ display:none }}</style>
@@ -1208,9 +1579,51 @@ mod cascade_tests {
         assert!(state.computed_cache.borrow().as_ref().unwrap().styles.len() < 10);
         assert_eq!(read(d), "d");
         assert!(state.computed_cache.borrow().as_ref().unwrap().styles.len() >= 1024);
+        // A local edit after promotion patches the existing full map.
+        // A later read of an unrelated branch should need no new cascade.
+        let cached = || {
+            let cache = state.computed_cache.borrow();
+            let c = cache.as_ref().unwrap();
+            assert!(c.scope == CascadeScope::Document);
+            std::ptr::from_ref(&c.styles[&d])
+        };
+        let footer = cached();
         set_dom_attribute(&state, a, "style".into(), "text-transform:none".into());
         assert_eq!(read(a), "a");
+        assert_eq!(cached(), footer);
+        assert_eq!(read(d), "d");
+    }
+
+    #[test]
+    fn explicit_size_and_margin_reads_do_not_flush_layout() {
+        let mut engine = lumen::Engine::new();
+        let ctx = engine.ctx();
+        let doc=html::parse(&format!("<main style='width:300px'><div style='width:90px;height:20px;margin-left:4px'></div>{}</main>","<span></span>".repeat(1100)));
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        install_host_state(ctx, state.clone());
+        install_browser_environment(ctx, "https://example.test/").unwrap();
+        let out = eval_source(
+            ctx,
+            r#"
+            const box=document.querySelector('div'), cs=getComputedStyle(box);
+            [cs.width,cs.height,cs.marginLeft].join('|')
+        "#,
+            "<test>",
+        );
+        assert_eq!(out.value.as_deref(), Some("90px|20px|4px"));
+        assert_ne!(state.rects_dom_version.get(), state.dom_version.get());
         assert!(state.computed_cache.borrow().as_ref().unwrap().styles.len() < 10);
+        let out = eval_source(
+            ctx,
+            r#"
+            box.style.width='50%';
+            box.style.marginLeft='10%';
+            [cs.width,cs.marginLeft].join('|')
+        "#,
+            "<test>",
+        );
+        assert_eq!(out.value.as_deref(), Some("150px|30px"));
+        assert_eq!(state.rects_dom_version.get(), state.dom_version.get());
     }
 
     #[test]
@@ -1236,7 +1649,13 @@ mod cascade_tests {
         assert_eq!(read(), 40.);
         assert!(state.computed_cache.borrow().as_ref().unwrap().styles.len() < 10);
         with_computed_style(&state, sibling, |cs| assert_eq!(cs.unwrap().font_size, 20.));
-        assert!(state.computed_cache.borrow().as_ref().unwrap().scope == CascadeScope::Document);
+        {
+            let cache = state.computed_cache.borrow();
+            let styles = &cache.as_ref().unwrap().styles;
+            assert!(styles.len() < 10);
+            assert_eq!(styles[&list].font_size, 40.);
+            assert_eq!(styles[&sibling].font_size, 20.);
+        }
         if let dom::NodeData::Element(e) = &mut state.doc.borrow_mut().get_mut(parent).data {
             e.attrs.shift_remove("class");
         }

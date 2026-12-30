@@ -2,6 +2,7 @@
 //! attribute and sample the document clock each time a live value is read.
 use super::*;
 use matrix::Matrix;
+pub(crate) mod items;
 
 fn object(ctx: &mut Ctx, class: &str) -> Js {
     let p = proto(ctx, class)?;
@@ -60,6 +61,45 @@ pub(super) fn rect(ctx: &mut Ctx, obj: &Value, i: usize) -> Js {
     Ok(Num(v.get(i).copied().unwrap_or_default()))
 }
 
+/// CSS numbers require a digit after the decimal point, including before
+/// an exponent. Rust's floating-point parser alone also accepts NaN and inf.
+fn number_token(text: &str) -> Option<f64> {
+    if let Some((_, fraction)) = text.split_once('.') {
+        if !fraction.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+    }
+    text.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+fn number_pair(text: &str) -> Option<[f64; 2]> {
+    let (x, y) = if let Some((x, y)) = text.split_once(',') {
+        (x.trim_ascii_end(), y.trim_ascii_start())
+    } else {
+        let mut parts = text.split_ascii_whitespace();
+        let x = parts.next()?;
+        let y = parts.next().unwrap_or(x);
+        if parts.next().is_some() {
+            return None;
+        }
+        (x, y)
+    };
+    Some([number_token(x)?, number_token(y)?])
+}
+fn numbers(text: &str, kind: Property, pair: bool) -> Vec<f64> {
+    let text = text.trim_ascii();
+    let default = if let Property::Number(n) = kind {
+        n
+    } else {
+        0.
+    };
+    if pair {
+        return number_pair(text).unwrap_or([default; 2]).to_vec();
+    }
+    if let (Property::Fraction, Some(n)) = (kind, text.strip_suffix('%')) {
+        return vec![number_token(n).unwrap_or_default() / 100.];
+    }
+    vec![number_token(text).unwrap_or(default)]
+}
 pub(super) fn create(ctx: &mut Ctx, el: &Value, name: &str, kind: Property) -> Js {
     let (outer, inner) = match kind {
         Property::Length(_) => ("SVGAnimatedLength", "SVGLength"),
@@ -82,8 +122,21 @@ pub(super) fn create(ctx: &mut Ctx, el: &Value, name: &str, kind: Property) -> J
             bind(ctx, &obj, el, if points { "points" } else { name }, false)?;
             return Ok(obj);
         }
-        Property::Number | Property::OrientType => {
+        Property::Number(_) | Property::Fraction | Property::OrientType => {
             let orient = matches!(kind, Property::OrientType);
+            let pair = name.strip_suffix(['X', 'Y']).filter(|key| {
+                matches!(
+                    *key,
+                    "stdDeviation" | "radius" | "kernelUnitLength" | "baseFrequency"
+                )
+            });
+            let index = usize::from(pair.is_some() && name.ends_with('Y'));
+            let attribute = if orient {
+                "orient"
+            } else {
+                pair.unwrap_or(name)
+            };
+            let paired = pair.is_some();
             let obj = object(
                 ctx,
                 if orient {
@@ -92,7 +145,7 @@ pub(super) fn create(ctx: &mut Ctx, el: &Value, name: &str, kind: Property) -> J
                     "SVGAnimatedNumber"
                 },
             )?;
-            bind(ctx, &obj, el, if orient { "orient" } else { name }, false)?;
+            bind(ctx, &obj, el, attribute, false)?;
             for (key, animated) in [("__bget", false), ("__aget", true)] {
                 let get = ctx.new_native_fn(
                     key,
@@ -102,14 +155,14 @@ pub(super) fn create(ctx: &mut Ctx, el: &Value, name: &str, kind: Property) -> J
                         if orient {
                             return Ok(Num(if auto(&s.raw) { 1. } else { 2. }));
                         }
-                        let base = geometry::length(&s.raw).1;
+                        let base = numbers(&s.raw, kind, paired);
                         if !animated {
-                            return Ok(Num(base));
+                            return Ok(Num(base[index]));
                         }
-                        let v = animation::evaluate(ctx, &s.el, &s.name, vec![base], |_, raw| {
-                            Ok(animation::vector(raw))
+                        let v = animation::evaluate(ctx, &s.el, &s.name, base, |_, raw| {
+                            Ok(numbers(raw, kind, paired))
                         })?;
-                        Ok(Num(v.first().copied().unwrap_or_default()))
+                        Ok(Num(v.get(index).copied().unwrap_or_default()))
                     }),
                 );
                 wrappers::hidden(ctx, &obj, key, get)?;
@@ -120,6 +173,19 @@ pub(super) fn create(ctx: &mut Ctx, el: &Value, name: &str, kind: Property) -> J
                 Rc::new(move |ctx, this, args| {
                     let s = Source::read(ctx, &this)?;
                     let n = ctx.coerce_number(args.first().unwrap_or(&Undefined))?;
+                    if !n.is_finite() {
+                        return Err(ctx.make_error("TypeError", "Expected a finite SVG number"));
+                    }
+                    if paired {
+                        let mut v = numbers(&s.raw, kind, true);
+                        v[index] = n;
+                        return write(
+                            ctx,
+                            &s.el,
+                            &s.name,
+                            Value::str(format!("{} {}", v[0], v[1])),
+                        );
+                    }
                     let v = if !orient {
                         Num(n)
                     } else if n == 1. {
@@ -213,8 +279,20 @@ fn read(ctx: &mut Ctx, obj: &Value, field: &str, is_angle: bool) -> Js {
         let (v, u) = angle(&s.raw);
         (v, v, if s.animated { 2 } else { u as usize }, v.to_string())
     } else {
-        let (v, n, u, _) = geometry::length(&s.raw);
-        (v, n, u as usize, s.raw.clone())
+        // The content attribute retains its source text. A malformed value
+        // exposes the property's initial length, including its unit, instead.
+        let raw = s.raw.trim_ascii();
+        let (v, n, u, suffix) = geometry::length(raw);
+        if u != 0 && raw.strip_suffix(suffix).and_then(number_token).is_some() {
+            (v, n, u as usize, raw.to_owned())
+        } else {
+            let fallback = match ctx.member_get(obj, "__default")? {
+                Value::Str(s) => s.to_string(),
+                _ => "0".into(),
+            };
+            let (v, n, u, _) = geometry::length(&fallback);
+            (v, n, u as usize, fallback)
+        }
     };
     if s.animated && (field == "value" || is_angle) {
         let values = animation::evaluate(ctx, &s.el, &s.name, vec![px], |_, v| {
@@ -279,29 +357,64 @@ fn set(ctx: &mut Ctx, obj: &Value, field: &str, args: &[Value], is_angle: bool) 
     };
     wrappers::hidden(ctx, obj, "__unit", Num(unit as f64))?;
     wrappers::hidden(ctx, obj, "__v", Num(n))?;
+    items::commit(ctx, obj, None)?;
     Ok(Undefined)
 }
 
 pub(super) fn transforms(raw: &str) -> Vec<(String, Vec<f64>)> {
-    raw.split(')')
-        .filter_map(|s| {
-            let (name, values) = s.split_once('(')?;
-            let name = name.trim_matches(|c: char| c.is_whitespace() || c == ',');
-            matches!(
-                name,
-                "matrix" | "translate" | "scale" | "rotate" | "skewX" | "skewY"
-            )
-            .then(|| (name.to_ascii_lowercase(), animation::vector(values)))
-        })
-        .collect()
+    // A malformed suffix invalidates the complete transform list, including
+    // previously parsed functions. Do not update held items until parsing ends.
+    let mut out = vec![];
+    let mut rest = raw.trim();
+    while !rest.is_empty() {
+        let Some((name, tail)) = rest.split_once('(') else {
+            return vec![];
+        };
+        let Some((body, tail)) = tail.split_once(')') else {
+            return vec![];
+        };
+        let name = name.trim_end();
+        if body.split(',').any(|part| part.trim().is_empty()) {
+            return vec![];
+        }
+        let Some(values) = body
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .map(number_token)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return vec![];
+        };
+        if !matches!(
+            (name, values.len()),
+            ("matrix", 6)
+                | ("translate" | "scale", 1 | 2)
+                | ("rotate", 1 | 3)
+                | ("skewX" | "skewY", 1)
+        ) {
+            return vec![];
+        }
+        out.push((name.to_ascii_lowercase(), values));
+        rest = tail.trim_start();
+        if let Some(tail) = rest.strip_prefix(',') {
+            rest = tail.trim_start();
+            if rest.is_empty() {
+                return vec![];
+            }
+        }
+    }
+    out
 }
 fn list(ctx: &mut Ctx, obj: Value, class: &str, op: &str, args: &[Value]) -> Js {
     let source = Source::read(ctx, &obj)?;
     let mut strings = Vec::new();
     let mut transforms_list = Vec::new();
     let mut numbers = Vec::new();
-    let len = match class {
-        "SVGStringList" => {
+    let base = (!source.animated && class != "SVGStringList" && matches!(op, "getItem" | "length"))
+        .then(|| items::Values::parse(&source.name, &source.raw));
+    let len = match (&base, class) {
+        (Some(values), _) => values.len(),
+        (_, "SVGStringList") => {
             strings = source
                 .raw
                 .split(|c: char| c.is_whitespace() || c == ',')
@@ -310,7 +423,7 @@ fn list(ctx: &mut Ctx, obj: Value, class: &str, op: &str, args: &[Value]) -> Js 
                 .collect();
             strings.len()
         }
-        "SVGTransformList" => {
+        (_, "SVGTransformList") => {
             transforms_list = transforms(&source.raw);
             if source.animated {
                 let mut extra = vec![];
@@ -395,11 +508,16 @@ fn list(ctx: &mut Ctx, obj: Value, class: &str, op: &str, args: &[Value]) -> Js 
         write(ctx, &source.el, &source.name, Value::str(strings.join(" ")))?;
         return Ok(result);
     }
-    if op == "clear" && class == "SVGPointList" {
+    if op == "clear" && !source.animated {
         write(ctx, &source.el, &source.name, Value::str(""))?;
+        items::changed(ctx, &source.el, &source.name)?;
+        return Ok(Undefined);
     }
     if !matches!(op, "getItem" | "removeItem") {
         return Ok(arg.clone());
+    }
+    if let Some(values) = base {
+        return items::get(ctx, &obj, &source.name, &values, i);
     }
     match class {
         "SVGPointList" => geometry::make(ctx, "SVGPoint", &numbers[i * 2..i * 2 + 2]),
@@ -480,6 +598,9 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                     slot,
                     Num(if key == "value" { n } else { n.trunc() }),
                 )?;
+                if key == "value" {
+                    items::commit(ctx, &obj, None)?;
+                }
                 Ok(Undefined)
             })),
         );

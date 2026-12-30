@@ -68,16 +68,7 @@ fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
     if op != "addPath" {
         return geometry::apply(ctx, &data, op, args);
     }
-    let mut matrix = Matrix::default();
-    let transform = arg(args, 1);
-    if !matches!(transform, Undefined | Null) {
-        for (i, key) in ["a", "b", "c", "d", "e", "f"].iter().enumerate() {
-            let v = ctx.member_get(transform, key)?;
-            if !matches!(v, Undefined) {
-                matrix.0[i] = ctx.coerce_number(&v)?;
-            }
-        }
-    }
+    let matrix = Matrix(matrix::dictionary::affine(ctx, arg(args, 1))?);
     let lines = transformed(ctx, arg(args, 0), matrix)
         .ok_or_else(|| ctx.make_error("TypeError", "Expected Path2D"))?;
     if matrix.0.iter().all(|n| n.is_finite()) {

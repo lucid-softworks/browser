@@ -1,19 +1,23 @@
 //! CSSOM declarations, namespace utilities and stylesheet interfaces.
 use super::*;
 mod block;
-pub(crate) mod calc;
+pub(crate) use style::math as calc;
 mod declaration;
 mod features;
+mod image_set;
 mod list;
 mod media;
 mod normalize;
 mod parse;
+mod registration;
 mod rule;
 mod selector;
 mod sheet;
 mod shorthand;
+pub(crate) mod style_map;
 mod syntax;
 mod tables;
+mod typed;
 mod validation;
 
 fn string(ctx: &mut Ctx, v: &Value) -> Js<Rc<str>> {
@@ -23,16 +27,26 @@ fn string(ctx: &mut Ctx, v: &Value) -> Js<Rc<str>> {
         ctx.coerce_string(v)
     }
 }
+pub(crate) fn supports_declaration(name: &str, value: &str) -> bool {
+    let name = syntax::property(name);
+    validation::known(&name) && validation::valid(&name, value)
+}
 fn supports(ctx: &mut Ctx, args: &[Value]) -> Js<bool> {
     let input = ctx.coerce_string(arg(args, 0))?;
-    let check = |name: &str, v: &str| {
-        let name = syntax::property(name);
-        validation::known(&name) && validation::valid(&name, v)
-    };
+    let check = supports_declaration;
     if !matches!(arg(args, 1), Undefined) {
         return Ok(check(&input, &ctx.coerce_string(arg(args, 1))?));
     }
     let s = input.trim();
+    if syntax::function(s, "selector")
+        && (s.to_ascii_lowercase().contains("::view-transition")
+            || s.to_ascii_lowercase().contains("::slotted"))
+    {
+        return Ok(s
+            .split_once('(')
+            .and_then(|(_, body)| body.strip_suffix(')'))
+            .is_some_and(selector::Namespaces::supported));
+    }
     if ["selector", "font-tech", "font-format"]
         .iter()
         .any(|f| syntax::function(s, f))
@@ -50,17 +64,10 @@ fn namespace(ctx: &mut Ctx, _: Value, op: &'static str, args: &[Value]) -> Js {
                 .ok_or_else(|| ctx.make_error("TypeError", "CSS.escape requires one argument"))?;
             Ok(Value::str(syntax::escape(&ctx.coerce_string(v)?)))
         }
+        "registerProperty" => registration::register(ctx, arg(args, 0)),
         "px" => {
-            let n = ctx.coerce_number(arg(args, 0))?;
-            let n = if n.is_nan() { 0. } else { n };
-            let obj = object(ctx, &[("value", Num(n)), ("unit", Value::str("px"))])?;
-            let f = ctx.new_native_fn(
-                "toString",
-                0,
-                Rc::new(move |_, _, _| Ok(Value::str(format!("{n}px")))),
-            );
-            hidden(ctx, &obj, "toString", f)?;
-            Ok(obj)
+            let ctor = global(ctx, "CSSUnitValue")?;
+            ctx.construct_value(ctor, &[arg(args, 0).clone(), Value::str("px")])
         }
         _ => Ok(Undefined),
     }
@@ -77,6 +84,8 @@ fn tag(ctx: &mut Ctx, obj: &Value, name: &str) -> Js<()> {
 }
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     declaration::install(ctx)?;
+    typed::install(ctx)?;
+    style_map::install(ctx)?;
     let g = ctx.global_this();
     let css = Value::Obj(ctx.new_object());
     tag(ctx, &css, "CSS")?;

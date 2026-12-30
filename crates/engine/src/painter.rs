@@ -15,10 +15,11 @@ pub(crate) fn paint_box(
     clip_top: f32,
     clip_bottom: f32,
     images: &PageImages,
+    video: &mut Option<media::Capture>,
     canvas_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     svg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
-    mask_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
-    bg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
+    mask_bitmaps: &HashMap<layout::BoxOrigin, DecodedImage>,
+    bg_bitmaps: &HashMap<layout::BoxOrigin, DecodedImage>,
     canvas_bg_node: Option<dom::NodeId>,
     sel_ranges: &[Option<(usize, usize)>],
     run_idx: &mut usize,
@@ -35,6 +36,7 @@ pub(crate) fn paint_box(
         clip_top,
         clip_bottom,
         images,
+        video,
         canvas_bitmaps,
         svg_bitmaps,
         mask_bitmaps,
@@ -45,6 +47,7 @@ pub(crate) fn paint_box(
         sel_ranges,
         run_idx,
         (0.0, fb.width as f32),
+        None,
         None,
         sel_styles,
     );
@@ -165,6 +168,42 @@ pub(crate) struct Affine {
 }
 
 impl Affine {
+    /// Layout has already applied translations. Share the remaining transform
+    /// and its origin between painting and hit testing.
+    pub(crate) fn for_box(b: &layout::LayoutBox) -> Option<Self> {
+        let extras = b.style.extras.as_deref()?;
+        let m = extras.transform?;
+        let origin = extras.transform_origin;
+        let border = b.dimensions.border_box();
+        let ox = border.x + origin.0 * border.width;
+        let oy = border.y + origin.1 * border.height;
+        // Layout already shifted this subtree by the resolved translation.
+        // Apply the remaining transform around its shifted origin.
+        let pivot = Affine {
+            a: m[0],
+            b: m[1],
+            c: m[2],
+            d: m[3],
+            e: m[4],
+            f: m[5],
+        };
+        let to_origin = Affine::translate(ox, oy);
+        let from_origin = Affine::translate(-ox, -oy);
+        Some(to_origin.then(&pivot).then(&from_origin))
+    }
+
+    pub(crate) fn unmap(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let det = self.a * self.d - self.b * self.c;
+        if det == 0. || !det.is_finite() {
+            return None;
+        }
+        let (x, y) = (x - self.e, y - self.f);
+        Some((
+            (self.d * x - self.c * y) / det,
+            (self.a * y - self.b * x) / det,
+        ))
+    }
+
     fn translate(tx: f32, ty: f32) -> Affine {
         Affine {
             a: 1.0,
@@ -213,6 +252,99 @@ pub(crate) fn xf_rect(xf: &Affine, x: f32, y: f32, w: f32, h: f32) -> Rect {
         w: (rx - lx).round() as i32,
         h: (by - ty).round() as i32,
     }
+}
+
+fn image_sample(mut color: Color, filters: &[style::ColorMatrix], opacity: f32) -> Color {
+    if !filters.is_empty() {
+        let mut rgb = [color.r, color.g, color.b].map(|v| f32::from(v) / 255.);
+        for m in filters {
+            rgb = m.map(|[r, g, b, k]| (r * rgb[0] + g * rgb[1] + b * rgb[2] + k).clamp(0., 1.));
+        }
+        [color.r, color.g, color.b] = rgb.map(|v| (v * 255.).round() as u8);
+    }
+    color.a = scale_alpha(color.a, opacity);
+    color
+}
+
+/// Map device pixel centers back into the replaced element. A transformed
+/// bounding rectangle alone loses both the orientation and the source axes.
+fn paint_transformed_image(
+    fb: &mut Framebuffer,
+    xf: &Affine,
+    b: &layout::LayoutBox,
+    img: &DecodedImage,
+    opacity: f32,
+) {
+    let r = b.dimensions.content;
+    let det = xf.a * xf.d - xf.b * xf.c;
+    if det == 0. || !det.is_finite() || img.w == 0 || img.h == 0 || r.width <= 0. || r.height <= 0.
+    {
+        return;
+    }
+    let (ox, oy) = xf.apply(r.x, r.y);
+    let (dx, dy) = (xf.a * r.width, xf.b * r.width);
+    let (ex, ey) = (xf.c * r.height, xf.d * r.height);
+    let span = |origin: f32, a: f32, b: f32, limit: u32| {
+        let start = origin + a.min(0.) + b.min(0.);
+        let end = origin + a.max(0.) + b.max(0.);
+        (start.floor() as i32).max(0)..(end.ceil() as i32).min(limit as i32)
+    };
+    let xs = span(ox, dx, ex, fb.width);
+    let ys = span(oy, dy, ey, fb.height);
+    let (left, top, width, height) = image_target(b, img, r.width, r.height);
+    for y in ys {
+        for x in xs.clone() {
+            let u = x as f32 + 0.5 - ox;
+            let v = y as f32 + 0.5 - oy;
+            let px = (xf.d * u - xf.c * v) / det;
+            let py = (xf.a * v - xf.b * u) / det;
+            if !(0.0..r.width).contains(&px) || !(0.0..r.height).contains(&py) {
+                continue;
+            }
+            let sx = (px - left) / width;
+            let sy = (py - top) / height;
+            if !(0.0..1.0).contains(&sx) || !(0.0..1.0).contains(&sy) {
+                continue;
+            }
+            let ix = ((sx * img.w as f32) as u32).min(img.w - 1);
+            let iy = ((sy * img.h as f32) as u32).min(img.h - 1);
+            let i = (iy as usize * img.w as usize + ix as usize) * 4;
+            let filters = b.style.image_filters.as_deref().unwrap_or_default();
+            let [r, g, b, a] = img.rgba[i..i + 4] else {
+                unreachable!()
+            };
+            fb.blend_coverage(
+                x,
+                y,
+                255,
+                image_sample(Color { r, g, b, a }, filters, opacity),
+            );
+        }
+    }
+}
+
+fn image_target(
+    b: &layout::LayoutBox,
+    img: &DecodedImage,
+    width: f32,
+    height: f32,
+) -> (f32, f32, f32, f32) {
+    let Some(fit) = b.style.image_fit else {
+        return (0., 0., width, height);
+    };
+    let fit = match fit {
+        layout::ImageFit::Cover => style::BgSize::Cover,
+        layout::ImageFit::Contain => style::BgSize::Contain,
+    };
+    let (w, h) = fit_size(Some(img.w as f32 / img.h.max(1) as f32), width, height, fit);
+    let center = style::BgLen::Pct(0.5);
+    let (x, y) = b
+        .style
+        .extras
+        .as_ref()
+        .and_then(|e| e.object_position)
+        .unwrap_or((center, center));
+    (bg_offset(x, width, w), bg_offset(y, height, h), w, h)
 }
 
 /// Scale a u8 alpha by an effective opacity in 0.0..=1.0.
@@ -264,10 +396,11 @@ pub(crate) fn paint_box_opacity(
     clip_top: f32,
     clip_bottom: f32,
     images: &PageImages,
+    video: &mut Option<media::Capture>,
     canvas_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     svg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
-    mask_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
-    bg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
+    mask_bitmaps: &HashMap<layout::BoxOrigin, DecodedImage>,
+    bg_bitmaps: &HashMap<layout::BoxOrigin, DecodedImage>,
     canvas_bg_node: Option<dom::NodeId>,
     mask_budget: usize,
     parent_opacity: f32,
@@ -278,6 +411,7 @@ pub(crate) fn paint_box_opacity(
     // not just the glyph run).
     line_x: (f32, f32),
     ellipsis_end: Option<f32>,
+    inherited_fill: Option<&dyn Fn(i32, i32) -> Color>,
     sel_styles: &HashMap<dom::NodeId, SelStyle>,
 ) {
     // This box's opacity multiplies into the inherited (effective) opacity for itself + subtree.
@@ -296,34 +430,66 @@ pub(crate) fn paint_box_opacity(
     let radius = b.style.border_radius_for(border.width, border.height);
     let extras = b.style.extras.as_deref();
 
+    // The backdrop covers the viewport before the dialog's own clips apply.
+    if let Some(style::Rgba { r, g, b, a }) = extras.and_then(|e| e.modal_backdrop) {
+        fb.fill_rect(
+            Rect {
+                x: 0,
+                y: 0,
+                w: fb.width as i32,
+                h: fb.height as i32,
+            },
+            Color { r, g, b, a },
+        );
+    }
     // Fast-path: the common no-transform box keeps the incoming affine. A CSS `transform` composes
     // an extra affine pivoted at the transform-origin (in this box's border-box space), so the box
     // *and its whole subtree* are remapped by that affine (translate/scale exactly; rotate/skew via
     // transformed quads for fills).
     let local_xf;
-    let xf: &Affine = if let Some(m) = extras.and_then(|e| e.transform) {
-        let origin = extras.map(|e| e.transform_origin).unwrap_or((0.5, 0.5));
-        let ox = border.x + origin.0 * border.width;
-        let oy = border.y + origin.1 * border.height;
-        // Layout already shifted this subtree by the resolved translation.
-        // Apply the remaining transform around its shifted origin.
-        let pivot = Affine {
-            a: m[0],
-            b: m[1],
-            c: m[2],
-            d: m[3],
-            e: m[4],
-            f: m[5],
-        };
-        let to_origin = Affine::translate(ox, oy);
-        let from_origin = Affine::translate(-ox, -oy);
-        local_xf = xf.then(&to_origin.then(&pivot).then(&from_origin));
+    let xf: &Affine = if let Some(transform) = Affine::for_box(b) {
+        local_xf = xf.then(&transform);
         &local_xf
     } else {
         xf
     };
 
     let axis = xf.is_axis_aligned();
+    // Anchor all descendant runs to one background, including across line breaks.
+    let clipped = extras.filter(|e| e.clip_to_text && !style::forced_colors_active());
+    let bounds = clipped.map(|_| xf_rect(xf, border.x, border.y, border.width, border.height));
+    let sampler = clipped
+        .and_then(|e| e.background_gradient.as_ref())
+        .zip(bounds)
+        .map(|(g, r)| gradient_sampler(g, r));
+    let sample = |x: i32, y: i32| {
+        if let Some(ref grad) = sampler {
+            let c = grad(x as f32 + 0.5, y as f32 + 0.5);
+            Color {
+                r: c.r,
+                g: c.g,
+                b: c.b,
+                a: scale_alpha(c.a, opacity),
+            }
+        } else {
+            let (r, g, bv) = b.style.background_color.unwrap_or_default();
+            Color {
+                r,
+                g,
+                b: bv,
+                a: if b.style.background_color.is_some() {
+                    scale_alpha(b.style.background_alpha, opacity)
+                } else {
+                    0
+                },
+            }
+        }
+    };
+    let text_background: Option<&dyn Fn(i32, i32) -> Color> = if clipped.is_some() {
+        Some(&sample)
+    } else {
+        inherited_fill
+    };
     // Device-space vertical extent of the box (for the visible-band clip). With a non-axis-aligned
     // transform we conservatively take the bounding box of the four mapped corners.
     let (top, bottom) = {
@@ -357,14 +523,38 @@ pub(crate) fn paint_box_opacity(
 
     // Save only visible pixels. Nested masks share a bounded scratch budget.
     let outer_clip = fb.clip;
+    if let Some(r) = b.clip_rect() {
+        fb.clip = Some(intersect_clip(
+            outer_clip,
+            xf_rect(xf, r.x, r.y, r.width, r.height),
+        ));
+    }
     let mask = extras
         .and_then(|e| e.mask_gradient.as_deref())
         .filter(|_| axis)
         .and_then(|gradient| {
             let dst = xf_rect(xf, border.x, border.y, border.width, border.height);
-            MaskBackdrop::capture(fb, gradient, dst, mask_budget)
+            Backdrop::capture(fb, dst, mask_budget).map(|layer| (layer, gradient, dst))
         });
-    let remaining_budget = mask_budget - mask.as_ref().map_or(0, |m| m.pixels.len());
+    let remaining_budget = mask_budget - mask.as_ref().map_or(0, |(m, _, _)| m.pixels.len());
+    // Include visible overflow. Save the clipped backdrop and paint the group
+    // over transparent black so gaps between descendants stay transparent.
+    let invert = extras.map_or(0., |e| e.invert);
+    let layer = if invert > 0. {
+        let viewport = Rect {
+            x: 0,
+            y: 0,
+            w: fb.width as i32,
+            h: fb.height as i32,
+        };
+        Backdrop::capture(fb, viewport, remaining_budget)
+    } else {
+        None
+    };
+    let remaining_budget = remaining_budget - layer.as_ref().map_or(0, |l| l.pixels.len());
+    if let Some(layer) = &layer {
+        layer.for_each_row(fb, |_, row, _| row.fill(0));
+    }
 
     // `visibility: hidden`/`collapse` keeps the box in layout (so children still position and the
     // run counter still advances below) but paints none of its OWN content. Children are recursed
@@ -379,127 +569,158 @@ pub(crate) fn paint_box_opacity(
                 c
             }
         };
+        if let Some(ex) = extras.filter(|ex| axis && ex.backdrop_blur > 0.) {
+            let dst = xf_rect(xf, border.x, border.y, border.width, border.height);
+            blur_backdrop(
+                fb,
+                dst,
+                radius * xf.a.abs(),
+                ex.backdrop_blur * xf.a.abs(),
+                opacity,
+            );
+        }
         // (0) OUTER box-shadows: painted BEFORE the background so the box sits on top.
         if let Some(ex) = extras {
             for sh in &ex.box_shadows {
                 if !sh.inset {
-                    paint_box_shadow(fb, xf, border, radius, sh, opacity, false);
+                    paint_box_shadow(fb, xf, &b.dimensions, radius, sh, opacity);
                 }
             }
+        }
+
+        if let Some(row) = b.style.row_background {
+            let color = Color {
+                r: row.r,
+                g: row.g,
+                b: row.b,
+                a: scale_alpha(row.a, opacity),
+            };
+            fill_box(
+                fb,
+                xf,
+                border.x,
+                border.y,
+                border.width,
+                border.height,
+                0.,
+                color,
+                axis,
+            );
         }
 
         // (a) Background fills the border box: a gradient if set, else the solid color. When the box
         // carries a `mask-image`, the background is composited only through the mask's opaque pixels
         // (the icon technique: `background: currentColor; mask: url(icon.svg)`) — see `paint_masked_bg`.
-        let mask_cov = b.node.and_then(|n| mask_bitmaps.get(&n));
-        if let Some(cov) = mask_cov {
-            if let Some((r, g, bl)) = b.style.background_color {
-                // Masked solid background: stamp the color through the coverage alpha.
+        if clipped.is_none() {
+            let mask_cov = b.origin().and_then(|n| mask_bitmaps.get(&n));
+            if let Some(cov) = mask_cov {
+                if let Some((r, g, bl)) = b.style.background_color {
+                    // Masked solid background: stamp the color through the coverage alpha.
+                    let c = Color {
+                        r,
+                        g,
+                        b: bl,
+                        a: scale_alpha(b.style.background_alpha, opacity),
+                    };
+                    paint_masked_bg(fb, xf, border, cov, c, axis);
+                } else if let Some(grad) = extras.and_then(|e| e.background_gradient.as_ref()) {
+                    // Gradient-as-background under a mask is out of scope (the icon technique uses a solid
+                    // color). Paint the gradient unmasked so something shows. Rare.
+                    paint_gradient_fill(fb, xf, border, radius, grad, opacity, axis);
+                }
+            } else if let Some((r, g, bl)) = b.style.background_color {
                 let c = Color {
                     r,
                     g,
                     b: bl,
                     a: scale_alpha(b.style.background_alpha, opacity),
                 };
-                paint_masked_bg(fb, xf, border, cov, c, axis);
-            } else if let Some(grad) = extras.and_then(|e| e.background_gradient.as_ref()) {
-                // Gradient-as-background under a mask is out of scope (the icon technique uses a solid
-                // color). Paint the gradient unmasked so something shows. Rare.
-                paint_gradient_fill(fb, xf, border, radius, grad, opacity, axis);
+                // Forced-colors backplate: a per-line text fragment's Canvas background is painted by the
+                // separate `paint_backplates` pre-pass (full line-box width, before any glyphs), so skip
+                // it here — re-painting it now would overwrite an earlier inline fragment's glyphs.
+                let _ = line_x;
+                let is_backplate = matches!(b.content, layout::BoxContent::Text(_))
+                    && (r, g, bl) == (255, 255, 255)
+                    && style::forced_colors_active();
+                // The canvas already painted the propagated color underneath its image.
+                // Filling the originating box again would cover that image.
+                let on_canvas = canvas_bg_node.is_some() && b.node == canvas_bg_node;
+                if !is_backplate && !on_canvas {
+                    fill_box(
+                        fb,
+                        xf,
+                        border.x,
+                        border.y,
+                        border.width,
+                        border.height,
+                        radius,
+                        c,
+                        axis,
+                    );
+                }
             }
-        } else if let Some((r, g, bl)) = b.style.background_color {
-            let c = Color {
-                r,
-                g,
-                b: bl,
-                a: scale_alpha(b.style.background_alpha, opacity),
-            };
-            // Forced-colors backplate: a per-line text fragment's Canvas background is painted by the
-            // separate `paint_backplates` pre-pass (full line-box width, before any glyphs), so skip
-            // it here — re-painting it now would overwrite an earlier inline fragment's glyphs.
-            let _ = line_x;
-            let is_backplate = matches!(b.content, layout::BoxContent::Text(_))
-                && (r, g, bl) == (255, 255, 255)
-                && style::forced_colors_active();
-            // The canvas already painted the propagated color underneath its image.
-            // Filling the originating box again would cover that image.
-            let on_canvas = canvas_bg_node.is_some() && b.node == canvas_bg_node;
-            if !is_backplate && !on_canvas {
-                fill_box(
-                    fb,
-                    xf,
-                    border.x,
-                    border.y,
-                    border.width,
-                    border.height,
-                    radius,
-                    c,
-                    axis,
-                );
-            }
-        }
 
-        if let Some(ex) = extras.filter(|e| e.background_image.is_none()) {
-            if let Some(grad) = ex
-                .background_gradient
-                .as_ref()
-                .filter(|_| mask_cov.is_none())
-            {
-                if let Some(([w, h], (x, y))) = ex.gradient_tile.filter(|_| axis) {
-                    let width = resolve_bg_len(w, border.width).unwrap_or(border.width);
-                    let height = resolve_bg_len(h, border.height).unwrap_or(border.height);
-                    if width > 0. && height > 0. {
-                        let tile = layout::Rect {
-                            x: border.x + bg_offset(x, border.width, width),
-                            y: border.y + bg_offset(y, border.height, height),
-                            width,
-                            height,
-                        };
-                        let saved = fb.clip;
-                        fb.clip = Some(intersect_clip(
-                            saved,
-                            xf_rect(xf, border.x, border.y, border.width, border.height),
-                        ));
-                        paint_gradient_fill(fb, xf, tile, 0., grad, opacity, axis);
-                        fb.clip = saved;
+            if let Some(ex) = extras.filter(|e| e.background_images.is_empty()) {
+                if let Some(grad) = ex
+                    .background_gradient
+                    .as_ref()
+                    .filter(|_| mask_cov.is_none())
+                {
+                    if let Some(([w, h], (x, y))) = ex.gradient_tile.filter(|_| axis) {
+                        let width = resolve_bg_len(w, border.width).unwrap_or(border.width);
+                        let height = resolve_bg_len(h, border.height).unwrap_or(border.height);
+                        if width > 0. && height > 0. {
+                            let tile = layout::Rect {
+                                x: border.x + bg_offset(x, border.width, width),
+                                y: border.y + bg_offset(y, border.height, height),
+                                width,
+                                height,
+                            };
+                            let saved = fb.clip;
+                            fb.clip = Some(intersect_clip(
+                                saved,
+                                xf_rect(xf, border.x, border.y, border.width, border.height),
+                            ));
+                            paint_gradient_fill(fb, xf, tile, 0., grad, opacity, axis);
+                            fb.clip = saved;
+                        }
+                    } else {
+                        paint_gradient_fill(fb, xf, border, radius, grad, opacity, axis);
                     }
-                } else {
+                }
+            }
+
+            // (a2) `background-image: url(...)`: composed per-box into a border-box-sized bitmap (image
+            // placed/tiled per size/repeat/position; transparent elsewhere), blitted source-over atop the
+            // background color. Axis-aligned only (rotated boxes skip the image — rare).
+            if axis {
+                if let Some(img) = b.origin().and_then(|n| bg_bitmaps.get(&n)) {
+                    let dst = xf_rect(xf, border.x, border.y, border.width, border.height);
+                    if dst.w > 0 && dst.h > 0 && dst.y < clip_bottom as i32 {
+                        if opacity >= 0.999 {
+                            fb.blit_rgba(dst, &img.rgba, img.w, img.h);
+                        } else {
+                            let mut scaled = img.rgba.clone();
+                            for px in scaled.as_chunks_mut::<4>().0 {
+                                px[3] = scale_alpha(px[3], opacity);
+                            }
+                            fb.blit_rgba(dst, &scaled, img.w, img.h);
+                        }
+                    }
+                }
+            }
+
+            // The first CSS background layer is frontmost. Paint it even
+            // if the underlying image failed to load.
+            if mask_cov.is_none() {
+                if let Some(grad) = extras
+                    .filter(|e| !e.background_images.is_empty())
+                    .and_then(|e| e.background_gradient.as_ref())
+                {
                     paint_gradient_fill(fb, xf, border, radius, grad, opacity, axis);
                 }
             }
         }
-
-        // (a2) `background-image: url(...)`: composed per-box into a border-box-sized bitmap (image
-        // placed/tiled per size/repeat/position; transparent elsewhere), blitted source-over atop the
-        // background color. Axis-aligned only (rotated boxes skip the image — rare).
-        if axis {
-            if let Some(img) = b.node.and_then(|n| bg_bitmaps.get(&n)) {
-                let dst = xf_rect(xf, border.x, border.y, border.width, border.height);
-                if dst.w > 0 && dst.h > 0 && dst.y < clip_bottom as i32 {
-                    if opacity >= 0.999 {
-                        fb.blit_rgba(dst, &img.rgba, img.w, img.h);
-                    } else {
-                        let mut scaled = img.rgba.clone();
-                        for px in scaled.as_chunks_mut::<4>().0 {
-                            px[3] = scale_alpha(px[3], opacity);
-                        }
-                        fb.blit_rgba(dst, &scaled, img.w, img.h);
-                    }
-                }
-            }
-        }
-
-        // The first CSS background layer is frontmost. Paint it even
-        // if the underlying image failed to load.
-        if mask_cov.is_none() {
-            if let Some(grad) = extras
-                .filter(|e| e.background_image.is_some())
-                .and_then(|e| e.background_gradient.as_ref())
-            {
-                paint_gradient_fill(fb, xf, border, radius, grad, opacity, axis);
-            }
-        }
-
         // (b) Borders. For a collapsed table CELL, draw single shared 1px lines: left/top at the
         // border-box edges and right/bottom at the OUTER edge coordinate, so a cell's right line and
         // its flush neighbour's left line land on the same device pixel (a clean single-line grid,
@@ -668,12 +889,11 @@ pub(crate) fn paint_box_opacity(
             }
         }
 
-        // (a2) INSET box-shadows: painted inside the box AFTER the background (best-effort: a
-        // feathered inner band, no rounded clipping).
+        // Inset shadows sit above the background and below the content.
         if let Some(ex) = extras {
             for sh in &ex.box_shadows {
                 if sh.inset {
-                    paint_box_shadow(fb, xf, border, radius, sh, opacity, true);
+                    paint_box_shadow(fb, xf, &b.dimensions, radius, sh, opacity);
                 }
             }
         }
@@ -702,15 +922,16 @@ pub(crate) fn paint_box_opacity(
                 let sel_range = sel_ranges.get(*run_idx).copied().flatten();
                 let fully_selected =
                     matches!(sel_range, Some((0, ce)) if ce > 0 && ce >= s.chars().count());
-                let glyph = match (fully_selected, sel_style) {
-                    (true, Some((_, Some(fg), _))) => fg,
-                    _ => tc,
+                let (glyph, alpha) = match (fully_selected, sel_style, b.style.text_fill) {
+                    (true, Some((_, Some(fg), _)), _) => (fg, 255),
+                    (_, _, Some(c)) if !style::forced_colors_active() => ((c.r, c.g, c.b), c.a),
+                    _ => (tc, b.style.color_alpha),
                 };
                 let color = Color {
                     r: glyph.0,
                     g: glyph.1,
                     b: glyph.2,
-                    a: ta,
+                    a: scale_alpha(alpha, opacity),
                 };
                 let x = dx;
                 // Split the extra space above and below the em box. The line may
@@ -788,7 +1009,7 @@ pub(crate) fn paint_box_opacity(
                 let shortened = ellipsis_end
                     .filter(|end| dx + content.width * sx > *end)
                     .map(|end| ellipsize(s, end - dx, &font, fs, b.style.letter_spacing * scale));
-                let end_x = draw_run(
+                let end_x = draw_run_with_fill(
                     fb,
                     &font,
                     shortened.as_deref().unwrap_or(s),
@@ -797,7 +1018,9 @@ pub(crate) fn paint_box_opacity(
                     fs,
                     color,
                     font.synthetic_bold(),
+                    b.style.italic,
                     b.style.letter_spacing * scale,
+                    text_background,
                 );
                 let run_w = (end_x - x).max(0.0);
                 // A highlight pseudo (`::highlight(name)`/`::selection`) may carry its own underline.
@@ -900,6 +1123,7 @@ pub(crate) fn paint_box_opacity(
                     fs,
                     color,
                     font.synthetic_bold(),
+                    b.style.italic,
                     b.style.letter_spacing * scale,
                 );
             }
@@ -935,11 +1159,10 @@ pub(crate) fn paint_box_opacity(
         }
 
         // (d) Replaced image content: blit the decoded pixels into the content rect, scaled.
-        // (Axis-aligned transforms map the destination rect exactly; rotation is approximated by
-        // the bounding box.)
         if let layout::BoxContent::Image(node) = &b.content {
             let dst = xf_rect(xf, content.x, content.y, content.width, content.height);
-            if dst.y < clip_bottom as i32 {
+            let transformed = !axis || xf.a < 0. || xf.d < 0.;
+            if transformed || dst.y < clip_bottom as i32 {
                 // A <canvas> resolves to its rasterized display-list bitmap, an inline <svg> to its
                 // rasterized subtree bitmap, everything else to a decoded <img>. All composite
                 // identically.
@@ -948,6 +1171,7 @@ pub(crate) fn paint_box_opacity(
                     .or_else(|| svg_bitmaps.get(node))
                     .or_else(|| images.get(node).map(AsRef::as_ref))
                 {
+                    Some(img) if transformed => paint_transformed_image(fb, xf, b, img, opacity),
                     Some(img) => {
                         let saved = fb.clip;
                         // Replaced content clips to the inner curve even when
@@ -964,26 +1188,26 @@ pub(crate) fn paint_box_opacity(
                             Vec::new()
                         };
                         let mut target = dst;
-                        if let Some(fit) = b.style.image_fit.filter(|_| dst.w > 0 && dst.h > 0) {
-                            let fit = match fit {
-                                layout::ImageFit::Cover => style::BgSize::Cover,
-                                layout::ImageFit::Contain => style::BgSize::Contain,
-                            };
-                            let (w, h) = bg_tile_size(img, dst.w as u32, dst.h as u32, fit);
+                        if b.style.image_fit.is_some() && dst.w > 0 && dst.h > 0 {
+                            let (x, y, w, h) = image_target(b, img, dst.w as f32, dst.h as f32);
                             target.w = w.round() as i32;
                             target.h = h.round() as i32;
-                            target.x += (dst.w - target.w) / 2;
-                            target.y += (dst.h - target.h) / 2;
+                            target.x += x.round() as i32;
+                            target.y += y.round() as i32;
                             fb.clip = Some(intersect_clip(saved, dst));
                         }
-                        if opacity >= 0.999 {
-                            fb.blit_rgba(target, &img.rgba, img.w, img.h);
-                        } else {
-                            let mut scaled = img.rgba.clone();
-                            for px in scaled.as_chunks_mut::<4>().0 {
-                                px[3] = scale_alpha(px[3], opacity);
+                        if opacity >= 0.999 && b.style.image_filters.is_none() {
+                            if !video.as_mut().is_some_and(|v| v.reserve(fb, *node, target)) {
+                                fb.blit_rgba(target, &img.rgba, img.w, img.h);
                             }
-                            fb.blit_rgba(target, &scaled, img.w, img.h);
+                        } else {
+                            fb.blit_rgba_with(target, &img.rgba, img.w, img.h, |c| {
+                                image_sample(
+                                    c,
+                                    b.style.image_filters.as_deref().unwrap_or_default(),
+                                    opacity,
+                                )
+                            });
                         }
                         restore_rounded_corners(fb, corners);
                         fb.clip = saved;
@@ -1075,6 +1299,7 @@ pub(crate) fn paint_box_opacity(
             clip_top,
             clip_bottom,
             images,
+            video,
             canvas_bitmaps,
             svg_bitmaps,
             mask_bitmaps,
@@ -1095,31 +1320,68 @@ pub(crate) fn paint_box_opacity(
             } else {
                 None
             },
+            text_background,
             sel_styles,
         );
     }
     restore_rounded_corners(fb, corners);
     fb.clip = outer_clip;
     // Interpolate with the backdrop once, after all children have painted.
-    if let Some(mask) = mask {
-        mask.composite(fb);
+    if let Some(layer) = layer {
+        layer.composite_inverted(fb, invert);
+    }
+    if let Some((mask, gradient, dst)) = mask {
+        mask.composite_mask(fb, gradient, dst);
     }
 }
 
-struct MaskBackdrop<'a> {
-    gradient: &'a style::Gradient,
-    dst: Rect,
+/// Blur only the visible portion of the border box. Sampling from the
+/// existing framebuffer before painting the panel keeps its children sharp.
+fn blur_backdrop(fb: &mut Framebuffer, dst: Rect, radius: f32, sigma: f32, opacity: f32) {
+    let area = intersect_clip(
+        Some(intersect_clip(fb.clip, dst)),
+        Rect {
+            x: 0,
+            y: 0,
+            w: fb.width as i32,
+            h: fb.height as i32,
+        },
+    );
+    if area.w == 0 || area.h == 0 || sigma <= 0. {
+        return;
+    }
+    let corners = save_rounded_corners(fb, dst, radius);
+    let stride = fb.stride as usize;
+    let start = area.y as usize * stride + area.x as usize * 4;
+    let row_bytes = area.w as usize * 4;
+    let mut source = Vec::with_capacity(row_bytes * area.h as usize);
+    for row in fb.pixels[start..].chunks(stride).take(area.h as usize) {
+        source.extend_from_slice(&row[..row_bytes]);
+    }
+    let input = image::RgbaImage::from_raw(area.w as u32, area.h as u32, source).unwrap();
+    let blurred = image::imageops::fast_blur(&input, sigma.min(area.w.max(area.h) as f32));
+    for (row, samples) in fb.pixels[start..]
+        .chunks_mut(stride)
+        .zip(blurred.as_raw().chunks_exact(row_bytes))
+    {
+        if opacity >= 1. {
+            row[..row_bytes].copy_from_slice(samples);
+        } else {
+            for (old, &new) in row.iter_mut().zip(samples) {
+                *old = (*old as f32 + (new as f32 - *old as f32) * opacity).round() as u8;
+            }
+        }
+    }
+    restore_rounded_corners(fb, corners);
+}
+
+struct Backdrop {
     area: Rect,
     pixels: Vec<u8>,
 }
 
-impl<'a> MaskBackdrop<'a> {
-    fn capture(
-        fb: &mut Framebuffer,
-        gradient: &'a style::Gradient,
-        dst: Rect,
-        budget: usize,
-    ) -> Option<Self> {
+impl Backdrop {
+    fn capture(fb: &mut Framebuffer, dst: Rect, budget: usize) -> Option<Self> {
         let clip = intersect_clip(fb.clip, dst);
         let area = intersect_clip(
             Some(clip),
@@ -1144,21 +1406,49 @@ impl<'a> MaskBackdrop<'a> {
             let start = y as usize * fb.stride as usize + area.x as usize * 4;
             pixels.extend_from_slice(&fb.pixels[start..start + row_bytes]);
         }
-        Some(Self {
-            gradient,
-            dst,
-            area,
-            pixels,
-        })
+        Some(Self { area, pixels })
     }
 
-    fn composite(self, fb: &mut Framebuffer) {
-        let sample = gradient_sampler(self.gradient, self.dst);
+    fn for_each_row(&self, fb: &mut Framebuffer, mut visit: impl FnMut(i32, &mut [u8], &[u8])) {
         let area = self.area;
         let row_bytes = area.w as usize * 4;
         for (y, saved) in (area.y..area.y + area.h).zip(self.pixels.chunks_exact(row_bytes)) {
             let start = y as usize * fb.stride as usize + area.x as usize * 4;
             let row = &mut fb.pixels[start..start + row_bytes];
+            visit(y, row, saved);
+        }
+    }
+
+    fn composite_inverted(&self, fb: &mut Framebuffer, amount: f32) {
+        self.for_each_row(fb, |_, row, saved| {
+            for (pixel, old) in row
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(saved.as_chunks::<4>().0)
+            {
+                let alpha = pixel[3];
+                if alpha == 0 {
+                    pixel.copy_from_slice(old);
+                    continue;
+                }
+                // Source-over on transparent black accumulates premultiplied RGB.
+                // Inverting a premultiplied channel gives alpha - channel.
+                for i in 0..3 {
+                    let c = f32::from(pixel[i]);
+                    let filtered = c + amount * (f32::from(alpha) - 2. * c);
+                    pixel[i] = (filtered + f32::from(old[i]) * f32::from(255 - alpha) / 255.)
+                        .round() as u8;
+                }
+                pixel[3] = alpha + (u16::from(old[3]) * u16::from(255 - alpha) / 255) as u8;
+            }
+        });
+    }
+
+    fn composite_mask(&self, fb: &mut Framebuffer, gradient: &style::Gradient, dst: Rect) {
+        let sample = gradient_sampler(gradient, dst);
+        let area = self.area;
+        self.for_each_row(fb, |y, row, saved| {
             for (x, (pixel, old)) in row.chunks_mut(4).zip(saved.chunks(4)).enumerate() {
                 let alpha = sample(area.x as f32 + x as f32 + 0.5, y as f32 + 0.5).a as u32;
                 for (channel, backdrop) in pixel.iter_mut().zip(old) {
@@ -1166,7 +1456,7 @@ impl<'a> MaskBackdrop<'a> {
                         / 255) as u8;
                 }
             }
-        }
+        });
     }
 }
 
@@ -1225,7 +1515,7 @@ fn save_rounded_corners(fb: &Framebuffer, r: Rect, radius: f32) -> Vec<(usize, [
 }
 
 /// Intersect an optional existing clip rect with `r` (both device px) for nested overflow clipping.
-fn intersect_clip(prev: Option<Rect>, r: Rect) -> Rect {
+pub(crate) fn intersect_clip(prev: Option<Rect>, r: Rect) -> Rect {
     match prev {
         None => r,
         Some(p) => {
@@ -1801,7 +2091,12 @@ fn gradient_sampler(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> s
         style::Gradient::Linear { angle_deg, .. } => {
             let a = angle_deg.to_radians();
             // Direction the gradient progresses (toward 100%).
-            dirx = a.sin();
+            // sin(π) in f32 leaves a small horizontal drift at hard stops.
+            dirx = if angle_deg % 180.0 == 0.0 {
+                0.0
+            } else {
+                a.sin()
+            };
             diry = -a.cos();
             // Projection length so the gradient spans corner-to-corner along the axis.
             half_len = (dw * dirx.abs() + dh * diry.abs()) * 0.5;
@@ -1880,8 +2175,38 @@ pub(crate) fn paint_gradient_fill(
         .min(dst.h as f32 / 2.0)
         .max(0.0);
     let sample = gradient_sampler(grad, dst);
+    let vertical =
+        matches!(grad, style::Gradient::Linear { angle_deg, .. } if angle_deg % 180.0 == 0.0);
     for y in y0..y1 {
         let py = y as f32 + 0.5;
+        if vertical {
+            let col = sample(x0 as f32 + 0.5, py);
+            let mut left = x0;
+            let mut right = x1;
+            if r > 0.0 {
+                while left < right && !inside_round_rect(left as f32 + 0.5, py, dst, r) {
+                    left += 1;
+                }
+                while right > left && !inside_round_rect(right as f32 - 0.5, py, dst, r) {
+                    right -= 1;
+                }
+            }
+            fb.fill_rect(
+                Rect {
+                    x: left,
+                    y,
+                    w: right - left,
+                    h: 1,
+                },
+                Color {
+                    r: col.r,
+                    g: col.g,
+                    b: col.b,
+                    a: scale_alpha(col.a, opacity),
+                },
+            );
+            continue;
+        }
         let row = (y as u32 * fb.stride) as usize;
         for x in x0..x1 {
             let px = x as f32 + 0.5;
@@ -1984,15 +2309,14 @@ pub(crate) fn lerp_u8(a: u8, b: u8, f: f32) -> u8 {
         .clamp(0.0, 255.0) as u8
 }
 
-/// Outer shadows exclude the rounded border box. Inset shadows use an inner feathered band.
+/// Outer shadows exclude the border box. Sharp inset shadows follow the padding edge.
 pub(crate) fn paint_box_shadow(
     fb: &mut Framebuffer,
     xf: &Affine,
-    border: layout::Rect,
+    dimensions: &layout::Dimensions,
     radius: f32,
     sh: &style::BoxShadow,
     opacity: f32,
-    inset: bool,
 ) {
     let base_a = scale_alpha(sh.color.a, opacity);
     if base_a == 0 {
@@ -2004,7 +2328,8 @@ pub(crate) fn paint_box_shadow(
         b: sh.color.b,
         a,
     };
-    if !inset {
+    let border = dimensions.border_box();
+    if !sh.inset {
         // Outer: core rect = border box, offset by (dx,dy), inflated by spread.
         let bx = border.x + sh.dx - sh.spread;
         let by = border.y + sh.dy - sh.spread;
@@ -2021,6 +2346,34 @@ pub(crate) fn paint_box_shadow(
             0.
         };
         fb.fill_outer_shadow(core, core_radius, original, radius, sh.blur, col(base_a));
+    } else if sh.blur <= 0. {
+        let padding = dimensions.padding_box();
+        let clip = xf_rect(xf, padding.x, padding.y, padding.width, padding.height);
+        // The painter uses a single radius, exact for uniform borders.
+        let r = (radius.min(border.width.min(border.height) * 0.5) - dimensions.border.top).max(0.);
+        let scale = xf.a.abs();
+        if sh.dx == 0. && sh.dy == 0. {
+            fb.stroke_round_rect(clip, r * scale, sh.spread * scale, col(base_a));
+            return;
+        }
+
+        // Only the transparent hole moves. Subtract it from the fixed padding
+        // box using the same rounded coverage difference as an outer shadow.
+        let w = padding.width - 2. * sh.spread;
+        let h = padding.height - 2. * sh.spread;
+        if w <= 0. || h <= 0. {
+            fb.fill_round_rect(clip, r * scale, col(base_a));
+            return;
+        }
+        let hole = xf_rect(
+            xf,
+            padding.x + sh.dx + sh.spread,
+            padding.y + sh.dy + sh.spread,
+            w,
+            h,
+        );
+        let hole_radius = if r > 0. { (r - sh.spread).max(0.) } else { 0. };
+        fb.fill_outer_shadow(clip, r * scale, hole, hole_radius * scale, 0., col(base_a));
     } else {
         // Inset (best-effort): a feathered band just inside the border box, offset by (dx,dy).
         let inner = xf_rect(xf, border.x, border.y, border.width, border.height);
@@ -2110,44 +2463,46 @@ pub(crate) fn page_background(root: &layout::LayoutBox, root_scheme_dark: bool) 
     }
 }
 
-/// Draw a macOS-style overlay scrollbar (a semi-transparent rounded thumb on the right edge) when
-/// the document is taller than the viewport. `top` is the content area's top (device px), `viewport_h`
-/// its height, `content_h` the full document height, `scroll_y` the current offset — all device px.
+/// Draw a proportional overlay thumb on the right or bottom viewport edge.
 pub(crate) fn paint_scrollbar(
     fb: &mut Framebuffer,
-    top: f32,
-    viewport_h: f32,
-    content_h: f32,
-    scroll_y: f32,
+    horizontal: bool,
+    start: f32,
+    viewport: f32,
+    content: f32,
+    scroll: f32,
     scale: f32,
 ) {
-    if content_h <= viewport_h + 1.0 || viewport_h <= 1.0 {
-        return; // nothing to scroll
+    if content <= viewport + 1.0 || viewport <= 1.0 {
+        return;
     }
-    let w = (7.0 * scale).round().max(4.0);
-    let margin = 2.0 * scale;
-    let x = (fb.width as f32 - w - margin).round() as i32;
-    let min_thumb = 28.0 * scale;
-    let thumb_h = ((viewport_h / content_h) * viewport_h).clamp(min_thumb, viewport_h);
-    let max_off = (viewport_h - thumb_h).max(0.0);
-    let frac = (scroll_y / (content_h - viewport_h)).clamp(0.0, 1.0);
-    let y = (top + frac * max_off).round() as i32;
-    // Semi-transparent neutral grey reads on both light and dark pages.
-    let thumb = Color {
-        r: 128,
-        g: 128,
-        b: 128,
-        a: 150,
+    let thickness = (7. * scale).round().max(4.);
+    let cross = if horizontal { fb.height } else { fb.width };
+    let edge = (cross as f32 - thickness - 2. * scale).round() as i32;
+    let length = (viewport * viewport / content)
+        .max(28. * scale)
+        .min(viewport);
+    let fraction = (scroll / (content - viewport)).clamp(0., 1.);
+    let pos = (start + fraction * (viewport - length)).round() as i32;
+    let (x, y, w, h) = if horizontal {
+        (pos, edge, length, thickness)
+    } else {
+        (edge, pos, thickness, length)
     };
     fb.fill_round_rect(
         Rect {
             x,
             y,
             w: w.round() as i32,
-            h: thumb_h.round() as i32,
+            h: h.round() as i32,
         },
-        w / 2.0,
-        thumb,
+        thickness / 2.,
+        Color {
+            r: 128,
+            g: 128,
+            b: 128,
+            a: 150,
+        },
     );
 }
 
@@ -2182,7 +2537,7 @@ pub(crate) fn draw_text(
     px: f32,
     color: Color,
 ) -> f32 {
-    draw_text_spaced(fb, font, text, x, baseline_y, px, color, 0.0)
+    draw_run(fb, font, text, x, baseline_y, px, color, false, false, 0.0)
 }
 
 /// Like [`draw_text`] but adds `letter_spacing` px to the pen after each character. Returns the
@@ -2196,18 +2551,45 @@ pub(crate) fn draw_text_spaced(
     baseline_y: f32,
     px: f32,
     color: Color,
+    italic: bool,
     letter_spacing: f32,
+    fill: Option<&dyn Fn(i32, i32) -> Color>,
 ) -> f32 {
     let mut draw = |pen: f32, baseline_y: f32, g: &paint::GlyphBitmap| {
         for row in 0..g.height {
-            for col in 0..g.width {
-                let cov = g.coverage[row * g.width + col];
-                if cov == 0 {
-                    continue;
+            // Synthesize a 14-degree slant about the baseline. Interpolate
+            // coverage across columns so the shear preserves thin strokes
+            // without changing advances, kerning or selection geometry.
+            let y = g.top + row as i32;
+            let quarter_pixels = if italic { -y } else { 0 };
+            let start = pen as i32 + g.left + quarter_pixels.div_euclid(4);
+            let fraction = quarter_pixels.rem_euclid(4) as u16;
+            let pixels = &g.coverage[row * g.width..(row + 1) * g.width];
+            let mut blend = |col: usize, cov: u8| {
+                if cov != 0 {
+                    let (x, y) = (start + col as i32, baseline_y as i32 + y);
+                    if let Some(sample) = fill {
+                        fb.blend_coverage(x, y, cov, sample(x, y));
+                    }
+                    if color.a > 0 {
+                        fb.blend_coverage(x, y, cov, color);
+                    }
                 }
-                let dx = pen as i32 + g.left + col as i32;
-                let dy = baseline_y as i32 + g.top + row as i32;
-                fb.blend_coverage(dx, dy, cov, color);
+            };
+            if fraction == 0 {
+                for (col, &cov) in pixels.iter().enumerate() {
+                    blend(col, cov);
+                }
+            } else {
+                let mut prev = 0;
+                for (col, cov) in pixels.iter().copied().chain(std::iter::once(0)).enumerate() {
+                    let coverage = u16::from(cov);
+                    blend(
+                        col,
+                        ((coverage * (4 - fraction) + prev * fraction + 2) / 4) as u8,
+                    );
+                    prev = coverage;
+                }
             }
         }
     };

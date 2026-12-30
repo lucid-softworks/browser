@@ -2,7 +2,7 @@
 //! worker thread. Only owned pixels and plain data cross into the window event loop.
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug)]
@@ -15,8 +15,8 @@ pub enum Command {
         width: u32,
         height: u32,
         scale: f32,
+        dark: bool,
     },
-    Appearance(bool),
     Active(bool),
     Click {
         x: f32,
@@ -34,6 +34,7 @@ pub enum Command {
     Wheel {
         x: f32,
         y: f32,
+        dx: f32,
         dy: f32,
     },
     Scroll(f32),
@@ -90,8 +91,11 @@ pub struct Snapshot {
     // A fresh queue for each navigation isolates late completions from old JS sessions.
     pub requests: Arc<Mutex<VecDeque<Request>>>,
     pub frame: Option<Arc<Frame>>,
+    video: Option<engine::VideoLayer>,
     pub pip: Option<engine::PictureInPictureFrame>,
     pub url: String,
+    pub gateway: Option<engine::GatewayAddress>,
+    pub verified_ipfs: bool,
     pub title: String,
     pub loading: bool,
     pub error: Option<String>,
@@ -102,7 +106,9 @@ pub struct Snapshot {
 }
 
 pub enum Event {
+    ScriptPrompt(Option<mpsc::Sender<engine::ScriptDecision>>),
     OpenMail(String),
+    OpenTab(String),
     LeavePage,
     Clipboard(String),
     Select(engine::SelectHit),
@@ -113,11 +119,20 @@ pub enum Event {
 struct Mailbox {
     snapshot: Option<Snapshot>,
     events: VecDeque<Event>,
+    // Coalesce prompt updates separately so console bursts cannot evict a dismissal.
+    prompt: Option<Event>,
+}
+
+fn next_sequence() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 pub struct Worker {
+    // Window-side state, independent of the busy page worker.
+    presenting: Mutex<Option<Snapshot>>,
     interrupt: Arc<Mutex<Option<engine::InterruptHandle>>>,
-    commands: mpsc::SyncSender<Message>,
+    commands: Arc<Commands>,
     mailbox: Arc<Mutex<Mailbox>>,
     shutdown: Arc<AtomicBool>,
 }
@@ -127,14 +142,60 @@ enum Message {
     Barrier(mpsc::Sender<()>),
 }
 
+// A resize updates the last queued viewport in place. Reserve one extra
+// slot so even a full input queue can accept the final size of a drag.
+const INPUT_LIMIT: usize = 256;
+
+#[derive(Default)]
+struct Commands {
+    pending: Mutex<VecDeque<Message>>,
+    ready: Condvar,
+}
+
+impl Commands {
+    fn push(&self, message: Message) -> bool {
+        let mut queue = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            (queue.back(), &message),
+            (
+                Some(Message::Command(Command::Viewport { .. })),
+                Message::Command(Command::Viewport { .. })
+            ) | (
+                Some(Message::Command(Command::Move { .. })),
+                Message::Command(Command::Move { .. })
+            )
+        ) {
+            queue.pop_back();
+        } else if queue.len() >= INPUT_LIMIT
+            && !matches!(message, Message::Command(Command::Viewport { .. }))
+        {
+            return false;
+        }
+        queue.push_back(message);
+        self.ready.notify_one();
+        true
+    }
+
+    fn receive(&self, timeout: Duration) -> Option<Message> {
+        let queue = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut queue, _) = self
+            .ready
+            .wait_timeout_while(queue, timeout, |q| q.is_empty())
+            .unwrap_or_else(|e| e.into_inner());
+        queue.pop_front()
+    }
+}
+
 impl Worker {
     pub fn spawn(
         repaint: Arc<dyn Fn() + Send + Sync>,
         picture_in_picture: bool,
+        interactive: bool,
     ) -> std::io::Result<Self> {
         let interrupt = Arc::new(Mutex::new(None));
         let thread_interrupt = interrupt.clone();
-        let (commands, receiver) = mpsc::sync_channel(256);
+        let commands = Arc::new(Commands::default());
+        let receiver = commands.clone();
         let mailbox = Arc::new(Mutex::new(Mailbox::default()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let worker_mailbox = mailbox.clone();
@@ -145,9 +206,19 @@ impl Worker {
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let tab = Tab::new(worker_mailbox.clone(), repaint.clone(),picture_in_picture);
+                    if interactive {
+                        let repaint = repaint.clone();
+                        let prompts = worker_mailbox.clone();
+                        tab.engine.set_script_prompt(Arc::new(move |reply| {
+                            prompts.lock().unwrap_or_else(|e| e.into_inner()).prompt =
+                                Some(Event::ScriptPrompt(reply));
+                            repaint();
+                        }));
+                    }
                     *thread_interrupt.lock().unwrap_or_else(|e| e.into_inner()) = Some(tab.engine.interrupt_handle());
                     tab.run(receiver, &worker_shutdown);
                 }));
+                worker_shutdown.store(true, Ordering::Relaxed);
                 if result.is_err() {
                     let mut mailbox = worker_mailbox.lock().unwrap_or_else(|e| e.into_inner());
                     let mut snapshot = mailbox.snapshot.take().unwrap_or_default();
@@ -159,6 +230,7 @@ impl Worker {
                 }
             })?;
         Ok(Self {
+            presenting: Mutex::default(),
             interrupt,
             commands,
             mailbox,
@@ -168,8 +240,7 @@ impl Worker {
 
     /// False means the tab has closed or its input queue is full; the UI must not block waiting.
     pub fn send(&self, command: Command) -> bool {
-        !self.shutdown.load(Ordering::Relaxed)
-            && self.commands.try_send(Message::Command(command)).is_ok()
+        !self.shutdown.load(Ordering::Relaxed) && self.commands.push(Message::Command(command))
     }
 
     /// Wait for earlier commands and their rendered frame to reach the mailbox. This is only
@@ -178,25 +249,45 @@ impl Worker {
     pub fn synchronize(&self, timeout: Duration) -> bool {
         let (reply, received) = mpsc::channel();
         !self.shutdown.load(Ordering::Relaxed)
-            && self.commands.try_send(Message::Barrier(reply)).is_ok()
+            && self.commands.push(Message::Barrier(reply))
             && received.recv_timeout(timeout).is_ok()
     }
 
     pub fn take_snapshot(&self) -> Option<Snapshot> {
-        self.mailbox
+        let pending = self
+            .mailbox
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .snapshot
-            .take()
+            .take();
+        let mut presenting = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = pending.is_some();
+        if let Some(snapshot) = pending {
+            if snapshot.video.is_none() || snapshot.loading || snapshot.error.is_some() {
+                *presenting = None;
+                return Some(snapshot);
+            }
+            *presenting = Some(snapshot);
+        }
+        let snapshot = presenting.as_mut()?;
+        let frame = snapshot.frame.as_ref()?;
+        if let Some(rgba) = snapshot.video.as_mut()?.refresh(&frame.rgba) {
+            snapshot.frame = Some(Arc::new(Frame {
+                width: frame.width,
+                height: frame.height,
+                rgba,
+                sequence: next_sequence(),
+            }));
+        } else if !changed {
+            return None;
+        }
+        Some(snapshot.clone())
     }
 
     pub fn drain_events(&self) -> Vec<Event> {
-        self.mailbox
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .events
-            .drain(..)
-            .collect()
+        let mut mailbox = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
+        let prompt = mailbox.prompt.take();
+        mailbox.events.drain(..).chain(prompt).collect()
     }
 }
 
@@ -211,7 +302,7 @@ impl Drop for Worker {
         {
             handle.shutdown();
         }
-        let _ = self.commands.try_send(Message::Command(Command::Close));
+        self.commands.push(Message::Command(Command::Close));
         // The sticky interpreter interrupt stops author loops. Never block the window waiting
         // for a host network operation to return; the tab thread owns its final teardown.
     }
@@ -219,7 +310,7 @@ impl Drop for Worker {
 
 #[derive(Default)]
 struct History {
-    entries: Vec<String>,
+    entries: Vec<engine::HistoryEntry>,
     index: Option<usize>,
 }
 impl History {
@@ -228,16 +319,21 @@ impl History {
             return;
         }
         self.entries.truncate(self.index.map_or(0, |i| i + 1));
-        self.entries.push(url);
+        self.entries.push(engine::HistoryEntry::new(url));
         self.index = Some(self.entries.len() - 1);
     }
     fn current(&self) -> Option<&str> {
-        self.index.map(|i| self.entries[i].as_str())
+        self.index.map(|i| self.entries[i].url.as_str())
+    }
+    fn remember_scroll(&mut self, engine: &engine::Engine) {
+        if let Some(i) = self.index {
+            self.entries[i].scroll = engine.history_scroll();
+        }
     }
     fn back(&mut self) -> Option<String> {
         let i = self.index?.checked_sub(1)?;
         self.index = Some(i);
-        Some(self.entries[i].clone())
+        Some(self.entries[i].url.clone())
     }
     fn forward(&mut self) -> Option<String> {
         let i = self.index? + 1;
@@ -245,11 +341,11 @@ impl History {
             return None;
         }
         self.index = Some(i);
-        Some(self.entries[i].clone())
+        Some(self.entries[i].url.clone())
     }
     fn replace(&mut self, url: String) {
         if let Some(i) = self.index {
-            self.entries[i] = url;
+            self.entries[i].url = url;
         } else {
             self.push(url);
         }
@@ -269,7 +365,6 @@ struct Tab {
     mailbox: Arc<Mutex<Mailbox>>,
     repaint: Arc<dyn Fn() + Send + Sync>,
     active: bool,
-    sequence: u64,
     console_count: usize,
     network_scope: Option<engine::NetworkScope>,
 }
@@ -287,9 +382,12 @@ impl Tab {
         });
         let mut engine = engine::Engine::with_default_font(font.clone());
         engine.set_audio_output(crate::audio::open);
+        engine.enable_background_media();
+        engine.set_video_waker(repaint.clone());
         if picture_in_picture {
             engine.enable_picture_in_picture();
         }
+        engine.defer_startup_tasks();
         engine.prepare_navigation();
         Self {
             engine,
@@ -298,13 +396,12 @@ impl Tab {
             mailbox,
             repaint,
             active: true,
-            sequence: 0,
             console_count: 0,
             network_scope: None,
         }
     }
 
-    fn store_frame(frame: engine::Framebuffer, sequence: &mut u64, snapshot: &mut Snapshot) {
+    fn store_frame(frame: engine::Framebuffer, snapshot: &mut Snapshot) {
         let row_bytes = frame.width as usize * 4;
         let rgba = if frame.stride as usize == row_bytes {
             frame.pixels
@@ -315,19 +412,20 @@ impl Tab {
                 .flat_map(|row| row[..row_bytes].iter().copied())
                 .collect()
         };
-        *sequence = sequence.wrapping_add(1);
+        snapshot.video = None;
         snapshot.frame = Some(Arc::new(Frame {
             width: frame.width,
             height: frame.height,
             rgba,
-            sequence: *sequence,
+            sequence: next_sequence(),
         }));
     }
 
     fn publish(&mut self, render: bool) {
         if render {
             let frame = self.engine.render_owned();
-            Self::store_frame(frame, &mut self.sequence, &mut self.snapshot);
+            Self::store_frame(frame, &mut self.snapshot);
+            self.snapshot.video = self.engine.take_video_layer();
         }
         self.snapshot.pip = if self.snapshot.loading {
             None
@@ -338,6 +436,10 @@ impl Tab {
         self.snapshot.can_forward = self.history.can_forward();
         self.snapshot.text_focus = self.engine.has_text_focus();
         if !self.snapshot.loading {
+            if self.engine.script_execution_stopped() {
+                self.snapshot.error =
+                    Some("Scripts stopped. Reload the page to run them again.".into());
+            }
             self.snapshot.title = self.engine.title().unwrap_or_else(|| "New Tab".into());
         }
         let logs = self.engine.console_lines();
@@ -366,6 +468,18 @@ impl Tab {
     }
 
     fn navigate(&mut self, url: String, new_entry: bool) {
+        self.navigate_with_body(url, new_entry, None, None)
+    }
+    fn navigate_with_body(
+        &mut self,
+        url: String,
+        new_entry: bool,
+        body: Option<&str>,
+        scroll: Option<(f32, f32)>,
+    ) {
+        if new_entry {
+            self.history.remember_scroll(&self.engine);
+        }
         self.snapshot.document_id += 1;
         self.network_scope = None;
         self.snapshot.requests = Default::default();
@@ -393,6 +507,8 @@ impl Tab {
         );
         // Ignore any not-yet-published old-document logs when publishing the loading snapshot.
         self.console_count = self.engine.console_lines().len();
+        self.snapshot.gateway = engine::GatewayAddress::from_input(&url);
+        self.snapshot.verified_ipfs = false;
         self.snapshot.url = url.clone();
         self.snapshot.loading = true;
         self.snapshot.error = None;
@@ -401,15 +517,28 @@ impl Tab {
         // A preview supersedes the previous page. Reclaim its allocation only
         // if neither the UI nor the mailbox still holds the old pixels.
         let previous = self.snapshot.frame.clone();
-        let status = self.engine.load_page(&url, |frame| {
-            Self::store_frame(frame, &mut self.sequence, &mut self.snapshot);
+        let status = self.engine.load_page_with_body(&url, body, |frame| {
+            // Wait for the committed origin before showing redirected content
+            // under a decentralized address.
+            if self.snapshot.gateway.is_some() {
+                return;
+            }
+            Self::store_frame(frame, &mut self.snapshot);
             self.mailbox
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .snapshot = Some(self.snapshot.clone());
             (self.repaint)();
         });
-        let final_url = self.engine.current_url().unwrap_or(&url).to_owned();
+        let destination = self.engine.current_url().unwrap_or(&url);
+        self.snapshot.verified_ipfs = self.engine.verified_ipfs();
+        let final_url = self
+            .snapshot
+            .gateway
+            .as_ref()
+            .and_then(|g| g.display(destination))
+            .unwrap_or_else(|| destination.to_owned());
+        self.snapshot.gateway = engine::GatewayAddress::from_input(&final_url);
         if new_entry {
             self.history.push(final_url.clone());
         } else {
@@ -423,15 +552,25 @@ impl Tab {
             .and_then(Arc::into_inner)
             .map(|frame| frame.rgba)
             .unwrap_or_default();
+        self.engine.restore_history_scroll(scroll);
         let frame = self.engine.render_reusing(pixels);
-        Self::store_frame(frame, &mut self.sequence, &mut self.snapshot);
+        Self::store_frame(frame, &mut self.snapshot);
         self.publish(false);
         self.engine.prepare_navigation();
     }
 
-    fn follow_page_navigation(&mut self, activated_mail: Option<&str>) {
+    fn follow_page_navigation(&mut self, shutdown: &AtomicBool, activated_mail: Option<&str>) {
+        // A load or tick can finish with a pending refresh after the tab closes.
+        if shutdown.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(url) = self.engine.take_new_tab_request() {
+            if self.active {
+                self.event(Event::OpenTab(url));
+            }
+        }
         // One request per event-loop turn keeps a redirecting page from starving commands.
-        if let Some((url, replace)) = self.engine.take_navigation_request() {
+        if let Some((url, replace, body)) = self.engine.take_navigation_with_body() {
             if url
                 .get(..7)
                 .is_some_and(|s| s.eq_ignore_ascii_case("mailto:"))
@@ -441,7 +580,20 @@ impl Tab {
                 }
                 return;
             }
-            if engine::Engine::is_fragment_navigation(&self.snapshot.url, &url) {
+            let current = self
+                .snapshot
+                .gateway
+                .as_ref()
+                .map_or(self.snapshot.url.as_str(), |g| g.target.as_str());
+            let fragment = body.is_none() && engine::Engine::is_fragment_navigation(current, &url);
+            let url = self
+                .snapshot
+                .gateway
+                .as_ref()
+                .and_then(|g| g.display(&url))
+                .unwrap_or(url);
+            if fragment {
+                self.snapshot.gateway = engine::GatewayAddress::from_input(&url);
                 if replace {
                     self.history.replace(url.clone());
                 } else {
@@ -450,22 +602,28 @@ impl Tab {
                 self.snapshot.url = url;
                 self.publish(true);
             } else {
-                self.navigate(url, !replace);
+                self.navigate_with_body(url, !replace, body.as_deref(), None);
             }
         }
     }
 
-    fn traverse_history_url(&mut self, url: String) {
-        if self.engine.traverse_same_document_history(&url) {
+    fn traverse_history_url(&mut self, url: String, delta: isize) {
+        let gateway = engine::GatewayAddress::from_input(&url);
+        let target = gateway.as_ref().map_or(url.as_str(), |g| g.target.as_str());
+        if self.engine.traverse_history_entry(target, delta) {
+            self.snapshot.gateway = gateway;
             self.snapshot.url = url;
             self.publish(true);
         } else {
-            self.navigate(url, false);
+            let scroll = self
+                .history
+                .index
+                .and_then(|i| self.history.entries[i].scroll);
+            self.navigate_with_body(url, false, None, scroll);
         }
     }
 
-    fn run(mut self, receiver: mpsc::Receiver<Message>, shutdown: &AtomicBool) {
-        let mut pending = None;
+    fn run(mut self, receiver: Arc<Commands>, shutdown: &AtomicBool) {
         let mut last_tick = Instant::now();
         while !shutdown.load(Ordering::Relaxed) {
             let delay =
@@ -474,42 +632,21 @@ impl Tab {
                 } else {
                     Duration::from_millis(250)
                 };
-            let received = match pending.take() {
-                Some(command) => Ok(command),
-                None => receiver.recv_timeout(delay.saturating_sub(last_tick.elapsed())),
-            };
-            match received {
-                Ok(Message::Command(Command::Close))
-                | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Ok(Message::Barrier(reply)) => {
+            let message = receiver.receive(delay.saturating_sub(last_tick.elapsed()));
+            // Close can be queued behind a navigation while receive is waiting.
+            if shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+            match message {
+                Some(Message::Command(Command::Close)) => break,
+                Some(Message::Barrier(reply)) => {
                     self.engine.tick();
-                    self.follow_page_navigation(None);
+                    self.follow_page_navigation(shutdown, None);
                     self.publish(true);
                     last_tick = Instant::now();
                     let _ = reply.send(());
                 }
-                Ok(Message::Command(mut command)) => {
-                    // Drop obsolete adjacent resize/motion requests, but never reorder a click,
-                    // key, or navigation around a viewport change.
-                    if matches!(command, Command::Move { .. } | Command::Viewport { .. }) {
-                        while let Ok(next) = receiver.try_recv() {
-                            if matches!(
-                                (&command, &next),
-                                (Command::Move { .. }, Message::Command(Command::Move { .. }))
-                                    | (
-                                        Command::Viewport { .. },
-                                        Message::Command(Command::Viewport { .. })
-                                    )
-                            ) {
-                                if let Message::Command(next) = next {
-                                    command = next;
-                                }
-                            } else {
-                                pending = Some(next);
-                                break;
-                            }
-                        }
-                    }
+                Some(Message::Command(command)) => {
                     // Bind the handoff to the actual link before page handlers
                     // run. Never carry activation across timers or other commands.
                     let link = match &command {
@@ -519,19 +656,27 @@ impl Tab {
                     };
                     self.handle(command);
                     if let Some(mail) = link.filter(|url| url.starts_with("mailto:")) {
-                        self.follow_page_navigation(Some(&mail));
+                        self.follow_page_navigation(shutdown, Some(&mail));
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                None => {}
             }
             // A steady stream of mouse/scroll commands must not starve page timers.
             if last_tick.elapsed() >= delay && !shutdown.load(Ordering::Relaxed) {
-                if self.engine.tick() {
-                    self.publish(true);
-                }
+                // Measure from the start of the turn. A slow page must not
+                // pay another whole frame interval after it finishes painting.
                 last_tick = Instant::now();
+                if self.engine.tick() {
+                    if let Some(frame) = self.engine.take_framebuffer() {
+                        Self::store_frame(frame, &mut self.snapshot);
+                        self.snapshot.video = self.engine.take_video_layer();
+                        self.publish(false);
+                    } else {
+                        self.publish(true);
+                    }
+                }
             }
-            self.follow_page_navigation(None);
+            self.follow_page_navigation(shutdown, None);
         }
     }
 
@@ -542,14 +687,16 @@ impl Tab {
                 return;
             }
             Command::Back => {
+                self.history.remember_scroll(&self.engine);
                 if let Some(url) = self.history.back() {
-                    self.traverse_history_url(url);
+                    self.traverse_history_url(url, -1);
                 }
                 return;
             }
             Command::Forward => {
+                self.history.remember_scroll(&self.engine);
                 if let Some(url) = self.history.forward() {
-                    self.traverse_history_url(url);
+                    self.traverse_history_url(url, 1);
                 }
                 return;
             }
@@ -563,11 +710,9 @@ impl Tab {
                 width,
                 height,
                 scale,
+                dark,
             } => {
                 self.engine.set_viewport(width, height, scale);
-                self.snapshot.document_id != 0
-            }
-            Command::Appearance(dark) => {
                 self.engine.set_color_scheme(dark);
                 self.snapshot.document_id != 0
             }
@@ -593,7 +738,8 @@ impl Tab {
                 }
                 dirty
             }
-            Command::Wheel { x, y, dy } => {
+            Command::Wheel { x, y, dx, dy } => {
+                self.engine.scroll_horizontal_at(x, y, dx);
                 self.engine.scroll_at(x, y, dy);
                 true
             }
@@ -684,7 +830,7 @@ mod tests {
             "function spin(n) { var i = 0; while (i < n) i++; return i; }
              for (var k = 0; k < 100; k++) spin(k); spin(Infinity);",
         ] {
-            let worker = Worker::spawn(Arc::new(|| {}), false).unwrap();
+            let worker = Worker::spawn(Arc::new(|| {}), false, false).unwrap();
             assert!(worker.send(Command::Navigate("about:blank".into())));
             assert!(worker.synchronize(Duration::from_secs(15)));
             let mailbox = Arc::downgrade(&worker.mailbox);
@@ -719,11 +865,55 @@ mod tests {
     }
 
     #[test]
+    fn close_during_load_cancels_pending_refresh() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        let worker = Worker::spawn(Arc::new(|| {}), false, false).unwrap();
+        let mailbox = worker.mailbox.clone();
+        let commands = Arc::downgrade(&worker.commands);
+        assert!(worker.send(Command::Navigate(url.clone())));
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (socket, _) = server.accept().unwrap();
+            for line in BufReader::new(&socket).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            drop(server);
+            tx.send(socket).unwrap();
+        });
+        let mut socket = rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        // Close before releasing the first response. Even an unreachable
+        // refresh destination would increment document_id if followed.
+        drop(worker);
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n\
+             <title>First</title><meta http-equiv=refresh content='0;url=/next'>"
+        )
+        .unwrap();
+        drop(socket);
+        let start = Instant::now();
+        while commands.strong_count() != 0 {
+            assert!(start.elapsed() < Duration::from_secs(15));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mailbox = mailbox.lock().unwrap();
+        let snapshot = mailbox.snapshot.as_ref().unwrap();
+        assert_eq!(snapshot.url, url);
+        assert_eq!(snapshot.title, "First");
+        assert_eq!(snapshot.document_id, 1);
+    }
+
+    #[test]
     fn early_frame_precedes_script_and_network_includes_js_requests() {
         use std::io::{BufRead, BufReader, Write};
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", server.local_addr().unwrap());
-        let worker = Worker::spawn(Arc::new(|| {}), false).unwrap();
+        let worker = Worker::spawn(Arc::new(|| {}), false, false).unwrap();
         assert!(worker.send(Command::Navigate(url.clone())));
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -770,7 +960,23 @@ mod tests {
         drop(script);
         let loaded = wait_for(&worker, |s| !s.loading && s.title == "Early");
         assert!(loaded.frame.unwrap().sequence > preview.frame.unwrap().sequence);
-        let requests = loaded.requests.lock().unwrap();
+        // The first interactive frame can precede completion of the script's fetch.
+        let start = Instant::now();
+        let requests = loop {
+            let requests = loaded.requests.lock().unwrap();
+            if requests
+                .iter()
+                .any(|r| !r.data.pending && r.data.entry.url.ends_with("/data"))
+            {
+                break requests;
+            }
+            drop(requests);
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "missing completed /data request"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
         let paths: Vec<_> = requests
             .iter()
             .filter(|r| !r.data.pending)
@@ -787,11 +993,12 @@ mod tests {
 
     #[test]
     fn engine_stays_off_ui_and_produces_owned_frames() {
-        let worker = Worker::spawn(Arc::new(|| {}), false).unwrap();
+        let worker = Worker::spawn(Arc::new(|| {}), false, false).unwrap();
         assert!(worker.send(Command::Viewport {
             width: 320,
             height: 200,
-            scale: 1.5
+            scale: 1.5,
+            dark: false,
         }));
         assert!(worker.send(Command::Navigate("about:blank".into())));
         let snapshot = wait_for(&worker, |s| !s.loading && s.url == "about:blank");
@@ -817,18 +1024,67 @@ mod tests {
     }
 
     #[test]
+    fn drag_coalesces_until_input_and_retains_the_final_viewport_at_capacity() {
+        let queue = Commands::default();
+        let viewport = |width| {
+            Message::Command(Command::Viewport {
+                width,
+                height: 800,
+                scale: 1.0,
+                dark: width == 1100,
+            })
+        };
+        for width in (1200..=1280).rev() {
+            assert!(queue.push(viewport(width)));
+        }
+        for _ in 1..INPUT_LIMIT {
+            assert!(queue.push(Message::Command(Command::Click { x: 1., y: 2. })));
+        }
+        assert!(!queue.push(Message::Command(Command::Reload)));
+        for width in (1100..1200).rev() {
+            assert!(queue.push(viewport(width)));
+        }
+        let next = || queue.receive(Duration::ZERO);
+        assert!(matches!(
+            next(),
+            Some(Message::Command(Command::Viewport {
+                width: 1200,
+                dark: false,
+                ..
+            }))
+        ));
+        for _ in 1..INPUT_LIMIT {
+            assert!(matches!(
+                next(),
+                Some(Message::Command(Command::Click { .. }))
+            ));
+        }
+        assert!(matches!(
+            next(),
+            Some(Message::Command(Command::Viewport {
+                width: 1100,
+                dark: true,
+                ..
+            }))
+        ));
+        assert!(next().is_none());
+    }
+
+    #[test]
     fn synchronization_publishes_prior_input_before_acknowledging() {
-        let worker = Worker::spawn(Arc::new(|| {}), false).unwrap();
+        let worker = Worker::spawn(Arc::new(|| {}), false, false).unwrap();
         assert!(worker.send(Command::Navigate("about:blank".into())));
         assert!(worker.send(Command::Viewport {
             width: 250,
             height: 150,
-            scale: 1.0
+            scale: 1.0,
+            dark: false,
         }));
         assert!(worker.send(Command::Viewport {
             width: 300,
             height: 200,
-            scale: 1.0
+            scale: 1.0,
+            dark: false,
         }));
         assert!(worker.send(Command::Eval(
             "document.body.style.backgroundColor = 'red'; 'before barrier'".into()
@@ -860,7 +1116,7 @@ mod tests {
             .replace('\\', "/");
         let absolute = absolute.strip_prefix("//?/").unwrap_or(&absolute);
         let url = format!("file:///{}", absolute.trim_start_matches('/'));
-        let worker = Worker::spawn(Arc::new(|| {}), false).unwrap();
+        let worker = Worker::spawn(Arc::new(|| {}), false, false).unwrap();
         assert!(worker.send(Command::Navigate(url.clone())));
         wait_for(&worker, |s| !s.loading && s.url == url);
         let mails = |command| {
@@ -897,6 +1153,43 @@ mod tests {
     }
 
     #[test]
+    fn wheel_and_back_restore_both_viewport_axes() {
+        let path = std::env::temp_dir().join(format!("worker-wide-{}.html", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"<!doctype html><body style="margin:0;width:4800px;height:3200px">catalog</body>"#,
+        )
+        .unwrap();
+        let absolute = path
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let absolute = absolute.strip_prefix("//?/").unwrap_or(&absolute);
+        let url = format!("file:///{}", absolute.trim_start_matches('/'));
+        let worker = Worker::spawn(Arc::new(|| {}), false, false).unwrap();
+        assert!(worker.send(Command::Navigate(url.clone())));
+        wait_for(&worker, |s| !s.loading && s.url == url);
+        assert!(worker.send(Command::Wheel {
+            x: 10.,
+            y: 10.,
+            dx: 950.,
+            dy: 600.
+        }));
+        let offsets = || Command::Eval("[scrollX,scrollY].join()".into());
+        assert!(worker.send(offsets()));
+        wait_for_console(&worker, "950,600");
+        assert!(worker.send(Command::Navigate("about:blank".into())));
+        wait_for(&worker, |s| !s.loading && s.url == "about:blank");
+        assert!(worker.send(Command::Back));
+        wait_for(&worker, |s| !s.loading && s.url == url);
+        assert!(worker.send(offsets()));
+        wait_for_console(&worker, "950,600");
+        drop(worker);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn loaded_page_receives_clicks_and_text() {
         let path = std::env::temp_dir().join(format!("browser-worker-{}.html", std::process::id()));
         std::fs::write(&path, r#"<!doctype html><body>
@@ -911,7 +1204,7 @@ mod tests {
             .replace('\\', "/");
         let absolute = absolute.strip_prefix("//?/").unwrap_or(&absolute);
         let url = format!("file:///{}", absolute.trim_start_matches('/'));
-        let worker = Worker::spawn(Arc::new(|| {}), false).unwrap();
+        let worker = Worker::spawn(Arc::new(|| {}), false, false).unwrap();
         assert!(worker.send(Command::Navigate(url.clone())));
         wait_for(&worker, |s| !s.loading && s.url == url);
         assert!(worker.send(Command::Click { x: 30.0, y: 25.0 }));
@@ -945,3 +1238,6 @@ mod tests {
         panic!("worker did not return {expected:?}");
     }
 }
+
+#[cfg(test)]
+mod gateway_tests;
