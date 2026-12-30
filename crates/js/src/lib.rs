@@ -14704,6 +14704,35 @@ mod tests {
     }
 
     #[test]
+    fn select_prototype_accessors_update_the_receivers_live_selection() {
+        let doc = html::parse("<select><option>A</option><option>B</option></select>");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const s = document.querySelector('select');
+                const proto = HTMLSelectElement.prototype;
+                const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+                const selected = s.selectedOptions;
+                descriptor.set.call(s, 'B');
+                const log = [Object.hasOwn(s, 'value'), descriptor.get.call(s),
+                    s.selectedIndex, selected[0] === s.options[1]];
+                for (const key of ['value','options','selectedOptions','selectedIndex']) {
+                    const d = Object.getOwnPropertyDescriptor(proto, key);
+                    try { d.get.call(document.body); } catch (e) { log.push(e.name); }
+                }
+                try { descriptor.set.call(document.body, 'A'); } catch (e) { log.push(e.name); }
+                log.join('|')
+            "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("false|B|1|true|TypeError|TypeError|TypeError|TypeError|TypeError")
+        );
+    }
+
+    #[test]
     fn select_wrappers_update_live_selected_options_without_changing_defaults() {
         let doc = html::parse(
             "<select><button><selectedcontent></selectedcontent></button><option selected>A</option><div><option selected>B</option></div></select>",

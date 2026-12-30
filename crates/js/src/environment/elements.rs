@@ -393,6 +393,12 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let global = ctx.global_this();
     hidden(ctx, &global, "Option", ctor)?;
     let select = prototype(ctx, "HTMLSelectElement")?;
+    controls::install_accessors(
+        ctx,
+        &select,
+        "select",
+        "value options selectedOptions selectedIndex",
+    );
     let add = ctx.new_native_fn("add", 1, Rc::new(controls::add_option));
     hidden(ctx, &select, "add", add)?;
     let input = prototype(ctx, "HTMLInputElement")?;
