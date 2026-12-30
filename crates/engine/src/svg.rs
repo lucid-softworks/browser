@@ -1140,6 +1140,15 @@ fn render_element_body(
             _ => return,
         };
         let tag = el.tag.to_ascii_lowercase();
+        // Inline SVG descendants share the root layout box. Prune hidden
+        // shapes and groups here, while leaving definitions available by ID.
+        if context
+            .styles
+            .and_then(|styles| styles.get(&child))
+            .is_some_and(|s| s.display == style::Display::None)
+        {
+            return;
+        }
         // Conditional processing: an element with unsatisfied requiredExtensions/systemLanguage is
         // not rendered (and prunes its subtree).
         if !conditional_ok(el) {
@@ -2604,6 +2613,19 @@ mod tests {
             0,
             "the original defs rect is not drawn in place"
         );
+    }
+
+    #[test]
+    fn hidden_svg_groups_and_paths_do_not_paint() {
+        let doc = html::parse(
+            r#"<svg width="30" height="10"><g class="off"><rect width="10" height="10"/></g>
+            <path class="off" d="M10 0H20V10H10Z"/><rect x="20" width="10" height="10"/></svg>"#,
+        );
+        let styles = style::cascade(&doc, &[css::parse(".off { display:none }")]);
+        let img = rasterize_svg(&doc, svg_id(&doc), 30, 10, None, Some(&styles));
+        assert_eq!(px(&img, 5, 5).3, 0);
+        assert_eq!(px(&img, 15, 5).3, 0);
+        assert_eq!(px(&img, 25, 5).3, 255);
     }
 
     #[test]

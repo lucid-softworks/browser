@@ -426,6 +426,13 @@ pub(crate) fn set_script_focus(id: Option<usize>) {
     style::set_interaction_state(hover, id);
 }
 
+/// Pointer input can change focus on the engine thread between commands.
+/// Selector matching on the runtime thread need not trigger a style pass.
+pub(crate) fn sync_interaction_state() {
+    let (hover, focus) = with_data(|d| d.interaction);
+    style::set_interaction_state(hover, focus);
+}
+
 pub(crate) fn focused_node() -> Option<usize> {
     with_data(|d| d.interaction.1)
 }

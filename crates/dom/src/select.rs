@@ -3,6 +3,24 @@
 use super::{Document, NodeData, NodeId};
 
 impl Document {
+    pub fn disabled_by_fieldset(&self, mut id: NodeId) -> bool {
+        while let Some(parent) = self.get(id).parent {
+            let node = self.get(parent);
+            if matches!(&node.data, NodeData::Element(e) if e.tag == "fieldset" && e.attrs.contains_key("disabled"))
+            {
+                // Only descendants of the fieldset's first legend are exempt.
+                let legend = node.children.iter().find(
+                    |&&n| matches!(&self.get(n).data, NodeData::Element(e) if e.tag == "legend"),
+                );
+                if legend != Some(&id) {
+                    return true;
+                }
+            }
+            id = parent;
+        }
+        false
+    }
+
     fn control_tag(&self, id: NodeId) -> &str {
         match &self.get(id).data {
             NodeData::Element(e) if e.namespace.is_none() => &e.tag,

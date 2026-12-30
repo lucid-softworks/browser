@@ -74,7 +74,7 @@ fn candidate(ctx: &mut Ctx, el: &Value) -> Js<bool> {
         "select" => false,
         _ => true,
     };
-    if barred || doc.control_disabled(id) || clear::disabled_by_fieldset(&doc, id) {
+    if barred || doc.control_disabled(id) || doc.disabled_by_fieldset(id) {
         return Ok(false);
     }
     let mut parent = doc.get(id).parent;
