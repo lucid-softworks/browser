@@ -418,6 +418,7 @@ pub(crate) fn document_base_url(doc: &dom::Document, page_url: &str) -> String {
 
 #[derive(PartialEq)]
 struct SheetSource {
+    import_media: Vec<std::sync::Arc<str>>,
     shadow_root: Option<usize>,
     css: Rc<str>,
     base: String,
@@ -504,6 +505,7 @@ pub(crate) fn collect_author_sheets(
     /// the URL relative `url(...)`s in this sheet resolve against (the sheet's own URL).
     #[derive(Clone)]
     struct SheetEntry {
+        import_media: Vec<std::sync::Arc<str>>,
         media: Option<String>,
         title: Option<String>,
         alternate: bool,
@@ -529,6 +531,7 @@ pub(crate) fn collect_author_sheets(
                     .cloned()
                     .unwrap_or_else(|| doc_base.to_string());
                 out.push(SheetEntry {
+                    import_media: Vec::new(),
                     media: e.attrs.get("media").cloned(),
                     title: e.attrs.get("title").cloned(),
                     alternate: false,
@@ -546,6 +549,7 @@ pub(crate) fn collect_author_sheets(
                     let resolved = join_url(doc_base, href);
                     if let Some(css) = load(id, &resolved) {
                         out.push(SheetEntry {
+                            import_media: Vec::new(),
                             media: e.attrs.get("media").cloned(),
                             title: e.attrs.get("title").cloned(),
                             alternate,
@@ -597,15 +601,18 @@ pub(crate) fn collect_author_sheets(
         out: &mut Vec<SheetEntry>,
     ) {
         if entry.css.contains('@') {
-            for spec in css::extract_imports(&entry.css) {
+            for (spec, media) in css::stylesheet_imports(&entry.css) {
                 let url = join_url(&entry.base, &spec);
                 if !seen.insert(url.clone()) {
                     continue;
                 }
                 if let Some(css) = load(&url) {
+                    let mut import_media = entry.import_media.clone();
+                    import_media.extend(media.map(std::sync::Arc::from));
                     expand(
                         SheetEntry {
-                            base: url,
+                            base: url.clone(),
+                            import_media,
                             css,
                             ..entry.clone()
                         },
@@ -614,6 +621,9 @@ pub(crate) fn collect_author_sheets(
                         out,
                     );
                 }
+                // Only ancestors form a cycle. A sibling may import the same
+                // resource with different media or cascade order.
+                seen.remove(&url);
             }
         }
         out.push(entry);
@@ -652,6 +662,7 @@ pub(crate) fn collect_author_sheets(
             };
         if applies && !e.css.trim().is_empty() {
             linked.sources.push(SheetSource {
+                import_media: e.import_media,
                 shadow_root: doc
                     .containing_shadow_root(dom::NodeId(e.seq))
                     .map(|id| id.0),
@@ -675,6 +686,7 @@ pub(crate) fn collect_author_sheets(
                     css::parse_with_base(&source.css, &source.base)
                 };
                 sheet.owner_media.clone_from(&source.media);
+                sheet.import_media.clone_from(&source.import_media);
                 sheet.shadow_root = source.shadow_root;
                 sheet
             })

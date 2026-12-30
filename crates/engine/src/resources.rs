@@ -598,7 +598,17 @@ pub(crate) struct NavigationCss {
 struct SheetVisits {
     media: Option<String>,
     shadow_root: Option<dom::NodeId>,
-    seen: std::collections::HashSet<(String, Option<String>, Option<dom::NodeId>)>,
+    imports: Vec<std::sync::Arc<str>>,
+    active: std::collections::HashSet<String>,
+    seen: std::collections::HashSet<SheetKey>,
+}
+
+#[derive(Hash, Eq, PartialEq)]
+struct SheetKey {
+    url: String,
+    media: Option<String>,
+    imports: Vec<std::sync::Arc<str>>,
+    root: Option<dom::NodeId>,
 }
 
 // Keep import discovery, fetch limits, and diagnostics on the navigation
@@ -647,7 +657,7 @@ impl<'scope, 'env> SheetParsers<'scope, 'env> {
             if !(url.starts_with("https://") || url.starts_with("http://"))
                 || css.bodies.contains_key(url)
                 || self.downloads.contains_key(url)
-                || visits.seen.iter().any(|(seen, _, _)| seen == url)
+                || visits.seen.iter().any(|key| key.url == url)
             {
                 continue;
             }
@@ -715,6 +725,7 @@ impl<'scope, 'env> SheetParsers<'scope, 'env> {
         for (i, result) in self.pending {
             let mut sheet = result.recv().expect("stylesheet parser stopped");
             sheet.owner_media = self.sheets[i].owner_media.take();
+            sheet.import_media = std::mem::take(&mut self.sheets[i].import_media);
             sheet.shadow_root = self.sheets[i].shadow_root;
             self.sheets[i] = sheet;
         }
@@ -840,7 +851,7 @@ impl NavigationCss {
         self.sources = sources;
         self.base = base.to_owned();
         self.bodies
-            .retain(|url, _| visits.seen.iter().any(|(u, _, _)| u == url));
+            .retain(|url, _| visits.seen.iter().any(|key| &key.url == url));
         (sheets, console)
     }
 
@@ -857,18 +868,26 @@ impl NavigationCss {
         console: &mut Vec<String>,
         visits: &mut SheetVisits,
     ) {
-        let imports: Vec<_> = css::extract_imports(text)
+        let imports: Vec<_> = css::stylesheet_imports(text)
             .into_iter()
-            .map(|spec| resolve_url(base_url, &spec).ok_or(spec))
+            .map(|(spec, media)| (resolve_url(base_url, &spec).ok_or(spec), media))
             .collect();
         sheets.start_siblings(
-            imports.iter().filter_map(|r| r.as_deref().ok()),
+            imports.iter().filter_map(|(r, _)| r.as_deref().ok()),
             self,
             visits,
         );
-        for import in imports {
+        for (import, media) in imports {
             match import {
-                Ok(abs) => self.fetch_css(&abs, sheets, console, visits),
+                Ok(abs) => {
+                    if let Some(query) = media {
+                        visits.imports.push(query.into());
+                        self.fetch_css(&abs, sheets, console, visits);
+                        visits.imports.pop();
+                    } else {
+                        self.fetch_css(&abs, sheets, console, visits);
+                    }
+                }
                 Err(spec) => console.push(format!("[skipped @import (unresolvable): {spec}]")),
             }
         }
@@ -894,7 +913,17 @@ impl NavigationCss {
         console: &mut Vec<String>,
         visits: &mut SheetVisits,
     ) {
-        let key = (url.to_string(), visits.media.clone(), visits.shadow_root);
+        // A cycle can add another condition on each traversal, so check
+        // ancestors by URL before deduplicating independent import paths.
+        if visits.active.contains(url) {
+            return;
+        }
+        let key = SheetKey {
+            url: url.to_owned(),
+            media: visits.media.clone(),
+            imports: visits.imports.clone(),
+            root: visits.shadow_root,
+        };
         if visits.seen.contains(&key) {
             return;
         }
@@ -932,7 +961,15 @@ impl NavigationCss {
             self.bodies.insert(url.to_owned(), text.clone());
             text
         };
+        visits.active.insert(url.to_owned());
         self.process_css_text(&text, url, sheets, console, visits);
+        visits.active.remove(url);
+        sheets
+            .sheets
+            .last_mut()
+            .unwrap()
+            .import_media
+            .clone_from(&visits.imports);
         self.external_slots
             .push((sheets.sheets.len() - 1, url.to_owned()));
     }
@@ -2310,6 +2347,56 @@ mod sheet_parser_tests {
         assert_eq!(second[2].rules.as_ptr(), rules);
         assert_eq!(second[2].owner_media.as_deref(), Some("screen"));
         assert!(next.reusable.is_empty());
+    }
+
+    #[test]
+    fn conditional_imports_follow_the_full_path_across_theme_changes() {
+        let mut css = NavigationCss::default();
+        let base = "https://example.test/";
+        css.bodies.insert(
+            format!("{base}theme.css"),
+            "@import 'ink.css' (prefers-color-scheme: dark);".into(),
+        );
+        css.bodies.insert(
+            format!("{base}ink.css"),
+            format!(
+                "@import 'theme.css' screen; p {{color:blue}} /*{}*/",
+                "x".repeat(PARALLEL_SHEET_BYTES)
+            )
+            .into(),
+        );
+        let doc = html::parse("<p>text");
+        let p = (0..doc.len())
+            .map(dom::NodeId)
+            .find(|id| matches!(&doc.get(*id).data, dom::NodeData::Element(el) if el.tag == "p"))
+            .unwrap();
+        for owner in ["screen", "print"] {
+            let (mut sheets, notes) = css.collect(
+                vec![
+                    StyleSource::Inline("p {color:red}".into(), None, None),
+                    StyleSource::Inline(
+                        "@import 'theme.css' print; @import 'theme.css' print, screen;".into(),
+                        Some(owner.into()),
+                        None,
+                    ),
+                ],
+                base,
+            );
+            assert!(notes.is_empty(), "{notes:?}");
+            assert_eq!(sheets.len(), 6);
+            for dark in [false, true, false] {
+                let (styles, _) = style::cascade_with_root_scheme(&doc, &sheets, dark);
+                assert_eq!(
+                    styles[&p].color,
+                    if dark && owner == "screen" {
+                        (0, 0, 255)
+                    } else {
+                        (255, 0, 0)
+                    }
+                );
+            }
+            css.recycle(&mut sheets);
+        }
     }
 
     #[test]

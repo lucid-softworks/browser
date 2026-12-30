@@ -5249,6 +5249,22 @@ mod tests {
     }
 
     #[test]
+    fn author_import_conditions_participate_in_computed_style() {
+        let fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>> =
+            Rc::new(|_| Some(("p { width: 73px }".into(), "text/css".into())));
+        let mut cache = LinkedCss::default();
+        for media in ["screen", "print", "screen"] {
+            let doc = html::parse(&format!(
+                "<style>@import 'size.css' print; @import 'size.css' {media};</style><p>text</p>"
+            ));
+            let node = find_by_tag(&doc, doc.root(), "p").unwrap();
+            let sheets = collect_author_sheets(&doc, &fetcher, "https://example.test/", &mut cache);
+            let styles = style::cascade(&doc, &sheets);
+            assert_eq!(styles[&node].width, (media == "screen").then_some(73.));
+        }
+    }
+
+    #[test]
     fn author_sheets_reuse_only_matching_ordered_parse_inputs() {
         let fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>> = Rc::new(|_| None);
         let mut cache = LinkedCss::default();

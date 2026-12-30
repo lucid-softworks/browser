@@ -1,5 +1,10 @@
 use crate::*;
 
+pub(crate) fn sheet_applies(sheet: &css::Stylesheet) -> bool {
+    media_applies(sheet.owner_media.as_deref())
+        && sheet.import_media.iter().all(|q| media_applies(Some(q)))
+}
+
 /// Decide whether a rule with the given raw `@media` query applies at the assumed desktop
 /// viewport ([`assumed_viewport_width()`]). `None` (no media) always applies. We parse the
 /// common Tailwind shapes: `screen`/`all` match, `print` does not, and

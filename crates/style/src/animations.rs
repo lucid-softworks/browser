@@ -1,5 +1,5 @@
 //! Single-iteration CSS fades and translations with explicit start and end frames.
-use crate::{apply_declaration, media_applies, ComputedStyle};
+use crate::{apply_declaration, sheet_applies, ComputedStyle};
 use std::{collections::HashMap, time::Instant};
 
 #[derive(Default)]
@@ -82,7 +82,7 @@ impl Animations {
             let Some((_, frames)) = sheets
                 .iter()
                 .rev()
-                .filter(|s| s.shadow_root.is_none() && media_applies(s.owner_media.as_deref()))
+                .filter(|s| s.shadow_root.is_none() && sheet_applies(s))
                 .flat_map(|s| s.keyframes.iter().rev())
                 .find(|(n, _)| n == name)
             else {
