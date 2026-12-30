@@ -10396,6 +10396,42 @@ mod tests {
     }
 
     #[test]
+    fn png_with_invalid_frame_preserves_dimensions_and_loads_transparently() {
+        // Valid IHDR and IDAT framing, but no usable pixels in the compressed stream.
+        let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAD4AAABhCAIAAAABe4UxAAAABElEQVQAAAABnSTXkQAAAABJRU5ErkJggg==";
+        let mut bytes = decode_data_url(url).unwrap();
+        let decoded = decode_image(&bytes).unwrap();
+        assert_eq!((decoded.w, decoded.h), (62, 97));
+        assert_eq!(decoded.rgba, vec![0; 62 * 97 * 4]);
+        bytes[29] ^= 1; // Corrupt the IHDR checksum.
+        assert!(decode_image(&bytes).is_none());
+        // Same broken stream with a valid 8192 × 4097 header, above MAX_IMAGE_PIXELS.
+        let oversized = base64_decode(
+            "iVBORw0KGgoAAAANSUhEUgAAIAAAABABCAIAAACe9yv5AAAABElEQVQAAAABnSTXkQAAAABJRU5ErkJggg==",
+        )
+        .unwrap();
+        assert!(decode_image(&oversized).is_none());
+
+        let mut e = load_rendered(
+            &format!(
+                r#"<body><script>
+                window.events = [];
+                window.photo = new Image();
+                photo.onload = () => events.push([photo.naturalWidth, photo.naturalHeight].join('x'));
+                photo.onerror = () => events.push('error');
+                photo.src = '{url}';
+            </script>"#
+            ),
+            "png-invalid-frame.html",
+            320,
+            200,
+        );
+        e.tick();
+        e.tick();
+        assert_eq!(e.console_eval("events.join()"), "62x97");
+    }
+
+    #[test]
     fn data_url_png_image_decodes() {
         // Generate a 3x2 PNG, base64-encode it into a data URL, and decode it back.
         let mut img = image::RgbaImage::new(3, 2);
