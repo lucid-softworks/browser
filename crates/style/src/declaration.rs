@@ -2406,6 +2406,27 @@ pub(crate) fn apply_declaration(
                 style.background_gradient = back
                     .filter(|layer| split_first_comma(layer).1.is_none())
                     .and_then(|_| parse_gradient(front, current_color, inherited_color));
+            } else if split_first_comma(val).1.is_some() {
+                let mut gradients = Vec::new();
+                let mut texts = Vec::new();
+                for layer in split_top_level_commas(val) {
+                    let Some((text, paint)) = crate::gradient::computed_gradient(
+                        layer.trim(),
+                        style.font_size,
+                        current_color,
+                        inherited_color,
+                    ) else {
+                        return;
+                    };
+                    let Some(grad) = parse_gradient(&paint, current_color, inherited_color) else {
+                        return;
+                    };
+                    texts.push(text);
+                    gradients.push(grad);
+                }
+                style.extra_properties.insert(prop.into(), texts.join(", "));
+                style.background_gradient = Some(crate::Gradient::Layers(gradients));
+                style.background_image_url = None;
             } else if let Some((text, paint)) = crate::gradient::computed_gradient(
                 val.trim(),
                 style.font_size,

@@ -2081,14 +2081,55 @@ pub(crate) fn blend_pixel(dst: &mut [u8], src: Color) {
 
 /// Sample in the full border box, even when only a clipped part is visible.
 fn gradient_sampler(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> style::Rgba + '_ {
+    let layers = match grad {
+        style::Gradient::Layers(layers) => layers.as_slice(),
+        _ => std::slice::from_ref(grad),
+    };
+    // Keep the single-gradient path allocation free.
+    let (back, front) = layers.split_last().expect("nonempty gradient list");
+    let base = single_gradient(back, dst);
+    let overlays: Vec<_> = front
+        .iter()
+        .rev()
+        .map(|g| single_gradient(g, dst))
+        .collect();
+    move |x, y| {
+        overlays.iter().fold(base(x, y), |color, sample| {
+            gradient_over(sample(x, y), color)
+        })
+    }
+}
+
+// Compose in premultiplied space before applying the element opacity.
+fn gradient_over(front: style::Rgba, back: style::Rgba) -> style::Rgba {
+    if front.a == 0 {
+        return back;
+    }
+    if front.a == 255 || back.a == 0 {
+        return front;
+    }
+    let fg = u32::from(front.a) * 255;
+    let bg = u32::from(back.a) * (255 - u32::from(front.a));
+    let alpha = fg + bg;
+    let channel =
+        |f: u8, b: u8| ((u32::from(f) * fg + u32::from(b) * bg + alpha / 2) / alpha) as u8;
+    style::Rgba {
+        r: channel(front.r, back.r),
+        g: channel(front.g, back.g),
+        b: channel(front.b, back.b),
+        a: ((alpha + 127) / 255) as u8,
+    }
+}
+
+fn single_gradient(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> style::Rgba + '_ {
     let dw = (dst.w.max(1)) as f32;
     let dh = (dst.h.max(1)) as f32;
     // Linear gradient axis direction in normalized box space (CSS angle: 0=up, 90=right).
     let (dirx, diry, half_len);
     let mut center = [0.5, 0.5];
     let mut y_scale = 1.;
-    match grad {
-        style::Gradient::Linear { angle_deg, .. } => {
+    let (stops, radial) = match grad {
+        style::Gradient::Linear { angle_deg, stops } => {
             let a = angle_deg.to_radians();
             // Direction the gradient progresses (toward 100%).
             // sin(π) in f32 leaves a small horizontal drift at hard stops.
@@ -2100,8 +2141,9 @@ fn gradient_sampler(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> s
             diry = -a.cos();
             // Projection length so the gradient spans corner-to-corner along the axis.
             half_len = (dw * dirx.abs() + dh * diry.abs()) * 0.5;
+            (stops, false)
         }
-        style::Gradient::Radial { ellipse, .. } => {
+        style::Gradient::Radial { ellipse, stops } => {
             dirx = 0.0;
             diry = 0.0;
             if let Some(([rx, ry], position)) = ellipse {
@@ -2112,36 +2154,25 @@ fn gradient_sampler(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> s
             } else {
                 half_len = (dw * dw + dh * dh).sqrt() * 0.5;
             }
+            (stops, true)
         }
-    }
+        style::Gradient::Layers(_) => unreachable!("layers are flattened by the background parser"),
+    };
     let cx = dst.x as f32 + dw * center[0];
     let cy = dst.y as f32 + dh * center[1];
-    let stops = match grad {
-        style::Gradient::Linear { stops, .. } => stops,
-        style::Gradient::Radial { stops, .. } => stops,
-    };
+    let line_len = if radial { half_len } else { half_len * 2.0 };
     move |px, py| {
-        let t = match grad {
-            style::Gradient::Linear { .. } => {
-                let proj = (px - cx) * dirx + (py - cy) * diry;
-                if half_len > 0.0 {
-                    (proj / half_len) * 0.5 + 0.5
-                } else {
-                    0.5
-                }
+        let t = if half_len <= 0.0 {
+            if radial {
+                0.0
+            } else {
+                0.5
             }
-            style::Gradient::Radial { .. } => {
-                let dist = ((px - cx).powi(2) + ((py - cy) * y_scale).powi(2)).sqrt();
-                if half_len > 0.0 {
-                    dist / half_len
-                } else {
-                    0.0
-                }
-            }
-        };
-        let line_len = match grad {
-            style::Gradient::Linear { .. } => half_len * 2.0,
-            style::Gradient::Radial { .. } => half_len,
+        } else if radial {
+            ((px - cx).powi(2) + ((py - cy) * y_scale).powi(2)).sqrt() / half_len
+        } else {
+            let proj = (px - cx) * dirx + (py - cy) * diry;
+            (proj / half_len) * 0.5 + 0.5
         };
         sample_stops(stops, t.clamp(0.0, 1.0), line_len)
     }
@@ -2162,11 +2193,44 @@ pub(crate) fn paint_gradient_fill(
     opacity: f32,
     _axis: bool,
 ) {
+    // With an opaque backdrop the framebuffer can accumulate the layers
+    // directly. This keeps the scanline fast path for vertical gradients.
+    if let style::Gradient::Layers(layers) = grad {
+        let opaque = matches!(layers.last(), Some(style::Gradient::Linear { stops, .. })
+            if stops.iter().all(|stop| stop.color.a == 255));
+        if opacity == 1. && opaque {
+            for layer in layers.iter().rev() {
+                paint_gradient_fill(fb, xf, border, radius, layer, opacity, _axis);
+            }
+            return;
+        }
+    }
     let dst = xf_rect(xf, border.x, border.y, border.width, border.height);
-    let x0 = dst.x.max(0);
-    let y0 = dst.y.max(0);
-    let x1 = (dst.x + dst.w).min(fb.width as i32);
-    let y1 = (dst.y + dst.h).min(fb.height as i32);
+    let visible = intersect_clip(fb.clip, dst);
+    let x0 = visible.x.max(0);
+    let mut y0 = visible.y.max(0);
+    let x1 = (visible.x + visible.w).min(fb.width as i32);
+    let mut y1 = (visible.y + visible.h).min(fb.height as i32);
+    // Outside the final transparent stop an ellipse contributes nothing.
+    // Keep the original destination for sampling and rounded corners.
+    if let style::Gradient::Radial {
+        stops,
+        ellipse: Some(([_, ry], [_, cy])),
+    } = grad
+    {
+        if let Some(last) = stops.last().filter(|last| {
+            last.color.a == 0
+                && last.px == 0.
+                && (0.0..=1.0).contains(&last.pos)
+                && stops[0].px == 0.
+                && stops[0].pos <= last.pos
+        }) {
+            let center = dst.y as f32 + dst.h as f32 * cy;
+            let extent = dst.h as f32 * ry * last.pos;
+            y0 = y0.max((center - extent).floor() as i32);
+            y1 = y1.min((center + extent).ceil() as i32);
+        }
+    }
     if x1 <= x0 || y1 <= y0 {
         return;
     }
@@ -2292,10 +2356,18 @@ pub(crate) fn sample_stops(stops: &[style::GradientStop], t: f32, line_len: f32)
         if t >= ap && t <= bp {
             let span = (bp - ap).max(1e-6);
             let f = (t - ap) / span;
+            // Interpolate premultiplied colors so transparent stops don't
+            // tint the foreground before it is composited over lower layers.
+            let weight = if a.color.a == b.color.a {
+                f
+            } else {
+                let right = f * f32::from(b.color.a);
+                right / ((1. - f) * f32::from(a.color.a) + right).max(f32::MIN_POSITIVE)
+            };
             return style::Rgba {
-                r: lerp_u8(a.color.r, b.color.r, f),
-                g: lerp_u8(a.color.g, b.color.g, f),
-                b: lerp_u8(a.color.b, b.color.b, f),
+                r: lerp_u8(a.color.r, b.color.r, weight),
+                g: lerp_u8(a.color.g, b.color.g, weight),
+                b: lerp_u8(a.color.b, b.color.b, weight),
                 a: lerp_u8(a.color.a, b.color.a, f),
             };
         }

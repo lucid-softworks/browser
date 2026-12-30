@@ -516,6 +516,16 @@ pub(crate) fn parse_background_shorthand(
     }
     let color = last.color.take();
     layers.push(last);
+    if layers.iter().all(|l| l.gradient.is_some()) {
+        let gradients = layers
+            .iter_mut()
+            .filter_map(|l| l.gradient.take())
+            .collect();
+        let mut front = layers.remove(0);
+        front.gradient = Some(Gradient::Layers(gradients));
+        front.color = color;
+        return Some(front);
+    }
     let mut selected = layers
         .into_iter()
         .rev()

@@ -836,6 +836,8 @@ pub struct GradientStop {
 /// `repeating-linear-gradient` is treated as a plain `linear-gradient`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Gradient {
+    /// Gradient-only background layers in CSS order, front to back.
+    Layers(Vec<Gradient>),
     /// A linear gradient. `angle_deg` follows the CSS convention: 0deg = to top, 90deg = to
     /// right, 180deg = to bottom.
     Linear {
