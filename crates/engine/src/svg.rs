@@ -732,7 +732,7 @@ impl SpriteSheets {
                     continue;
                 }
                 if let Some(url) = sprite_url(page, base, path) {
-                    if live.len() < crate::MAX_EXTERNAL_IMAGES || live.contains(&url) {
+                    if live.len() < crate::MAX_SPRITE_SHEETS || live.contains(&url) {
                         live.insert(url.clone());
                         self.uses.insert(id, url);
                     }
