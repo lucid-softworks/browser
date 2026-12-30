@@ -300,7 +300,7 @@ fn resize(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     }
     Ok(Undefined)
 }
-fn scroll(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
+pub(super) fn scroll(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
     let _host = enter_host(ctx);
     let first = arg(args, 0);
     let (x, y) = if first.as_obj().is_some() && !first.is_callable() {

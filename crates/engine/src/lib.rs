@@ -2927,6 +2927,28 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_element_follows_document_mode_and_viewport_offsets() {
+        for (doctype, tag) in [("", "BODY"), ("<!doctype html>", "HTML")] {
+            let mut e = load_rendered(
+                &format!("{doctype}<body style='margin:0'><div style='width:1500px;height:1200px'></div></body>"),
+                &format!("scrolling-element-{tag}.html"), 400, 300,
+            );
+            assert_eq!(e.console_eval("document.scrollingElement.tagName"), tag);
+            e.console_eval(
+                "document.scrollingElement.scrollLeft=950; document.scrollingElement.scrollTop=600",
+            );
+            e.apply_pending_scroll();
+            e.render();
+            assert_eq!(e.console_eval("[scrollX,scrollY,document.scrollingElement.scrollLeft,document.scrollingElement.scrollTop].join()"), "950,600,950,600");
+            e.console_eval("document.documentElement.style.overflow='hidden';document.body.style.overflow='auto'");
+            assert_eq!(
+                e.console_eval("document.scrollingElement===null"),
+                if tag == "BODY" { "true" } else { "false" }
+            );
+        }
+    }
+
+    #[test]
     fn horizontal_viewport_scroll_moves_links_and_preserves_fixed_controls() {
         let mut e = load_rendered(
             r#"<!doctype html><body style="margin:0;height:600px">

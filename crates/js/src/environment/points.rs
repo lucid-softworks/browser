@@ -292,7 +292,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
                 let doc = global(ctx, "document")?;
                 match key {
                     "activeElement" => focus::active(ctx, None),
-                    "scrollingElement" => ctx.member_get(&doc, "documentElement"),
+                    "scrollingElement" => scroll::scrolling_element(ctx, &doc),
                     "compatMode" => Ok(Value::str(if host_state(ctx).doc.borrow().quirks_mode {
                         "BackCompat"
                     } else {

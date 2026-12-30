@@ -143,7 +143,76 @@ pub(crate) fn sticky(ctx: &mut Ctx, el: &Value, vertical: bool, fallback: Value)
     }
     Ok(Num(result))
 }
+// CSSOM View delegates scrolling to the viewport on the root in standards
+// mode, or the body in quirks mode unless it can scroll independently.
+fn viewport_owner(ctx: &mut Ctx, id: NodeId) -> bool {
+    let state = host_state(ctx);
+    let root = {
+        let doc = state.doc.borrow();
+        if !wrappers::uses_viewport_client_size(&doc, id) {
+            return false;
+        }
+        if !doc.quirks_mode {
+            return true;
+        }
+        doc.get(id).parent.expect("quirks body has a parent")
+    };
+    crate::style_query::with_cascade_map(&state, |_, map| {
+        let (Some(html), Some(body)) = (map.get(&root), map.get(&id)) else {
+            return true;
+        };
+        if matches!(
+            body.display,
+            style::Display::None | style::Display::Contents
+        ) || matches!(
+            html.display,
+            style::Display::None | style::Display::Contents
+        ) {
+            return true;
+        }
+        // Root overflow:clip counts as hidden for scrollingElement.
+        !["overflow-x", "overflow-y"].iter().any(|axis| {
+            html.get_property(axis) != "visible"
+                && !matches!(body.get_property(axis).as_str(), "visible" | "clip")
+        })
+    })
+}
+
+pub(super) fn scrolling_element(ctx: &mut Ctx, doc: &Value) -> Js {
+    if !host_state(ctx).doc.borrow().quirks_mode {
+        return ctx.member_get(doc, "documentElement");
+    }
+    let body = ctx.member_get(doc, "body")?;
+    if body.as_obj().is_none() {
+        return Ok(Null);
+    }
+    let id = aria::receiver(ctx, &body)?;
+    if viewport_owner(ctx, id) {
+        Ok(body)
+    } else {
+        Ok(Null)
+    }
+}
+
 fn access(ctx: &mut Ctx, obj: Value, vertical: bool, set: bool, args: &[Value]) -> Js {
+    let node = aria::receiver(ctx, &obj)?;
+    if viewport_owner(ctx, node) {
+        if set {
+            let value = Num(ctx.coerce_number(arg(args, 0))?);
+            let coords = if vertical {
+                [Undefined, value]
+            } else {
+                [value, Undefined]
+            };
+            return viewport::scroll(ctx, Undefined, "scrollTo", &coords);
+        }
+        let state = host_state(ctx);
+        return Ok(Num(f64::from(if vertical {
+            state.viewport_scroll_y.get()
+        } else {
+            state.viewport_scroll_x.get()
+        })));
+    }
     let (key, size, client) = if vertical {
         ("__scrollTopVal", "sh", "ch")
     } else {
@@ -154,7 +223,7 @@ fn access(ctx: &mut Ctx, obj: Value, vertical: bool, set: bool, args: &[Value]) 
     } else {
         metric(ctx, &obj, key)
     };
-    let id = ctx.member_get(&obj, "__node")?;
+    let id = Num(node.0 as f64);
     let value = if v.is_finite() && v > 0. && overflow(ctx, &obj, vertical, false).unwrap_or(true) {
         let m = call(ctx, "__elemMetrics", std::slice::from_ref(&id))?;
         v.min((metric(ctx, &m, size) - metric(ctx, &m, client)).max(0.))
@@ -163,9 +232,7 @@ fn access(ctx: &mut Ctx, obj: Value, vertical: bool, set: bool, args: &[Value]) 
     };
     if set {
         hidden(ctx, &obj, key, Num(value))?;
-        if let Some(n) = wrappers::node_id(ctx, &id) {
-            scrolled(ctx).0.borrow_mut().insert(n);
-        }
+        scrolled(ctx).0.borrow_mut().insert(node);
         Ok(Undefined)
     } else {
         Ok(Num(value))
@@ -210,6 +277,11 @@ fn wheel(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     };
     let delta = ctx.coerce_number(arg(args, 1))?;
     for id in items(ctx, arg(args, 0))? {
+        // The engine applies the wheel delta to the viewport when no
+        // nested scroller consumed it. Avoid queueing the same delta twice.
+        if wrappers::node_id(ctx, &id).is_some_and(|n| viewport_owner(ctx, n)) {
+            continue;
+        }
         let el = call(ctx, "__nodeFor", &[id])?;
         let old = metric(ctx, &el, property);
         ctx.member_set(&el, property, Num(old + delta))?;
@@ -225,6 +297,10 @@ fn offsets(ctx: &mut Ctx, _: Value, _: &[Value]) -> Js {
     let mut out = vec![];
     let snapshot = ids.0.borrow().clone();
     for id in snapshot {
+        if viewport_owner(ctx, id) {
+            ids.0.borrow_mut().shift_remove(&id);
+            continue;
+        }
         let el = call(ctx, "__cachedNode", &[Num(id.0 as f64)])?;
         if el.as_obj().is_none() {
             ids.0.borrow_mut().shift_remove(&id);
