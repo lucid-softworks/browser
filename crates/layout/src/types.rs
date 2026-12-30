@@ -98,8 +98,8 @@ pub struct PaintStyle {
     pub is_single_line_input: bool,
     /// Video element displaying its poster before playback.
     pub is_video_poster: bool,
-    /// Single computed CSS invert() on replaced image content.
-    pub image_invert: f32,
+    /// Computed color operations on replaced image content.
+    pub image_filters: Option<Box<[style::ColorMatrix]>>,
     /// Aspect-preserving image fit. None stretches to the content box.
     pub image_fit: Option<ImageFit>,
     /// Iframes have an independent viewport, without an intrinsic aspect ratio.
@@ -217,7 +217,7 @@ impl Default for PaintStyle {
             is_button: false,
             is_single_line_input: false,
             is_video_poster: false,
-            image_invert: 0.,
+            image_filters: None,
             image_fit: None,
             is_iframe: false,
             is_svg: false,

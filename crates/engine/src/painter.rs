@@ -254,11 +254,13 @@ pub(crate) fn xf_rect(xf: &Affine, x: f32, y: f32, w: f32, h: f32) -> Rect {
     }
 }
 
-fn image_sample(mut color: Color, invert: f32, opacity: f32) -> Color {
-    if invert != 0. {
-        for c in [&mut color.r, &mut color.g, &mut color.b] {
-            *c = (f32::from(*c) * (1. - 2. * invert) + 255. * invert).round() as u8;
+fn image_sample(mut color: Color, filters: &[style::ColorMatrix], opacity: f32) -> Color {
+    if !filters.is_empty() {
+        let mut rgb = [color.r, color.g, color.b].map(|v| f32::from(v) / 255.);
+        for m in filters {
+            rgb = m.map(|[r, g, b, k]| (r * rgb[0] + g * rgb[1] + b * rgb[2] + k).clamp(0., 1.));
         }
+        [color.r, color.g, color.b] = rgb.map(|v| (v * 255.).round() as u8);
     }
     color.a = scale_alpha(color.a, opacity);
     color
@@ -307,7 +309,7 @@ fn paint_transformed_image(
             let ix = ((sx * img.w as f32) as u32).min(img.w - 1);
             let iy = ((sy * img.h as f32) as u32).min(img.h - 1);
             let i = (iy as usize * img.w as usize + ix as usize) * 4;
-            let invert = b.style.image_invert;
+            let filters = b.style.image_filters.as_deref().unwrap_or_default();
             let [r, g, b, a] = img.rgba[i..i + 4] else {
                 unreachable!()
             };
@@ -315,7 +317,7 @@ fn paint_transformed_image(
                 x,
                 y,
                 255,
-                image_sample(Color { r, g, b, a }, invert, opacity),
+                image_sample(Color { r, g, b, a }, filters, opacity),
             );
         }
     }
@@ -1194,13 +1196,17 @@ pub(crate) fn paint_box_opacity(
                             target.y += y.round() as i32;
                             fb.clip = Some(intersect_clip(saved, dst));
                         }
-                        if opacity >= 0.999 && b.style.image_invert == 0. {
+                        if opacity >= 0.999 && b.style.image_filters.is_none() {
                             if !video.as_mut().is_some_and(|v| v.reserve(fb, *node, target)) {
                                 fb.blit_rgba(target, &img.rgba, img.w, img.h);
                             }
                         } else {
                             fb.blit_rgba_with(target, &img.rgba, img.w, img.h, |c| {
-                                image_sample(c, b.style.image_invert, opacity)
+                                image_sample(
+                                    c,
+                                    b.style.image_filters.as_deref().unwrap_or_default(),
+                                    opacity,
+                                )
                             });
                         }
                         restore_rounded_corners(fb, corners);

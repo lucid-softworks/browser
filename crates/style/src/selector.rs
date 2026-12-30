@@ -448,6 +448,26 @@ pub(crate) struct Compiled {
 }
 
 impl Compiled {
+    // Constructed sheets are mirrored with a host prefix. The prefix
+    // must match the immediate shadow host, not an outer component.
+    pub(crate) fn in_adopted_scope(&self, doc: &dom::Document, id: dom::NodeId) -> bool {
+        let parts = &self.selector.parts;
+        if parts.len() < 2 {
+            return true;
+        }
+        let Some(attr) = parts
+            .last()
+            .and_then(|(_, c)| c.attrs.first())
+            .filter(|attr| attr.name == "data-wpt-shadow-host")
+        else {
+            return true;
+        };
+        doc.containing_shadow_root(id)
+            .and_then(|root| doc.get(root).parent)
+            .and_then(|host| el_of(doc, host))
+            .is_some_and(|el| attr_matches(el, attr))
+    }
+
     pub(crate) fn bucket_key(&self) -> &BucketKey {
         &self.key
     }
@@ -2629,6 +2649,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
         // Body inherits the root color and font size unless the page supplies its own.
         "html { color: {TEXT}; font-size: medium }
          body { margin: 8px }
+         slot { display: contents }
          script, style, title { display: none }
          address, article, aside, blockquote, center, div, figure, figcaption, footer, form,
          h1, h2, h3, h4, h5, h6, header, hgroup, hr, legend, listing, main, nav, p, plaintext,

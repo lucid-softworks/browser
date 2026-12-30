@@ -1373,6 +1373,7 @@ pub(crate) fn decode_image(bytes: &[u8]) -> Option<DecodedImage> {
     }
     let rgba = dynimg.to_rgba8();
     Some(DecodedImage {
+        vector_ratio: None,
         animation: None,
         rgba: rgba.into_raw(),
         w,
@@ -1531,7 +1532,12 @@ pub(crate) fn fetch_favicon(url: &str, font: Option<&SystemFont>) -> Option<Deco
 /// threaded into the off-main-thread image fetch). `ctype` is the response content-type (may be
 /// empty for `data:` URLs), `url` the source URL (for the `.svg` extension hint).
 pub(crate) fn decode_any_image(bytes: &[u8], ctype: &str, url: &str) -> Option<DecodedImage> {
-    Some(decode_image_source(bytes, ctype, url)?.bitmap)
+    let source = decode_image_source(bytes, ctype, url)?;
+    let mut bitmap = source.bitmap;
+    if source.ratio_only {
+        bitmap.vector_ratio = source.ratio;
+    }
+    Some(bitmap)
 }
 
 /// The bitmap is a bounded sample. Its rounded dimensions need not have
@@ -1737,6 +1743,7 @@ fn decode_svg_object(bytes: &[u8], base: &str) -> Option<DecodedImage> {
         backdrop[o + 3] = (fa + ba * (255 - fa) / 255).min(255) as u8;
     }
     Some(DecodedImage {
+        vector_ratio: None,
         animation: None,
         rgba: backdrop,
         w,
@@ -1855,6 +1862,7 @@ pub(crate) fn decode_jxl(bytes: &[u8]) -> Option<DecodedImage> {
         rgba.extend_from_slice(&[r, g, b, a]);
     }
     Some(DecodedImage {
+        vector_ratio: None,
         animation: None,
         rgba,
         w,
@@ -2105,6 +2113,7 @@ mod image_budget_tests {
             rgba: vec![0; 4],
             w: 1,
             h: 1,
+            vector_ratio: None,
             animation: None,
         });
         let images = PageImages::from([

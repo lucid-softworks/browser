@@ -173,6 +173,16 @@ pub(crate) fn size_constraint_str(c: SizeConstraint) -> String {
     match c {
         SizeConstraint::Px(v) => px(v),
         SizeConstraint::Pct(p) => format!("{}%", num(p * 100.0)),
+        SizeConstraint::Compare {
+            minimum,
+            fraction,
+            length,
+        } => format!(
+            "{}({}, {}%)",
+            if minimum { "min" } else { "max" },
+            px(length),
+            num(fraction * 100.)
+        ),
         SizeConstraint::Calc { fraction, px } => format!(
             "calc({}% {} {}px)",
             num(fraction * 100.),

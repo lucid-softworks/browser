@@ -353,7 +353,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         is_button: false,
         is_single_line_input: false,
         is_video_poster: false,
-        image_invert: 0.,
+        image_filters: None,
         image_fit: None,
         is_iframe: false,
         is_svg: false,
@@ -460,14 +460,58 @@ pub(crate) fn edges_of(e: style::Edges) -> Edges {
     }
 }
 
-/// Immutable inputs threaded through the (mutually recursive) box-tree builder. Bundling them in
+/// Inputs threaded through the (mutually recursive) box-tree builder. Bundling them in
 /// one reference keeps the recursive `build_box`/`build_children` stack frames small (deep DOM
 /// nesting recurses here), and gives the caret/checkbox code access to the focused node id.
 pub(crate) struct BuildCtx<'a> {
+    pub(crate) slots: std::cell::RefCell<HashMap<dom::NodeId, Vec<dom::NodeId>>>,
     pub(crate) measurer: &'a dyn TextMeasurer,
     pub(crate) styles: &'a HashMap<dom::NodeId, style::ComputedStyle>,
+    pub(crate) vector_ratios: &'a HashMap<dom::NodeId, f32>,
     pub(crate) intrinsic_sizes: &'a HashMap<dom::NodeId, (f32, f32)>,
     pub(crate) focused: Option<dom::NodeId>,
+}
+
+/// Assign light children in source order to the first slot of each name.
+/// A nested shadow tree owns its own slots. Its host's light children may
+/// themselves be slots that forward content from the current tree.
+fn assign_slots(doc: &dom::Document, root: dom::NodeId, children: &[dom::NodeId], bx: &BuildCtx) {
+    let mut first = HashMap::new();
+    let mut pending: Vec<_> = doc.get(root).children.iter().rev().copied().collect();
+    while let Some(id) = pending.pop() {
+        if id.0 >= doc.len() {
+            continue;
+        }
+        let node = doc.get(id);
+        if node.is_shadow_root {
+            continue;
+        }
+        if let dom::NodeData::Element(el) = &node.data {
+            if el.tag == "slot" {
+                first
+                    .entry(el.attrs.get("name").map_or("", String::as_str))
+                    .or_insert(id);
+            }
+        }
+        pending.extend(node.children.iter().rev().copied());
+    }
+    if first.is_empty() {
+        return;
+    }
+    let mut slots = bx.slots.borrow_mut();
+    for &id in children {
+        if id.0 >= doc.len() || doc.get(id).is_shadow_root {
+            continue;
+        }
+        let name = match &doc.get(id).data {
+            dom::NodeData::Element(el) => el.attrs.get("slot").map_or("", String::as_str),
+            dom::NodeData::Text(_) => "",
+            _ => continue,
+        };
+        if let Some(&slot) = first.get(name) {
+            slots.entry(slot).or_default().push(id);
+        }
+    }
 }
 
 /// Build the child boxes for `parent_id`'s children, wrapping runs of inline children in
@@ -504,25 +548,13 @@ pub(crate) fn build_children(
         .iter()
         .copied()
         .find(|id| id.0 < doc.len() && doc.get(*id).is_shadow_root);
+    let assigned;
     let children = if let Some(root) = shadow {
-        let mut pending = doc.get(root).children.clone();
-        let mut slotted = false;
-        while let Some(id) = pending.pop() {
-            let node = doc.get(id);
-            if matches!(&node.data, dom::NodeData::Element(el) if el.tag == "slot") {
-                slotted = true;
-                break;
-            }
-            if !node.is_shadow_root {
-                pending.extend_from_slice(&node.children);
-            }
-        }
-        // Leave hosts with insertion points on the existing slot path.
-        if slotted {
-            children
-        } else {
-            &doc.get(root).children
-        }
+        assign_slots(doc, root, children, bx);
+        &doc.get(root).children
+    } else if matches!(&doc.get(parent_id).data,dom::NodeData::Element(el) if el.tag=="slot") {
+        assigned = bx.slots.borrow_mut().remove(&parent_id);
+        assigned.as_ref().unwrap_or(children)
     } else {
         children
     };
@@ -894,9 +926,10 @@ pub(crate) fn build_replaced_or_control(
         }
         let mut bx = LayoutBox::new(BoxContent::Image(id), paint_style_of(cs), Some(id));
         bx.style.is_iframe = is_frame;
+        bx.style.image_filters = cs.image_filters();
         // Filter replaced pixels directly to avoid allocating a layer per icon.
         if let Some(extras) = bx.style.extras.as_mut() {
-            bx.style.image_invert = std::mem::take(&mut extras.invert);
+            extras.invert = 0.;
         }
         if is_img && !is_frame {
             bx.style.image_fit = match cs.extra_properties.get("object-fit").map(String::as_str) {
@@ -1290,6 +1323,16 @@ pub(crate) fn build_box(
                 if let Some(mut produced) =
                     build_replaced_or_control(doc, el, id, cs, intrinsic_sizes, focused)
                 {
+                    if el.tag == "img" {
+                        if let Some(&ratio) = bx_ctx.vector_ratios.get(&id) {
+                            produced.style.svg_ratio_only = true;
+                            produced.style.auto_image_ratio = Some(if cs.aspect_ratio_auto {
+                                ratio
+                            } else {
+                                cs.aspect_ratio.unwrap_or(ratio)
+                            });
+                        }
+                    }
                     if el.tag == "select" {
                         // The closed control paints only one label, but its intrinsic
                         // width must accommodate every option, including optgroups.

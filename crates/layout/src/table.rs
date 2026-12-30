@@ -270,7 +270,11 @@ fn image_floor(child: &LayoutBox, styles: &HashMap<dom::NodeId, style::ComputedS
     let minimum = match style_of(child, styles) {
         Some(cs) if cs.width_pct.is_some() || child.style.svg_ratio_only => 0.,
         Some(cs) => match child.max_width(cs) {
-            Some(style::SizeConstraint::Pct(_) | style::SizeConstraint::Calc { .. }) => 0.,
+            Some(
+                style::SizeConstraint::Pct(_)
+                | style::SizeConstraint::Calc { .. }
+                | style::SizeConstraint::Compare { .. },
+            ) => 0.,
             Some(style::SizeConstraint::Px(limit)) => width.min(limit),
             None => width,
         },

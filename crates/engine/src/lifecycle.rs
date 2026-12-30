@@ -766,7 +766,7 @@ impl Engine {
                     .headers
                     .iter()
                     .find(|(key, _)| key.eq_ignore_ascii_case("referrer-policy"))
-                    .map(|(_, value)| value.clone());
+                    .map(|(_, value)| value.as_str().into());
                 let looks_html = is_image
                     || ct.contains("html")
                     || (ct.is_empty() || ct == "application/octet-stream")
@@ -1399,13 +1399,17 @@ impl Engine {
                 patched.unwrap_or_else(|| style::cascade_with_root_scheme(d, styles, self.is_dark));
             self.animations
                 .sample(styles, &mut computed, Instant::now());
-            let mut root = layout::layout_document(
+            let vector_ratios = vector_image_ratios(images);
+            let mut root = layout::layout_document_with_images(
                 d,
                 &computed,
                 vw,
                 vh,
                 measurer,
-                &intrinsic_sizes,
+                layout::ImageMetrics {
+                    sizes: &intrinsic_sizes,
+                    vector_ratios: &vector_ratios,
+                },
                 self.focused_node,
             );
             if let Some(id) = self
@@ -1865,6 +1869,10 @@ impl Engine {
                 .map(|(id, &(x, y))| (id.0, (x * inv, y * inv)))
                 .collect(),
             naturals,
+            vector_ratios: match &self.state {
+                LoadState::Loaded { images, .. } => vector_image_ratios(images),
+                _ => HashMap::new(),
+            },
             insets: inset_list,
             margins: margin_list,
             grid_tracks,

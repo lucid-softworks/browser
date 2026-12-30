@@ -145,7 +145,7 @@ fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
             let state = host_state(ctx);
             let doc = state.doc.borrow();
             return Ok(Bool(
-                matches!(&doc.get(binding.id).data,dom::NodeData::Element(el) if el.tag=="link" && token.eq_ignore_ascii_case("stylesheet")),
+                matches!(&doc.get(binding.id).data,dom::NodeData::Element(el) if el.tag=="link" && (token.eq_ignore_ascii_case("stylesheet") || token.eq_ignore_ascii_case("modulepreload"))),
             ));
         }
         "item" => {

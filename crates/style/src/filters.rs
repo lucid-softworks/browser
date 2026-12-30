@@ -224,3 +224,70 @@ fn filter_percentages_and_container_units_have_independent_bases() {
         computed_filter("blur(10vw)", 16., Some(300.), (0, 0, 0), None)
     );
 }
+
+/// A computed sRGB operation, with offsets in the last column.
+pub type ColorMatrix = [[f32; 4]; 3];
+
+impl crate::ComputedStyle {
+    /// Compile component-wise image filters once, outside the pixel loop.
+    /// Leave unsupported spatial effects to the group painter.
+    pub fn image_filters(&self) -> Option<Box<[ColorMatrix]>> {
+        self.extra_properties
+            .get("filter")?
+            .split_ascii_whitespace()
+            .map(|function| {
+                let (name, value) = function.strip_suffix(')')?.split_once('(')?;
+                let n = value
+                    .strip_suffix("deg")
+                    .unwrap_or(value)
+                    .parse::<f32>()
+                    .ok()?;
+                let diagonal = |scale, offset| {
+                    [
+                        [scale, 0., 0., offset],
+                        [0., scale, 0., offset],
+                        [0., 0., scale, offset],
+                    ]
+                };
+                let identity = diagonal(1., 0.);
+                let mix = |matrix: ColorMatrix, t: f32| {
+                    std::array::from_fn(|i| {
+                        std::array::from_fn(|j| {
+                            identity[i][j] + t * (matrix[i][j] - identity[i][j])
+                        })
+                    })
+                };
+                Some(match name {
+                    "brightness" => diagonal(n, 0.),
+                    "contrast" => diagonal(n, (1. - n) * 0.5),
+                    "invert" => diagonal(1. - 2. * n, n),
+                    "sepia" => mix(
+                        [
+                            [0.393, 0.769, 0.189, 0.],
+                            [0.349, 0.686, 0.168, 0.],
+                            [0.272, 0.534, 0.131, 0.],
+                        ],
+                        n,
+                    ),
+                    "grayscale" => mix([[0.2126, 0.7152, 0.0722, 0.]; 3], n),
+                    "saturate" => mix([[0.213, 0.715, 0.072, 0.]; 3], 1. - n),
+                    "hue-rotate" => {
+                        let (s, c) = n.to_radians().sin_cos();
+                        let luma = [0.213, 0.715, 0.072, 0.];
+                        let rotation = [
+                            [-0.213, -0.715, 0.928, 0.],
+                            [0.143, 0.140, -0.283, 0.],
+                            [-0.787, 0.715, 0.072, 0.],
+                        ];
+                        std::array::from_fn(|i| {
+                            std::array::from_fn(|j| {
+                                luma[j] + c * (identity[i][j] - luma[j]) + s * rotation[i][j]
+                            })
+                        })
+                    }
+                    _ => return None,
+                })
+            })
+            .collect()
+    }
+}

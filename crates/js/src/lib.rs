@@ -204,6 +204,7 @@ struct HostState {
     /// `layout_rects`. `(natural_width, natural_height)` in CSS px from the decoded bitmap. Read by
     /// the `__naturalSize` primitive backing `img.naturalWidth` / `img.naturalHeight`. Empty until
     /// the first push; a missing/broken image has no entry (reports 0).
+    vector_ratios: RefCell<HashMap<dom::NodeId, f32>>,
     image_natural: RefCell<HashMap<usize, (f32, f32)>>,
     /// Child-frame image completions queued for the next event-loop turn.
     frame_image_loads: RefCell<Vec<usize>>,
@@ -332,6 +333,7 @@ impl HostState {
             used_insets: RefCell::new(HashMap::new()),
             grid_tracks: RefCell::default(),
             used_margins: RefCell::new(HashMap::new()),
+            vector_ratios: RefCell::default(),
             image_natural: RefCell::new(HashMap::new()),
             frame_image_loads: RefCell::default(),
             canvas_pixels: RefCell::default(),
@@ -7011,13 +7013,14 @@ mod tests {
             var classThrows = false;
             try { link.classList.supports('anything'); } catch (e) { classThrows = e instanceof TypeError; }
             [link.relList.supports('stylesheet'), link.relList.supports('STYLESHEET'),
-             link.relList.supports('modulepreload'), link.relList.supports('unknown'),
+             link.relList.supports('modulepreload'), link.relList.supports('MODULEPRELOAD'),
+             document.createElement('a').relList.supports('modulepreload'), link.relList.supports('unknown'),
              document.createElement('a').relList.supports('unknown'), classThrows].join('|')
         "#.into()], "https://example.com/");
         assert_eq!(out[0].error, None, "{:?}", out[0]);
         assert_eq!(
             out[0].value.as_deref(),
-            Some("true|true|false|false|false|true")
+            Some("true|true|true|true|false|false|false|true")
         );
     }
 

@@ -100,6 +100,25 @@ pub(crate) fn parse_size_constraint(val: &str, font_size: f32) -> Option<SizeCon
             .ok()
             .map(|x| SizeConstraint::Pct(x / 100.0));
     }
+    if (v.starts_with("min(") || v.starts_with("max(")) && v.ends_with(')') && v.contains('%') {
+        if let Some((a, b)) = v[4..v.len() - 1].split_once(',') {
+            let (pct, len) = if a.trim().ends_with('%') {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            if let (Some(fraction), Some(length)) = (
+                parse_percent(pct.trim()),
+                parse_length_fs(len.trim(), font_size).filter(|_| !len.contains('%')),
+            ) {
+                return Some(SizeConstraint::Compare {
+                    minimum: v.starts_with("min("),
+                    fraction: fraction / 100.,
+                    length,
+                });
+            }
+        }
+    }
     if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(&v, font_size) {
         return Some(SizeConstraint::Calc {
             fraction: pct / 100.,

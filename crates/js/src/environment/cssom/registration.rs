@@ -8,7 +8,7 @@ pub(super) fn register(ctx: &mut Ctx, options: &Value) -> Js {
     if options.as_obj().is_none() {
         return Err(ctx.make_error("TypeError", "Expected a property definition"));
     }
-    let _inherits = ctx.member_get(options, "inherits")?;
+    let inherits = ctx.member_get(options, "inherits")?.boolean_value(ctx);
     let initial = match ctx.member_get(options, "initialValue")? {
         Undefined => None,
         value => Some(ctx.coerce_string(&value)?),
@@ -52,5 +52,15 @@ pub(super) fn register(ctx: &mut Ctx, options: &Value) -> Js {
         ));
     }
     registry.0.borrow_mut().insert(name.to_string());
+    if let Some(state) = crate::embedding::host_state_opt(ctx) {
+        std::sync::Arc::make_mut(&mut state.doc.borrow_mut().registered_properties).push(
+            css::PropertyRule {
+                name: name.to_string(),
+                syntax: syntax.to_string(),
+                inherits,
+                initial_value: initial.map(|v| v.to_string()),
+            },
+        );
+    }
     Ok(Undefined)
 }

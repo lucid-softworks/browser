@@ -690,8 +690,19 @@ pub(crate) fn compute_initial_rects(
         .collect();
     collect_canvas_intrinsics(doc, &mut intrinsic_sizes);
     let (computed, _root_scheme_dark) = style::cascade_with_root_scheme(doc, styles, is_dark);
-    let mut root =
-        layout::layout_document(doc, &computed, vw, vh, &measurer, &intrinsic_sizes, None);
+    let vector_ratios = vector_image_ratios(images);
+    let mut root = layout::layout_document_with_images(
+        doc,
+        &computed,
+        vw,
+        vh,
+        &measurer,
+        layout::ImageMetrics {
+            sizes: &intrinsic_sizes,
+            vector_ratios: &vector_ratios,
+        },
+        None,
+    );
     // CSS px → device px, matching `ensure_layout`. `collect_node_rects` below then yields device px,
     // which the `inv` (1/scale) factor converts back to the CSS px the JS session stores.
     scale_layout_tree(&mut root, scale);
@@ -727,6 +738,7 @@ pub(crate) fn compute_initial_rects(
         rects: rect_list,
         applied_scroll: HashMap::new(),
         naturals,
+        vector_ratios,
         insets: inset_list,
         margins: margin_list,
         grid_tracks,
@@ -1047,6 +1059,7 @@ pub(crate) fn compose_background(
     let w = box_w.clamp(1, 8192);
     let h = box_h.clamp(1, 8192);
     let mut image = DecodedImage {
+        vector_ratio: None,
         animation: None,
         rgba: vec![0; w as usize * h as usize * 4],
         w,
@@ -1231,6 +1244,7 @@ pub(crate) fn rasterize_mask_coverage(
             match svg_id {
                 Some(id) => svg::rasterize_svg(&doc, id, out_w, out_h, font, None),
                 None => DecodedImage {
+                    vector_ratio: None,
                     animation: None,
                     rgba: vec![0; (out_w * out_h * 4) as usize],
                     w: out_w,
@@ -1243,6 +1257,7 @@ pub(crate) fn rasterize_mask_coverage(
             let mut rgba = vec![0u8; (out_w * out_h * 4) as usize];
             if img.w == 0 || img.h == 0 {
                 return DecodedImage {
+                    vector_ratio: None,
                     animation: None,
                     rgba,
                     w: out_w,
@@ -1283,6 +1298,7 @@ pub(crate) fn rasterize_mask_coverage(
                 }
             }
             DecodedImage {
+                vector_ratio: None,
                 animation: None,
                 rgba,
                 w: out_w,
