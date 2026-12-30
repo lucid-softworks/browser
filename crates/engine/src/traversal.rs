@@ -187,6 +187,12 @@ pub(crate) fn deepest_node_at(b: &layout::LayoutBox, x: f32, y: f32) -> Option<d
 }
 
 pub(crate) fn deepest_box_at(b: &layout::LayoutBox, x: f32, y: f32) -> Option<&layout::LayoutBox> {
+    // Clips and child coordinates are expressed in this box's layout space.
+    let (x, y) = if let Some(transform) = crate::painter::Affine::for_box(b) {
+        transform.unmap(x, y)?
+    } else {
+        (x, y)
+    };
     if let Some(r) = b.clip_rect() {
         if x < r.x || x >= r.x + r.width || y < r.y || y >= r.y + r.height {
             return None;

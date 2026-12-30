@@ -168,6 +168,42 @@ pub(crate) struct Affine {
 }
 
 impl Affine {
+    /// Layout has already applied translations. Share the remaining transform
+    /// and its origin between painting and hit testing.
+    pub(crate) fn for_box(b: &layout::LayoutBox) -> Option<Self> {
+        let extras = b.style.extras.as_deref()?;
+        let m = extras.transform?;
+        let origin = extras.transform_origin;
+        let border = b.dimensions.border_box();
+        let ox = border.x + origin.0 * border.width;
+        let oy = border.y + origin.1 * border.height;
+        // Layout already shifted this subtree by the resolved translation.
+        // Apply the remaining transform around its shifted origin.
+        let pivot = Affine {
+            a: m[0],
+            b: m[1],
+            c: m[2],
+            d: m[3],
+            e: m[4],
+            f: m[5],
+        };
+        let to_origin = Affine::translate(ox, oy);
+        let from_origin = Affine::translate(-ox, -oy);
+        Some(to_origin.then(&pivot).then(&from_origin))
+    }
+
+    pub(crate) fn unmap(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let det = self.a * self.d - self.b * self.c;
+        if det == 0. || !det.is_finite() {
+            return None;
+        }
+        let (x, y) = (x - self.e, y - self.f);
+        Some((
+            (self.d * x - self.c * y) / det,
+            (self.a * y - self.b * x) / det,
+        ))
+    }
+
     fn translate(tx: f32, ty: f32) -> Affine {
         Affine {
             a: 1.0,
@@ -397,23 +433,8 @@ pub(crate) fn paint_box_opacity(
     // *and its whole subtree* are remapped by that affine (translate/scale exactly; rotate/skew via
     // transformed quads for fills).
     let local_xf;
-    let xf: &Affine = if let Some(m) = extras.and_then(|e| e.transform) {
-        let origin = extras.map(|e| e.transform_origin).unwrap_or((0.5, 0.5));
-        let ox = border.x + origin.0 * border.width;
-        let oy = border.y + origin.1 * border.height;
-        // Layout already shifted this subtree by the resolved translation.
-        // Apply the remaining transform around its shifted origin.
-        let pivot = Affine {
-            a: m[0],
-            b: m[1],
-            c: m[2],
-            d: m[3],
-            e: m[4],
-            f: m[5],
-        };
-        let to_origin = Affine::translate(ox, oy);
-        let from_origin = Affine::translate(-ox, -oy);
-        local_xf = xf.then(&to_origin.then(&pivot).then(&from_origin));
+    let xf: &Affine = if let Some(transform) = Affine::for_box(b) {
+        local_xf = xf.then(&transform);
         &local_xf
     } else {
         xf
@@ -499,9 +520,27 @@ pub(crate) fn paint_box_opacity(
         .filter(|_| axis)
         .and_then(|gradient| {
             let dst = xf_rect(xf, border.x, border.y, border.width, border.height);
-            MaskBackdrop::capture(fb, gradient, dst, mask_budget)
+            Backdrop::capture(fb, dst, mask_budget).map(|layer| (layer, gradient, dst))
         });
-    let remaining_budget = mask_budget - mask.as_ref().map_or(0, |m| m.pixels.len());
+    let remaining_budget = mask_budget - mask.as_ref().map_or(0, |(m, _, _)| m.pixels.len());
+    // Include visible overflow. Save the clipped backdrop and paint the group
+    // over transparent black so gaps between descendants stay transparent.
+    let invert = extras.map_or(0., |e| e.invert);
+    let layer = if invert > 0. {
+        let viewport = Rect {
+            x: 0,
+            y: 0,
+            w: fb.width as i32,
+            h: fb.height as i32,
+        };
+        Backdrop::capture(fb, viewport, remaining_budget)
+    } else {
+        None
+    };
+    let remaining_budget = remaining_budget - layer.as_ref().map_or(0, |l| l.pixels.len());
+    if let Some(layer) = &layer {
+        layer.for_each_row(fb, |_, row, _| row.fill(0));
+    }
 
     // `visibility: hidden`/`collapse` keeps the box in layout (so children still position and the
     // run counter still advances below) but paints none of its OWN content. Children are recursed
@@ -1270,8 +1309,11 @@ pub(crate) fn paint_box_opacity(
     restore_rounded_corners(fb, corners);
     fb.clip = outer_clip;
     // Interpolate with the backdrop once, after all children have painted.
-    if let Some(mask) = mask {
-        mask.composite(fb);
+    if let Some(layer) = layer {
+        layer.composite_inverted(fb, invert);
+    }
+    if let Some((mask, gradient, dst)) = mask {
+        mask.composite_mask(fb, gradient, dst);
     }
 }
 
@@ -1315,20 +1357,13 @@ fn blur_backdrop(fb: &mut Framebuffer, dst: Rect, radius: f32, sigma: f32, opaci
     restore_rounded_corners(fb, corners);
 }
 
-struct MaskBackdrop<'a> {
-    gradient: &'a style::Gradient,
-    dst: Rect,
+struct Backdrop {
     area: Rect,
     pixels: Vec<u8>,
 }
 
-impl<'a> MaskBackdrop<'a> {
-    fn capture(
-        fb: &mut Framebuffer,
-        gradient: &'a style::Gradient,
-        dst: Rect,
-        budget: usize,
-    ) -> Option<Self> {
+impl Backdrop {
+    fn capture(fb: &mut Framebuffer, dst: Rect, budget: usize) -> Option<Self> {
         let clip = intersect_clip(fb.clip, dst);
         let area = intersect_clip(
             Some(clip),
@@ -1353,21 +1388,49 @@ impl<'a> MaskBackdrop<'a> {
             let start = y as usize * fb.stride as usize + area.x as usize * 4;
             pixels.extend_from_slice(&fb.pixels[start..start + row_bytes]);
         }
-        Some(Self {
-            gradient,
-            dst,
-            area,
-            pixels,
-        })
+        Some(Self { area, pixels })
     }
 
-    fn composite(self, fb: &mut Framebuffer) {
-        let sample = gradient_sampler(self.gradient, self.dst);
+    fn for_each_row(&self, fb: &mut Framebuffer, mut visit: impl FnMut(i32, &mut [u8], &[u8])) {
         let area = self.area;
         let row_bytes = area.w as usize * 4;
         for (y, saved) in (area.y..area.y + area.h).zip(self.pixels.chunks_exact(row_bytes)) {
             let start = y as usize * fb.stride as usize + area.x as usize * 4;
             let row = &mut fb.pixels[start..start + row_bytes];
+            visit(y, row, saved);
+        }
+    }
+
+    fn composite_inverted(&self, fb: &mut Framebuffer, amount: f32) {
+        self.for_each_row(fb, |_, row, saved| {
+            for (pixel, old) in row
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(saved.as_chunks::<4>().0)
+            {
+                let alpha = pixel[3];
+                if alpha == 0 {
+                    pixel.copy_from_slice(old);
+                    continue;
+                }
+                // Source-over on transparent black accumulates premultiplied RGB.
+                // Inverting a premultiplied channel gives alpha - channel.
+                for i in 0..3 {
+                    let c = f32::from(pixel[i]);
+                    let filtered = c + amount * (f32::from(alpha) - 2. * c);
+                    pixel[i] = (filtered + f32::from(old[i]) * f32::from(255 - alpha) / 255.)
+                        .round() as u8;
+                }
+                pixel[3] = alpha + (u16::from(old[3]) * u16::from(255 - alpha) / 255) as u8;
+            }
+        });
+    }
+
+    fn composite_mask(&self, fb: &mut Framebuffer, gradient: &style::Gradient, dst: Rect) {
+        let sample = gradient_sampler(gradient, dst);
+        let area = self.area;
+        self.for_each_row(fb, |y, row, saved| {
             for (x, (pixel, old)) in row.chunks_mut(4).zip(saved.chunks(4)).enumerate() {
                 let alpha = sample(area.x as f32 + x as f32 + 0.5, y as f32 + 0.5).a as u32;
                 for (channel, backdrop) in pixel.iter_mut().zip(old) {
@@ -1375,7 +1438,7 @@ impl<'a> MaskBackdrop<'a> {
                         / 255) as u8;
                 }
             }
-        }
+        });
     }
 }
 

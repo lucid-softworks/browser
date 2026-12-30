@@ -349,7 +349,11 @@ mod tests {
     }
 
     #[test]
-    fn transform_origin_top_left() {
+    fn transform_origin_keyword_order() {
+        assert_eq!(parse_transform_origin("top center"), (0.5, 0.0));
+        assert_eq!(parse_transform_origin("bottom center"), (0.5, 1.0));
+        assert_eq!(parse_transform_origin("center left"), (0.0, 0.5));
+        assert_eq!(parse_transform_origin("center right"), (1.0, 0.5));
         assert_eq!(parse_transform_origin("top left"), (0.0, 0.0));
         assert_eq!(parse_transform_origin("left top"), (0.0, 0.0));
         assert_eq!(parse_transform_origin("bottom right"), (1.0, 1.0));
@@ -1145,6 +1149,8 @@ mod tests {
 
     #[test]
     fn font_sizes_parse() {
+        assert_eq!(parse_font_size("0", 16.0), Some(0.0));
+        assert_eq!(parse_font_size("0%", 16.0), Some(0.0));
         assert_eq!(parse_font_size("20px", 16.0), Some(20.0));
         assert_eq!(parse_font_size("12pt", 16.0), Some(16.0));
         assert_eq!(parse_font_size("2em", 16.0), Some(32.0));

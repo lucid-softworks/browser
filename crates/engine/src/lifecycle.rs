@@ -48,10 +48,9 @@ fn fetch_independent_fonts(
     })
 }
 
-// Avoid blocking navigation on fallback URLs for faces referenced exclusively
-// by absent classes. Recheck after scripts mutate the document. Unknown
-// selectors, inline uses and faces with no CSS references stay eager.
-fn unused_class_font(styles: &[css::Stylesheet], doc: &dom::Document, family: &str) -> bool {
+// A font-face declaration alone does not request a font. Recheck after
+// scripts run. Keep unknown selectors and canvas font selection eager.
+fn unused_web_font(styles: &[css::Stylesheet], doc: &dom::Document, family: &str) -> bool {
     let mut classes = Vec::new();
     for rule in styles.iter().flat_map(|sheet| &sheet.rules) {
         if !rule.declarations.iter().any(|(name, value)| {
@@ -75,19 +74,34 @@ fn unused_class_font(styles: &[css::Stylesheet], doc: &dom::Document, family: &s
             classes.push(class);
         }
     }
-    !classes.is_empty()
-        && !(0..doc.len()).any(|i| {
-            let dom::NodeData::Element(el) = &doc.get(dom::NodeId(i)).data else {
-                return false;
-            };
-            el.classes()
+    !(0..doc.len()).any(|i| {
+        let dom::NodeData::Element(el) = &doc.get(dom::NodeId(i)).data else {
+            return false;
+        };
+        el.tag == "canvas"
+            || el
+                .classes()
                 .any(|name| classes.iter().any(|class| class.eq_ignore_ascii_case(name)))
-                || ["style", "face"].iter().any(|attr| {
-                    el.attrs
-                        .get(*attr)
-                        .is_some_and(|v| v.to_ascii_lowercase().contains(family))
-                })
-        })
+            || ["style", "face", "font-family"].iter().any(|attr| {
+                el.attrs
+                    .get(*attr)
+                    .is_some_and(|v| v.to_ascii_lowercase().contains(family))
+            })
+    })
+}
+
+#[test]
+fn font_declarations_need_a_consumer() {
+    let sheets = [css::parse("@font-face{font-family:Demo;src:url(demo.ttf)}")];
+    assert!(unused_web_font(&sheets, &html::parse("<p>Text"), "demo"));
+    for markup in [
+        "<font face=Demo>",
+        "<svg><text font-family='Demo'>x</text></svg>",
+        "<canvas>",
+        "<p style='font:12px Demo'>",
+    ] {
+        assert!(!unused_web_font(&sheets, &html::parse(markup), "demo"));
+    }
 }
 
 #[test]
@@ -95,15 +109,15 @@ fn class_font_checks_pseudo_elements_and_inline_overrides() {
     let sheets = [css::parse(
         ".icon{font:14px Icons}.alert:before{font-family:Icons}",
     )];
-    assert!(unused_class_font(&sheets, &html::parse("<p>text"), "icons"));
+    assert!(unused_web_font(&sheets, &html::parse("<p>text"), "icons"));
     for markup in [
         "<i class=icon>",
         "<p class='other alert'>",
         "<p style='font-family:Icons'>",
     ] {
-        assert!(!unused_class_font(&sheets, &html::parse(markup), "icons"));
+        assert!(!unused_web_font(&sheets, &html::parse(markup), "icons"));
     }
-    assert!(!unused_class_font(
+    assert!(!unused_web_font(
         &[css::parse("body{font-family:Icons}")],
         &html::parse("<p>"),
         "icons"
@@ -1106,7 +1120,7 @@ impl Engine {
                 }
                 if *unused
                     .entry(key.clone())
-                    .or_insert_with(|| unused_class_font(styles, doc, &key))
+                    .or_insert_with(|| unused_web_font(styles, doc, &key))
                 {
                     return None;
                 }
