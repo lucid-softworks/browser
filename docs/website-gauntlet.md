@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 51 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 949 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 52 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 948 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -154,7 +154,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 85 | [wiktionary.org](https://wiktionary.org) | ✅ 100% passing | 🟢 64.6 / 179.2 | 🟢 34.0 / 200.0 | [44b7226d](https://github.com/lucid-softworks/browser/commit/44b7226dafc33faf3a4b5adeace54fda941f8278) · Verified language menu at 1280 and 600 px, French dictionary and Back, typing “serendipity”, search submission and first suggestion opening the matching English entry. Untitled won both metrics in 5/5 repeat and 3/3 fresh pairs. Fresh medians were 184.5 / 775.7 ms for load and 109.5 / 772.0 ms for first render. |
 | 86 | [wikibooks.org](https://wikibooks.org) | ✅ 100% passing | 🟢 49.7 / 91.3 | 🟢 29.3 / 100.0 | [466667db](https://github.com/lucid-softworks/browser/commit/466667db1c636548e84eb6c36c2c482c04a3fe63) · Verified the language menu at 1280 and 600 px, Shan lettering, dark portal, typed Python Programming suggestion, Overview and Back with scroll restored. Searching this book for “loops” returned the same 26 matches and first result. The results field is narrower. |
 | 87 | [wikiquote.org](https://wikiquote.org) | ✅ 100% passing | 🟢 50.9 / 88.7 | 🟢 30.9 / 96.0 | [2836b79a](https://github.com/lucid-softworks/browser/commit/2836b79acea7c7a950a90c88a3151d60498a378d) · Verified the language menu, dark portal, typed Ada Lovelace suggestion, wrapped portrait captions at 1280 and 600 px, Quotes jump, Back and Forward with exact scroll restoration, Mathematics link and Back. |
-| 88 | [wikiversity.org](https://wikiversity.org) | 🟡 Partial |  |  | Links 44 / 44. |
+| 88 | [wikiversity.org](https://wikiversity.org) | ✅ 100% passing | 🟢 44.8 / 56.9 | 🟢 29.8 / 64.0 | [ea88b90e](https://github.com/lucid-softworks/browser/commit/ea88b90e65ec9fd231b045e820c8b5abdfbb1d85) · Verified language menu, dark portal, Python suggestion, citation and Back, Python Programming sidebar to Loops, While Statement and Back. Footer badges switched between compact and wide sources at 460 and 1280 px. |
 | 89 | [wikivoyage.org](https://wikivoyage.org) | 🟡 Partial |  |  | Links 54 / 54. |
 | 90 | [mediawiki.org](https://mediawiki.org) | 🟡 Partial |  |  | Links 193 / 194. The Chromium interaction check failed. |
 | 91 | [wikipedia.org](https://wikipedia.org) | 🟡 Partial |  |  | Earlier desktop checks covered the search portal. **Sweep** · Links 386 / 386. |

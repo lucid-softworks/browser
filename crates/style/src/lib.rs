@@ -51,7 +51,9 @@ pub use colors::named_color;
 pub use colors::parse_rgba_ctx;
 pub use colors::system_color;
 pub use computed_style::*;
-pub use declaration::{canvas_font, parse_font_shorthand, FontShorthand, MAX_GRID_TRACKS};
+pub use declaration::{
+    canvas_font, parse_font_shorthand, selected_image_source, FontShorthand, MAX_GRID_TRACKS,
+};
 pub use lengths::*;
 pub use parse_props::serialize_box_shadow;
 use property::computed_registration;
