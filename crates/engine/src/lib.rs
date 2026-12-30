@@ -14196,6 +14196,15 @@ mod tests {
 
     #[test]
     fn cold_stylesheet_can_paint_while_large_html_is_still_streaming() {
+        check_streaming_stylesheet(600 * 1024);
+    }
+
+    #[test]
+    fn cold_stylesheet_can_paint_before_the_full_preview_budget() {
+        check_streaming_stylesheet(40 * 1024);
+    }
+
+    fn check_streaming_stylesheet(padding: usize) {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -14212,7 +14221,7 @@ mod tests {
             read(&html);
             let body = format!(
                 "<!doctype html><link rel=stylesheet href=/style.css><body>Visible{}",
-                " ".repeat(600 * 1024)
+                " ".repeat(padding)
             );
             write!(
                 html,
@@ -14233,7 +14242,7 @@ mod tests {
                     early = true;
                     break;
                 }
-                html.write_all(&[b' '; 8192]).unwrap();
+                html.write_all(&[b' '; 2048]).unwrap();
             }
             html.write_all(b"<p>Tail</p>").unwrap();
             drop(html);
@@ -15124,6 +15133,26 @@ mod tests {
             runs, 1,
             "collapsed shared edge should be a single line, found {runs} dark runs"
         );
+    }
+
+    #[test]
+    fn back_from_reloaded_fragment_without_local_history_starts_at_top() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0"><div style="height:600px"></div><h2 id="intro" style="margin:0;height:900px">Introduction</h2>"#,
+            "fragment-reloaded.html",
+            500,
+            300,
+        );
+        let base = e.console_eval("location.href");
+        for (mode, expected) in [("manual", "600"), ("auto", "0")] {
+            e.console_eval(&format!("history.scrollRestoration='{mode}'"));
+            assert!(e.traverse_same_document_history(&format!("{base}#intro")));
+            e.render();
+            assert_eq!(e.console_eval("scrollY"), "600");
+            assert!(e.traverse_history_entry(&base, -1));
+            e.render();
+            assert_eq!(e.console_eval("scrollY"), expected);
+        }
     }
 
     #[test]

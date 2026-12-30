@@ -2716,7 +2716,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          [popover] { position: fixed; padding: 0.25em; border: 2px solid; margin: auto }
          [popover]:not(:popover-open) { display: none }
          [popover]:popover-open { display: block }
-         hr { display: block; margin: 0.5em 0; height: 1px; background-color: #888888; border-top: 1px solid #888888 }
+         hr { display: block; overflow: hidden; margin: 0.5em 0; height: 1px; background-color: #888888; border-top: 1px solid #888888 }
          caption { display: table-caption }
          details:not([open]) > :not(summary) { display: none }
          details > summary:first-of-type { display: list-item; list-style-type: disclosure-closed }

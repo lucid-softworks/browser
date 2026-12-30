@@ -604,7 +604,7 @@ pub(crate) fn layout_inline_children(
         }
         flush(&mut run, &mut new_children);
         let placed = &mut new_children[first_child..];
-        let lh = align_inline_blocks(placed, lh, styles);
+        let lh = align_inline_blocks(placed, lh, boxx, styles);
         // A named anchor next to a tall image sits on the text baseline.
         // A line containing only an empty anchor must not push later content down.
         let only_anchors = !placed.is_empty() && placed.iter().all(|b| b.empty_anchor);
@@ -655,6 +655,7 @@ pub(crate) fn layout_inline_children(
 fn align_inline_blocks(
     line: &mut [LayoutBox],
     height: f32,
+    parent: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> f32 {
     let inline_block = |b: &LayoutBox| {
@@ -663,18 +664,17 @@ fn align_inline_blocks(
             && !b.style.is_button
             && !b.style.is_single_line_input
     };
-    if line.len() < 2
-        || !line.iter().any(|b| {
-            (inline_block(b) && !b.children.is_empty())
-                || (matches!(b.content, BoxContent::Image(_))
-                    && display_of(b, styles) == style::Display::InlineBlock
-                    && b.style.vertical_align == style::VerticalAlign::Baseline)
-        })
-    {
+    if !line.iter().any(|b| {
+        (inline_block(b) && !b.children.is_empty())
+            || (matches!(b.content, BoxContent::Image(_))
+                && display_of(b, styles) == style::Display::InlineBlock
+                && b.style.vertical_align == style::VerticalAlign::Baseline)
+    }) {
         return height;
     }
-    let mut ascent = 0f32;
-    let mut descent = 0f32;
+    // Baseline-aligned atomic boxes share the line with the parent font strut.
+    let mut ascent = crate::flex::text_baseline(parent);
+    let mut descent = parent.style.line_height.unwrap_or(parent.style.font_size) - ascent;
     let mut aligned = Vec::new();
     for b in line {
         if b.style.vertical_align != style::VerticalAlign::Baseline {

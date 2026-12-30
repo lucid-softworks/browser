@@ -1187,6 +1187,45 @@ mod tests {
     }
 
     #[test]
+    fn empty_rule_only_collapses_through_with_visible_overflow() {
+        let mut doc = dom::Document::new();
+        doc.quirks_mode = false;
+        let root = doc.append_element(doc.root(), "div");
+        let first = doc.append_element(root, "div");
+        set_attr(&mut doc, first, "style", "height:10px");
+        let rule = doc.append_element(root, "hr");
+        let next = doc.append_element(root, "div");
+        set_attr(&mut doc, next, "style", "height:1px");
+        for (overflow, expected) in [("", 106.), ("overflow:visible", 58.)] {
+            set_attr(
+                &mut doc,
+                rule,
+                "style",
+                &format!("height:auto;border:none;margin:48px 0;{overflow}"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, next).y, expected);
+        }
+    }
+
+    #[test]
+    fn clipped_last_block_leaves_room_for_parent_descent() {
+        let mut doc = dom::Document::new();
+        doc.quirks_mode = false;
+        let root = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, root, "style", "font-size:20px;line-height:24px");
+        let link = doc.append_element(root, "a");
+        set_attr(&mut doc, link, "style", "display:inline-block;width:100px");
+        let child = doc.append_element(link, "div");
+        set_attr(&mut doc, child, "style", "overflow:hidden;height:40px");
+        doc.append_child(child, dom::NodeData::Text("label".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, root).height, 46.);
+    }
+
+    #[test]
     fn margins_collapse_through_an_empty_block() {
         let mut doc = dom::Document::new();
         let root = doc.root();

@@ -1423,6 +1423,7 @@ pub(crate) fn nth_line_baseline(
     fn walk(
         b: &LayoutBox,
         styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+        inline_baseline: bool,
         out: &mut Vec<(f32, f32)>,
     ) {
         // Absolutely positioned descendants do not participate in line boxes.
@@ -1443,19 +1444,30 @@ pub(crate) fn nth_line_baseline(
                     b.dimensions.content.y + text_baseline(b),
                 ));
             }
+            // A clipped block contributes its bottom edge to the enclosing
+            // inline-block baseline, even when it contains text.
+            _ if inline_baseline && b.style.clips_overflow => {
+                let border = b.dimensions.border_box();
+                out.push((border.y, border.y + border.height));
+            }
             _ if b.children.is_empty() => {
                 let mb = b.dimensions.margin_box();
                 out.push((mb.y, mb.y + mb.height));
             }
             _ => {
                 for c in &b.children {
-                    walk(c, styles, out);
+                    walk(c, styles, inline_baseline, out);
                 }
             }
         }
     }
     let mut leaves: Vec<(f32, f32)> = Vec::new();
-    walk(item, styles, &mut leaves);
+    walk(
+        item,
+        styles,
+        n == u32::MAX && display_of(item, styles) == style::Display::InlineBlock,
+        &mut leaves,
+    );
     if leaves.is_empty() {
         return None;
     }

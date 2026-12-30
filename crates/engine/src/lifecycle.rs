@@ -764,9 +764,11 @@ impl Engine {
                         }
                     }
                 }
-                if prefix_styles.is_none() && parser.bytes().len() > FULL_PREVIEW_BYTES {
+                // Once the bounded prefix is complete its stylesheet list
+                // is stable. The full-document clone budget is unrelated.
+                if prefix_styles.is_none() && parser.bytes().len() >= PREVIEW_PREFIX_BYTES {
                     if let (Some(paint), Some((url, mime))) = (preview.as_deref_mut(), hint) {
-                        if before <= FULL_PREVIEW_BYTES
+                        if before < PREVIEW_PREFIX_BYTES
                             && (url.starts_with("https://") || url.starts_with("http://"))
                             && mime
                                 .split(';')
@@ -849,9 +851,10 @@ impl Engine {
                     .split(';')
                     .next()
                     .is_some_and(|t| t.trim() == "text/plain");
-                // Large documents skip the full preview clone. Retry a cold
-                // stylesheet miss on the bounded prefix before parsing the tail.
-                if body_size > FULL_PREVIEW_BYTES
+                // Reuse in-flight styles even if the response ended before
+                // the worker. Large documents also need the prefix fallback
+                // because they skip the full preview clone.
+                if (pending_css.is_some() || body_size > FULL_PREVIEW_BYTES)
                     && prefix_styles.is_none()
                     && ct
                         .split(';')
