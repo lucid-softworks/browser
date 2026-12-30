@@ -1624,6 +1624,7 @@ fn request_streaming_inner(
         .as_ref()
         .map_or_else(|| url.to_owned(), |(meta, _)| meta.final_url.clone());
     let mut redirect_expiry = None;
+    let mut credentialed_redirect = None;
     let mut moved_homepage = None;
     if navigation && anonymous && conditional.is_none() {
         if let Some((next, expires)) = memory_key.and_then(|key| revisit::redirect(key, url)) {
@@ -1760,6 +1761,11 @@ fn request_streaming_inner(
                 }
                 if redirects == 0 {
                     let target = next.href();
+                    if navigation && !anonymous && memory_key.is_some() {
+                        credentialed_redirect =
+                            revisit::credentialed_redirect_expiry(&resp, url, &target)
+                                .map(|expires| (cookie_header.clone(), expires));
+                    }
                     let canonical = revisit::canonical_redirect(url, &target);
                     if canonical || revisit::homepage_move(url, &target) {
                         if let (Some(key), Some(expires)) =
@@ -1963,10 +1969,23 @@ fn request_streaming_inner(
         if want_cache || status != 200 || final_url != destination {
             return None;
         }
-        if navigation && redirects == 0 && !anonymous {
+        if navigation && !anonymous {
             let expiry = revisit::public_document_expiry(&resp)?;
-            // Do not cache across a login, logout or cookie rotation.
-            return (cookies_for_request(url) == cookie_header).then_some(expiry);
+            // Do not cache across a login, logout or cookie rotation. For
+            // a redirect the original request, destination request and both
+            // current cookie scopes must all select the same credentials.
+            if cookies_for_request(url) != cookie_header {
+                return None;
+            }
+            return match redirects {
+                0 => Some(expiry),
+                1 => {
+                    let (sent, until) = credentialed_redirect?;
+                    (sent == cookie_header && cookies_for_request(&destination) == sent)
+                        .then_some(expiry.min(until))
+                }
+                _ => None,
+            };
         }
         if !anonymous || !cookie_header.is_empty() {
             return None;

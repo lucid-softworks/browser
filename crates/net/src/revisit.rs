@@ -133,8 +133,19 @@ pub(super) fn lookup_for_request(
     // Cookie-bound documents are never exposed to subresources, cached_body
     // or a navigation with different credentials.
     if let Some(cookie) = &entry.navigation_cookie {
-        return (Some(cookie.as_str()) == navigation_cookie)
-            .then(|| (entry.meta.clone(), entry.bytes.clone()));
+        if Some(cookie.as_str()) != navigation_cookie {
+            return None;
+        }
+        let hit = (entry.meta.clone(), entry.bytes.clone());
+        drop(entries);
+        // A host-only or path-scoped destination cookie can change while
+        // the original URL still selects exactly the cached credentials.
+        if hit.0.final_url != url
+            && Some(super::cookies_for_request(&hit.0.final_url).as_str()) != navigation_cookie
+        {
+            return None;
+        }
+        return Some(hit);
     }
     let hit = (entry.meta.clone(), entry.bytes.clone());
     drop(entries);
@@ -460,7 +471,20 @@ pub(super) fn expiry(resp: &ureq::Response) -> Option<Instant> {
     response_expiry(resp, false)
 }
 
-// A direct HTML navigation can refresh cookies while explicitly allowing
+// Never replay a credentialed redirect on its own. Only a permanent
+// canonical hop can accompany a fresh, public HTML representation.
+pub(super) fn credentialed_redirect_expiry(
+    resp: &ureq::Response,
+    url: &str,
+    next: &str,
+) -> Option<Instant> {
+    if !matches!(resp.status(), 301 | 308) || !canonical_redirect(url, next) {
+        return None;
+    }
+    response_expiry(resp, true)
+}
+
+// An HTML navigation can refresh cookies while explicitly allowing
 // reuse. Require public max-age and all the ordinary freshness checks.
 pub(super) fn public_document_expiry(resp: &ureq::Response) -> Option<Instant> {
     if resp.status() != 200
@@ -479,7 +503,7 @@ pub(super) fn public_document_expiry(resp: &ureq::Response) -> Option<Instant> {
     response_expiry(resp, true)
 }
 
-fn response_expiry(resp: &ureq::Response, public_document: bool) -> Option<Instant> {
+fn response_expiry(resp: &ureq::Response, cookie_bound: bool) -> Option<Instant> {
     // Only extend eligibility for direct, explicitly cacheable
     // responses. A valid max-age takes precedence over Expires.
     let anonymous_variant = resp.status() == 200
@@ -497,7 +521,7 @@ fn response_expiry(resp: &ureq::Response, public_document: bool) -> Option<Insta
                 || mime.starts_with("image/")
                 || mime.starts_with("font/")
         });
-    if (!public_document && resp.has("Set-Cookie"))
+    if (!cookie_bound && resp.has("Set-Cookie"))
         || [
             "Pragma",
             "Content-Range",
@@ -523,7 +547,7 @@ fn response_expiry(resp: &ureq::Response, public_document: bool) -> Option<Insta
         .max(resp.header("Age").unwrap_or("0").parse().ok()?);
     let ttl = match resp.status() {
         200 if resp.has("Cache-Control") => {
-            explicit_lifetime(resp, anonymous_variant && !public_document)?
+            explicit_lifetime(resp, anonymous_variant && !cookie_bound)?
         }
         // RFC 9110 §15.5.5 allows heuristic freshness for 404. Limit the
         // lifetime even with explicit freshness so newly published files recover.
@@ -946,6 +970,61 @@ mod tests {
         ] {
             assert!(!eligible(header), "{header}");
         }
+    }
+
+    #[test]
+    fn credentialed_canonical_redirect_checks_both_cookie_scopes() {
+        let _guard = crate::tests::COOKIE_TEST_LOCK.lock().unwrap();
+        let path = Path::new("cache-test/refresh-alias");
+        let url = "https://refresh-alias.example/";
+        let next = "https://www.refresh-alias.example/";
+        let response = |status, extra: &str| -> ureq::Response {
+            format!("HTTP/1.1 {status} Moved\r\nSet-Cookie: region=uk; Domain=refresh-alias.example\r\n{extra}\r\n").parse().unwrap()
+        };
+        let permanent = response(301, "");
+        assert!(expiry(&permanent).is_none());
+        assert!(credentialed_redirect_expiry(&permanent, url, "https://other.example/").is_none());
+        for resp in [
+            response(302, ""),
+            response(308, "Cache-Control: no-store\r\n"),
+            response(301, "Vary: User-Agent\r\n"),
+        ] {
+            assert!(credentialed_redirect_expiry(&resp, url, next).is_none());
+        }
+        let expires = credentialed_redirect_expiry(&permanent, url, next).unwrap();
+        let meta = ResponseMeta {
+            status: 200,
+            status_text: "OK".into(),
+            content_type: "text/html".into(),
+            final_url: next.into(),
+            headers: vec![("Set-Cookie".into(), "region=uk".into())],
+            cross_origin_isolated: false,
+            verified_ipfs: false,
+        };
+        crate::set_cookie_from_http(url, "region=uk; Domain=refresh-alias.example; Path=/");
+        store(
+            path,
+            url,
+            expires,
+            &meta,
+            vec![42],
+            Some("region=uk".into()),
+        );
+        assert!(lookup(path, url).is_none());
+        let cookie = Some("region=uk");
+        assert!(lookup_for_request(path, url, cookie)
+            .unwrap()
+            .0
+            .headers
+            .is_empty());
+        crate::set_cookie_from_http(next, "local=1; Path=/");
+        assert_eq!(crate::cookies_for_request(url), "region=uk");
+        assert!(lookup_for_request(path, url, cookie).is_none());
+        crate::set_cookie_from_http(next, "local=; Max-Age=0; Path=/");
+        crate::set_cookie_from_http(
+            url,
+            "region=; Max-Age=0; Domain=refresh-alias.example; Path=/",
+        );
     }
 
     #[test]
