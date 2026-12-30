@@ -55,7 +55,56 @@ pub(super) fn redirect(path: &Path, url: &str) -> Option<(String, Instant)> {
     super::cookies_for_request(&hit.0).is_empty().then_some(hit)
 }
 
+// A miss has no reusable body. Keep it separate so neither navigation
+// nor cached_body can turn it into an empty successful response.
+#[derive(Default)]
+struct MissingResources(VecDeque<(PathBuf, String, Instant)>);
+static MISSING: Mutex<MissingResources> = Mutex::new(MissingResources(VecDeque::new()));
+
+impl MissingResources {
+    fn contains(&self, path: &Path, url: &str, now: Instant) -> bool {
+        self.0
+            .iter()
+            .any(|(p, u, expires)| *expires > now && p == path && u == url)
+    }
+
+    fn remember(&mut self, path: &Path, url: &str, expires: Instant) {
+        let now = Instant::now();
+        self.0
+            .retain(|(p, u, end)| *end > now && (p != path || u != url));
+        if self.0.len() >= 64 {
+            self.0.pop_front();
+        }
+        self.0.push_back((path.to_owned(), url.to_owned(), expires));
+    }
+}
+
+pub(super) fn missing(path: &Path, url: &str) -> bool {
+    MISSING
+        .lock()
+        .is_ok_and(|entries| entries.contains(path, url, Instant::now()))
+}
+
+pub(super) fn remember_missing(path: &Path, url: &str, resp: &ureq::Response) {
+    if resp.status() == 404 && resp.get_url() == url {
+        if let Some(end) = expiry(resp) {
+            if let Ok(mut entries) = MISSING.lock() {
+                entries.remember(path, url, end);
+            }
+        }
+    }
+}
+
+pub(super) fn forget_missing(url: &str) {
+    if let Ok(mut entries) = MISSING.lock() {
+        entries.0.retain(|(_, u, _)| u != url);
+    }
+}
+
 pub(super) fn clear() {
+    if let Ok(mut entries) = MISSING.lock() {
+        entries.0.clear();
+    }
     if let Ok(mut entries) = REDIRECTS.lock() {
         entries.clear();
     }
@@ -406,7 +455,7 @@ fn explicit_lifetime(resp: &ureq::Response, anonymous_variant: bool) -> Option<u
 }
 
 // Without an explicit policy only reuse files unchanged for at least a day
-// or a permanent canonical redirect. Never retain an entry for over a minute.
+// or permanent canonical redirects, with a brief exception for 404s. Never retain an entry for over a minute.
 pub(super) fn expiry(resp: &ureq::Response) -> Option<Instant> {
     response_expiry(resp, false)
 }
@@ -476,6 +525,10 @@ fn response_expiry(resp: &ureq::Response, public_document: bool) -> Option<Insta
         200 if resp.has("Cache-Control") => {
             explicit_lifetime(resp, anonymous_variant && !public_document)?
         }
+        // RFC 9110 §15.5.5 allows heuristic freshness for 404. Limit the
+        // lifetime even with explicit freshness so newly published files recover.
+        404 if resp.has("Cache-Control") => explicit_lifetime(resp, true)?.min(10),
+        404 => 10,
         // An explicit max-age also governs anonymous permanent moves.
         // Vary, cookies and the destination's own freshness are checked separately.
         301 | 308 if resp.has("Cache-Control") => explicit_lifetime(resp, true)?,
@@ -511,6 +564,52 @@ fn response_expiry(resp: &ureq::Response, public_document: bool) -> Option<Insta
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_resources_are_scoped_bounded_and_expire() {
+        let now = Instant::now();
+        let end = now + Duration::from_secs(10);
+        let mut cache = MissingResources::default();
+        let key = Path::new("profile/a");
+        cache.remember(key, "a", end);
+        assert!(cache.contains(key, "a", now));
+        assert!(!cache.contains(key, "a", end));
+        assert!(!cache.contains(Path::new("other/a"), "a", now));
+        assert!(!cache.contains(key, "b", now));
+        for n in 0..64 {
+            cache.remember(key, &n.to_string(), end);
+        }
+        assert!(!cache.contains(key, "a", now));
+        assert_eq!(cache.0.len(), 64);
+    }
+
+    #[test]
+    fn missing_resource_freshness_respects_origin_policy_and_age() {
+        let lifetime = |headers: &str| {
+            let response = format!("HTTP/1.1 404 Not Found\r\n{headers}\r\n\r\n")
+                .parse()
+                .unwrap();
+            expiry(&response)
+        };
+        assert!(lifetime("").is_some());
+        assert!(
+            lifetime("Cache-Control: max-age=2").unwrap()
+                <= Instant::now() + Duration::from_secs(2)
+        );
+        for header in [
+            "Cache-Control: no-store",
+            "Cache-Control: private",
+            "Cache-Control: no-cache",
+            "Cache-Control: max-age=0",
+            "Vary: Cookie",
+            "Set-Cookie: a=b",
+            "Expires: 0",
+            "Age: 10",
+            "Cache-Control: max-age=2\r\nAge: 2",
+        ] {
+            assert!(lifetime(header).is_none(), "{header}");
+        }
+    }
+
     #[test]
     fn canonical_redirect_only_adds_slash_or_www_at_root() {
         assert!(canonical_redirect(
