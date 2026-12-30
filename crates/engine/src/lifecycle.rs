@@ -237,6 +237,7 @@ impl Engine {
             state: LoadState::Empty,
             font,
             font_faces: HashMap::new(),
+            animations: Default::default(),
             web_font_cache: Default::default(),
             script_fonts: Default::default(),
             active_fonts: None,
@@ -616,6 +617,7 @@ impl Engine {
     ) -> i32 {
         let _host = self.js_context.enter();
         self.font_faces.clear();
+        self.animations = Default::default();
         self.web_font_cache.begin_navigation();
         self.script_fonts = Default::default();
         self.active_fonts = None;
@@ -1319,7 +1321,7 @@ impl Engine {
             let base = base_url(doc, url);
             if let Some(css) = &mut self.navigation_css {
                 let sheets_changed = css.refresh(doc, &base, styles, console);
-                if !sheets_changed {
+                if !sheets_changed && self.animations.is_empty() {
                     if let (Some(old), Some(cache)) = (previous, self.layout_cache.as_mut()) {
                         style::set_color_scheme_dark(self.is_dark);
                         match style::restyle_edits(doc, &old, styles, &mut cache.styles) {
@@ -1393,8 +1395,10 @@ impl Engine {
             // canvas branch reads attrs directly too, but seeding this keeps aspect-ratio scaling
             // (one CSS dimension set) consistent with how <img> is handled.
             collect_canvas_intrinsics(d, &mut intrinsic_sizes);
-            let (computed, root_scheme_dark) =
+            let (mut computed, root_scheme_dark) =
                 patched.unwrap_or_else(|| style::cascade_with_root_scheme(d, styles, self.is_dark));
+            self.animations
+                .sample(styles, &mut computed, Instant::now());
             let mut root = layout::layout_document(
                 d,
                 &computed,

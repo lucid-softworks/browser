@@ -432,6 +432,29 @@ pub(crate) fn layout_grid(
             .unwrap_or_else(|| clamp_width(child, (w - edges_h).max(0.), w, styles));
         child.dimensions.content.width = cw;
         let laid = if matches!(child.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
+            // A percentage width was indefinite when the image was built.
+            // Transfer the resolved cell width before sizing the row, so the
+            // bitmap's unscaled height cannot push following content down.
+            if let Some(ratio) = child.style.auto_image_ratio.filter(|ratio| {
+                *ratio > 0.
+                    && ccs.width_pct.is_some()
+                    && ccs.height.is_none()
+                    && ccs.height_pct.is_none()
+            }) {
+                let height = if ccs.aspect_ratio_auto {
+                    cw / ratio
+                } else {
+                    ratio_content_height(
+                        &ccs,
+                        cw,
+                        edges_h - m.left - m.right,
+                        edges_v - m.top - m.bottom,
+                    )
+                    .unwrap_or(cw / ratio)
+                };
+                child.dimensions.content.height =
+                    clamp_height(child, height, content.height, styles);
+            }
             child.dimensions.content.height
         } else {
             // The track has supplied a definite inline size even when the
@@ -524,7 +547,7 @@ pub(crate) fn layout_grid(
             // Normal alignment preserves a preferred ratio in a taller row.
             // Explicit stretch still fills the row.
             if item.is_some_and(|s| {
-                s.aspect_ratio.is_some()
+                (s.aspect_ratio.is_some() || c.style.auto_image_ratio.is_some())
                     && (s.align_self_css == "normal"
                         || s.align_self_css == "auto" && cs.align_items_css == "normal")
             }) {
@@ -929,14 +952,20 @@ pub(crate) fn resolve_row_heights(
     for &(r, span, idx) in placed {
         if r < num {
             let child = &boxx.children[idx];
-            let est = intrinsic_cross_height(child, styles, measurer);
             let m = child.dimensions.margin;
             let b = child.dimensions.border;
             let p = child.dimensions.padding;
             let v_edges = m.top + m.bottom + b.top + b.bottom + p.top + p.bottom;
             // Both height estimates are content-box sizes. Include the item's
             // outer edges even when a definite height exceeds its laid-out text.
-            let measured = measured_h.get(idx).copied().unwrap_or(0.0);
+            let measured = measured_h[idx];
+            // The measurement pass resolves percentage-sized images against
+            // their track. The unlaid bitmap still has its intrinsic height.
+            let est = if matches!(child.content, BoxContent::Image(_)) {
+                measured
+            } else {
+                intrinsic_cross_height(child, styles, measurer)
+            };
             // Resolve absolute constraints before distributing the row across
             // fragments. A percentage has no definite row basis here.
             let h = clamp_height(child, est.max(measured), 0., styles) + v_edges;

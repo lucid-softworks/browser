@@ -3704,6 +3704,18 @@ pub(crate) fn apply_declaration(
         }
 
         // --- opacity ---
+        "animation-name"
+        | "animation-duration"
+        | "animation-delay"
+        | "animation-fill-mode"
+        | "animation-timing-function"
+        | "animation-direction"
+        | "animation-iteration-count"
+        | "animation-play-state" => {
+            style
+                .extra_properties
+                .insert(prop.into(), val.trim().into());
+        }
         "opacity" => {
             let v = val.trim().to_ascii_lowercase();
             let n = if let Some(p) = v.strip_suffix('%') {

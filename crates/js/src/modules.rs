@@ -125,6 +125,17 @@ impl ModuleRegistry {
         else {
             return;
         };
+        let mut root = id;
+        while let Some(parent) = doc.get(root).parent {
+            root = parent;
+        }
+        if root != doc.root() {
+            return;
+        }
+        self.queue(p, url);
+    }
+
+    fn queue(&self, p: &Preloads, url: String) {
         let mut pending = p.pending.borrow_mut();
         if pending.len() + self.sources.borrow().len() >= MODULE_CAP
             || pending.contains_key(&url)
@@ -132,13 +143,6 @@ impl ModuleRegistry {
             || !url.starts_with("https://") && !url.starts_with("http://")
             || !wurl::Url::parse(&url).is_ok_and(|u| u.origin() == self.origin)
         {
-            return;
-        }
-        let mut root = id;
-        while let Some(parent) = doc.get(root).parent {
-            root = parent;
-        }
-        if root != doc.root() {
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -176,16 +180,20 @@ impl ModuleRegistry {
         Some(source)
     }
 
-    fn load(&self, specifier: &str, referrer: &str) -> Option<(String, String)> {
+    fn resolve(&self, specifier: &str, referrer: &str) -> Option<String> {
         let base = if referrer.is_empty() {
             &self.base_url
         } else {
             referrer
         };
-        let key = match &self.resolve_import {
-            Some(resolve) => resolve(specifier, base)?,
-            None => Self::resolve_specifier(specifier, base),
-        };
+        match &self.resolve_import {
+            Some(resolve) => resolve(specifier, base),
+            None => Some(Self::resolve_specifier(specifier, base)),
+        }
+    }
+
+    fn load(&self, specifier: &str, referrer: &str) -> Option<(String, String)> {
+        let key = self.resolve(specifier, referrer)?;
         self.source_for(&key).map(|source| (key, source))
     }
 }
@@ -197,6 +205,66 @@ pub(crate) fn resolve_meta(ctx: &mut Ctx, base: &str, args: &[Value]) -> Result<
     let url = url::parse(ctx, &[input, Value::str(base)], false)?
         .ok_or_else(|| ctx.make_error("TypeError", "Invalid URL"))?;
     Ok(js_str(ctx, &url.href()))
+}
+
+/// Start same-origin imports when import() is called, before waiting for
+/// their bodies. Sibling calls in one turn can then use the existing module
+/// pool concurrently. Link and evaluate only on the owning realm's thread.
+fn install_import_jobs(ctx: &mut Ctx, registry: &Rc<ModuleRegistry>) -> Result<(), Value> {
+    // Capture the pristine scheduling primitives before running page scripts.
+    let global = ctx.global_this();
+    let promise = ctx.member_get(&global, "Promise")?;
+    let resolve = ctx.member_get(&promise, "resolve")?;
+    let ready = ctx.invoke(resolve, promise, &[])?;
+    let then = ctx.member_get(&ready, "then")?;
+    ctx.set_realm_value_for_host(&global, "modules.ready", ready);
+    ctx.set_realm_value_for_host(&global, "modules.then", then);
+    let registry = Rc::downgrade(registry);
+    let hook = ctx.new_native_fn(
+        "",
+        3,
+        Rc::new(move |ctx, _, args| {
+            let [Value::Str(spec), Value::Str(parent), attrs, ..] = args else {
+                return Err(ctx.make_error("TypeError", "Invalid import"));
+            };
+            let kind = match ctx.member_get(attrs, "type")? {
+                Value::Str(s) => Some(s.to_string()),
+                _ => None,
+            };
+            let registry = registry.upgrade();
+            let url = registry
+                .as_ref()
+                .and_then(|r| r.resolve(spec.as_str(), parent.as_str()));
+            let spec = spec.to_string();
+            let parent = parent.to_string();
+            let finish = move |ctx: &mut Ctx| {
+                let kind = kind.as_deref();
+                let (url, source) = ctx.fetch_typed_import_source(&spec, &parent, kind)?;
+                Ok(ctx.import_typed_source(url, source, kind))
+            };
+            let global = ctx.global_this();
+            let Some((ready, then)) = ctx
+                .realm_value_for_host(&global, "modules.ready")
+                .zip(ctx.realm_value_for_host(&global, "modules.then"))
+            else {
+                return finish(ctx);
+            };
+            let (Some(registry), Some(url)) = (registry, url) else {
+                return finish(ctx);
+            };
+            let Some(pool) = &registry.preloads else {
+                return finish(ctx);
+            };
+            registry.queue(pool, url.clone());
+            if !pool.pending.borrow().contains_key(&url) {
+                return finish(ctx);
+            }
+            let job = ctx.new_native_fn("", 0, Rc::new(move |ctx, _, _| finish(ctx)));
+            ctx.invoke(then, ready, &[job])
+        }),
+    );
+    ctx.set_dynamic_import_hook(hook);
+    Ok(())
 }
 
 /// Install one loader for static dependencies and later dynamic imports.
@@ -230,6 +298,9 @@ pub(crate) fn install_module_loader(
         registry.preload(doc, id);
     }
     let ctx = engine.ctx();
+    if registry.preloads.is_some() {
+        let _ = install_import_jobs(ctx, &registry);
+    }
     ctx.set_realm_resource_for_host(&ctx.global_this(), registry.clone());
     let loader = registry.clone();
     engine.set_import_base(base_url);

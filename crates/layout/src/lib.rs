@@ -5743,6 +5743,37 @@ mod tests {
     }
 
     #[test]
+    fn grid_percentage_image_sizes_the_row_from_its_used_width() {
+        for (extra, expected) in [
+            ("", 180.),
+            ("aspect-ratio:2/1", 160.),
+            ("height:100px", 100.),
+            ("max-height:120px", 120.),
+        ] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                grid,
+                "style",
+                "display:grid;width:320px;grid-template-columns:1fr;place-items:center",
+            );
+            let img = doc.append_element(grid, "img");
+            set_attr(&mut doc, img, "style", &format!("width:100%;{extra}"));
+            let styles = style::cascade(&doc, &[]);
+            let sizes = HashMap::from([(img, (1280., 720.))]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &sizes, None);
+            for id in [grid, img] {
+                let rect = find_box(&tree, &|b| b.node == Some(id))
+                    .unwrap()
+                    .dimensions
+                    .content;
+                assert_eq!((rect.width, rect.height), (320., expected), "{extra}");
+            }
+        }
+    }
+
+    #[test]
     fn grid_ratio_sets_the_basis_for_percentage_height_images() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");

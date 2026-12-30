@@ -13984,6 +13984,47 @@ mod tests {
     }
 
     #[test]
+    fn sibling_dynamic_imports_start_before_waiting_for_sources() {
+        use std::sync::{Arc, Condvar, Mutex};
+        let entry = "https://x/start.js".to_owned();
+        let mut modules = ModuleSources::from(std::collections::HashMap::from([(
+            entry.clone(), r#"
+                const [a,b,c] = await Promise.all([import('./a.js'), import('./b.js'), import('./a.js')]);
+                console.log(a.name+','+b.name+','+(a===c));
+            "#.to_owned(),
+        )]));
+        let gate = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
+        let log = gate.clone();
+        modules.preload = Some(Arc::new(move |url| {
+            let (calls, wake) = &*log;
+            let mut guard = calls.lock().unwrap();
+            guard.push(url.to_owned());
+            wake.notify_all();
+            let (calls, _) = wake
+                .wait_timeout_while(guard, std::time::Duration::from_secs(3), |v| v.len() < 2)
+                .unwrap();
+            (calls.len() >= 2).then(|| format!("export const name='{url}';"))
+        }));
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_modules(
+            doc,
+            "https://x/",
+            vec![entry],
+            modules,
+            Box::new(|_| None),
+            no_request(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        assert_eq!(
+            all_console(&out),
+            ["https://x/a.js,https://x/b.js,true"],
+            "{out:?}"
+        );
+        assert_eq!(gate.0.lock().unwrap().len(), 2);
+    }
+
+    #[test]
     fn inserted_modulepreloads_share_dynamic_import_sources_without_running_them() {
         let entry = "https://x/start.js".to_owned();
         let mut modules = ModuleSources::from(std::collections::HashMap::from([(
