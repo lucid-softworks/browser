@@ -1,8 +1,47 @@
-//! Native HTML table row and cell insertion.
+//! Live HTML table collections, section accessors and insertion.
 use super::*;
 use dom::{NodeData, NodeId};
 
 pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
+    for (class, keys) in [
+        (
+            "HTMLTableElement",
+            &["tHead", "tFoot", "tBodies", "rows"][..],
+        ),
+        ("HTMLTableSectionElement", &["rows"][..]),
+        (
+            "HTMLTableRowElement",
+            &["cells", "rowIndex", "sectionRowIndex"][..],
+        ),
+        ("HTMLTableCellElement", &["cellIndex"][..]),
+    ] {
+        let proto = prototype(ctx, class)?;
+        for &key in keys {
+            let get = ctx.new_native_fn(
+                &format!("get {key}"),
+                0,
+                Rc::new(move |ctx, el, _| {
+                    let id = reflection::checked_receiver(ctx, &el, class)?;
+                    match key {
+                        "tHead" | "tFoot" => section(ctx, id, key),
+                        "rows" | "cells" | "tBodies" => collection(ctx, el, id, key),
+                        _ => Ok(Num(index_of(&host_state(ctx).doc.borrow(), id, key))),
+                    }
+                }),
+            );
+            let set = matches!(key, "tHead" | "tFoot").then(|| {
+                ctx.new_native_fn(
+                    &format!("set {key}"),
+                    1,
+                    Rc::new(move |ctx, el, args| {
+                        let id = reflection::checked_receiver(ctx, &el, class)?;
+                        set_section(ctx, id, key, arg(args, 0))
+                    }),
+                )
+            });
+            ctx.define_accessor_value(&proto, key, Some(get), set, true);
+        }
+    }
     for (class, method) in [
         ("HTMLTableElement", "insertRow"),
         ("HTMLTableSectionElement", "insertRow"),
@@ -41,19 +80,127 @@ fn html_tag(doc: &dom::Document, id: NodeId) -> &str {
     }
 }
 
-fn insert(ctx: &mut Ctx, id: NodeId, class: &str, index: i32) -> Js {
+fn section_tag(key: &str) -> &'static str {
+    if key == "tHead" {
+        "thead"
+    } else {
+        "tfoot"
+    }
+}
+
+fn section(ctx: &mut Ctx, id: NodeId, key: &str) -> Js {
     let state = host_state(ctx);
-    let doc = state.doc.borrow();
-    let cells = class == "HTMLTableRowElement";
-    let table = class == "HTMLTableElement";
+    let found = {
+        let doc = state.doc.borrow();
+        doc.get(id)
+            .children
+            .iter()
+            .copied()
+            .find(|&child| html_tag(&doc, child) == section_tag(key))
+    };
+    found.map_or(Ok(Null), |node| creation::document::wrap(ctx, node))
+}
+
+fn set_section(ctx: &mut Ctx, id: NodeId, key: &str, value: &Value) -> Js {
+    let state = host_state(ctx);
+    let remove = matches!(value, Null | Undefined);
+    if !remove {
+        let node = reflection::checked_receiver(ctx, value, "HTMLTableSectionElement")?;
+        if html_tag(&state.doc.borrow(), node) != section_tag(key) {
+            return Err(exception(
+                ctx,
+                "HierarchyRequestError",
+                "Wrong table section",
+            ));
+        }
+    }
+    let old = section(ctx, id, key)?;
+    if !matches!(old, Null) {
+        crate::mutations::remove_child(ctx, id, old)?;
+    }
+    if !remove {
+        let before = if key == "tHead" {
+            let doc = state.doc.borrow();
+            doc.get(id).children.iter().copied().find(|&child| {
+                matches!(doc.get(child).data, NodeData::Element(_))
+                    && !matches!(html_tag(&doc, child), "caption" | "colgroup")
+            })
+        } else {
+            None
+        };
+        let reference = before.map_or(Ok(Null), |n| creation::document::wrap(ctx, n))?;
+        crate::mutations::insert_before(ctx, id, value.clone(), reference)?;
+    }
+    Ok(Undefined)
+}
+
+fn collection(ctx: &mut Ctx, el: Value, id: NodeId, key: &'static str) -> Js {
+    let state = reflection::wrapper_state(ctx, &el)?;
+    let cached = ctx.member_get(&state, key)?;
+    if cached.as_obj().is_some() {
+        return Ok(cached);
+    }
+    let resolve = ctx.new_native_fn(
+        "resolveTableItems",
+        0,
+        Rc::new(move |ctx, _, _| {
+            let ids = items(&host_state(ctx).doc.borrow(), id, key).0;
+            let values = ids
+                .into_iter()
+                .map(|n| creation::document::wrap(ctx, n))
+                .collect::<Js<Vec<_>>>()?;
+            Ok(ctx.make_array(values))
+        }),
+    );
+    let list = call(ctx, "__makeHTMLCollection", &[resolve, Bool(true)])?;
+    ctx.member_set(&state, key, list.clone())?;
+    Ok(list)
+}
+
+fn index_of(doc: &dom::Document, id: NodeId, key: &str) -> f64 {
+    let Some(mut parent) = doc.get(id).parent else {
+        return -1.;
+    };
+    let tag = html_tag(doc, parent);
+    let list = if key == "cellIndex" {
+        if tag != "tr" {
+            return -1.;
+        }
+        "cells"
+    } else {
+        if matches!(tag, "thead" | "tbody" | "tfoot") {
+            if key == "rowIndex" {
+                let Some(table) = doc
+                    .get(parent)
+                    .parent
+                    .filter(|&n| html_tag(doc, n) == "table")
+                else {
+                    return -1.;
+                };
+                parent = table;
+            }
+        } else if tag != "table" {
+            return -1.;
+        }
+        "rows"
+    };
+    items(doc, parent, list)
+        .0
+        .iter()
+        .position(|&item| item == id)
+        .map_or(-1., |i| i as f64)
+}
+
+// Share row order with insertRow, including direct tr children among the bodies.
+fn items(doc: &dom::Document, id: NodeId, key: &str) -> (Vec<NodeId>, Option<NodeId>) {
     let mut items = Vec::new();
     let mut last_body = None;
-    if table {
+    if key == "rows" && html_tag(doc, id) == "table" {
         // table.rows lists header rows first and footer rows last, even
         // when the sections occur in a different order in the DOM.
         for group in ["thead", "tbody", "tfoot"] {
             for &child in &doc.get(id).children {
-                let tag = html_tag(&doc, child);
+                let tag = html_tag(doc, child);
                 if tag == group {
                     if tag == "tbody" {
                         last_body = Some(child);
@@ -63,7 +210,7 @@ fn insert(ctx: &mut Ctx, id: NodeId, class: &str, index: i32) -> Js {
                             .children
                             .iter()
                             .copied()
-                            .filter(|&row| html_tag(&doc, row) == "tr"),
+                            .filter(|&row| html_tag(doc, row) == "tr"),
                     );
                 } else if group == "tbody" && tag == "tr" {
                     items.push(child);
@@ -72,14 +219,25 @@ fn insert(ctx: &mut Ctx, id: NodeId, class: &str, index: i32) -> Js {
         }
     } else {
         items.extend(doc.get(id).children.iter().copied().filter(|&child| {
-            let tag = html_tag(&doc, child);
-            if cells {
+            let tag = html_tag(doc, child);
+            if key == "tBodies" {
+                tag == "tbody"
+            } else if key == "cells" {
                 matches!(tag, "td" | "th")
             } else {
                 tag == "tr"
             }
         }));
     }
+    (items, last_body)
+}
+
+fn insert(ctx: &mut Ctx, id: NodeId, class: &str, index: i32) -> Js {
+    let state = host_state(ctx);
+    let doc = state.doc.borrow();
+    let cells = class == "HTMLTableRowElement";
+    let table = class == "HTMLTableElement";
+    let (items, last_body) = items(&doc, id, if cells { "cells" } else { "rows" });
     if index < -1 || index > items.len() as i32 {
         drop(doc);
         return Err(exception(

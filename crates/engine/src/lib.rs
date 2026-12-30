@@ -9814,7 +9814,7 @@ mod tests {
         std::fs::write(
             &page,
             r#"<body style="margin:0">
-            <img id="near" loading="lazy" src="first.png" width="70" height="20">
+            <img id="near" loading="lazy" src="first.png" width="70" height="70" style="height:auto">
             <div style="height:3000px"></div>
             <img id="far" loading="lazy" src="last.png" width="70" height="20">"#,
         )
@@ -9824,8 +9824,8 @@ mod tests {
         assert_eq!(e.load_url(&format!("file://{}", page.display())), 0);
         e.render();
         assert_eq!(
-            e.console_eval("[near.naturalWidth,far.naturalWidth].join()"),
-            "7,0"
+            e.console_eval("[near.naturalWidth,near.offsetHeight,far.naturalWidth].join()"),
+            "7,20,0"
         );
         e.scroll_by(2800.);
         e.render();
@@ -14648,6 +14648,10 @@ mod tests {
         </script></body></html>"#).unwrap();
         let mut e = Engine::new();
         assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
+        assert!(
+            e.layout_cache.is_some(),
+            "logging sheet events should retain layout"
+        );
         e.tick();
         assert_eq!(
             e.console_eval("events.join(',')"),
