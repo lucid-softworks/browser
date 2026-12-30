@@ -3103,9 +3103,19 @@ pub(crate) fn apply_declaration(
         "column-count" => {
             style.column_count = val.trim().parse::<u32>().ok().filter(|&n| n > 0);
         }
+        "column-width" => {
+            if val.trim().eq_ignore_ascii_case("auto") {
+                style.column_width = None;
+            } else if let Some(width) = parse_length_fs(val, style.font_size).filter(|w| *w >= 0.) {
+                style.column_width = Some(width);
+            }
+        }
         "columns" => {
-            // `columns: <count> || <width>`. Take the bare integer as the column count (the length,
-            // if any, is the column-width, which we don't size against yet).
+            style.column_width = tokenize_paren_aware(val)
+                .iter()
+                .filter(|v| v.parse::<u32>().is_err())
+                .find_map(|v| parse_length_fs(v, style.font_size))
+                .filter(|w| *w >= 0.);
             style.column_count = val
                 .split_whitespace()
                 .find_map(|t| t.parse::<u32>().ok())
@@ -3497,6 +3507,15 @@ pub(crate) fn apply_declaration(
                 }
             }
         },
+        "-webkit-box-orient" => {
+            let value = val.trim().to_ascii_lowercase();
+            if matches!(
+                value.as_str(),
+                "vertical" | "horizontal" | "inline-axis" | "block-axis"
+            ) {
+                style.extra_properties.insert(prop.into(), value);
+            }
+        }
         "-webkit-line-clamp" | "line-clamp" => {
             // `<integer>` (≥1) clamps to that many lines; `none` (or anything else) clears it.
             style.line_clamp = val.trim().parse::<u32>().ok().filter(|&n| n > 0);

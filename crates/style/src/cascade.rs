@@ -1626,6 +1626,7 @@ pub(crate) fn compute_element_style<'a>(
         order: 0,
         row_gap: 0.0,
         column_gap: 0.0,
+        column_width: None,
         column_count: None,                              // not inherited
         break_before_column: false,                      // not inherited
         break_after_column: false,                       // not inherited
@@ -2286,6 +2287,20 @@ pub(crate) fn compute_element_style<'a>(
                 | "wbr"
         ) {
             style.display = Display::None;
+        }
+    }
+    // Vertical legacy boxes with line clamping use a single inline formatting
+    // context. An anonymous flex item would lose the parent's line limit.
+    if style.line_clamp.is_some()
+        && style
+            .extra_properties
+            .get("-webkit-box-orient")
+            .is_some_and(|v| v == "vertical")
+    {
+        match style.display_detail {
+            Some("-webkit-box") => style.display = Display::Block,
+            Some("-webkit-inline-box") => style.display = Display::InlineBlock,
+            _ => {}
         }
     }
     style.static_position_block = matches!(

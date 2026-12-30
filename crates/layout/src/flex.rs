@@ -1717,8 +1717,7 @@ fn layout_item_contents_with_height(
             crate::table::layout_table(boxx, child_ctx, styles, measurer, None)
         }
         _ if style_of(boxx, styles)
-            .and_then(|cs| cs.column_count)
-            .is_some() =>
+            .is_some_and(|cs| cs.column_count.is_some() || cs.column_width.is_some()) =>
         {
             crate::block::layout_multicol(boxx, child_ctx, styles, measurer)
         }

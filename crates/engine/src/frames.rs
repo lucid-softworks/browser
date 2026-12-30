@@ -14,7 +14,7 @@ fn image_key(doc: &dom::Document) -> u64 {
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     for i in 0..doc.len() {
         if let dom::NodeData::Element(el) = &doc.get(dom::NodeId(i)).data {
-            if matches!(el.tag.as_str(), "img" | "object" | "embed") {
+            if matches!(el.tag.as_str(), "img" | "object" | "embed") || el.is_image_input() {
                 i.hash(&mut hash);
                 el.attrs.get("src").hash(&mut hash);
                 el.attrs.get("data").hash(&mut hash);

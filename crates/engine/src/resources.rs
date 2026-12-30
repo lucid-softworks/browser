@@ -1062,6 +1062,14 @@ pub(crate) fn prepare_images(
             // an image, loads its external resources — tracked by the `is_object` flag).
             let (attr_url, is_object) = if e.tag.eq_ignore_ascii_case("img") {
                 (html::image_source(e, style::viewport_metrics()), false)
+            } else if e.is_image_input() {
+                (
+                    e.attrs
+                        .get("src")
+                        .map(String::as_str)
+                        .filter(|url| !url.trim().is_empty()),
+                    false,
+                )
             } else if e.tag.eq_ignore_ascii_case("video") {
                 // A poster is an image request. Never send the video source to the decoder.
                 (

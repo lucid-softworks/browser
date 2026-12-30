@@ -102,6 +102,14 @@ impl ScriptType {
 }
 
 impl ElementData {
+    pub fn is_image_input(&self) -> bool {
+        self.tag.eq_ignore_ascii_case("input")
+            && self
+                .attrs
+                .get("type")
+                .is_some_and(|t| t.eq_ignore_ascii_case("image"))
+    }
+
     pub fn script_type(&self) -> ScriptType {
         // Only a literally empty type gets the classic default. An explicit
         // type, even whitespace, takes precedence over the legacy language.

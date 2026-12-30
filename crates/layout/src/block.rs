@@ -123,6 +123,7 @@ pub(crate) fn collapse_block_edges(
         || cs.writing_mode != style::WritingMode::HorizontalTb
         || cs.overflow_scrollport
         || cs.column_count.is_some()
+        || cs.column_width.is_some()
         || cs.contain_height
         || cs.contain_width
         || cs.float != style::Float::None
@@ -446,8 +447,7 @@ fn layout_block_beside_floats(
                 height
             }
             _ if style_of(boxx, styles)
-                .and_then(|cs| cs.column_count)
-                .is_some() =>
+                .is_some_and(|cs| cs.column_count.is_some() || cs.column_width.is_some()) =>
             {
                 layout_multicol(boxx, child_ctx, styles, measurer)
             }
@@ -1108,7 +1108,14 @@ pub(crate) fn layout_multicol(
 ) -> f32 {
     let content = boxx.dimensions.content;
     let cs = style_of(boxx, styles).cloned().unwrap_or_default();
-    let n = cs.column_count.unwrap_or(1).max(1) as usize;
+    let n = if let Some(width) = cs.column_width {
+        let fit =
+            ((content.width + cs.column_gap) / (width.max(1.) + cs.column_gap)).floor() as u32;
+        fit.max(1).min(cs.column_count.unwrap_or(u32::MAX))
+    } else {
+        cs.column_count.unwrap_or(1)
+    }
+    .max(1) as usize;
     // One auto-height column has no fragmentation boundary. Its floats
     // share the usual exclusion bands instead of each consuming a full row.
     if n == 1
@@ -1123,7 +1130,7 @@ pub(crate) fn layout_multicol(
     }
     let gap = cs.column_gap;
     let col_width = ((content.width - gap * n.saturating_sub(1) as f32) / n as f32).max(0.0);
-    let mut col_y: Vec<f32> = vec![content.y; n];
+    let mut col_y: Vec<f32> = vec![content.y];
     let mut col_top = content.y; // top of the current column row (resets after a column-spanning box)
     let mut col = 0usize;
     let mut prev_break_after = false;
@@ -1156,6 +1163,53 @@ pub(crate) fn layout_multicol(
                 return top + height;
             }
         }
+        // Keep unequal, indivisible rows together. Find the smallest column height
+        // that fits them in source order without splitting a result across columns.
+        if cs.column_width.is_some()
+            && cs.height.is_none()
+            && col == 0
+            && n > 1
+            && items.len() > 1
+            && items
+                .iter()
+                .all(|b| !is_out_of_flow(b, styles) && b.dimensions.margin_box().height >= 0.)
+        {
+            let mut low = 0_f32;
+            let mut high = bottom - top;
+            for _ in 0..24 {
+                let mid = (low + high) * 0.5;
+                let mut used = 1;
+                let mut y = 0.;
+                for item in items.iter() {
+                    let h = item.dimensions.margin_box().height;
+                    if h > mid {
+                        used = n.saturating_add(1);
+                        break;
+                    }
+                    if y + h > mid {
+                        used += 1;
+                        y = 0.;
+                    }
+                    y += h;
+                }
+                if used <= n {
+                    high = mid;
+                } else {
+                    low = mid;
+                }
+            }
+            let (mut column, mut y) = (0, 0.);
+            for item in items.iter_mut() {
+                let rect = item.dimensions.margin_box();
+                if y + rect.height > high && column + 1 < n {
+                    column += 1;
+                    y = 0.;
+                }
+                translate_layout_subtree(item, column as f32 * (col_width + gap), top + y - rect.y);
+                y += rect.height;
+            }
+            return top + high;
+        }
         if balance && col == 0 {
             balance_column_set(children, start, top, bottom, n, col_width + gap, styles)
         } else {
@@ -1179,7 +1233,7 @@ pub(crate) fn layout_multicol(
             };
             grow_stack(|| layout_block(&mut child, containing, ctx, styles, measurer));
             let span_bottom = row_bottom + child.dimensions.margin_box().height;
-            col_y = vec![span_bottom; n];
+            col_y = vec![span_bottom];
             col_top = span_bottom;
             col = 0;
             boxx.children.push(child);
@@ -1197,11 +1251,13 @@ pub(crate) fn layout_multicol(
         let fragment_rows = content.height > 0.
             && end > col_top
             && (wrapped_rows || ccs.display == style::Display::Grid || ccs.column_count.is_some());
-        if prev_break_after
-            || (ccs.break_before_column && col_y[col] > col_top)
-            || (fragment_rows && col_y[col] >= end)
+        if col + 1 < n
+            && (prev_break_after
+                || (ccs.break_before_column && col_y[col] > col_top)
+                || (fragment_rows && col_y[col] >= end))
         {
-            col = (col + 1).min(col_y.len() - 1);
+            col += 1;
+            col_y.push(col_top);
         }
         let cx = content.x + col as f32 * (col_width + gap);
         let containing = Rect {

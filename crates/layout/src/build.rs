@@ -769,6 +769,7 @@ pub(crate) fn build_replaced_or_control(
     // Resolve inline SVG attributes during box construction so synchronous script layout
     // sees live dimensions before the next engine render.
     if el.tag.eq_ignore_ascii_case("img")
+        || el.is_image_input()
         || el.tag.eq_ignore_ascii_case("video")
         || el.tag.eq_ignore_ascii_case("canvas")
         || el.tag.eq_ignore_ascii_case("svg")
@@ -781,6 +782,7 @@ pub(crate) fn build_replaced_or_control(
         // `<object>`/`<embed>` rendering an image/SVG resource behave like `<img>` for sizing: the
         // width/height attributes set the used size and a bitmap is supplied for the node id.
         let is_img = el.tag.eq_ignore_ascii_case("img")
+            || el.is_image_input()
             || el.tag.eq_ignore_ascii_case("video")
             || el.tag.eq_ignore_ascii_case("object")
             || el.tag.eq_ignore_ascii_case("embed")
@@ -1472,8 +1474,16 @@ pub(crate) fn build_box(
                 }
             }
             ps.is_button = el.tag.eq_ignore_ascii_case("button");
+            let empty_anchor = el.tag == "a"
+                && children.is_empty()
+                && cs.display == style::Display::Inline
+                && (el.attrs.contains_key("id") || el.attrs.contains_key("name"))
+                && cs.margin == style::Edges::default()
+                && cs.padding == style::Edges::default()
+                && cs.border == style::Edges::default();
             ps.is_legend = el.tag.eq_ignore_ascii_case("legend");
             let mut bx = LayoutBox::new(content, ps, Some(id));
+            bx.empty_anchor = empty_anchor;
             bx.dimensions.margin = edges_of(cs.margin);
             bx.dimensions.padding = edges_of(cs.padding);
             bx.dimensions.border = edges_of(cs.border);

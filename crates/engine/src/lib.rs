@@ -2756,6 +2756,31 @@ mod tests {
     }
 
     #[test]
+    fn preferred_column_width_balances_whole_result_rows() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}main{width:620px;column-width:200px;column-gap:10px}div{height:30px;break-inside:avoid-column}div:first-child{height:60px}</style><main><div></div><div></div><div></div><div></div><div></div></main>"#,
+            "columns-results.html",
+            800,
+            400,
+        );
+        assert_eq!(e.console_eval("Array.from(document.querySelectorAll('main div'), el=>el.getBoundingClientRect().x).join()"),"0,210,210,420,420");
+    }
+
+    #[test]
+    fn empty_chapter_anchor_aligns_with_illustration_baseline() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0;height:1600px;font:20px/20px serif"><div style="height:350px"></div><a name="empty"></a><div><a id="chapter"></a><img width="100" height="300" alt=""></div>"#,
+            "chapter-anchor.html",
+            500,
+            200,
+        );
+        e.console_eval("location.hash='chapter'");
+        e.apply_pending_scroll();
+        e.render();
+        assert_eq!(e.console_eval("scrollY"), "630");
+    }
+
+    #[test]
     fn fragment_targets_use_signed_scroll_margins_and_clear_on_navigation() {
         let mut e = load_rendered(
             r#"<!doctype html><style>:target { scroll-margin:calc(2rem + 8px) 0 -5px }</style>
@@ -6700,6 +6725,37 @@ mod tests {
         assert_eq!(px_at(&e, 10, 15), (0, 255, 0));
         assert_eq!(px_at(&e, 10, 35), (0, 0, 255));
         assert_eq!(px_at(&e, 10, 55), (255, 255, 255));
+    }
+
+    #[test]
+    fn vertical_legacy_box_clamps_card_titles_without_clamping_flex() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+        span { display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; width:60px; font:16px/20px sans-serif }
+        </style><span id="titlecard">Book book book book book book book book</span>
+        <span id="shortcard">Short</span>"#,
+            "cards.html",
+            800,
+            400,
+        );
+        assert_eq!(
+            e.console_eval("[titlecard.offsetHeight,shortcard.offsetHeight].join()"),
+            "60,20"
+        );
+    }
+
+    #[test]
+    fn image_submit_button_uses_resource_aspect_ratio() {
+        let mut e = load_rendered(
+            r#"<!doctype html><input id="pic" type="IMAGE" style="border:none;padding:0;height:25px" src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='120'%20height='40'%3E%3Crect%20width='120'%20height='40'/%3E%3C/svg%3E">"#,
+            "image_input.html",
+            800,
+            400,
+        );
+        assert_eq!(
+            e.console_eval("[pic.offsetWidth,pic.offsetHeight].join()"),
+            "75,25"
+        );
     }
 
     #[test]
