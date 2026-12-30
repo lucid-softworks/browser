@@ -466,6 +466,7 @@ impl Engine {
             contrast: style::ContrastPreference::NoPreference,
             forced_colors: false,
             last_navigation_was_download: false,
+            file_chooser_handler: None,
             layout_cache: None,
             skipped_content: HashMap::new(),
             element_scroll_offsets: HashMap::new(),
@@ -980,7 +981,7 @@ impl Engine {
         net::clear_network_log(); // devtools Network tab tracks this navigation's requests
     }
 
-    fn load_url_inner(
+    pub(crate) fn load_url_inner(
         &mut self,
         url: &str,
         fetch_icon: bool,

@@ -50,6 +50,75 @@ fn add_options(ctx: &mut Ctx, params: &Value, el: &Value, name: &Value) -> Js<()
     }
     Ok(())
 }
+fn emit_cred_save(ctx: &mut Ctx, form: &Value) {
+    let _host = enter_host(ctx);
+    let Some(handler) = host_context::cred_save_handler() else {
+        return;
+    };
+    let Ok(controls) = query(ctx, "input") else {
+        return;
+    };
+    let mut username = String::new();
+    let mut password = String::new();
+    for el in controls {
+        let Ok(parent) = owner(ctx, &el) else {
+            continue;
+        };
+        if !ctx.values_strict_equal(&parent, form) || has(ctx, &el, "disabled") {
+            continue;
+        }
+        let ty = control_type(ctx, &el, "text");
+        let val = ctx
+            .member_get(&el, "value")
+            .ok()
+            .and_then(|v| {
+                if matches!(v, Null | Undefined) {
+                    None
+                } else {
+                    ctx.coerce_string(&v).ok().map(|s| s.to_string())
+                }
+            })
+            .unwrap_or_default();
+        if ty == "password" {
+            if !val.is_empty() && password.is_empty() {
+                password = val;
+            }
+        } else if matches!(ty.as_str(), "text" | "email" | "tel" | "username") {
+            let ac = attr(ctx, &el, "autocomplete")
+                .ok()
+                .and_then(|v| ctx.coerce_string(&v).ok().map(|s| s.to_ascii_lowercase()))
+                .unwrap_or_default();
+            let name = attr(ctx, &el, "name")
+                .ok()
+                .and_then(|v| ctx.coerce_string(&v).ok().map(|s| s.to_ascii_lowercase()))
+                .unwrap_or_default();
+            if !val.is_empty()
+                && (username.is_empty()
+                    || ty == "email"
+                    || ac.contains("username")
+                    || ac.contains("email")
+                    || name.contains("user")
+                    || name.contains("email")
+                    || name.contains("login"))
+            {
+                username = val;
+            }
+        }
+    }
+    if password.is_empty() {
+        return;
+    }
+    let page_url = host_state(ctx).page_url.borrow().clone();
+    let origin = wurl::Url::parse(&page_url)
+        .map(|u| u.origin())
+        .unwrap_or(page_url);
+    handler(CredSaveEvent {
+        origin,
+        username,
+        password,
+    });
+}
+
 pub(crate) fn submit(ctx: &mut Ctx, form: &Value, submitter: &Value, fire: bool) -> Js<()> {
     if !form.boolean_value(ctx) {
         return Ok(());
@@ -63,9 +132,13 @@ pub(crate) fn submit(ctx: &mut Ctx, form: &Value, submitter: &Value, fire: bool)
         )?;
         ctx.member_set(&e, "submitter", submitter.clone())?;
         if !invoke(ctx, form, "dispatchEvent", &[e])?.boolean_value(ctx) {
+            // Even when a SPA prevents default submission (e.g. XHR login), capture any non-empty
+            // submitted password for the trusted embedder credential-save prompt.
+            emit_cred_save(ctx, form);
             return Ok(());
         }
     }
+    emit_cred_save(ctx, form);
     let method = form_value(ctx, form, submitter, "method")?;
     let mut post = false;
     if method.boolean_value(ctx) {

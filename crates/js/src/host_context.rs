@@ -31,6 +31,16 @@ pub enum FontAction {
 }
 pub type FontLoader = Arc<dyn Fn(&HostContext, FontAction) -> bool + Send + Sync>;
 
+/// Credentials captured during trusted Rust form submission (outside page JS).
+#[derive(Clone, Debug)]
+pub struct CredSaveEvent {
+    pub origin: String,
+    pub username: String,
+    pub password: String,
+}
+
+pub type CredSaveHandler = Arc<dyn Fn(CredSaveEvent) + Send + Sync>;
+
 pub(crate) fn font_action(action: FontAction) -> bool {
     let loader = with_data(|d| d.font_loader.clone());
     loader.is_some_and(|load| load(&HostContext::current(), action))
@@ -38,6 +48,7 @@ pub(crate) fn font_action(action: FontAction) -> bool {
 
 struct HostData {
     script_prompt: Option<crate::ScriptPrompt>,
+    cred_save_handler: Option<CredSaveHandler>,
     font_loader: Option<FontLoader>,
     execution: crate::ExecutionControl,
     spare: Option<crate::session::Spare>,
@@ -74,6 +85,7 @@ impl Default for HostContext {
     fn default() -> Self {
         Self(Arc::new(Mutex::new(HostData {
             script_prompt: None,
+            cred_save_handler: None,
             execution: crate::ExecutionControl::default(),
             spare: None,
             classics: Default::default(),
@@ -133,6 +145,13 @@ impl HostContext {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .script_prompt = Some(prompt);
+    }
+
+    pub fn set_cred_save_handler(&self, handler: Option<CredSaveHandler>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cred_save_handler = handler;
     }
     pub(crate) fn script_prompt(&self) -> Option<crate::ScriptPrompt> {
         self.0
@@ -213,6 +232,7 @@ impl HostContext {
             data.reduced_motion = parent.reduced_motion;
             data.contrast = parent.contrast;
             data.forced_colors = parent.forced_colors;
+            data.cred_save_handler = parent.cred_save_handler.clone();
             data.isolated = parent.isolated;
             data.font = parent.font.clone();
             data.canvas_font = parent.canvas_font.clone();
@@ -542,6 +562,10 @@ pub(crate) fn forced_colors_explicit() -> bool {
 }
 pub(crate) fn forced_colors() -> bool {
     with_data(|d| d.forced_colors) || style::forced_colors_env_active()
+}
+
+pub(crate) fn cred_save_handler() -> Option<CredSaveHandler> {
+    with_data(|d| d.cred_save_handler.clone())
 }
 pub fn set_interaction_state(hover: Option<usize>, focus: Option<usize>) {
     with_data(|d| {

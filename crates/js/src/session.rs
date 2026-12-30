@@ -840,6 +840,154 @@ impl Session {
         })
     }
 
+    /// Populates `<input type="file">` (`node_id`) with selected files `(name, mime, bytes)`,
+    /// updates its `files` `FileList` and `value`, and fires bubbling `input` and `change` events.
+    pub fn set_input_files(
+        &self,
+        node_id: usize,
+        files: Vec<(String, String, Vec<u8>)>,
+    ) -> (bool, dom::Document, Vec<String>) {
+        let (out, doc, console) = self.run(move |ctx| {
+            let id = dom::NodeId(node_id);
+            let exists = id.0 < host_state(ctx).doc.borrow().len();
+            if !exists {
+                return Ok(Value::Bool(false));
+            }
+            let el = creation::document::wrap(ctx, id)?;
+            let mut js_files = Vec::with_capacity(files.len());
+            let first_name = files.first().map(|(n, _, _)| n.clone());
+            let file_ctor = global(ctx, "File")?;
+            for (name, mime, bytes) in files {
+                let ab = environment::blob::buffer(ctx, &bytes)?;
+                let parts = ctx.make_array(vec![ab]);
+                let opts = object(ctx, &[("type", Value::str(mime))])?;
+                let file =
+                    ctx.construct_value(file_ctor.clone(), &[parts, Value::str(name), opts])?;
+                js_files.push(file);
+            }
+            let arr = ctx.make_array(js_files);
+            let list = collections::files::file_list(ctx, arr)?;
+            ctx.member_set(&el, "files", list)?;
+            let fake_value = first_name
+                .map(|n| format!("C:\\fakepath\\{n}"))
+                .unwrap_or_default();
+            if let dom::NodeData::Element(data) =
+                &mut host_state(ctx).doc.borrow_mut().get_mut(id).data
+            {
+                data.value = Some(fake_value);
+            }
+            host_state(ctx).bump_dom_version();
+            for ev_name in ["input", "change"] {
+                let ev = environment::event(
+                    ctx,
+                    "Event",
+                    ev_name,
+                    &[
+                        ("bubbles", Value::Bool(true)),
+                        ("cancelable", Value::Bool(false)),
+                    ],
+                )?;
+                let _ = invoke(ctx, &el, "dispatchEvent", &[ev]);
+            }
+            Ok(Value::Bool(true))
+        });
+        (out.value.as_deref() == Some("true"), doc, console)
+    }
+
+    /// Trusted Rust-native credential autofill: writes `(node_id, value)` pairs directly into
+    /// DOM `<input>` nodes and fires `input` + `change` events.
+    pub fn fill_input_values(
+        &self,
+        pairs: Vec<(usize, String)>,
+    ) -> (bool, dom::Document, Vec<String>) {
+        let (out, doc, console) = self.run(move |ctx| {
+            let mut changed = false;
+            for (node_id, val) in pairs {
+                let id = dom::NodeId(node_id);
+                let is_input = {
+                    let state = host_state(ctx);
+                    let doc = state.doc.borrow();
+                    id.0 < doc.len()
+                        && matches!(&doc.get(id).data, dom::NodeData::Element(el) if el.tag.eq_ignore_ascii_case("input"))
+                };
+                if !is_input {
+                    continue;
+                }
+                let el = creation::document::wrap(ctx, id)?;
+                ctx.member_set(&el, "value", Value::str(&val))?;
+                if let dom::NodeData::Element(data) =
+                    &mut host_state(ctx).doc.borrow_mut().get_mut(id).data
+                {
+                    data.value = Some(val);
+                }
+                host_state(ctx).bump_dom_version();
+                for ev_name in ["input", "change"] {
+                    let ev = environment::event(
+                        ctx,
+                        "Event",
+                        ev_name,
+                        &[
+                            ("bubbles", Value::Bool(true)),
+                            ("cancelable", Value::Bool(false)),
+                        ],
+                    )?;
+                    let _ = invoke(ctx, &el, "dispatchEvent", &[ev]);
+                }
+                changed = true;
+            }
+            Ok(Value::Bool(changed))
+        });
+        (out.value.as_deref() == Some("true"), doc, console)
+    }
+
+    /// Replaces the trailing `remove_chars` characters of focused text input `node_id` with
+    /// `insert_text` and dispatches an `input` event (used for IME preedit composition & commit).
+    pub fn replace_input_tail(
+        &self,
+        node_id: usize,
+        remove_chars: usize,
+        insert_text: &str,
+    ) -> (bool, dom::Document, Vec<String>) {
+        let insert_text = insert_text.to_owned();
+        let (out, doc, console) = self.run(move |ctx| {
+            let id = dom::NodeId(node_id);
+            let exists = id.0 < host_state(ctx).doc.borrow().len();
+            if !exists {
+                return Ok(Value::Bool(false));
+            }
+            let el = creation::document::wrap(ctx, id)?;
+            let current = ctx
+                .member_get(&el, "value")
+                .ok()
+                .and_then(|v| ctx.coerce_string(&v).ok().map(|s| s.to_string()))
+                .unwrap_or_default();
+            let mut chars: Vec<char> = current.chars().collect();
+            let keep = chars.len().saturating_sub(remove_chars);
+            chars.truncate(keep);
+            let mut next: String = chars.into_iter().collect();
+            next.push_str(&insert_text);
+            ctx.member_set(&el, "value", Value::str(&next))?;
+            if let dom::NodeData::Element(data) =
+                &mut host_state(ctx).doc.borrow_mut().get_mut(id).data
+            {
+                data.value = Some(next);
+            }
+            host_state(ctx).bump_dom_version();
+            let ev = environment::event(
+                ctx,
+                "Event",
+                "input",
+                &[
+                    ("bubbles", Value::Bool(true)),
+                    ("cancelable", Value::Bool(false)),
+                ],
+            )?;
+            let _ = invoke(ctx, &el, "dispatchEvent", &[ev]);
+            Ok(Value::Bool(true))
+        });
+        (out.value.as_deref() == Some("true"), doc, console)
+    }
+
     /// Push a resized viewport into the live context: refreshes `innerWidth`, `innerHeight` and
     /// `devicePixelRatio`, re-evaluates media query lists, and fires `resize`.
     pub fn notify_viewport_changed(

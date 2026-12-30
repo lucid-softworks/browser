@@ -7,6 +7,7 @@
 
 mod avif;
 mod canvas;
+pub mod embed;
 mod error_page;
 mod favicon;
 mod font;
@@ -279,6 +280,7 @@ pub struct Engine {
     contrast: style::ContrastPreference,
     forced_colors: bool,
     last_navigation_was_download: bool,
+    file_chooser_handler: Option<embed::FileChooserHandler>,
     /// Cached layout tree so scrolling only re-paints (no re-cascade / re-layout).
     layout_cache: Option<LayoutCache>,
     skipped_content: HashMap<dom::NodeId, (f32, f32)>,

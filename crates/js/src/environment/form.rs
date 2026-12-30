@@ -39,7 +39,17 @@ fn init(ctx: &mut Ctx, obj: &Value, args: &[Value]) -> Js {
                         v = Value::str("on");
                     }
                 }
-                "submit" | "button" | "reset" | "file" | "image" => continue,
+                "file" => {
+                    if let Ok(files) = ctx.member_get(&el, "files") {
+                        if let Ok(file_items) = items(ctx, &files) {
+                            for file in file_items {
+                                add(ctx, &list, name.clone(), file)?;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                "submit" | "button" | "reset" | "image" => continue,
                 _ => {}
             },
             "textarea" if !v.boolean_value(ctx) => v = ctx.member_get(&el, "textContent")?,

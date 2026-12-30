@@ -10,7 +10,7 @@ pub(super) fn view(ctx: &mut Ctx, data: &[u8]) -> Js {
     ctx.typed_array_set_bytes(&a, data);
     Ok(a)
 }
-pub(super) fn buffer(ctx: &mut Ctx, data: &[u8]) -> Js {
+pub(crate) fn buffer(ctx: &mut Ctx, data: &[u8]) -> Js {
     let a = view(ctx, data)?;
     ctx.member_get(&a, "buffer")
 }
