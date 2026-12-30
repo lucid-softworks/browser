@@ -219,7 +219,11 @@ pub(super) fn add_option(ctx: &mut Ctx, el: Value, args: &[Value]) -> Js {
 }
 
 fn select(ctx: &mut Ctx, el: Value, key: &str, value: Option<&Value>) -> Js {
-    let id = node(ctx, &el)?;
+    let id = if key == "selected" {
+        node(ctx, &el)?
+    } else {
+        reflection::checked_receiver(ctx, &el, "HTMLSelectElement")?
+    };
     let state = host_state(ctx);
     if key == "selected" {
         if let Some(value) = value {
@@ -501,24 +505,12 @@ pub(crate) fn dialog(ctx: &mut Ctx, el: Value, op: &'static str, args: &[Value])
     call(ctx, "setTimeout", &[task, Num(0.)])?;
     Ok(Undefined)
 }
-pub(crate) fn init(ctx: &mut Ctx, el: &Value, tag: &str) -> Js<()> {
-    let (kind, names) = match tag {
-        "script" => ("script", "text"),
-        "input" => ("input", "value"),
-        "textarea" => ("textarea", "value"),
-        "select" => {
-            let id = node(ctx, el)?;
-            sync_content(&mut host_state(ctx).doc.borrow_mut(), id);
-            ("select", "value options selectedOptions selectedIndex")
-        }
-        "option" => ("option", "selected"),
-        "style" | "link" => return hidden(ctx, el, "__sheetHost", Bool(true)),
-        "dialog" => {
-            ctx.member_set(el, "returnValue", Value::str(""))?;
-            return Ok(());
-        }
-        _ => return Ok(()),
-    };
+pub(super) fn install_accessors(
+    ctx: &mut Ctx,
+    el: &Value,
+    kind: &'static str,
+    names: &'static str,
+) {
     for key in names.split_whitespace() {
         let get = ctx.new_native_fn(
             &format!("get {key}"),
@@ -534,6 +526,27 @@ pub(crate) fn init(ctx: &mut Ctx, el: &Value, tag: &str) -> Js<()> {
         });
         ctx.define_accessor_value(el, key, Some(get), set, kind != "script");
     }
+}
+
+pub(crate) fn init(ctx: &mut Ctx, el: &Value, tag: &str) -> Js<()> {
+    let (kind, names) = match tag {
+        "script" => ("script", "text"),
+        "input" => ("input", "value"),
+        "textarea" => ("textarea", "value"),
+        "select" => {
+            let id = node(ctx, el)?;
+            sync_content(&mut host_state(ctx).doc.borrow_mut(), id);
+            return Ok(());
+        }
+        "option" => ("option", "selected"),
+        "style" | "link" => return hidden(ctx, el, "__sheetHost", Bool(true)),
+        "dialog" => {
+            ctx.member_set(el, "returnValue", Value::str(""))?;
+            return Ok(());
+        }
+        _ => return Ok(()),
+    };
+    install_accessors(ctx, el, kind, names);
     if kind == "textarea" || kind == "input" && text_input(ctx, el) {
         let initial = ctx.member_get(el, "value")?;
         caret(ctx, el, &initial)?;
