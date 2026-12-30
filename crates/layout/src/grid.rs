@@ -312,7 +312,7 @@ pub(crate) fn layout_grid(
     // adjacent auto track grow from its minimum up to max-content, so
     // breakable text is not forced down to the longest single word.
     let flexible = col_tracks.iter().any(
-        |track| matches!(track, style::TrackSize::Fr(f) | style::TrackSize::MinFr(_, f) if *f > 0.),
+        |track| matches!(track, style::TrackSize::Fr(f) | style::TrackSize::MinFr(_, f) | style::TrackSize::MaxContentFr(f) if *f > 0.),
     );
     let stretch = !flexible && matches!(cs.justify_content_css.as_str(), "normal" | "stretch");
     // Auto maxima grow to content before any remaining space stretches
@@ -339,6 +339,7 @@ pub(crate) fn layout_grid(
                 | MaxIntrinsic(_)
                 | MinContentCapped(_)
                 | MaxContentCapped(_)
+                | MaxContentFr(_)
         ) {
             continue;
         }
@@ -377,7 +378,7 @@ pub(crate) fn layout_grid(
         minima[p.col] = minima[p.col].max(min + edges);
         if matches!(
             track,
-            MaxContent | MaxIntrinsic(_) | MaxContentCapped(_) | MinAuto(_)
+            MaxContent | MaxContentFr(_) | MaxIntrinsic(_) | MaxContentCapped(_) | MinAuto(_)
         ) || track == Auto && (!stretch || sized_auto)
         {
             let max = if definite {
@@ -828,6 +829,7 @@ fn measured_track(track: style::TrackSize, min: f32, max: f32) -> style::TrackSi
         MinAuto(floor) | MaxIntrinsic(floor) => FixedRange(floor, max.max(floor)),
         MinContentCapped(limit) => FixedRange(min, limit.max(min)),
         MaxContentCapped(limit) => FixedRange(max, limit.max(max)),
+        MaxContentFr(f) => MinFr(max, f),
         other => other,
     }
 }
@@ -842,6 +844,9 @@ pub fn resolve_unmeasured_grid_tracks(
     let mut tracks = expand_auto_repeat_tracks(template, avail, gap);
     finish_repeats(&mut tracks, std::iter::once((0, item_count)));
     for t in &mut tracks {
+        if let style::TrackSize::MaxContentFr(f) = *t {
+            *t = style::TrackSize::Fr(f);
+        }
         if matches!(
             t,
             style::TrackSize::MinContent
@@ -909,7 +914,8 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
             | style::TrackSize::MinIntrinsic(_)
             | style::TrackSize::MaxIntrinsic(_)
             | style::TrackSize::MinContentCapped(_)
-            | style::TrackSize::MaxContentCapped(_) => unreachable!("resolved during placement"),
+            | style::TrackSize::MaxContentCapped(_)
+            | style::TrackSize::MaxContentFr(_) => unreachable!("resolved during placement"),
             style::TrackSize::Auto => {
                 fixed += minima[i];
                 auto_count += 1;
@@ -967,7 +973,8 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
             | style::TrackSize::MinIntrinsic(_)
             | style::TrackSize::MaxIntrinsic(_)
             | style::TrackSize::MinContentCapped(_)
-            | style::TrackSize::MaxContentCapped(_) => unreachable!("resolved during placement"),
+            | style::TrackSize::MaxContentCapped(_)
+            | style::TrackSize::MaxContentFr(_) => unreachable!("resolved during placement"),
             style::TrackSize::Auto => minima[i] + auto_each,
             style::TrackSize::AutoRepeatFill(_)
             | style::TrackSize::AutoRepeatFit(_)
@@ -1058,14 +1065,14 @@ pub(crate) fn resolve_row_heights(
         let sizes = &mut content_rows[range];
         let flex = rows
             .iter()
-            .any(|t| matches!(t, Fr(f) | MinFr(_, f) if *f > 0.));
+            .any(|t| matches!(t, Fr(f) | MinFr(_, f) | MaxContentFr(f) if *f > 0.));
         if flex && container_h.is_some() {
             // The definite-size solver assigns the remaining space to fr rows.
             continue;
         }
         let mut deficit = height - gap * (span - 1) as f32;
         let weight = |track: &style::TrackSize| match track {
-            Fr(f) | MinFr(_, f) if flex => f.max(0.),
+            Fr(f) | MinFr(_, f) | MaxContentFr(f) if flex => f.max(0.),
             Auto | MinAuto(_) | MinContent | MaxContent if !flex => 1.,
             Pct(_) if !flex && container_h.is_none() => 1.,
             _ => 0.,
@@ -1108,7 +1115,7 @@ pub(crate) fn resolve_row_heights(
             .map(|(i, t)| match t {
                 style::TrackSize::Px(v) => *v,
                 style::TrackSize::Pct(_) => content_rows[i],
-                style::TrackSize::Fr(_) => content_rows[i],
+                style::TrackSize::Fr(_) | style::TrackSize::MaxContentFr(_) => content_rows[i],
                 style::TrackSize::MinFr(min, _) | style::TrackSize::PercentRange { min, .. } => {
                     min.max(content_rows[i])
                 }

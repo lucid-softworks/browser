@@ -215,6 +215,7 @@ pub(crate) fn track_str(t: TrackSize) -> String {
         TrackSize::MaxIntrinsic(min) => format!("minmax({}, max-content)", px(min)),
         TrackSize::MinContentCapped(v) => format!("minmax(min-content, {})", px(v)),
         TrackSize::MaxContentCapped(v) => format!("minmax(max-content, {})", px(v)),
+        TrackSize::MaxContentFr(f) => format!("minmax(max-content, {}fr)", num(f)),
         TrackSize::MinAuto(min) => format!("minmax({}, auto)", px(min)),
         TrackSize::MinIntrinsic(min) => format!("minmax({}, min-content)", px(min)),
         TrackSize::MaxContent => "max-content".into(),
