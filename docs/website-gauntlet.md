@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 61 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 939 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 62 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 938 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -68,7 +68,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | # | Website | Status | Load (ms) | First render (ms) | Notes |
 | ---: | --- | --- | ---: | ---: | --- |
 | 1 | [example.com](https://example.com) | ✅ 100% passing | 🟢 4.7 / 17.5 | 🟢 2.1 / 28 | [df4997c5](https://github.com/lucid-softworks/browser/commit/df4997c5bd19fb62db2526e2d88353401bc7b486) · Checked all six languages including CJK, the title, document element count, Learn more to IANA and Back. |
-| 2 | [info.cern.ch](http://info.cern.ch/) | 🟡 Partial | 🟢 2.3 / 8.9 | 🟢 1.3 / 20 | [df4997c5](https://github.com/lucid-softworks/browser/commit/df4997c5bd19fb62db2526e2d88353401bc7b486) · Compared all four links and Back, including the history 404. The simulator retained its prompt after wheel input but lost typed 1 at the end. Chromium opened What is Hypertext? [#1656](https://github.com/lucid-softworks/browser/issues/1656) |
+| 2 | [info.cern.ch](http://info.cern.ch/) | ✅ 100% passing | 🟢 1.9 / 10.4 | 🟢 1.2 / 20 | [be1d52be](https://github.com/lucid-softworks/browser/commit/be1d52be33407b00a5cc443a40e3600741826cf0) · Verified all four links and Back, including CERN’s history 404. In the line-mode simulator, checked wheel input, paged to the end and entered 1 followed by Enter. Both browsers opened What is Hypertext? |
 | 3 | [motherfuckingwebsite.com](https://motherfuckingwebsite.com) | ✅ 100% passing | 🟢 4.8 / 23.8 | 🟢 3.3 / 28 | [df4997c5](https://github.com/lucid-softworks/browser/commit/df4997c5bd19fb62db2526e2d88353401bc7b486) · Compared the headings, five list items and closing quote. Both documents measured 1,204 px at 1280 × 800. Scrolled to the end and back. |
 | 4 | [textfiles.com](http://textfiles.com/) | ✅ 100% passing | 🟢 5.1 / 23 | 🟢 3.3 / 32 | [df4997c5](https://github.com/lucid-softworks/browser/commit/df4997c5bd19fb62db2526e2d88353401bc7b486) · Opened all five HTTP homepage image links and checked Back. Followed the directory through Adventure to 221baker.txt, scrolled to the end and returned through all three pages. |
 | 5 | [craigslist.org](https://craigslist.org) | 🟡 Partial | 🟢 115.5 / 215.1 | 🟢 6.2 / 44 | [df4997c5](https://github.com/lucid-softworks/browser/commit/df4997c5bd19fb62db2526e2d88353401bc7b486) · London showed seven calendar columns and color emoji, but several icon glyphs were missing [#1655](https://github.com/lucid-softworks/browser/issues/1655). Checked bike title filtering, a listing, second photo by thumbnail, map pin, filtered Back, About and return. The forward arrow had no visible bounds. First render won four of five pairs, including the initial cache miss in the sample. |

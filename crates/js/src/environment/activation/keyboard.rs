@@ -325,10 +325,12 @@ fn handle(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
         if &*key == "Enter" {
             click(ctx, &el, true)?;
         }
-        if !(ctrl || alt || meta)
-            && matches!(&*key, "Delete" | "Backspace")
+        // Native controls edit their value even when the author also sets
+        // contenteditable. The DOM editing path would edit child nodes.
+        let editable_host = !(ctrl || alt || meta)
             && has(ctx, &el, "contenteditable")
-        {
+            && !matches!(tag(ctx, &el).as_str(), "input" | "textarea");
+        if editable_host && matches!(&*key, "Delete" | "Backspace") {
             let forward = &*key == "Delete";
             if let Some(plan) = editing::deletion::plan(ctx, &el, forward)? {
                 let kind = if forward {
@@ -349,10 +351,7 @@ fn handle(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
                     dispatch(ctx, &id, "input", &props)?;
                 }
             }
-        } else if !(ctrl || alt || meta)
-            && (single || &*key == "Enter")
-            && has(ctx, &el, "contenteditable")
-        {
+        } else if editable_host && (single || &*key == "Enter") {
             let (kind, text) = if single {
                 ("insertText", &*key)
             } else if shift {
