@@ -228,6 +228,7 @@ pub struct Engine {
     font_faces: HashMap<String, SystemFont>,
     animations: style::Animations,
     web_font_cache: font::WebFontCache,
+    raster_cache: std::sync::Arc<RasterCache>,
     script_fonts: font::script::ScriptFonts,
     active_fonts: Option<HashMap<String, SystemFont>>,
     scroll_x: f32,

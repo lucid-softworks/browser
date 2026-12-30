@@ -300,6 +300,7 @@ impl Engine {
             font_faces: HashMap::new(),
             animations: Default::default(),
             web_font_cache: Default::default(),
+            raster_cache: Default::default(),
             script_fonts: Default::default(),
             active_fonts: None,
             scroll_x: 0.,
@@ -975,9 +976,16 @@ impl Engine {
                             if !batch.is_empty() {
                                 let observer = net::NetworkObserver::current();
                                 let (base, log, bitmaps) = (&base, &mut image_log, &mut images);
+                                let raster_cache = self.raster_cache.clone();
                                 image_job = Some(scope.spawn(move || {
                                     let _guard = observer.enter();
-                                    load_images(batch, base, log, bitmaps);
+                                    load_images_cached(
+                                        batch,
+                                        base,
+                                        log,
+                                        bitmaps,
+                                        Some(&raster_cache),
+                                    );
                                 }));
                             }
                         }
