@@ -12106,7 +12106,7 @@ mod tests {
                 var f = document.createElement('iframe');
                 f.onload = function () { document.body.setAttribute('data-loaded', 'yes'); };
                 window.addEventListener('message', function (e) { document.body.setAttribute('data-reply', e.data); });
-                f.src = 'frame.html';
+                f.src = 'https://child.test/frame.html';
                 document.body.appendChild(f);
                 f.onload = function () {
                   document.body.setAttribute('data-loaded', 'yes');
@@ -12117,7 +12117,7 @@ mod tests {
         );
         let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
             if u.ends_with("frame.html") {
-                let body = "<!doctype html><html><body><script>self.addEventListener('message', function (e) { parent.postMessage('echo:' + e.data, '*'); });<\\/script></body></html>";
+                let body = "<!doctype html><html><body><script>self.addEventListener('message', function (e) { parent.postMessage(e.origin + ':' + e.data, '*'); });<\\/script></body></html>";
                 Some(format!(
                     r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
                 ).into())
@@ -12130,7 +12130,7 @@ mod tests {
             vec![],
             vec![entry],
             modules,
-            "https://x/",
+            "https://x:8443/page",
             no_fetch(),
             request_fetcher,
             no_ws(),
@@ -12150,7 +12150,7 @@ mod tests {
         );
         assert_eq!(
             attr("data-reply").as_deref(),
-            Some("echo:hi"),
+            Some("https://x:8443:hi"),
             "cross-frame postMessage round-trip"
         );
     }

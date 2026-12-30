@@ -766,13 +766,17 @@ fn build_browsing_context(
         page_state.cookie_getter.clone(),
         page_state.cookie_setter.clone(),
     );
+    // The embedding document remains the sender for the lifetime of this
+    // child realm. Nested srcdoc and sandboxed parents have an inherited or
+    // opaque origin that cannot be reconstructed from their document URL.
+    let parent_origin = scope
+        .realm_value_for_host(&parent.global, "browser.frameOrigin")
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| serialized_origin(&page_url));
     let origin = if opaque_origin {
         "null".to_owned()
     } else if srcdoc.is_some() || frame_url == "about:blank" {
-        scope
-            .realm_value_for_host(&parent.global, "browser.frameOrigin")
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_else(|| serialized_origin(&page_url))
+        parent_origin.clone()
     } else {
         serialized_origin(&frame_url)
     };
@@ -835,6 +839,7 @@ fn build_browsing_context(
             crate::messaging::Endpoint::Frame {
                 auxiliary: is_aux,
                 same_origin_parent: parent_window,
+                parent_origin,
             },
         )
         .is_err()
