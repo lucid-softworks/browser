@@ -70,9 +70,9 @@ fn id(ctx: &mut Ctx, v: &Value) -> Js<Option<NodeId>> {
 fn require(ctx: &mut Ctx, v: &Value) -> Js<NodeId> {
     id(ctx, v)?.ok_or_else(|| ctx.make_error("TypeError", "Expected a Node"))
 }
-fn local(ctx: &mut Ctx, v: &Value) -> Js<Option<NodeId>> {
-    if let Some(n) = native_node(ctx, v) {
-        return Ok(Some(n));
+fn local(ctx: &mut Ctx, realm: HandleRealm, v: &Value) -> Js<Option<NodeId>> {
+    if let Some(index) = realm.index(ctx, v, NODE_HANDLE) {
+        return Ok(Some(NodeId(index as usize)));
     }
     if v.as_obj().is_none() {
         return Ok(None);
@@ -133,6 +133,17 @@ pub(super) fn validate(
     replaced: Option<NodeId>,
 ) -> Js<()> {
     let state = host_state(ctx);
+    validate_in(ctx, &state, p, n, before, replaced)
+}
+
+fn validate_in(
+    ctx: &mut Ctx,
+    state: &HostState,
+    p: NodeId,
+    n: NodeId,
+    before: Option<NodeId>,
+    replaced: Option<NodeId>,
+) -> Js<()> {
     let (pt, nt) = {
         let doc = state.doc.borrow();
         (
@@ -212,11 +223,16 @@ pub(super) fn passive_subtree(doc: &dom::Document, id: NodeId) -> bool {
     }
 }
 
-fn insert(ctx: &mut Ctx, p: NodeId, n: NodeId, before: Option<NodeId>) -> Js<()> {
+fn insert(
+    ctx: &mut Ctx,
+    state: &HostState,
+    p: NodeId,
+    n: NodeId,
+    before: Option<NodeId>,
+) -> Js<()> {
     if Some(n) == before {
         return Ok(());
     }
-    let state = host_state(ctx);
     let fragment;
     let moving = if matches!(
         state.doc.borrow().get(n).data,
@@ -229,9 +245,9 @@ fn insert(ctx: &mut Ctx, p: NodeId, n: NodeId, before: Option<NodeId>) -> Js<()>
         std::slice::from_ref(&n)
     };
     for &id in moving {
-        primitives::insert_before(ctx, &state, p, id, before);
+        primitives::insert_before(ctx, state, p, id, before);
     }
-    collections::queries::invalidate_names(ctx)?;
+    collections::queries::invalidate_names_in(ctx, state)?;
     if let [id] = moving {
         if passive_subtree(&state.doc.borrow(), *id) {
             return Ok(());
@@ -278,9 +294,10 @@ fn convert(ctx: &mut Ctx, ids: &[NodeId]) -> Js<NodeId> {
     Ok(id)
 }
 fn arguments(ctx: &mut Ctx, args: &[Value]) -> Js<Vec<NodeId>> {
+    let realm = HandleRealm::current(ctx);
     let mut ids = vec![];
     for value in args {
-        let n = if let Some(n) = local(ctx, value)? {
+        let n = if let Some(n) = local(ctx, realm, value)? {
             n
         } else {
             let text = Value::str(ctx.coerce_string(value)?);
@@ -353,7 +370,8 @@ fn variadic(ctx: &mut Ctx, n: NodeId, op: &str, args: &[Value]) -> Js {
     } else if op == "replaceWith" && parent(ctx, n) == Some(p) {
         call(ctx, "__removeChild", &[number(p), number(n)])?;
     }
-    insert(ctx, p, node, before)?;
+    let state = host_state(ctx);
+    insert(ctx, &state, p, node, before)?;
     Ok(Undefined)
 }
 fn clone_node(ctx: &mut Ctx, n: NodeId, deep: bool) -> Js {
@@ -402,7 +420,14 @@ fn mutation_error(ctx: &mut Ctx, parent: NodeId, name: &str) -> Value {
     exception_in(ctx, &view, name)
 }
 pub(crate) fn remove_child(ctx: &mut Ctx, parent: NodeId, child: Value) -> Js<()> {
-    modify(ctx, parent, "removeChild", &[child]).map(|_| ())
+    modify(
+        ctx,
+        HandleRealm::current(ctx),
+        parent,
+        "removeChild",
+        &[child],
+    )
+    .map(|_| ())
 }
 
 pub(crate) fn insert_before(
@@ -411,12 +436,19 @@ pub(crate) fn insert_before(
     child: Value,
     reference: Value,
 ) -> Js<()> {
-    modify(ctx, parent, "insertBefore", &[child, reference]).map(|_| ())
+    modify(
+        ctx,
+        HandleRealm::current(ctx),
+        parent,
+        "insertBefore",
+        &[child, reference],
+    )
+    .map(|_| ())
 }
 
-fn modify(ctx: &mut Ctx, p: NodeId, op: &str, args: &[Value]) -> Js {
+fn modify(ctx: &mut Ctx, realm: HandleRealm, p: NodeId, op: &str, args: &[Value]) -> Js {
     let child = arg(args, 0);
-    let Some(n) = local(ctx, child)? else {
+    let Some(n) = local(ctx, realm, child)? else {
         if op == "removeChild"
             && child.as_obj().is_some()
             && ctx.member_get(child, "nodeType")?.as_num_opt().is_some()
@@ -427,9 +459,10 @@ fn modify(ctx: &mut Ctx, p: NodeId, op: &str, args: &[Value]) -> Js {
     };
     let other = arg(args, 1);
     let old = match op {
-        "replaceChild" => {
-            Some(local(ctx, other)?.ok_or_else(|| ctx.make_error("TypeError", "Expected a Node"))?)
-        }
+        "replaceChild" => Some(
+            local(ctx, realm, other)?
+                .ok_or_else(|| ctx.make_error("TypeError", "Expected a Node"))?,
+        ),
         "removeChild" => Some(n),
         _ => None,
     };
@@ -439,7 +472,7 @@ fn modify(ctx: &mut Ctx, p: NodeId, op: &str, args: &[Value]) -> Js {
             return Err(mutation_error(ctx, p, "NotFoundError"));
         }
         primitives::remove_child(ctx, &state, p, n);
-        collections::queries::invalidate_names(ctx)?;
+        collections::queries::invalidate_names_in(ctx, &state)?;
         return Ok(child.clone());
     }
     let before = if let Some(old) = old {
@@ -450,18 +483,19 @@ fn modify(ctx: &mut Ctx, p: NodeId, op: &str, args: &[Value]) -> Js {
         reference
     } else if op == "insertBefore" && !matches!(other, Null | Undefined) {
         Some(
-            local(ctx, other)?
+            local(ctx, realm, other)?
                 .ok_or_else(|| ctx.make_error("TypeError", "Expected a reference Node"))?,
         )
     } else {
         None
     };
-    validate(ctx, p, n, before, old)?;
+    let state = host_state(ctx);
+    validate_in(ctx, &state, p, n, before, old)?;
     if let Some(old) = old {
         call(ctx, "__removeChild", &[number(p), number(old)])?;
         collections::queries::invalidate_names(ctx)?;
     }
-    insert(ctx, p, n, before)?;
+    insert(ctx, &state, p, n, before)?;
     Ok(if op == "replaceChild" { other } else { child }.clone())
 }
 fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value], realm: HandleRealm) -> Js {
@@ -508,7 +542,7 @@ fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value], realm: HandleReal
             let p = require(ctx, &obj)?;
             source(ctx, p)?
         };
-        return modify(ctx, p, op, args);
+        return modify(ctx, realm, p, op, args);
     }
     let n = require(ctx, &obj)?;
     if (op == "splitText" && !matches!(ty(ctx, n), 3 | 4))
@@ -560,7 +594,8 @@ fn helper(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
         return Ok(Undefined);
     }
     check_cycle(ctx, p, n)?;
-    insert(ctx, p, n, reference)?;
+    let state = host_state(ctx);
+    insert(ctx, &state, p, n, reference)?;
     Ok(number(n))
 }
 

@@ -450,12 +450,15 @@ fn named_value(ctx: &mut Ctx, key: &str) -> Js {
     }
 }
 pub(crate) fn invalidate_names(ctx: &mut Ctx) -> Js<()> {
+    let state = host_state(ctx);
+    invalidate_names_in(ctx, &state)
+}
+pub(crate) fn invalidate_names_in(ctx: &mut Ctx, state: &HostState) -> Js<()> {
     let g = ctx.global_this();
     let Some(named) = ctx.realm_resource_for_host::<Named>(&g) else {
         // The document may still be under construction.
         return Ok(());
     };
-    let state = host_state(ctx);
     let version = state.document_names_version.get();
     if named.version.replace(Some(version)) == Some(version) {
         return Ok(());
