@@ -1694,7 +1694,10 @@ fn request_streaming_inner(
         cookie_header = cookies_for_request(&destination);
     }
     if navigation && anonymous && conditional.is_none() {
-        if let Some((next, expires)) = memory_key.and_then(|key| revisit::redirect(key, url)) {
+        if let Some((next, expires, cookie)) =
+            memory_key.and_then(|key| revisit::redirect(key, url))
+        {
+            cookie_header = cookie;
             // Only canonical aliases may share response bodies or validators.
             redirect_expiry = revisit::canonical_redirect(url, &next).then_some(expires);
             if redirect_expiry.is_none() {
