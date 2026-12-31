@@ -98,6 +98,42 @@ pub fn layout_document_with_images(
     if let Some(root) = frameset::layout(doc, styles, viewport_width, viewport_height) {
         return root;
     }
+    let mut root = layout_flow(
+        doc,
+        styles,
+        (viewport_width, viewport_height),
+        measurer,
+        images,
+        focused,
+        None,
+    );
+    geometry::order_for_paint(&mut root, styles, doc);
+    root
+}
+
+/// Measure a normal-flow block whose size is independent of its ancestors.
+/// Keep the real DOM for inheritance and the real viewport for viewport units.
+/// The result is local to the block and unsuitable for painting or hit testing.
+pub fn measure_block_branch(
+    doc: &dom::Document,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    viewport: (f32, f32),
+    measurer: &dyn TextMeasurer,
+    images: ImageMetrics<'_>,
+    block: dom::NodeId,
+) -> LayoutBox {
+    layout_flow(doc, styles, viewport, measurer, images, None, Some(block))
+}
+
+fn layout_flow(
+    doc: &dom::Document,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    (viewport_width, viewport_height): (f32, f32),
+    measurer: &dyn TextMeasurer,
+    images: ImageMetrics<'_>,
+    focused: Option<dom::NodeId>,
+    branch: Option<dom::NodeId>,
+) -> LayoutBox {
     // 1. Build the box tree from the DOM (skipping hidden / non-rendered subtrees), inserting
     //    anonymous blocks where block and inline siblings mix. Image boxes are sized from their
     //    intrinsic dimensions (and any CSS width/height) during layout. `focused` is the node id
@@ -114,7 +150,11 @@ pub fn layout_document_with_images(
         vector_ratios: images.vector_ratios,
         focused,
     };
-    root.children = build_children(doc, doc.root(), &bx_ctx);
+    if let Some(block) = branch {
+        build_box(doc, block, &bx_ctx, &mut root.children);
+    } else {
+        root.children = build_children(doc, doc.root(), &bx_ctx);
+    }
 
     // 2. The root is the viewport block. Lay it out against a containing block that is the
     //    viewport: origin (0,0), width = viewport_width.
@@ -144,7 +184,6 @@ pub fn layout_document_with_images(
         scrollport: Some(viewport),
     };
     layout_block(&mut root, containing, ctx, styles, measurer);
-    geometry::order_for_paint(&mut root, styles, doc);
     root
 }
 
