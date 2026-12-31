@@ -12,7 +12,12 @@ use crate::{
     WsEvent,
 };
 
-fn install_scope(ctx: &mut Ctx, href: &Value, worker_name: Value) -> Result<(), Value> {
+fn install_scope(
+    ctx: &mut Ctx,
+    href: &Value,
+    worker_name: Value,
+    module: bool,
+) -> Result<(), Value> {
     let g = ctx.global_this();
     let interfaces = crate::wrappers::Interfaces::new(ctx)?;
     for name in ["WorkerNavigator", "WorkerLocation"] {
@@ -79,7 +84,16 @@ fn install_scope(ctx: &mut Ctx, href: &Value, worker_name: Value) -> Result<(), 
         ctx.member_set(&g, key, Value::Null)?;
     }
     ctx.set_realm_value_for_host(&g, "browser.workerBase", href.clone());
-    let import = ctx.new_native_fn("importScripts", 0, Rc::new(import_scripts));
+    let import = ctx.new_native_fn(
+        "importScripts",
+        0,
+        Rc::new(move |ctx, obj, args| {
+            if module {
+                return Err(ctx.make_error("TypeError", "Module workers cannot use importScripts"));
+            }
+            import_scripts(ctx, obj, args)
+        }),
+    );
     ctx.member_set(&g, "importScripts", import)
 }
 
@@ -278,10 +292,35 @@ pub(crate) fn register_worker_natives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__runWorkerScript", prim_run_worker_script);
 }
 
+// Only fetch same-origin module entries. Do not follow an unchecked
+// redirect or evaluate an error response as JavaScript.
+fn module_entry(ctx: &mut Ctx, url: &str, origin: &str) -> Option<String> {
+    let parsed = wurl::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.origin() != origin {
+        return None;
+    }
+    let crate::FetchResponse::Http {
+        status: 200..=299,
+        content_type,
+        body,
+        ..
+    } = (host_state(ctx).request_fetcher)("GET", url, b"", r#"{"X-Lucid-No-Redirect":"1"}"#)?
+    else {
+        return None;
+    };
+    let mime = content_type.split(';').next()?.trim().to_ascii_lowercase();
+    if dom::ScriptType::from_label(&mime) != dom::ScriptType::Classic {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&body).into_owned())
+}
+
 /// Create the worker realm and arrange for its script to run before incoming messages.
 fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
     let id = args.get(0).number_value(scope).unwrap_or(0.0) as u32;
     let script_url = arg_str(scope, &args, 1);
+    let module = matches!(args.get(4), Value::Bool(true));
+    let origin = crate::environment::location::origin(scope);
     let worker_name = match args.get(3) {
         name @ Value::Str(_) => name,
         _ => Value::str(""),
@@ -359,7 +398,7 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
             ],
         )
         .is_err()
-            || install_scope(cscope, &href, worker_name).is_err()
+            || install_scope(cscope, &href, worker_name, module).is_err()
             || crate::messaging::install(cscope, id, crate::messaging::Endpoint::Worker).is_err()
         {
             return false;
@@ -373,7 +412,27 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
             0,
             Rc::new(move |ctx, _, _| {
                 let href = js_str(ctx, &script_url);
-                if let Some(src) = &inline_src {
+                if module {
+                    ctx.set_import_base_for_host(&script_url);
+                    let source = inline_src
+                        .clone()
+                        .or_else(|| module_entry(ctx, &script_url, &origin));
+                    if !source
+                        .is_some_and(|src| ctx.eval_module_for_host(&src, &script_url).is_ok())
+                    {
+                        let parent = worker_owner(ctx, f64::from(id));
+                        if let Some(parent) = parent {
+                            let url = script_url.clone();
+                            let _ = with_realm(ctx, &parent, move |owner| {
+                                let _ = crate::environment::channel::worker_error(
+                                    owner,
+                                    f64::from(id),
+                                    url,
+                                );
+                            });
+                        }
+                    }
+                } else if let Some(src) = &inline_src {
                     let source = js_str(ctx, src);
                     call_global_fn(ctx, "__runWorkerScript", &[source, href]);
                 } else {
@@ -447,13 +506,9 @@ fn prim_worker_post_to_worker(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nativ
     }
 }
 
-/// `__workerPostToParent(id, value)`. Worker → page: enter the owner context and deliver. Called in a
-/// worker context.
-fn prim_worker_post_to_parent(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
-    let id = args.get(0).number_value(scope).unwrap_or(0.0);
-    let value = args.get(1);
+fn worker_owner(scope: &mut Ctx, id: f64) -> Option<Realm> {
     let sender = scope.object_addr(&scope.global_this());
-    let parent = with_workers(scope, |r, ctx| {
+    with_workers(scope, |r, ctx| {
         r.borrow()
             .realms
             .iter()
@@ -461,7 +516,15 @@ fn prim_worker_post_to_parent(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nativ
                 w.alive && f64::from(w.id) == id && ctx.object_addr(&w.context.global) == sender
             })
             .map(|w| w.parent.clone())
-    });
+    })
+}
+
+/// `__workerPostToParent(id, value)`. Worker → page: enter the owner context and deliver. Called in a
+/// worker context.
+fn prim_worker_post_to_parent(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
+    let id = args.get(0).number_value(scope).unwrap_or(0.0);
+    let value = args.get(1);
+    let parent = worker_owner(scope, id);
     if let Some(parent) = parent {
         let _ = with_realm(scope, &parent, move |cscope| {
             call_global_fn(cscope, "__workerDeliver", &[Value::Num(id), value]);
