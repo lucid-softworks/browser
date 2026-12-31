@@ -2078,12 +2078,19 @@ impl Default for RequestOpts {
 // The URL-only disk cache synthesizes 200 and drops response headers. Fetch/XHR
 // need actual statuses and headers (including CORS), even for a simple GET.
 // Bypass both reads and writes for requests with different semantics.
-fn can_use_body_cache(method: &str, headers: &[(String, String)], opts: RequestOpts) -> bool {
+fn can_use_body_cache(
+    method: &str,
+    headers: &[(String, String)],
+    opts: RequestOpts,
+    auth_context: Option<u64>,
+) -> bool {
     method == "GET"
         && headers.is_empty()
         && !opts.allow_error_status
         && opts.follow_redirects
         && opts.credentials
+        // Both caches key by URL and cannot distinguish embedder credentials.
+        && auth_context.is_none()
 }
 
 /// Like [`request`] but with explicit [`RequestOpts`]. Backs the `fetch()`/XHR request fetcher.
@@ -2627,8 +2634,14 @@ fn request_streaming_inner(
     } else {
         String::new()
     };
+    // A handler installed during this request belongs to a different context.
+    let auth_context = if opts.credentials {
+        current_auth_context().map(|(id, _)| id)
+    } else {
+        None
+    };
     let cache_path = if !matches!(kind, RequestKind::Bounded(_) | RequestKind::Media(_))
-        && can_use_body_cache(&method_uc, headers, opts)
+        && can_use_body_cache(&method_uc, headers, opts, auth_context)
     {
         cache_path(url)
     } else {
@@ -2689,7 +2702,7 @@ fn request_streaming_inner(
 
     // Whether this method carries a request body.
     let mut method = method;
-    let mut headers = headers;
+    let mut headers = std::borrow::Cow::Borrowed(headers);
     let mut has_body = matches!(method_uc.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
 
     // Retry policy is asymmetric, because retry cost differs hugely by failure type:
@@ -2747,11 +2760,7 @@ fn request_streaming_inner(
     let mut redirects = usize::from(destination != url);
     let mut attempt = 0;
     let mut auth_attempts = 0u8;
-    let mut initial_cached_auth = if opts.credentials {
-        current_auth_context().and_then(|(ctx_id, _)| lookup_cached_auth(ctx_id, &destination))
-    } else {
-        None
-    };
+    let mut initial_cached_auth = auth_context.and_then(|id| lookup_cached_auth(id, &destination));
     let mut auth_header = initial_cached_auth.as_ref().map(|(_, h)| h.clone());
     let mut auth_from_cache = initial_cached_auth.take().map(|(k, _)| k);
     let mut pending_auth: Option<(AuthRealmKey, String)> = None;
@@ -2774,10 +2783,10 @@ fn request_streaming_inner(
         if url.starts_with("https://") {
             prepare_tls();
         }
-        // When a proxy is configured, follow redirects hop-by-hop so every hop re-evaluates
-        // proxy/bypass rules instead of reusing the initial hop's agent.
+        // Select the proxy and credentials for each hop. A 401 must challenge
+        // the origin that issued it, even after a redirect.
         let manual_redirects = opts.follow_redirects
-            && (explicit_redirects || has_proxy_rules())
+            && (explicit_redirects || auth_context.is_some() || has_proxy_rules())
             && conditional.is_none();
         let pool = if matches!(kind, RequestKind::Image { batch: true }) {
             AgentPool::ImageBatch
@@ -2836,7 +2845,7 @@ fn request_streaming_inner(
                 req = req.set("Authorization", hdr);
             }
         }
-        for (name, value) in headers {
+        for (name, value) in headers.iter() {
             req = req.set(name, value);
         }
         let result = if has_body {
@@ -2891,18 +2900,34 @@ fn request_streaming_inner(
                         category: "redirect",
                         message: "invalid or excessive redirect".into(),
                     })?;
+                let next_url = hsts_upgrade(&next.href()).into_owned();
+                let same_origin = || {
+                    wurl::Url::parse(url)
+                        .and_then(|from| {
+                            wurl::Url::parse(&next_url).map(|to| from.origin() == to.origin())
+                        })
+                        .unwrap_or(false)
+                };
                 if has_body {
                     if matches!(resp.status(), 301..=303) {
                         method = "GET";
-                        headers = &[];
+                        headers = std::borrow::Cow::Borrowed(&[]);
                         has_body = false;
-                    } else if !wurl::Url::parse(url).is_ok_and(|u| u.origin() == next.origin()) {
+                    } else if !same_origin() {
                         return Err(RequestFailure {
                             status: resp.status(),
                             category: "redirect",
                             message: "refused cross-origin form body redirect".into(),
                         });
                     }
+                } else if !headers.is_empty() && !same_origin() {
+                    // Strip caller credentials permanently, even if a later hop
+                    // returns to the initial origin. Jar cookies are reselected below.
+                    headers.to_mut().retain(|(name, _)| {
+                        !name.eq_ignore_ascii_case("Authorization")
+                            && !name.eq_ignore_ascii_case("Proxy-Authorization")
+                            && !name.eq_ignore_ascii_case("Cookie")
+                    });
                 }
                 if navigation && redirects == 0 {
                     let target = next.href();
@@ -2951,18 +2976,13 @@ fn request_streaming_inner(
                 if resp.header("Content-Length") == Some("0") {
                     drop(resp.into_reader());
                 }
-                destination = hsts_upgrade(&next.href()).into_owned();
+                destination = next_url;
                 cookie_header = if opts.credentials {
                     cookies_for_request(&destination)
                 } else {
                     String::new()
                 };
-                let next_cached = if opts.credentials {
-                    current_auth_context()
-                        .and_then(|(ctx_id, _)| lookup_cached_auth(ctx_id, &destination))
-                } else {
-                    None
-                };
+                let next_cached = auth_context.and_then(|id| lookup_cached_auth(id, &destination));
                 auth_header = next_cached.as_ref().map(|(_, h)| h.clone());
                 auth_from_cache = next_cached.map(|(k, _)| k);
                 pending_auth = None;
@@ -3003,13 +3023,13 @@ fn request_streaming_inner(
             // an embedder auth handler is active, and the server explicitly presents a `Basic`
             // `WWW-Authenticate` challenge.
             Err(ureq::Error::Status(401, resp))
-                if opts.credentials
+                if auth_context.is_some()
                     && auth_attempts < 3
                     && (navigation || !opts.allow_error_status)
-                    && current_auth_context().is_some() =>
+                    && !has("Authorization") =>
             {
                 if let (Some((ctx_id, auth_fn)), Some(realm), Some((scheme, host, port))) = (
-                    current_auth_context(),
+                    current_auth_context().filter(|(id, _)| Some(*id) == auth_context),
                     parse_basic_auth_challenge(&resp.all("WWW-Authenticate")),
                     url_origin_key(url),
                 ) {
@@ -4667,12 +4687,12 @@ mod tests {
     #[test]
     fn body_cache_only_serves_plain_gets() {
         let plain = RequestOpts::default();
-        assert!(can_use_body_cache("GET", &[], plain));
-        assert!(!can_use_body_cache("POST", &[], plain));
+        assert!(can_use_body_cache("GET", &[], plain, None));
+        assert!(!can_use_body_cache("POST", &[], plain, None));
         let flight = [("RSC".into(), "1".into())];
-        assert!(!can_use_body_cache("GET", &flight, plain));
+        assert!(!can_use_body_cache("GET", &flight, plain, None));
         let origin = [("Origin".into(), "https://example.org".into())];
-        assert!(!can_use_body_cache("GET", &origin, plain));
+        assert!(!can_use_body_cache("GET", &origin, plain, None));
         // Even a headerless same-origin fetch needs the original HTTP metadata.
         for opts in [
             RequestOpts {
@@ -4688,8 +4708,20 @@ mod tests {
                 ..plain
             },
         ] {
-            assert!(!can_use_body_cache("GET", &[], opts));
+            assert!(!can_use_body_cache("GET", &[], opts, None));
         }
+    }
+
+    #[test]
+    fn auth_context_bypasses_shared_body_cache() {
+        let plain = RequestOpts::default();
+        {
+            let _guard = with_thread_auth_handler(Some(std::sync::Arc::new(|_| None)));
+            let context = current_auth_context().map(|(id, _)| id);
+            assert!(!can_use_body_cache("GET", &[], plain, context));
+        }
+        let context = current_auth_context().map(|(id, _)| id);
+        assert!(can_use_body_cache("GET", &[], plain, context));
     }
 
     #[test]
@@ -4953,6 +4985,44 @@ mod tests {
         assert!(!challenges[0].failed);
         clear_auth_cache();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn redirected_auth_challenge_identifies_the_destination() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        let start = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/start", start.local_addr().unwrap());
+        let addr = target.local_addr().unwrap();
+        let destination = format!("http://{addr}/private");
+        let redirect = format!("302 Found\r\nLocation: {destination}");
+        let server = std::thread::spawn(move || {
+            let challenge = "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"Destination\"";
+            for (listener, status) in [(start, redirect.as_str()), (target, challenge)] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+                assert!(lines.any(|line| line.is_empty()));
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+        let seen = Arc::new(OnceLock::new());
+        let callback = Arc::clone(&seen);
+        let _guard = with_thread_auth_handler(Some(Arc::new(move |challenge| {
+            callback.set(challenge).unwrap();
+            None
+        })));
+        assert!(request("GET", &url, None, &[]).is_err());
+        server.join().unwrap();
+        let challenge = seen.get().unwrap();
+        assert_eq!(challenge.url, destination);
+        assert_eq!(challenge.port, addr.port());
     }
 
     #[test]
@@ -5251,7 +5321,7 @@ mod tests {
         let proxy_addr = proxy.local_addr().unwrap();
 
         let origin_handle = std::thread::spawn(move || {
-            for _ in 0..2 {
+            for _ in 0..4 {
                 let (mut stream, _) = origin_a.accept().unwrap();
                 let mut req_buf = [0u8; 2048];
                 let _ = stream.read(&mut req_buf);
@@ -5260,23 +5330,38 @@ mod tests {
             }
         });
         let proxy_handle = std::thread::spawn(move || {
-            for _ in 0..2 {
+            use std::io::{BufRead, BufReader};
+            let mut page_socket = None;
+            for hop in 0..4 {
                 let (mut stream, _) = proxy.accept().unwrap();
-                let mut req_buf = [0u8; 2048];
-                let n = stream.read(&mut req_buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let req = BufReader::new(&stream)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 assert!(
                     req.starts_with("GET http://localhost:9/target "),
                     "expected proxy-form request, got: {req}"
                 );
+                if hop == 0 {
+                    assert!(req.contains("keep-this"));
+                    assert!(!req.contains("origin-only"), "{req}");
+                }
                 let body = b"via-proxy";
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                // Keep the page connection open while accepting the image
+                // request to verify the proxy uses a separate image pool.
+                let connection = if hop == 2 { "keep-alive" } else { "close" };
+                write!(stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n",
                     body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.write_all(body);
+                ).unwrap();
+                stream.write_all(body).unwrap();
+                if hop == 2 {
+                    page_socket = Some(stream);
+                }
             }
+            drop(page_socket);
         });
 
         set_proxy(
@@ -5286,7 +5371,12 @@ mod tests {
         .expect("valid proxy config");
 
         let start_url = format!("http://{origin_a_addr}/start");
-        let resp = request("GET", &start_url, None, &[]).expect("proxied redirect request");
+        let headers = [
+            ("aUtHoRiZaTiOn".into(), "Bearer origin-only".into()),
+            ("Cookie".into(), "session=origin-only".into()),
+            ("X-Test".into(), "keep-this".into()),
+        ];
+        let resp = request("GET", &start_url, None, &headers).expect("proxied redirect request");
         assert_eq!(resp.body, b"via-proxy");
 
         struct BufSink(Arc<Mutex<Vec<u8>>>);
@@ -5308,6 +5398,11 @@ mod tests {
             with_thread_download_handler(Some(Arc::new(BufHandler(Arc::clone(&dl_buf)))));
         download_url(&start_url, None).expect("proxied redirect download");
         assert_eq!(dl_buf.lock().unwrap().as_slice(), b"via-proxy");
+
+        let resource = fetch_page_resource(&start_url).expect("proxied page resource redirect");
+        assert_eq!(resource.body, b"via-proxy");
+        let image = fetch_batch_image(&start_url).expect("proxied image batch redirect");
+        assert_eq!(image.body, b"via-proxy");
 
         set_proxy(None, None).expect("clear proxy");
         origin_handle.join().unwrap();
