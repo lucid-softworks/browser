@@ -515,14 +515,14 @@ pub(crate) fn parse_length_fs(val: &str, font_size: f32) -> Option<f32> {
 /// stripped so the remaining value parses cleanly.
 pub(crate) fn split_importance(val: &str) -> (&str, bool) {
     let trimmed = val.trim_end();
-    // Find a trailing "important" keyword preceded (somewhere) by "!".
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(pos) = lower.rfind("important") {
-        if pos + "important".len() == lower.len() {
-            // Everything before "important" must end with optional ws then `!`.
-            let before = trimmed[..pos].trim_end();
-            if let Some(stripped) = before.strip_suffix('!') {
-                return (stripped.trim_end(), true);
+    // Inspect the ASCII suffix without copying or lowercasing the declaration.
+    if let Some(pos) = trimmed.len().checked_sub("important".len()) {
+        if trimmed
+            .get(pos..)
+            .is_some_and(|s| s.eq_ignore_ascii_case("important"))
+        {
+            if let Some(value) = trimmed[..pos].trim_end().strip_suffix('!') {
+                return (value.trim_end(), true);
             }
         }
     }

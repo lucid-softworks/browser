@@ -110,11 +110,14 @@ impl<'a> Environment<'a> {
         resolve_vars_depth(value, self, &mut vec![name], 0).ok()
     }
 
-    pub(crate) fn declaration(self, prop: &str, value: &str) -> String {
+    pub(crate) fn declaration<'v>(self, prop: &str, value: &'v str) -> std::borrow::Cow<'v, str> {
+        if !value.contains('(') || (!value.contains("var(") && !value.contains("if(")) {
+            return std::borrow::Cow::Borrowed(value);
+        }
         match resolve_vars_depth(value, self, &mut Vec::new(), 0) {
-            Ok(value) => value,
+            Ok(value) => value.into(),
             Err(_) if prop == "color" => "unset".into(),
-            Err(_) => String::new(),
+            Err(_) => "".into(),
         }
     }
 }
@@ -131,6 +134,7 @@ pub fn resolve_declaration_value(
         font_size: 16.,
     }
     .declaration(prop, value)
+    .into_owned()
 }
 
 pub(crate) fn resolve_vars(value: &str, vars: &HashMap<String, String>) -> String {

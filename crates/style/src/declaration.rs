@@ -1877,37 +1877,37 @@ pub(crate) fn apply_declaration(
             style.extra_properties.remove(prop);
         }
     }
-    const CSS_TEXT_PROPERTIES: &[&str] = &[
-        "hanging-punctuation",
-        "hyphenate-character",
-        "hyphenate-limit-chars",
-        "hyphens",
-        "letter-spacing",
-        "line-break",
-        "overflow-wrap",
-        "tab-size",
-        "text-align",
-        "text-align-all",
-        "text-align-last",
-        "text-autospace",
-        "text-fit",
-        "text-group-align",
-        "text-indent",
-        "text-justify",
-        "text-spacing",
-        "text-spacing-trim",
-        "text-transform",
-        "text-wrap",
-        "text-wrap-mode",
-        "text-wrap-style",
-        "white-space",
-        "white-space-collapse",
-        "word-break",
-        "word-space-transform",
-        "word-spacing",
-        "word-wrap",
-    ];
-    if CSS_TEXT_PROPERTIES.contains(&prop) {
+    if matches!(
+        prop,
+        "hanging-punctuation"
+            | "hyphenate-character"
+            | "hyphenate-limit-chars"
+            | "hyphens"
+            | "letter-spacing"
+            | "line-break"
+            | "overflow-wrap"
+            | "tab-size"
+            | "text-align"
+            | "text-align-all"
+            | "text-align-last"
+            | "text-autospace"
+            | "text-fit"
+            | "text-group-align"
+            | "text-indent"
+            | "text-justify"
+            | "text-spacing"
+            | "text-spacing-trim"
+            | "text-transform"
+            | "text-wrap"
+            | "text-wrap-mode"
+            | "text-wrap-style"
+            | "white-space"
+            | "white-space-collapse"
+            | "word-break"
+            | "word-space-transform"
+            | "word-spacing"
+            | "word-wrap"
+    ) {
         let lower = val
             .split_whitespace()
             .collect::<Vec<_>>()
