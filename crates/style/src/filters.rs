@@ -2,6 +2,39 @@
 use crate::math::{fmt, numeric, parse_with_container, Metrics, Quantity};
 use crate::{parse_rgba_ctx, resolve_css_url, rgba_str, tokenize_paren_aware};
 
+// Adjacent functions need no whitespace. Only a closing parenthesis at
+// the outer level ends a filter, including when a URL contains parentheses.
+fn filter_functions(value: &str) -> Option<Vec<&str>> {
+    let mut functions = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    for (i, c) in value.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() {
+            match c {
+                '"' | '\'' => quote = Some(c),
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        functions.push(value[start..=i].trim_start());
+                        start = i + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    value[start..].trim().is_empty().then_some(functions)
+}
+
 struct Context<'a> {
     metrics: Metrics,
     width: Option<f64>,
@@ -108,7 +141,7 @@ impl Context<'_> {
             return Some("none".into());
         }
         let mut list = Vec::new();
-        for item in tokenize_paren_aware(value) {
+        for item in filter_functions(value)? {
             let (name, body) = item.strip_suffix(')')?.split_once('(')?;
             let name = name.to_ascii_lowercase();
             let raw = body.trim();
@@ -204,6 +237,26 @@ pub(crate) fn computed_filter(
         computed: true,
     }
     .list(value)
+}
+
+#[test]
+fn adjacent_filters_preserve_nested_functions_and_quoted_parentheses() {
+    assert_eq!(
+        serialize_filter("brightness(.4)contrast(1.6)").as_deref(),
+        Some("brightness(0.4) contrast(1.6)")
+    );
+    assert_eq!(
+        filter_functions(r#"url("a)b")blur(calc(1px + 2px))"#).unwrap(),
+        [r#"url("a)b")"#, "blur(calc(1px + 2px))"]
+    );
+    for invalid in [
+        "blur(1px))",
+        "invert(1)garbage",
+        "invert(1),contrast(2)",
+        "brightness(1)blur(",
+    ] {
+        assert!(serialize_filter(invalid).is_none(), "{invalid}");
+    }
 }
 
 #[test]

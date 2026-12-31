@@ -224,7 +224,11 @@ fn order_subtree(
                 || s.opacity < 1.0
                 || s.transform.is_some()
                 || s.translate.is_some()
-                || child.style.extras.as_ref().is_some_and(|e| e.invert > 0.)
+                || child
+                    .style
+                    .extras
+                    .as_ref()
+                    .is_some_and(|e| e.group_filters.is_some())
                 || s.mask_image.is_some()
         });
         // A static scrollport between an absolute box and its containing
@@ -374,7 +378,11 @@ fn order_subtree(
             // above ordinary flow. Static non-items still ignore z-index.
             if cs.transform.is_some()
                 || cs.translate.is_some()
-                || child.style.extras.as_ref().is_some_and(|e| e.invert > 0.)
+                || child
+                    .style
+                    .extras
+                    .as_ref()
+                    .is_some_and(|e| e.group_filters.is_some())
             {
                 (2, 0)
             } else if !item_parent
