@@ -397,6 +397,18 @@ fn order_subtree(
                 // A float can protrude from an otherwise empty wrapper.
                 // Keep it above following block backgrounds for hit testing.
                 (1, 1)
+            } else if !item_parent
+                && child.dimensions.border_box().height == 0.
+                && !child.style.clips_overflow
+                && child.children.iter().any(|b| {
+                    matches!(
+                        b.content,
+                        crate::BoxContent::Image(_) | crate::BoxContent::Text(_)
+                    )
+                })
+            {
+                // Inline content overflowing a zero-height block paints after floats.
+                (1, 2)
             } else {
                 (1, 0)
             }

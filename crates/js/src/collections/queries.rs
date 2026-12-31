@@ -449,13 +449,16 @@ fn named_value(ctx: &mut Ctx, key: &str) -> Js {
         }
     }
 }
-fn invalidate(ctx: &mut Ctx, _: Value, _: &[Value]) -> Js {
+pub(crate) fn invalidate_names(ctx: &mut Ctx) -> Js<()> {
     let g = ctx.global_this();
-    let named = ctx.realm_resource_for_host::<Named>(&g).unwrap();
+    let Some(named) = ctx.realm_resource_for_host::<Named>(&g) else {
+        // The document may still be under construction.
+        return Ok(());
+    };
     let state = host_state(ctx);
     let version = state.document_names_version.get();
     if named.version.replace(Some(version)) == Some(version) {
-        return Ok(Undefined);
+        return Ok(());
     }
     let doc = root(ctx, "collections.document");
     let previous = named.installed.take();
@@ -517,7 +520,7 @@ fn invalidate(ctx: &mut Ctx, _: Value, _: &[Value]) -> Js {
         named.installed.borrow_mut().push(name.clone());
     }
     named.names.replace(names);
-    Ok(Undefined)
+    Ok(())
 }
 /// Cache live lists per document, including DOMParser results. Only the
 /// document root ID is captured by the resolver, so moving a subtree
@@ -580,10 +583,17 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         1,
         Rc::new(|ctx, _, args| {
             let name = ctx.coerce_string(args.first().unwrap_or(&Undefined))?;
-            let id =
-                tree::descendants(ctx, "__findElementByIdWithin", &[Num(0.), Value::str(name)])?;
-            if let Some(id) = wrappers::node_id(ctx, &id) {
-                wrap(ctx, id)
+            let state = host_state(ctx);
+            let decoded;
+            let name = if name.is_ascii() {
+                &*name
+            } else {
+                decoded = primitives::decode_lumen_string(&name);
+                &decoded[..]
+            };
+            let id = tree::element_by_id(&state.doc.borrow(), NodeId(0), name);
+            if let Some(id) = id {
+                creation::document::wrap_in(ctx, &state, id)
             } else {
                 Ok(Null)
             }
@@ -592,9 +602,13 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     wrappers::hidden(ctx, &doc, "getElementById", get)?;
     install_document_lists(ctx, &doc, NodeId(0))?;
     ctx.set_realm_resource_for_host(&g, Rc::new(Named::default()));
-    let f = ctx.new_native_fn("__documentNamedInvalidate", 0, Rc::new(invalidate));
+    let f = ctx.new_native_fn(
+        "__documentNamedInvalidate",
+        0,
+        Rc::new(|ctx, _, _| invalidate_names(ctx).map(|_| Undefined)),
+    );
     set_host_value(ctx, "__documentNamedInvalidate", f)?;
-    invalidate(ctx, Undefined, &[])?;
+    invalidate_names(ctx)?;
     Ok(())
 }
 

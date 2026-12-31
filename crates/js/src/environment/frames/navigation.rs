@@ -98,13 +98,13 @@ pub(super) fn load_inner(
     // parent script returns, resuming its async functions in the child realm.
     let remote = matches!(&url, Value::Str(s) if s.starts_with("https:") || s.starts_with("http:"));
     if !sync && remote && matches!(srcdoc, Null | Undefined) {
-        // Expose the initial empty document while the network task is pending.
-        if initial {
-            call(
-                ctx,
-                "__iframeLoad",
-                &[id.clone(), Value::str("about:blank"), Null],
-            )?;
+        // Most initial about:blank documents are never accessed. Defer the
+        // realm and its bindings until the proxy needs them or navigation commits.
+        if initial || matches!(prev, Undefined) {
+            host_state(ctx)
+                .pending_blank_frames
+                .borrow_mut()
+                .insert(node);
         }
         let navigate = ctx.new_native_fn(
             "navigateFrame",
@@ -136,6 +136,17 @@ pub(super) fn load_inner(
 }
 
 fn commit(ctx: &mut Ctx, el: &Value, request: &[Value], generation: f64, sync: bool) -> Js<()> {
+    if let Some(id) = wrappers::node_id(ctx, &request[0]) {
+        host_state(ctx)
+            .pending_blank_frames
+            .borrow_mut()
+            .remove(&id);
+    }
+    if flag(ctx, el, "__initialBlank")? {
+        hidden(ctx, el, "__initialBlank", Undefined)?;
+        hidden(ctx, el, "__cdocWrap", Undefined)?;
+        hidden(ctx, el, "__cdoc", Undefined)?;
+    }
     let ok = call(ctx, "__iframeLoad", request).is_ok_and(|v| v.boolean_value(ctx));
     if finish_load(ctx, el, generation, ok, sync)? && ok && matches!(request[2], Null | Undefined) {
         let _ = refresh(ctx, el, &request[1], generation);

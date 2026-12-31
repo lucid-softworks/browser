@@ -3,6 +3,51 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+thread_local! {
+    pub(crate) static PAINT_VISITED: std::cell::Cell<Option<dom::NodeId>> = const { std::cell::Cell::new(None) };
+}
+
+/// Restrict the alternate cascade to foreground RGB for links to documents
+/// embedded by this page. Never query global history, expose the alternate
+/// style to scripts, or use visited declarations to change layout or opacity.
+pub fn apply_embedded_link_colors(
+    doc: &dom::Document,
+    sheets: &[css::Stylesheet],
+    styles: &mut HashMap<dom::NodeId, ComputedStyle>,
+) {
+    if doc.embedded_documents.is_empty() || forced_colors_active() {
+        return;
+    }
+    let targets: std::collections::HashSet<_> =
+        doc.embedded_documents.values().map(|s| s.trim()).collect();
+    for (&id, style) in styles.iter_mut() {
+        let dom::NodeData::Element(e) = &doc.get(id).data else {
+            continue;
+        };
+        if e.tag != "a"
+            || !e
+                .attrs
+                .get("href")
+                .is_some_and(|h| targets.contains(h.trim()))
+        {
+            continue;
+        }
+        struct Restore(Option<dom::NodeId>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                PAINT_VISITED.set(self.0);
+            }
+        }
+        let _restore = Restore(PAINT_VISITED.replace(Some(id)));
+        if let Some(link) = cascade_ancestors(doc, sheets, id).and_then(|mut path| path.remove(&id))
+        {
+            if link.color_alpha != 0 {
+                style.color = link.color;
+            }
+        }
+    }
+}
+
 /// Compute a [`ComputedStyle`] for every element node in `doc`, using the built-in UA
 /// stylesheet first, then the supplied author `sheets` (in document order), then each
 /// element's inline `style="…"` attribute (highest precedence within an element).
@@ -475,6 +520,7 @@ fn force_style_colors(
         }
     }
     s.box_shadows.clear();
+    s.text_shadows = None;
     // Forced colors resolves `color-scheme` to `light dark` (the UA controls the actual colors).
     s.color_scheme = ColorScheme::LightDark;
 }
@@ -1661,6 +1707,8 @@ pub(crate) fn compute_element_style<'a>(
         padding: Edges::default(),
         padding_pct: Edges::default(),
         border: Edges::default(),
+        specified_border_widths: Edges::all(3.),
+        hidden_border_edges: 0,
         border_colors: None,
         border_color: parent.color, // initial border-color is currentColor
         overflow_scrollport: false, // not inherited; initial overflow is `visible`
@@ -1739,6 +1787,7 @@ pub(crate) fn compute_element_style<'a>(
         background_repeat: BgRepeat::Repeat,
         background_position: (BgLen::Pct(0.0), BgLen::Pct(0.0)),
         box_shadows: Vec::new(),
+        text_shadows: parent.text_shadows.clone(),
         transform: None,
         transform_percent: [0.; 4],
         translate: None,
@@ -1769,6 +1818,7 @@ pub(crate) fn compute_element_style<'a>(
                 | "background-size"
                 | "background-position"
                 | "background-repeat"
+                | "background-attachment"
                 | "background-blend-mode"
                 | "object-fit"
                 | "shape-outside"
@@ -2178,6 +2228,12 @@ pub(crate) fn compute_element_style<'a>(
                 let index = crate::selector::element_index(doc, node_id).map_or(1, |(i, _)| i + 1);
                 resolved = lower.replace("sibling-index()", &index.to_string()).into();
             }
+        }
+        if !doc.quirks_mode
+            && matches!(prop, "width" | "height")
+            && resolved.trim().parse::<f32>().is_ok_and(|v| v != 0.)
+        {
+            return;
         }
         if prop.starts_with("scroll-padding") || prop.starts_with("scroll-margin") {
             // Logical edges need the final writing mode and direction.

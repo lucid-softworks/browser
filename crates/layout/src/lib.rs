@@ -2196,6 +2196,50 @@ mod tests {
     }
 
     #[test]
+    fn clearance_applies_to_the_border_edge_after_collapsing_margins() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let float = doc.append_element(parent, "div");
+        let clear = doc.append_element(parent, "div");
+        set_attr(
+            &mut doc,
+            float,
+            "style",
+            "float:left;width:40px;height:80px",
+        );
+        set_attr(
+            &mut doc,
+            clear,
+            "style",
+            "clear:both;margin-top:20px;height:10px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, clear).y, rect_of(&tree, float).y + 80.);
+    }
+
+    #[test]
+    fn raised_inline_blocks_share_a_baseline_and_expand_the_line() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, parent, "style", "font-size:0;line-height:0");
+        let [first, second] = [10, 20].map(|n| {
+            let item = doc.append_element(parent, "span");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("display:inline-block;width:20px;height:{n}px;vertical-align:{n}px"),
+            );
+            item
+        });
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, first).y - rect_of(&tree, second).y, 20.);
+        assert_eq!(rect_of(&tree, parent).height, 40.);
+    }
+
+    #[test]
     fn clear_drops_block_below_floats() {
         // A float:left followed by a clear:left block: the cleared block starts below the float.
         let mut doc = dom::Document::new();

@@ -106,6 +106,9 @@ const MAX_CONCURRENT_IMAGE_FETCHES: usize = 5;
 const MAX_IMAGE_PIXELS: u64 = 32 * 1024 * 1024; // ~32 megapixels
 
 /// Result of the most recent navigation.
+// Each engine owns one state and normally holds the loaded variant. Keeping
+// the document inline avoids an extra allocation for every navigation.
+#[allow(clippy::large_enum_variant)]
 enum LoadState {
     Empty,
     Loaded {
@@ -313,6 +316,8 @@ pub struct Engine {
     bg_sources: HashMap<String, ImageSource>,
     /// Per-box composed `background-image` bitmaps (border-box device size, image placed per
     /// size/repeat/position), keyed by element or pseudo-element. Rebuilt each layout (`update_bg_image_bitmaps`).
+    fixed_bg_scroll: Option<f32>,
+    transparent_canvas: bool,
     bg_bitmaps: HashMap<layout::BoxOrigin, DecodedImage>,
     /// The root/body `background-image` propagated to the viewport (CSS background propagation),
     /// composed at the full viewport size. Painted on the canvas after the background color; the
@@ -9486,6 +9491,24 @@ mod tests {
         assert_eq!(px_at(&e, 15, 20), (0, 255, 0));
         assert_eq!(px_at(&e, 45, 20), (255, 0, 0));
         assert_eq!(px_at(&e, 75, 20), (0, 0, 255));
+    }
+
+    #[test]
+    fn fixed_background_uses_viewport_coordinates_inside_offset_box() {
+        let html = r#"<style>body{margin:0}div{margin-left:20px;width:60px;height:40px;
+            background:black url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Crect width='10' height='10' fill='lime'/%3E%3C/svg%3E") fixed no-repeat 30px 10px}
+            </style><div></div>"#;
+        let e = load_rendered(html, "browser-fixed-tile.html", 120, 90);
+        assert_eq!(px_at(&e, 35, 15), (0, 255, 0));
+        assert_eq!(px_at(&e, 55, 15), (0, 0, 0));
+    }
+
+    #[test]
+    fn failed_object_displays_nested_image_fallback() {
+        let html = r#"<body style="margin:0"><object data="data:application/x-unknown,invalid"><object
+            data="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='30' height='30'%3E%3Crect width='30' height='30' fill='lime'/%3E%3C/svg%3E">missing</object></object>"#;
+        let e = load_rendered(html, "browser-object-fallback.html", 120, 90);
+        assert_eq!(px_at(&e, 15, 15), (0, 255, 0));
     }
 
     #[test]

@@ -8,12 +8,20 @@ fn illegal(ctx: &mut Ctx) -> Value {
     ctx.make_error("TypeError", "Expected a Node")
 }
 fn check(ctx: &mut Ctx, node: &Value) -> Js<Option<NodeId>> {
+    if let Some(id) = native_node(ctx, node) {
+        return Ok(Some(id));
+    }
     if node.as_obj().is_none() {
         return Err(illegal(ctx));
     }
     let value = ctx.member_get(node, "__node")?;
     if let Some(id) = wrappers::node_id(ctx, &value) {
-        let cached = call(ctx, "__cachedNode", &[value])?;
+        let cached = host_state(ctx)
+            .node_wrappers
+            .borrow()
+            .get(&id)
+            .and_then(|w| w.upgrade())
+            .unwrap_or(Undefined);
         if ctx.values_strict_equal(&cached, node) {
             return Ok(Some(id));
         }
@@ -53,7 +61,29 @@ fn identity(ctx: &mut Ctx, obj: Value, key: &str) -> Js {
     Ok(name)
 }
 fn content(ctx: &mut Ctx, obj: Value, set: bool, args: &[Value]) -> Js {
-    check(ctx, &obj)?;
+    let checked = check(ctx, &obj)?;
+    if !set {
+        if let Some(id) = checked {
+            let state = host_state(ctx);
+            let doc = state.doc.borrow();
+            if matches!(doc.get(id).data, NodeData::Element(_) | NodeData::Text(_)) {
+                // Avoid constructing a temporary concatenation for character
+                // data and elements containing just one text node.
+                let node = doc.get(id);
+                let source = match node.children.as_slice() {
+                    [only] if !doc.get(*only).is_shadow_root => doc.get(*only),
+                    _ => node,
+                };
+                if let NodeData::Text(text) = &source.data {
+                    return Ok(primitives::js_str(ctx, text));
+                }
+                return Ok(primitives::js_str(
+                    ctx,
+                    &crate::dom_helpers::text_content(&doc, id),
+                ));
+            }
+        }
+    }
     let kind = number(ctx, &obj, "nodeType")? as i32;
     if matches!(kind, 9 | 10) {
         return Ok(if set { Undefined } else { Null });
@@ -146,40 +176,99 @@ fn method(ctx: &mut Ctx, obj: Value, op: &'static str, args: &[Value]) -> Js {
     }
     wrap(ctx, id)
 }
-fn navigation(ctx: &mut Ctx, proto: &Value, element: bool) {
-    let names = if element {
-        "tagName children firstElementChild lastElementChild childElementCount nextElementSibling previousElementSibling"
-    } else {
-        "firstChild lastChild nextSibling previousSibling parentNode parentElement childNodes"
+fn navigation(ctx: &mut Ctx, proto: &Value, interface: &str) {
+    use crate::navigation::{related, Relation::*};
+    let names = match interface {
+        "DocumentFragment" => "firstElementChild lastElementChild childElementCount",
+        "Element" => "tagName children firstElementChild lastElementChild childElementCount nextElementSibling previousElementSibling localName namespaceURI prefix",
+        _ => "firstChild lastChild nextSibling previousSibling parentNode parentElement childNodes nextElementSibling previousElementSibling",
     };
+    let element = interface == "Element";
+    let realm = HandleRealm::current(ctx);
     for key in names.split_whitespace() {
         let get = ctx.new_native_fn(
             &format!("get {key}"),
             0,
             Rc::new(move |ctx, obj, _| {
-                let id = check(ctx, &obj)?.ok_or_else(|| illegal(ctx))?;
-                let is_element = matches!(
-                    host_state(ctx).doc.borrow().get(id).data,
-                    NodeData::Element(_)
-                );
-                if element && !is_element {
+                let id = match realm.index(ctx, &obj, NODE_HANDLE) {
+                    Some(index) => NodeId(index as usize),
+                    None => {
+                        let id = check(ctx, &obj)?.ok_or_else(|| illegal(ctx))?;
+                        if matches!(
+                            key,
+                            "childNodes"
+                                | "firstChild"
+                                | "lastChild"
+                                | "firstElementChild"
+                                | "lastElementChild"
+                                | "childElementCount"
+                        ) && matches!(
+                            host_state(ctx).doc.borrow().get(id).data,
+                            NodeData::DocumentFragment
+                        ) {
+                            let source = ctx.member_get(&obj, "__templateSource")?;
+                            wrappers::node_id(ctx, &source).unwrap_or(id)
+                        } else {
+                            id
+                        }
+                    }
+                };
+                let state = host_state(ctx);
+                let doc = state.doc.borrow();
+                let node = doc.get(id);
+                if element && !matches!(node.data, NodeData::Element(_)) {
                     return Err(illegal(ctx));
                 }
-                let desc = collections::reflect(
-                    ctx,
-                    "getOwnPropertyDescriptor",
-                    &[obj.clone(), Value::str(key)],
-                )?;
-                if desc.as_obj().is_some() {
-                    let f = ctx.member_get(&desc, "get")?;
-                    if f.is_callable() {
-                        return ctx.invoke(f, obj, &[]);
+                let (relation, elements) = match key {
+                    "parentNode" => (Parent, false),
+                    "parentElement" => (Parent, true),
+                    "firstChild" => (Child(false), false),
+                    "lastChild" => (Child(true), false),
+                    "nextSibling" => (Sibling(false), false),
+                    "previousSibling" => (Sibling(true), false),
+                    "firstElementChild" => (Child(false), true),
+                    "lastElementChild" => (Child(true), true),
+                    "nextElementSibling" => (Sibling(false), true),
+                    "previousElementSibling" => (Sibling(true), true),
+                    "childElementCount" => {
+                        return Ok(Num(node
+                            .children
+                            .iter()
+                            .filter(|&&id| {
+                                !doc.get(id).is_shadow_root
+                                    && matches!(doc.get(id).data, NodeData::Element(_))
+                            })
+                            .count() as f64))
                     }
-                }
-                if key == "childNodes" || key == "children" {
-                    return node_properties::children(ctx, obj, id, key == "children");
-                }
-                Ok(Null)
+                    "tagName" => {
+                        drop(doc);
+                        return identity(ctx, obj, "nodeName");
+                    }
+                    "localName" | "namespaceURI" | "prefix" => {
+                        let NodeData::Element(e) = &node.data else {
+                            return Ok(Null);
+                        };
+                        return Ok(match key {
+                            "localName" => primitives::js_str(ctx, html::element_local_name(e)),
+                            "namespaceURI" => Value::str(
+                                e.namespace
+                                    .as_deref()
+                                    .unwrap_or("http://www.w3.org/1999/xhtml"),
+                            ),
+                            _ => Null,
+                        });
+                    }
+                    _ => {
+                        drop(doc);
+                        return node_properties::children(ctx, obj, id, key == "children");
+                    }
+                };
+                let target = related(&doc, id, relation, elements);
+                drop(doc);
+                let Some(target) = target else {
+                    return Ok(Null);
+                };
+                creation::document::wrap_in(ctx, &state, target)
             }),
         );
         ctx.define_accessor_value(proto, key, Some(get), None, true);
@@ -251,7 +340,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     );
     ctx.define_accessor_value(&node, "textContent", Some(get), Some(set), true);
     node_properties::install(ctx, &node, node_properties::Interface::Node);
-    navigation(ctx, &node, false);
+    navigation(ctx, &node, "Node");
     for (k, n) in [("contains", 1), ("getRootNode", 0), ("hasChildNodes", 0)] {
         let f = ctx.new_native_fn(
             k,
@@ -334,6 +423,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     }
     instruction::install(ctx)?;
     let frag = prototype(ctx, "DocumentFragment")?;
+    navigation(ctx, &frag, "DocumentFragment");
     let children = ctx.new_native_fn(
         "get children",
         0,
@@ -348,7 +438,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let f = ctx.new_native_fn("getElementById", 1, Rc::new(by_id));
     hidden(ctx, &frag, "getElementById", f)?;
     let element = prototype(ctx, "Element")?;
-    navigation(ctx, &element, true);
+    navigation(ctx, &element, "Element");
     Ok(())
 }
 

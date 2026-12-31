@@ -246,6 +246,20 @@ fn get(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, class: &str) -> 
                         return Ok(Num(size.round() as f64));
                     }
                 }
+                // A zero-sized frame or a pending image may have no layout
+                // rectangle yet. Honor definite CSS dimensions before the
+                // reflected attribute or the decoded intrinsic size.
+                if let Some(px) = style_query::with_computed_style(&state, id, |cs| {
+                    cs.filter(|cs| !cs.display_none).and_then(|cs| {
+                        if width {
+                            cs.width
+                        } else {
+                            cs.height
+                        }
+                    })
+                }) {
+                    return Ok(Num(px.max(0.).round() as f64));
+                }
                 if !s.is_empty() {
                     return Ok(unsigned(0., 0));
                 }

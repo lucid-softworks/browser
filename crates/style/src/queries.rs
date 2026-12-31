@@ -79,6 +79,24 @@ fn media_conjunction_matches(lower: &str) -> bool {
                 let feature = feature.trim();
                 let value = value.trim();
                 match feature {
+                    "color" | "min-color" | "max-color" | "monochrome" | "min-monochrome"
+                    | "max-monochrome" => {
+                        let actual = if feature.ends_with("monochrome") {
+                            0
+                        } else {
+                            8
+                        };
+                        let Ok(required) = value.parse::<u32>() else {
+                            return false;
+                        };
+                        if match feature.split_once('-') {
+                            Some(("min", _)) => actual < required,
+                            Some(("max", _)) => actual > required,
+                            _ => actual != required,
+                        } {
+                            return false;
+                        }
+                    }
                     // Use the same CSS pixel viewport dimensions for device queries
                     // as the JS matchMedia implementation.
                     "device-width" | "device-height" => {
@@ -203,15 +221,26 @@ fn media_conjunction_matches(lower: &str) -> bool {
                 if !prefers_reduced_motion() {
                     return false;
                 }
-            } else if viewport_range_matches(inner) == Some(false) {
+            } else if !matches!(
+                inner.trim(),
+                "color"
+                    | "width"
+                    | "height"
+                    | "resolution"
+                    | "hover"
+                    | "any-hover"
+                    | "pointer"
+                    | "any-pointer"
+                    | "orientation"
+                    | "prefers-color-scheme"
+            ) && viewport_range_matches(inner) != Some(true)
+            {
                 return false;
             }
             continue;
         }
-        // A modifier in the middle of a conjunction is invalid.
-        if part.starts_with("not ") {
-            return false;
-        }
+        // Neither a recognized media type nor a parenthesized feature.
+        return false;
     }
     true
 }

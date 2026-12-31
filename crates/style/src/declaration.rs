@@ -1944,6 +1944,27 @@ pub(crate) fn apply_declaration(
             "unset" => parent.get_property(prop),
             _ => lower,
         };
+        if prop == "white-space"
+            && !matches!(
+                computed.as_str(),
+                "normal" | "pre" | "pre-line" | "pre-wrap"
+            )
+        {
+            let mut collapse = false;
+            let mut wrap = false;
+            for token in computed.split_whitespace() {
+                match token {
+                    "collapse" | "preserve" | "preserve-breaks" | "break-spaces" if !collapse => {
+                        collapse = true
+                    }
+                    "wrap" | "nowrap" if !wrap => wrap = true,
+                    _ => return,
+                }
+            }
+            if !collapse && !wrap {
+                return;
+            }
+        }
         let computed = canonicalize_text_value(prop, computed, style, parent);
         // Both shorthands set text-wrap-mode. Keep the longhands authoritative
         // so changing the wrapping mode doesn't discard preserved whitespace.
@@ -2367,6 +2388,13 @@ pub(crate) fn apply_declaration(
                 ] {
                     style.extra_properties.remove(key);
                 }
+                if bg.fixed {
+                    style
+                        .extra_properties
+                        .insert("background-attachment".into(), "fixed".into());
+                } else {
+                    style.extra_properties.remove("background-attachment");
+                }
                 style.background_repeat = bg.repeat;
                 style.background_size = bg.size;
                 style.background_position = bg.position;
@@ -2403,6 +2431,18 @@ pub(crate) fn apply_declaration(
                 "border-box" => BoxSizing::BorderBox,
                 "inherit" => parent.box_sizing,
                 _ => BoxSizing::ContentBox,
+            }
+        }
+        "background-attachment" => {
+            if val.split(',').all(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "scroll" | "local" | "fixed"
+                )
+            }) {
+                style
+                    .extra_properties
+                    .insert(prop.into(), val.trim().into());
             }
         }
         "background-size"
@@ -2530,6 +2570,17 @@ pub(crate) fn apply_declaration(
                 style.mask_image = Some(m);
             }
         }
+        "text-shadow" => match val.trim().to_ascii_lowercase().as_str() {
+            "none" | "initial" => style.text_shadows = None,
+            "inherit" | "unset" => style.text_shadows.clone_from(&parent.text_shadows),
+            _ => {
+                let layers =
+                    parse_box_shadows(val, current_color, inherited_color, style.font_size);
+                if !layers.is_empty() && layers.iter().all(|s| !s.inset && s.spread == 0.) {
+                    style.text_shadows = Some(layers.into());
+                }
+            }
+        },
         "box-shadow" => {
             let shadows = parse_box_shadows(val, current_color, inherited_color, style.font_size);
             if val.trim().eq_ignore_ascii_case("none") {
@@ -2677,7 +2728,11 @@ pub(crate) fn apply_declaration(
             "super" => style.vertical_align = VerticalAlign::Super,
             "inherit" => style.vertical_align = parent.vertical_align,
             "baseline" | "initial" | "unset" => style.vertical_align = VerticalAlign::Baseline,
-            _ => {}
+            length => {
+                if let Some(px) = parse_length_fs(length, style.font_size) {
+                    style.vertical_align = VerticalAlign::Raise(px);
+                }
+            }
         },
         "math-style" => {
             let value = val.trim().to_ascii_lowercase();
@@ -2789,6 +2844,7 @@ pub(crate) fn apply_declaration(
             _ => {}
         },
         "float" => match val.trim().to_ascii_lowercase().as_str() {
+            "inherit" => style.float = parent.float,
             "none" => style.float = Float::None,
             "left" => style.float = Float::Left,
             "right" => style.float = Float::Right,
@@ -3385,9 +3441,54 @@ pub(crate) fn apply_declaration(
         "border-left" => {
             apply_border_shorthand(style, val, EdgeSide::Left, current_color, inherited_color)
         }
-        "border-width" => {
-            if let Some(e) = parse_edges_shorthand(val, style.font_size) {
-                style.border = e;
+        "border-style" | "border-width" => {
+            if prop == "border-style" {
+                let mut values = [false; 4];
+                let mut count = 0;
+                for token in val.split_whitespace() {
+                    if count == 4 {
+                        return;
+                    }
+                    values[count] = match token.to_ascii_lowercase().as_str() {
+                        "none" | "hidden" => true,
+                        "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset"
+                        | "outset" => false,
+                        _ => return,
+                    };
+                    count += 1;
+                }
+                if count == 0 {
+                    return;
+                }
+                if count == 1 {
+                    values[1] = values[0];
+                }
+                if count < 3 {
+                    values[2] = values[0];
+                }
+                if count < 4 {
+                    values[3] = values[1];
+                }
+                style.hidden_border_edges = values
+                    .into_iter()
+                    .enumerate()
+                    .fold(0, |mask, (i, hidden)| mask | ((hidden as u8) << i));
+            } else if let Some(e) = parse_edges_shorthand(val, style.font_size) {
+                style.specified_border_widths = e;
+            }
+            style.border = style.specified_border_widths;
+            for (i, edge) in [
+                &mut style.border.top,
+                &mut style.border.right,
+                &mut style.border.bottom,
+                &mut style.border.left,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if style.hidden_border_edges & (1 << i) != 0 {
+                    *edge = 0.;
+                }
             }
         }
         "border-top-width" => set_edge(&mut style.border, EdgeSide::Top, val, style.font_size),

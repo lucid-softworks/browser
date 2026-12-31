@@ -90,6 +90,9 @@ fn encode_lumen_string(s: &str) -> String {
 }
 
 pub(crate) fn js_str(_scope: &mut Ctx, s: &str) -> Value {
+    if s.is_ascii() {
+        return Value::str(s);
+    }
     Value::from_string(encode_lumen_string(s))
 }
 
@@ -718,10 +721,16 @@ fn fetch_link_response(
     if let Some(rest) = href.strip_prefix("data:") {
         let comma = rest.find(',')?;
         let (meta, data) = (&rest[..comma], &rest[comma + 1..]);
-        if meta.trim_end().ends_with(";base64") {
-            return None; // base64 data: stylesheets are rare; not decoded here
+        if !css_mime(meta) {
+            return Some(None);
         }
-        return Some(Some(percent_decode_str(data)));
+        let data = percent_decode_str(data);
+        if meta.trim_end().to_ascii_lowercase().ends_with(";base64") {
+            return Some(
+                base64_decode(&data).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+            );
+        }
+        return Some(Some(data));
     }
     let (body, ctype) = fetcher(href)?;
     // A linked stylesheet whose response declares a non-`text/css` type isn't a CSS resource and
@@ -849,53 +858,63 @@ pub(crate) fn prim_insert_before(scope: &mut Ctx, args: NativeArgs, _rv: &mut Na
     let child = arg_node(scope, &args, 1);
     // ref is -1 (append) or a node id.
     let ref_node = arg_node(scope, &args, 2);
-    let state = host_state(scope);
     if let (Some(parent), Some(child)) = (parent, child) {
-        if state.doc.borrow().get(child).parent.is_some() {
-            environment::ranges::live::removing(scope, child);
-            crate::traversal::before_remove(scope, child);
-            clear_removed_top_layer(&state, child);
+        let state = host_state(scope);
+        insert_before(scope, &state, parent, child, ref_node);
+    }
+}
+
+pub(super) fn insert_before(
+    scope: &mut Ctx,
+    state: &HostState,
+    parent: dom::NodeId,
+    child: dom::NodeId,
+    ref_node: Option<dom::NodeId>,
+) {
+    if state.doc.borrow().get(child).parent.is_some() {
+        environment::ranges::live::removing(scope, child);
+        crate::traversal::before_remove(scope, child);
+        clear_removed_top_layer(state, child);
+    }
+    state.bump_dom_version(); // invalidate getComputedStyle cache
+    state.note_document_names(child);
+    let old_parent = {
+        let mut d = state.doc.borrow_mut();
+        let old_parent = d.get(child).parent;
+        if let Some(old) = old_parent {
+            d.get_mut(old).children.retain(|&c| c != child);
         }
-        state.bump_dom_version(); // invalidate getComputedStyle cache
-        state.note_document_names(child);
-        let old_parent = {
-            let mut d = state.doc.borrow_mut();
-            let old_parent = d.get(child).parent;
-            if let Some(old) = old_parent {
-                d.get_mut(old).children.retain(|&c| c != child);
-            }
-            d.get_mut(child).parent = Some(parent);
-            let pos = ref_node.and_then(|r| d.get(parent).children.iter().position(|&c| c == r));
-            match pos {
-                Some(i) => d.get_mut(parent).children.insert(i, child),
-                None => d.get_mut(parent).children.push(child),
-            }
-            environment::elements::controls::inserted(&mut d, child);
-            old_parent
-        };
-        environment::ranges::live::inserted(scope, child);
-        if state.observers_active.get() {
-            if let Some(old) = old_parent {
-                if old != parent {
-                    state.record_mutation(MutationRec {
-                        kind: "childList",
-                        target: old,
-                        attr_name: None,
-                        old_value: None,
-                        added: Vec::new(),
-                        removed: vec![child],
-                    });
-                }
-            }
-            state.record_mutation(MutationRec {
-                kind: "childList",
-                target: parent,
-                attr_name: None,
-                old_value: None,
-                added: vec![child],
-                removed: Vec::new(),
-            });
+        d.get_mut(child).parent = Some(parent);
+        let pos = ref_node.and_then(|r| d.get(parent).children.iter().position(|&c| c == r));
+        match pos {
+            Some(i) => d.get_mut(parent).children.insert(i, child),
+            None => d.get_mut(parent).children.push(child),
         }
+        environment::elements::controls::inserted(&mut d, child);
+        old_parent
+    };
+    environment::ranges::live::inserted(scope, child);
+    if state.observers_active.get() {
+        if let Some(old) = old_parent {
+            if old != parent {
+                state.record_mutation(MutationRec {
+                    kind: "childList",
+                    target: old,
+                    attr_name: None,
+                    old_value: None,
+                    added: Vec::new(),
+                    removed: vec![child],
+                });
+            }
+        }
+        state.record_mutation(MutationRec {
+            kind: "childList",
+            target: parent,
+            attr_name: None,
+            old_value: None,
+            added: vec![child],
+            removed: Vec::new(),
+        });
     }
 }
 
@@ -903,26 +922,40 @@ pub(crate) fn prim_insert_before(scope: &mut Ctx, args: NativeArgs, _rv: &mut Na
 pub(crate) fn prim_remove_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
     let parent = arg_node(scope, &args, 0);
     let child = arg_node(scope, &args, 1);
-    let state = host_state(scope);
     if let (Some(parent), Some(child)) = (parent, child) {
-        if state.doc.borrow().get(child).parent == Some(parent) {
-            environment::ranges::live::removing(scope, child);
-            crate::traversal::before_remove(scope, child);
-            clear_removed_top_layer(&state, child);
+        let state = host_state(scope);
+        remove_child(scope, &state, parent, child);
+    }
+}
+
+pub(super) fn remove_child(
+    scope: &mut Ctx,
+    state: &HostState,
+    parent: dom::NodeId,
+    child: dom::NodeId,
+) {
+    if state.doc.borrow().get(child).parent == Some(parent) {
+        environment::ranges::live::removing(scope, child);
+        crate::traversal::before_remove(scope, child);
+        clear_removed_top_layer(state, child);
+    }
+    state.bump_dom_version(); // invalidate getComputedStyle cache
+    state.note_document_names(child);
+    let removed = {
+        let mut d = state.doc.borrow_mut();
+        let was_child = d.get(parent).children.contains(&child);
+        d.get_mut(parent).children.retain(|&c| c != child);
+        if d.get(child).parent == Some(parent) {
+            d.get_mut(child).parent = None;
         }
-        state.bump_dom_version(); // invalidate getComputedStyle cache
-        state.note_document_names(child);
-        let removed = {
-            let mut d = state.doc.borrow_mut();
-            let was_child = d.get(parent).children.contains(&child);
-            d.get_mut(parent).children.retain(|&c| c != child);
-            if d.get(child).parent == Some(parent) {
-                d.get_mut(child).parent = None;
-            }
-            was_child
-        };
-        if removed {
+        was_child
+    };
+    if removed {
+        let passive = mutations::passive_subtree(&state.doc.borrow(), child);
+        if !passive {
             crate::iframe::detach_subtree(scope, child, true);
+        }
+        if state.observers_active.get() {
             state.record_mutation(MutationRec {
                 kind: "childList",
                 target: parent,
@@ -931,6 +964,8 @@ pub(crate) fn prim_remove_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nat
                 added: Vec::new(),
                 removed: vec![child],
             });
+        }
+        if !passive {
             environment::custom::disconnect(scope, child);
         }
     }

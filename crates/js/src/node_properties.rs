@@ -114,11 +114,24 @@ pub(super) fn install(ctx: &Ctx, proto: &Value, interface: Interface) {
             "children",
         ],
     };
+    let realm = HandleRealm::current(ctx);
     for &name in properties {
         let get = ctx.new_native_fn(
             &format!("get {name}"),
             0,
             Rc::new(move |ctx, obj, _| {
+                if name == "data" {
+                    if let Some(index) = realm.index(ctx, &obj, NODE_HANDLE) {
+                        let id = dom::NodeId(index as usize);
+                        let state = host_state(ctx);
+                        let doc = state.doc.borrow();
+                        if let dom::NodeData::Text(data) | dom::NodeData::Comment(data) =
+                            &doc.get(id).data
+                        {
+                            return Ok(primitives::js_str(ctx, data));
+                        }
+                    }
+                }
                 let number = ctx.member_get(&obj, "__node")?;
                 let id = wrappers::node_id(ctx, &number)
                     .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))?;

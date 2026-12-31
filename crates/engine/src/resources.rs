@@ -541,7 +541,13 @@ pub(crate) fn style_sources_with_links(
                 }
                 "link" => {
                     if let Some((href, _)) = e.stylesheet_link() {
-                        if let Some(abs) = resolve_url(base, href) {
+                        let href = href.trim();
+                        let url = if href.starts_with("data:") {
+                            Some(href.to_owned())
+                        } else {
+                            resolve_url(base, href)
+                        };
+                        if let Some(abs) = url {
                             if !abs.starts_with("data:") {
                                 link(id, href, &abs);
                             }
@@ -1010,7 +1016,13 @@ impl NavigationCss {
         let text = if let Some(text) = self.bodies.get(url) {
             std::sync::Arc::clone(text)
         } else {
-            let (body, mime) = if self.cache_only {
+            let (body, mime) = if let Some(data) = url.strip_prefix("data:") {
+                let Some(bytes) = decode_data_url(url) else {
+                    return;
+                };
+                let mime = data.split([',', ';']).next().unwrap_or_default().to_owned();
+                (bytes, mime)
+            } else if self.cache_only {
                 let Some(body) = net::cached_body_with_type(url) else {
                     console.push(format!("[uncached stylesheet: {url}]"));
                     return;
@@ -1032,6 +1044,11 @@ impl NavigationCss {
                     }
                 }
             };
+            let essence = mime.split(';').next().unwrap_or_default().trim();
+            if !essence.is_empty() && !essence.eq_ignore_ascii_case("text/css") {
+                console.push(format!("[ignored non-CSS stylesheet ({essence}): {url}]"));
+                return;
+            }
             self.css_types.insert(url.to_owned(), mime);
             let text = decode_stylesheet(&body);
             self.bodies.insert(url.to_owned(), text.clone());
@@ -2623,7 +2640,11 @@ pub(crate) fn decode_data_url(url: &str) -> Option<Vec<u8>> {
     let meta = &rest[..comma];
     let payload = &rest[comma + 1..];
     if meta.split(';').any(|t| t.eq_ignore_ascii_case("base64")) {
-        base64_decode(payload)
+        if payload.contains('%') {
+            base64_decode(std::str::from_utf8(&percent_decode(payload)).ok()?)
+        } else {
+            base64_decode(payload)
+        }
     } else {
         Some(percent_decode(payload))
     }
@@ -2924,6 +2945,23 @@ mod image_budget_tests {
         load("e", &small);
         assert_eq!(std::sync::Arc::strong_count(&icon), 1);
         assert!(std::sync::Arc::ptr_eq(&replacement, &load("c", &large)));
+    }
+
+    #[test]
+    fn stylesheet_data_urls_respect_content_types() {
+        let doc = html::parse("<link rel='appendix stylesheet' href='data:text/css,p%7Bcolor:green%7D'><link rel=stylesheet href='data:text/html,p%7Bcolor:red%7D'>");
+        let (sheets, messages) = collect_stylesheets(&doc, "https://example.test/");
+        assert_eq!(sheets.len(), 1);
+        assert_eq!(sheets[0].rules.len(), 1);
+        assert!(messages.iter().any(|s| s.contains("non-CSS")));
+    }
+
+    #[test]
+    fn data_url_decodes_percent_escapes_before_base64() {
+        assert_eq!(
+            decode_data_url("data:image/png;base64,%2Fw%3D%3D"),
+            Some(vec![255])
+        );
     }
 
     #[test]

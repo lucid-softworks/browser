@@ -1215,6 +1215,10 @@ fn paint_background_layer(
         }
         return;
     }
+    // Compute scale once. At natural size the ratio must be exactly one,
+    // otherwise dividing before multiplying can sample the preceding row.
+    let scale_x = src.w as f32 / tw;
+    let scale_y = src.h as f32 / th;
     // Horizontal sampling is identical on every row. Clip and wrap once,
     // keeping the original fractional offset for nearest-neighbour sampling.
     let mut columns = Vec::with_capacity(box_w as usize);
@@ -1225,7 +1229,7 @@ fn paint_background_layer(
         } else if tx < 0.0 || tx >= tw {
             continue;
         }
-        let sx = (((tx / tw) * src.w as f32) as u32).min(src.w - 1);
+        let sx = ((tx * scale_x) as u32).min(src.w - 1);
         columns.push((ox, sx));
     }
     for oy in 0..box_h {
@@ -1236,7 +1240,7 @@ fn paint_background_layer(
         } else if ty < 0.0 || ty >= th {
             continue;
         }
-        let sy = (((ty / th) * src.h as f32) as u32).min(src.h - 1);
+        let sy = ((ty * scale_y) as u32).min(src.h - 1);
         for &(ox, sx) in &columns {
             let si = ((sy * src.w + sx) * 4) as usize;
             let di = ((oy * box_w + ox) * 4) as usize;
@@ -1598,10 +1602,28 @@ mod background_tests {
     use super::*;
     use style::{BgImage, BgLen, BgRepeat, BgSize};
     #[test]
+    fn natural_size_background_keeps_single_pixel_rows() {
+        let svg =
+            br#"<svg width="4" height="454"><rect y="16" width="4" height="1" fill="red"/></svg>"#;
+        let source = decode_image_source(svg, "image/svg+xml", "").unwrap();
+        let bg = BgImage {
+            fixed: false,
+            lighten: false,
+            url: String::new(),
+            size: BgSize::Auto,
+            repeat: BgRepeat::NoRepeat,
+            position: (BgLen::Px(0.), BgLen::Px(0.)),
+        };
+        let result = compose_background(&source, 4, 454, layout::Edges::default(), &bg);
+        assert_eq!(result.rgba, source.bitmap.rgba);
+    }
+
+    #[test]
     fn background_columns_wrap_or_clip_at_fractional_offsets() {
         let svg = br#"<svg width="2" height="1"><rect width="1" height="1" fill="red"/><rect x="1" width="1" height="1" fill="blue"/></svg>"#;
         let source = decode_image_source(svg, "image/svg+xml", "").unwrap();
         let mut bg = BgImage {
+            fixed: false,
             lighten: false,
             url: String::new(),
             size: BgSize::Exact(BgLen::Px(2.), BgLen::Px(3.)),
@@ -1642,6 +1664,7 @@ mod background_tests {
         let styles = style::cascade(&doc, &[]);
         let cs = &styles[&node];
         let bg = BgImage {
+            fixed: false,
             lighten: false,
             url: String::new(),
             size: cs.background_size.clone(),
@@ -1668,6 +1691,7 @@ mod background_tests {
         let svg = br#"<svg viewBox="0 0 6000 300"><rect x="3000" width="1" height="100%" fill="red"/></svg>"#;
         let source = decode_image_source(svg, "image/svg+xml", "").unwrap();
         let bg = BgImage {
+            fixed: false,
             lighten: false,
             url: String::new(),
             size: BgSize::Exact(BgLen::Px(6000.), BgLen::Px(300.)),
@@ -1685,6 +1709,7 @@ mod background_tests {
         let svg = br#"<svg viewBox="0 0 5000 300"><rect x="4095" width="2" height="100%" fill="red"/></svg>"#;
         let source = decode_image_source(svg, "image/svg+xml", "").unwrap();
         let bg = BgImage {
+            fixed: false,
             lighten: false,
             url: String::new(),
             size: BgSize::Exact(BgLen::Px(5000.), BgLen::Px(300.)),
@@ -1704,6 +1729,7 @@ mod background_tests {
     #[test]
     fn svg_cover_retains_partial_dimensions_ratio_beyond_raster_limits() {
         let bg = BgImage {
+            fixed: false,
             lighten: false,
             url: String::new(),
             size: BgSize::Cover,
@@ -1744,6 +1770,7 @@ mod background_tests {
         </svg>"#;
         let source = decode_image_source(svg, "image/svg+xml", "").unwrap();
         let bg = BgImage {
+            fixed: false,
             lighten: false,
             url: String::new(),
             size: BgSize::Cover,

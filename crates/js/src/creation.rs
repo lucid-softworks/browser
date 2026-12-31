@@ -4,6 +4,7 @@ mod attributes;
 pub(super) use attributes::by_ns;
 pub(super) mod document;
 mod transfer;
+pub(crate) use transfer::coerce_node;
 
 const HTML: &str = "http://www.w3.org/1999/xhtml";
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
@@ -120,7 +121,7 @@ fn element_name(ctx: &mut Ctx, args: &[Value], namespaced: bool) -> Result<Name,
         Name::extract(ctx, args)?
     } else {
         let qualified = text(ctx, args.first())?.to_ascii_lowercase();
-        if !valid_name(&qualified, false) {
+        if qualified.contains('\0') || !valid_name(&qualified, false) {
             return Err(exception(ctx, false));
         }
         Name {
@@ -143,9 +144,23 @@ pub(crate) fn create_inert(
 }
 
 pub(crate) fn create(ctx: &mut Ctx, args: &[Value], namespaced: bool) -> Result<Value, Value> {
-    let name = element_name(ctx, args, namespaced)?;
-    let image = name.ns.as_deref() == Some(HTML) && name.local == "img";
-    let el = allocate(ctx, name)?;
+    // A plain ASCII tag needs one normalized string in the arena. Keep
+    // qualified names and coercions on the full name-validation path.
+    let (el, image) = match args.first() {
+        Some(Value::Str(tag)) if !namespaced && tag.is_ascii() => {
+            if tag.contains('\0') || !valid_name(tag, false) {
+                return Err(exception(ctx, false));
+            }
+            let tag = tag.to_ascii_lowercase();
+            let image = tag == "img";
+            (allocate_element(ctx, tag, None, Value::Undefined)?, image)
+        }
+        _ => {
+            let name = element_name(ctx, args, namespaced)?;
+            let image = name.ns.as_deref() == Some(HTML) && name.local == "img";
+            (allocate(ctx, name)?, image)
+        }
+    };
     if image {
         environment::media::init_image(ctx, &el)?;
     }
@@ -153,26 +168,45 @@ pub(crate) fn create(ctx: &mut Ctx, args: &[Value], namespaced: bool) -> Result<
 }
 
 fn allocate(ctx: &mut Ctx, name: Name) -> Result<Value, Value> {
-    let global = ctx.global_this();
-    let meta = name.metadata(ctx, true)?;
+    // Ordinary HTML names are fully represented in the arena. Only names
+    // whose namespace, case or prefix would be lost need an extra JS record.
+    let plain = name.ns.as_deref() == Some(HTML)
+        && name.prefix.is_none()
+        && name.local.is_ascii()
+        && !name.local.bytes().any(|b| b.is_ascii_uppercase());
+    let meta = if plain {
+        Value::Undefined
+    } else {
+        name.metadata(ctx, true)?
+    };
     let mut tag = decode_lumen_string(&name.local);
     if name.ns.as_deref() == Some(HTML) {
         tag.make_ascii_lowercase()
     }
-    let id = host_state(ctx).doc.borrow_mut().alloc(
+    allocate_element(ctx, tag, name.ns.filter(|ns| ns != HTML), meta)
+}
+
+fn allocate_element(
+    ctx: &mut Ctx,
+    tag: String,
+    namespace: Option<String>,
+    meta: Value,
+) -> Result<Value, Value> {
+    let state = host_state(ctx);
+    let id = state.doc.borrow_mut().alloc(
         dom::NodeData::Element(dom::ElementData {
             tag,
             attrs: Default::default(),
             value: None,
-            namespace: name.ns.filter(|ns| ns != HTML),
+            namespace,
         }),
         None,
     );
-    let table = ctx
-        .realm_value_for_host(&global, "browser.names")
-        .expect("document name table");
-    ctx.member_set(&table, &id.0.to_string(), meta.clone())?;
-    wrappers::wrap(ctx, Value::Undefined, &[Value::Num(id.0 as f64), meta])
+    if !matches!(meta, Value::Undefined) {
+        let table = collections::root(ctx, "browser.names");
+        ctx.member_set(&table, &id.0.to_string(), meta.clone())?;
+    }
+    wrappers::wrap_new(ctx, &state, id, &meta)
 }
 
 pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
@@ -200,7 +234,10 @@ pub(super) fn receiver_method(
     {
         return Ok(None);
     }
-    let doc = if matches!(method, "createElement" | "createElementNS") {
+    let doc = if matches!(method, "createElement" | "createElementNS")
+        || matches!(method, "createTreeWalker" | "createNodeIterator")
+            && matches!(ctx.member_get(obj, "nodeType")?, Value::Num(9.))
+    {
         obj.clone()
     } else {
         ctx.member_get(obj, "ownerDocument")?
@@ -225,6 +262,7 @@ pub(super) fn install_attributes(
     proto: &Value,
     interfaces: &wrappers::Interfaces,
 ) -> Result<(), Value> {
+    let realm = HandleRealm::current(ctx);
     for method in ["getAttribute", "hasAttribute", "setAttribute"] {
         let argc = if method == "setAttribute" { 2 } else { 1 };
         let f = ctx.new_native_fn(
@@ -234,15 +272,20 @@ pub(super) fn install_attributes(
                 if args.len() < argc {
                     return Err(ctx.make_error("TypeError", "Missing required attribute argument"));
                 }
-                if let Some(native) = receiver_method(ctx, &obj, method)? {
-                    return ctx.invoke(native, obj, args);
-                }
-                if !ctx.has_own_value(&obj, &Value::str("__node"))? {
-                    return Err(ctx.make_error("TypeError", "Illegal invocation"));
-                }
-                let number = ctx.member_get(&obj, "__node")?;
-                let id = wrappers::node_id(ctx, &number)
-                    .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))?;
+                let native = realm.index(ctx, &obj, NODE_HANDLE).map(|id| dom::NodeId(id as usize));
+                let id = if let Some(id) = native {
+                    id
+                } else {
+                    if let Some(method) = receiver_method(ctx, &obj, method)? {
+                        return ctx.invoke(method, obj, args);
+                    }
+                    if !ctx.has_own_value(&obj, &Value::str("__node"))? {
+                        return Err(ctx.make_error("TypeError", "Illegal invocation"));
+                    }
+                    let number = ctx.member_get(&obj, "__node")?;
+                    wrappers::node_id(ctx, &number)
+                        .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))?
+                };
                 let state = host_state(ctx);
                 if !matches!(state.doc.borrow().get(id).data, dom::NodeData::Element(_)) {
                     return Err(ctx.make_error("TypeError", "Illegal invocation"));
@@ -251,8 +294,28 @@ pub(super) fn install_attributes(
                 if method == "setAttribute" && (name.is_empty() || !name.chars().all(valid_char)) {
                     return Err(exception(ctx, false));
                 }
-                if matches!(ctx.member_get(&obj,"namespaceURI")?, Value::Str(ns) if &*ns==HTML) {
+                if native.is_some()
+                    || matches!(ctx.member_get(&obj,"namespaceURI")?, Value::Str(ns) if &*ns==HTML)
+                {
                     name.make_ascii_lowercase();
+                }
+                // Ordinary HTML attributes without reflection hooks need only
+                // the common arena update (including observers and style caches).
+                if native.is_some() && method == "setAttribute"
+                    && matches!(name.as_str(), "class" | "style" | "title" | "hidden" | "lang" | "dir")
+                    && matches!(&args[1], Value::Str(_))
+                    && !state.attribute_names.borrow().contains_key(&id)
+                {
+                    let ordinary = {
+                        let doc = state.doc.borrow();
+                        let node = doc.get(id);
+                        node.is_value.is_none() && matches!(&node.data, dom::NodeData::Element(e) if !e.tag.contains('-'))
+                    };
+                    if ordinary {
+                        let value = ctx.coerce_string(&args[1])?;
+                        style_query::set_dom_attribute(&state, id, name, decode_lumen_string(&value));
+                        return Ok(Value::Undefined);
+                    }
                 }
                 let key = attribute_key(ctx, id, &name);
                 let old = {
@@ -318,26 +381,28 @@ pub(super) fn install_attributes(
 }
 
 fn document_nodes(ctx: &mut Ctx, doc: &Value) -> Result<(), Value> {
-    for (name, primitive) in [
-        ("body", "__bodyId"),
-        ("head", "__headId"),
-        ("documentElement", "__documentElementId"),
-    ] {
+    for name in ["body", "head", "documentElement"] {
         let getter = ctx.new_native_fn(
             &format!("get {name}"),
             0,
             Rc::new(move |ctx, _, _| {
-                let global = ctx.global_this();
-                let lookup = host_get(ctx, primitive);
-                let number = ctx.invoke(lookup, Value::Undefined, &[])?;
-                let Some(id) = wrappers::node_id(ctx, &number) else {
-                    return Ok(Value::Null);
+                let state = host_state(ctx);
+                let id = {
+                    let doc = state.doc.borrow();
+                    if name == "documentElement" {
+                        doc.get(doc.root())
+                            .children
+                            .iter()
+                            .copied()
+                            .find(|&n| matches!(doc.get(n).data, dom::NodeData::Element(_)))
+                    } else {
+                        find_by_tag(&doc, doc.root(), name)
+                    }
                 };
-                let table = ctx
-                    .realm_value_for_host(&global, "browser.names")
-                    .expect("document names");
-                let meta = ctx.member_get(&table, &id.0.to_string())?;
-                wrappers::wrap(ctx, Value::Undefined, &[number, meta])
+                match id {
+                    Some(id) => document::wrap(ctx, id),
+                    None => Ok(Value::Null),
+                }
             }),
         );
         ctx.define_accessor_value(doc, name, Some(getter), None, true);
@@ -419,7 +484,7 @@ fn document_nodes(ctx: &mut Ctx, doc: &Value) -> Result<(), Value> {
                     _ => {
                         let data = match args.first() {
                             None | Some(Value::Null | Value::Undefined) => String::new(),
-                            v => decode_lumen_string(&text(ctx, v)?),
+                            Some(v) => decode_lumen_string(&ctx.coerce_string(v)?),
                         };
                         if name == "createTextNode" {
                             dom::NodeData::Text(data)
@@ -428,12 +493,9 @@ fn document_nodes(ctx: &mut Ctx, doc: &Value) -> Result<(), Value> {
                         }
                     }
                 };
-                let id = host_state(ctx).doc.borrow_mut().alloc(node, None);
-                wrappers::wrap(
-                    ctx,
-                    Value::Undefined,
-                    &[Value::Num(id.0 as f64), Value::Undefined],
-                )
+                let state = host_state(ctx);
+                let id = state.doc.borrow_mut().alloc(node, None);
+                wrappers::wrap_new(ctx, &state, id, &Value::Undefined)
             }),
         );
         ctx.member_set(doc, name, factory)?;

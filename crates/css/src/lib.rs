@@ -844,8 +844,14 @@ fn parse_rules(
             continue;
         }
         if bytes[pos] == ';' {
-            // A statement with no block at rule level (unusual); skip it.
-            pos += 1;
+            // A semicolon is part of a qualified rule's prelude. It makes
+            // the selector invalid, so discard the entire following block.
+            while pos < end && bytes[pos] == ';' {
+                pos = scan_to_block_or_semi(bytes, pos + 1, end);
+            }
+            if pos < end && bytes[pos] == '{' {
+                pos = scan_balanced_block_end(bytes, pos + 1, end).saturating_add(1);
+            }
             continue;
         }
 
@@ -1685,6 +1691,18 @@ pub fn find_top_level(s: &str, sep: char) -> Option<usize> {
     None
 }
 
+/// Trim CSS whitespace without consuming a final escaped space in an identifier.
+pub fn trim_selector(s: &str) -> &str {
+    let s = s.trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
+    let trimmed = s.trim_end_matches([' ', '\t', '\n', '\r', '\x0c']);
+    if trimmed.len() < s.len() && trimmed.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+    {
+        &s[..trimmed.len() + 1]
+    } else {
+        trimmed
+    }
+}
+
 /// Split a comma-separated selector list into trimmed, non-empty raw selector strings.
 ///
 /// Splits on *top-level* commas only (respecting `()`, `[]`, and quotes), so functional
@@ -1692,7 +1710,7 @@ pub fn find_top_level(s: &str, sep: char) -> Option<usize> {
 /// `:nth-child(2n, …)` — and attribute values containing commas survive intact.
 fn parse_selector_list(s: &str) -> Vec<String> {
     top_level_parts(s, ',')
-        .map(|sel| sel.trim().to_string())
+        .map(|sel| trim_selector(sel).to_string())
         .filter(|sel| !sel.is_empty())
         .collect()
 }
@@ -1832,6 +1850,13 @@ mod tests {
         assert_eq!(sheet.namespace_rules[0].uri, "http://www.w3.org/1999/xhtml");
         assert_eq!(sheet.namespace_rules[1].prefix, "svg");
         assert_eq!(sheet.namespace_rules[1].uri, "http://www.w3.org/2000/svg");
+    }
+
+    #[test]
+    fn semicolon_invalidates_the_following_qualified_rule() {
+        let sheet = parse("div {width:10px}; div {width:20px} span {height:4px}");
+        assert_eq!(sheet.rules.len(), 2);
+        assert_eq!(sheet.rules[1].selectors, vec!["span"]);
     }
 
     #[test]

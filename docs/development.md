@@ -57,6 +57,17 @@ Use the [site compatibility runner](site-compatibility.md) to exercise live page
 save screenshots and page source. The [Speedometer guide](running-speedometer.md)
 covers repeatable workloads and comparisons with Chrome and Firefox.
 
+## Profile-guided WebDriver builds
+
+For local performance work, run `scripts/build-webdriver-pgo.sh`. Set
+`LLVM_PROFDATA` to the path to `llvm-profdata` if it isn't on your PATH. Its
+LLVM major version should match `rustc -vV`. The script trains an instrumented
+engine on a local [activity feed](../scripts/benchmarks/activity-feed.html)
+and prints the path to a CPU-specific release binary. Keep that binary on
+compatible CPUs. The default output directory is `target/pgo`.
+
+Use an independent workload for measurements and report which build you used.
+
 ## Releases
 
 The release-plz pull request updates the workspace version and [changelog](../CHANGELOG.md).

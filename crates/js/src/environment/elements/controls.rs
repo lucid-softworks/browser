@@ -356,6 +356,18 @@ pub(super) fn install_checkedness(ctx: &mut Ctx, prototype: &Value) {
                 let id = node(ctx, &el)?;
                 let value = arg(args, 0).boolean_value(ctx);
                 let state = host_state(ctx);
+                if key == "checked"
+                    && value
+                    && activation::control_type(ctx, &el, "text") == "radio"
+                    && attr(ctx, &el, "name")?.boolean_value(ctx)
+                {
+                    for peer in activation::radio_group(ctx, &el)? {
+                        let other = node(ctx, &peer)?;
+                        if other != id && state.doc.borrow().input_checked(other) {
+                            state.doc.borrow_mut().get_mut(other).checkedness = Some(false);
+                        }
+                    }
+                }
                 state.bump_dom_version();
                 let mut doc = state.doc.borrow_mut();
                 if key == "checked" {
@@ -528,24 +540,28 @@ pub(super) fn install_accessors(
     }
 }
 
-pub(crate) fn init(ctx: &mut Ctx, el: &Value, tag: &str) -> Js<()> {
-    let (kind, names) = match tag {
-        "script" => ("script", "text"),
-        "input" => ("input", "value"),
-        "textarea" => ("textarea", "value"),
-        "select" => {
+type Initializer = fn(&mut Ctx, &Value) -> Js<()>;
+
+/// Select the initializer while borrowing the tag from the arena. Run it
+/// after releasing the borrow so controls can call back into the DOM.
+pub(crate) fn initialization(tag: &str) -> Option<Initializer> {
+    Some(match tag {
+        "script" => |ctx, el| init_value(ctx, el, "script", "text"),
+        "input" => |ctx, el| init_value(ctx, el, "input", "value"),
+        "textarea" => |ctx, el| init_value(ctx, el, "textarea", "value"),
+        "option" => |ctx, el| init_value(ctx, el, "option", "selected"),
+        "select" => |ctx, el| {
             let id = node(ctx, el)?;
             sync_content(&mut host_state(ctx).doc.borrow_mut(), id);
-            return Ok(());
-        }
-        "option" => ("option", "selected"),
-        "style" | "link" => return hidden(ctx, el, "__sheetHost", Bool(true)),
-        "dialog" => {
-            ctx.member_set(el, "returnValue", Value::str(""))?;
-            return Ok(());
-        }
-        _ => return Ok(()),
-    };
+            Ok(())
+        },
+        "style" | "link" => |ctx, el| hidden(ctx, el, "__sheetHost", Bool(true)),
+        "dialog" => |ctx, el| ctx.member_set(el, "returnValue", Value::str("")),
+        _ => return None,
+    })
+}
+
+fn init_value(ctx: &mut Ctx, el: &Value, kind: &'static str, names: &'static str) -> Js<()> {
     install_accessors(ctx, el, kind, names);
     if kind == "textarea" || kind == "input" && text_input(ctx, el) {
         let initial = ctx.member_get(el, "value")?;

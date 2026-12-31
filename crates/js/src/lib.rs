@@ -102,6 +102,8 @@ struct HostState {
     // Bidirectional template element ↔ content fragment IDs. No JS wrappers are retained.
     template_pairs: RefCell<HashMap<dom::NodeId, dom::NodeId>>,
     file_lists: RefCell<HashMap<dom::NodeId, lumen::embed::WeakObject>>,
+    // Initial empty documents waiting for first access or navigation.
+    pending_blank_frames: RefCell<std::collections::HashSet<dom::NodeId>>,
     node_wrappers: RefCell<HashMap<dom::NodeId, lumen::embed::WeakObject>>,
     // Keep a detached image alive until its current request dispatches.
     pending_image_wrappers: RefCell<HashMap<dom::NodeId, Value>>,
@@ -170,6 +172,8 @@ struct HostState {
     /// `None` until the first `getComputedStyle` call. Recomputed lazily when the tag != the current
     /// `dom_version`. Computed entirely in-Session (the JS thread holds the DOM while the engine is
     /// blocked, so we cannot reach the engine's cascade — we run `style::cascade` here ourselves).
+    frame_owner: std::cell::OnceCell<(std::rc::Weak<HostState>, dom::NodeId)>,
+    frame_viewport: Cell<Option<(f32, f32)>>,
     computed_cache: RefCell<Option<style_query::CachedCascade>>,
     previous_class_style: RefCell<Option<style_query::ClassSnapshot>>,
     /// Individual clipped fragments in paint order, in document CSS pixels.
@@ -300,6 +304,7 @@ impl HostState {
             attribute_names: RefCell::new(HashMap::new()),
             template_pairs: RefCell::default(),
             file_lists: RefCell::new(HashMap::new()),
+            pending_blank_frames: Default::default(),
             node_wrappers: RefCell::new(HashMap::new()),
             pending_image_wrappers: RefCell::new(HashMap::new()),
             clock_origin: Cell::new(std::time::Instant::now()),
@@ -321,6 +326,8 @@ impl HostState {
             dom_version: Cell::new(0),
             query_index: RefCell::default(),
             document_names_version: Cell::new(0),
+            frame_owner: Default::default(),
+            frame_viewport: Cell::new(None),
             computed_cache: RefCell::new(None),
             previous_class_style: RefCell::default(),
             hit_regions: RefCell::default(),
@@ -4838,6 +4845,38 @@ mod tests {
     }
 
     #[test]
+    fn document_lookup_follows_tree_order_and_qualified_names() {
+        let (doc, _) = doc_with_body("lookup");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const body = document.body;
+                const foreign = document.createElementNS("urn:other", "body");
+                document.documentElement.insertBefore(foreign, body);
+                const section = document.createElement("section");
+                const first = document.createElement("p");
+                const second = document.createElement("p");
+                first.id = second.id = "café";
+                first.appendChild(document.createTextNode("a🌱"));
+                section.appendChild(first);
+                body.appendChild(section);
+                body.appendChild(second);
+                const found = document.getElementById("café");
+                const initial = found.textContent;
+                first.appendChild(document.createComment("skip"));
+                first.appendChild(document.createTextNode("b"));
+                body.removeChild(section);
+                [document.body === body, found === first, initial, found.textContent,
+                 document.getElementById("café") === second].join("|")
+            "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("true|true|a🌱|a🌱b|true"));
+    }
+
+    #[test]
     fn get_element_by_id_text_content_mutation_is_visible() {
         let mut doc = dom::Document::new();
         let root = doc.root();
@@ -7533,6 +7572,24 @@ mod tests {
             "{:?}",
             out.error
         );
+    }
+
+    #[test]
+    fn iterator_filter_can_remove_its_own_candidate() {
+        let doc = html::parse("<body><i></i><b></b><u></u></body>");
+        let script = r#"
+            let reverse=false;
+            const it=document.createNodeIterator(document.body,1,n=>{
+                if (reverse && n.localName==='u') {n.remove();return 2}
+                if (reverse && n.localName==='b') n.remove();
+                return 1;
+            });
+            while (it.nextNode()) {}
+            reverse=true;
+            [it.previousNode().localName, it.previousNode().localName].join('|')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(out[0].value.as_deref(), Some("b|i"), "{out:?}");
     }
 
     #[test]
@@ -11833,6 +11890,25 @@ mod tests {
     }
 
     #[test]
+    fn remote_frame_exposes_initial_document_before_navigation_task() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const frame = document.createElement("iframe");
+            frame.src = "/child";
+            document.body.appendChild(frame);
+            frame.remove();
+            document.body.appendChild(frame);
+            const initial = frame.contentDocument;
+            const same = initial === frame.contentWindow.document && initial === frame.contentDocument;
+            frame.remove();
+            [same, initial.readyState, initial !== frame.contentDocument].join(",");
+            "#,
+        );
+        assert_eq!(out.value.as_deref(), Some("true,complete,true"), "{out:?}");
+    }
+
+    #[test]
     fn initial_blank_frame_and_detached_documents_are_complete() {
         let out = env_eval(
             "https://example.com/",
@@ -15009,6 +15085,79 @@ mod tests {
     }
 
     #[test]
+    fn document_stream_replaces_doctype_and_sections() {
+        let doc = html::parse("<!doctype html><title>old</title><body>before");
+        let script = r#"
+            document.open();
+            document.write('<!DOCTYPE HTML PUBLIC "new"><title>after</title><span></span>');
+            document.close();
+            [document.doctype.publicId, document.head.firstChild.tagName, document.body.firstChild.tagName].join('|')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(out[0].value.as_deref(), Some("new|TITLE|SPAN"), "{out:?}");
+    }
+
+    #[test]
+    fn checked_property_updates_only_the_named_radio_group() {
+        let doc=html::parse("<form><input type=radio name=g checked><input type=radio name=g></form><input type=radio name=g checked>");
+        let script = r#"
+            const [a,b,c]=document.querySelectorAll('input');
+            b.checked=true;
+            const result=[a.checked,b.checked,c.checked,a.defaultChecked];
+            b.type="text";
+            result.concat(b.matches(':checked')).join('|')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("false|true|true|true|false"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn table_factories_reuse_and_remove_direct_children() {
+        let doc = html::parse("<table><colgroup></colgroup><tbody></tbody></table>");
+        let script = r#"
+            const t = document.querySelector('table');
+            const foot = t.createTFoot(), head = t.createTHead(), cap = t.createCaption();
+            const order = Array.from(t.children, n=>n.localName).join(',');
+            const same = t.createCaption() === cap && cap === t.caption &&
+                head === t.createTHead() && foot === t.createTFoot();
+            t.deleteCaption(); t.deleteTHead(); t.deleteTFoot(); t.deleteCaption();
+            [order,same,t.children.length,t.caption === null].join('|')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("caption,colgroup,thead,tbody,tfoot|true|2|true"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn form_collection_tracks_names_and_ownership() {
+        let doc = html::parse(
+            "<input form=f name=outside><form id=f><input type=image><input name=inside></form>",
+        );
+        let script = r#"
+            const f = document.getElementById('f'), list = f.elements;
+            const a = [list === f.elements, f.length, list[0] === list.outside];
+            list.inside.name = 'renamed';
+            a.push(list.renamed === list[1], !list.inside);
+            f.remove();
+            a.push(list.length, list[0].name);
+            a.join('|')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|2|true|true|true|1|renamed"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn live_table_collections_follow_section_and_cell_moves() {
         let doc = html::parse("<body><table id=t><tfoot><tr></tr></tfoot><tbody><tr><th>A</th><td>B</td></tr></tbody><thead><tr></tr></thead></table>");
         let script = r#"
@@ -15352,6 +15501,43 @@ mod tests {
     }
 
     #[test]
+    fn frozen_nodes_keep_lazily_registered_listeners_across_collection() {
+        let mut engine = Engine::new();
+        let ctx = engine.ctx();
+        install_host_state(
+            ctx,
+            HostState::new(Rc::new(RefCell::new(html::parse("<body></body>")))),
+        );
+        install_browser_environment(ctx, "https://example.test/").unwrap();
+        let setup = eval_source(
+            ctx,
+            r#"
+            const nodes = [document.createElement("span"), document.createTextNode("abc")];
+            let calls = 0;
+            for (const node of nodes) {
+                Object.freeze(node);
+                node.addEventListener("probe", () => calls++, {once: true});
+            }
+        "#,
+            "frozen-listeners",
+        );
+        assert_eq!(setup.error, None);
+        ctx.collect_garbage_for_host();
+        let result = eval_source(
+            ctx,
+            r#"
+            for (const node of nodes) {
+                node.dispatchEvent(new Event("probe"));
+                node.dispatchEvent(new Event("probe"));
+            }
+            calls
+        "#,
+            "dispatch-frozen",
+        );
+        assert_eq!(result.value.as_deref(), Some("2"), "{result:?}");
+    }
+
+    #[test]
     fn pending_image_keeps_its_event_target_alive_across_collection() {
         let mut engine = Engine::new();
         let ctx = engine.ctx();
@@ -15386,6 +15572,29 @@ mod tests {
             "finish-image",
         );
         assert_eq!(result.value.as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn wrapper_anchors_are_private_and_use_the_original_weak_set() {
+        let (doc, _) = doc_with_body("wrappers");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                WeakSet.prototype.add = () => { throw new Error("page WeakSet.add"); };
+                const element = document.createElement("ARTICLE");
+                const text = document.createTextNode("hello");
+                element.appendChild(text);
+                document.body.appendChild(element);
+                document.body.removeChild(element);
+                [element.localName, text.parentNode === element,
+                 Object.getOwnPropertySymbols(element).some(k => element[k] === element),
+                 Object.getOwnPropertySymbols(text).some(k => text[k] === text)].join("|")
+            "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("article|true|false|false"));
     }
 
     #[test]

@@ -57,6 +57,39 @@ fn position(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     Ok(Num(flags.into()))
 }
 
+/// Walk in tree order, excluding shadow trees. Keep the traversal stack
+/// on the caller so deep documents do not recurse on the native stack.
+pub(super) fn element_by_id(doc: &Document, root: NodeId, name: &str) -> Option<NodeId> {
+    if name.is_empty() {
+        return None;
+    }
+    // Save only unvisited sibling slices. A wide parent can contain
+    // thousands of children even when the first one is the match.
+    let mut remaining = doc.get(root).children.as_slice();
+    let mut stack = Vec::new();
+    loop {
+        let Some((&id, rest)) = remaining.split_first() else {
+            remaining = stack.pop()?;
+            continue;
+        };
+        remaining = rest;
+        let node = doc.get(id);
+        if node.is_shadow_root {
+            continue;
+        }
+        if matches!(&node.data, NodeData::Element(e) if !e.attrs.is_empty() && e.id() == Some(name))
+        {
+            return Some(id);
+        }
+        if !node.children.is_empty() {
+            if !remaining.is_empty() {
+                stack.push(remaining);
+            }
+            remaining = &node.children;
+        }
+    }
+}
+
 pub(super) fn descendants(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
     let first = op == "__findElementByIdWithin";
     let Some(root) = args.first().and_then(|v| wrappers::node_id(ctx, v)) else {
@@ -80,8 +113,10 @@ pub(super) fn descendants(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
     } else {
         String::new()
     };
-    if first && name.is_empty() {
-        return Ok(Num(-1.));
+    if first {
+        let state = host_state(ctx);
+        let id = element_by_id(&state.doc.borrow(), root, &name);
+        return Ok(Num(id.map_or(-1., |n| n.0 as f64)));
     }
     let namespace = if by_namespace && !matches!(query, Null | Undefined) {
         arg(ctx, query)?
@@ -117,13 +152,7 @@ pub(super) fn descendants(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
             let doc = state.doc.borrow();
             let n = doc.get(id);
             stack.extend(n.children.iter().rev().copied());
-            let NodeData::Element(e) = &n.data else {
-                continue;
-            };
-            if first {
-                if e.id() == Some(&name) {
-                    return Ok(Num(id.0 as f64));
-                }
+            if !matches!(n.data, NodeData::Element(_)) {
                 continue;
             }
         }
@@ -178,11 +207,7 @@ pub(super) fn descendants(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
             result.push(id);
         }
     }
-    Ok(if first {
-        Num(-1.)
-    } else {
-        primitives::js_id_array(ctx, &result)
-    })
+    Ok(primitives::js_id_array(ctx, &result))
 }
 
 pub(super) fn install(ctx: &mut Ctx, _global: &Value) -> Result<(), Value> {

@@ -405,6 +405,8 @@ impl Engine {
             favicon: None,
             verified_ipfs: false,
             bg_sources: HashMap::new(),
+            fixed_bg_scroll: None,
+            transparent_canvas: false,
             bg_bitmaps: HashMap::new(),
             canvas_bg: None,
             navigation_css: None,
@@ -1957,6 +1959,7 @@ impl Engine {
                 patched.unwrap_or_else(|| style::cascade_with_root_scheme(d, styles, self.is_dark));
             self.animations
                 .sample(styles, &mut computed, Instant::now());
+            style::apply_embedded_link_colors(d, styles, &mut computed);
             let vector_ratios = vector_image_ratios(images);
             let mut root = layout::layout_document_with_images(
                 d,
@@ -2265,6 +2268,7 @@ impl Engine {
     /// painter blits the result (source-over) atop the box's background color. Background-free pages
     /// clear the caches and pay nothing. Call AFTER `ensure_layout`.
     pub(crate) fn update_bg_image_bitmaps(&mut self) {
+        self.fixed_bg_scroll = None;
         let mut targets = Vec::new();
         let mut replacements = Vec::new();
         if let Some(cache) = &mut self.layout_cache {
@@ -2333,16 +2337,27 @@ impl Engine {
         // this, a body image tiles to the body box's height, which varies with content.)
         self.canvas_bg = None;
         let prop = self.layout_cache.as_ref().and_then(|cache| {
-            // Walk the first-child chain (root → html → body) for the first element with a background
-            // image — that's the one whose background propagates to the canvas.
+            // Only the root or, for a transparent HTML root, its body
+            // can propagate a background image to the canvas.
+            let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
+                return None;
+            };
             let mut node = &cache.root;
             for _ in 0..3 {
                 if let Some(nid) = node.node {
+                    if let dom::NodeData::Element(el) = &doc.get(nid).data {
+                        if !matches!(el.tag.as_str(), "html" | "body") {
+                            break;
+                        }
+                    }
                     if targets
                         .iter()
                         .any(|(n, _, _)| *n == layout::BoxOrigin::Element(nid))
                     {
                         return Some((nid, cache.content_h));
+                    }
+                    if node.style.background_color.is_some() && node.style.background_alpha != 0 {
+                        break;
                     }
                 }
                 match node.children.first() {
@@ -2417,8 +2432,30 @@ impl Engine {
         }
 
         let mut next = HashMap::new();
-        for (id, dimensions, bg) in targets {
+        for (id, dimensions, mut bg) in targets {
             let rect = dimensions.border_box();
+            // A fixed layer uses the viewport as its positioning area but is
+            // still clipped to its own box. Convert to local tile coordinates.
+            for layer in bg.iter_mut().filter(|l| l.fixed) {
+                let Some(src) = self.bg_sources.get(&layer.url) else {
+                    continue;
+                };
+                self.fixed_bg_scroll = Some(self.scroll_y);
+                let vw = (self.vp_w as f32 * self.scale).round() as u32;
+                let vh = (self.vp_h as f32 * self.scale).round() as u32;
+                let (tw, th) = bg_tile_size(src, vw, vh, layer.size.clone());
+                use style::BgLen::Px;
+                layer.size = style::BgSize::Exact(Px(tw), Px(th));
+                layer.position = (
+                    Px(bg_offset(layer.position.0, vw as f32, tw)
+                        - rect.x
+                        - dimensions.border.left),
+                    Px(
+                        bg_offset(layer.position.1, vh as f32, th) - rect.y - dimensions.border.top
+                            + self.scroll_y,
+                    ),
+                );
+            }
             let w = rect.width.round().clamp(1.0, 8192.0) as u32;
             let h = rect.height.round().clamp(1.0, 8192.0) as u32;
             if let Some(image) = compose_layers(&self.bg_sources, w, h, dimensions.border, &bg) {
@@ -2685,7 +2722,7 @@ impl Engine {
         }
         // Compose per-box `background-image` bitmaps. Only when layout was (re)built — these can be
         // large (full-page backgrounds), so we don't recompose on every scroll repaint.
-        if layout_changed {
+        if layout_changed || self.fixed_bg_scroll.is_some_and(|y| y != self.scroll_y) {
             self.update_bg_image_bitmaps();
         }
 
@@ -2702,7 +2739,7 @@ impl Engine {
                 fb = Framebuffer::solid_reusing(
                     dw,
                     dh,
-                    page_background(&cache.root, cache.root_scheme_dark),
+                    page_background(&cache.root, cache.root_scheme_dark, self.transparent_canvas),
                     pixels,
                 );
                 // Then the propagated root/body background image (CSS background propagation), at the
