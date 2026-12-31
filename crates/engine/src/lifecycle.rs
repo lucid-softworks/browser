@@ -1967,8 +1967,34 @@ impl Engine {
         if let Some(sources) = image_sources {
             ids.attach_sprites(&sources.sprites);
         }
+        let mut budget = None;
         for (node, r) in rects {
             let id = dom::NodeId(node);
+            if let Some(image) = images.get(&id) {
+                let Some(bytes) = &image.svg_bytes else {
+                    continue;
+                };
+                // Preserve the source aspect ratio for object-fit and leave the
+                // intrinsic bitmap untouched for layout and naturalWidth.
+                let factor = (r.width / image.w as f32)
+                    .max(r.height / image.h as f32)
+                    .min(resources::SVG_SAMPLE_EDGE as f32 / image.w.max(image.h) as f32);
+                if factor > 1. && r.width > 0. && r.height > 0. {
+                    let w = (image.w as f32 * factor).round() as u32;
+                    let h = (image.h as f32 * factor).round() as u32;
+                    let cost = (w * h * 4) as usize;
+                    let remaining =
+                        budget.get_or_insert_with(|| resources::remaining_image_bytes(images));
+                    if cost > *remaining {
+                        continue;
+                    }
+                    if let Some(bitmap) = resources::decode_svg_sized(bytes, w, h, None) {
+                        *remaining -= cost;
+                        self.svg_bitmaps.insert(id, bitmap);
+                    }
+                }
+                continue;
+            }
             let dom::NodeData::Element(el) = &doc.get(id).data else {
                 continue;
             };

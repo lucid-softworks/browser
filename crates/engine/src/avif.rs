@@ -10,6 +10,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<DecodedImage> {
     let image = heifer::decode_srgb_rgba8(bytes, &options).ok()?;
     Some(DecodedImage {
         vector_ratio: None,
+        svg_bytes: None,
         animation: None,
         rgba: image.data,
         w: image.width,

@@ -254,6 +254,7 @@ impl Engine {
             let frame = child.render();
             let bitmap = DecodedImage {
                 vector_ratio: None,
+                svg_bytes: None,
                 animation: None,
                 w: frame.width,
                 h: frame.height,

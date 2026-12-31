@@ -1105,6 +1105,7 @@ pub(crate) fn compose_background(
     let h = box_h.clamp(1, 8192);
     let mut image = DecodedImage {
         vector_ratio: None,
+        svg_bytes: None,
         animation: None,
         rgba: vec![0; w as usize * h as usize * 4],
         w,
@@ -1290,6 +1291,7 @@ pub(crate) fn rasterize_mask_coverage(
                 Some(id) => svg::rasterize_svg(&doc, id, out_w, out_h, font, None),
                 None => DecodedImage {
                     vector_ratio: None,
+                    svg_bytes: None,
                     animation: None,
                     rgba: vec![0; (out_w * out_h * 4) as usize],
                     w: out_w,
@@ -1303,6 +1305,7 @@ pub(crate) fn rasterize_mask_coverage(
             if img.w == 0 || img.h == 0 {
                 return DecodedImage {
                     vector_ratio: None,
+                    svg_bytes: None,
                     animation: None,
                     rgba,
                     w: out_w,
@@ -1344,6 +1347,7 @@ pub(crate) fn rasterize_mask_coverage(
             }
             DecodedImage {
                 vector_ratio: None,
+                svg_bytes: None,
                 animation: None,
                 rgba,
                 w: out_w,

@@ -1588,20 +1588,24 @@ pub(crate) fn prepare_images(
 // and compressed responses are separate from this budget.
 struct ImageBudget(std::sync::Mutex<usize>);
 
+pub(crate) fn remaining_image_bytes(images: &PageImages) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    images
+        .values()
+        .filter(|image| seen.insert(std::sync::Arc::as_ptr(image)))
+        .fold(MAX_IMAGE_BYTES, |left, image| {
+            left.saturating_sub(ImageBudget::bytes(image))
+        })
+}
+
 impl ImageBudget {
     fn new(images: &PageImages) -> Self {
-        let mut seen = std::collections::HashSet::new();
-        let left = images
-            .values()
-            .filter(|image| seen.insert(std::sync::Arc::as_ptr(image)))
-            .fold(MAX_IMAGE_BYTES, |left, image| {
-                left.saturating_sub(Self::bytes(image))
-            });
-        Self(left.into())
+        Self(remaining_image_bytes(images).into())
     }
 
     fn bytes(image: &DecodedImage) -> usize {
         image.rgba.len()
+            + image.svg_bytes.as_ref().map_or(0, |bytes| bytes.len())
             + image
                 .animation
                 .as_ref()
@@ -1627,7 +1631,7 @@ pub(crate) struct RasterCache(std::sync::Mutex<std::collections::VecDeque<Cached
 struct CachedRaster {
     svg: bool,
     url: String,
-    encoded: Box<[u8]>,
+    encoded: std::sync::Arc<[u8]>,
     image: std::sync::Arc<DecodedImage>,
 }
 
@@ -1687,7 +1691,7 @@ impl RasterCache {
             let entry = CachedRaster {
                 svg,
                 url: url.to_owned(),
-                encoded: bytes.into(),
+                encoded: image.svg_bytes.clone().unwrap_or_else(|| bytes.into()),
                 image: image.clone(),
             };
             let mut entries = self.0.lock().unwrap();
@@ -1899,6 +1903,7 @@ pub(crate) fn decode_image(bytes: &[u8]) -> Option<DecodedImage> {
     let rgba = dynimg.into_rgba8();
     Some(DecodedImage {
         vector_ratio: None,
+        svg_bytes: None,
         animation: None,
         rgba: rgba.into_raw(),
         w,
@@ -2081,7 +2086,7 @@ pub(crate) struct VectorBackground {
 }
 
 pub(crate) fn decode_image_source(bytes: &[u8], ctype: &str, url: &str) -> Option<ImageSource> {
-    decode_image_source_with_font(bytes, ctype, url, None)
+    decode_source(bytes, ctype, url, None, true)
 }
 
 pub(crate) fn decode_image_source_with_font(
@@ -2090,6 +2095,16 @@ pub(crate) fn decode_image_source_with_font(
     url: &str,
     font: Option<&SystemFont>,
 ) -> Option<ImageSource> {
+    decode_source(bytes, ctype, url, font, false)
+}
+
+fn decode_source(
+    bytes: &[u8],
+    ctype: &str,
+    url: &str,
+    font: Option<&SystemFont>,
+    retain_svg: bool,
+) -> Option<ImageSource> {
     let ct = ctype.to_ascii_lowercase();
     let path = url
         .split(['?', '#'])
@@ -2097,7 +2112,7 @@ pub(crate) fn decode_image_source_with_font(
         .unwrap_or("")
         .to_ascii_lowercase();
     if is_svg_source(&ct, &path, bytes) {
-        decode_svg_image(bytes, font)
+        decode_svg_image(bytes, font, retain_svg)
     } else {
         let bitmap = decode_image(bytes)?;
         Some(ImageSource {
@@ -2139,7 +2154,7 @@ fn find_svg_root(doc: &dom::Document, id: dom::NodeId) -> Option<dom::NodeId> {
 }
 
 /// Parse standalone SVG markup and rasterize its first `<svg>` element to a `w`×`h` bitmap.
-fn decode_svg_sized(
+pub(crate) fn decode_svg_sized(
     bytes: &[u8],
     w: u32,
     h: u32,
@@ -2162,7 +2177,11 @@ fn svg_bitmap_size(width: f32, height: f32) -> (u32, u32) {
 
 /// Parse standalone SVG markup and rasterize it at its intrinsic size (from width/height/viewBox),
 /// clamped so a missing/huge size can't blow up memory. For `<img src="*.svg">`.
-fn decode_svg_image(bytes: &[u8], font: Option<&SystemFont>) -> Option<ImageSource> {
+fn decode_svg_image(
+    bytes: &[u8],
+    font: Option<&SystemFont>,
+    retain_svg: bool,
+) -> Option<ImageSource> {
     let markup = String::from_utf8_lossy(bytes);
     let doc = html::parse(&markup);
     let svg_id = find_svg_root(&doc, doc.root())?;
@@ -2178,7 +2197,10 @@ fn decode_svg_image(bytes: &[u8], font: Option<&SystemFont>) -> Option<ImageSour
                 .and_then(layout::svg::parse_len)
                 .is_none()
         });
-    let bitmap = crate::svg::rasterize_svg(&doc, svg_id, w, h, font, None);
+    let mut bitmap = crate::svg::rasterize_svg(&doc, svg_id, w, h, font, None);
+    if retain_svg && layout::svg::attr(el, "viewbox").is_some() && w.max(h) < SVG_SAMPLE_EDGE {
+        bitmap.svg_bytes = Some(bytes.into());
+    }
     // Keep the vector geometry when the bounded sample lost detail.
     let vector = (iw.round() > w as f32 || ih.round() > h as f32).then(|| {
         Box::new(VectorBackground {
@@ -2269,6 +2291,7 @@ fn decode_svg_object(bytes: &[u8], base: &str) -> Option<DecodedImage> {
     }
     Some(DecodedImage {
         vector_ratio: None,
+        svg_bytes: None,
         animation: None,
         rgba: backdrop,
         w,
@@ -2388,6 +2411,7 @@ pub(crate) fn decode_jxl(bytes: &[u8]) -> Option<DecodedImage> {
     }
     Some(DecodedImage {
         vector_ratio: None,
+        svg_bytes: None,
         animation: None,
         rgba,
         w,
@@ -2803,6 +2827,7 @@ mod image_budget_tests {
             w: 1,
             h: 1,
             vector_ratio: None,
+            svg_bytes: None,
             animation: None,
         });
         let images = PageImages::from([
