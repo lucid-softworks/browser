@@ -4247,6 +4247,21 @@ mod tests {
     }
 
     #[test]
+    fn legacy_table_colors_treat_extra_hash_as_zero() {
+        for (value, expected) in [
+            ("##000000", (0, 0, 0)),
+            ("#ffzz00", (255, 0, 0)),
+            ("#abc", (170, 187, 204)),
+        ] {
+            let markup = format!("<table><tr><td bgcolor='{value}'>x</td></tr></table>");
+            assert_eq!(
+                cs_of(&markup, "", |e| e.tag == "td").background_color,
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
     fn pres_bgcolor_named_and_hex() {
         let red = cs_of(
             r#"<html><body><table><tr><td bgcolor="red">x</td></tr></table></body></html>"#,

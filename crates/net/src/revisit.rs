@@ -68,13 +68,23 @@ pub(super) fn remember_redirect(path: &Path, url: &str, next: &str, expires: Ins
     }
 }
 
-pub(super) fn redirect(path: &Path, url: &str) -> Option<(String, Instant)> {
+fn cached_redirect(path: &Path, url: &str) -> Option<(String, Instant)> {
     let entries = REDIRECTS.lock().ok()?;
     let entry = entries
         .iter()
         .find(|e| e.path == path && e.url == url && e.expires > Instant::now())?;
-    let hit = (entry.next.clone(), entry.expires);
-    drop(entries);
+    Some((entry.next.clone(), entry.expires))
+}
+
+// No stored document, credentials or validators accompany an HTTP alias.
+// Always let the network process the destination's current response.
+pub(super) fn http_destination(path: &Path, url: &str) -> Option<String> {
+    let (next, _) = cached_redirect(path, url)?;
+    Some(super::hsts_upgrade(&next).into_owned())
+}
+
+pub(super) fn redirect(path: &Path, url: &str) -> Option<(String, Instant)> {
+    let hit = cached_redirect(path, url)?;
     super::cookies_for_request(&hit.0).is_empty().then_some(hit)
 }
 
@@ -437,15 +447,20 @@ pub(super) fn canonical_redirect(url: &str, next: &str) -> bool {
     if next.strip_suffix('/') == Some(url) {
         return true;
     }
+    let scheme = if url.starts_with("http://") {
+        "http://"
+    } else {
+        "https://"
+    };
     let Some(host) = url
-        .strip_prefix("https://")
+        .strip_prefix(scheme)
         .map(|s| s.strip_suffix('/').unwrap_or(s))
     else {
         return false;
     };
     !host.is_empty()
         && !host.contains(['/', '@', ':', '?', '#'])
-        && next == format!("https://www.{host}/")
+        && next == format!("{scheme}www.{host}/")
 }
 
 // A browser may also reuse explicitly fresh anonymous responses
@@ -666,6 +681,14 @@ mod tests {
         assert!(canonical_redirect(
             "https://example.org/a",
             "https://example.org/a/"
+        ));
+        assert!(canonical_redirect(
+            "http://example.org/",
+            "http://www.example.org/"
+        ));
+        assert!(!canonical_redirect(
+            "http://example.org/",
+            "https://www.example.org/"
         ));
         for url in ["https://example.org", "https://example.org/"] {
             assert!(canonical_redirect(url, "https://www.example.org/"));
@@ -1153,6 +1176,29 @@ mod tests {
         let (hit, bytes) = lookup_for_request(path, url, Some("region=uk")).unwrap();
         assert_eq!(hit.headers, meta.headers[1..]);
         assert_eq!(&*bytes, &[42]);
+    }
+
+    #[test]
+    fn http_alias_preserves_destination_cookie_selection_and_hsts() {
+        let _guard = crate::tests::COOKIE_TEST_LOCK.lock().unwrap();
+        let path = Path::new("cache-test/http-alias");
+        let url = "http://alias-nav.invalid/";
+        let dest = "http://www.alias-nav.invalid/";
+        remember_redirect(path, url, dest, Instant::now() + Duration::from_secs(30));
+        assert!(lookup_for_request(path, url, Some("")).is_none());
+        assert!(http_destination(Path::new("other"), url).is_none());
+        crate::set_cookie(dest, "variant=one; Path=/");
+        let hit = http_destination(path, url).unwrap();
+        assert_eq!(hit, dest);
+        assert!(crate::cookies_for_request(&hit).contains("variant=one"));
+        assert!(!crate::cookies_for_request(url).contains("variant=one"));
+        crate::set_cookie(dest, "variant=; Max-Age=0; Path=/");
+        crate::hsts::record("www.alias-nav.invalid", "max-age=60");
+        assert_eq!(
+            http_destination(path, url).unwrap(),
+            "https://www.alias-nav.invalid/"
+        );
+        crate::hsts::record("www.alias-nav.invalid", "max-age=0");
     }
 
     #[test]

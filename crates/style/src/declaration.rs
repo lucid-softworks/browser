@@ -1218,6 +1218,36 @@ fn set_grid_end(slot: &mut Option<GridPlacement>, val: &str) {
 
 // Hashless RRGGBB is common in HTML attributes but is not a CSS color token.
 fn legacy_color(mut value: String) -> String {
+    // HTML's legacy color algorithm treats non-hex characters after
+    // the first hash as zeroes. Keep valid shorthand and full RGB intact.
+    if let Some(raw) = value.strip_prefix('#') {
+        if !matches!(raw.len(), 3 | 6) || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut digits: Vec<u8> = raw
+                .encode_utf16()
+                .take(127)
+                .map(|c| {
+                    u8::try_from(c)
+                        .ok()
+                        .filter(u8::is_ascii_hexdigit)
+                        .unwrap_or(b'0')
+                })
+                .collect();
+            let width = digits.len().max(1).div_ceil(3);
+            digits.resize(width * 3, b'0');
+            let mut start = width.saturating_sub(8);
+            while width - start > 2 && (0..3).all(|i| digits[i * width + start] == b'0') {
+                start += 1;
+            }
+            let mut rgb = String::from("#");
+            for part in digits.chunks_exact(width) {
+                if width == 1 {
+                    rgb.push('0');
+                }
+                rgb.extend(part[start..].iter().take(2).copied().map(char::from));
+            }
+            return rgb;
+        }
+    }
     if value.len() == 6 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
         value.insert(0, '#');
     }
