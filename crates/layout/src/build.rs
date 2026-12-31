@@ -1039,6 +1039,39 @@ pub(crate) fn build_replaced_or_control(
         return Some(bx);
     }
 
+    if el.tag == "select" && doc.list_box_rows(id).is_some() {
+        bx.style.clips_overflow = true;
+        let selected = doc
+            .selected_options(id)
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+        let mut row = ps;
+        clear_box_effects(&mut row);
+        row.white_space = style::WhiteSpace::Nowrap;
+        row.display_block = true;
+        for option in doc.select_options(id) {
+            let mut style = row.clone();
+            if selected.contains(&option) {
+                style.background_color = Some((25, 103, 210));
+                style.background_alpha = 255;
+                style.color = (255, 255, 255);
+            }
+            if doc.control_disabled(option) {
+                style.color = (120, 120, 120);
+            }
+            let mut item = LayoutBox::new(BoxContent::Block, style.clone(), Some(option));
+            style.background_color = None;
+            style.display_block = false;
+            item.children.push(LayoutBox::new(
+                BoxContent::Text(option_label(doc, option)),
+                style,
+                Some(option),
+            ));
+            bx.children.push(item);
+        }
+        return Some(bx);
+    }
+
     // <select>: render as a single-line dropdown control showing the selected option's label
     // plus a trailing dropdown arrow. The <option>/<optgroup> children are NOT laid out (the
     // caller stops recursing for <select>), so only the chosen label shows.
@@ -1359,7 +1392,14 @@ pub(crate) fn build_box(
                             .into_iter()
                             .map(|option| measure(&option_label(doc, option)))
                             .fold(0.0, f32::max);
-                        produced.select_width = Some(widest + measure("  ▾"));
+                        produced.select_width = Some(
+                            widest
+                                + if doc.list_box_rows(id).is_some() {
+                                    17.
+                                } else {
+                                    measure("  ▾")
+                                },
+                        );
                     }
                     if produced.input_size.is_some() || produced.textarea_grid.is_some() {
                         apply_ch_lengths(&mut produced, cs, bx_ctx.measurer);
@@ -1523,6 +1563,7 @@ pub(crate) fn build_box(
                 && cs.border == style::Edges::default();
             ps.is_legend = el.tag.eq_ignore_ascii_case("legend");
             let mut bx = LayoutBox::new(content, ps, Some(id));
+            bx.is_fieldset = el.tag == "fieldset";
             bx.empty_anchor = empty_anchor;
             bx.dimensions.margin = edges_of(cs.margin);
             bx.dimensions.padding = edges_of(cs.padding);

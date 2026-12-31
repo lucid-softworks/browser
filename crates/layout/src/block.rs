@@ -858,7 +858,8 @@ fn layout_block_children_with_floats(
                 let display = display_of(child, styles);
                 let block = display == style::Display::Block;
                 let flex_or_grid = matches!(display, style::Display::Flex | style::Display::Grid);
-                let independent = child.style.clips_overflow
+                let independent = child.is_fieldset
+                    || child.style.clips_overflow
                     || style_of(child, styles).is_some_and(|s| {
                         matches!(s.display_detail, Some("flow-root" | "flow-root list-item"))
                             || s.contain_width

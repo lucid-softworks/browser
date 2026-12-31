@@ -41,20 +41,24 @@ impl Keyboard {
         }
     }
 
-    fn send(&self, engine: &mut engine::Engine, value: &str, action: KeyAction, repeat: bool) {
+    pub(super) fn modifiers(&self) -> KeyInput {
         let held =
             |left: &str, right: &str| self.held.iter().any(|(_, key)| key == left || key == right);
         let shift = held("\u{e008}", "\u{e050}");
-        let (key, code, location) = key_description(value, shift);
-        let input = KeyInput {
-            action,
-            location,
-            repeat,
+        KeyInput {
             shift,
             ctrl: held("\u{e009}", "\u{e051}"),
             alt: held("\u{e00a}", "\u{e052}"),
             meta: held("\u{e03d}", "\u{e053}"),
-        };
+            ..Default::default()
+        }
+    }
+    fn send(&self, engine: &mut engine::Engine, value: &str, action: KeyAction, repeat: bool) {
+        let mut input = self.modifiers();
+        let (key, code, location) = key_description(value, input.shift);
+        input.action = action;
+        input.location = location;
+        input.repeat = repeat;
         engine.dispatch_key_input(&key, &code, input);
     }
 }

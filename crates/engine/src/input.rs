@@ -1,7 +1,7 @@
 use crate::*;
 mod image_map;
 
-fn button_ancestor(doc: &dom::Document, mut node: dom::NodeId) -> Option<dom::NodeId> {
+fn mouse_focus_control(doc: &dom::Document, mut node: dom::NodeId) -> Option<dom::NodeId> {
     let mut button = None;
     while node.0 < doc.len() {
         let current = doc.get(node);
@@ -9,7 +9,7 @@ fn button_ancestor(doc: &dom::Document, mut node: dom::NodeId) -> Option<dom::No
             if el.attrs.contains_key("inert") {
                 return None;
             }
-            if el.tag == "button" && button.is_none() {
+            if (el.tag == "button" || doc.list_box_rows(node).is_some()) && button.is_none() {
                 button = Some(node);
             }
         }
@@ -374,7 +374,7 @@ impl Engine {
         let (mut snapshot, lines, allowed) =
             session.dispatch_mouse_with_default(frame, node.0, kind, cx, cy);
         let button = if frame.is_none() && allowed && kind == "mousedown" {
-            button_ancestor(&snapshot, node)
+            mouse_focus_control(&snapshot, node)
                 .filter(|&id| !snapshot.control_disabled(id) && !snapshot.disabled_by_fieldset(id))
         } else {
             None
@@ -397,6 +397,9 @@ impl Engine {
     /// (with bubbling) in the persistent runtime, then replaces the rendered DOM with the updated
     /// snapshot and invalidates the layout cache. Returns `true` if a re-render is warranted.
     pub fn dispatch_click(&mut self, x: f32, y: f32) -> bool {
+        self.dispatch_modified_click(x, y, KeyInput::default())
+    }
+    pub fn dispatch_modified_click(&mut self, x: f32, y: f32, modifiers: KeyInput) -> bool {
         let _host = self.js_context.enter();
         if let LoadState::Failed { retry, .. } = &mut self.state {
             let button = error_page::button(self.vp_w as f32, self.vp_h as f32);
@@ -440,7 +443,8 @@ impl Engine {
             self.ordinary_link(node, true)
                 .filter(|s| s.starts_with("https://") || s.starts_with("http://")),
         );
-        let (mut snapshot, mut console) = session.dispatch_event(node.0, "click", cx, cy);
+        let (mut snapshot, mut console, _) =
+            session.dispatch_modified_mouse(None, node.0, "click", (cx, cy), modifiers);
         js::set_blank_link(None);
         snapshot.prune_invalid();
 
@@ -453,7 +457,7 @@ impl Engine {
             self.focused_node = script_focus;
             self.focus_value = script_focus.and_then(|id| node_value(&snapshot, id));
             script_focus
-        } else if button_ancestor(&snapshot, node).is_some() {
+        } else if mouse_focus_control(&snapshot, node).is_some() {
             // Mousedown already handled focus, including preventDefault.
             script_focus
         } else {
@@ -544,6 +548,9 @@ impl Engine {
             cur = doc.get(id).parent;
         };
 
+        if doc.list_box_rows(select_id).is_some() {
+            return None;
+        }
         // Collect descendant <option>s (depth-first, including inside <optgroup>).
         let options = collect_options(doc, select_id);
         if options.is_empty() {
@@ -946,14 +953,18 @@ impl Engine {
     /// focused in the live document. The platform layer can use this to decide whether to forward
     /// key events to the page (vs. treating them as browser shortcuts).
     pub fn has_text_focus(&self) -> bool {
+        self.focus_matches(is_editable_text_field)
+    }
+    pub fn has_list_box_focus(&self) -> bool {
+        self.focus_matches(|doc, id| doc.list_box_rows(id).is_some())
+    }
+    fn focus_matches(&self, matches: fn(&dom::Document, dom::NodeId) -> bool) -> bool {
         let node = match self.js_context.focus_id().map(dom::NodeId) {
             Some(n) => n,
             None => return false,
         };
         match &self.state {
-            LoadState::Loaded { doc: Some(d), .. } => {
-                node.0 < d.len() && is_editable_text_field(d, node)
-            }
+            LoadState::Loaded { doc: Some(d), .. } => node.0 < d.len() && matches(d, node),
             _ => false,
         }
     }

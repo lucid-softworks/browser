@@ -340,6 +340,8 @@ pub struct LayoutBox {
     /// inline whose anonymous block contains this in-flow block. Its
     /// margins still hit the inline even though the boxes are laid out as siblings.
     pub(crate) split_inline_parent: Option<dom::NodeId>,
+    /// Fieldsets establish an independent formatting context for their contents.
+    pub(crate) is_fieldset: bool,
     /// Block layout found no in-flow content separating the vertical margins.
     pub(crate) children_collapse_through: bool,
     /// Parent and child bottom margins awaiting the used min-height check.
@@ -438,6 +440,7 @@ impl LayoutBox {
             trailing_space: false,
             sticky_travel: 0.,
             split_inline_parent: None,
+            is_fieldset: false,
             children_collapse_through: false,
             pending_bottom_collapse: None,
             select_width: None,

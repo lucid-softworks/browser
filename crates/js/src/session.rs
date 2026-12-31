@@ -102,7 +102,7 @@ impl LayoutSnapshot {
 
 /// Desktop keystrokes include both transitions. Remote input can hold keys
 /// across commands while other sources dispatch intervening actions.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KeyAction {
     #[default]
     Press,
@@ -110,7 +110,7 @@ pub enum KeyAction {
     Up,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct KeyInput {
     pub action: KeyAction,
     pub location: u8,
@@ -138,6 +138,7 @@ pub(crate) enum SessionCmd {
         kind: String,
         x: f64,
         y: f64,
+        modifiers: KeyInput,
         reply: std::sync::mpsc::Sender<(dom::Document, Vec<String>, bool)>,
     },
     /// Deliver a key press to a node (keydown → value mutation + input → keyup), drain the loop,
@@ -602,8 +603,26 @@ impl Session {
         client_x: f64,
         client_y: f64,
     ) -> (dom::Document, Vec<String>, bool) {
+        self.dispatch_modified_mouse(
+            frame,
+            node_id,
+            kind,
+            (client_x, client_y),
+            KeyInput::default(),
+        )
+    }
+
+    pub fn dispatch_modified_mouse(
+        &self,
+        frame: Option<u64>,
+        node_id: usize,
+        kind: &str,
+        (client_x, client_y): (f64, f64),
+        modifiers: KeyInput,
+    ) -> (dom::Document, Vec<String>, bool) {
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         let cmd = SessionCmd::Dispatch {
+            modifiers,
             frame,
             node_id,
             kind: kind.to_string(),
@@ -1289,6 +1308,7 @@ pub(crate) fn session_thread_main(
         crate::host_context::sync_interaction_state();
         match cmd {
             SessionCmd::Dispatch {
+                modifiers,
                 frame,
                 node_id,
                 kind,
@@ -1304,6 +1324,10 @@ pub(crate) fn session_thread_main(
                         let props = object(
                             ctx,
                             &[
+                                ("shiftKey", Value::Bool(modifiers.shift)),
+                                ("ctrlKey", Value::Bool(modifiers.ctrl)),
+                                ("metaKey", Value::Bool(modifiers.meta)),
+                                ("altKey", Value::Bool(modifiers.alt)),
                                 ("clientX", Num(x)),
                                 ("clientY", Num(y)),
                                 ("button", Num(0.)),

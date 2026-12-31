@@ -94,6 +94,24 @@ impl Document {
             .selectedness
             .unwrap_or_else(|| self.option_default_selected(id))
     }
+    /// HTML display size for list boxes. A normal collapsed select has no rows.
+    pub fn list_box_rows(&self, id: NodeId) -> Option<u32> {
+        let NodeData::Element(el) = &self.get(id).data else {
+            return None;
+        };
+        if el.tag != "select" {
+            return None;
+        }
+        let multiple = el.attrs.contains_key("multiple");
+        let rows = el
+            .attrs
+            .get("size")
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(if multiple { 4 } else { 1 });
+        (multiple || rows > 1).then_some(rows)
+    }
+
     pub fn selected_options(&self, select: NodeId) -> Vec<NodeId> {
         let ids = self.select_options(select);
         if self.control_attr(select, "multiple") {
@@ -102,7 +120,7 @@ impl Document {
         if let Some(id) = ids.iter().rev().copied().find(|&id| self.marked(id)) {
             return vec![id];
         }
-        let list = matches!(&self.get(select).data,NodeData::Element(e) if e.attrs.get("size").and_then(|v|v.parse::<u32>().ok()).is_some_and(|n|n>1));
+        let list = self.list_box_rows(select).is_some();
         if list
             || ids
                 .iter()

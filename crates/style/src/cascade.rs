@@ -2266,6 +2266,15 @@ pub(crate) fn compute_element_style<'a>(
     if !display_was_set && style.display == Display::Inline && is_block_tag(&el.tag) {
         style.display = Display::Block;
     }
+    if el.tag == "select" {
+        if let Some(rows) = doc.list_box_rows(node_id) {
+            let row_height = style.font_size.ceil() + 2.;
+            style.line_height = Some(row_height);
+            if style.height.is_none() && style.height_pct.is_none() {
+                style.height = Some(row_height * rows as f32);
+            }
+        }
+    }
     // Inline outer display types become block-level for flex and grid
     // items. Preserve the inner formatting context (CSS Display §2.7).
     if style.display == Display::Contents {

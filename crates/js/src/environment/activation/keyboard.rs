@@ -322,6 +322,12 @@ fn handle(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
                 Value::str("leave-page")
             });
         }
+        if !alt
+            && matches!(&*key, "ArrowUp" | "ArrowDown" | "Home" | "End" | " ")
+            && tag(ctx, &el) == "select"
+        {
+            list_box::choose(ctx, n, None, &key, shift, ctrl || meta)?;
+        }
         if &*key == "Enter" {
             click(ctx, &el, true)?;
         }

@@ -372,7 +372,7 @@ fn dispatch_with_trust(ctx: &mut Ctx, target: &Value, event: &Value, trusted: bo
     ctx.member_set(&bag, "currentTarget", Null)?;
     ctx.member_set(&bag, "path", Undefined)?;
     if let Some(activation) = result? {
-        activation.finish(ctx, s.canceled.get())?;
+        activation.finish(ctx, s.canceled.get(), event)?;
     }
     Ok(Bool(!s.canceled.get()))
 }
