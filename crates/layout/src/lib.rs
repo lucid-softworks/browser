@@ -172,6 +172,8 @@ fn layout_flow(
     };
     // The initial containing block (for absolutes with no positioned ancestor) is the viewport.
     let ctx = Ctx {
+        grid_probes: &Default::default(),
+        table_probes: &Default::default(),
         flex_probes: &Default::default(),
         measuring_flex: false,
         parent_flow: (style::WritingMode::HorizontalTb, style::Direction::Ltr),
@@ -2779,18 +2781,46 @@ mod tests {
         assert_eq!(rect_of(&tree, last).x, 90.);
     }
 
+    struct CountingMeasurer(std::cell::Cell<usize>);
+    impl TextMeasurer for CountingMeasurer {
+        fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
+            self.0.set(self.0.get() + 1);
+            Stub.text_width(text, px, weight, family)
+        }
+        fn line_height(&self, px: f32, family: Option<&str>) -> f32 {
+            Stub.line_height(px, family)
+        }
+    }
+    #[test]
+    fn nested_grid_measurements_bound_table_work_and_keep_final_positions() {
+        let mut doc = dom::Document::new();
+        let mut styles = HashMap::new();
+        let mut parent = doc.root();
+        for _ in 0..9 {
+            parent = doc.append_element(parent, "div");
+            let mut grid = disp(style::Display::Grid);
+            grid.grid_template_columns = vec![style::TrackSize::Px(200.)];
+            grid.padding.left = 1.;
+            styles.insert(parent, grid);
+        }
+        let table = doc.append_element(parent, "table");
+        styles.insert(table, disp(style::Display::Table));
+        let first = build_row(&mut doc, &mut styles, table, "td", &["first", "second"]);
+        let next = build_row(&mut doc, &mut styles, table, "td", &["next", "last"]);
+        let measure = CountingMeasurer(std::cell::Cell::new(0));
+        let tree = layout_document(&doc, &styles, 600., 400., &measure, &HashMap::new(), None);
+        let top = rect_of(&tree, first[0]);
+        let bottom = rect_of(&tree, next[0]);
+        assert!(top.x >= 9. && top.height > 0.);
+        assert_eq!(top.x, bottom.x);
+        assert!(bottom.y >= top.y + top.height);
+        assert_eq!(rect_of(&tree, first[1]).x, rect_of(&tree, next[1]).x);
+        let calls = measure.0.get();
+        assert!((1..300).contains(&calls), "measured text {calls} times");
+    }
+
     #[test]
     fn nested_flex_probes_bound_measurements_and_preserve_final_placement() {
-        struct Count(std::cell::Cell<usize>);
-        impl TextMeasurer for Count {
-            fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
-                self.0.set(self.0.get() + 1);
-                Stub.text_width(text, px, weight, family)
-            }
-            fn line_height(&self, px: f32, family: Option<&str>) -> f32 {
-                Stub.line_height(px, family)
-            }
-        }
         for wrapped in [false, true] {
             let mut doc = dom::Document::new();
             let mut parent = doc.root();
@@ -2816,7 +2846,7 @@ mod tests {
                 "width:100px;font-size:10px;line-height:15px",
             );
             doc.append_child(leaf, dom::NodeData::Text("hello".into()));
-            let measurer = Count(std::cell::Cell::new(0));
+            let measurer = CountingMeasurer(std::cell::Cell::new(0));
             let styles = style::cascade(&doc, &[]);
             let tree = layout_document(&doc, &styles, 600., 400., &measurer, &HashMap::new(), None);
             let r = rect_of(&tree, leaf);
@@ -5891,6 +5921,22 @@ mod tests {
             .iter()
             .map(|child| child.dimensions.border_box())
             .collect()
+    }
+
+    #[test]
+    fn grid_measures_only_the_requested_baseline_for_wrapped_text() {
+        let items = [
+            ("font-size:10px;line-height:10px", "one two"),
+            ("font-size:10px;line-height:10px", "one"),
+        ];
+        for (align, offset) in [("baseline", 0.), ("last baseline", 10.)] {
+            let rects = grid_item_rects(
+                &format!("display:grid;grid-template-columns:32px 32px;align-items:{align}"),
+                &items,
+            );
+            assert_eq!(rects[0].height, 20.);
+            assert_eq!(rects[1].y - rects[0].y, offset, "{align}");
+        }
     }
 
     #[test]

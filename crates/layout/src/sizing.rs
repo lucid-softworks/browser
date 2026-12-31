@@ -7,6 +7,8 @@ use std::collections::HashMap;
 /// - `viewport`: the viewport rect (the containing block for `position: fixed`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Ctx<'a> {
+    pub(crate) grid_probes: &'a std::cell::RefCell<HashMap<dom::NodeId, GridProbe>>,
+    pub(crate) table_probes: &'a std::cell::RefCell<HashMap<dom::NodeId, TableProbe>>,
     pub(crate) flex_probes: &'a std::cell::RefCell<HashMap<dom::NodeId, FlexProbe>>,
     /// A temporary flex measurement needs item extents but discards descendant positions.
     pub(crate) measuring_flex: bool,

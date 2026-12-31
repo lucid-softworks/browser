@@ -481,6 +481,16 @@ fn position_cells(row_cells: Vec<TableRow>) -> (Vec<TableCell>, usize) {
     (cells, col_count)
 }
 
+// Intrinsic column contributions depend on the source cells and styles,
+// not the track width assigned during final placement. Keep only the two
+// vectors for this layout, before distributing space or applying <col>.
+#[derive(Debug)]
+pub(crate) struct TableProbe {
+    min: Vec<f32>,
+    preferred: Vec<f32>,
+    cells: usize,
+}
+
 fn column_widths(
     cells: &[TableCell],
     col_count: usize,
@@ -707,7 +717,29 @@ pub(crate) fn layout_table(
             };
     }
 
-    let (mut col_min, mut col_pref) = column_widths(&cells, col_count, styles, measurer);
+    let key = boxx
+        .node
+        .filter(|_| table_cs.display == style::Display::Table && boxx.generated_pseudo.is_none());
+    let cached = key.and_then(|id| {
+        let probes = ctx.table_probes.borrow();
+        let probe = probes.get(&id)?;
+        (probe.min.len() == col_count && probe.cells == cells.len())
+            .then(|| (probe.min.clone(), probe.preferred.clone()))
+    });
+    let (mut col_min, mut col_pref) = cached.unwrap_or_else(|| {
+        let (min, preferred) = column_widths(&cells, col_count, styles, measurer);
+        if let Some(id) = key {
+            ctx.table_probes.borrow_mut().insert(
+                id,
+                TableProbe {
+                    min: min.clone(),
+                    preferred: preferred.clone(),
+                    cells: cells.len(),
+                },
+            );
+        }
+        (min, preferred)
+    });
     // Apply explicit `<col>`/`<colgroup>` widths as another minimum contribution. A cell's own
     // specified width can be larger and must not be overwritten by a narrower column declaration.
     for c in 0..col_count {

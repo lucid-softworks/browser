@@ -5,6 +5,27 @@ use std::collections::HashMap;
 // Grid layout (basic explicit-track, row-major placement)
 // ---------------------------------------------------------------------------------------------
 
+// Ancestor grids can measure the same item repeatedly. Only share the
+// natural height, never the flattened fragments or final coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GridConstraints {
+    dimensions: Dimensions,
+    cell_width: f32,
+    lane_width: Option<f32>,
+    positioned: Rect,
+    query_height: f32,
+    quirks_table_basis: Option<f32>,
+    scrollport: Option<Rect>,
+    measuring_flex: bool,
+    defer_stretch: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GridProbe {
+    constraints: GridConstraints,
+    height: f32,
+}
+
 fn inline_alignment<'a>(
     item: &'a style::ComputedStyle,
     parent: &'a style::ComputedStyle,
@@ -457,6 +478,26 @@ pub(crate) fn layout_grid(
         w
     };
 
+    let resolved_align: Vec<style::AlignSelf> = boxx
+        .children
+        .iter()
+        .map(|c| {
+            let item = style_of(c, styles);
+            // Normal alignment preserves a preferred ratio in a taller row.
+            // Explicit stretch still fills the row.
+            if item.is_some_and(|s| {
+                (s.aspect_ratio.is_some() || c.style.auto_image_ratio.is_some())
+                    && (s.align_self_css == "normal"
+                        || s.align_self_css == "auto" && cs.align_items_css == "normal")
+            }) {
+                return style::AlignSelf::FlexStart;
+            }
+            match item.map(|s| s.align_self).unwrap_or(style::AlignSelf::Auto) {
+                style::AlignSelf::Auto => crate::flex::align_items_to_self(cs.align_items),
+                other => other,
+            }
+        })
+        .collect();
     // Measure each placed item's real content height by laying its contents out at its actual cell
     // width. The single-line `intrinsic_cross_height` estimate used for auto rows badly
     // underestimates wrapped paragraphs and nested flex/block subtrees, which would let the row
@@ -479,6 +520,34 @@ pub(crate) fn layout_grid(
         }) {
             let end = (p.col + p.col_span).min(num_cols);
             item.subgrid_columns = Some(Box::new((col_widths[p.col..end].to_vec(), cs.column_gap)));
+        }
+        let align = resolved_align[p.idx];
+        let key = item.node.filter(|_| {
+            matches!(item.content, BoxContent::Block)
+                && item.generated_pseudo.is_none()
+                && item.subgrid_columns.is_none()
+                && !matches!(
+                    align,
+                    style::AlignSelf::Baseline | style::AlignSelf::LastBaseline
+                )
+        });
+        let constraints = GridConstraints {
+            dimensions: item.dimensions,
+            cell_width: w,
+            lane_width: p.lane.map(|(_, width)| width),
+            positioned: ctx.positioned,
+            query_height: ctx.query_height,
+            quirks_table_basis: ctx.quirks_table_basis,
+            scrollport: ctx.scrollport,
+            measuring_flex: ctx.measuring_flex,
+            defer_stretch: ctx.defer_stretch,
+        };
+        if let Some(probe) = key
+            .and_then(|id| ctx.grid_probes.borrow().get(&id).copied())
+            .filter(|probe| probe.constraints == constraints)
+        {
+            measured_h[p.idx] = probe.height;
+            continue;
         }
         // Keep the structural children intact for final placement, notably nested table rows.
         let mut probe = boxx.children[p.idx].clone();
@@ -543,11 +612,29 @@ pub(crate) fn layout_grid(
             natural.max(preferred.unwrap_or_default())
         };
         measured_h[p.idx] = laid;
+        if let Some(id) = key {
+            ctx.grid_probes.borrow_mut().insert(
+                id,
+                GridProbe {
+                    constraints,
+                    height: laid,
+                },
+            );
+        }
+        // Only a baseline group needs to walk and sort the item's line fragments.
         let mb_top = child.dimensions.margin_box().y;
-        first_bl[p.idx] = crate::flex::nth_line_baseline(child, 1, styles).map(|x| x - mb_top);
-        last_bl[p.idx] =
-            crate::flex::nth_line_baseline(child, u32::MAX, styles).map(|x| x - mb_top);
-        mbox_h[p.idx] = ccs.height.unwrap_or(laid) + edges_v;
+        match align {
+            style::AlignSelf::Baseline => {
+                first_bl[p.idx] =
+                    crate::flex::nth_line_baseline(child, 1, styles).map(|x| x - mb_top);
+            }
+            style::AlignSelf::LastBaseline => {
+                last_bl[p.idx] =
+                    crate::flex::nth_line_baseline(child, u32::MAX, styles).map(|x| x - mb_top);
+                mbox_h[p.idx] = ccs.height.unwrap_or(laid) + edges_v;
+            }
+            _ => {}
+        }
     }
 
     // Row heights: resolve. For auto rows, use an equal share of explicit container height if
@@ -604,26 +691,6 @@ pub(crate) fn layout_grid(
     // Cross-axis (`align-items`/`align-self`) baseline references per row: the deepest first-line
     // ascent for `baseline` groups, and the deepest descent (margin box below the last baseline) for
     // `last baseline` groups. Items in a group then share a baseline line within their cells.
-    let resolved_align: Vec<style::AlignSelf> = boxx
-        .children
-        .iter()
-        .map(|c| {
-            let item = style_of(c, styles);
-            // Normal alignment preserves a preferred ratio in a taller row.
-            // Explicit stretch still fills the row.
-            if item.is_some_and(|s| {
-                (s.aspect_ratio.is_some() || c.style.auto_image_ratio.is_some())
-                    && (s.align_self_css == "normal"
-                        || s.align_self_css == "auto" && cs.align_items_css == "normal")
-            }) {
-                return style::AlignSelf::FlexStart;
-            }
-            match item.map(|s| s.align_self).unwrap_or(style::AlignSelf::Auto) {
-                style::AlignSelf::Auto => crate::flex::align_items_to_self(cs.align_items),
-                other => other,
-            }
-        })
-        .collect();
     let mut row_ascent = vec![f32::MIN; used_rows + 1];
     let mut row_descent = vec![f32::MIN; used_rows + 1];
     for p in &placed {
