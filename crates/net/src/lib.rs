@@ -639,14 +639,8 @@ fn current_auth_context() -> Option<(u64, AuthHandler)> {
         .or_else(|| global_auth_handler().read().ok().and_then(|g| g.clone()))
 }
 
-type AuthOriginKey = (u64, String, String, u16);
 type AuthRealmKey = (u64, String, String, u16, String);
-
-#[derive(Default)]
-struct AuthCache {
-    by_realm: std::collections::HashMap<AuthRealmKey, String>,
-    last_realm: std::collections::HashMap<AuthOriginKey, String>,
-}
+type AuthCache = std::collections::HashMap<AuthRealmKey, String>;
 
 fn auth_cache() -> &'static std::sync::Mutex<AuthCache> {
     static CACHE: OnceLock<std::sync::Mutex<AuthCache>> = OnceLock::new();
@@ -655,53 +649,84 @@ fn auth_cache() -> &'static std::sync::Mutex<AuthCache> {
 
 fn evict_auth_context(ctx_id: u64) {
     if let Ok(mut cache) = auth_cache().lock() {
-        cache.by_realm.retain(|k, _| k.0 != ctx_id);
-        cache.last_realm.retain(|k, _| k.0 != ctx_id);
-    }
-}
-
-fn lookup_cached_auth(ctx_id: u64, url: &str) -> Option<(AuthRealmKey, String)> {
-    let (scheme, host, port) = url_origin_key(url)?;
-    let origin_key = (ctx_id, scheme.clone(), host.clone(), port);
-    let cache = auth_cache().lock().ok()?;
-    let realm = cache.last_realm.get(&origin_key)?.clone();
-    let realm_key = (ctx_id, scheme, host, port, realm);
-    let header = cache.by_realm.get(&realm_key)?.clone();
-    Some((realm_key, header))
-}
-
-fn lookup_cached_auth_for_realm(key: &AuthRealmKey) -> Option<String> {
-    let cache = auth_cache().lock().ok()?;
-    cache.by_realm.get(key).cloned()
-}
-
-fn store_cached_auth(key: AuthRealmKey, header: String) {
-    if let Ok(mut cache) = auth_cache().lock() {
-        let origin_key = (key.0, key.1.clone(), key.2.clone(), key.3);
-        cache.last_realm.insert(origin_key, key.4.clone());
-        cache.by_realm.insert(key, header);
-    }
-}
-
-fn evict_cached_auth(key: &AuthRealmKey) {
-    if let Ok(mut cache) = auth_cache().lock() {
-        cache.by_realm.remove(key);
-        let origin_key = (key.0, key.1.clone(), key.2.clone(), key.3);
-        if cache
-            .last_realm
-            .get(&origin_key)
-            .is_some_and(|r| r == &key.4)
-        {
-            cache.last_realm.remove(&origin_key);
-        }
+        cache.retain(|k, _| k.0 != ctx_id);
     }
 }
 
 /// Clears cached HTTP Basic authentication headers for the process.
 pub fn clear_auth_cache() {
     if let Ok(mut cache) = auth_cache().lock() {
-        cache.by_realm.clear();
-        cache.last_realm.clear();
+        cache.clear();
+    }
+}
+
+// Each hop starts without credentials. Only the server's challenge can
+// identify the protection space, even for two paths on the same origin.
+#[derive(Default)]
+struct BasicAuth {
+    attempts: u8,
+    sent: Option<(AuthRealmKey, String)>,
+}
+
+impl BasicAuth {
+    fn header(&self) -> Option<&str> {
+        let (key, value) = self.sent.as_ref()?;
+        (current_auth_context()?.0 == key.0).then_some(value)
+    }
+
+    fn retry(&mut self, context: u64, url: &str, response: &ureq::Response) -> bool {
+        let rejected = self.sent.take();
+        if let Some((key, value)) = &rejected {
+            if let Ok(mut cache) = auth_cache().lock() {
+                if cache.get(key) == Some(value) {
+                    cache.remove(key);
+                }
+            }
+        }
+        if self.attempts >= 3 {
+            return false;
+        }
+        let (Some((id, handler)), Some(realm), Some((scheme, host, port))) = (
+            current_auth_context().filter(|(id, _)| *id == context),
+            parse_basic_auth_challenge(&response.all("WWW-Authenticate")),
+            url_origin_key(url),
+        ) else {
+            return false;
+        };
+        self.attempts += 1;
+        let key = (id, scheme, host.clone(), port, realm.clone());
+        if let Some(value) = auth_cache()
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&key).cloned())
+        {
+            self.sent = Some((key, value));
+            return true;
+        }
+        let failed = rejected.is_some_and(|(previous, _)| previous == key);
+        let Some(creds) = handler(AuthChallenge {
+            url: url.to_owned(),
+            host,
+            port,
+            realm,
+            scheme: "Basic".into(),
+            failed,
+        }) else {
+            return false;
+        };
+        self.sent = Some((key, encode_basic_auth(&creds)));
+        true
+    }
+
+    fn accepted(&mut self) {
+        let Some((key, value)) = self.sent.take() else {
+            return;
+        };
+        if current_auth_context().is_some_and(|(id, _)| id == key.0) {
+            if let Ok(mut cache) = auth_cache().lock() {
+                cache.insert(key, value);
+            }
+        }
     }
 }
 
@@ -1132,16 +1157,8 @@ pub fn download_url(url: &str, suggested_name: Option<&str>) -> Result<(), Strin
 
     let mut destination = url.to_string();
     let mut redirects = 0usize;
-    let mut auth_attempts = 0u8;
-    let mut auth_ctx = current_auth_context();
-    let mut cached_auth = auth_ctx
-        .as_ref()
-        .and_then(|(ctx_id, _)| lookup_cached_auth(*ctx_id, &destination));
-    let mut auth_header = cached_auth.as_ref().map(|(_, h)| h.clone());
-    let mut auth_from_cache = cached_auth.take().map(|(k, _)| k);
-    let mut pending_auth: Option<(AuthRealmKey, String)> = None;
-    let mut tried_auth_realm: Option<String> = None;
-
+    let auth_context = current_auth_context().map(|(id, _)| id);
+    let mut auth = BasicAuth::default();
     let resp = loop {
         let hop_url = destination.as_str();
         // Always disable automatic redirects here so each hop re-evaluates proxy rules,
@@ -1162,14 +1179,12 @@ pub fn download_url(url: &str, suggested_name: Option<&str>) -> Result<(), Strin
         if !cookie_header.is_empty() {
             req = req.set("Cookie", &cookie_header);
         }
-        if let Some(ref hdr) = auth_header {
+        if let Some(hdr) = auth.header() {
             req = req.set("Authorization", hdr);
         }
         match req.call() {
             Ok(resp) if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) => {
-                if let Some((key, encoded)) = pending_auth.take() {
-                    store_cached_auth(key, encoded);
-                }
+                auth.accepted();
                 let Some(location) = resp.header("Location") else {
                     break resp;
                 };
@@ -1187,61 +1202,16 @@ pub fn download_url(url: &str, suggested_name: Option<&str>) -> Result<(), Strin
                     set_cookie_from_http(hop_url, sc);
                 }
                 destination = hsts_upgrade(&next.href()).into_owned();
-                auth_ctx = current_auth_context();
-                let next_cached = auth_ctx
-                    .as_ref()
-                    .and_then(|(ctx_id, _)| lookup_cached_auth(*ctx_id, &destination));
-                auth_header = next_cached.as_ref().map(|(_, h)| h.clone());
-                auth_from_cache = next_cached.map(|(k, _)| k);
-                pending_auth = None;
-                tried_auth_realm = None;
-                auth_attempts = 0;
+                auth = BasicAuth::default();
                 redirects += 1;
             }
             Ok(resp) => {
-                if let Some((key, encoded)) = pending_auth.take() {
-                    store_cached_auth(key, encoded);
-                }
+                auth.accepted();
                 break resp;
             }
-            Err(ureq::Error::Status(401, resp)) if auth_attempts < 3 => {
-                if let (Some((ctx_id, auth_fn)), Some(realm), Some((scheme, host, port))) = (
-                    current_auth_context(),
-                    parse_basic_auth_challenge(&resp.all("WWW-Authenticate")),
-                    url_origin_key(hop_url),
-                ) {
-                    let challenge_key = (ctx_id, scheme, host.clone(), port, realm.clone());
-                    let cached_rejected = auth_from_cache.as_ref() == Some(&challenge_key);
-                    if cached_rejected {
-                        evict_cached_auth(&challenge_key);
-                    }
-                    if tried_auth_realm.as_deref() != Some(realm.as_str()) {
-                        if let Some(cached_hdr) = lookup_cached_auth_for_realm(&challenge_key) {
-                            auth_header = Some(cached_hdr);
-                            auth_from_cache = Some(challenge_key);
-                            pending_auth = None;
-                            tried_auth_realm = Some(realm);
-                            continue;
-                        }
-                    }
-                    let failed = auth_attempts > 0 || cached_rejected;
-                    let challenge = AuthChallenge {
-                        url: hop_url.to_string(),
-                        host,
-                        port,
-                        realm: realm.clone(),
-                        scheme: "Basic".to_string(),
-                        failed,
-                    };
-                    if let Some(creds) = auth_fn(challenge) {
-                        let encoded = encode_basic_auth(&creds);
-                        auth_header = Some(encoded.clone());
-                        auth_from_cache = None;
-                        pending_auth = Some((challenge_key, encoded));
-                        tried_auth_realm = Some(realm);
-                        auth_attempts += 1;
-                        continue;
-                    }
+            Err(ureq::Error::Status(401, resp)) => {
+                if auth_context.is_some_and(|id| auth.retry(id, hop_url, &resp)) {
+                    continue;
                 }
                 return Err(format!("HTTP error status 401 for {hop_url}"));
             }
@@ -2759,12 +2729,7 @@ fn request_streaming_inner(
     }
     let mut redirects = usize::from(destination != url);
     let mut attempt = 0;
-    let mut auth_attempts = 0u8;
-    let mut initial_cached_auth = auth_context.and_then(|id| lookup_cached_auth(id, &destination));
-    let mut auth_header = initial_cached_auth.as_ref().map(|(_, h)| h.clone());
-    let mut auth_from_cache = initial_cached_auth.take().map(|(k, _)| k);
-    let mut pending_auth: Option<(AuthRealmKey, String)> = None;
-    let mut tried_auth_realm: Option<String> = None;
+    let mut auth = BasicAuth::default();
     let resp = loop {
         let url = destination.as_str();
         let timeout = remaining().min(REQUEST_TIMEOUT);
@@ -2841,12 +2806,15 @@ fn request_streaming_inner(
             req = req.set("Cookie", &cookie_header);
         }
         if opts.credentials && !has("Authorization") {
-            if let Some(ref hdr) = auth_header {
+            if let Some(hdr) = auth.header() {
                 req = req.set("Authorization", hdr);
             }
         }
         for (name, value) in headers.iter() {
-            req = req.set(name, value);
+            // Proxy credentials belong to the transport, never the origin.
+            if !name.eq_ignore_ascii_case("Proxy-Authorization") {
+                req = req.set(name, value);
+            }
         }
         let result = if has_body {
             req.send_bytes(body.unwrap_or(&[]))
@@ -2880,9 +2848,7 @@ fn request_streaming_inner(
             Ok(resp)
                 if manual_redirects && matches!(resp.status(), 301 | 302 | 303 | 307 | 308) =>
             {
-                if let Some((key, encoded)) = pending_auth.take() {
-                    store_cached_auth(key, encoded);
-                }
+                auth.accepted();
                 let Some(location) = resp.header("Location") else {
                     break resp;
                 };
@@ -2982,15 +2948,10 @@ fn request_streaming_inner(
                 } else {
                     String::new()
                 };
-                let next_cached = auth_context.and_then(|id| lookup_cached_auth(id, &destination));
-                auth_header = next_cached.as_ref().map(|(_, h)| h.clone());
-                auth_from_cache = next_cached.map(|(k, _)| k);
-                pending_auth = None;
-                tried_auth_realm = None;
-                auth_attempts = 0;
+                auth = BasicAuth::default();
                 // Always request a temporary redirect again. Its exact target
                 // can independently have a fresh anonymous representation.
-                if redirects == 0 && cookie_header.is_empty() && auth_header.is_none() {
+                if redirects == 0 && cookie_header.is_empty() && auth_context.is_none() {
                     if !navigation
                         && anonymous
                         && memory_key.is_some()
@@ -3014,57 +2975,16 @@ fn request_streaming_inner(
                 attempt = 0;
             }
             Ok(resp) => {
-                if let Some((key, encoded)) = pending_auth.take() {
-                    store_cached_auth(key, encoded);
-                }
+                auth.accepted();
                 break resp;
             }
-            // Handle HTTP `401 Unauthorized` Basic authentication when credentials are enabled,
-            // an embedder auth handler is active, and the server explicitly presents a `Basic`
-            // `WWW-Authenticate` challenge.
             Err(ureq::Error::Status(401, resp))
                 if auth_context.is_some()
-                    && auth_attempts < 3
                     && (navigation || !opts.allow_error_status)
                     && !has("Authorization") =>
             {
-                if let (Some((ctx_id, auth_fn)), Some(realm), Some((scheme, host, port))) = (
-                    current_auth_context().filter(|(id, _)| Some(*id) == auth_context),
-                    parse_basic_auth_challenge(&resp.all("WWW-Authenticate")),
-                    url_origin_key(url),
-                ) {
-                    let challenge_key = (ctx_id, scheme, host.clone(), port, realm.clone());
-                    let cached_rejected = auth_from_cache.as_ref() == Some(&challenge_key);
-                    if cached_rejected {
-                        evict_cached_auth(&challenge_key);
-                    }
-                    if tried_auth_realm.as_deref() != Some(realm.as_str()) {
-                        if let Some(cached_hdr) = lookup_cached_auth_for_realm(&challenge_key) {
-                            auth_header = Some(cached_hdr);
-                            auth_from_cache = Some(challenge_key);
-                            pending_auth = None;
-                            tried_auth_realm = Some(realm);
-                            continue;
-                        }
-                    }
-                    let failed = auth_attempts > 0 || cached_rejected;
-                    let challenge = AuthChallenge {
-                        url: url.to_string(),
-                        host,
-                        port,
-                        realm: realm.clone(),
-                        scheme: "Basic".to_string(),
-                        failed,
-                    };
-                    if let Some(creds) = auth_fn(challenge) {
-                        let encoded = encode_basic_auth(&creds);
-                        auth_header = Some(encoded.clone());
-                        auth_from_cache = None;
-                        pending_auth = Some((challenge_key, encoded));
-                        tried_auth_realm = Some(realm);
-                        auth_attempts += 1;
-                        continue;
-                    }
+                if auth_context.is_some_and(|id| auth.retry(id, url, &resp)) {
+                    continue;
                 }
                 let error_document = matches!(kind, RequestKind::Navigation(_))
                     && resp.header("Content-Type").is_some_and(|ct| {
@@ -4931,7 +4851,6 @@ mod tests {
         use std::net::TcpListener;
         use std::sync::{Arc, Mutex};
 
-        clear_auth_cache();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -4983,8 +4902,89 @@ mod tests {
         assert_eq!(challenges[0].realm, "Vault");
         assert_eq!(challenges[0].scheme, "Basic");
         assert!(!challenges[0].failed);
-        clear_auth_cache();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn direct_407_never_prompts_or_forwards_proxy_credentials() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::Arc;
+
+        struct NoDownload;
+        impl DownloadHandler for NoDownload {
+            fn start(&self, _: DownloadInfo) -> Option<Box<dyn DownloadSink>> {
+                panic!("407 must not start a download")
+            }
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                for header in BufReader::new(&stream)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|s| !s.is_empty())
+                {
+                    assert!(!header.to_ascii_lowercase().contains("authorization:"));
+                }
+                stream.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        let _auth = with_thread_auth_handler(Some(Arc::new(|_| panic!("unexpected auth prompt"))));
+        let _download = with_thread_download_handler(Some(Arc::new(NoDownload)));
+        let headers = [("Proxy-Authorization".into(), "Basic dummy".into())];
+        assert!(request("GET", &url, None, &headers).is_err());
+        assert!(download_url(&url, None).is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn basic_auth_waits_for_the_matching_realm_on_each_request() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::Arc;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for status in [
+                "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"One\"",
+                "200 OK",
+                "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"Two\"",
+                "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"One\"",
+                "200 OK",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let headers: Vec<_> = BufReader::new(&stream)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty())
+                    .collect();
+                seen.push(headers.iter().any(|h| h.starts_with("Authorization:")));
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+            seen
+        });
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&prompts);
+        let _guard = with_thread_auth_handler(Some(Arc::new(move |challenge| {
+            log.lock().unwrap().push(challenge.realm.clone());
+            (challenge.realm == "One").then(|| AuthCredentials {
+                username: "alice".into(),
+                password: "example".into(),
+            })
+        })));
+        let first = format!("{origin}/one");
+        request("GET", &first, None, &[]).unwrap();
+        assert!(request("GET", &format!("{origin}/two"), None, &[]).is_err());
+        request("GET", &first, None, &[]).unwrap();
+        assert_eq!(server.join().unwrap(), [false, true, false, false, true]);
+        assert_eq!(*prompts.lock().unwrap(), ["One", "Two"]);
     }
 
     #[test]
