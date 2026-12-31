@@ -764,11 +764,13 @@ impl<'a> Parser<'a> {
             .to_string()
     }
 
-    /// In a fragment, foster non-table content just before the nearest table.
+    /// Foster fragment content and misplaced document line breaks before the nearest table.
     /// Leave the open-element stack intact so children follow their foster parent.
     fn fragment_insert(&mut self, data: NodeData, foster: bool) -> NodeId {
         let parent = self.current_parent();
-        if self.context.is_some()
+        let line_break =
+            matches!(&data, NodeData::Element(e) if e.tag=="br" && e.namespace.is_none());
+        if (self.context.is_some() || line_break)
             && foster
             && matches!(
                 self.tag_of(parent),
@@ -2242,6 +2244,21 @@ mod tests {
             assert_eq!(tag_of(&doc, rows[1]), "tr");
             assert_eq!(children(&doc, rows[1]).len(), 2);
         }
+    }
+
+    #[test]
+    fn misplaced_row_breaks_precede_the_nearest_table() {
+        let doc = parse(
+            "<table><tr><td><table><tr><br><br><br><td><br></td></tr></table></td></tr></table>",
+        );
+        let child = |id| children(&doc, id)[0];
+        let cell = child(child(child(body_of(&doc))));
+        let nodes = children(&doc, cell);
+        assert_eq!(
+            nodes.iter().map(|&id| tag_of(&doc, id)).collect::<Vec<_>>(),
+            ["br", "br", "br", "table"]
+        );
+        assert_eq!(tag_of(&doc, child(child(child(nodes[3])))), "br");
     }
 
     #[test]

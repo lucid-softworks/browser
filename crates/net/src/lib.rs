@@ -1669,6 +1669,16 @@ fn request_streaming_inner(
     let mut credentialed_redirect = None;
     let mut moved_homepage = None;
     let mut temporary_target = None;
+    // Cache only the permanent HTTP hop, never the response it points at.
+    // The destination can rotate cookies on every visit. Reselect them
+    // for its current (possibly HSTS-upgraded) URL on every request.
+    let http_alias = cache_path
+        .as_deref()
+        .filter(|_| navigation && url.starts_with("http://") && !url.contains(['?', '@', '#']));
+    if let Some(next) = http_alias.and_then(|key| revisit::http_destination(key, url)) {
+        destination = next;
+        cookie_header = cookies_for_request(&destination);
+    }
     if navigation && anonymous && conditional.is_none() {
         if let Some((next, expires)) = memory_key.and_then(|key| revisit::redirect(key, url)) {
             // Only canonical aliases may share response bodies or validators.
@@ -1818,6 +1828,16 @@ fn request_streaming_inner(
                         && matches!(resp.status(), 302 | 303 | 307)
                     {
                         temporary_target = self::cache_path(&target);
+                    }
+                    if let Some(key) = http_alias {
+                        if canonical
+                            && target.starts_with("http://")
+                            && matches!(resp.status(), 301 | 308)
+                        {
+                            if let Some(expiry) = revisit::expiry(&resp) {
+                                revisit::remember_redirect(key, url, &target, expiry);
+                            }
+                        }
                     }
                     if canonical || revisit::homepage_move(url, &target) {
                         if let (Some(key), Some(expires)) =
