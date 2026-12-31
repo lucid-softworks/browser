@@ -42,14 +42,14 @@ pub(crate) struct PendingFileChooser {
 
 pub type FileChooserHandler = Arc<dyn Fn(FileChooserRequest) + Send + Sync>;
 
-/// Classified field inside a detected login/credential form.
-#[derive(Clone, Debug)]
-pub struct CredFieldInfo {
-    pub node_id: usize,
-    pub field_id: String,
-    pub kind: &'static str,
-    pub name: String,
-    pub autocomplete: String,
+pub use js::CredFieldInfo;
+
+// Tabs can share an embedder callback. Two engines at the same navigation
+// count must never accept each other's requests or credential snapshots.
+pub(crate) fn next_embed_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Trusted Rust-native credential form snapshot for the currently focused field (outside page JS).
@@ -94,49 +94,13 @@ fn guess_mime_from_path(path: &std::path::Path) -> String {
     .to_string()
 }
 
-fn classify_cred_input(el: &dom::ElementData) -> Option<&'static str> {
-    if !el.tag.eq_ignore_ascii_case("input") || el.attrs.contains_key("disabled") {
-        return None;
-    }
-    let ty = el
-        .attrs
-        .get("type")
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_else(|| "text".to_string());
-    let ac = el
-        .attrs
-        .get("autocomplete")
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    let name = el
-        .attrs
-        .get("name")
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if ty == "password" {
-        if ac.contains("new-password") {
-            return Some("new-password");
-        }
-        return Some("password");
-    }
-    if ac.contains("one-time-code") || name.contains("otp") || name.contains("totp") {
-        return Some("totp");
-    }
-    if ty == "email" || ac.contains("email") || name.contains("email") {
-        return Some("email");
-    }
-    if matches!(ty.as_str(), "text" | "tel" | "username") {
-        return Some("username");
-    }
-    None
-}
-
 impl Engine {
     pub fn set_cred_save_handler(&self, handler: Option<js::CredSaveHandler>) {
         self.js_context.set_cred_save_handler(handler);
     }
 
     pub fn set_file_chooser_handler(&mut self, handler: Option<FileChooserHandler>) {
+        self.pending_file_chooser = None;
         self.file_chooser_handler = handler;
     }
 
@@ -157,6 +121,7 @@ impl Engine {
         doc: &dom::Document,
         node: dom::NodeId,
     ) -> Option<FileChooserRequest> {
+        self.file_chooser_handler.as_ref()?;
         let mut cur = Some(node);
         while let Some(id) = cur {
             if id.0 >= doc.len() {
@@ -180,9 +145,7 @@ impl Engine {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        let req_id = self.next_file_chooser_id;
-                        self.next_file_chooser_id =
-                            self.next_file_chooser_id.wrapping_add(1).max(1);
+                        let req_id = next_embed_id();
                         self.pending_file_chooser = Some(PendingFileChooser {
                             id: req_id,
                             generation: self.document_generation,
@@ -361,49 +324,18 @@ impl Engine {
         else {
             return None;
         };
-        if focused.0 >= doc.len()
-            || !doc.in_document(focused)
-            || doc.control_disabled(focused)
-            || doc.disabled_by_fieldset(focused)
-        {
-            return None;
-        }
-        let dom::NodeData::Element(focused_el) = &doc.get(focused).data else {
-            return None;
-        };
-        let _focused_kind = classify_cred_input(focused_el)?;
-
-        let mut form_root = doc.root();
-        let mut cur = doc.get(focused).parent;
-        while let Some(id) = cur {
-            if let dom::NodeData::Element(el) = &doc.get(id).data {
-                if el.tag.eq_ignore_ascii_case("form") {
-                    form_root = id;
-                    break;
-                }
-            }
-            cur = doc.get(id).parent;
-        }
-
+        let form_root = CredFieldInfo::from_document(doc, focused)?.form_root();
         let mut fields = Vec::new();
         let mut has_password = false;
-        let mut stack = vec![form_root];
+        // Include controls associated by the form attribute, and exclude
+        // descendants belonging to another form.
+        let mut stack = vec![doc.root()];
         while let Some(id) = stack.pop() {
             let node = doc.get(id);
-            if !doc.control_disabled(id) && !doc.disabled_by_fieldset(id) {
-                if let dom::NodeData::Element(el) = &node.data {
-                    if let Some(kind) = classify_cred_input(el) {
-                        if kind == "password" || kind == "new-password" {
-                            has_password = true;
-                        }
-                        fields.push(CredFieldInfo {
-                            node_id: id.0,
-                            field_id: format!("n{}", id.0),
-                            kind,
-                            name: el.attrs.get("name").cloned().unwrap_or_default(),
-                            autocomplete: el.attrs.get("autocomplete").cloned().unwrap_or_default(),
-                        });
-                    }
+            if let Some(field) = CredFieldInfo::from_document(doc, id) {
+                if field.form_root() == form_root {
+                    has_password |= matches!(field.kind, "password" | "new-password");
+                    fields.push(field);
                 }
             }
             for &child in node.children.iter().rev() {
@@ -460,7 +392,7 @@ impl Engine {
             let Some(field) = form.fields.iter().find(|f| f.node_id == *node_id) else {
                 return false;
             };
-            validated.push((*node_id, field.kind, value.clone()));
+            validated.push((field.clone(), value.clone()));
         }
         let Some(session) = &self.session else {
             return false;
@@ -776,10 +708,17 @@ mod tests {
         // Trusted Rust-native credential form detection, fill & save
         let cred_form = engine.cred_form_for_focused().expect("detected cred form");
         assert_eq!(cred_form.fields.len(), 2);
+        // The first input event must see the complete fill.
+        engine.console_eval(
+            "document.getElementById('u').addEventListener('input', () => { \
+                 window.observedFill = document.getElementById('p').value === 'hunter2'; \
+             }, {once: true});",
+        );
         assert!(engine.fill_credentials(
             &cred_form,
             &[(u_id, "alice".into()), (p_id, "hunter2".into())],
         ));
+        assert_eq!(engine.console_eval("String(window.observedFill)"), "true");
         assert_eq!(
             engine.console_eval("document.getElementById('p').value"),
             "hunter2"
@@ -866,6 +805,87 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&sample);
+    }
+
+    #[test]
+    fn chooser_and_credentials_are_bound_to_one_engine_document() {
+        let path = std::env::temp_dir().join(format!("embed_tabs_{}.html", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"<!doctype html><form id="a">
+            <input id="user" name="email"><input id="pass" type="password">
+            <input id="upload" type="file" style="width:120px;height:30px">
+            </form><form id="b"></form>"#,
+        )
+        .unwrap();
+        let url = format!("file://{}", path.display());
+        let open = || {
+            let mut engine = Engine::new();
+            engine.set_viewport(800, 600, 1.0);
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&requests);
+            engine.set_file_chooser_handler(Some(Arc::new(move |r| log.lock().unwrap().push(r))));
+            assert_eq!(engine.load_url(&url), 0);
+            let _ = engine.render();
+            let user = engine
+                .console_eval("document.getElementById('user').__node")
+                .parse()
+                .unwrap();
+            let upload = engine
+                .console_eval("document.getElementById('upload').__node")
+                .parse()
+                .unwrap();
+            assert!(engine.focus_text_field(user));
+            let _ = engine.render();
+            let form = engine.cred_form_for_focused().unwrap();
+            let (x, y, w, h) = engine.node_viewport_rect(upload).unwrap();
+            assert!(engine.dispatch_click(x as f32 + w as f32 / 2., y as f32 + h as f32 / 2.));
+            let request = requests.lock().unwrap()[0].id;
+            (engine, form, user, request)
+        };
+        let (_a, form_a, user, request_a) = open();
+        let (mut b, form_b, _, request_b) = open();
+        let files = Some(std::slice::from_ref(&path));
+        assert!(!b.complete_file_chooser(request_a, files));
+        assert!(!b.complete_file_chooser(request_b, None));
+        assert!(!b.complete_file_chooser(request_b, files));
+        assert!(!b.fill_credentials(&form_a, &[(user, "stale".into())]));
+        let password = form_b
+            .fields
+            .iter()
+            .find(|f| f.kind == "password")
+            .unwrap()
+            .node_id;
+        let pairs = [(user, "test".into()), (password, "dummy".into())];
+        b.console_eval("document.getElementById('pass').setAttribute('form','b')");
+        assert!(!b.fill_credentials(&form_b, &pairs));
+        assert_eq!(b.console_eval("document.getElementById('user').value"), "");
+        b.console_eval(
+            "document.getElementById('pass').removeAttribute('form'); \
+             document.getElementById('user').setAttribute('type','hidden')",
+        );
+        assert!(!b.fill_credentials(&form_b, &pairs));
+
+        // Restoring the control makes the snapshot valid again. A page
+        // setter cannot run between writes and retarget the second field.
+        b.console_eval(
+            "window.setterRan = false; \
+             const userControl = document.getElementById('user'); \
+             userControl.removeAttribute('type'); \
+             Object.defineProperty(userControl, 'value', { configurable: true, \
+                 set() { window.setterRan = true; } });",
+        );
+        assert_eq!(
+            b.console_eval("typeof Object.getOwnPropertyDescriptor(document.getElementById('user'), 'value').set"),
+            "function"
+        );
+        assert!(b.fill_credentials(&form_b, &pairs));
+        assert_eq!(b.console_eval("String(window.setterRan)"), "false");
+        assert_eq!(
+            b.console_eval("document.getElementById('pass').value"),
+            "dummy"
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

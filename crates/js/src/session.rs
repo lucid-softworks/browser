@@ -916,57 +916,36 @@ impl Session {
     pub fn fill_input_values(
         &self,
         form_root_id: usize,
-        fields: Vec<(usize, &'static str, String)>,
+        fields: Vec<(CredFieldInfo, String)>,
     ) -> (bool, dom::Document, Vec<String>) {
         let (out, doc, console) = self.run(move |ctx| {
             if fields.is_empty() {
                 return Ok(Value::Bool(false));
             }
-            let form_root = dom::NodeId(form_root_id);
-            let all_valid = {
-                let state = host_state(ctx);
-                let doc = state.doc.borrow();
-                if form_root.0 >= doc.len() || !doc.in_document(form_root) {
-                    false
-                } else {
-                    fields.iter().all(|&(node_id, expected_kind, _)| {
-                        let id = dom::NodeId(node_id);
-                        if id.0 >= doc.len()
-                            || !doc.in_document(id)
-                            || doc.control_disabled(id)
-                            || doc.disabled_by_fieldset(id)
-                            || !is_descendant_of(&doc, id, form_root)
-                        {
-                            return false;
-                        }
-                        match &doc.get(id).data {
-                            dom::NodeData::Element(el) => {
-                                classify_cred_input_kind(el) == Some(expected_kind)
-                            }
-                            _ => false,
-                        }
-                    })
+            // Validate and write under one native DOM borrow. A page-defined
+            // value setter must not run between validation and the last write.
+            let state = host_state(ctx);
+            {
+                let mut doc = state.doc.borrow_mut();
+                if !fields.iter().all(|(expected, _)| {
+                    expected.form_root.0 == form_root_id
+                        && CredFieldInfo::from_document(&doc, dom::NodeId(expected.node_id))
+                            .as_ref()
+                            == Some(expected)
+                }) {
+                    return Ok(Value::Bool(false));
                 }
-            };
-            if !all_valid {
-                return Ok(Value::Bool(false));
-            }
-            // Write all validated values before dispatching JS events so an `input` listener on an
-            // earlier field cannot mutate or retarget a later field before its value is written.
-            let mut wrapped = Vec::with_capacity(fields.len());
-            for (node_id, _, val) in fields {
-                let id = dom::NodeId(node_id);
-                let el = creation::document::wrap(ctx, id)?;
-                ctx.member_set(&el, "value", Value::str(&val))?;
-                if let dom::NodeData::Element(data) =
-                    &mut host_state(ctx).doc.borrow_mut().get_mut(id).data
-                {
-                    data.value = Some(val);
+                for (field, value) in &fields {
+                    let node = doc.get_mut(dom::NodeId(field.node_id));
+                    if let dom::NodeData::Element(data) = &mut node.data {
+                        data.value = Some(environment::input::sanitize(data, value));
+                        node.value_user_edited = false;
+                    }
                 }
-                wrapped.push((id, el));
             }
-            host_state(ctx).bump_dom_version();
-            for (id, el) in wrapped {
+            state.bump_dom_version();
+            for (field, _) in fields {
+                let id = dom::NodeId(field.node_id);
                 let still_attached = {
                     let state = host_state(ctx);
                     let doc = state.doc.borrow();
@@ -975,6 +954,7 @@ impl Session {
                 if !still_attached {
                     continue;
                 }
+                let el = creation::document::wrap(ctx, id)?;
                 for ev_name in ["input", "change"] {
                     let ev = environment::event(
                         ctx,
@@ -1988,20 +1968,60 @@ fn is_live_file_input(doc: &dom::Document, id: dom::NodeId) -> bool {
     )
 }
 
-/// Returns whether `node` equals `ancestor` or descends from it in `doc`.
-fn is_descendant_of(doc: &dom::Document, mut node: dom::NodeId, ancestor: dom::NodeId) -> bool {
-    loop {
-        if node == ancestor {
-            return true;
-        }
-        match doc.get(node).parent {
-            Some(parent) => node = parent,
-            None => return false,
-        }
-    }
+/// Credential control identity captured from the native document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredFieldInfo {
+    pub node_id: usize,
+    pub field_id: String,
+    pub kind: &'static str,
+    pub name: String,
+    pub autocomplete: String,
+    form_root: dom::NodeId,
+    input_type: String,
 }
 
-/// Classifies an `<input>` element into its credential field kind (mirrors `engine::embed`).
+impl CredFieldInfo {
+    /// The associated form, or the document root for unowned inputs.
+    pub fn form_root(&self) -> dom::NodeId {
+        self.form_root
+    }
+
+    /// Detect a live credential control using the same rules as autofill.
+    pub fn from_document(doc: &dom::Document, id: dom::NodeId) -> Option<Self> {
+        if id.0 >= doc.len() {
+            return None;
+        }
+        let dom::NodeData::Element(el) = &doc.get(id).data else {
+            return None;
+        };
+        let kind = classify_cred_input_kind(el)?;
+        if !doc.in_document(id) || doc.control_disabled(id) || doc.disabled_by_fieldset(id) {
+            return None;
+        }
+        let is_form = |node| matches!(&doc.get(node).data, dom::NodeData::Element(e) if e.tag.eq_ignore_ascii_case("form"));
+        let form_root = if let Some(name) = el.attrs.get("form") {
+            // An explicit owner overrides ancestry. Reject missing or ambiguous
+            // ownership instead of falling back to an enclosing form.
+            if name.is_empty() {
+                return None;
+            }
+            find_by_id(doc, doc.root(), name).filter(|&node| is_form(node))?
+        } else {
+            std::iter::successors(doc.get(id).parent, |&node| doc.get(node).parent)
+                .find(|&node| is_form(node))
+                .unwrap_or_else(|| doc.root())
+        };
+        Some(Self {
+            node_id: id.0,
+            field_id: format!("n{}", id.0),
+            kind,
+            name: el.attrs.get("name").cloned().unwrap_or_default(),
+            autocomplete: el.attrs.get("autocomplete").cloned().unwrap_or_default(),
+            form_root,
+            input_type: environment::input::kind(el),
+        })
+    }
+}
 fn classify_cred_input_kind(el: &dom::ElementData) -> Option<&'static str> {
     if !el.tag.eq_ignore_ascii_case("input") || el.attrs.contains_key("disabled") {
         return None;
@@ -2026,6 +2046,12 @@ fn classify_cred_input_kind(el: &dom::ElementData) -> Option<&'static str> {
             return Some("new-password");
         }
         return Some("password");
+    }
+    if !matches!(
+        ty.as_str(),
+        "text" | "tel" | "username" | "email" | "number"
+    ) {
+        return None;
     }
     if ac.contains("one-time-code") || name.contains("otp") || name.contains("totp") {
         return Some("totp");
