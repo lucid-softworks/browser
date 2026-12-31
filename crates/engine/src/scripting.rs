@@ -24,7 +24,7 @@ pub fn collect_script_sources(doc: &dom::Document, base: &str) -> Vec<ScriptSour
 pub(crate) struct ClassicSlot {
     node: dom::NodeId,
     source: ScriptSource,
-    deferred_network: bool,
+    ordered_network: bool,
 }
 
 fn collect_script_slots(doc: &dom::Document, base: &str) -> Vec<ClassicSlot> {
@@ -53,9 +53,8 @@ fn collect_script_slots(doc: &dom::Document, base: &str) -> Vec<ClassicSlot> {
                         if let Some(abs) = url {
                             out.push(ClassicSlot {
                                 node: id,
-                                deferred_network: (abs.starts_with("https://")
+                                ordered_network: (abs.starts_with("https://")
                                     || abs.starts_with("http://"))
-                                    && e.attrs.contains_key("defer")
                                     && !e.attrs.contains_key("async"),
                                 source: ScriptSource::External(abs),
                             });
@@ -74,7 +73,7 @@ fn collect_script_slots(doc: &dom::Document, base: &str) -> Vec<ClassicSlot> {
                         out.push(ClassicSlot {
                             node: id,
                             source: ScriptSource::Inline(source),
-                            deferred_network: false,
+                            ordered_network: false,
                         });
                     }
                 }
@@ -910,7 +909,7 @@ pub(crate) fn start_script_downloads<'scope>(
     std::thread::Builder::new()
         .spawn_scoped(scope, move || {
             let _guard = observer.enter();
-            // Preserve request order and the existing import map snapshot.
+            // Preserve execution order and the existing import map snapshot.
             // Only source acquisition moves off the layout thread.
             let classic = load_classics(slots, &mut None::<fn()>);
             (classic, fetch_module_graph(modules, &base))
@@ -928,14 +927,15 @@ fn load_classics(slots: Vec<ClassicSlot>, preview: &mut Option<impl FnOnce()>) -
     let mut slots = slots.into_iter();
     while !slots.as_slice().is_empty() {
         let pending = slots.as_slice();
-        // Only overlap adjacent deferred network scripts. Reserve enough
+        // Fetch adjacent blocking or deferred classics together. Inline, async
+        // and non-network scripts stop the batch. Reserve enough
         // budget even if every response reaches the per-script ceiling.
         let available = (MAX_EXTERNAL_SCRIPTS - external.requests)
             .min((MAX_EXTERNAL_SCRIPT_BYTES - external.bytes) / MAX_SCRIPT_BYTES);
         let count = pending
             .iter()
             .take(4.min(available))
-            .take_while(|slot| slot.deferred_network)
+            .take_while(|slot| slot.ordered_network)
             .count();
         if count > 1 {
             if let Some(paint) = preview.take() {
@@ -1327,6 +1327,17 @@ mod import_map_tests {
 #[cfg(test)]
 #[test]
 fn deferred_scripts_download_together_and_run_in_document_order() {
+    check_ordered_downloads("defer");
+}
+
+#[cfg(test)]
+#[test]
+fn blocking_scripts_download_together_and_run_in_document_order() {
+    check_ordered_downloads("");
+}
+
+#[cfg(test)]
+fn check_ordered_downloads(attr: &str) {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/", listener.local_addr().unwrap());
@@ -1349,9 +1360,9 @@ fn deferred_scripts_download_together_and_run_in_document_order() {
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
         }
     });
-    let doc = html::parse(
-        "<title>Start</title><script defer src='a.js'></script><script defer src='b.js'></script>",
-    );
+    let doc = html::parse(&format!(
+        "<title>Start</title><script {attr} src='a.js'></script><script {attr} src='b.js'></script>",
+    ));
     let (_, doc, _) = start_session(doc, &base, &base, None, None::<fn()>, None);
     server.join().unwrap();
     let title = doc.get(doc.title_element().unwrap());
