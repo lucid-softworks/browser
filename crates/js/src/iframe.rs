@@ -177,6 +177,36 @@ pub(crate) fn set_frame_pixels(scope: &mut Ctx, updates: Vec<FramePixels>) {
     }
 }
 
+/// Propagates color-scheme and media preferences from the current browsing context to all alive
+/// descendant iframes and dispatches `__mediaChanged` in each child realm.
+pub(crate) fn notify_media_changed_in_children(scope: &mut Ctx) {
+    let parent_addr = scope.object_addr(&scope.global_this());
+    let parent_dark = crate::host_context::color_scheme_dark();
+    let parent_reduced = crate::host_context::prefers_reduced_motion();
+    let parent_contrast = crate::host_context::prefers_contrast_explicit();
+    let parent_forced = crate::host_context::forced_colors_explicit();
+    let frames = with_frames(scope, |registry, scope| {
+        registry
+            .borrow()
+            .iter()
+            .filter(|f| f.alive && !f.is_aux && scope.object_addr(&f.parent.global) == parent_addr)
+            .map(|f| (f.context.clone(), f.host.clone()))
+            .collect::<Vec<_>>()
+    });
+    for (realm, host) in frames {
+        let _ = with_realm(scope, &realm, move |child_scope| {
+            let _host = host.enter();
+            crate::set_color_scheme_dark(parent_dark);
+            crate::set_prefers_reduced_motion(parent_reduced);
+            crate::set_prefers_contrast(parent_contrast);
+            crate::set_forced_colors(parent_forced);
+            crate::call_global_fn(child_scope, "__mediaChanged", &[]);
+            crate::microtask_checkpoint(child_scope);
+            notify_media_changed_in_children(child_scope);
+        });
+    }
+}
+
 /// Snapshot visible, connected frames, including cross-origin frames (this is a browser-internal
 /// operation, never a DOM API). Child node ids stay local to their own documents.
 pub(crate) fn snapshot_frames(scope: &mut Ctx) -> Vec<FrameSnapshot> {
@@ -184,6 +214,9 @@ pub(crate) fn snapshot_frames(scope: &mut Ctx) -> Vec<FrameSnapshot> {
     let parent_state = host_state(scope);
     let (_, _, parent_ratio) = crate::host_context::device_metrics();
     let parent_dark = crate::host_context::color_scheme_dark();
+    let parent_reduced = crate::host_context::prefers_reduced_motion();
+    let parent_contrast = crate::host_context::prefers_contrast_explicit();
+    let parent_forced = crate::host_context::forced_colors_explicit();
     let frames = with_frames(scope, |registry, scope| {
         registry
             .borrow()
@@ -220,6 +253,9 @@ pub(crate) fn snapshot_frames(scope: &mut Ctx) -> Vec<FrameSnapshot> {
             let (old_w, old_h, ratio) = crate::host_context::device_metrics();
             crate::set_device_metrics(width, height, parent_ratio as f32);
             crate::set_color_scheme_dark(parent_dark);
+            crate::set_prefers_reduced_motion(parent_reduced);
+            crate::set_prefers_contrast(parent_contrast);
+            crate::set_forced_colors(parent_forced);
             if old_w != width as f64 || old_h != height as f64 || ratio != parent_ratio {
                 crate::forced_layout::ensure_layout_fresh(&host_state(scope));
                 crate::call_global_fn(

@@ -740,7 +740,11 @@ impl Session {
     /// flag is already updated via [`set_color_scheme_dark`]; this just dispatches the JS events and
     /// drains the loop so any DOM mutations the handlers make are reflected.
     pub fn notify_color_scheme_changed(&self) -> (dom::Document, Vec<String>) {
-        self.interact(|ctx| call(ctx, "__mediaChanged", &[]))
+        self.interact(|ctx| {
+            let _ = call(ctx, "__mediaChanged", &[]);
+            crate::iframe::notify_media_changed_in_children(ctx);
+            Ok(Value::Undefined)
+        })
     }
 
     /// Push a resized viewport into the live context: refreshes `innerWidth`, `innerHeight` and

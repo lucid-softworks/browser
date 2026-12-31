@@ -439,15 +439,15 @@ pub fn set_prefers_contrast(contrast: style::ContrastPreference) {
         }
     });
 }
+pub(crate) fn prefers_contrast_explicit() -> style::ContrastPreference {
+    with_data(|d| d.contrast)
+}
 pub(crate) fn prefers_contrast() -> style::ContrastPreference {
     with_data(|d| {
-        if d.contrast != style::ContrastPreference::NoPreference {
-            d.contrast
-        } else if d.forced_colors {
-            style::ContrastPreference::Custom
-        } else {
-            style::ContrastPreference::NoPreference
-        }
+        style::effective_prefers_contrast(
+            d.contrast,
+            d.forced_colors || style::forced_colors_env_active(),
+        )
     })
 }
 pub fn set_forced_colors(active: bool) {
@@ -458,8 +458,11 @@ pub fn set_forced_colors(active: bool) {
         }
     });
 }
-pub(crate) fn forced_colors() -> bool {
+pub(crate) fn forced_colors_explicit() -> bool {
     with_data(|d| d.forced_colors)
+}
+pub(crate) fn forced_colors() -> bool {
+    with_data(|d| d.forced_colors) || style::forced_colors_env_active()
 }
 pub fn set_interaction_state(hover: Option<usize>, focus: Option<usize>) {
     with_data(|d| {
