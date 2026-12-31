@@ -1324,6 +1324,42 @@ pub(crate) fn paint_box_opacity(
             sel_styles,
         );
     }
+    // Keep the thumb stationary relative to the scrollport, inside its
+    // ancestor clips and rounded corners. Use a thin overlay at the lower
+    // edge so showing it never changes the layout or scroll extent.
+    if axis && b.style.visible && !offscreen && opacity > 0. {
+        if let Some((range, offset)) = b.style.extras.as_deref().and_then(|e| e.horizontal_scroll) {
+            let port = b.dimensions.padding_box();
+            let track = xf_rect(xf, port.x, port.y, port.width, port.height);
+            if track.w > 2 && track.h >= 8 {
+                let fraction = (offset / range).clamp(0., 1.);
+                let length = ((track.w as f32 * port.width / (port.width + range)).round() as i32)
+                    .clamp(16.min(track.w / 2), track.w - 1);
+                let travel = ((track.w - length) as f32 * fraction).round() as i32;
+                let x = if xf.a < 0. {
+                    track.w - length - travel
+                } else {
+                    travel
+                };
+                let y = if xf.d < 0. { 0 } else { track.h - 4 };
+                fb.fill_round_rect(
+                    Rect {
+                        x: track.x + x,
+                        y: track.y + y,
+                        w: length,
+                        h: 4,
+                    },
+                    2.,
+                    Color {
+                        r: 128,
+                        g: 128,
+                        b: 128,
+                        a: scale_alpha(200, opacity),
+                    },
+                );
+            }
+        }
+    }
     restore_rounded_corners(fb, corners);
     fb.clip = outer_clip;
     // Interpolate with the backdrop once, after all children have painted.
