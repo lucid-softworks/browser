@@ -23,13 +23,21 @@ pub enum CursorHint {
     Text,
 }
 
-/// Request emitted when the user clicks an `<input type="file">` element.
+/// Request emitted when user activation clicks an `<input type="file">` element.
 #[derive(Clone, Debug)]
 pub struct FileChooserRequest {
+    pub id: u64,
     pub node_id: usize,
     pub multiple: bool,
     pub directory: bool,
     pub accept: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingFileChooser {
+    pub id: u64,
+    pub generation: u64,
+    pub node_id: usize,
 }
 
 pub type FileChooserHandler = Arc<dyn Fn(FileChooserRequest) + Send + Sync>;
@@ -45,6 +53,8 @@ pub struct CredFieldInfo {
 }
 
 /// Trusted Rust-native credential form snapshot for the currently focused field (outside page JS).
+/// Bound to the originating document generation and form root so stale or cross-document fills are
+/// rejected.
 #[derive(Clone, Debug)]
 pub struct CredFormInfo {
     pub form_id: String,
@@ -54,6 +64,8 @@ pub struct CredFormInfo {
     pub fields: Vec<CredFieldInfo>,
     /// Focused input rectangle `(x, y, width, height)` in viewport device pixels.
     pub anchor: (i32, i32, u32, u32),
+    document_generation: u64,
+    form_root_id: usize,
 }
 
 fn guess_mime_from_path(path: &std::path::Path) -> String {
@@ -140,39 +152,50 @@ impl Engine {
         self.load_url_inner(url, true, Some(&mut preview), None, body)
     }
 
-    pub(crate) fn file_input_for_node(&self, node: dom::NodeId) -> Option<FileChooserRequest> {
-        let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
-            return None;
-        };
+    pub(crate) fn activate_file_chooser(
+        &mut self,
+        doc: &dom::Document,
+        node: dom::NodeId,
+    ) -> Option<FileChooserRequest> {
         let mut cur = Some(node);
         while let Some(id) = cur {
             if id.0 >= doc.len() {
                 break;
             }
-            if let dom::NodeData::Element(el) = &doc.get(id).data {
-                if el.tag.eq_ignore_ascii_case("input")
-                    && !el.attrs.contains_key("disabled")
-                    && el
-                        .attrs
-                        .get("type")
-                        .is_some_and(|t| t.eq_ignore_ascii_case("file"))
-                {
-                    let accept = el
-                        .attrs
-                        .get("accept")
-                        .map(|s| {
-                            s.split(',')
-                                .map(|p| p.trim().to_string())
-                                .filter(|p| !p.is_empty())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    return Some(FileChooserRequest {
-                        node_id: id.0,
-                        multiple: el.attrs.contains_key("multiple"),
-                        directory: el.attrs.contains_key("webkitdirectory"),
-                        accept,
-                    });
+            if doc.in_document(id) && !doc.control_disabled(id) && !doc.disabled_by_fieldset(id) {
+                if let dom::NodeData::Element(el) = &doc.get(id).data {
+                    if el.tag.eq_ignore_ascii_case("input")
+                        && el
+                            .attrs
+                            .get("type")
+                            .is_some_and(|t| t.eq_ignore_ascii_case("file"))
+                    {
+                        let accept = el
+                            .attrs
+                            .get("accept")
+                            .map(|s| {
+                                s.split(',')
+                                    .map(|p| p.trim().to_string())
+                                    .filter(|p| !p.is_empty())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let req_id = self.next_file_chooser_id;
+                        self.next_file_chooser_id =
+                            self.next_file_chooser_id.wrapping_add(1).max(1);
+                        self.pending_file_chooser = Some(PendingFileChooser {
+                            id: req_id,
+                            generation: self.document_generation,
+                            node_id: id.0,
+                        });
+                        return Some(FileChooserRequest {
+                            id: req_id,
+                            node_id: id.0,
+                            multiple: el.attrs.contains_key("multiple"),
+                            directory: el.attrs.contains_key("webkitdirectory"),
+                            accept,
+                        });
+                    }
                 }
             }
             cur = doc.get(id).parent;
@@ -180,17 +203,35 @@ impl Engine {
         None
     }
 
-    /// Populates `<input type="file">` (`node_id`) with files read from `paths`, or leaves it
-    /// unchanged when `paths` is `None` (cancelled).
-    pub fn complete_file_chooser(&mut self, node_id: usize, paths: Option<&[PathBuf]>) -> bool {
+    /// Completes the pending single-use [`FileChooserRequest`] identified by `request_id` with
+    /// files read from `paths`, or cancels and consumes it when `paths` is `None`.
+    /// Rejects stale, duplicate, cross-navigation, detached, or disabled inputs before reading any
+    /// file bytes from disk.
+    pub fn complete_file_chooser(&mut self, request_id: u64, paths: Option<&[PathBuf]>) -> bool {
         const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
         let _host = self.js_context.enter();
+        if !self
+            .pending_file_chooser
+            .is_some_and(|pending| pending.id == request_id)
+        {
+            return false;
+        }
+        let Some(pending) = self.pending_file_chooser.take() else {
+            return false;
+        };
+        if pending.generation != self.document_generation {
+            return false;
+        }
         let Some(paths) = paths else {
             return false;
         };
         let Some(session) = &self.session else {
             return false;
         };
+        // Re-check against the live JS document before opening or reading any host files.
+        if !session.is_active_file_input(pending.node_id) {
+            return false;
+        }
         let mut files = Vec::with_capacity(paths.len());
         for path in paths {
             let Ok(meta) = std::fs::metadata(path) else {
@@ -210,7 +251,7 @@ impl Engine {
             let mime = guess_mime_from_path(path);
             files.push((name, mime, bytes));
         }
-        let (changed, mut snapshot, console) = session.set_input_files(node_id, files);
+        let (changed, mut snapshot, console) = session.set_input_files(pending.node_id, files);
         snapshot.prune_invalid();
         if let LoadState::Loaded {
             doc, console: c, ..
@@ -320,7 +361,11 @@ impl Engine {
         else {
             return None;
         };
-        if focused.0 >= doc.len() {
+        if focused.0 >= doc.len()
+            || !doc.in_document(focused)
+            || doc.control_disabled(focused)
+            || doc.disabled_by_fieldset(focused)
+        {
             return None;
         }
         let dom::NodeData::Element(focused_el) = &doc.get(focused).data else {
@@ -345,18 +390,20 @@ impl Engine {
         let mut stack = vec![form_root];
         while let Some(id) = stack.pop() {
             let node = doc.get(id);
-            if let dom::NodeData::Element(el) = &node.data {
-                if let Some(kind) = classify_cred_input(el) {
-                    if kind == "password" || kind == "new-password" {
-                        has_password = true;
+            if !doc.control_disabled(id) && !doc.disabled_by_fieldset(id) {
+                if let dom::NodeData::Element(el) = &node.data {
+                    if let Some(kind) = classify_cred_input(el) {
+                        if kind == "password" || kind == "new-password" {
+                            has_password = true;
+                        }
+                        fields.push(CredFieldInfo {
+                            node_id: id.0,
+                            field_id: format!("n{}", id.0),
+                            kind,
+                            name: el.attrs.get("name").cloned().unwrap_or_default(),
+                            autocomplete: el.attrs.get("autocomplete").cloned().unwrap_or_default(),
+                        });
                     }
-                    fields.push(CredFieldInfo {
-                        node_id: id.0,
-                        field_id: format!("n{}", id.0),
-                        kind,
-                        name: el.attrs.get("name").cloned().unwrap_or_default(),
-                        autocomplete: el.attrs.get("autocomplete").cloned().unwrap_or_default(),
-                    });
                 }
             }
             for &child in node.children.iter().rev() {
@@ -384,17 +431,42 @@ impl Engine {
             focused_field_id: format!("n{}", focused.0),
             fields,
             anchor,
+            document_generation: self.document_generation,
+            form_root_id: form_root.0,
         })
     }
 
-    /// Trusted Rust-native credential autofill: writes `(node_id, value)` into DOM `<input>` nodes
-    /// and dispatches `input` + `change` events.
-    pub fn fill_credentials(&mut self, pairs: &[(usize, String)]) -> bool {
+    /// Trusted Rust-native credential autofill: validates that `form` matches the active document
+    /// generation and origin, that every target node belongs to `form`, and that each input still
+    /// matches its classified kind in the live DOM before writing values and firing `input` +
+    /// `change` events.
+    pub fn fill_credentials(&mut self, form: &CredFormInfo, pairs: &[(usize, String)]) -> bool {
         let _host = self.js_context.enter();
+        if pairs.is_empty() || form.document_generation != self.document_generation {
+            return false;
+        }
+        let current_origin = match &self.state {
+            LoadState::Loaded { url, .. } => wurl::Url::parse(url)
+                .ok()
+                .map(|u| u.origin())
+                .unwrap_or_else(|| url.clone()),
+            _ => return false,
+        };
+        if current_origin != form.origin {
+            return false;
+        }
+        let mut validated = Vec::with_capacity(pairs.len());
+        for (node_id, value) in pairs {
+            let Some(field) = form.fields.iter().find(|f| f.node_id == *node_id) else {
+                return false;
+            };
+            validated.push((*node_id, field.kind, value.clone()));
+        }
         let Some(session) = &self.session else {
             return false;
         };
-        let (changed, mut snapshot, console) = session.fill_input_values(pairs.to_vec());
+        let (changed, mut snapshot, console) =
+            session.fill_input_values(form.form_root_id, validated);
         snapshot.prune_invalid();
         if let LoadState::Loaded {
             doc, console: c, ..
@@ -663,7 +735,7 @@ mod tests {
             <form id="login" action="/login" method="post">
                 <input id="u" name="username" type="text" title="Enter username">
                 <input id="p" name="password" type="password">
-                <input id="f" name="upload" type="file">
+                <input id="f" name="upload" type="file" style="display:inline-block;width:120px;height:30px">
             </form>
         </body></html>"#;
         let mut path = std::env::temp_dir();
@@ -704,7 +776,10 @@ mod tests {
         // Trusted Rust-native credential form detection, fill & save
         let cred_form = engine.cred_form_for_focused().expect("detected cred form");
         assert_eq!(cred_form.fields.len(), 2);
-        assert!(engine.fill_credentials(&[(u_id, "alice".into()), (p_id, "hunter2".into())]));
+        assert!(engine.fill_credentials(
+            &cred_form,
+            &[(u_id, "alice".into()), (p_id, "hunter2".into())],
+        ));
         assert_eq!(
             engine.console_eval("document.getElementById('p').value"),
             "hunter2"
@@ -714,12 +789,46 @@ mod tests {
         assert_eq!(saves.len(), 1);
         assert_eq!(saves[0].username, "alice");
         assert_eq!(saves[0].password, "hunter2");
+        let debug_str = format!("{:?}", saves[0]);
+        assert!(
+            !debug_str.contains("hunter2") && debug_str.contains("[REDACTED]"),
+            "CredSaveEvent Debug must redact password: {debug_str}"
+        );
+        drop(saves);
 
-        // File chooser completion + FormData inclusion
+        // Mutating a field's type or detaching it causes fill_credentials to reject without writing.
+        let _ = engine.console_eval("document.getElementById('p').setAttribute('type', 'text')");
+        assert!(!engine.fill_credentials(
+            &cred_form,
+            &[(u_id, "bob".into()), (p_id, "leaked-secret".into())],
+        ));
+        assert_eq!(
+            engine.console_eval("document.getElementById('p').value"),
+            "hunter2"
+        );
+
+        // Normal click activation on <input type="file"> opens exactly one chooser and completes.
+        let requests = Arc::new(Mutex::new(Vec::<FileChooserRequest>::new()));
+        let req_cb = Arc::clone(&requests);
+        engine.set_file_chooser_handler(Some(Arc::new(move |req| {
+            req_cb.lock().unwrap().push(req);
+        })));
+        let _ = engine.render();
+        let (fx, fy, fw, fh) = engine.node_viewport_rect(f_id).expect("file input rect");
+        assert!(engine.dispatch_click(fx as f32 + fw as f32 / 2.0, fy as f32 + fh as f32 / 2.0));
+        let req = {
+            let list = requests.lock().unwrap();
+            assert_eq!(list.len(), 1);
+            list[0].clone()
+        };
+        assert_eq!(req.node_id, f_id);
+
         let mut sample = std::env::temp_dir();
         sample.push(format!("untitled_upload_{}.txt", std::process::id()));
         std::fs::write(&sample, b"uploaded-data").unwrap();
-        assert!(engine.complete_file_chooser(f_id, Some(std::slice::from_ref(&sample))));
+        assert!(engine.complete_file_chooser(req.id, Some(std::slice::from_ref(&sample))));
+        // Single-use: duplicate completion for the same request id must return false.
+        assert!(!engine.complete_file_chooser(req.id, Some(std::slice::from_ref(&sample))));
         assert_eq!(
             engine.console_eval("String(document.getElementById('f').files.length)"),
             "1"
@@ -734,7 +843,87 @@ mod tests {
             sample.file_name().unwrap().to_str().unwrap()
         );
 
+        // Removing or disabling the input after click must reject completion.
+        let _ = engine.render();
+        let (fx, fy, fw, fh) = engine.node_viewport_rect(f_id).expect("file input rect 2");
+        assert!(engine.dispatch_click(fx as f32 + fw as f32 / 2.0, fy as f32 + fh as f32 / 2.0));
+        let req2 = requests.lock().unwrap()[1].clone();
+        let _ = engine.console_eval("document.getElementById('f').setAttribute('disabled', '')");
+        assert!(!engine.complete_file_chooser(req2.id, Some(std::slice::from_ref(&sample))));
+
+        // Navigating invalidates both stale CredFormInfo and any pending FileChooserRequest.
+        let _ = engine.console_eval("document.getElementById('f').removeAttribute('disabled')");
+        let _ = engine.render();
+        let (fx, fy, fw, fh) = engine.node_viewport_rect(f_id).expect("file input rect 3");
+        assert!(engine.dispatch_click(fx as f32 + fw as f32 / 2.0, fy as f32 + fh as f32 / 2.0));
+        let req3 = requests.lock().unwrap()[2].clone();
+        assert_eq!(engine.load_url("about:blank"), 0);
+        assert!(!engine.complete_file_chooser(req3.id, Some(std::slice::from_ref(&sample))));
+        assert!(!engine.fill_credentials(
+            &cred_form,
+            &[(u_id, "stale".into()), (p_id, "stale".into())],
+        ));
+
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&sample);
+    }
+
+    #[test]
+    fn file_chooser_respects_prevent_default_and_click_removal() {
+        let mut engine = Engine::new();
+        engine.set_viewport(800, 600, 1.0);
+        let requests = Arc::new(Mutex::new(Vec::<FileChooserRequest>::new()));
+        let req_cb = Arc::clone(&requests);
+        engine.set_file_chooser_handler(Some(Arc::new(move |req| {
+            req_cb.lock().unwrap().push(req);
+        })));
+
+        let html = r#"<!doctype html><html><body>
+            <input id="prevented" type="file" style="display:inline-block;width:120px;height:30px">
+            <input id="removed" type="file" style="display:inline-block;width:120px;height:30px">
+            <script>
+                document.getElementById('prevented').addEventListener('click', function(e) {
+                    e.preventDefault();
+                });
+                document.getElementById('removed').addEventListener('click', function(e) {
+                    e.currentTarget.remove();
+                });
+            </script>
+        </body></html>"#;
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "untitled_chooser_guard_{}.html",
+            std::process::id()
+        ));
+        std::fs::write(&path, html).unwrap();
+        assert_eq!(engine.load_url(&format!("file://{}", path.display())), 0);
+        let _ = engine.render();
+
+        let p_id: usize = engine
+            .console_eval("document.getElementById('prevented').__node")
+            .parse()
+            .unwrap();
+        let r_id: usize = engine
+            .console_eval("document.getElementById('removed').__node")
+            .parse()
+            .unwrap();
+
+        let _ = engine.render();
+        let (px, py, pw, ph) = engine.node_viewport_rect(p_id).expect("prevented rect");
+        assert!(engine.dispatch_click(px as f32 + pw as f32 / 2.0, py as f32 + ph as f32 / 2.0));
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "preventDefault() must suppress file chooser activation"
+        );
+
+        let _ = engine.render();
+        let (rx, ry, rw, rh) = engine.node_viewport_rect(r_id).expect("removed rect");
+        assert!(engine.dispatch_click(rx as f32 + rw as f32 / 2.0, ry as f32 + rh as f32 / 2.0));
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "removing the input during click must suppress file chooser activation"
+        );
+
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -32,11 +32,21 @@ pub enum FontAction {
 pub type FontLoader = Arc<dyn Fn(&HostContext, FontAction) -> bool + Send + Sync>;
 
 /// Credentials captured during trusted Rust form submission (outside page JS).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CredSaveEvent {
     pub origin: String,
     pub username: String,
     pub password: String,
+}
+
+impl std::fmt::Debug for CredSaveEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredSaveEvent")
+            .field("origin", &self.origin)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
 }
 
 pub type CredSaveHandler = Arc<dyn Fn(CredSaveEvent) + Send + Sync>;

@@ -499,7 +499,6 @@ impl Engine {
             self.ordinary_link(node, true)
                 .filter(|s| s.starts_with("https://") || s.starts_with("http://")),
         );
-        let file_chooser_req = self.file_input_for_node(node);
         let scroll_control = self
             .layout_cache
             .as_ref()
@@ -522,6 +521,11 @@ impl Engine {
             console.extend(lines);
         }
         snapshot.prune_invalid();
+        let file_chooser_req = if allowed && scroll_control.is_none() {
+            self.activate_file_chooser(&snapshot, node)
+        } else {
+            None
+        };
         if let (Some(req), Some(handler)) = (file_chooser_req, self.file_chooser_handler.clone()) {
             handler(req);
         }

@@ -280,6 +280,9 @@ pub struct Engine {
     contrast: style::ContrastPreference,
     forced_colors: bool,
     last_navigation_was_download: bool,
+    document_generation: u64,
+    next_file_chooser_id: u64,
+    pending_file_chooser: Option<embed::PendingFileChooser>,
     file_chooser_handler: Option<embed::FileChooserHandler>,
     /// Cached layout tree so scrolling only re-paints (no re-cascade / re-layout).
     layout_cache: Option<LayoutCache>,

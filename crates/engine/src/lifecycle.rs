@@ -466,6 +466,9 @@ impl Engine {
             contrast: style::ContrastPreference::NoPreference,
             forced_colors: false,
             last_navigation_was_download: false,
+            document_generation: 0,
+            next_file_chooser_id: 1,
+            pending_file_chooser: None,
             file_chooser_handler: None,
             layout_cache: None,
             skipped_content: HashMap::new(),
@@ -939,6 +942,8 @@ impl Engine {
     }
 
     fn reset_for_navigation(&mut self) {
+        self.document_generation = self.document_generation.wrapping_add(1);
+        self.pending_file_chooser = None;
         self.font_faces.clear();
         self.animations = Default::default();
         self.web_font_cache.begin_navigation();
