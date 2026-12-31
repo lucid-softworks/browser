@@ -355,6 +355,7 @@ pub(crate) enum BucketKey {
     Id(String),
     Class(String),
     Type(String),
+    Attribute(String),
     Universal,
 }
 
@@ -515,12 +516,13 @@ pub(crate) fn compile_selector(sel: &str) -> Option<Compiled> {
         BucketKey::Class(class.clone())
     } else if let Some(t) = &subject.type_part {
         BucketKey::Type(t.clone())
+    } else if let Some(attr) = subject.attrs.first() {
+        BucketKey::Attribute(attr.name.to_ascii_lowercase())
     } else {
-        // Purely `[attr]`/`:pseudo`/`*` subject → universal bucket.
         BucketKey::Universal
     };
     let pseudo_element = selector.pseudo_element.clone();
-    // The subject is already indexed by class, ID or tag. Attribute names
+    // The subject is already indexed by class, ID, tag or attribute. Attribute names
     // and direct tests on ancestors prune large tag and universal buckets.
     // Siblings need not be on this path and functional pseudos can have alternatives.
     let mut required = [u16::MAX; 3];

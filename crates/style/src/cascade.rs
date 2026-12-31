@@ -266,6 +266,7 @@ pub fn restyle_edits(
             .values()
             .chain(index.by_id.values())
             .chain(index.by_type.values())
+            .chain(index.by_attr.values())
             .flatten()
             .chain(&index.universal)
         {
@@ -854,7 +855,7 @@ pub(crate) struct Entry {
 
 /// An index over all UA + author selectors, bucketed most-selective-key-first so a given
 /// element only has to test the handful of rules that could plausibly match it (those keyed
-/// by its id, one of its classes, its tag, or the universal/`:root` catch-all) instead of
+/// by id, class, tag, attribute name, or the universal/`:root` catch-all) instead of
 /// every rule in every sheet.
 ///
 /// Built once per [`cascade`]. Rules whose `@media`/`@container` doesn't apply are dropped at
@@ -886,10 +887,37 @@ pub(crate) struct SelectorBuckets {
     pub(crate) by_id: HashMap<String, Vec<Entry>>,
     pub(crate) by_class: HashMap<String, Vec<Entry>>,
     pub(crate) by_type: HashMap<String, Vec<Entry>>,
+    by_attr: HashMap<String, Vec<Entry>>,
     pub(crate) universal: Vec<Entry>,
 }
 
 impl SelectorBuckets {
+    // Attribute matching folds ASCII case, including on foreign elements.
+    // Visit each bucket once even if two DOM names differ only in case.
+    pub(crate) fn attribute_entries<'a>(
+        &'a self,
+        el: &'a dom::ElementData,
+    ) -> impl Iterator<Item = &'a Entry> {
+        el.attrs
+            .keys()
+            .enumerate()
+            .filter_map(move |(i, name)| {
+                if self.by_attr.is_empty() {
+                    return None;
+                }
+                let lower;
+                let key = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                    lower = name.to_ascii_lowercase();
+                    lower.as_str()
+                } else {
+                    name.as_str()
+                };
+                let bucket = self.by_attr.get(key)?;
+                (!el.attrs.keys().take(i).any(|k| k.eq_ignore_ascii_case(key))).then_some(bucket)
+            })
+            .flatten()
+    }
+
     fn class_dependencies(&self) -> Rc<ClassDependencies> {
         self.classes
             .get_or_init(|| {
@@ -899,6 +927,7 @@ impl SelectorBuckets {
                     .values()
                     .chain(self.by_id.values())
                     .chain(self.by_type.values())
+                    .chain(self.by_attr.values())
                     .flatten()
                     .chain(&self.universal)
                 {
@@ -957,6 +986,29 @@ thread_local! {
 #[cfg(test)]
 mod selector_cache_tests {
     use super::*;
+
+    #[test]
+    fn attribute_buckets_skip_unrelated_rules_and_fold_names_once() {
+        let mut doc = html::parse("<p data-id='a'></p>");
+        let p = find_element(&doc, "p").unwrap();
+        let dom::NodeData::Element(el) = &mut doc.get_mut(p).data else {
+            unreachable!()
+        };
+        el.attrs.insert("DATA-ID".into(), "b".into());
+        el.attrs.insert("viewBox".into(), "0 0 1 1".into());
+        let ua = css::parse("");
+        let sheets = [css::parse(
+            "[missing] { color: red } [data-ID]::before { content: 'x' } [viewbox] { width: 3px }",
+        )];
+        let index = SelectorIndex::build(&ua, &sheets);
+        assert!(index.universal.is_empty());
+        let mut slots: Vec<_> = candidate_entries(&index, el)
+            .iter()
+            .map(|entry| entry.order)
+            .collect();
+        slots.sort_unstable();
+        assert_eq!(slots, [1, 2]);
+    }
 
     #[test]
     fn ancestor_filter_rejects_absent_classes_but_keeps_sibling_and_alternative_matches() {
@@ -1221,6 +1273,7 @@ impl SelectorBuckets {
                 BucketKey::Id(id) => self.by_id.entry(id).or_default(),
                 BucketKey::Class(class) => self.by_class.entry(class).or_default(),
                 BucketKey::Type(t) => self.by_type.entry(t).or_default(),
+                BucketKey::Attribute(name) => self.by_attr.entry(name).or_default(),
                 BucketKey::Universal => &mut self.universal,
             }
             .push(Entry {
@@ -1991,6 +2044,9 @@ pub(crate) fn compute_element_style<'a>(
             consider(e);
         }
     }
+    for e in index.attribute_entries(el) {
+        consider(e);
+    }
     for e in &index.universal {
         consider(e);
     }
@@ -2614,7 +2670,7 @@ fn cascade_pseudo(
 /// the same set `cascade_node` considers. Returned in bucket order; callers filter + sort.
 pub(crate) fn candidate_entries<'i, 'a>(
     index: &'i SelectorIndex<'a>,
-    el: &dom::ElementData,
+    el: &'i dom::ElementData,
 ) -> Vec<&'i Entry> {
     let mut out: Vec<&'i Entry> = Vec::new();
     if let Some(id) = el.id() {
@@ -2631,6 +2687,7 @@ pub(crate) fn candidate_entries<'i, 'a>(
     if let Some(bucket) = index.by_type.get(&tag_lower) {
         out.extend(bucket.iter());
     }
+    out.extend(index.attribute_entries(el));
     out.extend(index.universal.iter());
     out
 }
