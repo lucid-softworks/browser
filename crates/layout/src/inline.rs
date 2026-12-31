@@ -567,17 +567,17 @@ pub(crate) fn layout_inline_children(
                     style::VerticalAlign::Sub => run_fs * 0.3,
                     _ => 0.0,
                 };
-                let measure_fs = if run_fs > 0.0 { run_fs } else { line_font };
-                let mut tb = LayoutBox::new(BoxContent::Text(text), r.style, r.node);
-                let fam = tb.style.font_family.as_deref().map(|s| s.to_string());
+                // Match line breaking even for font-size: 0. The line's fallback
+                // font metrics must not give hidden text a visible hit area.
                 let w = run_width(
                     measurer,
-                    &tb_text(&tb),
-                    measure_fs,
-                    tb.style.font_weight,
+                    &text,
+                    run_fs,
+                    r.style.font_weight,
                     ls,
-                    fam.as_deref(),
+                    r.style.font_family.as_deref(),
                 );
+                let mut tb = LayoutBox::new(BoxContent::Text(text), r.style, r.node);
                 tb.dimensions.content = Rect {
                     x: line_x + r.start_off,
                     y: y + text_offset + voff,
@@ -791,6 +791,7 @@ pub(crate) fn run_width(
 }
 
 /// Helper to read the text out of a Text box (for measuring).
+#[cfg(test)]
 pub(crate) fn tb_text(b: &LayoutBox) -> String {
     match &b.content {
         BoxContent::Text(t) => t.clone(),
