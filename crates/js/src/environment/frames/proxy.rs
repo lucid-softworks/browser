@@ -283,7 +283,8 @@ fn blank_document(ctx: &mut Ctx, el: &Value) -> Js {
 }
 pub(super) fn content(ctx: &mut Ctx, el: &Value, key: &str) -> Js {
     let id = ctx.member_get(el, "__node")?;
-    if let Some(node) = wrappers::node_id(ctx, &id) {
+    let node = wrappers::node_id(ctx, &id);
+    if let Some(node) = node {
         if host_state(ctx)
             .pending_blank_frames
             .borrow_mut()
@@ -302,9 +303,9 @@ pub(super) fn content(ctx: &mut Ctx, el: &Value, key: &str) -> Js {
             && (window_requested || flag(ctx, el, "isConnected")?)
         {
             navigation::load(ctx, el, "navigate", false)?;
-        } else if window_requested {
-            // Detached srcdoc elements get an initial empty context. Their
-            // author scripts must wait until insertion.
+        } else if window_requested || node.is_some_and(|node| observers::frame_deferred(ctx, node))
+        {
+            // Detached and deferred frames expose an empty document until navigation.
             if !flag(ctx, el, "__cwin")? {
                 let id = ctx.member_get(el, "__node")?;
                 call(
@@ -317,7 +318,11 @@ pub(super) fn content(ctx: &mut Ctx, el: &Value, key: &str) -> Js {
                 hidden(ctx, &doc, "defaultView", win.clone())?;
                 hidden(ctx, el, "__cwin", win)?;
             }
-            return ctx.member_get(el, "__cwin");
+            return if window_requested {
+                ctx.member_get(el, "__cwin")
+            } else {
+                blank_document(ctx, el)
+            };
         }
     }
     if window_requested {

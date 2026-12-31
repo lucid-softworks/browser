@@ -66,11 +66,8 @@ pub(super) fn load_inner(
         && matches!(attr(ctx, el, "loading")?, Value::Str(s) if s.eq_ignore_ascii_case("lazy"))
         && matches!(&host_state(ctx).doc.borrow().get(node).data, dom::NodeData::Element(e) if e.tag == "iframe")
     {
-        // Keep the initial empty browsing context accessible and let normal
-        // subtree removal discard the pending observation with the frame.
-        if !flag(ctx, el, "__history")? {
-            proxy::content(ctx, el, "contentWindow")?;
-        }
+        // The first contentWindow or contentDocument read can materialize
+        // about:blank. Creating it here would force layout before intersection.
         begin_load(ctx, el)?;
         return observers::defer_frame(ctx, el, node);
     }

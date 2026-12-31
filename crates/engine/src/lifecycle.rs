@@ -1286,11 +1286,13 @@ impl Engine {
                                 &mut console,
                             );
                             self.load_web_fonts(&early_styles, &base, &final_doc);
-                            // The session cannot measure custom faces or size child
-                            // browsing contexts without the engine's geometry.
+                            // Custom faces and eager child contexts need engine geometry.
+                            // Lazy frames can wait for the first intersection update,
+                            // or force layout in the session on an earlier script read.
                             let needs_geometry = !self.font_faces.is_empty() ||
                                 (0..final_doc.len()).any(|i| matches!(&final_doc.get(dom::NodeId(i)).data,
-                                    dom::NodeData::Element(el) if matches!(el.tag.as_str(), "iframe" | "frame")));
+                                    dom::NodeData::Element(el) if el.tag == "frame" || (el.tag == "iframe"
+                                        && !el.attrs.get("loading").is_some_and(|v| v.eq_ignore_ascii_case("lazy")))));
                             let mut seed = if needs_geometry {
                                 compute_initial_rects(
                                     &final_doc,

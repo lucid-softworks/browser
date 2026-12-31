@@ -51,6 +51,10 @@ pub(super) fn defer_frame(ctx: &mut Ctx, el: &Value, node: NodeId) -> Js<()> {
     Ok(())
 }
 
+pub(super) fn frame_deferred(ctx: &Ctx, node: NodeId) -> bool {
+    registry(ctx).lazy_frames.borrow().contains_key(&node.0)
+}
+
 pub(super) fn cancel_frame(ctx: &mut Ctx, node: NodeId) -> Js<bool> {
     let reg = registry(ctx);
     let Some(id) = reg.lazy_frames.borrow_mut().remove(&node.0) else {
