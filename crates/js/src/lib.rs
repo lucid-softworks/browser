@@ -1077,6 +1077,38 @@ mod tests {
     }
 
     #[test]
+    fn cached_dom_reads_follow_prototype_changes_and_keep_the_receiver() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const a = document.createElement("a"), b = document.createElement("a");
+            document.body.appendChild(a);
+            function parent(node) { return node.parentNode; }
+            function append(node) { return node.appendChild; }
+            const original = Node.prototype.appendChild;
+            for (let i = 0; i < 100; ++i) {
+                if (parent(a) !== document.body || parent(b) !== null ||
+                    append(a) !== original) throw new Error("wrong receiver");
+            }
+            Object.defineProperty(Element.prototype, "parentNode", {
+                configurable: true, get() { return this; }
+            });
+            const shadowed = parent(a) === a && parent(b) === b;
+            delete Element.prototype.parentNode;
+            Node.prototype.appendChild = function () { return this; };
+            const replaced = append(a).call(b) === b;
+            Node.prototype.appendChild = original;
+            append(a).call(b, a);
+            shadowed && replaced && parent(a) === b && parent(b) === null
+            "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].value.as_deref(), Some("true"), "{out:?}");
+    }
+
+    #[test]
     fn borrowed_frame_attribute_methods_use_the_receivers_document() {
         let out = env_eval(
             "https://example.test/",
