@@ -1,27 +1,12 @@
-//! Headless embedder helpers for hosting Untitled Browser inside external shells without
-//! depending on the desktop GUI crate: hit-testing, tooltips, IME preedit/caret queries, favicon
-//! page loading, `<input type="file">` chooser completion, trusted Rust-native credential form
-//! detection/autofill/save, and pure-Rust Flate PDF 1.5 export.
+//! Trusted file chooser and credential hooks for embedders.
 
 use std::collections::HashMap;
-use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-
-use flate2::write::ZlibEncoder;
-use flate2::Compression;
 
 pub use {dom, js, net, paint, style, wurl};
 
 use crate::{Engine, LoadState};
-
-/// Semantic cursor hint reported for a viewport device-pixel coordinate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CursorHint {
-    Default,
-    Pointer,
-    Text,
-}
 
 /// Request emitted when user activation clicks an `<input type="file">` element.
 #[derive(Clone, Debug)]
@@ -102,18 +87,6 @@ impl Engine {
     pub fn set_file_chooser_handler(&mut self, handler: Option<FileChooserHandler>) {
         self.pending_file_chooser = None;
         self.file_chooser_handler = handler;
-    }
-
-    /// Like `load_page_with_body`, but also fetches the document's `<link rel="icon">` favicon so
-    /// embedders with client-drawn tab strips receive site icons.
-    pub fn load_page_with_icon(
-        &mut self,
-        url: &str,
-        body: Option<&str>,
-        mut preview: impl FnMut(crate::Framebuffer),
-    ) -> i32 {
-        self.prepare_navigation();
-        self.load_url_inner(url, true, Some(&mut preview), None, body)
     }
 
     pub(crate) fn activate_file_chooser(
@@ -227,62 +200,8 @@ impl Engine {
         changed
     }
 
-    /// Returns `(resolved_href, suggested_name)` when `(x, y)` hits an `<a href download>` link.
-    pub fn download_link_at(&self, x: f32, y: f32) -> Option<(String, Option<String>)> {
-        let node = self.mouse_target(x, y)?;
-        let LoadState::Loaded {
-            doc: Some(doc),
-            url: page_url,
-            ..
-        } = &self.state
-        else {
-            return None;
-        };
-        let mut cur = Some(node);
-        while let Some(id) = cur {
-            if let dom::NodeData::Element(el) = &doc.get(id).data {
-                if el.tag.eq_ignore_ascii_case("a") && el.attrs.contains_key("download") {
-                    if let Some(href) = el.attrs.get("href").filter(|h| !h.trim().is_empty()) {
-                        let resolved = crate::resources::resolve_url(page_url, href)?;
-                        let suggested = el
-                            .attrs
-                            .get("download")
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty());
-                        return Some((resolved, suggested));
-                    }
-                }
-            }
-            cur = doc.get(id).parent;
-        }
-        None
-    }
-
-    /// Returns the nearest non-empty `title` attribute under viewport device-pixel `(x, y)`.
-    pub fn tooltip_at(&self, x: f32, y: f32) -> Option<String> {
-        let node = self.mouse_target(x, y)?;
-        let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
-            return None;
-        };
-        let mut cur = Some(node);
-        while let Some(id) = cur {
-            if let dom::NodeData::Element(el) = &doc.get(id).data {
-                if let Some(title) = el
-                    .attrs
-                    .get("title")
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(title.to_string());
-                }
-            }
-            cur = doc.get(id).parent;
-        }
-        None
-    }
-
     /// Returns the DOM node id of the currently focused control, if any.
-    pub fn focused_node_id(&self) -> Option<usize> {
+    fn focused_node_id(&self) -> Option<usize> {
         self.focused_node
             .map(|n| n.0)
             .or_else(|| self.js_context.focus_id())
@@ -299,16 +218,6 @@ impl Engine {
             r.width.max(1.0).round() as u32,
             r.height.max(1.0).round() as u32,
         ))
-    }
-
-    /// Returns the viewport device-pixel bounding rectangle `(x, y, width, height)` of the focused
-    /// editable text input, if any.
-    pub fn focused_input_rect(&self) -> Option<(i32, i32, u32, u32)> {
-        if !self.has_text_focus() {
-            return None;
-        }
-        let id = self.focused_node_id()?;
-        self.node_viewport_rect(id)
     }
 
     /// Trusted Rust-native credential form detection for the currently focused `<input>`.
@@ -410,230 +319,6 @@ impl Engine {
         }
         changed
     }
-
-    /// Replaces the trailing `remove_chars` characters of the currently focused text input with
-    /// `insert_text` and fires `input` (for IME composition preedit and commit).
-    pub fn replace_focused_tail(&mut self, remove_chars: usize, insert_text: &str) -> bool {
-        let _host = self.js_context.enter();
-        let Some(node_id) = self.focused_node_id() else {
-            return false;
-        };
-        let Some(session) = &self.session else {
-            return false;
-        };
-        let (changed, mut snapshot, console) =
-            session.replace_input_tail(node_id, remove_chars, insert_text);
-        snapshot.prune_invalid();
-        if let LoadState::Loaded {
-            doc, console: c, ..
-        } = &mut self.state
-        {
-            *doc = Some(snapshot);
-            c.extend(console);
-            self.layout_cache = None;
-        }
-        changed
-    }
-
-    /// Returns a semantic cursor shape for viewport device-pixel `(x, y)` based on the hit DOM node.
-    pub fn cursor_at(&self, x: f32, y: f32) -> CursorHint {
-        if self.link_at(x, y).is_some() {
-            return CursorHint::Pointer;
-        }
-        let Some(node) = self.mouse_target(x, y) else {
-            return CursorHint::Default;
-        };
-        let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
-            return CursorHint::Default;
-        };
-        let mut cur = Some(node);
-        while let Some(id) = cur {
-            if let dom::NodeData::Element(el) = &doc.get(id).data {
-                match el.tag.as_str() {
-                    "button" | "select" | "summary" | "label" => return CursorHint::Pointer,
-                    "textarea" => return CursorHint::Text,
-                    "input" => {
-                        let ty = el.attrs.get("type").map(|s| s.to_ascii_lowercase());
-                        return match ty.as_deref() {
-                            Some(
-                                "button" | "submit" | "reset" | "checkbox" | "radio" | "file"
-                                | "range" | "color",
-                            ) => CursorHint::Pointer,
-                            _ => CursorHint::Text,
-                        };
-                    }
-                    _ => {
-                        if el
-                            .attrs
-                            .get("contenteditable")
-                            .is_some_and(|v| !v.eq_ignore_ascii_case("false"))
-                        {
-                            return CursorHint::Text;
-                        }
-                    }
-                }
-            }
-            cur = doc.get(id).parent;
-        }
-        CursorHint::Default
-    }
-
-    /// Returns the resolved image URL if viewport device-pixel `(x, y)` hits an `<img>` element.
-    pub fn image_at(&self, x: f32, y: f32) -> Option<String> {
-        let node = self.mouse_target(x, y)?;
-        let LoadState::Loaded {
-            doc: Some(doc),
-            url: page_url,
-            ..
-        } = &self.state
-        else {
-            return None;
-        };
-        let mut cur = Some(node);
-        while let Some(id) = cur {
-            if let dom::NodeData::Element(el) = &doc.get(id).data {
-                if el.tag == "img" {
-                    if let Some(src) = el
-                        .attrs
-                        .get("src")
-                        .map(|s| s.trim())
-                        .filter(|s| !s.is_empty())
-                    {
-                        return crate::resources::resolve_url(page_url, src);
-                    }
-                }
-            }
-            cur = doc.get(id).parent;
-        }
-        None
-    }
-
-    /// Returns whether viewport device-pixel `(x, y)` hits an editable text input or contenteditable element.
-    pub fn is_editable_at(&self, x: f32, y: f32) -> bool {
-        self.cursor_at(x, y) == CursorHint::Text
-    }
-}
-
-/// Encodes one or more straight-alpha RGBA8 page rasters into a valid PDF 1.5 document using
-/// Flate-compressed RGB image streams (alpha composited onto white).
-pub fn write_rgba_pages_pdf(
-    pages: &[(u32, u32, &[u8])],
-    title: &str,
-    out: &mut impl Write,
-) -> io::Result<()> {
-    struct Counter<W> {
-        inner: W,
-        written: usize,
-    }
-    impl<W: Write> Write for Counter<W> {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            let n = self.inner.write(buf)?;
-            self.written += n;
-            Ok(n)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            self.inner.flush()
-        }
-    }
-
-    let mut w = Counter {
-        inner: out,
-        written: 0,
-    };
-    w.write_all(b"%PDF-1.5\n%\xE2\xE3\xCF\xD3\n")?;
-
-    let mut offsets: Vec<usize> = vec![0];
-    let page_count = pages.len();
-    let catalog_id = 1usize;
-    let pages_id = 2usize;
-    let info_id = 3usize;
-    let first_page_id = 4usize;
-
-    let mut page_ids = Vec::with_capacity(page_count);
-    for i in 0..page_count {
-        page_ids.push(first_page_id + i * 3);
-    }
-
-    offsets.push(w.written);
-    write!(
-        w,
-        "{catalog_id} 0 obj\n<< /Type /Catalog /Pages {pages_id} 0 R >>\nendobj\n"
-    )?;
-
-    offsets.push(w.written);
-    write!(w, "{pages_id} 0 obj\n<< /Type /Pages /Kids [")?;
-    for id in &page_ids {
-        write!(w, " {id} 0 R")?;
-    }
-    write!(w, " ] /Count {page_count} >>\nendobj\n")?;
-
-    let escaped_title = title
-        .replace('\\', "\\\\")
-        .replace('(', "\\(")
-        .replace(')', "\\)");
-    offsets.push(w.written);
-    write!(
-        w,
-        "{info_id} 0 obj\n<< /Title ({escaped_title}) /Producer (Untitled Browser) >>\nendobj\n"
-    )?;
-
-    for (i, &(pw, ph, rgba)) in pages.iter().enumerate() {
-        let page_id = first_page_id + i * 3;
-        let content_id = page_id + 1;
-        let image_id = page_id + 2;
-
-        let width_pt = (pw.max(1) as f64) * 72.0 / 96.0;
-        let height_pt = (ph.max(1) as f64) * 72.0 / 96.0;
-
-        let mut rgb = Vec::with_capacity((pw as usize) * (ph as usize) * 3);
-        for px in rgba.as_chunks::<4>().0 {
-            let a = u16::from(px[3]);
-            let inv = 255 - a;
-            rgb.push(((u16::from(px[0]) * a + 255 * inv) / 255) as u8);
-            rgb.push(((u16::from(px[1]) * a + 255 * inv) / 255) as u8);
-            rgb.push(((u16::from(px[2]) * a + 255 * inv) / 255) as u8);
-        }
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(&rgb)?;
-        let compressed = encoder.finish()?;
-
-        offsets.push(w.written);
-        write!(
-            w,
-            "{page_id} 0 obj\n<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 {width_pt:.2} {height_pt:.2}] \
-             /Resources << /XObject << /Im0 {image_id} 0 R >> >> /Contents {content_id} 0 R >>\nendobj\n"
-        )?;
-
-        let content = format!("q {width_pt:.2} 0 0 {height_pt:.2} 0 0 cm /Im0 Do Q\n");
-        offsets.push(w.written);
-        write!(
-            w,
-            "{content_id} 0 obj\n<< /Length {} >>\nstream\n{content}endstream\nendobj\n",
-            content.len()
-        )?;
-
-        offsets.push(w.written);
-        write!(
-            w,
-            "{image_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {pw} /Height {ph} \
-             /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
-            compressed.len()
-        )?;
-        w.write_all(&compressed)?;
-        w.write_all(b"\nendstream\nendobj\n")?;
-    }
-
-    let xref_offset = w.written;
-    write!(w, "xref\n0 {}\n0000000000 65535 f \n", offsets.len())?;
-    for offset in offsets.iter().skip(1) {
-        writeln!(w, "{offset:010} 00000 n ")?;
-    }
-    write!(
-        w,
-        "trailer\n<< /Size {} /Root {catalog_id} 0 R /Info {info_id} 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
-        offsets.len()
-    )?;
-    w.flush()
 }
 
 #[cfg(test)]
@@ -642,18 +327,7 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
-    fn writes_valid_pdf_header_and_trailer() {
-        let rgba = vec![255u8; 4 * 4 * 4];
-        let mut pdf = Vec::new();
-        write_rgba_pages_pdf(&[(4, 4, &rgba)], "Test (Page)", &mut pdf).expect("pdf write");
-        assert!(pdf.starts_with(b"%PDF-1.5\n"));
-        assert!(pdf.ends_with(b"%%EOF\n"));
-        let text = String::from_utf8_lossy(&pdf);
-        assert!(text.contains("/Title (Test \\(Page\\))"));
-    }
-
-    #[test]
-    fn file_chooser_ime_and_trusted_credentials_end_to_end() {
+    fn file_chooser_and_trusted_credentials_end_to_end() {
         let mut engine = Engine::new();
         engine.set_viewport(800, 600, 1.0);
 
@@ -691,19 +365,7 @@ mod tests {
 
         assert!(engine.focus_text_field(u_id));
         let _ = engine.render();
-        assert!(engine.focused_input_rect().is_some());
-
-        // IME preedit replacement & commit
-        assert!(engine.replace_focused_tail(0, "al"));
-        assert_eq!(
-            engine.console_eval("document.getElementById('u').value"),
-            "al"
-        );
-        assert!(engine.replace_focused_tail(2, "alice"));
-        assert_eq!(
-            engine.console_eval("document.getElementById('u').value"),
-            "alice"
-        );
+        assert!(engine.node_viewport_rect(u_id).is_some());
 
         // Trusted Rust-native credential form detection, fill & save
         let cred_form = engine.cred_form_for_focused().expect("detected cred form");
@@ -765,7 +427,23 @@ mod tests {
         let mut sample = std::env::temp_dir();
         sample.push(format!("untitled_upload_{}.txt", std::process::id()));
         std::fs::write(&sample, b"uploaded-data").unwrap();
+        engine.console_eval(
+            r#"
+            window.fileEvents = [];
+            const upload = document.getElementById('f');
+            upload.addEventListener('input', () => fileEvents.push('input'));
+            upload.addEventListener('change', () => fileEvents.push('change'));
+            Object.defineProperty(upload, 'files', {configurable: true, set() { fileEvents.push('setter'); }});
+            window.File = function() { fileEvents.push('constructor'); };
+        "#,
+        );
         assert!(engine.complete_file_chooser(req.id, Some(std::slice::from_ref(&sample))));
+        assert_eq!(engine.console_eval("fileEvents.join(',')"), "input,change");
+        assert_eq!(
+            engine.console_eval("Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'files').get.call(document.getElementById('f'))[0].size"),
+            "13"
+        );
+        engine.console_eval("delete document.getElementById('f').files");
         // Single-use: duplicate completion for the same request id must return false.
         assert!(!engine.complete_file_chooser(req.id, Some(std::slice::from_ref(&sample))));
         assert_eq!(

@@ -861,38 +861,26 @@ impl Session {
     ) -> (bool, dom::Document, Vec<String>) {
         let (out, doc, console) = self.run(move |ctx| {
             let id = dom::NodeId(node_id);
-            let valid = {
-                let state = host_state(ctx);
-                let doc = state.doc.borrow();
-                is_live_file_input(&doc, id)
-            };
-            if !valid {
-                return Ok(Value::Bool(false));
-            }
-            let el = creation::document::wrap(ctx, id)?;
-            let mut js_files = Vec::with_capacity(files.len());
-            let first_name = files.first().map(|(n, _, _)| n.clone());
-            let file_ctor = global(ctx, "File")?;
+            let first_name = files.first().map(|(name, _, _)| name.clone());
+            let mut selected = Vec::with_capacity(files.len());
             for (name, mime, bytes) in files {
-                let ab = environment::blob::buffer(ctx, &bytes)?;
-                let parts = ctx.make_array(vec![ab]);
-                let opts = object(ctx, &[("type", Value::str(mime))])?;
-                let file =
-                    ctx.construct_value(file_ctor.clone(), &[parts, Value::str(name), opts])?;
-                js_files.push(file);
+                selected.push(environment::blob::native_file(ctx, name, mime, &bytes)?);
             }
-            let arr = ctx.make_array(js_files);
+            let arr = ctx.make_array(selected);
             let list = collections::files::file_list(ctx, arr)?;
-            ctx.member_set(&el, "files", list)?;
-            let fake_value = first_name
-                .map(|n| format!("C:\\fakepath\\{n}"))
-                .unwrap_or_default();
-            if let dom::NodeData::Element(data) =
-                &mut host_state(ctx).doc.borrow_mut().get_mut(id).data
+            let state = host_state(ctx);
             {
-                data.value = Some(fake_value);
+                let mut doc = state.doc.borrow_mut();
+                if !is_live_file_input(&doc, id) {
+                    return Ok(Value::Bool(false));
+                }
+                collections::files::store(ctx, id, &list);
+                if let dom::NodeData::Element(data) = &mut doc.get_mut(id).data {
+                    data.value = first_name.map(|name| format!("C:\\fakepath\\{name}"));
+                }
             }
-            host_state(ctx).bump_dom_version();
+            state.bump_dom_version();
+            let el = creation::document::wrap(ctx, id)?;
             for ev_name in ["input", "change"] {
                 let ev = environment::event(
                     ctx,
@@ -968,54 +956,6 @@ impl Session {
                     let _ = invoke(ctx, &el, "dispatchEvent", &[ev]);
                 }
             }
-            Ok(Value::Bool(true))
-        });
-        (out.value.as_deref() == Some("true"), doc, console)
-    }
-
-    /// Replaces the trailing `remove_chars` characters of focused text input `node_id` with
-    /// `insert_text` and dispatches an `input` event (used for IME preedit composition & commit).
-    pub fn replace_input_tail(
-        &self,
-        node_id: usize,
-        remove_chars: usize,
-        insert_text: &str,
-    ) -> (bool, dom::Document, Vec<String>) {
-        let insert_text = insert_text.to_owned();
-        let (out, doc, console) = self.run(move |ctx| {
-            let id = dom::NodeId(node_id);
-            let exists = id.0 < host_state(ctx).doc.borrow().len();
-            if !exists {
-                return Ok(Value::Bool(false));
-            }
-            let el = creation::document::wrap(ctx, id)?;
-            let current = ctx
-                .member_get(&el, "value")
-                .ok()
-                .and_then(|v| ctx.coerce_string(&v).ok().map(|s| s.to_string()))
-                .unwrap_or_default();
-            let mut chars: Vec<char> = current.chars().collect();
-            let keep = chars.len().saturating_sub(remove_chars);
-            chars.truncate(keep);
-            let mut next: String = chars.into_iter().collect();
-            next.push_str(&insert_text);
-            ctx.member_set(&el, "value", Value::str(&next))?;
-            if let dom::NodeData::Element(data) =
-                &mut host_state(ctx).doc.borrow_mut().get_mut(id).data
-            {
-                data.value = Some(next);
-            }
-            host_state(ctx).bump_dom_version();
-            let ev = environment::event(
-                ctx,
-                "Event",
-                "input",
-                &[
-                    ("bubbles", Value::Bool(true)),
-                    ("cancelable", Value::Bool(false)),
-                ],
-            )?;
-            let _ = invoke(ctx, &el, "dispatchEvent", &[ev]);
             Ok(Value::Bool(true))
         });
         (out.value.as_deref() == Some("true"), doc, console)

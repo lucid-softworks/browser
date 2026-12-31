@@ -985,7 +985,7 @@ impl Engine {
         net::clear_network_log(); // devtools Network tab tracks this navigation's requests
     }
 
-    pub(crate) fn load_url_inner(
+    fn load_url_inner(
         &mut self,
         url: &str,
         fetch_icon: bool,

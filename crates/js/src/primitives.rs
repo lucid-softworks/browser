@@ -369,6 +369,12 @@ fn prim_set_input_value(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeRetur
     let state = host_state(scope);
     if let Some(node) = node {
         if let dom::NodeData::Element(element) = &mut state.doc.borrow_mut().get_mut(node).data {
+            if environment::input::kind(element) == "file" {
+                if !value.is_empty() {
+                    return;
+                }
+                state.file_lists.borrow_mut().remove(&node);
+            }
             element.value = Some(value);
         }
         state.bump_dom_version();

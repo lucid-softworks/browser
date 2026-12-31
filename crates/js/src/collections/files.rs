@@ -24,22 +24,18 @@ pub(super) fn check(ctx: &mut Ctx, bag: &Value) -> Js<()> {
     Ok(())
 }
 
-fn store(ctx: &mut Ctx, id: dom::NodeId, list: &Value) {
-    if let Some(weak) = lumen::embed::WeakObject::new(list) {
-        host_state(ctx).file_lists.borrow_mut().insert(id, weak);
-    }
+pub(crate) fn store(ctx: &mut Ctx, id: dom::NodeId, list: &Value) {
+    host_state(ctx)
+        .file_lists
+        .borrow_mut()
+        .insert(id, list.clone());
 }
 
 fn get(ctx: &mut Ctx, obj: Value, _: &[Value]) -> Js {
     let Some(id) = input(ctx, &obj)? else {
         return Ok(Null);
     };
-    if let Some(list) = host_state(ctx)
-        .file_lists
-        .borrow()
-        .get(&id)
-        .and_then(|w| w.upgrade())
-    {
+    if let Some(list) = host_state(ctx).file_lists.borrow().get(&id).cloned() {
         return Ok(list);
     }
     let empty = ctx.make_array(vec![]);

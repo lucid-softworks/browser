@@ -103,7 +103,7 @@ struct HostState {
     // Bidirectional template element ↔ content fragment IDs. No JS wrappers are retained.
     template_pairs: RefCell<HashMap<dom::NodeId, dom::NodeId>>,
     adopted_template_contents: RefCell<std::collections::HashSet<dom::NodeId>>,
-    file_lists: RefCell<HashMap<dom::NodeId, lumen::embed::WeakObject>>,
+    file_lists: RefCell<HashMap<dom::NodeId, Value>>,
     // Initial empty documents waiting for first access or navigation.
     pending_blank_frames: RefCell<std::collections::HashSet<dom::NodeId>>,
     node_wrappers: RefCell<HashMap<dom::NodeId, lumen::embed::WeakObject>>,
