@@ -2204,7 +2204,11 @@ fn single_gradient(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> st
             } else {
                 a.sin()
             };
-            diry = -a.cos();
+            diry = if angle_deg.abs() % 180.0 == 90.0 {
+                0.0
+            } else {
+                -a.cos()
+            };
             // Projection length so the gradient spans corner-to-corner along the axis.
             half_len = (dw * dirx.abs() + dh * diry.abs()) * 0.5;
             (stops, false)
@@ -2327,6 +2331,35 @@ pub(crate) fn paint_gradient_fill(
     let sample = gradient_sampler(grad, dst);
     let vertical =
         matches!(grad, style::Gradient::Linear { angle_deg, .. } if angle_deg % 180.0 == 0.0);
+    // Horizontal gradients have the same source colors on every scanline.
+    // Blend separately because the backdrop and rounded clip can vary by row.
+    if y1 - y0 > 1
+        && matches!(grad, style::Gradient::Linear { angle_deg, .. } if angle_deg.abs() % 180.0 == 90.0)
+    {
+        let colors: Vec<_> = (x0..x1)
+            .map(|x| {
+                let c = sample(x as f32 + 0.5, y0 as f32 + 0.5);
+                Color {
+                    r: c.r,
+                    g: c.g,
+                    b: c.b,
+                    a: scale_alpha(c.a, opacity),
+                }
+            })
+            .collect();
+        for y in y0..y1 {
+            let start = y as usize * fb.stride as usize + x0 as usize * 4;
+            let pixels = &mut fb.pixels[start..start + colors.len() * 4];
+            for ((x, pixel), &color) in (x0..x1).zip(pixels.as_chunks_mut::<4>().0).zip(&colors) {
+                if color.a != 0
+                    && (r == 0.0 || inside_round_rect(x as f32 + 0.5, y as f32 + 0.5, dst, r))
+                {
+                    blend_pixel(pixel, color);
+                }
+            }
+        }
+        return;
+    }
     for y in y0..y1 {
         let py = y as f32 + 0.5;
         if vertical {

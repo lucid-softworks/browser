@@ -12926,6 +12926,21 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_gradient_preserves_hard_stops_alpha_and_corners() {
+        let fb = render_html(
+            r#"<body style="margin:0;background:white"><div style="height:200px;border-radius:10px;background:linear-gradient(-90deg,black 50%,rgba(255,0,0,0.5) 50%)"></div></body>"#,
+            101,
+            200,
+        );
+        assert_eq!(px_rgb(&fb, 100, 0), [255, 255, 255]);
+        assert_eq!(px_rgb(&fb, 99, 100), [0, 0, 0]);
+        let pink = px_rgb(&fb, 49, 100);
+        assert_eq!(pink[0], 255);
+        assert!((126..=129).contains(&pink[1]));
+        assert_eq!(px_rgb(&fb, 50, 0), px_rgb(&fb, 50, 199));
+    }
+
+    #[test]
     fn vertical_gradient_preserves_rounded_corners_and_uniform_rows() {
         let fb = render_html(
             r#"<body style="margin:0;background:white"><div style="height:60px;border-radius:15px;background:linear-gradient(180deg,black,red)"></div></body>"#,
