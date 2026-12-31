@@ -566,9 +566,11 @@ fn agent() -> &'static ureq::Agent {
 /// A sibling of [`agent`] configured to NOT follow redirects (`redirects(0)`). ureq's redirect
 /// policy is agent-level, so no-redirect requests (CORS preflights) use this pooled agent instead;
 /// a 3xx then surfaces as a normal 3xx response rather than being transparently followed.
-fn agent_no_redirect() -> &'static ureq::Agent {
+fn agent_no_redirect(image_batch: bool) -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
+    static IMAGES: OnceLock<ureq::Agent> = OnceLock::new();
+    let pool = if image_batch { &IMAGES } else { &AGENT };
+    pool.get_or_init(|| {
         let mut builder = ureq::AgentBuilder::new()
             .resolver(gateway::socket_addresses)
             .timeout_connect(std::time::Duration::from_secs(10))
@@ -1137,6 +1139,19 @@ pub fn fetch_page_resource(url: &str) -> Result<Response, String> {
     )
 }
 
+/// Keep concurrent image batches off the blocking stylesheet connection,
+/// including on revalidation. Apply the same explicit redirect policy.
+pub fn fetch_batch_image(url: &str) -> Result<Response, String> {
+    buffered_request(
+        "GET",
+        url,
+        None,
+        &[],
+        RequestKind::ImageBatch,
+        RequestOpts::default(),
+    )
+}
+
 fn buffered_request(
     method: &str,
     url: &str,
@@ -1276,6 +1291,7 @@ enum RequestKind<'a> {
     Media(&'a OnceLock<MediaReader>),
     Resource,
     PageResource,
+    ImageBatch,
     Bounded(usize),
     Navigation(Option<std::time::Instant>),
 }
@@ -1286,9 +1302,10 @@ const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 // has its own caller-supplied deadline and a media stream can outlive it.
 fn request_deadline(kind: RequestKind, start: std::time::Instant) -> Option<std::time::Instant> {
     match kind {
-        RequestKind::Resource | RequestKind::PageResource | RequestKind::Bounded(_) => {
-            Some(start + REQUEST_TIMEOUT)
-        }
+        RequestKind::Resource
+        | RequestKind::ImageBatch
+        | RequestKind::PageResource
+        | RequestKind::Bounded(_) => Some(start + REQUEST_TIMEOUT),
         RequestKind::Navigation(end) => end,
         RequestKind::Media(_) => None,
     }
@@ -1612,7 +1629,10 @@ fn request_streaming_inner(
     // a missing response. Fetch/XHR and navigations need the actual body.
     let missing_key = memory_key.filter(|_| {
         anonymous
-            && matches!(kind, RequestKind::Resource | RequestKind::PageResource)
+            && matches!(
+                kind,
+                RequestKind::Resource | RequestKind::ImageBatch | RequestKind::PageResource
+            )
             && !url.contains('@')
             && url.len() <= 4096
     });
@@ -1638,7 +1658,8 @@ fn request_streaming_inner(
     };
     // ureq ties redirect policy to the pool. Follow hops explicitly for
     // documents and their page resources, selecting cookies per URL.
-    let manual_redirects = navigation || matches!(kind, RequestKind::PageResource);
+    let manual_redirects =
+        navigation || matches!(kind, RequestKind::PageResource | RequestKind::ImageBatch);
     let mut conditional =
         memory_key.and_then(|key| revisit::conditional(key, url, navigation, &cookie_header));
     let mut destination = conditional
@@ -1683,7 +1704,7 @@ fn request_streaming_inner(
         let ag = if opts.follow_redirects && !manual_redirects && conditional.is_none() {
             agent()
         } else {
-            agent_no_redirect()
+            agent_no_redirect(matches!(kind, RequestKind::ImageBatch))
         };
         // A default header is sent only when the caller did not set one of its own (case-insensitive)
         // — an author-supplied `Accept` / `Accept-Language` (e.g. an XHR `setRequestHeader`) must be
@@ -2897,6 +2918,7 @@ mod tests {
         for kind in [
             RequestKind::Resource,
             RequestKind::PageResource,
+            RequestKind::ImageBatch,
             RequestKind::Bounded(64),
         ] {
             let end = request_deadline(kind, start).unwrap();
@@ -3104,6 +3126,7 @@ mod tests {
     #[test]
     fn page_resource_reselects_cookies_after_redirect() {
         check_redirect_cookies(|url| fetch_page_resource(url).unwrap().final_url);
+        check_redirect_cookies(|url| fetch_batch_image(url).unwrap().final_url);
     }
 
     #[test]

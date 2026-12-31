@@ -620,10 +620,19 @@ struct SheetKey {
 const PARALLEL_SHEET_BYTES: usize = 32 * 1024;
 type ParseJob = Box<dyn FnOnce() + Send>;
 
+fn share_sheet_connection(first: &str, next: &str) -> bool {
+    first != next
+        && first.starts_with("https://")
+        && wurl::Url::parse(first)
+            .is_ok_and(|a| wurl::Url::parse(next).is_ok_and(|b| a.origin() == b.origin()))
+}
+
 struct SheetParsers<'scope, 'env> {
     scope: &'scope std::thread::Scope<'scope, 'env>,
     downloads:
         HashMap<String, std::thread::ScopedJoinHandle<'scope, Result<net::Response, String>>>,
+    // Wake one same-origin sibling as soon as the first response is drained.
+    waiting: Option<(String, std::sync::mpsc::Sender<()>)>,
     limit: usize,
     workers: Vec<std::sync::mpsc::SyncSender<ParseJob>>,
     sheets: Vec<css::Stylesheet>,
@@ -635,6 +644,7 @@ impl<'scope, 'env> SheetParsers<'scope, 'env> {
         Self {
             scope,
             downloads: HashMap::new(),
+            waiting: None,
             limit: std::thread::available_parallelism().map_or(0, |n| (n.get() - 1).min(3)),
             workers: vec![],
             sheets: vec![],
@@ -646,14 +656,15 @@ impl<'scope, 'env> SheetParsers<'scope, 'env> {
     // it waits, reserving one visit per outstanding URL against the import cap.
     fn start_siblings<'a>(
         &mut self,
-        urls: impl Iterator<Item = &'a str>,
+        mut urls: impl Iterator<Item = &'a str>,
         css: &NavigationCss,
         visits: &SheetVisits,
     ) {
         if css.cache_only {
             return;
         }
-        for url in urls.skip(1) {
+        let Some(first) = urls.next() else { return };
+        for (index, url) in urls.enumerate() {
             if self.downloads.len() >= 5
                 || visits.seen.len() + self.downloads.len() + 1 >= MAX_EXTERNAL_STYLESHEETS
             {
@@ -668,9 +679,29 @@ impl<'scope, 'env> SheetParsers<'scope, 'env> {
             }
             let observer = net::NetworkObserver::current();
             let target = url.to_owned();
+            // A new TLS connection can cost several round trips. Give just
+            // the next sheet a chance to use the first one's socket. Other
+            // origins and remaining siblings still start immediately.
+            let wait = if index == 0
+                && self.waiting.is_none()
+                && !css.bodies.contains_key(first)
+                && share_sheet_connection(first, url)
+            {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.waiting = Some((first.to_owned(), tx));
+                Some(rx)
+            } else {
+                None
+            };
             if let Ok(job) = std::thread::Builder::new().spawn_scoped(self.scope, move || {
                 let _guard = observer.enter();
-                net::fetch(&target)
+                if let Some(rx) = wait {
+                    // A stalled first sheet must not serialize the downloads.
+                    let _ = rx.recv_timeout(std::time::Duration::from_millis(200));
+                    net::fetch_page_resource(&target)
+                } else {
+                    net::fetch(&target)
+                }
             }) {
                 self.downloads.insert(url.to_owned(), job);
             }
@@ -985,6 +1016,9 @@ impl NavigationCss {
                     Some(job) => job.join().expect("stylesheet download stopped"),
                     None => net::fetch_page_resource(url),
                 };
+                if let Some((_, tx)) = sheets.waiting.take_if(|(first, _)| first == url) {
+                    let _ = tx.send(());
+                }
                 match result {
                     Ok(resp) => (resp.body, resp.content_type),
                     Err(e) => {
@@ -1714,7 +1748,16 @@ pub(crate) fn load_images_cached(
 
     if !net_targets.is_empty() {
         // Share work so a slow response doesn't stall a whole chunk of thumbnails.
-        let n_threads = net_targets.len().min(MAX_CONCURRENT_IMAGE_FETCHES);
+        // Keep a burst of images from taking the document socket before
+        // blocking CSS. The separate pool can run a sixth worker while the
+        // document pool handles styles. Small batches retain warm validators.
+        let burst = net_targets.len() > MAX_CONCURRENT_IMAGE_FETCHES;
+        let fetch = if burst {
+            net::fetch_batch_image
+        } else {
+            net::fetch_page_resource
+        };
+        let n_threads = net_targets.len().min(MAX_CONCURRENT_IMAGE_FETCHES + 1);
         let queue = std::sync::Mutex::new(net_targets.into_iter());
         std::thread::scope(|s| {
             let handles: Vec<_> = (0..n_threads)
@@ -1725,7 +1768,7 @@ pub(crate) fn load_images_cached(
                         let _scope = observer.enter();
                         std::iter::from_fn(|| queue.lock().unwrap().next())
                             .map(|(node, url, is_object)| {
-                                let r = net::fetch_page_resource(&url).and_then(|resp| {
+                                let r = fetch(&url).and_then(|resp| {
                                     decode_src(
                                         &resp.body,
                                         &resp.content_type,
@@ -2712,6 +2755,24 @@ mod sheet_parser_tests {
         let text = decode_stylesheet(b"\xef\xbb\xbf@import url(//example.test/font.css);.book{}");
         assert_eq!(css::extract_imports(&text), ["//example.test/font.css"]);
         assert_eq!(&*decode_stylesheet("a\u{feff}{}".as_bytes()), "a\u{feff}{}");
+    }
+
+    #[test]
+    fn only_distinct_https_siblings_can_wait_for_socket_reuse() {
+        let first = "https://example.org/a.css";
+        assert!(share_sheet_connection(first, "https://example.org/b.css"));
+        for other in [
+            first,
+            "https://other.org/b.css",
+            "https://example.org:444/b.css",
+            "http://example.org/b.css",
+        ] {
+            assert!(!share_sheet_connection(first, other));
+        }
+        assert!(!share_sheet_connection(
+            "http://example.org/a.css",
+            "http://example.org/b.css"
+        ));
     }
 
     #[test]
