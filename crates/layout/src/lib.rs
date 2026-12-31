@@ -2332,6 +2332,24 @@ mod tests {
     }
 
     #[test]
+    fn zero_font_link_text_does_not_expand_the_line_bounds() {
+        let mut doc = dom::Document::new();
+        let p = doc.append_element(doc.root(), "p");
+        doc.append_child(p, dom::NodeData::Text("icon".into()));
+        let link = doc.append_element(p, "a");
+        let label = doc.append_child(link, dom::NodeData::Text("hidden label".into()));
+        let mut normal = block_style(true);
+        normal.font_size = 16.;
+        let mut hidden = block_style(false);
+        hidden.font_size = 0.;
+        let styles = HashMap::from([(p, normal), (link, hidden)]);
+        let tree = layout_document(&doc, &styles, 80., 100., &Stub, &HashMap::new(), None);
+        let run = find_box(&tree, &|b| b.node == Some(label)).unwrap();
+        assert_eq!(run.dimensions.content.width, 0.);
+        assert!(run.dimensions.content.x > 0.);
+    }
+
+    #[test]
     fn inline_anchor_text_box_carries_node() {
         // p > "foo " <a>"bar baz qux"</a> " end"  — the <a> wraps; its emitted line Text box(es)
         // must carry the <a>'s text node id so clicks map back to the link.
