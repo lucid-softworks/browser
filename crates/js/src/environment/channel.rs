@@ -56,6 +56,17 @@ fn worker(ctx: &mut Ctx, obj: &Value, args: &[Value]) -> Js {
         },
         _ => return Err(ctx.make_error("TypeError", "Worker options must be a dictionary")),
     };
+    let module = match arg(args, 1) {
+        Null | Undefined => false,
+        options => match ctx.member_get(options, "type")? {
+            Undefined => false,
+            kind => match ctx.coerce_string(&kind)?.as_ref() {
+                "classic" => false,
+                "module" => true,
+                _ => return Err(ctx.make_error("TypeError", "Invalid Worker type")),
+            },
+        },
+    };
     events::handlers::target(ctx, obj)?;
     for key in ["onmessage", "onmessageerror", "onerror"] {
         ctx.member_set(obj, key, Null)?;
@@ -70,28 +81,46 @@ fn worker(ctx: &mut Ctx, obj: &Value, args: &[Value]) -> Js {
     let ok = call(
         ctx,
         "__workerCreate",
-        &[Num(id), Value::str(href.clone()), source, name],
+        &[
+            Num(id),
+            Value::str(href.clone()),
+            source,
+            name,
+            Bool(module),
+        ],
     )?;
     if !ok.boolean_value(ctx) {
-        let task = ctx.new_native_fn(
-            "",
-            0,
-            Rc::new(move |ctx, obj, _| {
-                let ev = event(
-                    ctx,
-                    "ErrorEvent",
-                    "error",
-                    &[
-                        ("cancelable", Bool(true)),
-                        ("message", Value::str("Failed to load worker script")),
-                        ("filename", Value::str(href.clone())),
-                    ],
-                )?;
-                invoke(ctx, &obj, "dispatchEvent", &[ev])
-            }),
-        );
-        schedule(ctx, task, std::slice::from_ref(obj))?;
+        worker_error(ctx, id, href.to_string())?;
     }
+    Ok(Undefined)
+}
+
+pub(crate) fn worker_error(ctx: &mut Ctx, id: f64, href: String) -> Js {
+    let obj = ctx.member_get(&root(ctx, "worker.instances"), &id.to_string())?;
+    if !obj.boolean_value(ctx) {
+        return Ok(Undefined);
+    }
+    let task = ctx.new_native_fn(
+        "",
+        0,
+        Rc::new(move |ctx, obj, _| {
+            if flag(ctx, &obj, "__terminated")? {
+                return Ok(Undefined);
+            }
+            let ev = event(
+                ctx,
+                "ErrorEvent",
+                "error",
+                &[
+                    ("cancelable", Bool(true)),
+                    ("message", Value::str("Failed to load worker script")),
+                    ("filename", Value::str(href.clone())),
+                ],
+            )?;
+            invoke(ctx, &obj, "dispatchEvent", &[ev])
+        }),
+    );
+    schedule(ctx, task, &[obj])?;
     Ok(Undefined)
 }
 fn control(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {

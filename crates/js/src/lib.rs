@@ -13142,6 +13142,73 @@ mod tests {
     }
 
     #[test]
+    fn module_worker_uses_its_own_url_and_rejects_import_scripts() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const url = URL.createObjectURL(new Blob([`
+                export const here = import.meta.url;
+                try { importScripts(); } catch (e) {
+                    postMessage([here === location.href, typeof document, e.name].join('|'));
+                }
+            `], {type:'text/javascript'}));
+            const w = new Worker(url, {type:'module'});
+            w.onmessage = e => document.body.setAttribute('reply', e.data);
+            URL.revokeObjectURL(url);
+            try { new Worker(url, {type:'bad'}); }
+            catch(e) { document.body.setAttribute('invalid', e.name); }
+        "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(attr_of(&doc, body, "invalid").as_deref(), Some("TypeError"));
+        assert_eq!(
+            attr_of(&doc, body, "reply").as_deref(),
+            Some("true|undefined|TypeError")
+        );
+    }
+
+    #[test]
+    fn module_worker_fetches_same_origin_entry_and_reports_failures() {
+        let (doc, body) = doc_with_body("");
+        let request: crate::RequestFetcher = Arc::new(|method, url, _, headers| {
+            assert_eq!(method, "GET");
+            assert!(url.starts_with("https://x/workers/"));
+            assert!(headers.contains("X-Lucid-No-Redirect"));
+            Some(crate::FetchResponse::Http {
+                status: 200,
+                status_text: "OK".into(),
+                url: url.into(),
+                content_type: if url.ends_with("bad.js") {
+                    "text/html"
+                } else {
+                    "text/javascript; charset=utf-8"
+                }
+                .into(),
+                headers: vec![],
+                body: b"postMessage(new URL('./beam.wasm', import.meta.url).href)".to_vec(),
+            })
+        });
+        let (_, doc, out) = Session::new(doc, vec![r#"
+            for (const [name,url] of [['ok','workers/main.js'],['bad','workers/bad.js'],['foreign','https://other.test/x.js']]) {
+                const w = new Worker(url, {type:'module'});
+                w.onmessage = e => document.body.setAttribute(name,e.data);
+                w.onerror = e => document.body.setAttribute(name,e.type);
+            }
+        "#.into()],vec![],std::collections::HashMap::new(),"https://x/",no_fetch(),request,no_ws(),noop_cookie_get(),noop_cookie_set(),None);
+        assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+        assert_eq!(
+            attr_of(&doc, body, "ok").as_deref(),
+            Some("https://x/workers/beam.wasm")
+        );
+        for name in ["bad", "foreign"] {
+            assert_eq!(attr_of(&doc, body, name).as_deref(), Some("error"));
+        }
+    }
+
+    #[test]
     fn dedicated_worker_from_blob_object_url() {
         let (doc, body) = doc_with_body("");
         let entry = "https://x/app.js".to_string();
