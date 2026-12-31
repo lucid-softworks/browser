@@ -42,18 +42,27 @@ pub(crate) fn attr_names_document(e: &dom::ElementData, attr: &str) -> bool {
 
 /// Whether `id` or one of its descendants gives `document` a named property.
 pub(crate) fn subtree_names_document(doc: &dom::Document, id: dom::NodeId) -> bool {
-    let mut stack = vec![id];
-    while let Some(id) = stack.pop() {
+    // Walk single-child chains without a heap allocation. Only branches
+    // with more elements to visit need a pending sibling stack.
+    let mut stack = Vec::new();
+    let mut current = Some(id);
+    while let Some(id) = current {
         let node = doc.get(id);
         if let dom::NodeData::Element(e) = &node.data {
             let named = |attr: &&str| {
                 attr_names_document(e, attr) && e.attrs.get(*attr).is_some_and(|v| !v.is_empty())
             };
-            if ["name", "id"].iter().any(named) {
+            if !e.attrs.is_empty() && ["name", "id"].iter().any(named) {
                 return true;
             }
         }
-        stack.extend(&node.children);
+        current = match node.children.split_last() {
+            Some((&last, siblings)) => {
+                stack.extend_from_slice(siblings);
+                Some(last)
+            }
+            None => stack.pop(),
+        };
     }
     false
 }

@@ -77,7 +77,8 @@ pub(super) fn element_by_id(doc: &Document, root: NodeId, name: &str) -> Option<
         if node.is_shadow_root {
             continue;
         }
-        if matches!(&node.data, NodeData::Element(e) if e.id() == Some(name)) {
+        if matches!(&node.data, NodeData::Element(e) if !e.attrs.is_empty() && e.id() == Some(name))
+        {
             return Some(id);
         }
         if !node.children.is_empty() {

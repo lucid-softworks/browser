@@ -188,13 +188,40 @@ pub(super) fn validate(
     }
     Ok(())
 }
+// These nodes and their children have no connection or disconnection
+// callbacks, frame owners, shadow roots, scripts or module preloads.
+pub(super) fn passive_subtree(doc: &dom::Document, id: NodeId) -> bool {
+    let node = doc.get(id);
+    match &node.data {
+        dom::NodeData::Text(_) | dom::NodeData::Comment(_) => true,
+        dom::NodeData::Element(e) => {
+            node.is_value.is_none()
+                && !e.tag.contains('-')
+                && !matches!(
+                    e.tag.as_str(),
+                    "frame" | "iframe" | "object" | "script" | "link"
+                )
+                && node.children.iter().all(|&c| {
+                    matches!(
+                        doc.get(c).data,
+                        dom::NodeData::Text(_) | dom::NodeData::Comment(_)
+                    )
+                })
+        }
+        _ => false,
+    }
+}
+
 fn insert(ctx: &mut Ctx, p: NodeId, n: NodeId, before: Option<NodeId>) -> Js<()> {
     if Some(n) == before {
         return Ok(());
     }
     let state = host_state(ctx);
     let fragment;
-    let moving = if ty(ctx, n) == 11 {
+    let moving = if matches!(
+        state.doc.borrow().get(n).data,
+        dom::NodeData::DocumentFragment
+    ) {
         let src = source(ctx, n)?;
         fragment = kids(ctx, src);
         fragment.as_slice()
@@ -202,33 +229,12 @@ fn insert(ctx: &mut Ctx, p: NodeId, n: NodeId, before: Option<NodeId>) -> Js<()>
         std::slice::from_ref(&n)
     };
     for &id in moving {
-        primitives::insert_before(ctx, p, id, before);
+        primitives::insert_before(ctx, &state, p, id, before);
     }
     collections::queries::invalidate_names(ctx)?;
-    // Text and plain elements containing only character data cannot contain
-    // custom elements, frame owners, shadow roots, scripts or module preloads.
     if let [id] = moving {
-        let doc = state.doc.borrow();
-        let node = doc.get(*id);
-        match &node.data {
-            dom::NodeData::Text(_) | dom::NodeData::Comment(_) => return Ok(()),
-            dom::NodeData::Element(e)
-                if node.is_value.is_none()
-                    && !e.tag.contains('-')
-                    && !matches!(
-                        e.tag.as_str(),
-                        "frame" | "iframe" | "object" | "script" | "link"
-                    )
-                    && node.children.iter().all(|&c| {
-                        matches!(
-                            doc.get(c).data,
-                            dom::NodeData::Text(_) | dom::NodeData::Comment(_)
-                        )
-                    }) =>
-            {
-                return Ok(())
-            }
-            _ => {}
+        if passive_subtree(&state.doc.borrow(), *id) {
+            return Ok(());
         }
     }
     // Each phase runs across the entire fragment before starting the next.
@@ -428,10 +434,11 @@ fn modify(ctx: &mut Ctx, p: NodeId, op: &str, args: &[Value]) -> Js {
         _ => None,
     };
     if op == "removeChild" {
-        if parent(ctx, n) != Some(p) {
+        let state = host_state(ctx);
+        if state.doc.borrow().get(n).parent != Some(p) {
             return Err(mutation_error(ctx, p, "NotFoundError"));
         }
-        primitives::remove_child(ctx, p, n);
+        primitives::remove_child(ctx, &state, p, n);
         collections::queries::invalidate_names(ctx)?;
         return Ok(child.clone());
     }
@@ -457,7 +464,7 @@ fn modify(ctx: &mut Ctx, p: NodeId, op: &str, args: &[Value]) -> Js {
     insert(ctx, p, n, before)?;
     Ok(if op == "replaceChild" { other } else { child }.clone())
 }
-fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
+fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value], realm: HandleRealm) -> Js {
     let other = arg(args, 0);
     match op {
         "isSameNode" | "isEqualNode" if ctx.values_strict_equal(&obj, other) => {
@@ -494,8 +501,13 @@ fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
         if op == "insertBefore" && args.len() < 2 {
             return Err(ctx.make_error("TypeError", "Missing reference node"));
         }
-        let p = require(ctx, &obj)?;
-        let p = source(ctx, p)?;
+        let p = if let Some(index) = realm.index(ctx, &obj, NODE_HANDLE) {
+            // Native wrappers never represent DocumentFragments.
+            NodeId(index as usize)
+        } else {
+            let p = require(ctx, &obj)?;
+            source(ctx, p)?
+        };
         return modify(ctx, p, op, args);
     }
     let n = require(ctx, &obj)?;
@@ -555,6 +567,7 @@ fn helper(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
 pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let g = ctx.global_this();
     let object = ctx.member_get(&g, "Object")?;
+    let realm = HandleRealm::current(ctx);
     let descriptor = ctx.member_get(&object, "getOwnPropertyDescriptor")?;
     ctx.set_realm_value_for_host(&g, "mutation.descriptor", descriptor);
     for (name, n) in [
@@ -640,7 +653,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                 let f = ctx.new_native_fn(
                     name,
                     n,
-                    Rc::new(move |ctx, obj, args| method(ctx, obj, name, args)),
+                    Rc::new(move |ctx, obj, args| method(ctx, obj, name, args, realm)),
                 );
                 wrappers::hidden(ctx, &p, name, f)?;
             }

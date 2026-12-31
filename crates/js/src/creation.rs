@@ -144,9 +144,23 @@ pub(crate) fn create_inert(
 }
 
 pub(crate) fn create(ctx: &mut Ctx, args: &[Value], namespaced: bool) -> Result<Value, Value> {
-    let name = element_name(ctx, args, namespaced)?;
-    let image = name.ns.as_deref() == Some(HTML) && name.local == "img";
-    let el = allocate(ctx, name)?;
+    // A plain ASCII tag needs one normalized string in the arena. Keep
+    // qualified names and coercions on the full name-validation path.
+    let (el, image) = match args.first() {
+        Some(Value::Str(tag)) if !namespaced && tag.is_ascii() => {
+            if tag.contains('\0') || !valid_name(tag, false) {
+                return Err(exception(ctx, false));
+            }
+            let tag = tag.to_ascii_lowercase();
+            let image = tag == "img";
+            (allocate_element(ctx, tag, None, Value::Undefined)?, image)
+        }
+        _ => {
+            let name = element_name(ctx, args, namespaced)?;
+            let image = name.ns.as_deref() == Some(HTML) && name.local == "img";
+            (allocate(ctx, name)?, image)
+        }
+    };
     if image {
         environment::media::init_image(ctx, &el)?;
     }
@@ -169,17 +183,26 @@ fn allocate(ctx: &mut Ctx, name: Name) -> Result<Value, Value> {
     if name.ns.as_deref() == Some(HTML) {
         tag.make_ascii_lowercase()
     }
+    allocate_element(ctx, tag, name.ns.filter(|ns| ns != HTML), meta)
+}
+
+fn allocate_element(
+    ctx: &mut Ctx,
+    tag: String,
+    namespace: Option<String>,
+    meta: Value,
+) -> Result<Value, Value> {
     let state = host_state(ctx);
     let id = state.doc.borrow_mut().alloc(
         dom::NodeData::Element(dom::ElementData {
             tag,
             attrs: Default::default(),
             value: None,
-            namespace: name.ns.filter(|ns| ns != HTML),
+            namespace,
         }),
         None,
     );
-    if !plain {
+    if !matches!(meta, Value::Undefined) {
         let table = collections::root(ctx, "browser.names");
         ctx.member_set(&table, &id.0.to_string(), meta.clone())?;
     }
@@ -239,6 +262,7 @@ pub(super) fn install_attributes(
     proto: &Value,
     interfaces: &wrappers::Interfaces,
 ) -> Result<(), Value> {
+    let realm = HandleRealm::current(ctx);
     for method in ["getAttribute", "hasAttribute", "setAttribute"] {
         let argc = if method == "setAttribute" { 2 } else { 1 };
         let f = ctx.new_native_fn(
@@ -248,7 +272,7 @@ pub(super) fn install_attributes(
                 if args.len() < argc {
                     return Err(ctx.make_error("TypeError", "Missing required attribute argument"));
                 }
-                let native = native_node(ctx, &obj);
+                let native = realm.index(ctx, &obj, NODE_HANDLE).map(|id| dom::NodeId(id as usize));
                 let id = if let Some(id) = native {
                     id
                 } else {

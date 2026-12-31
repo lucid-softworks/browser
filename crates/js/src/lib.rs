@@ -15575,6 +15575,29 @@ mod tests {
     }
 
     #[test]
+    fn wrapper_anchors_are_private_and_use_the_original_weak_set() {
+        let (doc, _) = doc_with_body("wrappers");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                WeakSet.prototype.add = () => { throw new Error("page WeakSet.add"); };
+                const element = document.createElement("ARTICLE");
+                const text = document.createTextNode("hello");
+                element.appendChild(text);
+                document.body.appendChild(element);
+                document.body.removeChild(element);
+                [element.localName, text.parentNode === element,
+                 Object.getOwnPropertySymbols(element).some(k => element[k] === element),
+                 Object.getOwnPropertySymbols(text).some(k => text[k] === text)].join("|")
+            "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("article|true|false|false"));
+    }
+
+    #[test]
     fn dom_wrapper_gc_preserves_reachable_trees_and_collects_detached_cycles() {
         let mut engine = Engine::new();
         let ctx = engine.ctx();
