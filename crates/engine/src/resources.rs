@@ -1386,11 +1386,63 @@ pub(crate) fn refresh_images(
 #[derive(Default)]
 pub(crate) struct ImageBatch {
     pub(crate) after_css: Option<std::sync::mpsc::Receiver<()>>,
+    pub(crate) prefetched: HashMap<String, Result<net::Response, String>>,
     targets: Vec<(dom::NodeId, String, bool)>,
     aliases: Vec<(dom::NodeId, dom::NodeId)>,
 }
 
 impl ImageBatch {
+    pub(crate) fn lone_request(&self) -> Option<String> {
+        match self.targets.as_slice() {
+            [(_, url, false)]
+                if self.aliases.is_empty()
+                    && (url.starts_with("http://") || url.starts_with("https://")) =>
+            {
+                Some(url.clone())
+            }
+            _ => None,
+        }
+    }
+
+    // A script can add eager images while the lone parser image is still
+    // downloading. Use the normal candidate selection, including lazy loading
+    // and aliases. Only overlap the network part of a small batch so decoding
+    // and memory accounting still happen after the parser bitmap is installed.
+    pub(crate) fn fetch_additions(
+        doc: &dom::Document,
+        base: &str,
+        pending: &str,
+    ) -> HashMap<String, Result<net::Response, String>> {
+        let batch = prepare_images(
+            doc,
+            base,
+            &mut Vec::new(),
+            &mut ImageSources::for_viewport(),
+            &mut PageImages::new(),
+        );
+        if batch.targets.len() > MAX_CONCURRENT_IMAGE_FETCHES {
+            return HashMap::new();
+        }
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for (_, url, object) in batch.targets {
+                if object
+                    || url == pending
+                    || !(url.starts_with("https://") || url.starts_with("http://"))
+                {
+                    continue;
+                }
+                let observer = net::NetworkObserver::current();
+                jobs.push(scope.spawn(move || {
+                    let _guard = observer.enter();
+                    let result = net::fetch_page_resource(&url);
+                    (url, result)
+                }));
+            }
+            jobs.into_iter().map(|job| job.join().unwrap()).collect()
+        })
+    }
+
     // Reserve the document connection for the first image in a small
     // batch. Large batches already use a separate pool.
     pub(crate) fn can_follow_stylesheet(&self, doc: &dom::Document, base: &str) -> bool {
@@ -1604,7 +1656,7 @@ pub(crate) fn prepare_images(
     ImageBatch {
         targets,
         aliases,
-        after_css: None,
+        ..Default::default()
     }
 }
 
@@ -1725,19 +1777,26 @@ impl RasterCache {
                 entries.retain(|e| e.bytes() <= limit);
             }
             let mut total = entry.bytes();
-            let mut large = if total > limit { total } else { 0 };
+            // A single photo can consume most of the normal budget and
+            // evict its neighbouring images every visit. Give the largest
+            // raster its own allowance even when it fits the budget alone.
+            let mut largest = total;
             for cached in entries.iter() {
                 let size = cached.bytes();
                 total += size;
-                if size > limit {
-                    large = size;
-                }
+                largest = largest.max(size);
             }
-            while entries.len() >= 256 || total > ceiling || total - large > limit {
+            while entries.len() >= 256
+                || total > ceiling
+                || (total > limit && (largest <= limit / 2 || total - largest > limit))
+            {
                 let size = entries.pop_front().unwrap().bytes();
                 total -= size;
-                if size > limit {
-                    large = 0;
+                if size == largest {
+                    largest = entries
+                        .iter()
+                        .map(CachedRaster::bytes)
+                        .fold(entry.bytes(), usize::max);
                 }
             }
             entries.push_back(entry);
@@ -1760,6 +1819,7 @@ pub(crate) fn load_images_cached(
         targets,
         aliases,
         mut after_css,
+        mut prefetched,
     }: ImageBatch,
     base: &str,
     console: &mut Vec<String>,
@@ -1822,11 +1882,14 @@ pub(crate) fn load_images_cached(
         // in the batch pool. Only one worker waits, outside the queue lock.
         let separate = after_css.is_some() || net_targets.len() > MAX_CONCURRENT_IMAGE_FETCHES;
         let n_threads = net_targets.len().min(MAX_CONCURRENT_IMAGE_FETCHES + 1);
-        let queue = std::sync::Mutex::new(
-            net_targets
-                .into_iter()
-                .map(move |target| (target, after_css.take())),
-        );
+        let queue = std::sync::Mutex::new(net_targets.into_iter().map(move |target| {
+            let response = if target.2 {
+                None
+            } else {
+                prefetched.remove(&target.1)
+            };
+            (target, after_css.take(), response)
+        }));
         std::thread::scope(|s| {
             let handles: Vec<_> = (0..n_threads)
                 .map(|_| {
@@ -1835,7 +1898,7 @@ pub(crate) fn load_images_cached(
                     s.spawn(move || {
                         let _scope = observer.enter();
                         std::iter::from_fn(|| queue.lock().unwrap().next())
-                            .map(|((node, url, is_object), wait)| {
+                            .map(|((node, url, is_object), wait, response)| {
                                 let fetch = if let Some(rx) = wait {
                                     // A stalled sheet must not block image loading indefinitely.
                                     let _ = rx.recv_timeout(std::time::Duration::from_millis(200));
@@ -1845,7 +1908,7 @@ pub(crate) fn load_images_cached(
                                 } else {
                                     net::fetch_page_resource
                                 };
-                                let r = fetch(&url).and_then(|resp| {
+                                let r = response.unwrap_or_else(|| fetch(&url)).and_then(|resp| {
                                     decode_src(
                                         &resp.body,
                                         &resp.content_type,
@@ -2098,7 +2161,7 @@ pub(crate) fn fetch_favicon(url: &str, font: Option<&SystemFont>) -> Option<Deco
 /// empty for `data:` URLs), `url` the source URL (for the `.svg` extension hint).
 pub(crate) fn decode_any_image(bytes: &[u8], ctype: &str, url: &str) -> Option<DecodedImage> {
     let source = decode_image_source(bytes, ctype, url)?;
-    let mut bitmap = source.bitmap;
+    let mut bitmap = std::sync::Arc::unwrap_or_clone(source.bitmap);
     if source.ratio_only {
         bitmap.vector_ratio = source.ratio;
     }
@@ -2110,7 +2173,7 @@ pub(crate) fn decode_any_image(bytes: &[u8], ctype: &str, url: &str) -> Option<D
 pub(crate) struct ImageSource {
     pub(crate) ratio_only: bool,
     pub(crate) vector: Option<Box<VectorBackground>>,
-    pub(crate) bitmap: DecodedImage,
+    pub(crate) bitmap: std::sync::Arc<DecodedImage>,
     pub(crate) ratio: Option<f32>,
 }
 
@@ -2149,13 +2212,52 @@ fn decode_source(
     if is_svg_source(&ct, &path, bytes) {
         decode_svg_image(bytes, font, retain_svg)
     } else {
-        let bitmap = decode_image(bytes)?;
-        Some(ImageSource {
+        Some(ImageSource::raster(decode_image(bytes)?.into()))
+    }
+}
+
+impl ImageSource {
+    fn raster(bitmap: std::sync::Arc<DecodedImage>) -> Self {
+        Self {
             ratio_only: false,
             vector: None,
             ratio: Some(bitmap.w as f32 / bitmap.h.max(1) as f32),
             bitmap,
-        })
+        }
+    }
+}
+
+// Raster pixels are independent of document state. Keep SVG text and
+// vector geometry on the layout thread with the current page's font.
+pub(crate) enum BackgroundDownload {
+    Raster(std::sync::Arc<DecodedImage>),
+    Svg(Vec<u8>),
+}
+
+impl BackgroundDownload {
+    pub(crate) fn fetch(url: &str, cache: &RasterCache) -> Option<Self> {
+        let response = net::fetch(url).ok()?;
+        let path = url.split(['?', '#']).next()?.to_ascii_lowercase();
+        if is_svg_source(
+            &response.content_type.to_ascii_lowercase(),
+            &path,
+            &response.body,
+        ) {
+            return Some(Self::Svg(response.body));
+        }
+        let bitmap = if RasterCache::eligible(url, &response.headers) {
+            cache.decode(url, &response.body, false)?
+        } else {
+            decode_image(&response.body)?.into()
+        };
+        Some(Self::Raster(bitmap))
+    }
+
+    pub(crate) fn finish(self, font: Option<&SystemFont>) -> Option<ImageSource> {
+        match self {
+            Self::Raster(bitmap) => Some(ImageSource::raster(bitmap)),
+            Self::Svg(bytes) => decode_svg_image(&bytes, font, false),
+        }
     }
 }
 
@@ -2247,7 +2349,7 @@ fn decode_svg_image(
     Some(ImageSource {
         ratio_only,
         ratio,
-        bitmap,
+        bitmap: bitmap.into(),
         vector,
     })
 }
@@ -2683,7 +2785,7 @@ mod image_budget_tests {
                 .write_to(&mut png, image::ImageFormat::Png)
                 .unwrap();
             let bytes = png.into_inner();
-            for policy in ["no-cache", "no-cache", "no-store"] {
+            for policy in ["no-cache", "no-cache", "no-store", "no-cache", "no-store"] {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut buf = [0; 2048];
                 assert!(socket.read(&mut buf).unwrap() > 0);
@@ -2708,6 +2810,15 @@ mod image_budget_tests {
         let first = load();
         assert!(std::sync::Arc::ptr_eq(&first, &load()));
         assert!(!std::sync::Arc::ptr_eq(&first, &load()));
+        let background = || {
+            BackgroundDownload::fetch(&format!("{base}logo.png"), &cache)
+                .unwrap()
+                .finish(None)
+                .unwrap()
+                .bitmap
+        };
+        assert!(std::sync::Arc::ptr_eq(&first, &background()));
+        assert!(!std::sync::Arc::ptr_eq(&first, &background()));
         server.join().unwrap();
     }
 
@@ -2833,6 +2944,32 @@ mod image_budget_tests {
             decode_data_url("data:image/png;base64,%2Fw%3D%3D"),
             Some(vec![255])
         );
+    }
+
+    #[test]
+    fn dominant_raster_shares_space_with_smaller_images_on_revisit() {
+        let cache = RasterCache::default();
+        let photo = br#"<svg width="8" height="8"/>"#;
+        let icon = br#"<svg width="4" height="4"/>"#;
+        let limit = photo.len() + 8 * 8 * 4 + 2;
+        let load = |url, bytes: &[u8]| {
+            cache
+                .decode_with_limit(url, bytes, true, limit, 2 * limit)
+                .unwrap()
+        };
+        let first = load("a", icon);
+        let large = load("b", photo);
+        let last = load("c", icon);
+        assert!(std::sync::Arc::ptr_eq(&first, &load("a", icon)));
+        assert!(std::sync::Arc::ptr_eq(&large, &load("b", photo)));
+        assert!(std::sync::Arc::ptr_eq(&last, &load("c", icon)));
+        // Once the photo ages out, small images stay within the normal budget.
+        for url in ["d", "e", "f", "g"] {
+            load(url, icon);
+        }
+        let entries = cache.0.lock().unwrap();
+        assert!(!entries.iter().any(|e| e.url == "b"));
+        assert!(entries.iter().map(CachedRaster::bytes).sum::<usize>() <= limit);
     }
 
     #[test]

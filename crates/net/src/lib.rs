@@ -1871,15 +1871,30 @@ fn request_streaming_inner(
                 for sc in resp.all("set-cookie") {
                     set_cookie_from_http(url, sc);
                 }
+                // Creating the reader returns an empty response's connection
+                // to the pool without waiting for a redirect body.
+                if resp.header("Content-Length") == Some("0") {
+                    drop(resp.into_reader());
+                }
                 destination = hsts_upgrade(&next.href()).into_owned();
                 cookie_header = cookies_for_request(&destination);
                 // Always request a temporary redirect again. Its exact target
                 // can independently have a fresh anonymous representation.
                 if redirects == 0 && cookie_header.is_empty() {
+                    if !navigation
+                        && anonymous
+                        && memory_key.is_some()
+                        && destination.starts_with("https://")
+                        && !destination.contains(['@', '#'])
+                        && destination.len() <= 4096
+                    {
+                        // Key the image by the complete target, including its
+                        // query. Never reuse the redirect itself for this.
+                        temporary_target = self::cache_path(&destination);
+                    }
                     if let Some((meta, bytes)) = temporary_target
                         .as_deref()
-                        .and_then(|key| revisit::lookup(key, &destination))
-                        .filter(|(meta, _)| meta.final_url == destination && meta.status == 200)
+                        .and_then(|key| revisit::redirect_target(key, &destination, navigation))
                     {
                         on_chunk(&bytes, Some((&meta.final_url, &meta.content_type)));
                         return Ok(meta);
@@ -2093,7 +2108,12 @@ fn request_streaming_inner(
         }
         let expiry = revisit::expiry(&resp)?;
         match redirects {
-            1 if temporary_target.is_some() => Some(expiry),
+            1 if temporary_target.is_some()
+                && (navigation
+                    || (resp.has("Cache-Control") && revisit::is_image(&content_type))) =>
+            {
+                Some(expiry)
+            }
             0 => Some(expiry),
             1 => Some(expiry.min(redirect_expiry?)),
             _ => None,
@@ -3128,6 +3148,7 @@ mod tests {
                 .unwrap();
             for (path, body) in [
                 ("/", "doc"),
+                ("/redirect", ""),
                 ("/main.css", "@import 'base.css';"),
                 ("/base.css", "body{}"),
                 ("/banner.gif", "image"),
@@ -3135,12 +3156,16 @@ mod tests {
                 let mut lines = BufReader::new(&connection).lines().map(Result::unwrap);
                 assert_eq!(lines.next().unwrap(), format!("GET {path} HTTP/1.1"));
                 assert!(lines.any(|line| line.is_empty()));
+                if path == "/redirect" {
+                    write!(connection, "HTTP/1.1 307 Temporary Redirect\r\nLocation: /main.css\r\nContent-Length: 0\r\n\r\n").unwrap();
+                    continue;
+                }
                 write!(connection,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\r\n{body}",body.len()).unwrap();
             }
         });
         fetch_navigation(&format!("{origin}/"), &mut |_| {}).unwrap();
         assert_eq!(
-            fetch_page_resource(&format!("{origin}/main.css"))
+            fetch_page_resource(&format!("{origin}/redirect"))
                 .unwrap()
                 .body,
             b"@import 'base.css';"
@@ -3382,6 +3407,8 @@ mod tests {
         let plain = RequestOpts::default();
         assert!(can_use_body_cache("GET", &[], plain));
         assert!(!can_use_body_cache("POST", &[], plain));
+        let flight = [("RSC".into(), "1".into())];
+        assert!(!can_use_body_cache("GET", &flight, plain));
         let origin = [("Origin".into(), "https://example.org".into())];
         assert!(!can_use_body_cache("GET", &origin, plain));
         // Even a headerless same-origin fetch needs the original HTTP metadata.

@@ -349,9 +349,7 @@ fn image_target(
 
 /// Scale a u8 alpha by an effective opacity in 0.0..=1.0.
 pub(crate) fn scale_alpha(a: u8, opacity: f32) -> u8 {
-    ((a as f32) * opacity.clamp(0.0, 1.0))
-        .round()
-        .clamp(0.0, 255.0) as u8
+    round_channel(a as f32 * opacity.clamp(0.0, 1.0))
 }
 
 /// Fit an end marker without splitting combining sequences or emoji.
@@ -2222,6 +2220,16 @@ fn single_gradient(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> st
     let cx = dst.x as f32 + dw * center[0];
     let cy = dst.y as f32 + dh * center[1];
     let line_len = if radial { half_len } else { half_len * 2.0 };
+    // Full-span gradients with constant alpha need no per-pixel stop
+    // resolution, span search or premultiplication.
+    let endpoints = match stops.as_slice() {
+        [a, b]
+            if a.pos == 0. && b.pos == 1. && a.px == 0. && b.px == 0. && a.color.a == b.color.a =>
+        {
+            Some((a.color, b.color))
+        }
+        _ => None,
+    };
     move |px, py| {
         let t = if half_len <= 0.0 {
             if radial {
@@ -2235,7 +2243,17 @@ fn single_gradient(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> st
             let proj = (px - cx) * dirx + (py - cy) * diry;
             (proj / half_len) * 0.5 + 0.5
         };
-        sample_stops(stops, t.clamp(0.0, 1.0), line_len)
+        let t = t.clamp(0.0, 1.0);
+        if let Some((a, b)) = endpoints {
+            style::Rgba {
+                r: lerp_u8(a.r, b.r, t),
+                g: lerp_u8(a.g, b.g, t),
+                b: lerp_u8(a.b, b.b, t),
+                a: a.a,
+            }
+        } else {
+            sample_stops(stops, t, line_len)
+        }
     }
 }
 
@@ -2437,9 +2455,68 @@ pub(crate) fn sample_stops(stops: &[style::GradientStop], t: f32, line_len: f32)
 }
 
 pub(crate) fn lerp_u8(a: u8, b: u8, f: f32) -> u8 {
-    (a as f32 + (b as f32 - a as f32) * f)
-        .round()
-        .clamp(0.0, 255.0) as u8
+    round_channel(a as f32 + (b as f32 - a as f32) * f)
+}
+
+fn round_channel(value: f32) -> u8 {
+    // Widen before adding 0.5 so the f32 just below 0.5 stays below
+    // one. The saturating cast also clamps the channel to 0..=255.
+    (f64::from(value) + 0.5) as u8
+}
+
+#[test]
+fn channel_rounding_matches_round_at_half_steps() {
+    for n in 0..=255 {
+        let half = n as f32 + 0.5;
+        for value in [half.next_down(), half, half.next_up()] {
+            assert_eq!(round_channel(value), value.round() as u8);
+        }
+    }
+}
+
+#[test]
+fn full_span_gradient_matches_general_sampler() {
+    let stops = vec![
+        style::GradientStop {
+            color: style::Rgba {
+                r: 255,
+                g: 0,
+                b: 46,
+                a: 127,
+            },
+            pos: 0.,
+            px: 0.,
+        },
+        style::GradientStop {
+            color: style::Rgba {
+                r: 0,
+                g: 255,
+                b: 46,
+                a: 127,
+            },
+            pos: 1.,
+            px: 0.,
+        },
+    ];
+    let gradient = style::Gradient::Linear {
+        angle_deg: 90.,
+        stops: stops.clone(),
+    };
+    let sample = single_gradient(
+        &gradient,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 1024,
+            h: 2,
+        },
+    );
+    for x in 0..=1024 {
+        assert_eq!(
+            sample(x as f32, 1.),
+            sample_stops(&stops, x as f32 / 1024., 1024.)
+        );
+    }
 }
 
 /// Outer shadows exclude the border box. Sharp inset shadows follow the padding edge.

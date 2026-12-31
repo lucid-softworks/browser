@@ -20,12 +20,15 @@ static ENTRIES: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
 // Keep the original 64 × 512 KiB aggregate bound. A photograph can
 // occupy more than one average slot without raising the resident budget.
 const BODY_BUDGET: usize = 32 * 1024 * 1024;
-pub(super) fn body_limit(content_type: &str) -> usize {
-    if content_type
+pub(super) fn is_image(content_type: &str) -> bool {
+    content_type
         .trim_start()
         .get(..6)
         .is_some_and(|s| s.eq_ignore_ascii_case("image/"))
-    {
+}
+
+pub(super) fn body_limit(content_type: &str) -> usize {
+    if is_image(content_type) {
         BODY_BUDGET
     } else {
         512 * 1024
@@ -151,6 +154,17 @@ pub(super) fn clear() {
 
 pub(super) fn lookup(path: &Path, url: &str) -> Option<(ResponseMeta, Arc<[u8]>)> {
     lookup_for_request(path, url, None)
+}
+
+// A cached alias must not introduce a second, unvalidated redirect.
+pub(super) fn redirect_target(
+    path: &Path,
+    url: &str,
+    navigation: bool,
+) -> Option<(ResponseMeta, Arc<[u8]>)> {
+    lookup(path, url).filter(|(meta, _)| {
+        meta.final_url == url && meta.status == 200 && (navigation || is_image(&meta.content_type))
+    })
 }
 
 pub(super) fn lookup_for_request(
@@ -543,21 +557,24 @@ pub(super) fn public_document_expiry(resp: &ureq::Response) -> Option<Instant> {
 fn response_expiry(resp: &ureq::Response, cookie_bound: bool) -> Option<Instant> {
     // Only extend eligibility for direct, explicitly cacheable
     // responses. A valid max-age takes precedence over Expires.
-    let anonymous_variant = resp.status() == 200
-        && resp.has("Cache-Control")
-        && resp.header("Content-Type").is_some_and(|value| {
-            let mime = value
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            // max-age also applies to anonymous HTML without Vary: Cookie.
-            // Keep the complete response metadata on these memory hits.
-            matches!(mime.as_str(), "text/css" | "text/html")
-                || mime.starts_with("image/")
-                || mime.starts_with("font/")
-        });
+    let mime = resp
+        .header("Content-Type")
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let explicit = resp.status() == 200 && resp.has("Cache-Control");
+    let document = explicit && mime == "text/html";
+    let anonymous_variant = explicit
+        && (matches!(mime.as_str(), "text/css" | "text/html")
+            || mime.starts_with("image/")
+            || mime.starts_with("font/"));
+    // A normal document GET never sends React Server Component or
+    // router state headers. Requests carrying those headers bypass
+    // this cache in can_use_body_cache, so only the absent variant
+    // can be stored or matched. Keep rejecting unknown fields and *.
     if (!cookie_bound && resp.has("Set-Cookie"))
         || [
             "Pragma",
@@ -570,6 +587,15 @@ fn response_expiry(resp: &ureq::Response, cookie_bound: bool) -> Option<Instant>
         || (!resp.has("Cache-Control") && resp.has("Expires"))
         || resp.all("Vary").iter().flat_map(|v| v.split(',')).any(|v| {
             !(v.trim().eq_ignore_ascii_case("accept-encoding")
+                || document
+                    && [
+                        "RSC",
+                        "Next-Router-State-Tree",
+                        "Next-Router-Prefetch",
+                        "Next-Router-Segment-Prefetch",
+                    ]
+                    .iter()
+                    .any(|name| v.trim().eq_ignore_ascii_case(name))
                 || anonymous_variant
                     && (v.trim().eq_ignore_ascii_case("cookie")
                     // Only default GETs with no caller headers reach this cache.
@@ -1124,12 +1150,64 @@ mod tests {
     }
 
     #[test]
+    fn redirected_image_reuse_requires_the_exact_fresh_target() {
+        let path = Path::new("cache-test/redirect-image");
+        let url = "https://images.invalid/draw/?count=2";
+        let response: ureq::Response = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nCache-Control: max-age=300\r\nAge: 100\r\n\r\n".parse().unwrap();
+        let mut meta = ResponseMeta {
+            status: 200,
+            status_text: "OK".into(),
+            final_url: url.into(),
+            content_type: "image/png".into(),
+            headers: vec![("cache-control".into(), "max-age=300".into())],
+            cross_origin_isolated: false,
+            verified_ipfs: false,
+        };
+        store(
+            path,
+            url,
+            expiry(&response).unwrap(),
+            &meta,
+            vec![1, 2],
+            None,
+        );
+        assert_eq!(&*redirect_target(path, url, false).unwrap().1, &[1, 2]);
+        assert!(redirect_target(path, "https://images.invalid/draw/?count=3", false).is_none());
+        assert!(redirect_target(path, "https://source.invalid/counter", false).is_none());
+        meta.content_type = "text/html".into();
+        store(
+            path,
+            url,
+            expiry(&response).unwrap(),
+            &meta,
+            vec![1, 2],
+            None,
+        );
+        assert!(redirect_target(path, url, false).is_none());
+        assert!(redirect_target(path, url, true).is_some());
+        meta.content_type = "image/png".into();
+        meta.final_url = "https://images.invalid/other".into();
+        store(
+            path,
+            url,
+            expiry(&response).unwrap(),
+            &meta,
+            vec![1, 2],
+            None,
+        );
+        assert!(redirect_target(path, url, false).is_none());
+        meta.final_url = url.into();
+        store(path, url, Instant::now(), &meta, vec![1, 2], None);
+        assert!(redirect_target(path, url, false).is_none());
+    }
+
+    #[test]
     fn public_html_refresh_is_isolated_to_the_same_navigation_cookie() {
         let response = |policy: &str, extra: &str| -> ureq::Response {
             format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nSet-Cookie: region=uk\r\nCache-Control: {policy}\r\n{extra}\r\n").parse().unwrap()
         };
         let public = "max-age=60, public";
-        let resp = response(public, "Vary: Accept-Encoding\r\n");
+        let resp = response(public, "Vary: rsc, Next-Router-State-Tree, next-router-prefetch, Next-Router-Segment-Prefetch, Accept-Encoding\r\n");
         assert!(expiry(&resp).is_none());
         let expires = public_document_expiry(&resp).unwrap();
         for policy in [
@@ -1142,6 +1220,8 @@ mod tests {
         }
         for extra in [
             "Age: 61",
+            "Vary: RSC, *",
+            "Vary: RSC, Unknown-Variant",
             "Vary: User-Agent",
             "Clear-Site-Data: *",
             "Content-Range: bytes 0-1/3",

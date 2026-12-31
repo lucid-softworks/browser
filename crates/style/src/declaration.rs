@@ -3785,8 +3785,8 @@ pub(crate) fn apply_declaration(
             _ => {}
         },
         "pointer-events" => match val.trim().to_ascii_lowercase().as_str() {
-            "none" => {
-                style.extra_properties.insert(prop.into(), "none".into());
+            value @ ("none" | "all") => {
+                style.extra_properties.insert(prop.into(), value.into());
             }
             "initial" | "auto" => {
                 style.extra_properties.remove(prop);
