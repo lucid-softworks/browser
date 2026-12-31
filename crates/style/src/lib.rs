@@ -1001,6 +1001,8 @@ mod tests {
             unreachable!()
         };
         e.attrs.insert("aria-valuetext".into(), "2 seconds".into());
+        e.attrs.insert("tabindex".into(), "-1".into());
+        e.attrs.insert("role".into(), "option".into());
         assert_eq!(restyle_edits(&doc, &old, &sheets, &mut map), Some(false));
         assert_eq!(map, cascade(&doc, &sheets));
     }
@@ -1090,6 +1092,8 @@ mod tests {
     #[test]
     fn incremental_cascade_rejects_edits_affecting_relatives_without_partial_updates() {
         for selector in [
+            "section:has([role])",
+            "div[tabindex] + p",
             "section:has([aria-expanded])",
             "div:is([aria-expanded]) + p",
             "div:where([aria-expanded]) ~ p span",
@@ -1105,6 +1109,8 @@ mod tests {
                 unreachable!()
             };
             e.attrs.insert("aria-expanded".into(), "true".into());
+            e.attrs.insert("tabindex".into(), "-1".into());
+            e.attrs.insert("role".into(), "option".into());
             assert_eq!(
                 restyle_edits(&doc, &old, &sheets, &mut map),
                 None,
