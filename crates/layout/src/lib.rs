@@ -464,6 +464,24 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_runs_preserve_source_style_and_only_interior_spaces() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        let node = doc.append_child(body, dom::NodeData::Text("aa bb cc dd ee ff".into()));
+        let mut cs = block_style(true);
+        cs.color = (12, 34, 56);
+        let styles = HashMap::from([(body, cs)]);
+        let root = layout_document(&doc, &styles, 50., 600., &Stub, &HashMap::new(), None);
+        let runs = collect_text_box_list(&root);
+        assert_eq!(runs.len(), 3);
+        for (run, expected) in runs.iter().zip(["aa bb", "cc dd", "ee ff"]) {
+            assert!(matches!(&run.content, BoxContent::Text(text) if text == expected));
+            assert_eq!(run.node, Some(node));
+            assert_eq!(run.style.color, (12, 34, 56));
+        }
+    }
+
+    #[test]
     fn br_splits_text_onto_two_lines() {
         // body > p > "first" <br> "second"
         let mut doc = dom::Document::new();

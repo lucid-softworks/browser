@@ -1,5 +1,6 @@
 use crate::*;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 // ---------------------------------------------------------------------------------------------
 // Inline layout (line boxes + text wrapping)
@@ -223,7 +224,7 @@ pub(crate) fn layout_inline_children(
         }
         // A collapsed space advances the same amount whether the following
         // word continues this paint run or starts a differently colored span.
-        let space_style = match (&item, cur.last()) {
+        let space_style: Option<&PaintStyle> = match (&item, cur.last()) {
             (_, Some((InlineItem::Atomic(b), _))) if b.trailing_space => Some(&boxx.style),
             (InlineItem::Word { style, .. }, Some(_)) if leads_space => Some(style),
             // Atomic boxes have no leading text run. Measure a pending source
@@ -382,7 +383,7 @@ pub(crate) fn layout_inline_children(
         clear_box_effects(&mut style);
         let ellipsis = InlineItem::Word {
             text: "…".into(),
-            style,
+            style: Rc::new(style),
             node: None,
             leads_space: false,
             ends_space: false,
@@ -438,7 +439,7 @@ pub(crate) fn layout_inline_children(
                 .items
                 .iter()
                 .find_map(|(it, _)| match it {
-                    InlineItem::Word { style, .. } => Some(style.clone()),
+                    InlineItem::Word { style, .. } => Some((**style).clone()),
                     _ => None,
                 })
                 .unwrap_or_default();
@@ -478,7 +479,7 @@ pub(crate) fn layout_inline_children(
         y += (content.height - lines_height).max(0.) / 2.;
     }
     let mut total_h = 0.0f32;
-    for (line_idx, line) in lines.iter().enumerate() {
+    for (line_idx, line) in lines.into_iter().enumerate() {
         let first_child = new_children.len();
         let line_font = if line.max_font_size > 0.0 {
             line.max_font_size
@@ -546,16 +547,15 @@ pub(crate) fn layout_inline_children(
         // A "run" accumulates the words' joined text, the run's start x offset (line-relative),
         // its node, the paint style of its first word, and the font size to measure at.
         struct Run {
-            /// Each word plus whether a space precedes it, so the run can be rejoined exactly.
-            words: Vec<(String, bool)>,
+            text: String,
             start_off: f32,
             node: Option<dom::NodeId>,
-            style: PaintStyle,
+            style: Rc<PaintStyle>,
         }
         let mut run: Option<Run> = None;
         let flush = |run: &mut Option<Run>, out: &mut Vec<LayoutBox>| {
             if let Some(r) = run.take() {
-                let text = joined_text(r.words.iter().map(|(t, s)| (t.as_str(), *s)));
+                let text = r.text;
                 let ls = r.style.letter_spacing;
                 // `vertical-align: sub|super` shifts the run off the line's baseline by ~0.3em
                 // (of the run's own, already-reduced, font size). Super raises (smaller y), sub
@@ -577,7 +577,8 @@ pub(crate) fn layout_inline_children(
                     ls,
                     r.style.font_family.as_deref(),
                 );
-                let mut tb = LayoutBox::new(BoxContent::Text(text), r.style, r.node);
+                let mut tb =
+                    LayoutBox::new(BoxContent::Text(text), Rc::unwrap_or_clone(r.style), r.node);
                 tb.dimensions.content = Rect {
                     x: line_x + r.start_off,
                     y: y + text_offset + voff,
@@ -587,7 +588,7 @@ pub(crate) fn layout_inline_children(
                 out.push(tb);
             }
         };
-        for (item, off) in &line.items {
+        for (item, off) in line.items {
             match item {
                 InlineItem::Word {
                     text,
@@ -597,18 +598,21 @@ pub(crate) fn layout_inline_children(
                     ..
                 } => {
                     match &mut run {
-                        Some(r) if r.node == *node && r.style == *style => {
-                            r.words.push((text.clone(), *leads_space))
+                        Some(r) if r.node == node && r.style == style => {
+                            if leads_space {
+                                r.text.push(' ');
+                            }
+                            r.text.push_str(&text);
                         }
                         _ => {
                             flush(&mut run, &mut new_children);
                             run = Some(Run {
                                 // A run's first word never carries a leading space: `start_off`
                                 // already positions it past any preceding one.
-                                words: vec![(text.clone(), false)],
-                                start_off: *off,
-                                node: *node,
-                                style: style.clone(),
+                                text,
+                                start_off: off,
+                                node,
+                                style,
                             });
                         }
                     }
@@ -620,7 +624,7 @@ pub(crate) fn layout_inline_children(
                 InlineItem::Atomic(b) => {
                     // An atomic box interrupts any word run.
                     flush(&mut run, &mut new_children);
-                    let mut ab = (**b).clone();
+                    let mut ab = *b;
                     // Reposition so the atomic box's margin-box sits at (line_x + off, y).
                     let mb = ab.dimensions.margin_box();
                     let dx = (line_x + off) - mb.x;
@@ -838,7 +842,8 @@ pub(crate) enum InlineItem {
     /// `white-space: pre` run, whose spaces are already inside `text`).
     Word {
         text: String,
-        style: PaintStyle,
+        // All break opportunities in a text box share its immutable paint style.
+        style: Rc<PaintStyle>,
         node: Option<dom::NodeId>,
         leads_space: bool,
         ends_space: bool,
@@ -1225,7 +1230,8 @@ fn collect_inline_items(
                 // Carry the source text box's DOM node onto each word so emitted line `Text`
                 // boxes can be traced back to their element for hit-testing.
                 let node = child.node;
-                if child.style.white_space == style::WhiteSpace::PreWrap {
+                let paint = Rc::new(child.style);
+                if paint.white_space == style::WhiteSpace::PreWrap {
                     // Keep whitespace as real text for painting and selection.
                     // Newlines are already explicit breaks from the box builder.
                     let mut rest = text.as_str();
@@ -1236,7 +1242,7 @@ fn collect_inline_items(
                             .unwrap_or(rest.len());
                         out.push(InlineItem::Word {
                             text: rest[..end].to_owned(),
-                            style: child.style.clone(),
+                            style: Rc::clone(&paint),
                             node,
                             leads_space: false,
                             ends_space: false,
@@ -1245,11 +1251,11 @@ fn collect_inline_items(
                         });
                         rest = &rest[end..];
                     }
-                } else if child.style.white_space == style::WhiteSpace::BreakSpaces {
-                    for segment in crate::linebreak::break_spaces(text, child.style.word_break) {
+                } else if paint.white_space == style::WhiteSpace::BreakSpaces {
+                    for segment in crate::linebreak::break_spaces(text, paint.word_break) {
                         out.push(InlineItem::Word {
                             text: segment.to_owned(),
-                            style: child.style.clone(),
+                            style: Rc::clone(&paint),
                             node,
                             leads_space: false,
                             ends_space: false,
@@ -1257,14 +1263,14 @@ fn collect_inline_items(
                             trailing: 0.,
                         });
                     }
-                } else if child.style.white_space.preserves_spaces() {
+                } else if paint.white_space.preserves_spaces() {
                     // `white-space: pre`: the run is atomic — spaces are PRESERVED (no
                     // split) and no inter-word space precedes it (its spaces are inside `text`).
                     // Newlines were already split into separate runs + `LineBreak`s at build time.
                     if !text.is_empty() {
                         out.push(InlineItem::Word {
                             text: text.clone(),
-                            style: child.style.clone(),
+                            style: Rc::clone(&paint),
                             node,
                             leads_space: false,
                             ends_space: false,
@@ -1295,13 +1301,13 @@ fn collect_inline_items(
                         // words. Ideographic text has no spaces and would otherwise be one
                         // unbreakable run. Only the first piece inherits the preceding space;
                         // an ideographic break inserts nothing between the pieces.
-                        for (i, seg) in crate::linebreak::segments(word, child.style.word_break)
+                        for (i, seg) in crate::linebreak::segments(word, paint.word_break)
                             .into_iter()
                             .enumerate()
                         {
                             out.push(InlineItem::Word {
                                 text: seg.to_string(),
-                                style: child.style.clone(),
+                                style: Rc::clone(&paint),
                                 node,
                                 leads_space: i == 0 && (separated || out.len() != start),
                                 ends_space: false,
