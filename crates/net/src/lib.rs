@@ -3382,6 +3382,8 @@ mod tests {
         let plain = RequestOpts::default();
         assert!(can_use_body_cache("GET", &[], plain));
         assert!(!can_use_body_cache("POST", &[], plain));
+        let flight = [("RSC".into(), "1".into())];
+        assert!(!can_use_body_cache("GET", &flight, plain));
         let origin = [("Origin".into(), "https://example.org".into())];
         assert!(!can_use_body_cache("GET", &origin, plain));
         // Even a headerless same-origin fetch needs the original HTTP metadata.
