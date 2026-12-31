@@ -331,6 +331,9 @@ impl Engine {
             scroll_y: 0.0,
             fragment_anchor: None,
             is_dark: false,
+            reduced_motion: false,
+            contrast: style::ContrastPreference::NoPreference,
+            forced_colors: false,
             layout_cache: None,
             element_scroll_offsets: HashMap::new(),
             framebuffer: None,
@@ -485,8 +488,48 @@ impl Engine {
         style::set_color_scheme_dark(is_dark);
         // Re-cascade on the next render so @media (prefers-color-scheme) rules re-apply.
         self.layout_cache = None;
+        self.invalidate_frame_layouts();
         // Fire `change` on live MediaQueryLists in the page, adopting any DOM mutations the
         // handlers make so they're reflected on the next render.
+        if let Some(session) = &self.session {
+            let (mut snapshot, console) = session.notify_color_scheme_changed();
+            snapshot.prune_invalid();
+            if let LoadState::Loaded {
+                doc, console: c, ..
+            } = &mut self.state
+            {
+                *doc = Some(snapshot);
+                c.extend(console);
+            }
+        }
+    }
+
+    /// Updates `@media (prefers-reduced-motion)`, `@media (prefers-contrast)`, and
+    /// `@media (forced-colors)` for both the CSS cascade and JS `matchMedia`.
+    pub fn set_media_preferences(
+        &mut self,
+        reduced_motion: bool,
+        contrast: style::ContrastPreference,
+        forced_colors: bool,
+    ) {
+        let _host = self.js_context.enter();
+        if self.reduced_motion == reduced_motion
+            && self.contrast == contrast
+            && self.forced_colors == forced_colors
+        {
+            return;
+        }
+        self.reduced_motion = reduced_motion;
+        self.contrast = contrast;
+        self.forced_colors = forced_colors;
+        js::set_prefers_reduced_motion(reduced_motion);
+        js::set_prefers_contrast(contrast);
+        js::set_forced_colors(forced_colors);
+        style::set_prefers_reduced_motion(reduced_motion);
+        style::set_prefers_contrast(contrast);
+        style::set_forced_colors(forced_colors);
+        self.layout_cache = None;
+        self.invalidate_frame_layouts();
         if let Some(session) = &self.session {
             let (mut snapshot, console) = session.notify_color_scheme_changed();
             snapshot.prune_invalid();
@@ -1615,6 +1658,7 @@ impl Engine {
     /// shipping 21k rects on every idle tick — see [`push_layout_rects`]); `false` when the cached
     /// layout was reused unchanged.
     pub(crate) fn ensure_layout(&mut self, dw: u32, dh: u32, header_h: f32) -> bool {
+        let _style_prefs = StylePreferenceGuard::enter(self);
         let changed = self.layout_pass(dw, dh, header_h, None);
         self.layout_nearby_images(dw, dh, header_h, changed) || changed
     }
@@ -1746,6 +1790,9 @@ impl Engine {
                 } else if self.animations.is_empty() {
                     if let (Some(old), Some(cache)) = (previous, self.layout_cache.as_mut()) {
                         style::set_color_scheme_dark(self.is_dark);
+                        style::set_prefers_reduced_motion(self.reduced_motion);
+                        style::set_prefers_contrast(self.contrast);
+                        style::set_forced_colors(self.forced_colors);
                         match style::restyle_edits(doc, &old, styles, &mut cache.styles) {
                             Some(false) => return false,
                             Some(true) => {
@@ -1769,7 +1816,7 @@ impl Engine {
             );
             sources.sprites.refresh(doc, &base, url);
             self.videos
-                .sync(doc, &base, self.open_audio, self.background_media);
+                .sync(doc, &base, self.open_audio.clone(), self.background_media);
         }
         if fonts_changed {
             self.sync_page_measurer();
@@ -1838,6 +1885,9 @@ impl Engine {
             // canvas branch reads attrs directly too, but seeding this keeps aspect-ratio scaling
             // (one CSS dimension set) consistent with how <img> is handled.
             collect_canvas_intrinsics(d, &mut intrinsic_sizes);
+            style::set_prefers_reduced_motion(self.reduced_motion);
+            style::set_prefers_contrast(self.contrast);
+            style::set_forced_colors(self.forced_colors);
             let (mut computed, root_scheme_dark) =
                 patched.unwrap_or_else(|| style::cascade_with_root_scheme(d, styles, self.is_dark));
             self.animations
@@ -2447,6 +2497,7 @@ impl Engine {
         self.poll_lazy_images();
         self.framebuffer = None;
         let _host = self.js_context.enter();
+        let _style_prefs = StylePreferenceGuard::enter(self);
         let dw = ((self.vp_w as f32) * self.scale).round().max(1.0) as u32;
         let dh = ((self.vp_h as f32) * self.scale).round().max(1.0) as u32;
         // No engine inset: page paints flush at (0,0); margin/padding come from CSS.
@@ -3016,6 +3067,40 @@ fn highlight_styles(
     (ranges, out)
 }
 
+/// Saves and restores thread-local style media preferences around layout/paint passes so cached
+/// repaints and nested child-frame renders always observe the active `Engine`'s preferences.
+struct StylePreferenceGuard {
+    prev_dark: bool,
+    prev_reduced_motion: bool,
+    prev_contrast: style::ContrastPreference,
+    prev_forced_colors: bool,
+}
+
+impl StylePreferenceGuard {
+    fn enter(engine: &Engine) -> Self {
+        let guard = Self {
+            prev_dark: style::color_scheme_dark_current(),
+            prev_reduced_motion: style::prefers_reduced_motion(),
+            prev_contrast: style::prefers_contrast_explicit(),
+            prev_forced_colors: style::forced_colors_explicit(),
+        };
+        style::set_color_scheme_dark(engine.is_dark);
+        style::set_prefers_reduced_motion(engine.reduced_motion);
+        style::set_prefers_contrast(engine.contrast);
+        style::set_forced_colors(engine.forced_colors);
+        guard
+    }
+}
+
+impl Drop for StylePreferenceGuard {
+    fn drop(&mut self) {
+        style::set_color_scheme_dark(self.prev_dark);
+        style::set_prefers_reduced_motion(self.prev_reduced_motion);
+        style::set_prefers_contrast(self.prev_contrast);
+        style::set_forced_colors(self.prev_forced_colors);
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn preview_retries_a_head_only_prefix_without_parsing_the_tail() {
@@ -3114,4 +3199,138 @@ fn single_chunk_preview_limits_work_without_consuming_the_tail() {
     let full = html::parse(&html);
     assert!(css.refresh(&full, "https://example.test/", &mut styles, &mut vec![]));
     assert_eq!(styles.len(), 2);
+}
+
+#[test]
+fn media_preferences_propagate_to_css_and_match_media() {
+    let mut engine = Engine::new();
+    engine.set_viewport(800, 600, 1.0);
+    engine.set_media_preferences(true, style::ContrastPreference::More, true);
+
+    let html = r#"<!doctype html><html><head><style>
+        #box { color: rgb(1, 2, 3); }
+        @media (prefers-reduced-motion: reduce) and (prefers-contrast: more) and (forced-colors: active) {
+            #box { opacity: 0.5; }
+        }
+    </style></head><body><div id="box">hi</div></body></html>"#;
+    let mut path = std::env::temp_dir();
+    path.push(format!("untitled_media_prefs_{}.html", std::process::id()));
+    std::fs::write(&path, html).unwrap();
+    assert_eq!(engine.load_url(&format!("file://{}", path.display())), 0);
+    let _ = engine.render();
+
+    assert_eq!(
+        engine.console_eval("String(matchMedia('(prefers-reduced-motion: reduce)').matches)"),
+        "true"
+    );
+    assert_eq!(
+        engine.console_eval("String(matchMedia('(prefers-contrast: more)').matches)"),
+        "true"
+    );
+    assert_eq!(
+        engine.console_eval("String(matchMedia('(forced-colors: active)').matches)"),
+        "true"
+    );
+    assert_eq!(
+        engine.console_eval("getComputedStyle(document.getElementById('box')).opacity"),
+        "0.5"
+    );
+    // Forced colors without an explicit contrast preference resolves to `prefers-contrast: custom`
+    // identically across both CSS cascade and JS matchMedia.
+    engine.set_media_preferences(false, style::ContrastPreference::NoPreference, true);
+    let _ = engine.render();
+    assert_eq!(
+        engine.console_eval(
+            "String(matchMedia('(forced-colors: active)').matches) + ',' + \
+             String(matchMedia('(prefers-contrast: custom)').matches)"
+        ),
+        "true,true"
+    );
+    assert_eq!(
+        style::effective_prefers_contrast(style::ContrastPreference::NoPreference, true),
+        style::ContrastPreference::Custom
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(test)]
+#[test]
+fn forced_colors_env_matches_css_and_js_with_default_preferences() {
+    // The environment override is read once per process. Isolate it from
+    // other tests and leave the engine's own preferences at their defaults.
+    if std::env::var_os("LUCID_FORCED_COLORS").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("LUCID_FORCED_COLORS", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let mut engine = Engine::new();
+    engine.set_viewport(240, 80, 1.0);
+    let path = std::env::temp_dir().join(format!("forced_env_{}.html", std::process::id()));
+    std::fs::write(
+        &path,
+        r#"<!doctype html><style>
+        @media (forced-colors: active) and (prefers-contrast: custom) {
+            #box { opacity: 0.5 }
+        }
+    </style><div id="box">test</div>"#,
+    )
+    .unwrap();
+    assert_eq!(engine.load_url(&format!("file://{}", path.display())), 0);
+    let _ = engine.render();
+    assert_eq!(
+        engine.console_eval("getComputedStyle(document.getElementById('box')).opacity"),
+        "0.5"
+    );
+    assert_eq!(
+        engine.console_eval(
+            "String(matchMedia('(forced-colors: active)').matches && \
+                             matchMedia('(prefers-contrast: custom)').matches)"
+        ),
+        "true"
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+#[cfg(test)]
+#[test]
+fn alternating_engines_preserve_forced_colors_on_cached_paint() {
+    let html = r#"<!doctype html><html><head><style>
+        body {
+            margin: 0;
+            background-image: linear-gradient(rgb(200, 0, 0), rgb(200, 0, 0));
+            color: rgb(0, 0, 200);
+        }
+        p { margin: 8px; font-size: 20px; }
+    </style></head><body><p>Hello Backplate</p></body></html>"#;
+    let mut path = std::env::temp_dir();
+    path.push(format!("untitled_forced_alt_{}.html", std::process::id()));
+    std::fs::write(&path, html).unwrap();
+    let url = format!("file://{}", path.display());
+
+    let mut engine_a = Engine::new();
+    engine_a.set_viewport(240, 80, 1.0);
+    assert_eq!(engine_a.load_url(&url), 0);
+    let first_a = engine_a.render_owned();
+    assert!(engine_a.layout_cache.is_some());
+
+    let mut engine_b = Engine::new();
+    engine_b.set_viewport(240, 80, 1.0);
+    engine_b.set_media_preferences(false, style::ContrastPreference::NoPreference, true);
+    assert_eq!(engine_b.load_url(&url), 0);
+    let rendered_b = engine_b.render_owned();
+    assert_ne!(
+        first_a.pixels, rendered_b.pixels,
+        "forced-colors must change painted output for this fixture"
+    );
+
+    // Repaint Engine A on a layout_cache hit on the same thread; Engine B's forced-colors must not
+    // leak into Engine A's cached paint pass.
+    assert!(engine_a.layout_cache.is_some());
+    let second_a = engine_a.render_owned();
+    assert_eq!(second_a.pixels, first_a.pixels);
+    let _ = std::fs::remove_file(&path);
 }

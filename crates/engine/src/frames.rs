@@ -166,6 +166,13 @@ impl Engine {
             if (0..doc.len()).any(|i| matches!(&doc.get(dom::NodeId(i)).data, dom::NodeData::Element(el) if matches!(el.tag.as_str(), "iframe" | "frame"))))
     }
 
+    pub(crate) fn invalidate_frame_layouts(&mut self) {
+        for frame in self.frame_renderers.values_mut() {
+            frame.engine.layout_cache = None;
+            frame.engine.invalidate_frame_layouts();
+        }
+    }
+
     pub(crate) fn update_frame_bitmaps(&mut self) {
         if !self.has_frame_content() && self.frame_snapshots.is_none() {
             return;
@@ -211,12 +218,19 @@ impl Engine {
             }
             let child = &mut renderer.engine;
             child.js_context = snapshot.host;
-            child.open_audio = self.open_audio;
+            child.open_audio = self.open_audio.clone();
             child.background_media = self.background_media;
-            if child.is_dark != self.is_dark {
+            if child.is_dark != self.is_dark
+                || child.reduced_motion != self.reduced_motion
+                || child.contrast != self.contrast
+                || child.forced_colors != self.forced_colors
+            {
                 child.layout_cache = None;
             }
             child.is_dark = self.is_dark;
+            child.reduced_motion = self.reduced_motion;
+            child.contrast = self.contrast;
+            child.forced_colors = self.forced_colors;
             child.set_viewport(snapshot.width, snapshot.height, self.scale);
             if renderer.version != Some(snapshot.version) {
                 let key = image_key(&snapshot.doc);
@@ -232,7 +246,7 @@ impl Engine {
                 child.videos.sync(
                     &snapshot.doc,
                     &base_url(&snapshot.doc, &snapshot.url),
-                    child.open_audio,
+                    child.open_audio.clone(),
                     child.background_media,
                 );
                 child.state = LoadState::Loaded {
@@ -609,5 +623,58 @@ mod tests {
             "180x150"
         );
         assert_eq!(pixel(e.render(), 170, 10), [0, 255, 0]);
+    }
+
+    #[test]
+    fn iframe_propagates_media_preferences_and_live_toggles() {
+        let child = r#"<!doctype html><head><style>
+            body { margin: 0; background: rgb(220, 0, 0); }
+            @media (prefers-reduced-motion: reduce) and (prefers-contrast: more) {
+                body { background: rgb(0, 180, 0); }
+            }
+        </style></head><body><script>
+            window.__changes = 0;
+            window.__mql = window.matchMedia('(prefers-reduced-motion: reduce)');
+            window.__mql.addEventListener('change', function() { window.__changes++; });
+        </script></body>"#;
+        let mut e = page(&format!(
+            r#"<body style='margin:0'><iframe id=f style='width:80px;height:60px;border:0' srcdoc="{}"></iframe></body>"#,
+            escape(child)
+        ));
+
+        // Before live toggle: default preferences apply in both iframe CSS and matchMedia.
+        assert_eq!(pixel(e.render(), 10, 10), [220, 0, 0]);
+        assert_eq!(
+            e.console_eval(
+                "f.contentWindow.matchMedia('(prefers-reduced-motion: reduce)').matches + ',' + \
+                 f.contentWindow.matchMedia('(prefers-contrast: more)').matches + ',' + \
+                 f.contentWindow.matchMedia('(forced-colors: active)').matches + ',' + \
+                 f.contentWindow.__changes"
+            ),
+            "false,false,false,0"
+        );
+
+        // Live toggle propagates to child HostContext, MediaQueryList listeners, and child CSS paint.
+        e.set_media_preferences(true, style::ContrastPreference::More, false);
+        assert_eq!(pixel(e.render(), 10, 10), [0, 180, 0]);
+        assert_eq!(
+            e.console_eval(
+                "f.contentWindow.matchMedia('(prefers-reduced-motion: reduce)').matches + ',' + \
+                 f.contentWindow.matchMedia('(prefers-contrast: more)').matches + ',' + \
+                 f.contentWindow.matchMedia('(forced-colors: active)').matches + ',' + \
+                 f.contentWindow.__changes"
+            ),
+            "true,true,false,1"
+        );
+
+        // Toggle forced-colors on as well and verify iframe matchMedia reflects it.
+        e.set_media_preferences(true, style::ContrastPreference::NoPreference, true);
+        assert_eq!(
+            e.console_eval(
+                "f.contentWindow.matchMedia('(forced-colors: active)').matches + ',' + \
+                 f.contentWindow.matchMedia('(prefers-contrast: custom)').matches"
+            ),
+            "true,true"
+        );
     }
 }

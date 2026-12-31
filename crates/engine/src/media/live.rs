@@ -17,7 +17,7 @@ pub(super) struct Live {
 }
 
 impl Live {
-    pub fn new(stream: Arc<Mutex<Stream>>, open: Option<audio::OpenAudio>) -> Self {
+    pub fn new(stream: Arc<Mutex<Stream>>, open: Option<audio::AudioFactory>) -> Self {
         Self {
             stream,
             audio: audio::Audio::new(open),

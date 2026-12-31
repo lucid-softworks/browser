@@ -1257,16 +1257,81 @@ pub fn set_color_scheme_dark(is_dark: bool) {
 thread_local! {
     pub(crate) static FORCED_COLORS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    pub(crate) static REDUCED_MOTION: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    pub(crate) static PREFERS_CONTRAST: std::cell::Cell<ContrastPreference> =
+        const { std::cell::Cell::new(ContrastPreference::NoPreference) };
+}
+
+/// User contrast preference for `@media (prefers-contrast)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ContrastPreference {
+    #[default]
+    NoPreference,
+    More,
+    Less,
+    Custom,
 }
 
 pub fn set_forced_colors(active: bool) {
     FORCED_COLORS.set(active);
 }
-pub fn forced_colors_active() -> bool {
+
+/// Whether the `LUCID_FORCED_COLORS` process override is active.
+pub fn forced_colors_env_active() -> bool {
     // Honour the LUCID_FORCED_COLORS env var (read once) so a test run can enable forced colors for
     // the whole process without per-call engine plumbing.
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    FORCED_COLORS.get() || *ENV.get_or_init(|| std::env::var("LUCID_FORCED_COLORS").is_ok())
+    *ENV.get_or_init(|| std::env::var("LUCID_FORCED_COLORS").is_ok())
+}
+
+/// Explicit thread-local forced-colors flag (excluding the process environment override).
+pub fn forced_colors_explicit() -> bool {
+    FORCED_COLORS.get()
+}
+
+pub fn forced_colors_active() -> bool {
+    FORCED_COLORS.get() || forced_colors_env_active()
+}
+
+pub fn set_prefers_reduced_motion(reduced: bool) {
+    REDUCED_MOTION.set(reduced);
+}
+pub fn prefers_reduced_motion() -> bool {
+    REDUCED_MOTION.get()
+}
+
+pub fn set_prefers_contrast(contrast: ContrastPreference) {
+    PREFERS_CONTRAST.set(contrast);
+}
+
+/// Explicit thread-local contrast preference (excluding forced-colors fallback).
+pub fn prefers_contrast_explicit() -> ContrastPreference {
+    PREFERS_CONTRAST.get()
+}
+
+/// Resolves the effective `prefers-contrast` value given an explicit preference and whether
+/// forced colors are active.
+pub fn effective_prefers_contrast(
+    explicit: ContrastPreference,
+    forced_colors: bool,
+) -> ContrastPreference {
+    if explicit != ContrastPreference::NoPreference {
+        explicit
+    } else if forced_colors {
+        ContrastPreference::Custom
+    } else {
+        ContrastPreference::NoPreference
+    }
+}
+
+pub fn prefers_contrast() -> ContrastPreference {
+    effective_prefers_contrast(PREFERS_CONTRAST.get(), forced_colors_active())
+}
+
+/// Current thread-local dark color-scheme preference.
+pub fn color_scheme_dark_current() -> bool {
+    COLOR_SCHEME_DARK.get()
 }
 
 /// Whether the effective OS appearance is currently Dark (drives `prefers-color-scheme`).
