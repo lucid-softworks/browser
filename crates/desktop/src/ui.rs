@@ -11,6 +11,7 @@ use rune::{
 use crate::worker::{Command, Event, Snapshot, Worker};
 
 mod chrome;
+mod immersive;
 mod network;
 mod pip;
 mod workspace;
@@ -75,6 +76,7 @@ pub struct Browser {
     next_id: u64,
     address: TextEdit,
     sidebar_open: bool,
+    immersive: Option<immersive::Edges>,
     // Saved only while narrow, so manual toggles survive resizing within that range.
     wide_sidebar_open: Option<bool>,
     console_open: bool,
@@ -98,6 +100,7 @@ impl Browser {
             next_id: 1,
             address: TextEdit::new(&url),
             sidebar_open: true,
+            immersive: None,
             wide_sidebar_open: None,
             console_open: false,
             show_network: false,
@@ -146,7 +149,7 @@ impl Browser {
         }
     }
     fn reveal_tab(&self, tx: &mut Tx) {
-        if let Some(tab) = self.tab().filter(|_| self.sidebar_open) {
+        if let Some(tab) = self.tab().filter(|_| self.sidebar_visible()) {
             tx.scroll_into_view(format!("tab-{}", tab.id));
         }
     }
@@ -252,6 +255,9 @@ impl Browser {
         }
     }
     fn focus_address(&mut self, tx: &mut Tx) {
+        if self.immersive.is_some() {
+            self.address.focused = true;
+        }
         self.address.anchor = 0;
         self.address.focus = self.address.text.len();
         tx.focus("address", true);
@@ -337,6 +343,9 @@ fn poll(state: &mut Browser, _time: f64, tx: &mut Tx) -> bool {
                     }
                 }
                 Event::LeavePage if index == state.active && tx.focused() == Some("page") => {
+                    if state.immersive.is_some() {
+                        state.address.focused = true;
+                    }
                     tx.focus("address", true);
                 }
                 Event::Clipboard(value) => tx.copy(value),
@@ -447,6 +456,7 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
     let snapshot = state.tab().map(|tab| &tab.snapshot);
     let chrome = chrome::Chrome::new(dark);
     cx.caption_color(chrome.ink);
+    let immersive = state.immersive.is_some();
     let mut page = el()
         .key("page")
         .role("document")
@@ -454,7 +464,6 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
         .focusable(true)
         .min_h(1.0)
         .fill(rune::Color::WHITE)
-        .clip_rounded(14.0)
         .ime_cursor()
         .on_drag(|s: &mut Browser, drag, tx| {
             let scale = s.environment.get().0;
@@ -535,6 +544,9 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
             page.pixels(&tab.pixels)
         };
     }
+    if !immersive {
+        page = page.clip_rounded(14.0);
+    }
     page = page.on_layout_tx(move |s: &mut Browser, rect, tx| {
         let size = (
             rect[2].round().max(1.0) as u32,
@@ -562,7 +574,7 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
             gateway_status.as_deref().unwrap_or("")
         });
     let mut content = row().w_full().min_h(0.0).grow(1.0).gap(10.0);
-    if state.sidebar_open {
+    if !immersive && state.sidebar_open {
         content = content.child(chrome.sidebar(state));
     }
     let mut root = col()
@@ -600,15 +612,18 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
                 (0.47, chrome.middle),
                 (1.0, chrome.bottom),
             ],
-        )
-        .px(if state.wide_sidebar_open.is_some() {
-            8.0
-        } else {
-            10.0
-        })
-        .pb(10.0)
-        .child(chrome.toolbar(state, cx.chrome_insets()))
-        .child(content.child(page.min_w(0.0).grow(1.0).h_full()));
+        );
+    if !immersive {
+        root = root
+            .px(if state.wide_sidebar_open.is_some() {
+                8.0
+            } else {
+                10.0
+            })
+            .pb(10.0)
+            .child(chrome.toolbar(state, cx.chrome_insets()));
+    }
+    root = root.child(content.child(page.min_w(0.0).grow(1.0).h_full()));
     if let Some(select) = &state.select {
         let node_id = select.node_id;
         let mut options = row()
@@ -663,7 +678,7 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
                 tabs,
                 dark,
                 state.viewport.0
-                    + if state.sidebar_open {
+                    + if !immersive && state.sidebar_open {
                         state.sidebar_width() as u32 + 10
                     } else {
                         0
@@ -716,7 +731,11 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
         }
     }
     // A hovered link must not resize the document under the pointer.
-    if !status.is_empty() {
+    if !status.is_empty()
+        && (!immersive
+            || state.status.is_some()
+            || snapshot.is_some_and(|s| s.error.is_some() || s.gateway.is_some()))
+    {
         root = root.child(
             text(status)
                 .key("status")
@@ -730,6 +749,9 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
                 .h(24.0)
                 .px(8.0),
         );
+    }
+    if let Some(edges) = &state.immersive {
+        root = edges.overlays(root, state, &chrome, cx.chrome_insets());
     }
     if let Some(panel) = state.workspace.panel {
         root = root.child(chrome.panel(state, panel));
@@ -746,6 +768,23 @@ fn shortcuts(state: &mut Browser, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if state.workspace.panel.is_some() {
         return false;
+    }
+    if matches!(event.key, Key::Function(11)) {
+        tx.toggle_full_screen();
+        return true;
+    }
+    if event.is_command('f') && event.mods.shift {
+        state.toggle_immersive(tx);
+        return true;
+    }
+    if state.immersive.is_some() && state.address.focused && matches!(event.key, Key::Escape) {
+        if let Some(tab) = state.tab() {
+            state
+                .address
+                .replace_text(tab.display_url(&tab.snapshot).to_owned());
+        }
+        tx.focus("page", false);
+        return true;
     }
     if event.is_command('k') {
         state.show_panel(Panel::Find, tx);

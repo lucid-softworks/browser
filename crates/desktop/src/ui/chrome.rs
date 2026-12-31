@@ -189,7 +189,7 @@ impl Chrome {
         } else {
             icon(&TUNE, 18.0).color(self.ink)
         };
-        let toggle = if state.sidebar_open {
+        let toggle = if state.sidebar_visible() {
             "Hide tabs"
         } else {
             "Show tabs"
@@ -228,15 +228,10 @@ impl Chrome {
             .gap(1.0)
             .center_y()
             .child(
-                self.control("sidebar-toggle", &SIDEBAR, true, |s, tx| {
-                    s.sidebar_open = !s.sidebar_open;
-                    if s.sidebar_open {
-                        s.reveal_tab(tx);
-                    }
-                })
-                .label(toggle)
-                .help(toggle)
-                .expanded(state.sidebar_open),
+                self.control("sidebar-toggle", &SIDEBAR, true, Browser::toggle_sidebar)
+                    .label(toggle)
+                    .help(toggle)
+                    .expanded(state.sidebar_visible()),
             )
             .child(self.control(
                 "back",
@@ -269,7 +264,7 @@ impl Chrome {
                     .child(address)
                     .child(star),
             );
-        if !state.sidebar_open {
+        if !state.sidebar_visible() {
             bar = bar.child(self.control("new-tab", &PLUS, true, Browser::new_tab));
         }
         bar.child(el().w(8.0))

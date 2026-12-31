@@ -674,3 +674,113 @@ fn toolbar_only_reserves_space_for_window_controls_on_the_current_platform() {
     assert!(address[2] > inset_address[2]);
     assert_eq!(address[2] - inset_address[2], inset_toggle[0] - toggle[0]);
 }
+
+fn immersive_key(rt: &mut Runtime<Browser>, letter: char, shift: bool) {
+    rt.key(KeyEvent {
+        key: Key::Command(letter),
+        mods: Mods {
+            cmd: true,
+            shift,
+            ..Mods::default()
+        },
+    });
+    settle(rt);
+}
+
+fn hover(rt: &mut Runtime<Browser>, x: f32, y: f32) {
+    rt.pointer_move(x, y);
+    for _ in 0..12 {
+        rt.frame(1.0 / 60.0);
+    }
+    settle(rt);
+}
+
+#[test]
+fn immersive_edges_overlay_the_page_and_preserve_input_and_sidebar_preference() {
+    let mut rt = runtime(2.0);
+    let page = Page::new();
+    navigate(&mut rt, &page);
+    click(&mut rt, "sidebar-toggle");
+    click(&mut rt, "menu");
+    click(&mut rt, "immersive-toggle");
+    hover(&mut rt, 500.0, 300.0);
+    assert!(rt.find("navigation").is_none());
+    assert!(rt.find("tabs").is_none());
+    let bounds = [0.0, 0.0, 1000.0, 700.0];
+    assert_eq!(rt.presented("page").unwrap().0, bounds);
+    hover(&mut rt, 500.0, 2.0);
+    assert!(rt.find("address").is_some());
+    hover(&mut rt, 500.0, 36.0);
+    assert!(rt.find("address").is_some());
+    assert_eq!(rt.presented("page").unwrap().0, bounds);
+    hover(&mut rt, 2.0, 350.0);
+    assert!(rt.find("navigation").is_none());
+    assert!(rt.find("tabs").is_some());
+    hover(&mut rt, 130.0, 220.0);
+    assert!(rt.find("tabs").is_some());
+    assert_eq!(rt.presented("page").unwrap().0, bounds);
+    hover(&mut rt, 600.0, 450.0);
+    assert!(rt.find("tabs").is_none());
+    click_at(&mut rt, 30.0, 25.0);
+    assert_eq!(evaluate(&mut rt, "clicks"), "1");
+    immersive_key(&mut rt, 'f', true);
+    assert!(rt.find("navigation").is_some());
+    assert!(rt.find("tabs").is_none());
+}
+
+#[test]
+fn immersive_address_focus_survives_pointer_exit_and_releases_on_escape_and_submit() {
+    let mut rt = runtime(1.0);
+    hover(&mut rt, 500.0, 350.0);
+    immersive_key(&mut rt, 'f', true);
+    immersive_key(&mut rt, 'l', false);
+    assert!(rt.state.address.focused);
+    hover(&mut rt, 400.0, 2.0);
+    hover(&mut rt, 400.0, 300.0);
+    rt.paste("draft");
+    settle(&mut rt);
+    assert_eq!(rt.state.address.text, "draft");
+    key(&mut rt, Key::Escape);
+    assert_eq!(rt.state.address.text, "about:blank");
+    assert!(rt.find("navigation").is_none());
+    let page = Page::new();
+    navigate(&mut rt, &page);
+    assert!(rt.find("navigation").is_none());
+    immersive_key(&mut rt, 't', false);
+    assert!(rt.state.address.focused);
+    assert!(rt.find("address").is_some());
+}
+
+#[test]
+fn immersive_menu_remains_anchored_after_leaving_top_edge() {
+    let mut rt = runtime(1.0);
+    immersive_key(&mut rt, 'f', true);
+    hover(&mut rt, 600.0, 1.0);
+    click(&mut rt, "menu");
+    hover(&mut rt, 860.0, 160.0);
+    assert!(rt.find("menu").is_some());
+    click(&mut rt, "immersive-toggle");
+    assert!(rt.state.immersive.is_none());
+    assert!(rt.find("tabs").is_some());
+}
+
+#[test]
+fn immersive_toolbar_can_open_tabs_without_shifting_them_when_pointer_crosses() {
+    let mut rt = runtime(1.0);
+    immersive_key(&mut rt, 'f', true);
+    hover(&mut rt, 400.0, 1.0);
+    click(&mut rt, "sidebar-toggle");
+    let bounds = rt.presented("sidebar-overlay").unwrap().0;
+    hover(&mut rt, 150.0, 240.0);
+    assert_eq!(rt.presented("sidebar-overlay").unwrap().0, bounds);
+    hover(&mut rt, 700.0, 350.0);
+    assert!(rt.find("tabs").is_none());
+    assert!(rt.find("address").is_none());
+    key(&mut rt, Key::Function(11));
+    assert!(rt.state.immersive.is_some());
+    hover(&mut rt, 1.0, 300.0);
+    assert_eq!(rt.presented("sidebar-overlay").unwrap().0[1], 0.0);
+    click(&mut rt, "new-tab");
+    assert_eq!(rt.state.tabs.len(), 2);
+    assert!(rt.state.address.focused);
+}

@@ -45,17 +45,33 @@ impl Chrome {
                     action(s, tx);
                 })
         };
+        let immersive_label = match (state.immersive.is_some(), cfg!(target_os = "macos")) {
+            (false, false) => "Immersive mode    Ctrl+Shift+F",
+            (true, false) => "Exit immersive mode    Ctrl+Shift+F",
+            (false, true) => "Immersive mode    ⌘⇧F",
+            (true, true) => "Exit immersive mode    ⌘⇧F",
+        };
         col()
             .key("browser-menu")
             .role("dialog")
             .label("Browser options")
             .modal(true, |s: &mut Browser| s.workspace.panel = None)
             .anchored_fit("menu", rune::Side::Bottom, rune::Align::End, 6.0)
-            .w(230.0)
+            .w(280.0)
             .padding(6.0)
             .radius(12.0)
             .fill(self.surface)
             .border(1.0, self.hover)
+            .child(item(
+                "immersive-toggle",
+                immersive_label,
+                Browser::toggle_immersive,
+            ))
+            .child(item(
+                "fullscreen-toggle",
+                "Toggle fullscreen    F11",
+                |_, tx| tx.toggle_full_screen(),
+            ))
             .child(item("organize-menu", "Organize current tab", |s, tx| {
                 s.show_panel(Panel::Organize, tx)
             }))

@@ -52,6 +52,20 @@ can restore the system appearance and open developer tools.
 
 Pins, groups and recently closed pages last until the window closes.
 
+### Immersive mode
+
+Choose **Immersive mode** in the toolbar menu or press **Ctrl+Shift+F**
+(**Command+Shift+F** on macOS). The page fills the window. Rest the pointer at
+the top edge for navigation or the left edge for tabs. Both panels float over the
+page and fade away when you move back to the document.
+
+**Ctrl+L** (**Command+L** on macOS) opens the address field and keeps it visible
+while you type. Press **Escape** to cancel editing. Use the same mode shortcut or
+**Exit immersive mode** to restore the previous sidebar layout.
+
+**F11** toggles native fullscreen independently. Window controls follow the host
+platform in windowed mode. Errors and gateway notices can still appear over the page.
+
 ### Page loading
 
 Each desktop tab prepares one fresh JavaScript environment in the background when
