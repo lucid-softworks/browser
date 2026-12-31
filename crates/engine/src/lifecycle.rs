@@ -12,7 +12,11 @@ type PrefixStyles = (NavigationCss, Vec<css::Stylesheet>);
 enum PrefixCss {
     Cached,
     Fetch,
-    Ready(Box<PrefixStyles>),
+}
+
+struct PendingCss {
+    doc: dom::Document,
+    worker: std::thread::JoinHandle<PrefixStyles>,
 }
 
 fn preview_document(bytes: &[u8], mime: &str) -> Option<dom::Document> {
@@ -44,11 +48,7 @@ fn parse_preview(prefix: &[u8], mime: &str) -> Option<dom::Document> {
 // Fetch only sheets discovered in the same bounded, stable prefix used for
 // painting. Never join the worker inside a response callback until it finishes:
 // a single-threaded server may need to finish sending HTML before serving CSS.
-fn start_prefix_css(
-    bytes: &[u8],
-    url: &str,
-    mime: &str,
-) -> Option<std::thread::JoinHandle<PrefixStyles>> {
+fn start_prefix_css(bytes: &[u8], url: &str, mime: &str) -> Option<PendingCss> {
     let doc = preview_document(bytes, mime)?;
     let base = base_url(&doc, url);
     let sources = collect_style_sources(&doc, &base);
@@ -56,14 +56,15 @@ fn start_prefix_css(
         return None;
     }
     let observer = net::NetworkObserver::current();
-    std::thread::Builder::new()
+    let worker = std::thread::Builder::new()
         .spawn(move || {
             let _guard = observer.enter();
             let mut css = NavigationCss::default();
             let (sheets, _) = css.collect(sources, &base);
             (css, sheets)
         })
-        .ok()
+        .ok()?;
+    Some(PendingCss { doc, worker })
 }
 
 type PendingFace<'a> = (String, (u16, u16), &'a css::FontFaceRule);
@@ -615,12 +616,21 @@ impl Engine {
         let mut next = self.take_navigation_css();
         let (css, styles) = match mode {
             PrefixCss::Cached => next.preview(&doc, &base)?,
-            PrefixCss::Ready(styles) => *styles,
             PrefixCss::Fetch => {
                 let (styles, _) = next.collect(collect_style_sources(&doc, &base), &base);
                 (next, styles)
             }
         };
+        self.paint_styled_prefix(doc, url, (css, styles), paint)
+    }
+
+    fn paint_styled_prefix(
+        &mut self,
+        doc: dom::Document,
+        url: &str,
+        (css, styles): PrefixStyles,
+        paint: &mut dyn FnMut(Framebuffer),
+    ) -> Option<PrefixStyles> {
         self.state = LoadState::Loaded {
             url: url.to_owned(),
             doc: Some(doc),
@@ -780,7 +790,7 @@ impl Engine {
         // Later chunks must still be parsed, even if they contain only a script.
         let mut preview_bytes = None;
         let mut prefix_styles = None;
-        let mut pending_css: Option<std::thread::JoinHandle<PrefixStyles>> = None;
+        let mut pending_css: Option<PendingCss> = None;
         let (parser, result) = loop {
             let mut parser = html::StreamParser::new();
             let mut last_paint: Option<Instant> = None;
@@ -834,15 +844,10 @@ impl Engine {
                         {
                             pending_css = start_prefix_css(parser.bytes(), url, mime);
                         }
-                        if let Some(job) = pending_css.take_if(|job| job.is_finished()) {
-                            if let Ok(styles) = job.join() {
-                                prefix_styles = self.paint_html_prefix(
-                                    parser.bytes(),
-                                    url,
-                                    mime,
-                                    PrefixCss::Ready(Box::new(styles)),
-                                    paint,
-                                );
+                        if let Some(job) = pending_css.take_if(|job| job.worker.is_finished()) {
+                            if let Ok(styles) = job.worker.join() {
+                                prefix_styles =
+                                    self.paint_styled_prefix(job.doc, url, styles, paint);
                             }
                         }
                     }
@@ -910,10 +915,10 @@ impl Engine {
                     .split(';')
                     .next()
                     .is_some_and(|t| t.trim() == "text/plain");
-                // Reuse in-flight styles even if the response ended before
-                // the worker. Large documents also need the prefix fallback
-                // to avoid a second full layout when the prefix is usable.
-                if (pending_css.is_some() || body_size > FULL_PREVIEW_BYTES)
+                // Large documents need the prefix fallback to avoid a second
+                // full layout. Smaller documents can start parser-discovered
+                // downloads before joining the in-flight stylesheet worker.
+                if body_size > FULL_PREVIEW_BYTES
                     && prefix_styles.is_none()
                     && ct
                         .split(';')
@@ -923,16 +928,18 @@ impl Engine {
                         || meta.final_url.starts_with("http://"))
                 {
                     if let Some(paint) = preview.as_deref_mut() {
-                        prefix_styles = self.paint_html_prefix(
-                            parser.bytes(),
-                            &meta.final_url,
-                            &ct,
-                            pending_css
-                                .take()
-                                .and_then(|job| job.join().ok())
-                                .map_or(PrefixCss::Fetch, |s| PrefixCss::Ready(Box::new(s))),
-                            paint,
-                        );
+                        prefix_styles = match pending_css.take() {
+                            Some(job) => job.worker.join().ok().and_then(|styles| {
+                                self.paint_styled_prefix(job.doc, &meta.final_url, styles, paint)
+                            }),
+                            None => self.paint_html_prefix(
+                                parser.bytes(),
+                                &meta.final_url,
+                                &ct,
+                                PrefixCss::Fetch,
+                                paint,
+                            ),
+                        };
                     }
                 }
                 let mut final_doc = if plain {
@@ -1063,6 +1070,29 @@ impl Engine {
                             None
                         };
                         let initial_rects = if previewed {
+                            // Paint the same bounded document the worker used, even
+                            // when EOF arrived first. Full layout can follow first paint.
+                            let painted_prefix = if let (Some(job), Some(paint)) =
+                                (pending_css.take(), preview.as_deref_mut())
+                            {
+                                if let Some(styles) = job.worker.join().ok().and_then(|styles| {
+                                    self.paint_styled_prefix(
+                                        job.doc,
+                                        &meta.final_url,
+                                        styles,
+                                        paint,
+                                    )
+                                }) {
+                                    (navigation_css, early_styles) = styles;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                painted_prefix
+                            };
+                            // Validate the prefix sources against the final base and all
+                            // links, including those beyond the preview boundary.
                             let sheets_changed = navigation_css.refresh(
                                 &final_doc,
                                 &base,

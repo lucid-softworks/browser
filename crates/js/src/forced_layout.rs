@@ -172,6 +172,7 @@ fn measure(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     vw: f64,
     vh: f64,
+    branch: Option<dom::NodeId>,
 ) -> layout::LayoutBox {
     let intrinsics: HashMap<dom::NodeId, (f32, f32)> = state
         .image_natural
@@ -186,24 +187,82 @@ fn measure(
         fonts: font_cache(),
     };
     let page = crate::host_context::page_measurer();
-    layout::layout_document_with_images(
-        doc,
-        styles,
-        vw as f32,
-        vh as f32,
-        page.as_deref()
-            .map_or(&measurer as &dyn layout::TextMeasurer, |m| m),
-        layout::ImageMetrics {
-            sizes: &intrinsics,
-            vector_ratios: &state.vector_ratios.borrow(),
-        },
-        None,
-    )
+    let font = page
+        .as_deref()
+        .map_or(&measurer as &dyn layout::TextMeasurer, |m| m);
+    let images = layout::ImageMetrics {
+        sizes: &intrinsics,
+        vector_ratios: &state.vector_ratios.borrow(),
+    };
+    if let Some(block) = branch {
+        layout::measure_block_branch(doc, styles, (vw as f32, vh as f32), font, images, block)
+    } else {
+        layout::layout_document_with_images(doc, styles, vw as f32, vh as f32, font, images, None)
+    }
 }
 
-/// A hidden, fixed-size block prepended to the body can measure children
-/// independently of subsequent blocks. Run the normal layout algorithm on
-/// its branch, without publishing partial geometry as a document snapshot.
+/// A script resizing flex items may read each height before resizing the next.
+/// Keep the entire flex formatting context (including unmodified siblings).
+/// Only omit branches outside a fixed-width block in normal block flow.
+fn flex_measurement_root(
+    doc: &dom::Document,
+    sheets: &[css::Stylesheet],
+    id: dom::NodeId,
+) -> Option<dom::NodeId> {
+    let path = style::cascade_ancestors(doc, sheets, id)?;
+    let item = path.get(&id)?;
+    let mut node = doc.get(id).parent?;
+    if item.width.is_none() || path.get(&node)?.display != style::Display::Flex {
+        return None;
+    }
+    while node != doc.root() {
+        let cs = path.get(&node)?;
+        let parent = doc.get(node).parent?;
+        if cs.display == style::Display::Block
+            && cs.width.is_some()
+            && cs.width_pct.is_none()
+            && cs.height_pct.is_none()
+            && cs.min_height.is_none()
+            && cs.max_height.is_none()
+            && cs.writing_mode == style::WritingMode::HorizontalTb
+            && cs.min_width.is_none()
+            && cs.max_width.is_none()
+            && cs.padding_pct.left == 0.
+            && cs.padding_pct.right == 0.
+            && cs.float == style::Float::None
+            && matches!(
+                cs.position,
+                style::Position::Static | style::Position::Relative
+            )
+            && path.get(&parent)?.display == style::Display::Block
+        {
+            // Siblings can move this block, but must not influence its size.
+            let mut ancestor = parent;
+            while ancestor != doc.root() {
+                let outer = path.get(&ancestor)?;
+                if outer.display != style::Display::Block
+                    && !(outer.display == style::Display::Flex
+                        && outer.flex_direction == style::FlexDirection::Column
+                        && outer.height.is_none()
+                        && outer.height_pct.is_none())
+                    || outer.display_none
+                    || outer.transform.is_some()
+                    || outer.column_count.is_some()
+                    || outer.writing_mode != style::WritingMode::HorizontalTb
+                {
+                    return None;
+                }
+                ancestor = doc.get(ancestor).parent?;
+            }
+            return Some(node);
+        }
+        node = parent;
+    }
+    None
+}
+
+/// Measure eligible flex items and hidden probes without publishing partial
+/// geometry as a document snapshot. All other reads use full layout.
 pub(super) fn isolated_size(state: &HostState, id: dom::NodeId) -> Option<(f32, f32)> {
     crate::sync_style_context(state);
     if state.dom_version.get() == state.rects_dom_version.get() {
@@ -212,6 +271,17 @@ pub(super) fn isolated_size(state: &HostState, id: dom::NodeId) -> Option<(f32, 
     let doc = state.doc.borrow();
     if doc.len() < 1024 {
         return None;
+    }
+    if matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.attrs.get("style").is_some_and(|s| s.contains("width")))
+    {
+        let sheets = state.author_sheets(&doc);
+        if let Some(root) = flex_measurement_root(&doc, &sheets, id) {
+            let styles = style::cascade_branch(&doc, &sheets, root)?;
+            let (vw, vh, _) = crate::device_metrics();
+            let tree = measure(state, &doc, &styles, vw, vh, Some(root));
+            let rects = layout::client_rects(&tree, &doc, &styles, 1.);
+            return rects.bounds.get(&id.0).map(|r| (r.width, r.height));
+        }
     }
     let mut root = id;
     let mut remaining = doc.len();
@@ -250,7 +320,7 @@ pub(super) fn isolated_size(state: &HostState, id: dom::NodeId) -> Option<(f32, 
         return Some((0., 0.));
     }
     let (vw, vh, _) = crate::device_metrics();
-    let tree = measure(state, &doc, &styles, vw, vh);
+    let tree = measure(state, &doc, &styles, vw, vh, None);
     let rects = layout::client_rects(&tree, &doc, &styles, 1.);
     rects.bounds.get(&id.0).map(|r| (r.width, r.height))
 }
@@ -271,7 +341,7 @@ pub(crate) fn ensure_layout_fresh(state: &HostState) {
         if state.rects_dom_version.get() == state.dom_version.get() {
             return;
         }
-        let mut root = measure(state, doc, styles, vw, vh);
+        let mut root = measure(state, doc, styles, vw, vh, None);
         let scroll = state.viewport_scroll_y.get();
         let x = state.viewport_scroll_x.get();
         if scroll != 0. || x != 0. {
@@ -353,6 +423,46 @@ mod tests {
             "40"
         );
         read(ctx, "document.body.style.display='flex'; box.offsetWidth");
+        assert_eq!(state.rects_dom_version.get(), state.dom_version.get());
+    }
+
+    #[test]
+    fn flex_item_reads_keep_siblings_and_leave_document_geometry_dirty() {
+        use crate::*;
+        let mut engine = lumen::Engine::new();
+        let ctx = engine.ctx();
+        let doc = html::parse(&format!(
+            r#"<html><body><header style="height:20px"></header>
+            <section style="width:320px"><div style="display:flex">
+            <div id="item" style="width:120px;flex-shrink:0">one two three four five six seven</div>
+            <div style="width:100px;height:48px"></div></div></section>
+            <footer>after</footer>{}</body></html>"#,
+            "<aside></aside>".repeat(1100)
+        ));
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        install_host_state(ctx, state.clone());
+        install_browser_environment(ctx, "https://example.test/").unwrap();
+        let read = |ctx: &mut Ctx, src: &str| eval_source(ctx, src, "<test>").value.unwrap();
+        read(ctx, "const item=document.getElementById('item');item.id");
+        let mut heights = vec![];
+        for width in [200, 40] {
+            let size = read(
+                ctx,
+                &format!("item.style.width='{width}px';item.offsetHeight"),
+            );
+            assert_ne!(state.rects_dom_version.get(), state.dom_version.get());
+            ensure_layout_fresh(&state);
+            assert_eq!(size, read(ctx, "item.offsetHeight"));
+            heights.push(size.parse::<f64>().unwrap());
+        }
+        assert!(heights[0] >= 48. && heights[1] > heights[0]);
+        assert_eq!(
+            read(
+                ctx,
+                "document.querySelector('section').style.width='90%';item.offsetWidth"
+            ),
+            "40"
+        );
         assert_eq!(state.rects_dom_version.get(), state.dom_version.get());
     }
 

@@ -14645,6 +14645,11 @@ mod tests {
     }
 
     #[test]
+    fn full_preview_reuses_pending_prefix_css_at_eof() {
+        check_linked_preview(0, 48 * 1024);
+    }
+
+    #[test]
     fn large_document_paints_a_styled_prefix_on_a_cold_cache() {
         check_linked_preview(0, 600 * 1024);
     }
