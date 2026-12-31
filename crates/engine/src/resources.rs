@@ -1371,9 +1371,17 @@ pub(crate) fn refresh_images(
     load_images_cached(batch, base, console, images, cache);
 }
 
+// A fresh HTTPS connection costs multiple round trips. Give CSS roughly
+// half the observed navigation time to release its connection, retaining
+// the short-page grace period and bounding the cost of stalled sheets.
+fn stylesheet_wait(navigation: std::time::Duration) -> std::time::Duration {
+    use std::time::Duration;
+    (navigation / 2).clamp(Duration::from_millis(200), Duration::from_millis(500))
+}
+
 #[derive(Default)]
 pub(crate) struct ImageBatch {
-    pub(crate) after_css: Option<std::sync::mpsc::Receiver<()>>,
+    pub(crate) after_css: Option<(std::sync::mpsc::Receiver<()>, std::time::Duration)>,
     pub(crate) prefetched: HashMap<String, Result<net::Response, String>>,
     targets: Vec<(dom::NodeId, String, bool)>,
     aliases: Vec<(dom::NodeId, dom::NodeId)>,
@@ -1887,10 +1895,15 @@ pub(crate) fn load_images_cached(
                         let _scope = observer.enter();
                         std::iter::from_fn(|| queue.lock().unwrap().next())
                             .map(|((node, url, is_object), wait, response)| {
-                                let fetch = if let Some(rx) = wait {
-                                    // A stalled sheet must not block image loading indefinitely.
-                                    let _ = rx.recv_timeout(std::time::Duration::from_millis(200));
-                                    net::fetch_page_resource
+                                let fetch = if let Some((rx, navigation)) = wait {
+                                    if net::has_resource_validator(&url) {
+                                        // Revalidate in the image pool without competing for
+                                        // the blocking stylesheet's connection.
+                                        net::fetch_batch_image
+                                    } else {
+                                        let _ = rx.recv_timeout(stylesheet_wait(navigation));
+                                        net::fetch_page_resource
+                                    }
                                 } else if separate {
                                     net::fetch_batch_image
                                 } else {
@@ -3015,6 +3028,17 @@ mod sheet_parser_tests {
         let text = decode_stylesheet(b"\xef\xbb\xbf@import url(//example.test/font.css);.book{}");
         assert_eq!(css::extract_imports(&text), ["//example.test/font.css"]);
         assert_eq!(&*decode_stylesheet("a\u{feff}{}".as_bytes()), "a\u{feff}{}");
+    }
+
+    #[test]
+    fn stylesheet_wait_tracks_navigation_but_bounds_slow_sheets() {
+        use std::time::Duration;
+        for (navigation, expected) in [(0, 200), (180, 200), (640, 320), (5000, 500)] {
+            assert_eq!(
+                stylesheet_wait(Duration::from_millis(navigation)),
+                Duration::from_millis(expected)
+            );
+        }
     }
 
     #[test]
