@@ -40,11 +40,9 @@ fn init(ctx: &mut Ctx, obj: &Value, args: &[Value]) -> Js {
                     }
                 }
                 "file" => {
-                    if let Ok(files) = ctx.member_get(&el, "files") {
-                        if let Ok(file_items) = items(ctx, &files) {
-                            for file in file_items {
-                                add(ctx, &list, name.clone(), file)?;
-                            }
+                    if let Some(selection) = collections::files::selected_items(ctx, &el)? {
+                        for file in items(ctx, &selection)? {
+                            add(ctx, &list, name.clone(), file)?;
                         }
                     }
                     continue;

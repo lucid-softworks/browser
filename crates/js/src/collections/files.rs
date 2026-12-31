@@ -31,6 +31,20 @@ pub(crate) fn store(ctx: &mut Ctx, id: dom::NodeId, list: &Value) {
         .insert(id, list.clone());
 }
 
+/// Read the backed selection without invoking the input's visible files property.
+pub(crate) fn selected_items(ctx: &mut Ctx, obj: &Value) -> Js<Option<Value>> {
+    let Some(id) = input(ctx, obj)? else {
+        return Ok(None);
+    };
+    let list = host_state(ctx).file_lists.borrow().get(&id).cloned();
+    let Some(list) = list else {
+        return Ok(None);
+    };
+    let target = ctx.proxy_target_value(&list).unwrap_or(list);
+    let bag = record(ctx, "collections.map", &target)?;
+    ctx.member_get(&bag, "items").map(Some)
+}
+
 fn get(ctx: &mut Ctx, obj: Value, _: &[Value]) -> Js {
     let Some(id) = input(ctx, &obj)? else {
         return Ok(Null);

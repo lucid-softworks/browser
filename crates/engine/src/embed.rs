@@ -170,15 +170,27 @@ impl Engine {
         }
         let mut files = Vec::with_capacity(paths.len());
         for path in paths {
+            use std::io::Read as _;
+
             let Ok(meta) = std::fs::metadata(path) else {
-                continue;
+                return false;
             };
-            if meta.len() > MAX_FILE_BYTES {
-                continue;
+            if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+                return false;
             }
-            let Ok(bytes) = std::fs::read(path) else {
-                continue;
+            let Ok(file) = std::fs::File::open(path) else {
+                return false;
             };
+            let mut bytes = Vec::new();
+            // The file can grow after the metadata check.
+            if file
+                .take(MAX_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+                || bytes.len() as u64 > MAX_FILE_BYTES
+            {
+                return false;
+            }
             let name = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -443,6 +455,26 @@ mod tests {
             engine.console_eval("Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'files').get.call(document.getElementById('f'))[0].size"),
             "13"
         );
+        assert_eq!(
+            engine
+                .console_eval("new FormData(document.getElementById('login')).get('upload').name"),
+            sample.file_name().unwrap().to_str().unwrap()
+        );
+        // An unreadable selection consumes the request and leaves the old file intact.
+        let _ = engine.render();
+        let (fx, fy, fw, fh) = engine.node_viewport_rect(f_id).expect("file input rect");
+        assert!(engine.dispatch_click(fx as f32 + fw as f32 / 2.0, fy as f32 + fh as f32 / 2.0));
+        let failed = requests.lock().unwrap()[1].id;
+        let missing = sample.with_extension("nonexistent");
+        assert!(!missing.exists());
+        assert!(!engine.complete_file_chooser(failed, Some(&[missing])));
+        assert!(!engine.complete_file_chooser(failed, Some(std::slice::from_ref(&sample))));
+        assert_eq!(engine.console_eval("fileEvents.join(',')"), "input,change");
+        assert_eq!(
+            engine
+                .console_eval("new FormData(document.getElementById('login')).get('upload').name"),
+            sample.file_name().unwrap().to_str().unwrap()
+        );
         engine.console_eval("delete document.getElementById('f').files");
         // Single-use: duplicate completion for the same request id must return false.
         assert!(!engine.complete_file_chooser(req.id, Some(std::slice::from_ref(&sample))));
@@ -454,17 +486,12 @@ mod tests {
             engine.console_eval("document.getElementById('f').files[0].name"),
             sample.file_name().unwrap().to_str().unwrap()
         );
-        assert_eq!(
-            engine
-                .console_eval("new FormData(document.getElementById('login')).get('upload').name"),
-            sample.file_name().unwrap().to_str().unwrap()
-        );
 
         // Removing or disabling the input after click must reject completion.
         let _ = engine.render();
         let (fx, fy, fw, fh) = engine.node_viewport_rect(f_id).expect("file input rect 2");
         assert!(engine.dispatch_click(fx as f32 + fw as f32 / 2.0, fy as f32 + fh as f32 / 2.0));
-        let req2 = requests.lock().unwrap()[1].clone();
+        let req2 = requests.lock().unwrap()[2].clone();
         let _ = engine.console_eval("document.getElementById('f').setAttribute('disabled', '')");
         assert!(!engine.complete_file_chooser(req2.id, Some(std::slice::from_ref(&sample))));
 
@@ -473,7 +500,7 @@ mod tests {
         let _ = engine.render();
         let (fx, fy, fw, fh) = engine.node_viewport_rect(f_id).expect("file input rect 3");
         assert!(engine.dispatch_click(fx as f32 + fw as f32 / 2.0, fy as f32 + fh as f32 / 2.0));
-        let req3 = requests.lock().unwrap()[2].clone();
+        let req3 = requests.lock().unwrap()[3].clone();
         assert_eq!(engine.load_url("about:blank"), 0);
         assert!(!engine.complete_file_chooser(req3.id, Some(std::slice::from_ref(&sample))));
         assert!(!engine.fill_credentials(
