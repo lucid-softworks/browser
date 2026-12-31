@@ -393,6 +393,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             || cs.extra_properties.contains_key("background-clip")
             || cs.background_gradient.is_some()
             || drop_shadow.is_some()
+            || cs.outline.is_some()
             || !cs.box_shadows.is_empty()
             || transform.is_some()
             || cs.border_radius != 0.0
@@ -430,6 +431,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                     .get("background-clip")
                     .is_some_and(|v| v == "text"),
                 background_gradient: cs.background_gradient.clone(),
+                outline: cs.outline,
                 box_shadows: drop_shadow.map_or_else(|| cs.box_shadows.clone(), |s| vec![s]),
                 transform,
                 transform_percent: percent,

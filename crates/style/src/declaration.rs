@@ -3425,6 +3425,13 @@ pub(crate) fn apply_declaration(
         | "padding-inline-end" => apply_padding(style, prop, val),
 
         // --- Box model: border ---
+        "outline" => {
+            if let Some(stroke) = parse_stroke(val, style.font_size, current_color, inherited_color)
+            {
+                style.outline =
+                    (stroke.visible && stroke.width > 0.).then_some((stroke.width, stroke.color));
+            }
+        }
         "border" => {
             apply_border_shorthand(style, val, EdgeSide::All, current_color, inherited_color);
             style.border_is_system = has_system_color(val);

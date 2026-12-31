@@ -12959,6 +12959,59 @@ mod tests {
     }
 
     #[test]
+    fn conic_stops_and_outline_paint_an_outlined_progress_marker() {
+        let fb = render_html(
+            r#"<style>body{margin:10px;background:white}div{display:flex}
+            div::after{content:'';width:40px;height:40px;border-radius:50%;
+            outline:2px solid blue;background:conic-gradient(red 180deg,transparent 0deg)}</style><div></div>"#,
+            80,
+            80,
+        );
+        assert_eq!(px_rgb(&fb, 40, 30), [255, 0, 0]);
+        assert_eq!(px_rgb(&fb, 20, 30), [255, 255, 255]);
+        assert_eq!(px_rgb(&fb, 9, 30), [0, 0, 255]);
+        assert_eq!(px_rgb(&fb, 10, 10), [255, 255, 255]);
+    }
+
+    #[test]
+    fn conic_rotation_and_double_positions_use_clockwise_turns() {
+        let fb = render_html(
+            r#"<body style="margin:0"><div style="height:60px;background-image:conic-gradient(from 90deg,red 0 50%,blue .5turn)"></div>"#,
+            60,
+            60,
+        );
+        assert_eq!(px_rgb(&fb, 30, 40), [255, 0, 0]);
+        assert_eq!(px_rgb(&fb, 30, 20), [0, 0, 255]);
+    }
+
+    #[test]
+    fn fractional_flex_item_keeps_a_fitting_word_on_one_line() {
+        let mut e = Engine::with_font(None);
+        assert!(e.ensure_default_font(include_bytes!("../../desktop/assets/Inter-Regular.ttf")));
+        e.set_viewport(800, 200, 1.);
+        e.load_url("about:blank");
+        e.console_eval(
+            r#"document.body.innerHTML = `<style>
+        body{overflow-wrap:break-word;font-family:sans-serif}
+        li{display:inline-block;margin:0 .2em;line-height:1.2}
+        a{display:flex;align-items:baseline}
+        a::after{content:'';width:.7em;height:.7em;margin-left:3px;flex-shrink:0}
+        </style><ul><li><a>čeština</a></li></ul>`"#,
+        );
+        e.render();
+        assert_eq!(
+            e.console_eval("Math.round(document.querySelector('a').offsetHeight)"),
+            "19"
+        );
+        e.console_eval("document.querySelector('li').style.width='45px'");
+        e.render();
+        assert_eq!(
+            e.console_eval("document.querySelector('a').offsetHeight > 30"),
+            "true"
+        );
+    }
+
+    #[test]
     fn horizontal_gradient_preserves_hard_stops_alpha_and_corners() {
         let fb = render_html(
             r#"<body style="margin:0;background:white"><div style="height:200px;border-radius:10px;background:linear-gradient(-90deg,black 50%,rgba(255,0,0,0.5) 50%)"></div></body>"#,

@@ -1257,7 +1257,9 @@ fn flex_item_baseline(
         styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     ) -> f32 {
         if let BoxContent::Text(_) | BoxContent::Marker(_) = &b.content {
-            return b.dimensions.content.y + b.style.font_size * 0.8;
+            // Match the line box's half-leading when aligning text with
+            // an atomic sibling, including generated flex items.
+            return b.dimensions.content.y + text_baseline(b);
         }
         // A fieldset `<legend>` is laid out in the border, and a table `<caption>` is outside the
         // table grid — neither contributes to the box's baseline (a table's baseline is its rows').

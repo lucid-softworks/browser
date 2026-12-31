@@ -893,6 +893,29 @@ pub(crate) fn paint_box_opacity(
             }
         }
 
+        if let Some((width, color)) = extras.and_then(|ex| ex.outline) {
+            let dst = xf_rect(
+                xf,
+                border.x - width,
+                border.y - width,
+                border.width + 2. * width,
+                border.height + 2. * width,
+            );
+            let scale = xf.a.abs();
+            let outer_radius = if radius > 0. { radius + width } else { 0. };
+            fb.stroke_round_rect(
+                dst,
+                outer_radius * scale,
+                width * scale,
+                Color {
+                    r: color.r,
+                    g: color.g,
+                    b: color.b,
+                    a: scale_alpha(color.a, opacity),
+                },
+            );
+        }
+
         // Inset shadows sit above the background and below the content.
         if let Some(ex) = extras {
             for sh in &ex.box_shadows {
@@ -2194,7 +2217,15 @@ fn single_gradient(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> st
     let (dirx, diry, half_len);
     let mut center = [0.5, 0.5];
     let mut y_scale = 1.;
+    let mut conic = None;
     let (stops, radial) = match grad {
+        style::Gradient::Conic { from, stops } => {
+            conic = Some(*from);
+            dirx = 0.;
+            diry = 0.;
+            half_len = 1.;
+            (stops, false)
+        }
         style::Gradient::Linear { angle_deg, stops } => {
             let a = angle_deg.to_radians();
             // Direction the gradient progresses (toward 100%).
@@ -2242,7 +2273,9 @@ fn single_gradient(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> st
         _ => None,
     };
     move |px, py| {
-        let t = if half_len <= 0.0 {
+        let t = if let Some(from) = conic {
+            ((px - cx).atan2(cy - py) / std::f32::consts::TAU - from).rem_euclid(1.)
+        } else if half_len <= 0.0 {
             if radial {
                 0.0
             } else {

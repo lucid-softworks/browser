@@ -760,14 +760,18 @@ pub(crate) fn parse_edges_shorthand(val: &str, font_size: f32) -> Option<Edges> 
     }
 }
 
-/// Apply a border shorthand only after validating all its components.
-pub(crate) fn apply_border_shorthand(
-    style: &mut ComputedStyle,
+pub(crate) struct Stroke {
+    pub width: f32,
+    pub visible: bool,
+    pub color: Rgba,
+}
+
+pub(crate) fn parse_stroke(
     val: &str,
-    side: EdgeSide,
+    font_size: f32,
     current_color: (u8, u8, u8),
     inherited_color: (u8, u8, u8),
-) {
+) -> Option<Stroke> {
     let mut width = None;
     let mut visible = None;
     let mut color = None;
@@ -782,7 +786,7 @@ pub(crate) fn apply_border_shorthand(
         };
         if let Some(show) = line_style {
             if visible.replace(show).is_some() {
-                return;
+                return None;
             }
             continue;
         }
@@ -790,24 +794,46 @@ pub(crate) fn apply_border_shorthand(
             "thin" => Some(1.0),
             "medium" => Some(3.0),
             "thick" => Some(5.0),
-            _ => parse_length_fs(&token, style.font_size),
+            _ => parse_length_fs(&token, font_size),
         };
         if let Some(px) = length {
             if px < 0.0 || width.replace(px).is_some() {
-                return;
+                return None;
             }
             continue;
         }
-        let Some(c) = parse_border_color(&token, current_color, inherited_color) else {
-            return;
-        };
+        let c = parse_border_color(&token, current_color, inherited_color)?;
         if color.replace(c).is_some() {
-            return;
+            return None;
         }
     }
     if width.is_none() && visible.is_none() && color.is_none() {
-        return;
+        return None;
     }
+    let (r, g, b) = current_color;
+    Some(Stroke {
+        width: width.unwrap_or(3.),
+        visible: visible == Some(true),
+        color: color.unwrap_or(Rgba { r, g, b, a: 255 }),
+    })
+}
+
+/// Apply a border shorthand only after validating all its components.
+pub(crate) fn apply_border_shorthand(
+    style: &mut ComputedStyle,
+    val: &str,
+    side: EdgeSide,
+    current_color: (u8, u8, u8),
+    inherited_color: (u8, u8, u8),
+) {
+    let Some(Stroke {
+        width: specified,
+        visible,
+        color,
+    }) = parse_stroke(val, style.font_size, current_color, inherited_color)
+    else {
+        return;
+    };
     // Omitted style resets to none, even over an existing UA border. A visible
     // style without an explicit width gets the initial width (medium).
     let mask = match side {
@@ -817,12 +843,12 @@ pub(crate) fn apply_border_shorthand(
         EdgeSide::Bottom => 4,
         EdgeSide::Left => 8,
     };
-    if visible == Some(true) {
+    if visible {
         style.hidden_border_edges &= !mask;
     } else {
         style.hidden_border_edges |= mask;
     }
-    let specified = width.unwrap_or(3.);
+
     match side {
         EdgeSide::Top => style.specified_border_widths.top = specified,
         EdgeSide::Right => style.specified_border_widths.right = specified,
@@ -830,11 +856,7 @@ pub(crate) fn apply_border_shorthand(
         EdgeSide::Left => style.specified_border_widths.left = specified,
         EdgeSide::All => style.specified_border_widths = Edges::all(specified),
     }
-    let w = if visible == Some(true) {
-        width.unwrap_or(3.0)
-    } else {
-        0.0
-    };
+    let w = if visible { specified } else { 0.0 };
     match side {
         EdgeSide::Top => style.border.top = w,
         EdgeSide::Right => style.border.right = w,
@@ -843,8 +865,7 @@ pub(crate) fn apply_border_shorthand(
         EdgeSide::All => style.border = Edges::all(w),
     }
     // A shorthand resets omitted longhands, including an earlier explicit color.
-    let (r, g, b) = current_color;
-    set_border_color(style, side, color.unwrap_or(Rgba { r, g, b, a: 255 }));
+    set_border_color(style, side, color);
 }
 
 /// The common sRGB tint form mixes a color with transparent. Premultiplication
