@@ -884,6 +884,55 @@ pub(crate) fn load_bg_sources(
     }
 }
 
+pub(crate) fn load_mask_sources(
+    missing: &[&String],
+    base: &str,
+    sources: &mut HashMap<String, MaskSource>,
+) {
+    let mut network = Vec::new();
+    for &url in missing {
+        if url.trim().starts_with("data:") {
+            if let Some(source) = load_mask_source(url, base) {
+                sources.insert(url.clone(), source);
+            }
+        } else {
+            network.push(url);
+        }
+    }
+    for batch in network.chunks(MAX_CONCURRENT_IMAGE_FETCHES) {
+        std::thread::scope(|scope| {
+            // Keep one fetch on the caller, including the single-icon case.
+            let (&first, rest) = batch.split_first().unwrap();
+            let pending: Vec<_> = rest
+                .iter()
+                .map(|&url| {
+                    let observer = net::NetworkObserver::current();
+                    (
+                        url,
+                        scope.spawn(move || {
+                            let _guard = observer.enter();
+                            load_mask_source(url, base)
+                        }),
+                    )
+                })
+                .collect();
+            if let Some(source) = load_mask_source(first, base) {
+                sources.insert(first.clone(), source);
+            }
+            for (url, job) in pending {
+                if let Ok(Some(source)) = job.join() {
+                    sources.insert(url.clone(), source);
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn mask_requests_overlap_before_either_response() {
+    check_image_overlap(Some("<!doctype html><div style='mask-image:url(a.svg)'>A</div><div style='mask-image:url(b.svg)'>B</div>"));
+}
+
 #[test]
 fn background_requests_overlap_before_either_response() {
     check_image_overlap(None);
@@ -967,6 +1016,12 @@ fn check_image_overlap(page: Option<&'static str>) {
         let mut engine = Engine::new();
         engine.set_viewport(160, 100, 1.);
         assert_eq!(engine.load_page(&base, |_| {}), 0);
+        if markup.contains("mask-image") {
+            engine.render();
+            assert_eq!(engine.mask_sources.len(), 2);
+            server.join().unwrap();
+            return;
+        }
         server.join().unwrap();
         if markup.contains("<script>") {
             let LoadState::Loaded { images, .. } = &engine.state else {

@@ -150,6 +150,7 @@ impl Default for ComputedStyle {
             background_repeat: BgRepeat::Repeat,
             background_position: (BgLen::Pct(0.0), BgLen::Pct(0.0)),
             box_shadows: Vec::new(),
+            outline: None,
             text_shadows: None,
             transform: None,
             transform_percent: [0.; 4],

@@ -1353,9 +1353,17 @@ impl Engine {
                             &meta.final_url,
                             &base,
                             initial_rects,
-                            preview
-                                .as_deref_mut()
-                                .map(|paint| || paint(self.render_owned())),
+                            preview.as_deref_mut().map(|paint| {
+                                || {
+                                    // This layout is about to be displayed. Start its CSS
+                                    // backgrounds alongside masks and script execution.
+                                    if backgrounds.is_empty() && self.layout_cache.is_some() {
+                                        backgrounds =
+                                            self.start_preview_backgrounds(scope, &meta.final_url);
+                                    }
+                                    paint(self.render_owned());
+                                }
+                            }),
                             pending_scripts,
                         );
                         if !static_page && image_job.is_some_and(|job| !job.is_finished()) {
@@ -2310,18 +2318,13 @@ impl Engine {
             _ => String::new(),
         };
 
-        // Fetch + decode any mask sources we haven't seen yet, keyed by their resolved url.
-        for (_, _, mask) in &targets {
-            if self.mask_sources.contains_key(&mask.url) {
-                continue;
-            }
-            if let Some(src) = load_mask_source(&mask.url, &base) {
-                self.mask_sources.insert(mask.url.clone(), src);
-            }
-        }
-        // Drop cached sources no longer referenced by the page.
-        let live: std::collections::HashSet<&String> =
-            targets.iter().map(|(_, _, m)| &m.url).collect();
+        let mut live = std::collections::HashSet::new();
+        let missing: Vec<_> = targets
+            .iter()
+            .map(|(_, _, m)| &m.url)
+            .filter(|&url| live.insert(url) && !self.mask_sources.contains_key(url))
+            .collect();
+        load_mask_sources(&missing, &base, &mut self.mask_sources);
         self.mask_sources.retain(|k, _| live.contains(k));
 
         let font = self.font.as_ref();

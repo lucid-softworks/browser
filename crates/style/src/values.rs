@@ -657,6 +657,8 @@ pub struct ComputedStyle {
     pub background_position: (BgLen, BgLen),
     /// `box-shadow` layers (outer + inset), painted back-to-front. Empty = none. Not inherited.
     pub box_shadows: Vec<BoxShadow>,
+    /// Uniform outline painted outside the border without affecting layout.
+    pub outline: Option<(f32, Rgba)>,
     pub text_shadows: Option<std::sync::Arc<[BoxShadow]>>,
     /// A composed 2D affine `transform` `[a b c d e f]` (maps (x,y)→(a*x+c*y+e, b*x+d*y+f)),
     /// expressed in the box's local coordinate space *before* origin adjustment. `None` = identity
@@ -850,6 +852,8 @@ pub enum Gradient {
         angle_deg: f32,
         stops: Vec<GradientStop>,
     },
+    /// Clockwise turns from the upward ray through the box center.
+    Conic { from: f32, stops: Vec<GradientStop> },
     /// Fractions of box width and height for the radii and center, respectively.
     Radial {
         stops: Vec<GradientStop>,

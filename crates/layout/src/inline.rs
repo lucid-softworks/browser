@@ -887,7 +887,9 @@ fn emergency_breaks(
                 style::WhiteSpace::Nowrap | style::WhiteSpace::Pre
             )
             && !text.starts_with([' ', '\t'])
-            && item.metrics(measurer).0 > width
+            // Subtracting fractional flex edges can lose several ulps.
+            // Splitting an exact fit reshapes the run without kerning.
+            && item.metrics(measurer).0 - width > 0.001
         {
             let parts = crate::linebreak::segments(text, style::WordBreak::BreakAll);
             let len = parts.len();

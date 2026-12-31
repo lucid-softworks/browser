@@ -848,7 +848,24 @@ fn percentage_ellipse(prelude: &str) -> Option<([f32; 2], [f32; 2])> {
     words.next().is_none().then_some((radii, center))
 }
 
-/// Parse a `linear-gradient(...)` / `radial-gradient(...)` (incl. `repeating-*`) value into a
+fn split_angular_stop(part: &str) -> (&str, Option<(f32, f32)>) {
+    let part = part.trim();
+    if let Some((prefix, token)) = part.rsplit_once(char::is_whitespace) {
+        let turns = if let Some(pct) = token.strip_suffix('%') {
+            pct.parse::<f32>().ok().map(|p| p / 100.)
+        } else if token.parse::<f32>().is_ok_and(|n| n != 0.) {
+            None
+        } else {
+            parse_angle_deg(token).map(|a| a / 360.)
+        };
+        if let Some(value) = turns.filter(|x| x.is_finite()) {
+            return (prefix.trim_end(), Some((value, 0.)));
+        }
+    }
+    (part, None)
+}
+
+/// Parse a centered conic gradient or a `linear-gradient(...)` / `radial-gradient(...)` (incl. `repeating-*`) value into a
 /// [`Gradient`], or `None` if the value isn't a recognized gradient. Color stops without an
 /// explicit position are distributed evenly between their neighbors (0..1). Stop positions
 /// expressed as `%` remain fractional; absolute lengths are retained in CSS px and resolved from
@@ -860,7 +877,10 @@ pub(crate) fn parse_gradient(
 ) -> Option<Gradient> {
     let v = val.trim();
     let lower = v.to_ascii_lowercase();
-    let (is_radial, body) = if let Some(rest) = strip_func(&lower, v, "linear-gradient") {
+    let conic = strip_func(&lower, v, "conic-gradient");
+    let (is_radial, body) = if let Some(rest) = conic {
+        (false, rest)
+    } else if let Some(rest) = strip_func(&lower, v, "linear-gradient") {
         (false, rest)
     } else if let Some(rest) = strip_func(&lower, v, "repeating-linear-gradient") {
         (false, rest)
@@ -880,7 +900,15 @@ pub(crate) fn parse_gradient(
     let mut angle_deg = 180.0_f32; // default: to bottom
     let first_lower = parts[0].to_ascii_lowercase();
     let ellipse = percentage_ellipse(&first_lower);
-    let first_is_prelude = if is_radial {
+    let mut from = 0.;
+    let first_is_prelude = if conic.is_some() {
+        if let Some(angle) = first_lower.strip_prefix("from ") {
+            from = parse_angle_deg(angle)? / 360.;
+            true
+        } else {
+            false
+        }
+    } else if is_radial {
         // Radial prelude starts with a shape/size keyword or `at`.
         ellipse.is_some()
             || first_lower.starts_with("at ")
@@ -905,8 +933,13 @@ pub(crate) fn parse_gradient(
     for part in &parts {
         // A double-position stop is two adjacent stops of the same
         // color. Expand it before distributing omitted positions.
-        let (prefix, last) = split_stop(part);
-        let (color_str, first) = split_stop(prefix);
+        let split = if conic.is_some() {
+            split_angular_stop
+        } else {
+            split_stop
+        };
+        let (prefix, last) = split(part);
+        let (color_str, first) = split(prefix);
         let color = parse_rgba_ctx(color_str, current, inherited)?;
         let stop = GradientStop {
             color,
@@ -931,6 +964,14 @@ pub(crate) fn parse_gradient(
     }
     if explicit[n - 1].is_none() {
         explicit[n - 1] = Some((1.0, 0.0));
+    }
+    if conic.is_some() {
+        // Fix descending stops before distributing omitted positions.
+        let mut previous = f32::NEG_INFINITY;
+        for (pos, _) in explicit.iter_mut().flatten() {
+            *pos = pos.max(previous);
+            previous = *pos;
+        }
     }
     let mut i = 0;
     while i < n {
@@ -961,7 +1002,9 @@ pub(crate) fn parse_gradient(
         s.px = px;
     }
 
-    if is_radial {
+    if conic.is_some() {
+        Some(Gradient::Conic { from, stops })
+    } else if is_radial {
         Some(Gradient::Radial { stops, ellipse })
     } else {
         Some(Gradient::Linear { angle_deg, stops })

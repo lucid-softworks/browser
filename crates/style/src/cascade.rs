@@ -533,6 +533,7 @@ fn force_style_colors(
         }
     }
     s.box_shadows.clear();
+    s.outline = None;
     s.text_shadows = None;
     // Forced colors resolves `color-scheme` to `light dark` (the UA controls the actual colors).
     s.color_scheme = ColorScheme::LightDark;
@@ -1876,6 +1877,7 @@ pub(crate) fn compute_element_style<'a>(
         background_repeat: BgRepeat::Repeat,
         background_position: (BgLen::Pct(0.0), BgLen::Pct(0.0)),
         box_shadows: Vec::new(),
+        outline: None,
         text_shadows: parent.text_shadows.clone(),
         transform: None,
         transform_percent: [0.; 4],
@@ -2591,6 +2593,7 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
         .retain(|key, _| !key.starts_with("background-"));
     ps.mask_image = None;
     ps.box_shadows = Vec::new();
+    ps.outline = None;
     ps.transform = None;
     ps.transform_percent = [0.; 4];
     ps.translate = None;
