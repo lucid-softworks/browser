@@ -1044,6 +1044,56 @@ fn blur_sigma(ids: &SvgIds<'_>, id: &str, m: Affine) -> Option<f32> {
 }
 
 fn blur_surface(surface: &mut Surface, sigma: f32) {
+    let (w, h) = (surface.w as usize, surface.h as usize);
+    if w * h < 4096 {
+        return blur_full(surface, sigma);
+    }
+    // fast_blur uses three box passes per axis. Each radius rounds up
+    // to at most ceil(sigma) + 2, including rounding to an odd radius.
+    // Leave one more clear pixel so a cropped edge cannot extend color.
+    let pad = 3 * (sigma.min(w.max(h) as f32).ceil() as usize + 2) + 1;
+    let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
+    for (y, row) in surface.px.as_chunks::<4>().0.chunks_exact(w).enumerate() {
+        if let Some(x) = row.iter().position(|p| p[3] != 0) {
+            left = left.min(x);
+            right = right.max(row.iter().rposition(|p| p[3] != 0).unwrap() + 1);
+            top = top.min(y);
+            bottom = y + 1;
+        }
+    }
+    if right == 0 {
+        surface.px.fill(0);
+        return;
+    }
+    left = left.saturating_sub(pad);
+    top = top.saturating_sub(pad);
+    right = (right + pad).min(w);
+    bottom = (bottom + pad).min(h);
+    let width = right - left;
+    let height = bottom - top;
+    // Avoid copying nearly full surfaces.
+    if width * height >= w * h * 3 / 4 {
+        return blur_full(surface, sigma);
+    }
+    let mut region = Surface::new(width as u32, height as u32);
+    let rows = &mut surface.px[top * w * 4..bottom * w * 4];
+    for (src, dst) in rows
+        .chunks_exact(w * 4)
+        .zip(region.px.chunks_exact_mut(width * 4))
+    {
+        dst.copy_from_slice(&src[left * 4..right * 4]);
+    }
+    blur_full(&mut region, sigma);
+    surface.px.fill(0);
+    for (dst, src) in surface.px[top * w * 4..bottom * w * 4]
+        .chunks_exact_mut(w * 4)
+        .zip(region.px.chunks_exact(width * 4))
+    {
+        dst[left * 4..right * 4].copy_from_slice(src);
+    }
+}
+
+fn blur_full(surface: &mut Surface, sigma: f32) {
     // Convolve premultiplied colors so neighboring transparent pixels
     // soften the edge without turning bright highlights black.
     for p in surface.px.as_chunks_mut::<4>().0 {
@@ -2486,6 +2536,34 @@ mod tests {
             );
             assert!(px(&img, 5, 5).0.abs_diff(expected) <= 1, "{mode}");
             assert_eq!(px(&img, 15, 5), (128, 128, 128, 255));
+        }
+    }
+
+    #[test]
+    fn cropped_blur_matches_full_surface_at_edges_and_inside() {
+        for sigma in [0.5, 2., 4.3, 5., 12.] {
+            for (x, y) in [(0, 0), (110, 57), (225, 105)] {
+                let mut region = Surface::new(241, 121);
+                for row in y..y + 16 {
+                    for col in x..x + 16 {
+                        region.blend(
+                            col,
+                            row,
+                            Color {
+                                r: 242,
+                                g: 56,
+                                b: 128,
+                                a: 197,
+                            },
+                        );
+                    }
+                }
+                let mut full = Surface::new(region.w, region.h);
+                full.px.copy_from_slice(&region.px);
+                blur_surface(&mut region, sigma);
+                blur_full(&mut full, sigma);
+                assert!(region.px == full.px, "{sigma} at {x},{y}");
+            }
         }
     }
 
