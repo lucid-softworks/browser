@@ -813,8 +813,29 @@ pub(crate) fn layout_flex_with_height(
                             && (s.height_pct.is_none() || definite_height.is_none())
                     })
             });
+            // A row item's preferred aspect ratio transfers its final flexed
+            // width to the automatic cross size, before alignment and stretch.
+            let ratio_height = if main_horizontal
+                && !has_explicit_cross
+                && !stretches_to_line
+                && matches!(child.content, BoxContent::Block)
+            {
+                style_of(child, styles).and_then(|cs| {
+                    let d = child.dimensions;
+                    ratio_content_height(
+                        cs,
+                        (item_main - meta.main_edges).max(0.),
+                        d.padding.left + d.padding.right + d.border.left + d.border.right,
+                        d.padding.top + d.padding.bottom + d.border.top + d.border.bottom,
+                    )
+                })
+            } else {
+                None
+            };
             let cross_extent = if let Some(ratio) = image_ratio {
                 (item_main - meta.main_edges).max(0.) / ratio + meta.cross_edges
+            } else if let Some(height) = ratio_height {
+                height.max(measured.unwrap().height) + meta.cross_edges
             } else if has_explicit_cross || stretches_to_line {
                 meta.cross
             } else if main_horizontal {

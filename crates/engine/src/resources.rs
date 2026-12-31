@@ -1053,7 +1053,14 @@ pub(crate) fn collect_images(
     console: &mut Vec<String>,
 ) -> PageImages {
     let mut images = HashMap::new();
-    refresh_images(doc, base, console, &mut ImageSources::new(), &mut images);
+    refresh_images(
+        doc,
+        base,
+        console,
+        &mut ImageSources::new(),
+        &mut images,
+        None,
+    );
     images
 }
 
@@ -1299,9 +1306,10 @@ pub(crate) fn refresh_images(
     console: &mut Vec<String>,
     sources: &mut ImageSources,
     images: &mut PageImages,
+    cache: Option<&RasterCache>,
 ) {
     let batch = prepare_images(doc, base, console, sources, images);
-    load_images(batch, base, console, images);
+    load_images_cached(batch, base, console, images, cache);
 }
 
 #[derive(Default)]
@@ -1536,7 +1544,7 @@ impl ImageBudget {
     }
 }
 
-// Per-engine reuse of immutable parser images. Fetch first so freshness,
+// Per-engine reuse of immutable raster images. Fetch first so freshness,
 // credentials and network observation stay with net. Compare the encoded
 // bytes too, since a URL can return different images on every navigation.
 #[derive(Default)]
@@ -2483,6 +2491,45 @@ pub(crate) fn draw_run_with_fill(
 #[cfg(test)]
 mod image_budget_tests {
     use super::*;
+
+    #[test]
+    fn refreshed_images_reuse_decodes_but_still_fetch_each_document() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(2, 3)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            let bytes = png.into_inner();
+            for policy in ["no-cache", "no-cache", "no-store"] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut buf = [0; 2048];
+                assert!(socket.read(&mut buf).unwrap() > 0);
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nCache-Control: {policy}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
+                socket.write_all(&bytes).unwrap();
+            }
+        });
+        let cache = RasterCache::default();
+        let doc = html::parse(r#"<img src="logo.png">"#);
+        let load = || {
+            let mut images = PageImages::new();
+            refresh_images(
+                &doc,
+                &base,
+                &mut Vec::new(),
+                &mut ImageSources::new(),
+                &mut images,
+                Some(&cache),
+            );
+            images.into_values().next().unwrap()
+        };
+        let first = load();
+        assert!(std::sync::Arc::ptr_eq(&first, &load()));
+        assert!(!std::sync::Arc::ptr_eq(&first, &load()));
+        server.join().unwrap();
+    }
 
     #[test]
     fn cached_rasters_require_identical_bytes_and_count_toward_page_limit() {
