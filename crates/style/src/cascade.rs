@@ -2097,103 +2097,62 @@ pub(crate) fn compute_element_style<'a>(
             update_custom_property(&mut vars, &name, value.as_ref());
         }
     }
-    let resolve_index = |value: String| {
-        if !value.contains('(') || value.contains(['\'', '"']) {
-            return value;
-        }
-        let lower = value.to_ascii_lowercase();
-        if !(math::has_exponential(&lower) || math::has_inverse_trig(&lower))
-            || !lower.contains("sibling-index()")
-            || lower.contains("url(")
-        {
-            return value;
-        }
-        let index = crate::selector::element_index(doc, node_id).map_or(1, |(i, _)| i + 1);
-        lower.replace("sibling-index()", &index.to_string())
-    };
-    // Resolve logical scroll padding only after writing-mode and direction
-    // have finished cascading, preserving physical/logical declaration order.
+    // Apply ordinary declarations immediately. Only retain the important
+    // declarations for replay, in cascade order, with their original URL bases.
+    let mut important_decls = Vec::new();
     let mut scroll_padding = Vec::new();
-    // Normal (non-important) declarations, in ascending cascade order (later wins).
+    let mut apply = |prop: &str, val: &str, base: Option<&str>| {
+        let mut resolved =
+            Environment::element(&vars, parent_vars, el, style.font_size).declaration(prop, val);
+        if resolved.contains('(') && !resolved.contains(['\'', '"']) {
+            let lower = resolved.to_ascii_lowercase();
+            if lower.contains("sibling-index()")
+                && (math::has_exponential(&lower) || math::has_inverse_trig(&lower))
+                && !lower.contains("url(")
+            {
+                let index = crate::selector::element_index(doc, node_id).map_or(1, |(i, _)| i + 1);
+                resolved = lower.replace("sibling-index()", &index.to_string()).into();
+            }
+        }
+        if prop.starts_with("scroll-padding") || prop.starts_with("scroll-margin") {
+            // Logical edges need the final writing mode and direction.
+            scroll_padding.push((prop.to_owned(), resolved.into_owned()));
+        } else if prop.eq_ignore_ascii_case("font") {
+            crate::declaration::apply_font_shorthand_preserving_size(&mut style, &resolved, parent);
+        } else {
+            let current_color = style.color;
+            apply_declaration(
+                &mut style,
+                prop,
+                &resolved,
+                parent,
+                current_color,
+                inherited_color,
+                base,
+            );
+        }
+    };
     for m in &matches {
         for (prop, val) in m.decls {
             if prop.starts_with("--")
                 || prop.eq_ignore_ascii_case("font-size")
                 || prop.eq_ignore_ascii_case("color-scheme")
             {
-                continue; // already resolved above
+                continue;
             }
             let (val, important) = split_importance(val);
             if important {
-                continue; // important declarations are applied in the final pass below
+                important_decls.push((prop, val, m.base));
+            } else {
+                apply(prop, val, m.base);
             }
-            let resolved = Environment::element(&vars, parent_vars, el, style.font_size)
-                .declaration(prop, val);
-            let resolved = resolve_index(resolved);
-            if prop.starts_with("scroll-padding") || prop.starts_with("scroll-margin") {
-                scroll_padding.push((prop, resolved));
-                continue;
-            }
-            if prop.eq_ignore_ascii_case("font") {
-                crate::declaration::apply_font_shorthand_preserving_size(
-                    &mut style, &resolved, parent,
-                );
-                continue;
-            }
-            let current_color = style.color;
-            apply_declaration(
-                &mut style,
-                prop,
-                &resolved,
-                parent,
-                current_color,
-                inherited_color,
-                m.base,
-            );
         }
     }
-    // `!important` declarations win over all normal ones: apply them last, still in ascending
-    // cascade order so the most-specific/last important declaration takes effect.
-    for m in &matches {
-        for (prop, val) in m.decls {
-            if prop.starts_with("--")
-                || prop.eq_ignore_ascii_case("font-size")
-                || prop.eq_ignore_ascii_case("color-scheme")
-            {
-                continue;
-            }
-            let (val, important) = split_importance(val);
-            if !important {
-                continue;
-            }
-            let resolved = Environment::element(&vars, parent_vars, el, style.font_size)
-                .declaration(prop, val);
-            let resolved = resolve_index(resolved);
-            if prop.starts_with("scroll-padding") || prop.starts_with("scroll-margin") {
-                scroll_padding.push((prop, resolved));
-                continue;
-            }
-            if prop.eq_ignore_ascii_case("font") {
-                crate::declaration::apply_font_shorthand_preserving_size(
-                    &mut style, &resolved, parent,
-                );
-                continue;
-            }
-            let current_color = style.color;
-            apply_declaration(
-                &mut style,
-                prop,
-                &resolved,
-                parent,
-                current_color,
-                inherited_color,
-                m.base,
-            );
-        }
+    for (prop, val, base) in important_decls {
+        apply(prop, val, base);
     }
-
     for (name, value) in scroll_padding {
-        style.set_scroll_padding(name, &value, parent);
+        style.set_scroll_padding(&name, &value, parent);
     }
 
     if let Some(names) = style.extra_properties.get("position-try-fallbacks") {

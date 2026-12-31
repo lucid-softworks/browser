@@ -4742,6 +4742,15 @@ mod tests {
             ("rgb(0, 0, 255)", true)
         );
         assert_eq!(split_importance("10px"), ("10px", false));
+        assert_eq!(split_importance("蓝 ! ImPoRtAnT  "), ("蓝", true));
+        assert_eq!(split_importance("é12345678"), ("é12345678", false));
+    }
+
+    #[test]
+    fn important_values_resolve_after_normal_values_in_source_order() {
+        let cs = cs_of("<div></div>", "div { --w: 11px; width: 9px !important; color:red !important; width:var(--w) !IMPORTANT; width:20px; color:blue; background-color:currentColor !important }", |e| e.tag == "div");
+        assert_eq!(cs.width, Some(11.));
+        assert_eq!(cs.get_property("background-color"), "rgb(255, 0, 0)");
     }
 
     #[test]
