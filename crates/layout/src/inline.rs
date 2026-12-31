@@ -716,10 +716,15 @@ fn align_inline_blocks(
             && !b.style.is_button
             && !b.style.is_single_line_input
     };
+    // Replaced inline images share their bottom margin edge with adjacent
+    // text, even without an explicit inline-block declaration.
+    let mixed = line
+        .iter()
+        .any(|b| matches!(b.content, BoxContent::Text(_)) && b.style.font_size > 0.);
     if !line.iter().any(|b| {
         (inline_block(b) && !b.children.is_empty())
             || (matches!(b.content, BoxContent::Image(_))
-                && display_of(b, styles) == style::Display::InlineBlock
+                && (mixed || display_of(b, styles) == style::Display::InlineBlock)
                 && b.style.vertical_align == style::VerticalAlign::Baseline)
     }) {
         return height;
@@ -742,7 +747,11 @@ fn align_inline_blocks(
         };
         ascent = ascent.max(baseline);
         let h = if matches!(b.content, BoxContent::Text(_)) {
-            b.style.line_height.unwrap_or(b.style.font_size)
+            let text_height = b.style.line_height.unwrap_or(b.style.font_size);
+            // The original run filled the line. After shifting to the image
+            // baseline its hit area must not extend into subsequent lines.
+            b.dimensions.content.height = text_height;
+            text_height
         } else {
             mb.height
         };

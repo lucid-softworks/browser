@@ -589,6 +589,20 @@ fn tls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
     std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
+// Overlap the provider's process-wide first-use setup with DNS and TCP.
+// The handshake still requests its own randomness through rustls. If the
+// worker cannot start, initialization happens on demand as usual.
+fn prepare_tls() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("tls-init".into())
+            .spawn(|| {
+                let _ = tls_provider().secure_random.fill(&mut [0u8; 1]);
+            });
+    });
+}
+
 /// A test-only rustls client config, or `None` to use normal browser verification.
 /// `WPT_INSECURE_TLS=1` disables certificate verification entirely; otherwise `WPT_CA_FILE` adds an
 /// extra trusted CA on top of the usual webpki roots. A missing/unparseable `WPT_CA_FILE` degrades
@@ -1710,6 +1724,9 @@ fn request_streaming_inner(
                 }
                 .into(),
             });
+        }
+        if url.starts_with("https://") {
+            prepare_tls();
         }
         let ag = if opts.follow_redirects && !manual_redirects && conditional.is_none() {
             agent()
