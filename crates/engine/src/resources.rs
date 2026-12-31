@@ -588,6 +588,9 @@ pub(crate) struct NavigationCss {
     // script inserts a style before them and changes their cascade order.
     external_slots: Vec<(usize, String)>,
     reusable: HashMap<String, (std::sync::Arc<str>, css::Stylesheet)>,
+    // Keep one generation of unused parses for Back. Source bytes are
+    // compared again after fetching, never used as a response cache.
+    previous: HashMap<String, (std::sync::Arc<str>, css::Stylesheet)>,
     // Resource bytes are shared, but each link has its own load lifecycle.
     delivered: HashMap<dom::NodeId, (String, String)>,
     pending: Vec<(dom::NodeId, String, String)>,
@@ -748,6 +751,7 @@ impl NavigationCss {
     pub(crate) fn for_navigation(self) -> Self {
         Self {
             reusable: self.reusable,
+            previous: self.previous,
             ..Self::default()
         }
     }
@@ -861,7 +865,19 @@ impl NavigationCss {
             }
             sheets.finish()
         });
-        self.reusable.clear();
+        // Bound retention by both the existing sheet count and decoded
+        // source size. Larger pages simply reparse on a later revisit.
+        const RETURN_SOURCE_BUDGET: usize = 512 * 1024;
+        self.previous = std::mem::take(&mut self.reusable);
+        if self
+            .previous
+            .values()
+            .map(|(text, _)| text.len())
+            .sum::<usize>()
+            > RETURN_SOURCE_BUDGET
+        {
+            self.previous.clear();
+        }
         self.sources = sources;
         self.base = base.to_owned();
         self.bodies
@@ -909,7 +925,11 @@ impl NavigationCss {
         }
         // Always fetch through the current navigation and walk imports.
         // Reuse only the parse of identical text with the same URL base.
-        if let Some((old, mut sheet)) = self.reusable.remove(base_url) {
+        if let Some((old, mut sheet)) = self
+            .reusable
+            .remove(base_url)
+            .or_else(|| self.previous.remove(base_url))
+        {
             if old.as_ref() == text {
                 sheet.owner_media.clone_from(&visits.media);
                 sheets.sheets.push(sheet);
@@ -2736,6 +2756,26 @@ mod sheet_parser_tests {
     }
 
     #[test]
+    fn unused_stylesheet_syntax_expires_after_one_intervening_page() {
+        let mut css = NavigationCss::default();
+        let base = "https://example.test/";
+        css.reusable.insert(
+            "small".into(),
+            ("body{}".into(), css::Stylesheet::default()),
+        );
+        css.collect(vec![], base);
+        assert!(css.previous.contains_key("small"));
+        css.collect(vec![], base);
+        assert!(css.previous.is_empty());
+        css.reusable.insert(
+            "large".into(),
+            (" ".repeat(1024 * 1024).into(), css::Stylesheet::default()),
+        );
+        css.collect(vec![], base);
+        assert!(css.previous.is_empty());
+    }
+
+    #[test]
     fn reuse_external_syntax_only_after_checking_each_current_body() {
         let base = "https://example.test/";
         let url = "https://example.test/a.css";
@@ -2752,6 +2792,15 @@ mod sheet_parser_tests {
             .insert(dom::NodeId(1), (url.into(), url.into()));
         old.recycle(&mut first);
         let mut next = old.for_navigation();
+        assert!(next.bodies.is_empty() && next.delivered.is_empty());
+        // An intervening page with unrelated CSS must not evict the
+        // matched syntax or carry over link events and fetched bytes.
+        let (mut middle, _) = next.collect(
+            vec![StyleSource::Inline("body{margin:0}".into(), None, None)],
+            "https://other.test/",
+        );
+        next.recycle(&mut middle);
+        let mut next = next.for_navigation();
         assert!(next.bodies.is_empty() && next.delivered.is_empty());
         next.bodies.insert(url.into(), text);
         next.bodies.insert(child.into(), ".new{color:green}".into());

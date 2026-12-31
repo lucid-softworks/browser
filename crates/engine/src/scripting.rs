@@ -1005,7 +1005,9 @@ pub(crate) fn start_session(
         mut notes,
     } = match pending {
         Some(ClassicJob::Downloading(job)) => {
-            if let Some(paint) = preview.take() {
+            // A warm download may already be complete after layout. In that
+            // case paint concurrently with session startup, as for inline scripts.
+            if let Some(paint) = preview.take_if(|_| !job.is_finished()) {
                 paint();
             }
             job.join().unwrap()
