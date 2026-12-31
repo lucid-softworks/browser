@@ -1120,18 +1120,34 @@ pub fn request_ext(
     headers: &[(String, String)],
     opts: RequestOpts,
 ) -> Result<Response, String> {
-    let mut buf = Vec::new();
-    let meta = request_streaming_core(
-        method,
+    buffered_request(method, url, body, headers, RequestKind::Resource, opts)
+}
+
+/// Give the synchronous stylesheet and its imports first use of the
+/// document's idle connection. Parallel siblings keep their own pool.
+pub fn fetch_blocking_stylesheet(url: &str) -> Result<Response, String> {
+    buffered_request(
+        "GET",
         url,
-        body,
-        headers,
-        RequestKind::Resource,
-        opts,
-        &mut |chunk, _| {
-            buf.extend_from_slice(chunk);
-        },
+        None,
+        &[],
+        RequestKind::BlockingStyle,
+        RequestOpts::default(),
     )
+}
+
+fn buffered_request(
+    method: &str,
+    url: &str,
+    body: Option<&[u8]>,
+    headers: &[(String, String)],
+    kind: RequestKind,
+    opts: RequestOpts,
+) -> Result<Response, String> {
+    let mut buf = Vec::new();
+    let meta = request_streaming_core(method, url, body, headers, kind, opts, &mut |chunk, _| {
+        buf.extend_from_slice(chunk);
+    })
     .map_err(|err| err.message)?;
     Ok(Response {
         status: meta.status,
@@ -1258,6 +1274,7 @@ type MediaReader = Box<dyn Read + Send + Sync>;
 enum RequestKind<'a> {
     Media(&'a OnceLock<MediaReader>),
     Resource,
+    BlockingStyle,
     Bounded(usize),
     Navigation(Option<std::time::Instant>),
 }
@@ -1268,7 +1285,9 @@ const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 // has its own caller-supplied deadline and a media stream can outlive it.
 fn request_deadline(kind: RequestKind, start: std::time::Instant) -> Option<std::time::Instant> {
     match kind {
-        RequestKind::Resource | RequestKind::Bounded(_) => Some(start + REQUEST_TIMEOUT),
+        RequestKind::Resource | RequestKind::BlockingStyle | RequestKind::Bounded(_) => {
+            Some(start + REQUEST_TIMEOUT)
+        }
         RequestKind::Navigation(end) => end,
         RequestKind::Media(_) => None,
     }
@@ -1592,7 +1611,7 @@ fn request_streaming_inner(
     // a missing response. Fetch/XHR and navigations need the actual body.
     let missing_key = memory_key.filter(|_| {
         anonymous
-            && matches!(kind, RequestKind::Resource)
+            && matches!(kind, RequestKind::Resource | RequestKind::BlockingStyle)
             && !url.contains('@')
             && url.len() <= 4096
     });
@@ -1616,8 +1635,9 @@ fn request_streaming_inner(
             end.saturating_duration_since(std::time::Instant::now())
         })
     };
-    // Navigation is a plain GET. Follow each hop here so the shared jar sees
-    // intermediate Set-Cookie fields and selects cookies for the new URL.
+    // ureq ties redirect policy to the pool. Follow hops explicitly for
+    // both document and blocking CSS requests, selecting cookies per URL.
+    let manual_redirects = navigation || matches!(kind, RequestKind::BlockingStyle);
     let mut conditional =
         memory_key.and_then(|key| revisit::conditional(key, url, navigation, &cookie_header));
     let mut destination = conditional
@@ -1659,7 +1679,7 @@ fn request_streaming_inner(
                 .into(),
             });
         }
-        let ag = if opts.follow_redirects && !navigation && conditional.is_none() {
+        let ag = if opts.follow_redirects && !manual_redirects && conditional.is_none() {
             agent()
         } else {
             agent_no_redirect()
@@ -1729,7 +1749,9 @@ fn request_streaming_inner(
             }
         }
         match result {
-            Ok(resp) if navigation && matches!(resp.status(), 301 | 302 | 303 | 307 | 308) => {
+            Ok(resp)
+                if manual_redirects && matches!(resp.status(), 301 | 302 | 303 | 307 | 308) =>
+            {
                 let Some(location) = resp.header("Location") else {
                     break resp;
                 };
@@ -1745,7 +1767,7 @@ fn request_streaming_inner(
                     .ok_or_else(|| RequestFailure {
                         status: resp.status(),
                         category: "redirect",
-                        message: "invalid or excessive navigation redirect".into(),
+                        message: "invalid or excessive redirect".into(),
                     })?;
                 if has_body {
                     if matches!(resp.status(), 301..=303) {
@@ -1760,16 +1782,15 @@ fn request_streaming_inner(
                         });
                     }
                 }
-                if redirects == 0 {
+                if navigation && redirects == 0 {
                     let target = next.href();
-                    if navigation && !anonymous && memory_key.is_some() {
+                    if !anonymous && memory_key.is_some() {
                         credentialed_redirect =
                             revisit::credentialed_redirect_expiry(&resp, url, &target)
                                 .map(|expires| (cookie_header.clone(), expires));
                     }
                     let canonical = revisit::canonical_redirect(url, &target);
                     if canonical
-                        && navigation
                         && anonymous
                         && memory_key.is_some()
                         && matches!(resp.status(), 302 | 303 | 307)
@@ -2872,7 +2893,11 @@ mod tests {
     fn subresource_retries_share_the_original_timeout() {
         use std::time::{Duration, Instant};
         let start = Instant::now();
-        for kind in [RequestKind::Resource, RequestKind::Bounded(64)] {
+        for kind in [
+            RequestKind::Resource,
+            RequestKind::BlockingStyle,
+            RequestKind::Bounded(64),
+        ] {
             let end = request_deadline(kind, start).unwrap();
             let after_reset = start + Duration::from_millis(250);
             assert_eq!(
@@ -3032,7 +3057,53 @@ mod tests {
     }
 
     #[test]
+    fn blocking_css_and_import_reuse_the_document_socket() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut connection, _) = listener.accept().unwrap();
+            connection
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            for (path, body) in [
+                ("/", "doc"),
+                ("/main.css", "@import 'base.css';"),
+                ("/base.css", "body{}"),
+            ] {
+                let mut lines = BufReader::new(&connection).lines().map(Result::unwrap);
+                assert_eq!(lines.next().unwrap(), format!("GET {path} HTTP/1.1"));
+                assert!(lines.any(|line| line.is_empty()));
+                write!(connection,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        fetch_navigation(&format!("{origin}/"), &mut |_| {}).unwrap();
+        assert_eq!(
+            fetch_blocking_stylesheet(&format!("{origin}/main.css"))
+                .unwrap()
+                .body,
+            b"@import 'base.css';"
+        );
+        assert_eq!(
+            fetch_blocking_stylesheet(&format!("{origin}/base.css"))
+                .unwrap()
+                .body,
+            b"body{}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn blocking_stylesheet_reselects_cookies_after_redirect() {
+        check_redirect_cookies(|url| fetch_blocking_stylesheet(url).unwrap().final_url);
+    }
+
+    #[test]
     fn navigation_selects_cookies_again_after_a_redirect() {
+        check_redirect_cookies(|url| fetch_navigation(url, &mut |_| {}).unwrap().final_url);
+    }
+
+    fn check_redirect_cookies(fetch_url: impl FnOnce(&str) -> String) {
         use std::io::{BufRead, BufReader, Write};
         let _guard = COOKIE_TEST_LOCK.lock().unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3051,9 +3122,9 @@ mod tests {
                 assert!(headers.iter().any(|h| h.eq_ignore_ascii_case(&format!("Cookie: {cookie}"))), "{headers:?}");
             }
         });
-        let meta = fetch_navigation(&start, &mut |_| {}).unwrap();
-        assert_eq!(meta.final_url, format!("{origin}/to/end"));
-        assert!(!cookies_for_document(&meta.final_url).contains("redirected="));
+        let final_url = fetch_url(&start);
+        assert_eq!(final_url, format!("{origin}/to/end"));
+        assert!(!cookies_for_document(&final_url).contains("redirected="));
         server.join().unwrap();
         clear_cookies();
     }

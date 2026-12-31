@@ -963,7 +963,7 @@ impl NavigationCss {
             } else {
                 let result = match download {
                     Some(job) => job.join().expect("stylesheet download stopped"),
-                    None => net::fetch(url),
+                    None => net::fetch_blocking_stylesheet(url),
                 };
                 match result {
                     Ok(resp) => (resp.body, resp.content_type),
