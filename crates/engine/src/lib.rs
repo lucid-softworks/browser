@@ -140,6 +140,8 @@ struct LayoutCache {
     /// Keep the original snapshot until the next layout opportunity, even
     /// when several observer callbacks supply edits in the same turn.
     before_edits: Option<dom::Document>,
+    /// Nearby images have acquired intrinsic sizes since the last layout.
+    images_changed: bool,
     // Inline SVG pixels and masks depend on the styled tree and device sizes.
     // A layout can be built for script geometry before its first paint.
     bitmaps_ready: bool,
@@ -10354,6 +10356,7 @@ mod tests {
             300,
         );
         assert_eq!(engine.console_eval("peer.naturalWidth"), "0");
+        assert_eq!(engine.console_eval("peer.complete"), "false");
         engine.console_eval("changed.src='data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%227%22%20height=%223%22%3E%3C/svg%3E'");
         engine.render();
         release.send(()).unwrap();
@@ -10370,6 +10373,10 @@ mod tests {
             engine
                 .console_eval("[changed.naturalWidth,peer.naturalWidth,alias.naturalWidth].join()"),
             "7,17,17"
+        );
+        assert_eq!(
+            engine.console_eval("peer.complete && alias.complete"),
+            "true"
         );
     }
 
@@ -10397,13 +10404,36 @@ mod tests {
             e.console_eval("[near.naturalWidth,near.offsetHeight,far.naturalWidth].join()"),
             "7,20,0"
         );
+        assert_eq!(
+            e.console_eval("[near.complete,far.complete].join()"),
+            "true,false"
+        );
         e.scroll_by(2800.);
         e.render();
         assert_eq!(
             e.console_eval("[near.naturalWidth,far.naturalWidth].join()"),
             "7,7"
         );
+        assert_eq!(e.console_eval("far.complete"), "true");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn markup_images_expose_completion_for_empty_broken_and_replaced_sources() {
+        let mut e = load_rendered(
+            r#"<img id="empty"><img id="broken" src="data:image/png,invalid">"#,
+            "browser-markup-image-complete.html",
+            300,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("[empty.complete,broken.complete,broken.naturalWidth].join()"),
+            "true,true,0"
+        );
+        assert_eq!(
+            e.console_eval("broken.src = 'data:image/png,replacement'; broken.complete"),
+            "false"
+        );
     }
 
     #[test]
@@ -14962,9 +14992,12 @@ mod tests {
                         "text/html",
                         r#"<!doctype html><link rel="stylesheet" href="/style.css"><div></div>Preview
                         <script>
+                        const box = document.querySelector('div');
+                        window.initialWidth = box.getBoundingClientRect().width;
                         const rule = document.createElement('style');
-                        rule.textContent = 'div { background:blue }';
+                        rule.textContent = 'div { background:blue; width:30px }';
                         document.head.appendChild(rule);
+                        window.updatedWidth = box.offsetWidth;
                         </script>"#,
                     )
                 };
@@ -14988,6 +15021,10 @@ mod tests {
         let offset = 10 * (50 * 4) + 10 * 4;
         assert_eq!(first.unwrap().pixels[offset..offset + 3], [255, 0, 0]);
         assert_eq!(engine.render().pixels[offset..offset + 3], [0, 0, 255]);
+        assert_eq!(
+            engine.console_eval("window.initialWidth + ',' + window.updatedWidth"),
+            "40,30"
+        );
     }
     #[test]
     fn intersection_observer_counts_zero_area_and_touching_edges() {

@@ -210,6 +210,7 @@ struct HostState {
     /// the first push; a missing/broken image has no entry (reports 0).
     vector_ratios: RefCell<HashMap<dom::NodeId, f32>>,
     image_natural: RefCell<HashMap<usize, (f32, f32)>>,
+    failed_images: RefCell<std::collections::HashSet<usize>>,
     /// Child-frame image completions queued for the next event-loop turn.
     frame_image_loads: RefCell<Vec<usize>>,
     /// Rendered canvas prefixes for synchronous 2D readback in this realm.
@@ -342,6 +343,7 @@ impl HostState {
             used_margins: RefCell::new(HashMap::new()),
             vector_ratios: RefCell::default(),
             image_natural: RefCell::new(HashMap::new()),
+            failed_images: RefCell::default(),
             frame_image_loads: RefCell::default(),
             canvas_pixels: RefCell::default(),
             viewport_scroll_x: Cell::new(0.),

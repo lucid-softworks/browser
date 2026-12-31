@@ -1001,6 +1001,7 @@ fn update_image_request(state: &HostState, n: dom::NodeId, name: &str) {
         return;
     }
     state.image_natural.borrow_mut().remove(&n.0);
+    state.failed_images.borrow_mut().remove(&n.0);
     state.frame_image_loads.borrow_mut().retain(|&id| id != n.0);
     if state.doc.borrow().constructed_images.contains_key(&n) {
         let mut doc = state.doc.borrow_mut();

@@ -1172,6 +1172,7 @@ struct LazyImages {
 // Workers hold the queue only while taking a URL. Dropping a document
 // cancels the remaining queue and disconnects its private result channel.
 struct LazyDownloads {
+    pending: std::collections::HashSet<String>,
     _queue: std::sync::Arc<std::sync::Mutex<std::vec::IntoIter<String>>>,
     results: std::sync::mpsc::Receiver<(String, Result<DecodedImage, String>)>,
 }
@@ -1185,6 +1186,7 @@ impl LazyDownloads {
             .map(|(_, url, _)| url.clone())
             .collect();
         let count = urls.len().min(MAX_CONCURRENT_IMAGE_FETCHES);
+        let pending = urls.iter().cloned().collect();
         let queue = Arc::new(Mutex::new(urls.into_iter()));
         let budget = Arc::new(ImageBudget::new(images));
         let (send, results) = mpsc::channel();
@@ -1213,6 +1215,7 @@ impl LazyDownloads {
             started |= worker.is_ok();
         }
         started.then_some(Self {
+            pending,
             _queue: queue,
             results,
         })
@@ -1246,6 +1249,21 @@ impl LazyImages {
 }
 
 impl ImageSources {
+    // The active table retains failed requests as well as decoded images.
+    // Offscreen candidates are absent and nearby ones can still be in flight.
+    pub(crate) fn failed_images(&self, images: &PageImages) -> std::collections::HashSet<usize> {
+        let downloads = self.lazy.as_ref().and_then(|lazy| lazy.downloads.as_ref());
+        self.active
+            .iter()
+            .filter_map(|(id, (url, object))| {
+                (!object
+                    && !images.contains_key(id)
+                    && !downloads.is_some_and(|batch| batch.pending.contains(url)))
+                .then_some(id.0)
+            })
+            .collect()
+    }
+
     pub(crate) fn for_viewport() -> Self {
         Self {
             lazy: Some(LazyImages::default()),
@@ -1293,7 +1311,7 @@ impl ImageSources {
         let Some(lazy) = &mut self.lazy else {
             return false;
         };
-        let Some(downloads) = &lazy.downloads else {
+        let Some(downloads) = &mut lazy.downloads else {
             return false;
         };
         let mut changed = false;
@@ -1308,6 +1326,7 @@ impl ImageSources {
                     break;
                 }
             };
+            downloads.pending.remove(&url);
             // A script may have replaced the candidate or removed the node.
             // Match the current request, including any new aliases, and
             // account for other bitmaps added while the download ran.
@@ -1333,7 +1352,10 @@ impl ImageSources {
                         }
                     }
                 }
-                Err(error) => console.push(format!("[failed to load image: {url} — {error}]")),
+                Err(error) => {
+                    changed = true;
+                    console.push(format!("[failed to load image: {url} — {error}]"));
+                }
             }
         }
         changed
