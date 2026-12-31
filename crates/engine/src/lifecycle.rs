@@ -1455,13 +1455,15 @@ impl Engine {
         // that might satisfy the same face.
         while pending.peek().is_some() {
             let mut batch: Vec<PendingFace> = Vec::new();
-            while batch.len() < 6 {
+            // Multiple weights can point to one variable font. Bound the
+            // number of distinct downloads, not the number of declarations.
+            let mut sources = std::collections::HashSet::new();
+            let mut faces = std::collections::HashSet::new();
+            while sources.len() < 6 {
                 let Some((key, weight, ff)) = pending.peek() else {
                     break;
                 };
-                if batch.iter().any(|(k, w, f)| {
-                    k == key && w == weight && f.unicode_ranges == ff.unicode_ranges
-                }) {
+                if !faces.insert((key.clone(), *weight, &ff.unicode_ranges)) {
                     break;
                 }
                 if font_faces
@@ -1472,17 +1474,19 @@ impl Engine {
                     pending.next();
                     continue;
                 }
+                sources.insert((ff.base_url.as_deref().unwrap_or(doc_base), ff.src.first()));
                 batch.push(pending.next().unwrap());
             }
             let mut bodies = fetch_independent_fonts(&batch, doc_base, &web_font_cache.failed_urls);
+            let mut decoded = HashMap::new();
             for (key, weight, ff) in batch {
                 let sheet_base = ff.base_url.as_deref().unwrap_or(doc_base);
                 for src in &ff.src {
-                    let bytes = if src
+                    let face = if src
                         .get(..5)
                         .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
                     {
-                        data_payload(src).map(|(_, bytes)| bytes)
+                        data_payload(src).and_then(|(_, bytes)| web_font_cache.decode(bytes))
                     } else {
                         let Some(url) = resolve_url(sheet_base, src) else {
                             continue;
@@ -1490,17 +1494,24 @@ impl Engine {
                         if web_font_cache.failed_urls.contains(&url) {
                             continue;
                         }
-                        let body = bodies
-                            .remove(&url)
-                            .unwrap_or_else(|| net::fetch(&url).ok().map(|resp| resp.body));
-                        if body.is_none()
-                            && (url.starts_with("https://") || url.starts_with("http://"))
-                        {
-                            web_font_cache.failed_urls.insert(url);
-                        }
-                        body
+                        // Cache the unqualified face only. Each declaration
+                        // still supplies its own weight and Unicode ranges.
+                        decoded
+                            .entry(url)
+                            .or_insert_with_key(|url| {
+                                let body = bodies
+                                    .remove(url)
+                                    .unwrap_or_else(|| net::fetch(url).ok().map(|resp| resp.body));
+                                if body.is_none()
+                                    && (url.starts_with("https://") || url.starts_with("http://"))
+                                {
+                                    web_font_cache.failed_urls.insert(url.clone());
+                                }
+                                body.and_then(|bytes| web_font_cache.decode(bytes))
+                            })
+                            .clone()
                     };
-                    let Some(face) = bytes.and_then(|body| web_font_cache.decode(body)) else {
+                    let Some(face) = face else {
                         continue;
                     };
                     changed = true;

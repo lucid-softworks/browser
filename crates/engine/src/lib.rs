@@ -675,13 +675,22 @@ mod tests {
 
     #[test]
     fn independent_fonts_overlap_and_failed_sources_retry_only_on_navigation() {
+        check_font_batch(false);
+    }
+
+    #[test]
+    fn six_weights_share_one_download_without_delaying_another_font() {
+        check_font_batch(true);
+    }
+
+    fn check_font_batch(shared: bool) {
         use std::io::{BufRead, BufReader, Write};
         use std::time::{Duration, Instant};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}/", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
         let server = std::thread::spawn(move || {
-            for _ in 0..2 {
+            for _ in 0..if shared { 1 } else { 2 } {
                 // Hold both responses until both requests have arrived.
                 let until = Instant::now() + Duration::from_secs(10);
                 let mut requests = Vec::new();
@@ -709,14 +718,28 @@ mod tests {
                 requests.sort_by(|a, b| a.0.cmp(&b.0));
                 assert!(requests[0].0.starts_with("GET /a "));
                 assert!(requests[1].0.starts_with("GET /b "));
-                for (_, mut stream) in requests {
+                for (line, mut stream) in requests {
+                    if shared && line.starts_with("GET /a ") {
+                        let bytes = include_bytes!("../../desktop/assets/Inter-Regular.ttf");
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        )
+                        .unwrap();
+                        stream.write_all(bytes).unwrap();
+                        continue;
+                    }
                     stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                 }
             }
         });
-        let sheets = [css::parse(
-            "@font-face{font-family:A;src:url(a)} @font-face{font-family:B;src:url(b)} @font-face{font-family:Unused;src:url(unused)} p{font-family:A,B}",
-        )];
+        let weights = if shared { 6 } else { 1 };
+        let mut css = (1..=weights)
+            .map(|n| format!("@font-face{{font-family:A;font-weight:{n}00;src:url(a)}}"))
+            .collect::<String>();
+        css.push_str("@font-face{font-family:B;src:url(b)} @font-face{font-family:Unused;src:url(unused)} p{font-family:A,B}");
+        let sheets = [css::parse(&css)];
         let mut engine = Engine::new();
         let doc = html::parse("<p>test");
         let (tx, rx) = std::sync::mpsc::channel();
@@ -726,6 +749,17 @@ mod tests {
             }
         })
         .enter();
+        if shared {
+            engine.load_web_fonts(&sheets, &base, &doc);
+            let mut statuses = rx.try_iter().collect::<Vec<_>>();
+            statuses.sort();
+            assert_eq!(statuses, [200, 404]);
+            for n in 1..=weights {
+                assert!(engine.font_faces["a"].variant((n * 100, n * 100)).is_some());
+            }
+            server.join().unwrap();
+            return;
+        }
         for _ in 0..2 {
             engine.web_font_cache.begin_navigation();
             engine.load_web_fonts(&sheets, &base, &doc);
