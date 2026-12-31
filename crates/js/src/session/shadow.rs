@@ -4,7 +4,7 @@ use super::*;
 use WebDriverShadowError::*;
 
 pub enum WebDriverShadow {
-    PrepareScript,
+    NodeId(usize),
     ContextArgument {
         handle: usize,
         frame: bool,
@@ -28,6 +28,7 @@ pub enum WebDriverShadowError {
     NoSuchRoot,
     DetachedRoot,
     InvalidSelector,
+    Script(String),
 }
 
 impl Session {
@@ -48,19 +49,21 @@ impl Session {
     }
 }
 
+pub(super) fn node_id(ctx: &mut Ctx, node: &Value) -> Result<dom::NodeId, WebDriverShadowError> {
+    let raw = ctx.member_get(node, "__node").map_err(|_| NoSuchElement)?;
+    wrappers::node_id(ctx, &raw).ok_or(NoSuchElement)
+}
+
 fn connected(ctx: &mut Ctx, node: &Value) -> bool {
     matches!(ctx.member_get(node, "isConnected"), Ok(Value::Bool(true)))
 }
 
-fn element(ctx: &mut Ctx, handle: usize) -> Result<Value, WebDriverShadowError> {
-    let handles = ctx
-        .member_get(&ctx.global_this(), "__wd_elements")
-        .map_err(|_| NoSuchElement)?;
+pub(super) fn element(ctx: &mut Ctx, handle: usize) -> Result<Value, WebDriverShadowError> {
+    let handles = webdriver_handles(ctx);
     let node = ctx
         .member_get(&handles, &handle.to_string())
         .map_err(|_| NoSuchElement)?;
-    let raw = ctx.member_get(&node, "__node").map_err(|_| NoSuchElement)?;
-    let id = wrappers::node_id(ctx, &raw).ok_or(NoSuchElement)?;
+    let id = node_id(ctx, &node)?;
     let state = host_state(ctx);
     if !matches!(state.doc.borrow().get(id).data, dom::NodeData::Element(_)) {
         return Err(NoSuchElement);
@@ -94,15 +97,13 @@ pub(super) fn resolve(
             let node = wrappers::node_id(ctx, &raw).ok_or(NoSuchRoot)?;
             Ok(root_token(ctx, node))
         }
-        WebDriverShadow::PrepareScript => {
-            prepare(ctx).map_err(|_| NoSuchWindow)?;
-            Ok(0)
+        WebDriverShadow::NodeId(handle) => {
+            let node = element(ctx, handle)?;
+            Ok(node_id(ctx, &node)?.0 as u64)
         }
         WebDriverShadow::ContextArgument { handle, frame } => {
             let error = if frame { NoSuchFrame } else { NoSuchWindow };
-            let handles = ctx
-                .member_get(&ctx.global_this(), "__wd_elements")
-                .map_err(|_| NoSuchWindow)?;
+            let handles = webdriver_handles(ctx);
             let value = ctx
                 .member_get(&handles, &handle.to_string())
                 .map_err(|_| NoSuchWindow)?;
@@ -144,9 +145,7 @@ pub(super) fn resolve(
 fn register(ctx: &mut Ctx, element: Value) -> Result<u64, WebDriverShadowError> {
     // Share the realm's existing element table with script results and
     // document searches, including their object-identity semantics.
-    let handles = ctx
-        .member_get(&ctx.global_this(), "__wd_elements")
-        .map_err(|_| NoSuchElement)?;
+    let handles = webdriver_handles(ctx);
     let len = ctx
         .member_get(&handles, "length")
         .map_err(|_| NoSuchElement)?
@@ -165,7 +164,7 @@ fn register(ctx: &mut Ctx, element: Value) -> Result<u64, WebDriverShadowError> 
     Ok(len as u64)
 }
 
-const ELEMENT: &str = "element-6066-11e4-a52e-4f735466cecf";
+pub(super) const ELEMENT: &str = "element-6066-11e4-a52e-4f735466cecf";
 const ROOT: &str = "shadow-6066-11e4-a52e-4f735466cecf";
 const FRAME: &str = "frame-075b-4da1-b6ba-e579c2d3230a";
 const WINDOW: &str = "window-fcc6-11e5-b4f8-330a88ab9d7f";
@@ -191,7 +190,7 @@ fn is_frame(ctx: &mut Ctx, value: &Value) -> bool {
 
 // Substitute references before the JSON encoder descends into a window's
 // cyclic object graph. This also preserves identity within nested results.
-fn encode(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+pub(super) fn encode(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
     let value = args.get(1).cloned().unwrap_or(Value::Undefined);
     if matches!(value, Value::Undefined) || value.is_callable() {
         return Ok(Value::Null);
@@ -241,27 +240,14 @@ fn encode(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
     object(ctx, &[(key, Value::str(handle.to_string()))])
 }
 
-fn prepare(ctx: &mut Ctx) -> Result<(), Value> {
-    let window = ctx.global_this();
-    if ctx
-        .member_get(&ctx.global_this(), "__wd_elements")?
-        .as_obj()
-        .is_none()
-    {
-        let handles = ctx.make_array(Vec::new());
-        wrappers::hidden(ctx, &window, "__wd_elements", handles)?;
+pub(crate) fn webdriver_handles(ctx: &mut Ctx) -> Value {
+    let global = ctx.global_this();
+    if let Some(handles) = ctx.realm_value_for_host(&global, "webdriver.handles") {
+        return handles;
     }
-    let serialize = ctx.new_native_fn(
-        "__wd_serialize",
-        1,
-        Rc::new(|ctx, _, args| {
-            let json = global(ctx, "JSON")?;
-            let replacer = ctx.new_native_fn("webdriverReference", 2, Rc::new(encode));
-            let value = args.first().cloned().unwrap_or(Value::Null);
-            invoke(ctx, &json, "stringify", &[value, replacer])
-        }),
-    );
-    wrappers::hidden(ctx, &window, "__wd_serialize", serialize)
+    let handles = ctx.make_array(Vec::new());
+    ctx.set_realm_value_for_host(&global, "webdriver.handles", handles.clone());
+    handles
 }
 
 fn find(

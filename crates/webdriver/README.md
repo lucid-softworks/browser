@@ -44,10 +44,11 @@ curl -s -X POST localhost:4444/session/419b79ea-e834-45ef-9b23-c0b61304177a/exec
 - **execute/sync** runs the script as a function body with live objects as its arguments.
   The native serializer converts elements, shadow roots, windows and frames to WebDriver
   references before encoding the result as JSON.
-- **execute/async**: the script's last argument is a completion callback we inject; it stashes the
-  serialized result on `window.__wd_async_result` and sets `window.__wd_async_done`. The server
-  then **ticks the engine's event loop** until the callback fires (or a ~20s `script timeout`).
-  This is exactly how `wptrunner` collects `testharness.js` results.
+- **execute/async** passes a native callback as the final argument. Each invocation owns a
+  separate Rust channel. The server ticks the event loop until the first callback or the script
+  timeout. Late callbacks cannot complete another request.
+- **Document and element commands** use Rust queries and native bindings in the selected realm.
+  Handles live in host storage. Only client-supplied script bodies go through the JS compiler.
 - **Screenshots**: `engine.render()` produces an RGBA `Framebuffer`; we repack it to a tight
   `image::RgbaImage` (the framebuffer stride may exceed `width*4`), encode PNG via the `image`
   crate (already an engine dependency), and base64-encode it.

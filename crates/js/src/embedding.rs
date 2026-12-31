@@ -78,6 +78,16 @@ pub(crate) fn register_host_state(ctx: &mut Ctx, global: &Value, state: Rc<HostS
     assert!(u32::try_from(realm).is_ok());
     ctx.set_realm_resource_for_host(global, Rc::new(HandleRealm(realm << 32)));
     ctx.set_realm_resource_for_host(global, state);
+    // Keep the original constructors and codecs even if a page replaces the globals.
+    let json = ctx.member_get(global, "JSON").ok().expect("JSON intrinsic");
+    for (key, name) in [
+        ("webdriver.parse", "parse"),
+        ("webdriver.stringify", "stringify"),
+    ] {
+        let method = ctx.member_get(&json, name).ok().expect("JSON method");
+        ctx.set_realm_value_for_host(global, key, method);
+    }
+    ctx.set_realm_value_for_host(global, "webdriver.function", function);
     for (key, value) in [("browser.eval", eval), ("browser.boolean", boolean)] {
         ctx.set_realm_value_for_host(global, key, value);
     }
