@@ -3156,6 +3156,48 @@ fn media_preferences_propagate_to_css_and_match_media() {
 
 #[cfg(test)]
 #[test]
+fn forced_colors_env_matches_css_and_js_with_default_preferences() {
+    // The environment override is read once per process. Isolate it from
+    // other tests and leave the engine's own preferences at their defaults.
+    if std::env::var_os("LUCID_FORCED_COLORS").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("LUCID_FORCED_COLORS", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let mut engine = Engine::new();
+    engine.set_viewport(240, 80, 1.0);
+    let path = std::env::temp_dir().join(format!("forced_env_{}.html", std::process::id()));
+    std::fs::write(
+        &path,
+        r#"<!doctype html><style>
+        @media (forced-colors: active) and (prefers-contrast: custom) {
+            #box { opacity: 0.5 }
+        }
+    </style><div id="box">test</div>"#,
+    )
+    .unwrap();
+    assert_eq!(engine.load_url(&format!("file://{}", path.display())), 0);
+    let _ = engine.render();
+    assert_eq!(
+        engine.console_eval("getComputedStyle(document.getElementById('box')).opacity"),
+        "0.5"
+    );
+    assert_eq!(
+        engine.console_eval(
+            "String(matchMedia('(forced-colors: active)').matches && \
+                             matchMedia('(prefers-contrast: custom)').matches)"
+        ),
+        "true"
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+#[cfg(test)]
+#[test]
 fn alternating_engines_preserve_forced_colors_on_cached_paint() {
     let html = r#"<!doctype html><html><head><style>
         body {
