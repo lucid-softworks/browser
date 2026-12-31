@@ -800,7 +800,7 @@ pub(crate) fn collect_bg_targets(
 
 // A secure page already has an HTTPS endpoint for its own origin. Upgrade
 // legacy background URLs before the network cache lookup and redirect handling.
-fn background_request_url(base: &str, url: &str) -> Option<String> {
+pub(crate) fn background_request_url(base: &str, url: &str) -> Option<String> {
     let abs = resolve_url(base, url)?;
     if let Some(rest) = abs.strip_prefix("http://") {
         let page = wurl::Url::parse(base).ok()?;
@@ -892,6 +892,13 @@ fn background_requests_overlap_before_either_response() {
 fn static_preview_overlaps_background_and_parser_image_requests() {
     check_image_overlap(Some(
         "<!doctype html><body style='background-image:url(a.svg)'>Hello<img src=b.svg>",
+    ));
+}
+
+#[test]
+fn fallback_preview_overlaps_background_and_web_font_requests() {
+    check_image_overlap(Some(
+        "<!doctype html><style>@font-face{font-family:Example;src:url(b.svg)}body{font-family:Example;background-image:url(a.svg)}</style><body>Hello",
     ));
 }
 

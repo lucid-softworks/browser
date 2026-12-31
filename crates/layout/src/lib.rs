@@ -3031,6 +3031,33 @@ mod tests {
     }
 
     #[test]
+    fn flex_list_items_keep_nonwrapping_block_links_readable() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "ul");
+        set_attr(&mut doc, row, "style", "display:flex;width:80px;padding:0");
+        let mut items = Vec::new();
+        for label in ["About Us", "Download"] {
+            let item = doc.append_element(row, "li");
+            set_attr(&mut doc, item, "style", "display:list-item;list-style:none");
+            let link = doc.append_element(item, "a");
+            set_attr(
+                &mut doc,
+                link,
+                "style",
+                "display:block;white-space:nowrap;font-size:10px;padding:0 6px",
+            );
+            doc.append_child(link, dom::NodeData::Text(label.into()));
+            items.push(item);
+        }
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 400., 300., &Stub, &HashMap::new(), None);
+        for item in items {
+            let rect = rect_of(&tree, item);
+            assert!(rect.width >= 60., "{rect:?}");
+        }
+    }
+
+    #[test]
     fn flex_auto_minimum_includes_nowrap_links_beside_positioned_menus() {
         let mut doc = dom::Document::new();
         let header = doc.append_element(doc.root(), "header");
