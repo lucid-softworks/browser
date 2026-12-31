@@ -720,12 +720,33 @@ fn fetch_script_source(u: &str) -> Option<(String, String)> {
         let (bytes, mime) = data_script(u)?;
         return Some((String::from_utf8_lossy(&bytes).into_owned(), mime));
     }
-    net::fetch(u).ok().map(|r| {
-        (
-            String::from_utf8_lossy(&r.body).into_owned(),
-            r.content_type,
-        )
-    })
+    let response = net::fetch(u).ok()?;
+    // A terminal 3xx (for example, 300 without Location) can still carry
+    // a body. Only successful responses are executable script sources.
+    if !(200..300).contains(&response.status) {
+        return None;
+    }
+    let source = String::from_utf8(response.body)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+    Some((source, response.content_type))
+}
+
+#[test]
+fn terminal_redirect_body_is_not_a_script_source() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/script.js", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        BufReader::new(&stream)
+            .lines()
+            .map(Result::unwrap)
+            .take_while(|line| !line.is_empty())
+            .for_each(drop);
+        write!(stream, "HTTP/1.1 300 Multiple Choices\r\nContent-Type: text/javascript\r\nContent-Length: 3\r\nConnection: close\r\n\r\n1+1").unwrap();
+    });
+    assert!(fetch_script_source(&url).is_none());
+    server.join().unwrap();
 }
 
 // Retain at most one script budget per in-flight download. Keep counting

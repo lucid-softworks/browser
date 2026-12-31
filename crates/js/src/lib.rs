@@ -12101,12 +12101,66 @@ mod tests {
     }
 
     #[test]
+    fn frame_network_scripts_use_the_resource_loader_in_order_without_retrying_errors() {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resources = requests.clone();
+        let fetch = Box::new(move |url: &str| {
+            resources.lock().unwrap().push(url.to_owned());
+            url.ends_with("first.js").then(|| {
+                (
+                    "window.order = 'first'".to_owned(),
+                    "text/javascript".to_owned(),
+                )
+            })
+        });
+        let transport: crate::RequestFetcher = Arc::new(|_, url, _, _| {
+            assert_eq!(url, "https://example.test/sub/frame.html");
+            let body = r#"<script src="first.js"></script><script src="missing.js"></script><script>window.order += '-inline'</script>"#;
+            Some(
+                serde_json::json!({"url":url,"body":body,"status":200})
+                    .to_string()
+                    .into(),
+            )
+        });
+        let (session, _, results) = Session::new(
+            html::parse("<body></body>"),
+            vec![r#"const frame = document.createElement('iframe');
+                frame.src = 'sub/frame.html';
+                document.body.appendChild(frame);"#
+                .into()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.test/",
+            fetch,
+            transport,
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(results.iter().all(|o| o.error.is_none()), "{results:?}");
+        assert_eq!(
+            requests.lock().unwrap().as_slice(),
+            [
+                "https://example.test/sub/first.js",
+                "https://example.test/sub/missing.js"
+            ]
+        );
+        assert_eq!(
+            session.repl_eval("frame.contentWindow.order").0,
+            "first-inline"
+        );
+    }
+
+    #[test]
     fn frame_stylesheet_discovery_reuses_completed_links_before_load() {
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let resources = requests.clone();
         let fetch = Box::new(move |url: &str| {
             resources.lock().unwrap().push(url.to_owned());
-            let (css, mime) = if url.ends_with("wrong.css") {
+            let (css, mime) = if url.ends_with("blocking.js") {
+                ("", "text/javascript")
+            } else if url.ends_with("wrong.css") {
                 ("body { width: 90px }", "text/plain")
             } else {
                 ("body { width: 37px }", "text/css")
