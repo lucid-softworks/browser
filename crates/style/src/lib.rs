@@ -4402,6 +4402,23 @@ mod tests {
     }
 
     #[test]
+    fn content_replacement_uses_stylesheet_base_and_requires_one_image() {
+        let doc = html::parse("<img><span></span><b></b>");
+        let sheet = css::parse_with_base(
+            r#"img{content:url('../a)b.svg')} span{content:url(a) url(b)} b{content:"url(a)"}"#,
+            "https://site.example/css/theme/sheet.css",
+        );
+        let map = cascade(&doc, &[sheet]);
+        let url = |tag: &str| map[&elem(&doc, |e| e.tag == tag)].content_image_url();
+        assert_eq!(
+            url("img").as_deref(),
+            Some("https://site.example/css/a)b.svg")
+        );
+        assert_eq!(url("span"), None);
+        assert_eq!(url("b"), None);
+    }
+
+    #[test]
     fn mask_url_resolves_against_stylesheet_base_not_document() {
         // The bug: a relative `url()` in an `@import`'d sheet at `/a/b/sheet.css` must resolve
         // against THAT sheet's URL → `/a/x.svg` (stylesheet-relative), not the document.
