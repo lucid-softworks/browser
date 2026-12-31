@@ -1,7 +1,7 @@
 //! DOMImplementation and detached documents share the main document's arena
 //! and mutation algorithms, but have independent roots and node factories.
 use super::*;
-use creation::document::wrap;
+use creation::document::wrap_in;
 use dom::{NodeData, NodeId};
 const HTML: &str = "http://www.w3.org/1999/xhtml";
 const SVG: &str = "http://www.w3.org/2000/svg";
@@ -37,23 +37,38 @@ fn tree(ctx: &mut Ctx, doc: &Value, key: &str) -> Js {
         })
     };
     let Some(root) = root else { return Ok(Null) };
-    let obj = wrap(ctx, root)?;
+    let obj = wrap_in(ctx, &state, root)?;
     if !matches!(key, "head" | "body") {
         return Ok(obj);
     }
-    if !html(ctx, &obj, "html")? {
+    // These wrappers came from this document's cache. A native handle
+    // guarantees a plain HTML name. Qualified names still need the wrapper.
+    if ctx.host_handle_id(&obj, NODE_HANDLE).is_some() {
+        if !matches!(&state.doc.borrow().get(root).data, NodeData::Element(e) if e.tag == "html") {
+            return Ok(Null);
+        }
+    } else if !html(ctx, &obj, "html")? {
         return Ok(Null);
     }
-    let kids = state.doc.borrow().get(root).children.clone();
-    for n in kids {
-        if !matches!(&state.doc.borrow().get(n).data,NodeData::Element(e) if e.tag==key || key=="body"&&e.tag=="frameset")
+    let mut start = 0;
+    loop {
+        // Release the arena borrow before wrapping a candidate. A namespace
+        // override may reject it, so resume at the following sibling.
+        let candidate = {
+            let arena = state.doc.borrow();
+            arena.get(root).children.iter().copied().enumerate().skip(start).find(|&(_, n)| {
+                matches!(&arena.get(n).data, NodeData::Element(e) if e.tag == key || key == "body" && e.tag == "frameset")
+            })
+        };
+        let Some((index, n)) = candidate else { break };
+        let el = wrap_in(ctx, &state, n)?;
+        if ctx.host_handle_id(&el, NODE_HANDLE).is_some()
+            || html(ctx, &el, key)?
+            || key == "body" && html(ctx, &el, "frameset")?
         {
-            continue;
-        }
-        let el = wrap(ctx, n)?;
-        if html(ctx, &el, key)? || key == "body" && html(ctx, &el, "frameset")? {
             return Ok(el);
         }
+        start = index + 1;
     }
     Ok(Null)
 }

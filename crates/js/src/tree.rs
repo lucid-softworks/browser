@@ -63,14 +63,16 @@ pub(super) fn element_by_id(doc: &Document, root: NodeId, name: &str) -> Option<
     if name.is_empty() {
         return None;
     }
-    let mut stack = doc
-        .get(root)
-        .children
-        .iter()
-        .rev()
-        .copied()
-        .collect::<Vec<_>>();
-    while let Some(id) = stack.pop() {
+    // Save only unvisited sibling slices. A wide parent can contain
+    // thousands of children even when the first one is the match.
+    let mut remaining = doc.get(root).children.as_slice();
+    let mut stack = Vec::new();
+    loop {
+        let Some((&id, rest)) = remaining.split_first() else {
+            remaining = stack.pop()?;
+            continue;
+        };
+        remaining = rest;
         let node = doc.get(id);
         if node.is_shadow_root {
             continue;
@@ -78,9 +80,13 @@ pub(super) fn element_by_id(doc: &Document, root: NodeId, name: &str) -> Option<
         if matches!(&node.data, NodeData::Element(e) if e.id() == Some(name)) {
             return Some(id);
         }
-        stack.extend(node.children.iter().rev().copied());
+        if !node.children.is_empty() {
+            if !remaining.is_empty() {
+                stack.push(remaining);
+            }
+            remaining = &node.children;
+        }
     }
-    None
 }
 
 pub(super) fn descendants(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {

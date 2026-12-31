@@ -4845,6 +4845,38 @@ mod tests {
     }
 
     #[test]
+    fn document_lookup_follows_tree_order_and_qualified_names() {
+        let (doc, _) = doc_with_body("lookup");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const body = document.body;
+                const foreign = document.createElementNS("urn:other", "body");
+                document.documentElement.insertBefore(foreign, body);
+                const section = document.createElement("section");
+                const first = document.createElement("p");
+                const second = document.createElement("p");
+                first.id = second.id = "café";
+                first.appendChild(document.createTextNode("a🌱"));
+                section.appendChild(first);
+                body.appendChild(section);
+                body.appendChild(second);
+                const found = document.getElementById("café");
+                const initial = found.textContent;
+                first.appendChild(document.createComment("skip"));
+                first.appendChild(document.createTextNode("b"));
+                body.removeChild(section);
+                [document.body === body, found === first, initial, found.textContent,
+                 document.getElementById("café") === second].join("|")
+            "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("true|true|a🌱|a🌱b|true"));
+    }
+
+    #[test]
     fn get_element_by_id_text_content_mutation_is_visible() {
         let mut doc = dom::Document::new();
         let root = doc.root();

@@ -67,6 +67,16 @@ fn content(ctx: &mut Ctx, obj: Value, set: bool, args: &[Value]) -> Js {
             let state = host_state(ctx);
             let doc = state.doc.borrow();
             if matches!(doc.get(id).data, NodeData::Element(_) | NodeData::Text(_)) {
+                // Avoid constructing a temporary concatenation for character
+                // data and elements containing just one text node.
+                let node = doc.get(id);
+                let source = match node.children.as_slice() {
+                    [only] if !doc.get(*only).is_shadow_root => doc.get(*only),
+                    _ => node,
+                };
+                if let NodeData::Text(text) = &source.data {
+                    return Ok(primitives::js_str(ctx, text));
+                }
                 return Ok(primitives::js_str(
                     ctx,
                     &crate::dom_helpers::text_content(&doc, id),

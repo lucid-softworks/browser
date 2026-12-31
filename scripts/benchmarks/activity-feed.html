@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rolling activity feed benchmark</title>
+<style>
+  body { font: 16px sans-serif; max-width: 52em; margin: auto; }
+  article { padding: 0.5em; border-bottom: 1px solid #ddd; }
+  .urgent { color: #922; }
+</style>
+<main id="feed"></main>
+<script>
+  // Keep the visible list bounded while exercising node creation, insertion,
+  // text processing, attribute writes, traversal and removal.
+  const feed = document.getElementById("feed");
+  const categories = ["build", "review", "release", "deploy"];
+  function entry(sequence, category) {
+    const created = new Date();
+    return {
+      label() { return category + " #" + sequence + " / " + created.valueOf(); },
+      urgent: sequence % 11 === 0
+    };
+  }
+  function publish(event) {
+    const row = document.createElement("article");
+    const label = document.createElement("strong");
+    label.appendChild(document.createTextNode(event.label()));
+    row.appendChild(label);
+    row.setAttribute("class", event.urgent ? "urgent" : "normal");
+    const ticket = label.textContent.match(/#([0-9]+)/);
+    row.setAttribute("data-ticket", ticket[1]);
+    feed.insertBefore(row, feed.firstChild);
+    if (row.nextSibling && row.nextSibling.firstChild.firstChild.data === label.textContent)
+      throw new Error("duplicate event");
+  }
+  for (let i = 0; i < 4096; ++i) {
+    publish(entry(i, categories[i % categories.length]));
+    if (i >= 32) feed.removeChild(feed.lastChild);
+  }
+  if (feed.childElementCount !== 32 || feed.firstChild.getAttribute("data-ticket") !== "4095")
+    throw new Error("incorrect feed");
+  feed.appendChild(document.createElement("footer"));
+</script>

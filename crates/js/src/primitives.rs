@@ -90,6 +90,9 @@ fn encode_lumen_string(s: &str) -> String {
 }
 
 pub(crate) fn js_str(_scope: &mut Ctx, s: &str) -> Value {
+    if s.is_ascii() {
+        return Value::str(s);
+    }
     Value::from_string(encode_lumen_string(s))
 }
 
