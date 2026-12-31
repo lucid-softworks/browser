@@ -6,6 +6,7 @@ const PREVIEW_PREFIX_BYTES: usize = 32 * 1024;
 const HEAD_RETRY_BYTES: usize = 2 * PREVIEW_PREFIX_BYTES;
 const FULL_PREVIEW_BYTES: usize = 512 * 1024;
 
+type ComputedCascade = (HashMap<dom::NodeId, style::ComputedStyle>, bool);
 type PrefixStyles = (NavigationCss, Vec<css::Stylesheet>);
 
 enum PrefixCss {
@@ -569,6 +570,16 @@ impl Engine {
         self.load_url_inner(url, false, Some(&mut preview), None, body)
     }
 
+    fn take_navigation_css(&mut self) -> NavigationCss {
+        if let (Some(mut old), LoadState::Loaded { styles, .. }) =
+            (self.navigation_css.take(), &mut self.state)
+        {
+            old.recycle(styles);
+            return old.for_navigation();
+        }
+        NavigationCss::default()
+    }
+
     fn paint_html_prefix(
         &mut self,
         bytes: &[u8],
@@ -579,13 +590,7 @@ impl Engine {
     ) -> Option<PrefixStyles> {
         let doc = preview_document(bytes, mime)?;
         let base = base_url(&doc, url);
-        let mut next = NavigationCss::default();
-        if let (Some(mut old), LoadState::Loaded { styles, .. }) =
-            (self.navigation_css.take(), &mut self.state)
-        {
-            old.recycle(styles);
-            next = old.for_navigation();
-        }
+        let mut next = self.take_navigation_css();
         let (css, styles) = match mode {
             PrefixCss::Cached => next.preview(&doc, &base)?,
             PrefixCss::Ready(styles) => *styles,
@@ -749,6 +754,9 @@ impl Engine {
         // (some sites are http-only), unless HSTS pins the host to https. A real HTTP error status
         // is NOT a fallback trigger. Each attempt streams into a fresh parser.
         let mut target = fixup.url;
+        // Record the exact extent of a successful, untruncated HTML preview.
+        // Later chunks must still be parsed, even if they contain only a script.
+        let mut preview_bytes = None;
         let mut prefix_styles = None;
         let mut pending_css: Option<std::thread::JoinHandle<PrefixStyles>> = None;
         let (parser, result) = loop {
@@ -779,6 +787,12 @@ impl Engine {
                                 PrefixCss::Cached,
                                 paint,
                             );
+                            if prefix_styles.is_some()
+                                && !streaming
+                                && parser.bytes().len() <= PREVIEW_PREFIX_BYTES
+                            {
+                                preview_bytes = Some(parser.bytes().len());
+                            }
                         }
                     }
                 }
@@ -843,7 +857,9 @@ impl Engine {
             break (parser, result);
         };
 
-        self.navigation_css = None;
+        // Small documents can reach EOF before a prefix paint. Give
+        // them the same source-validated stylesheet reuse as a preview.
+        let next_css = self.take_navigation_css();
         match result {
             Ok(meta) => {
                 // Cross-origin isolation (COOP+COEP on this navigation) drives self.crossOriginIsolated
@@ -904,7 +920,16 @@ impl Engine {
                 } else if is_xml {
                     html::parse_xml(&String::from_utf8_lossy(parser.bytes()))
                 } else {
-                    parser.finish_with_content_type(&ct)
+                    match &self.state {
+                        LoadState::Loaded {
+                            doc: Some(doc),
+                            url,
+                            ..
+                        } if preview_bytes == Some(body_size) && url == &meta.final_url => {
+                            doc.clone()
+                        }
+                        _ => parser.finish_with_content_type(&ct),
+                    }
                 };
                 final_doc.referrer_policy = meta
                     .headers
@@ -947,7 +972,8 @@ impl Engine {
                     None
                 };
                 let painted_prefix = prefix_styles.is_some();
-                let (mut navigation_css, mut early_styles) = prefix_styles.unwrap_or_default();
+                let (mut navigation_css, mut early_styles) =
+                    prefix_styles.unwrap_or((next_css, Vec::new()));
                 let mut images = HashMap::new();
                 let mut sources = ImageSources::for_viewport();
                 let doc = if scriptable {
@@ -1008,12 +1034,17 @@ impl Engine {
                             None
                         };
                         let initial_rects = if previewed {
-                            navigation_css.refresh(
+                            let sheets_changed = navigation_css.refresh(
                                 &final_doc,
                                 &base,
                                 &mut early_styles,
                                 &mut console,
                             );
+                            let prefix_cascade = if painted_prefix && !sheets_changed {
+                                self.preview_cascade(&final_doc)
+                            } else {
+                                None
+                            };
                             // A cold stylesheet miss prevented the streaming frame.
                             // Show styled text with fallback faces while web fonts load,
                             // then measure with the actual faces before starting scripts.
@@ -1057,7 +1088,7 @@ impl Engine {
                                 self.layout_cache = None;
                                 let dw = ((self.vp_w as f32) * self.scale).round().max(1.) as u32;
                                 let dh = ((self.vp_h as f32) * self.scale).round().max(1.) as u32;
-                                self.ensure_layout(dw, dh, 0.);
+                                self.layout_pass(dw, dh, 0., prefix_cascade);
                                 // The early frame has no background images yet. Never reuse
                                 // per-node bitmaps from the previous document.
                                 self.bg_bitmaps.clear();
@@ -1133,12 +1164,15 @@ impl Engine {
                 // Collect stylesheets AFTER scripts run (runtime-injected CSS is included), and
                 // images after that (script-inserted/mutated `src` are seen). Reuse CSS fetched for font discovery.
                 let mut styles = Vec::new();
+                let mut preview_cascade = None;
                 if let Some(d) = &doc {
                     if previewed {
                         if let LoadState::Loaded { styles: early, .. } = &mut self.state {
                             styles = std::mem::take(early);
                         }
-                        navigation_css.refresh(d, &base, &mut styles, &mut console);
+                        if !navigation_css.refresh(d, &base, &mut styles, &mut console) {
+                            preview_cascade = self.preview_cascade(d);
+                        }
                     } else {
                         let sources = navigation_css.layout_sources(d, &base);
                         let (sheets, messages) = navigation_css.collect(sources, &base);
@@ -1184,7 +1218,7 @@ impl Engine {
                 {
                     let dw = ((self.vp_w as f32) * self.scale).round().max(1.0) as u32;
                     let dh = ((self.vp_h as f32) * self.scale).round().max(1.0) as u32;
-                    let changed = self.layout_pass(dw, dh, 0.);
+                    let changed = self.layout_pass(dw, dh, 0., preview_cascade);
                     // Give initial CSS backgrounds access to pooled connections
                     // before starting the lower-priority lazy image queue.
                     self.update_bg_image_bitmaps();
@@ -1508,7 +1542,7 @@ impl Engine {
     /// shipping 21k rects on every idle tick — see [`push_layout_rects`]); `false` when the cached
     /// layout was reused unchanged.
     pub(crate) fn ensure_layout(&mut self, dw: u32, dh: u32, header_h: f32) -> bool {
-        let changed = self.layout_pass(dw, dh, header_h);
+        let changed = self.layout_pass(dw, dh, header_h, None);
         self.layout_nearby_images(dw, dh, header_h, changed) || changed
     }
 
@@ -1548,13 +1582,37 @@ impl Engine {
                     );
                 }
                 self.layout_cache = None;
-                return self.layout_pass(dw, dh, header_h);
+                return self.layout_pass(dw, dh, header_h, None);
             }
         }
         false
     }
 
-    fn layout_pass(&mut self, dw: u32, dh: u32, header_h: f32) -> bool {
+    // Navigation keeps the viewport and theme fixed. Reuse only computed
+    // properties, never geometry: fonts and decoded images may now be ready.
+    fn preview_cascade(&mut self, next: &dom::Document) -> Option<ComputedCascade> {
+        let LoadState::Loaded { doc: Some(old), .. } = &self.state else {
+            return None;
+        };
+        if !self.animations.is_empty()
+            || self.js_context.focus_id().is_some()
+            || self.focused_node.is_some()
+            || self.hovered_node.is_some()
+            || next.connected_changes(old, 0).is_none()
+        {
+            return None;
+        }
+        let cache = self.layout_cache.take()?;
+        Some((cache.styles, cache.root_scheme_dark))
+    }
+
+    fn layout_pass(
+        &mut self,
+        dw: u32,
+        dh: u32,
+        header_h: f32,
+        seed: Option<ComputedCascade>,
+    ) -> bool {
         // Feed the real logical viewport + scale to the cascade so @media (width/height/resolution),
         // @container, and vw/vh units evaluate against the true window — and, since this runs on
         // every viewport change, they re-evaluate on resize.
@@ -1586,7 +1644,7 @@ impl Engine {
                 previous = Some(old);
             }
         }
-        let mut patched = None;
+        let mut patched = seed;
         let mut fonts_changed = false;
         // Both CSSOM edits and new image sources can arrive in a later DOM snapshot.
         if let LoadState::Loaded {
@@ -1602,6 +1660,7 @@ impl Engine {
             if let Some(css) = &mut self.navigation_css {
                 let sheets_changed = css.refresh(doc, &base, styles, console);
                 if sheets_changed {
+                    patched = None;
                     // Sheets inserted after load can introduce faces needed by
                     // this very layout, including generated icon content.
                     fonts_changed = Self::load_font_faces(
@@ -1651,7 +1710,7 @@ impl Engine {
         dw: u32,
         dh: u32,
         header_h: f32,
-        patched: Option<(HashMap<dom::NodeId, style::ComputedStyle>, bool)>,
+        patched: Option<ComputedCascade>,
     ) -> bool {
         // Compute into owned values first so the `&self.state` borrow ends before we assign.
         let computed = if let (
@@ -2876,6 +2935,50 @@ fn preview_retries_a_head_only_prefix_without_parsing_the_tail() {
         })
         .collect::<String>();
     assert_eq!(text.trim(), "Lead");
+}
+
+#[test]
+#[cfg(test)]
+fn preview_cascade_requires_unchanged_connected_content() {
+    let mut engine = Engine::new();
+    engine.set_viewport(200, 100, 1.);
+    engine
+        .paint_html_prefix(
+            b"<!doctype html><style>.changed{color:red}</style><p>Hello</p>",
+            "https://example.test/",
+            "text/html",
+            PrefixCss::Cached,
+            &mut |_| {},
+        )
+        .unwrap();
+    let LoadState::Loaded {
+        doc: Some(original),
+        ..
+    } = &engine.state
+    else {
+        panic!()
+    };
+    let mut snapshot = original.clone();
+    let id = (0..snapshot.len())
+        .map(dom::NodeId)
+        .find(|&id| matches!(&snapshot.get(id).data,dom::NodeData::Element(e) if e.tag=="p"))
+        .unwrap();
+    let mut changed = snapshot.clone();
+    let dom::NodeData::Element(e) = &mut changed.get_mut(id).data else {
+        panic!()
+    };
+    e.attrs.insert("class".into(), "changed".into());
+    assert!(engine.preview_cascade(&changed).is_none());
+    engine.focused_node = Some(id);
+    assert!(engine.preview_cascade(&snapshot).is_none());
+    engine.focused_node = None;
+    // Reading through the mutable arena can break sharing without changing content.
+    let _ = snapshot.get_mut(id);
+    assert!(engine
+        .preview_cascade(&snapshot)
+        .unwrap()
+        .0
+        .contains_key(&id));
 }
 
 #[test]
