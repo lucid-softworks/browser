@@ -15700,6 +15700,34 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_scroll_thumb_tracks_nested_overflow_inside_the_clip() {
+        for overflow in ["auto", "hidden"] {
+            let html = format!(
+                r#"<!doctype html><style>
+                body {{margin:0}} #port {{margin-left:10px;width:100px;height:40px;overflow-x:{overflow}}}
+                #wide {{width:200px;height:30px;background:red}}
+            </style><div id="port"><div id="wide"></div></div>"#
+            );
+            let mut e = load_rendered(&html, "nested-scroll-thumb.html", 240, 120);
+            let white = (255, 255, 255);
+            let thumb = px_at(&e, 20, 38);
+            assert_eq!(thumb != white, overflow == "auto");
+            assert_eq!(px_at(&e, 95, 38), white);
+            assert_eq!(px_at(&e, 20, 41), white);
+            if overflow == "auto" {
+                e.scroll_horizontal_at(20., 10., 200.);
+                e.render();
+                assert_eq!(px_at(&e, 20, 38), white);
+                assert_eq!(px_at(&e, 95, 38), thumb);
+                assert_eq!(px_at(&e, 111, 38), white);
+                e.scroll_horizontal_at(20., 10., -200.);
+                e.render();
+                assert_eq!(px_at(&e, 20, 38), thumb);
+            }
+        }
+    }
+
+    #[test]
     fn block_table_retains_columns_and_scrolls_under_the_pointer() {
         let html = r#"<!doctype html><style>
             body {margin:0} table {display:block;overflow-x:auto;width:100px;border-spacing:0}

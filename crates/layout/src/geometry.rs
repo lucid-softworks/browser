@@ -335,6 +335,25 @@ fn order_subtree(
             index += count;
         }
     }
+    // Measure before scrolling translates the descendants. A nested clip
+    // owns its own overflow, just as it does for document scroll width.
+    if boxx.style.clips_overflow
+        && matches!(boxx.content, crate::BoxContent::Block)
+        && crate::style_of(boxx, styles).is_some_and(|cs| {
+            matches!(cs.get_property("overflow-x").as_str(), "auto" | "scroll")
+                && !cs
+                    .extra_properties
+                    .get("scrollbar-width")
+                    .is_some_and(|v| v == "none")
+        })
+    {
+        let port = boxx.dimensions.padding_box();
+        let edge = port.x + port.width;
+        let range = overflow_right(boxx, styles, edge) - edge;
+        if let Some(extras) = boxx.style.extras.as_deref_mut() {
+            extras.horizontal_scroll = (range > 1.).then_some((range, 0.));
+        }
+    }
     // Record this after lifting overlays so it reflects the final paint tree.
     let border = boxx.dimensions.border_box();
     boxx.may_overflow_vertically = boxx.children.iter().any(|child| {
@@ -386,7 +405,14 @@ pub fn document_scroll_width(
     root: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> f32 {
-    let mut right = root.dimensions.margin_box().width;
+    overflow_right(root, styles, root.dimensions.margin_box().width)
+}
+
+fn overflow_right(
+    root: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    mut right: f32,
+) -> f32 {
     let mut pending: Vec<_> = root.children.iter().collect();
     while let Some(b) = pending.pop() {
         let style = crate::style_of(b, styles);

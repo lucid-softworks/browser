@@ -242,6 +242,14 @@ pub(crate) fn translate_scroll_descendants(
     dy: f32,
 ) -> bool {
     if b.node == Some(node) {
+        if let Some((_, offset)) = b
+            .style
+            .extras
+            .as_deref_mut()
+            .and_then(|e| e.horizontal_scroll.as_mut())
+        {
+            *offset -= dx;
+        }
         for child in &mut b.children {
             layout::translate_layout_subtree(child, dx, dy);
         }

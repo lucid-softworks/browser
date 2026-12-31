@@ -393,6 +393,8 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         // Only allocate the extras box when the element actually has a gradient/shadow/transform/
         // border-radius (all rare). border-radius lives here to keep the common PaintStyle small.
         extras: if cs.clip_rect.is_some()
+            || (cs.overflow_scrollport
+                && matches!(cs.get_property("overflow-x").as_str(), "auto" | "scroll"))
             || cs.extra_properties.contains_key("background-clip")
             || cs.background_gradient.is_some()
             || drop_shadow.is_some()
@@ -409,6 +411,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             || cs.extra_properties.contains_key("object-position")
         {
             Some(Box::new(PaintExtras {
+                horizontal_scroll: None,
                 modal_backdrop: cs.modal_backdrop,
                 clip_rect: if matches!(
                     cs.position,
