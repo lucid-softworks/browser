@@ -57,6 +57,32 @@ fn position(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     Ok(Num(flags.into()))
 }
 
+/// Walk in tree order, excluding shadow trees. Keep the traversal stack
+/// on the caller so deep documents do not recurse on the native stack.
+pub(super) fn element_by_id(doc: &Document, root: NodeId, name: &str) -> Option<NodeId> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut stack = doc
+        .get(root)
+        .children
+        .iter()
+        .rev()
+        .copied()
+        .collect::<Vec<_>>();
+    while let Some(id) = stack.pop() {
+        let node = doc.get(id);
+        if node.is_shadow_root {
+            continue;
+        }
+        if matches!(&node.data, NodeData::Element(e) if e.id() == Some(name)) {
+            return Some(id);
+        }
+        stack.extend(node.children.iter().rev().copied());
+    }
+    None
+}
+
 pub(super) fn descendants(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
     let first = op == "__findElementByIdWithin";
     let Some(root) = args.first().and_then(|v| wrappers::node_id(ctx, v)) else {
@@ -81,29 +107,9 @@ pub(super) fn descendants(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
         String::new()
     };
     if first {
-        if name.is_empty() {
-            return Ok(Num(-1.));
-        }
         let state = host_state(ctx);
-        let doc = state.doc.borrow();
-        let mut stack = doc
-            .get(root)
-            .children
-            .iter()
-            .rev()
-            .copied()
-            .collect::<Vec<_>>();
-        while let Some(id) = stack.pop() {
-            let node = doc.get(id);
-            if node.is_shadow_root {
-                continue;
-            }
-            if matches!(&node.data, NodeData::Element(e) if e.id() == Some(&name)) {
-                return Ok(Num(id.0 as f64));
-            }
-            stack.extend(node.children.iter().rev().copied());
-        }
-        return Ok(Num(-1.));
+        let id = element_by_id(&state.doc.borrow(), root, &name);
+        return Ok(Num(id.map_or(-1., |n| n.0 as f64)));
     }
     let namespace = if by_namespace && !matches!(query, Null | Undefined) {
         arg(ctx, query)?

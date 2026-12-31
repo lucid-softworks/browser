@@ -521,6 +521,16 @@ pub(super) fn wrap(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Val
     {
         return Ok(cached);
     }
+    wrap_new(ctx, &state, id, meta)
+}
+
+/// The caller allocated the node or established a cache miss.
+pub(super) fn wrap_new(
+    ctx: &mut Ctx,
+    state: &HostState,
+    id: dom::NodeId,
+    meta: &Value,
+) -> Result<Value, Value> {
     // Nodes with no qualified-name overrides can use shared prototype
     // accessors. Avoid allocating a set of closures for each new wrapper.
     let simple = match &state.doc.borrow().get(id).data {
@@ -533,22 +543,34 @@ pub(super) fn wrap(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Val
     };
     let (obj, element) = if let Some((class, _)) = &simple {
         let proto = ctx.member_get(&collections::root(ctx, "browser.prototypes"), class)?;
-        (ctx.new_object_with_proto(&proto), None)
+        (
+            native_target(
+                ctx,
+                &proto,
+                NODE_HANDLE,
+                u32::try_from(id.0).expect("node index"),
+            ),
+            None,
+        )
     } else {
         let obj = Value::Obj(ctx.new_object());
         let element = node_fields(ctx, &obj, id, meta)?;
         (obj, element)
     };
-    let global = ctx.global_this();
-    let token = ctx
-        .realm_value_for_host(&global, "browser.nodeToken")
-        .expect("node realm token");
     // The cache is weak. Keep a traced cycle until Lumen checks the whole
     // DOM tree as a GC group, otherwise refcounting drops a sibling's expando
     // or custom-element state as soon as its last script variable disappears.
     anchor(ctx, &obj)?;
-    hidden(ctx, &obj, "__node", number.clone())?;
-    hidden(ctx, &obj, "__nodeRealmToken", token)?;
+    if simple.is_some() {
+        // Keep compatibility with bindings that still consume numeric IDs.
+        // Native methods can read the branded handle without invoking script.
+        let getter = collections::root(ctx, "browser.nodeIdGetter");
+        ctx.define_accessor_value(&obj, "__node", Some(getter), None, false);
+    } else {
+        hidden(ctx, &obj, "__node", Value::Num(id.0 as f64))?;
+    }
+    let token = collections::root(ctx, "browser.nodeTokenGetter");
+    ctx.define_accessor_value(&obj, "__nodeRealmToken", Some(token), None, false);
     // Publish before enrichment, which can re-enter the DOM for this node.
     if let Some(weak) = lumen::embed::WeakObject::new(&obj) {
         state.node_wrappers.borrow_mut().insert(id, weak);
@@ -557,7 +579,8 @@ pub(super) fn wrap(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Val
         if let Some(tag) = tag {
             environment::elements::controls::init(ctx, &obj, &tag)?;
         }
-        events::handlers::init_listeners(ctx, &obj)?;
+        // The native brand identifies an EventTarget even before it has
+        // any listeners. Allocate its registry only on first use.
         obj
     } else {
         initialize(ctx, id, obj, element)?
@@ -616,7 +639,40 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     let symbol = ctx.member_get(global, "Symbol")?;
     let anchor = ctx.invoke(symbol, Value::Undefined, &[])?;
     ctx.set_realm_value_for_host(global, "browser.wrapperAnchor", anchor);
+    let getter = ctx.new_native_fn(
+        "get __node",
+        0,
+        Rc::new(|ctx, obj, _| {
+            Ok(ctx
+                .host_handle_id(&obj, NODE_HANDLE)
+                .map_or(Value::Undefined, |id| Value::Num(id as u32 as f64)))
+        }),
+    );
+    ctx.set_realm_value_for_host(global, "browser.nodeIdGetter", getter);
     creation::install(ctx, global)?;
+    // A shared getter avoids a defineProperty call for every wrapper.
+    // Retain the token through a traced property, never a Rust strong edge.
+    let token = collections::root(ctx, "browser.nodeToken");
+    let weak = lumen::embed::WeakObject::new(&token).expect("node token");
+    let getter = ctx.new_native_fn(
+        "get __nodeRealmToken",
+        0,
+        Rc::new(move |_, _, _| Ok(weak.upgrade().unwrap_or(Value::Undefined))),
+    );
+    let desc = ctx.new_object_with_proto(&Value::Null);
+    ctx.member_set(&desc, "value", token)?;
+    ctx.invoke(
+        collections::root(ctx, "browser.defineProperty"),
+        Value::Undefined,
+        &[
+            getter.clone(),
+            collections::root(ctx, "browser.wrapperAnchor"),
+            desc,
+        ],
+    )?;
+    ctx.set_realm_value_for_host(global, "browser.nodeTokenGetter", getter);
+    let desc = ctx.new_object_with_proto(&Value::Null);
+    ctx.set_realm_value_for_host(global, "browser.anchorDescriptor", desc);
     let lookup = ctx.new_native_fn(
         "__nodeFor",
         1,
@@ -836,10 +892,11 @@ fn anchor(ctx: &mut Ctx, obj: &Value) -> Result<(), Value> {
     let define = ctx
         .realm_value_for_host(&global, "browser.defineProperty")
         .expect("wrapper intrinsics");
-    let desc = ctx.new_object_with_proto(&Value::Null);
+    let desc = collections::root(ctx, "browser.anchorDescriptor");
     ctx.member_set(&desc, "value", obj.clone())?;
-    ctx.invoke(define, Value::Undefined, &[obj.clone(), key, desc])?;
-    Ok(())
+    let result = ctx.invoke(define, Value::Undefined, &[obj.clone(), key, desc.clone()]);
+    ctx.member_set(&desc, "value", Value::Undefined)?;
+    result.map(|_| ())
 }
 
 /// DOMString reflection for the common HTML container interfaces. Legacy

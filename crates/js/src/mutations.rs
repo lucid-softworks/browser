@@ -58,6 +58,9 @@ fn ty(ctx: &mut Ctx, n: NodeId) -> i32 {
     primitives::node_type(&host_state(ctx).doc.borrow().get(n).data)
 }
 fn id(ctx: &mut Ctx, v: &Value) -> Js<Option<NodeId>> {
+    if let Some(n) = native_node(ctx, v) {
+        return Ok(Some(n));
+    }
     if v.as_obj().is_none() || !ctx.has_own_value(v, &Value::str("__node"))? {
         return Ok(None);
     }
@@ -68,6 +71,9 @@ fn require(ctx: &mut Ctx, v: &Value) -> Js<NodeId> {
     id(ctx, v)?.ok_or_else(|| ctx.make_error("TypeError", "Expected a Node"))
 }
 fn local(ctx: &mut Ctx, v: &Value) -> Js<Option<NodeId>> {
+    if let Some(n) = native_node(ctx, v) {
+        return Ok(Some(n));
+    }
     if v.as_obj().is_none() {
         return Ok(None);
     }
@@ -102,14 +108,20 @@ fn source(ctx: &mut Ctx, n: NodeId) -> Js<NodeId> {
     }
     Ok(n)
 }
+fn would_cycle(doc: &dom::Document, parent: NodeId, child: NodeId) -> bool {
+    let mut current = Some(parent);
+    while let Some(id) = current {
+        if id == child {
+            return true;
+        }
+        current = doc.get(id).parent;
+    }
+    false
+}
 fn check_cycle(ctx: &mut Ctx, p: NodeId, n: NodeId) -> Js<()> {
     let src = source(ctx, n)?;
-    let mut current = Some(p);
-    while let Some(id) = current {
-        if id == src {
-            return Err(mutation_error(ctx, p, "HierarchyRequestError"));
-        }
-        current = parent(ctx, id);
+    if would_cycle(&host_state(ctx).doc.borrow(), p, src) {
+        return Err(mutation_error(ctx, p, "HierarchyRequestError"));
     }
     Ok(())
 }
@@ -120,18 +132,30 @@ pub(super) fn validate(
     before: Option<NodeId>,
     replaced: Option<NodeId>,
 ) -> Js<()> {
-    let pt = ty(ctx, p);
-    let nt = ty(ctx, n);
+    let state = host_state(ctx);
+    let (pt, nt) = {
+        let doc = state.doc.borrow();
+        (
+            primitives::node_type(&doc.get(p).data),
+            primitives::node_type(&doc.get(n).data),
+        )
+    };
     // DOM pre-insert and replace both validate the parent and cycles before
     // checking child membership. The incoming node type is checked last.
     if !matches!(pt, 1 | 9 | 11) {
         return Err(mutation_error(ctx, p, "HierarchyRequestError"));
     }
-    check_cycle(ctx, p, n)?;
-    if replaced
+    let src = if nt == 11 { source(ctx, n)? } else { n };
+    let doc = state.doc.borrow();
+    if would_cycle(&doc, p, src) {
+        drop(doc);
+        return Err(mutation_error(ctx, p, "HierarchyRequestError"));
+    }
+    let wrong_parent = replaced
         .or(before)
-        .is_some_and(|b| parent(ctx, b) != Some(p))
-    {
+        .is_some_and(|b| doc.get(b).parent != Some(p));
+    drop(doc);
+    if wrong_parent {
         return Err(mutation_error(ctx, p, "NotFoundError"));
     }
     if nt == 9 || nt == 10 && pt != 9 {

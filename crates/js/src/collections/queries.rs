@@ -583,10 +583,11 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         1,
         Rc::new(|ctx, _, args| {
             let name = ctx.coerce_string(args.first().unwrap_or(&Undefined))?;
-            let id =
-                tree::descendants(ctx, "__findElementByIdWithin", &[Num(0.), Value::str(name)])?;
-            if let Some(id) = wrappers::node_id(ctx, &id) {
-                wrap(ctx, id)
+            let state = host_state(ctx);
+            let name = primitives::decode_lumen_string(&name);
+            let id = tree::element_by_id(&state.doc.borrow(), NodeId(0), &name);
+            if let Some(id) = id {
+                creation::document::wrap_in(ctx, &state, id)
             } else {
                 Ok(Null)
             }

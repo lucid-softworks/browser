@@ -12,7 +12,11 @@ pub(crate) fn metadata(ctx: &mut Ctx, id: NodeId) -> Js {
     ctx.member_get(&table, &id.0.to_string())
 }
 pub(crate) fn wrap(ctx: &mut Ctx, id: NodeId) -> Js {
-    if let Some(cached) = host_state(ctx)
+    let state = host_state(ctx);
+    wrap_in(ctx, &state, id)
+}
+pub(crate) fn wrap_in(ctx: &mut Ctx, state: &HostState, id: NodeId) -> Js {
+    if let Some(cached) = state
         .node_wrappers
         .borrow()
         .get(&id)
@@ -21,7 +25,7 @@ pub(crate) fn wrap(ctx: &mut Ctx, id: NodeId) -> Js {
         return Ok(cached);
     }
     let meta = metadata(ctx, id)?;
-    wrappers::wrap(ctx, Undefined, &[Num(id.0 as f64), meta])
+    wrappers::wrap_new(ctx, state, id, &meta)
 }
 fn nullable(ctx: &mut Ctx, v: Option<&Value>) -> Js<Option<String>> {
     if matches!(v, None | Some(Undefined | Null)) {

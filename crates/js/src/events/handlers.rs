@@ -233,6 +233,9 @@ pub(crate) fn install_event_target(ctx: &mut Ctx) -> Js<()> {
 /// Internal slot access: the page global (window) keeps its slots in host storage so page
 /// scripts cannot read or overwrite them; other objects use hidden properties.
 pub(crate) fn slot_get(ctx: &mut Ctx, obj: &Value, key: &str) -> Js<Value> {
+    if key == "__listeners" && ctx.host_handle_id(obj, NODE_HANDLE).is_some() {
+        return Ok(registered_owner(ctx, obj).unwrap_or(Undefined));
+    }
     if key.starts_with("__") && ctx.values_strict_equal(obj, &ctx.global_this()) {
         return Ok(host_get(ctx, key));
     }
@@ -278,20 +281,36 @@ pub(crate) fn register_target(ctx: &mut Ctx, obj: &Value, owner: Value) -> Js<()
     Ok(())
 }
 
-pub(super) fn listener_owner(ctx: &mut Ctx, obj: &Value) -> Js {
-    // Reading the slot materializes deferred collection entries. A forwarding
-    // proxy can see the same slot, but only the registered wrapper is a target.
-    let owner = slot_get(ctx, obj, "__listeners")?;
+fn registered_owner(ctx: &mut Ctx, obj: &Value) -> Option<Value> {
     ctx.object_addr(obj)
         .and_then(|key| ctx.op_state().get::<Targets>()?.0.get(&key))
         .filter(|(target, _)| target.upgrade().is_some())
         .and_then(|(_, registry)| registry.upgrade())
+}
+
+pub(super) fn listener_owner(ctx: &mut Ctx, obj: &Value) -> Js {
+    if ctx.host_handle_id(obj, NODE_HANDLE).is_some() {
+        if let Some(owner) = registered_owner(ctx, obj) {
+            return Ok(owner);
+        }
+        // The existing weak-keyed state traces callbacks even on frozen
+        // nodes. The shared registry also handles borrowed realm methods.
+        let owner = reflection::wrapper_state(ctx, obj)?;
+        register_target(ctx, obj, owner.clone())?;
+        return Ok(owner);
+    }
+    // Deferred collection entries materialize when their slot is read.
+    let owner = slot_get(ctx, obj, "__listeners")?;
+    registered_owner(ctx, obj)
         .filter(|registered| ctx.values_strict_equal(&owner, registered))
         .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))
 }
 
 pub(crate) fn target(ctx: &mut Ctx, obj: &Value) -> Js<()> {
-    if obj.as_obj().is_none() || !matches!(slot_get(ctx, obj, "__listeners")?, Undefined) {
+    if obj.as_obj().is_none()
+        || ctx.host_handle_id(obj, NODE_HANDLE).is_some()
+        || !matches!(slot_get(ctx, obj, "__listeners")?, Undefined)
+    {
         return Ok(());
     }
     init_listeners(ctx, obj)?;

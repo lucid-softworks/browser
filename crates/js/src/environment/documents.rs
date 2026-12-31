@@ -10,6 +10,12 @@ fn root_id(ctx: &mut Ctx, doc: &Value) -> Js<NodeId> {
     wrappers::node_id(ctx, &id).ok_or_else(|| ctx.make_error("TypeError", "Expected a document"))
 }
 fn html(ctx: &mut Ctx, el: &Value, name: &str) -> Js<bool> {
+    if let Some(id) = native_node(ctx, el) {
+        // Native element handles only represent unqualified HTML names.
+        return Ok(
+            matches!(&host_state(ctx).doc.borrow().get(id).data, NodeData::Element(e) if e.tag == name),
+        );
+    }
     Ok(el.as_obj().is_some()
         && field(ctx, el, "namespaceURI")?.as_ref() == HTML
         && field(ctx, el, "localName")?.as_ref() == name)

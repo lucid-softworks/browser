@@ -169,7 +169,8 @@ fn allocate(ctx: &mut Ctx, name: Name) -> Result<Value, Value> {
     if name.ns.as_deref() == Some(HTML) {
         tag.make_ascii_lowercase()
     }
-    let id = host_state(ctx).doc.borrow_mut().alloc(
+    let state = host_state(ctx);
+    let id = state.doc.borrow_mut().alloc(
         dom::NodeData::Element(dom::ElementData {
             tag,
             attrs: Default::default(),
@@ -182,7 +183,7 @@ fn allocate(ctx: &mut Ctx, name: Name) -> Result<Value, Value> {
         let table = collections::root(ctx, "browser.names");
         ctx.member_set(&table, &id.0.to_string(), meta.clone())?;
     }
-    wrappers::wrap(ctx, Value::Undefined, &[Value::Num(id.0 as f64), meta])
+    wrappers::wrap_new(ctx, &state, id, &meta)
 }
 
 pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
@@ -247,15 +248,20 @@ pub(super) fn install_attributes(
                 if args.len() < argc {
                     return Err(ctx.make_error("TypeError", "Missing required attribute argument"));
                 }
-                if let Some(native) = receiver_method(ctx, &obj, method)? {
-                    return ctx.invoke(native, obj, args);
-                }
-                if !ctx.has_own_value(&obj, &Value::str("__node"))? {
-                    return Err(ctx.make_error("TypeError", "Illegal invocation"));
-                }
-                let number = ctx.member_get(&obj, "__node")?;
-                let id = wrappers::node_id(ctx, &number)
-                    .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))?;
+                let native = native_node(ctx, &obj);
+                let id = if let Some(id) = native {
+                    id
+                } else {
+                    if let Some(method) = receiver_method(ctx, &obj, method)? {
+                        return ctx.invoke(method, obj, args);
+                    }
+                    if !ctx.has_own_value(&obj, &Value::str("__node"))? {
+                        return Err(ctx.make_error("TypeError", "Illegal invocation"));
+                    }
+                    let number = ctx.member_get(&obj, "__node")?;
+                    wrappers::node_id(ctx, &number)
+                        .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))?
+                };
                 let state = host_state(ctx);
                 if !matches!(state.doc.borrow().get(id).data, dom::NodeData::Element(_)) {
                     return Err(ctx.make_error("TypeError", "Illegal invocation"));
@@ -264,8 +270,28 @@ pub(super) fn install_attributes(
                 if method == "setAttribute" && (name.is_empty() || !name.chars().all(valid_char)) {
                     return Err(exception(ctx, false));
                 }
-                if matches!(ctx.member_get(&obj,"namespaceURI")?, Value::Str(ns) if &*ns==HTML) {
+                if native.is_some()
+                    || matches!(ctx.member_get(&obj,"namespaceURI")?, Value::Str(ns) if &*ns==HTML)
+                {
                     name.make_ascii_lowercase();
+                }
+                // Ordinary HTML attributes without reflection hooks need only
+                // the common arena update (including observers and style caches).
+                if native.is_some() && method == "setAttribute"
+                    && matches!(name.as_str(), "class" | "style" | "title" | "hidden" | "lang" | "dir")
+                    && matches!(&args[1], Value::Str(_))
+                    && !state.attribute_names.borrow().contains_key(&id)
+                {
+                    let ordinary = {
+                        let doc = state.doc.borrow();
+                        let node = doc.get(id);
+                        node.is_value.is_none() && matches!(&node.data, dom::NodeData::Element(e) if !e.tag.contains('-'))
+                    };
+                    if ordinary {
+                        let value = ctx.coerce_string(&args[1])?;
+                        style_query::set_dom_attribute(&state, id, name, decode_lumen_string(&value));
+                        return Ok(Value::Undefined);
+                    }
                 }
                 let key = attribute_key(ctx, id, &name);
                 let old = {
@@ -434,7 +460,7 @@ fn document_nodes(ctx: &mut Ctx, doc: &Value) -> Result<(), Value> {
                     _ => {
                         let data = match args.first() {
                             None | Some(Value::Null | Value::Undefined) => String::new(),
-                            v => decode_lumen_string(&text(ctx, v)?),
+                            Some(v) => decode_lumen_string(&ctx.coerce_string(v)?),
                         };
                         if name == "createTextNode" {
                             dom::NodeData::Text(data)
@@ -443,12 +469,9 @@ fn document_nodes(ctx: &mut Ctx, doc: &Value) -> Result<(), Value> {
                         }
                     }
                 };
-                let id = host_state(ctx).doc.borrow_mut().alloc(node, None);
-                wrappers::wrap(
-                    ctx,
-                    Value::Undefined,
-                    &[Value::Num(id.0 as f64), Value::Undefined],
-                )
+                let state = host_state(ctx);
+                let id = state.doc.borrow_mut().alloc(node, None);
+                wrappers::wrap_new(ctx, &state, id, &Value::Undefined)
             }),
         );
         ctx.member_set(doc, name, factory)?;

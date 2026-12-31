@@ -25,6 +25,11 @@ impl HandleRealm {
 pub(crate) const NODE_LIST_HANDLE: u8 = 0x80;
 pub(crate) const COMPUTED_HANDLE: u8 = 0x81;
 pub(crate) const SNAPSHOT_HANDLE: u8 = 0x82;
+pub(crate) const NODE_HANDLE: u8 = 0x83;
+
+pub(crate) fn native_node(ctx: &Ctx, target: &Value) -> Option<dom::NodeId> {
+    native_index(ctx, target, NODE_HANDLE).map(|n| dom::NodeId(n as usize))
+}
 
 pub(crate) fn native_target(ctx: &Ctx, proto: &Value, kind: u8, index: u32) -> Value {
     HandleRealm::current(ctx).target(proto, kind, index)

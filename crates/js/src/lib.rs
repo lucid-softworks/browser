@@ -15469,6 +15469,43 @@ mod tests {
     }
 
     #[test]
+    fn frozen_nodes_keep_lazily_registered_listeners_across_collection() {
+        let mut engine = Engine::new();
+        let ctx = engine.ctx();
+        install_host_state(
+            ctx,
+            HostState::new(Rc::new(RefCell::new(html::parse("<body></body>")))),
+        );
+        install_browser_environment(ctx, "https://example.test/").unwrap();
+        let setup = eval_source(
+            ctx,
+            r#"
+            const nodes = [document.createElement("span"), document.createTextNode("abc")];
+            let calls = 0;
+            for (const node of nodes) {
+                Object.freeze(node);
+                node.addEventListener("probe", () => calls++, {once: true});
+            }
+        "#,
+            "frozen-listeners",
+        );
+        assert_eq!(setup.error, None);
+        ctx.collect_garbage_for_host();
+        let result = eval_source(
+            ctx,
+            r#"
+            for (const node of nodes) {
+                node.dispatchEvent(new Event("probe"));
+                node.dispatchEvent(new Event("probe"));
+            }
+            calls
+        "#,
+            "dispatch-frozen",
+        );
+        assert_eq!(result.value.as_deref(), Some("2"), "{result:?}");
+    }
+
+    #[test]
     fn pending_image_keeps_its_event_target_alive_across_collection() {
         let mut engine = Engine::new();
         let ctx = engine.ctx();

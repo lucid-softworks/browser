@@ -8,6 +8,9 @@ fn illegal(ctx: &mut Ctx) -> Value {
     ctx.make_error("TypeError", "Expected a Node")
 }
 fn check(ctx: &mut Ctx, node: &Value) -> Js<Option<NodeId>> {
+    if let Some(id) = native_node(ctx, node) {
+        return Ok(Some(id));
+    }
     if node.as_obj().is_none() {
         return Err(illegal(ctx));
     }
@@ -171,28 +174,34 @@ fn navigation(ctx: &mut Ctx, proto: &Value, interface: &str) {
         _ => "firstChild lastChild nextSibling previousSibling parentNode parentElement childNodes nextElementSibling previousElementSibling",
     };
     let element = interface == "Element";
+    let realm = HandleRealm::current(ctx);
     for key in names.split_whitespace() {
         let get = ctx.new_native_fn(
             &format!("get {key}"),
             0,
             Rc::new(move |ctx, obj, _| {
-                let id = check(ctx, &obj)?.ok_or_else(|| illegal(ctx))?;
-                let id = if matches!(
-                    key,
-                    "childNodes"
-                        | "firstChild"
-                        | "lastChild"
-                        | "firstElementChild"
-                        | "lastElementChild"
-                        | "childElementCount"
-                ) && matches!(
-                    host_state(ctx).doc.borrow().get(id).data,
-                    NodeData::DocumentFragment
-                ) {
-                    let source = ctx.member_get(&obj, "__templateSource")?;
-                    wrappers::node_id(ctx, &source).unwrap_or(id)
-                } else {
-                    id
+                let id = match realm.index(ctx, &obj, NODE_HANDLE) {
+                    Some(index) => NodeId(index as usize),
+                    None => {
+                        let id = check(ctx, &obj)?.ok_or_else(|| illegal(ctx))?;
+                        if matches!(
+                            key,
+                            "childNodes"
+                                | "firstChild"
+                                | "lastChild"
+                                | "firstElementChild"
+                                | "lastElementChild"
+                                | "childElementCount"
+                        ) && matches!(
+                            host_state(ctx).doc.borrow().get(id).data,
+                            NodeData::DocumentFragment
+                        ) {
+                            let source = ctx.member_get(&obj, "__templateSource")?;
+                            wrappers::node_id(ctx, &source).unwrap_or(id)
+                        } else {
+                            id
+                        }
+                    }
                 };
                 let state = host_state(ctx);
                 let doc = state.doc.borrow();
@@ -249,7 +258,7 @@ fn navigation(ctx: &mut Ctx, proto: &Value, interface: &str) {
                 let Some(target) = target else {
                     return Ok(Null);
                 };
-                wrap(ctx, target)
+                creation::document::wrap_in(ctx, &state, target)
             }),
         );
         ctx.define_accessor_value(proto, key, Some(get), None, true);
