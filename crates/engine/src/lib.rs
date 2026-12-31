@@ -9959,7 +9959,7 @@ mod tests {
         load_images(batch, base, &mut log, &mut images);
         assert_eq!(images.len(), 3, "{log:?}");
         let retained = images.values().find(|i| i.w == 2).unwrap().clone();
-        refresh_images(&updated, base, &mut log, &mut sources, &mut images);
+        refresh_images(&updated, base, &mut log, &mut sources, &mut images, None);
         assert_eq!(images.len(), 2);
         assert!(images
             .values()
@@ -9984,7 +9984,14 @@ mod tests {
         let doc = html::parse(&html);
         let mut sources = ImageSources::new();
         let mut images = PageImages::new();
-        refresh_images(&doc, &base, &mut Vec::new(), &mut sources, &mut images);
+        refresh_images(
+            &doc,
+            &base,
+            &mut Vec::new(),
+            &mut sources,
+            &mut images,
+            None,
+        );
         assert_eq!(images.len(), MAX_IMAGES + 1);
         assert_eq!(images.values().filter(|img| img.w == 7).count(), 1);
         let divider = images.values().find(|img| img.w == 1).unwrap().clone();
@@ -9994,7 +10001,14 @@ mod tests {
             .all(|img| std::sync::Arc::ptr_eq(img, &divider)));
         std::fs::remove_dir_all(dir).unwrap();
         let changed = html::parse(&format!("{html}<img src='divider.png'>"));
-        refresh_images(&changed, &base, &mut Vec::new(), &mut sources, &mut images);
+        refresh_images(
+            &changed,
+            &base,
+            &mut Vec::new(),
+            &mut sources,
+            &mut images,
+            None,
+        );
         assert_eq!(images.len(), MAX_IMAGES + 2);
     }
 

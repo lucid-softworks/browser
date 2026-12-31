@@ -1601,6 +1601,38 @@ mod tests {
     }
 
     #[test]
+    fn flex_row_transfers_final_width_to_positioned_thumbnail_container() {
+        for (width, expected) in [(460., 96.), (300., 90.), (240., 0.)] {
+            let mut doc = dom::Document::new();
+            let row = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                row,
+                "style",
+                &format!("display:flex;align-items:flex-start;width:{width}px"),
+            );
+            let item = doc.append_element(row, "div");
+            set_attr(&mut doc,item,"style","position:relative;width:min(30%,calc((30% - 80px) * 100000));max-width:96px;aspect-ratio:3/2;margin-top:8px");
+            let child = doc.append_element(item, "div");
+            set_attr(
+                &mut doc,
+                child,
+                "style",
+                "position:absolute;width:100%;height:100%",
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            for id in [item, child] {
+                let r = rect_of(&tree, id);
+                assert!(
+                    (r.width - expected).abs() < 0.01 && (r.height - expected / 1.5).abs() < 0.01,
+                    "{width} {r:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn flex_cards_resolve_rounded_width_and_transfer_media_ratio() {
         let mut doc = dom::Document::new();
         let row = doc.append_element(doc.root(), "div");

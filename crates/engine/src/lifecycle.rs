@@ -1150,7 +1150,14 @@ impl Engine {
                 // Reconcile removals, changed candidates and script-created images
                 // without fetching unchanged sources a second time.
                 if let Some(d) = &doc {
-                    refresh_images(d, &base, &mut console, &mut sources, &mut images);
+                    refresh_images(
+                        d,
+                        &base,
+                        &mut console,
+                        &mut sources,
+                        &mut images,
+                        Some(&self.raster_cache),
+                    );
                     sources.sprites.refresh(d, &base, &meta.final_url);
                 }
 
@@ -1620,7 +1627,14 @@ impl Engine {
                     }
                 }
             }
-            refresh_images(doc, &base, console, sources, images);
+            refresh_images(
+                doc,
+                &base,
+                console,
+                sources,
+                images,
+                Some(&self.raster_cache),
+            );
             sources.sprites.refresh(doc, &base, url);
             self.videos
                 .sync(doc, &base, self.open_audio, self.background_media);
