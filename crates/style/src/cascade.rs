@@ -1697,6 +1697,7 @@ pub(crate) fn compute_element_style<'a>(
         !matches!(
             name.as_str(),
             "filter"
+                | "grid-template-columns"
                 | "backdrop-filter"
                 | "background-clip"
                 | "background-image"

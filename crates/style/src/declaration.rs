@@ -992,7 +992,8 @@ pub(crate) fn parse_track_size(tok: &str) -> Option<TrackSize> {
 fn parse_track_size_fs(tok: &str, font_size: f32) -> Option<TrackSize> {
     let t = tok.trim();
     if let Some(inner) = t.strip_prefix("minmax(").and_then(|v| v.strip_suffix(')')) {
-        let (min, max) = inner.split_once(',')?;
+        let (min, max) = split_first_comma(inner);
+        let max = max?;
         if matches!(min.trim(), "auto" | "min-content" | "max-content") {
             if let ("max-content", Some(factor)) = (min.trim(), max.trim().strip_suffix("fr")) {
                 let factor = factor.parse::<f32>().ok()?;
@@ -3262,6 +3263,7 @@ pub(crate) fn apply_declaration(
                     style.grid_template_rows = r;
                 }
                 if !c.is_empty() {
+                    style.extra_properties.remove("grid-template-columns");
                     style.grid_template_columns = c;
                 }
             }
@@ -3275,9 +3277,15 @@ pub(crate) fn apply_declaration(
         }
         "grid-template-columns" | "grid-template-rows" => {
             let value = math::Metrics::current(style.font_size).dimension(prop, val, parent.width);
+            if prop == "grid-template-columns" && val.trim().eq_ignore_ascii_case("subgrid") {
+                style.extra_properties.insert(prop.into(), "subgrid".into());
+                style.grid_template_columns.clear();
+                return;
+            }
             let tracks = parse_track_list_fs(value.as_deref().unwrap_or(val), style.font_size);
             if !tracks.is_empty() {
                 if prop == "grid-template-columns" {
+                    style.extra_properties.remove(prop);
                     style.grid_template_columns = tracks;
                 } else {
                     style.grid_template_rows = tracks;

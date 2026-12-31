@@ -184,30 +184,38 @@ fn fill_sampled(
     }
     // Only visit edges that straddle this pixel centre. Interpolate from the
     // original endpoints so tall edges accumulate no rounding drift.
+    // Bucket by the first covered pixel centre. Detailed curves often
+    // contain thousands of segments shorter than a pixel. Skip those
+    // between samples instead of sorting all of their endpoints.
+    let mut starts = vec![usize::MAX; (y1 - y0) as usize];
     let mut edges = Vec::new();
     for poly in subpaths {
         let Some(&last) = poly.last() else { continue };
         let mut a = last;
         for &b in poly {
             if a.1 != b.1 && a.1.is_finite() && b.1.is_finite() {
-                edges.push((a.1.min(b.1), a.1.max(b.1), a, b));
+                let low = a.1.min(b.1);
+                let high = a.1.max(b.1);
+                let first = ((low - 0.5).ceil() as i32).max(y0);
+                if first < y1 && first as f32 + 0.5 < high {
+                    let head = &mut starts[(first - y0) as usize];
+                    edges.push((*head, (high, a, b)));
+                    *head = edges.len() - 1;
+                }
             }
             a = b;
         }
     }
-    edges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-    let mut pending = edges.as_slice();
     let mut active = Vec::new();
     let mut xs: Vec<(f32, i32)> = Vec::new();
-    for y in y0..y1 {
+    for (offset, mut edge) in starts.into_iter().enumerate() {
+        let y = y0 + offset as i32;
         let py = y as f32 + 0.5;
         xs.clear();
-        while let Some(&(start, end, a, b)) = pending.first() {
-            if start > py {
-                break;
-            }
-            active.push((end, a, b));
-            pending = &pending[1..];
+        while edge != usize::MAX {
+            let (next, segment) = edges[edge];
+            active.push(segment);
+            edge = next;
         }
         active.retain(|&(end, (ax, ay), (bx, by))| {
             if end <= py {
@@ -2225,6 +2233,31 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn narrow_edges_crossing_a_sample_row_survive_bucketing() {
+        let mut surf = Surface::new(5, 4);
+        let rect = |y, end| vec![(1., y), (4., y), (4., end), (1., end)];
+        fill_subpaths(
+            &mut surf,
+            &[
+                rect(-5., 0.51),
+                rect(1.01, 1.49),
+                rect(2.49, 2.51),
+                rect(3.51, 5.),
+            ],
+            Color {
+                r: 1,
+                g: 2,
+                b: 3,
+                a: 255,
+            },
+            false,
+        );
+        for y in 0..4 {
+            assert_eq!(surf.px[(y * 5 + 2) * 4 + 3] != 0, y == 0 || y == 2);
         }
     }
 
