@@ -525,6 +525,34 @@ pub(super) fn wrap(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Val
 }
 
 /// The caller allocated the node or established a cache miss.
+// The realm roots keep these objects traced. Borrow their weak handles together
+// so creating a wrapper needs only one realm resource lookup.
+struct WrapperBindings {
+    realm: HandleRealm,
+    prototypes: lumen::embed::WeakObject,
+    anchors: lumen::embed::WeakObject,
+    add: lumen::embed::WeakObject,
+    node: lumen::embed::WeakObject,
+    token: lumen::embed::WeakObject,
+}
+
+impl WrapperBindings {
+    fn current(ctx: &Ctx) -> Rc<Self> {
+        ctx.realm_resource_for_host(&ctx.global_this())
+            .expect("wrapper bindings")
+    }
+
+    // Lumen retains WeakSet entries until it traces the DOM groups and sweeps
+    // unreachable keys. This keeps an otherwise unreferenced sibling's expandos
+    // alive until the tree is traced without defining a self-reference on every
+    // wrapper. Neither the set nor its captured intrinsic is exposed to script.
+    fn anchor(&self, ctx: &mut Ctx, obj: &Value) -> Result<(), Value> {
+        let set = self.anchors.upgrade().expect("rooted wrapper set");
+        let add = self.add.upgrade().expect("rooted WeakSet.add");
+        ctx.invoke(add, set, std::slice::from_ref(obj)).map(|_| ())
+    }
+}
+
 pub(super) fn wrap_new(
     ctx: &mut Ctx,
     state: &HostState,
@@ -544,11 +572,14 @@ pub(super) fn wrap_new(
         dom::NodeData::Comment(_) => Some(("Comment", None)),
         _ => None,
     };
+    let bindings = WrapperBindings::current(ctx);
     let (obj, element) = if let Some((class, _)) = &simple {
-        let proto = ctx.member_get(&collections::root(ctx, "browser.prototypes"), class)?;
+        let proto = ctx.member_get(
+            &bindings.prototypes.upgrade().expect("rooted prototypes"),
+            class,
+        )?;
         (
-            native_target(
-                ctx,
+            bindings.realm.target(
                 &proto,
                 NODE_HANDLE,
                 u32::try_from(id.0).expect("node index"),
@@ -560,16 +591,16 @@ pub(super) fn wrap_new(
         let element = node_fields(ctx, &obj, id, meta)?;
         (obj, element)
     };
-    anchor(ctx, &obj)?;
+    bindings.anchor(ctx, &obj)?;
     if simple.is_some() {
         // Keep compatibility with bindings that still consume numeric IDs.
         // Native methods can read the branded handle without invoking script.
-        let getter = collections::root(ctx, "browser.nodeIdGetter");
+        let getter = bindings.node.upgrade().expect("rooted node getter");
         ctx.define_accessor_value(&obj, "__node", Some(getter), None, false);
     } else {
         hidden(ctx, &obj, "__node", Value::Num(id.0 as f64))?;
     }
-    let token = collections::root(ctx, "browser.nodeTokenGetter");
+    let token = bindings.token.upgrade().expect("rooted token getter");
     ctx.define_accessor_value(&obj, "__nodeRealmToken", Some(token), None, false);
     // Publish before enrichment, which can re-enter the DOM for this node.
     if let Some(weak) = lumen::embed::WeakObject::new(&obj) {
@@ -599,7 +630,7 @@ pub(super) fn initialize_deferred(
 ) -> Result<(), Value> {
     let element = node_fields(ctx, target, id, &Value::Undefined)?;
 
-    anchor(ctx, &proxy)?;
+    WrapperBindings::current(ctx).anchor(ctx, &proxy)?;
     initialize(ctx, id, target.clone(), element)?;
     let owner = ctx.member_get(target, "__listeners")?;
     events::handlers::register_target(ctx, &proxy, owner)?;
@@ -678,6 +709,18 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
         &[getter.clone(), anchor, desc],
     )?;
     ctx.set_realm_value_for_host(global, "browser.nodeTokenGetter", getter);
+    let binding = |key| {
+        lumen::embed::WeakObject::new(&collections::root(ctx, key)).expect("wrapper intrinsic")
+    };
+    let bindings = WrapperBindings {
+        realm: HandleRealm::current(ctx),
+        prototypes: binding("browser.prototypes"),
+        anchors: binding("browser.wrapperSet"),
+        add: binding("browser.wrapperAdd"),
+        node: binding("browser.nodeIdGetter"),
+        token: binding("browser.nodeTokenGetter"),
+    };
+    ctx.set_realm_resource_for_host(global, Rc::new(bindings));
     let lookup = ctx.new_native_fn(
         "__nodeFor",
         1,
@@ -887,16 +930,6 @@ pub(super) fn hidden(ctx: &mut Ctx, obj: &Value, key: &str, value: Value) -> Res
     // Never keep the last wrapper or callback alive through the realm.
     ctx.member_set(&desc, "value", Value::Undefined)?;
     result.map(|_| ())
-}
-
-// Lumen retains WeakSet entries until it traces the DOM groups and sweeps
-// unreachable keys. This keeps an otherwise unreferenced sibling's expandos
-// alive until the tree is traced without defining a self-reference on every
-// wrapper. Neither the set nor its captured intrinsic is exposed to script.
-fn anchor(ctx: &mut Ctx, obj: &Value) -> Result<(), Value> {
-    let set = collections::root(ctx, "browser.wrapperSet");
-    let add = collections::root(ctx, "browser.wrapperAdd");
-    ctx.invoke(add, set, std::slice::from_ref(obj)).map(|_| ())
 }
 
 /// DOMString reflection for the common HTML container interfaces. Legacy

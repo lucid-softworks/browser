@@ -93,11 +93,11 @@ pub(crate) fn cascade_document(
         set_color_scheme_dark(dark);
     }
     let index = prepare_document(doc, sheets);
-    // Each map entry holds a full computed style. On large documents avoid
-    // repeatedly moving hundreds of MiB as the table grows. Count only the
+    // Each map entry holds a full computed style. Avoid moving these large
+    // values during table growth even in small frames. Count only the
     // reachable elements that cascade_node visits, excluding detached trees.
     let mut out = HashMap::new();
-    if doc.len() >= 4096 {
+    if doc.len() > 7 {
         let mut pending = vec![doc.root()];
         let mut elements = 0;
         while let Some(id) = pending.pop() {
@@ -457,6 +457,7 @@ fn cascade_path(
     }
     let mut out = HashMap::with_capacity(path.len());
     let mut parent = ComputedStyle::default();
+    let mut parent_id = None;
     let mut vars = Arc::new(HashMap::new());
     let mut hidden = false;
     let mut ancestors = PathFilter::default();
@@ -468,7 +469,7 @@ fn cascade_path(
             break;
         }
         if let dom::NodeData::Element(el) = &doc.get(node).data {
-            (parent, vars) = compute_element_style(
+            let (computed, inherited) = compute_element_style(
                 doc,
                 node,
                 el,
@@ -478,9 +479,18 @@ fn cascade_path(
                 &index,
                 &mut ancestors,
             );
-            hidden |= parent.display_none;
-            out.insert(node, parent.clone());
+            hidden |= computed.display_none;
+            vars = inherited;
+            // Once the child inherits from its parent, move that parent
+            // into the cache without cloning its owned style data.
+            if let Some(previous) = parent_id.replace(node) {
+                out.insert(previous, parent);
+            }
+            parent = computed;
         }
+    }
+    if let Some(previous) = parent_id {
+        out.insert(previous, parent);
     }
     Some(out)
 }
@@ -986,6 +996,30 @@ thread_local! {
 #[cfg(test)]
 mod selector_cache_tests {
     use super::*;
+
+    #[test]
+    fn partial_cascades_retain_ancestors_and_inherited_variables() {
+        let doc =
+            html::parse("<main><section><p><span>text</span></p></section><aside></aside></main>");
+        let sheets = [css::parse(
+            "main { --size: 12px } section { --size: 23px } * { font-size: var(--size) }",
+        )];
+        let main = find_element(&doc, "main").unwrap();
+        let section = find_element(&doc, "section").unwrap();
+        let p = find_element(&doc, "p").unwrap();
+        let span = find_element(&doc, "span").unwrap();
+        let aside = find_element(&doc, "aside").unwrap();
+        for styles in [
+            cascade_ancestors(&doc, &sheets, span).unwrap(),
+            cascade_branch(&doc, &sheets, p).unwrap(),
+        ] {
+            assert_eq!(styles[&main].font_size, 12.);
+            for id in [section, p, span] {
+                assert_eq!(styles[&id].font_size, 23.);
+            }
+            assert!(!styles.contains_key(&aside));
+        }
+    }
 
     #[test]
     fn attribute_buckets_skip_unrelated_rules_and_fold_names_once() {
