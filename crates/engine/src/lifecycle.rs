@@ -4041,3 +4041,97 @@ fn desktop_page_paint_matches_headless_across_repaints() {
     engine.set_gpu_paint(false);
     assert_eq!(engine.render_reusing(gpu.pixels).pixels, reference.pixels);
 }
+
+#[cfg(test)]
+#[test]
+fn attachment_download_preserves_active_document_and_js_session() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    struct CaptureSink {
+        buf: Arc<Mutex<Vec<u8>>>,
+        done: Arc<Mutex<Option<Result<(), String>>>>,
+    }
+    impl net::DownloadSink for CaptureSink {
+        fn write(&mut self, chunk: &[u8]) -> bool {
+            self.buf.lock().unwrap().extend_from_slice(chunk);
+            true
+        }
+        fn finish(self: Box<Self>, result: Result<(), String>) {
+            *self.done.lock().unwrap() = Some(result);
+        }
+    }
+    struct CaptureHandler {
+        buf: Arc<Mutex<Vec<u8>>>,
+        done: Arc<Mutex<Option<Result<(), String>>>>,
+    }
+    impl net::DownloadHandler for CaptureHandler {
+        fn start(&self, _info: net::DownloadInfo) -> Option<Box<dyn net::DownloadSink>> {
+            Some(Box::new(CaptureSink {
+                buf: Arc::clone(&self.buf),
+                done: Arc::clone(&self.done),
+            }))
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 2048];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            if req.starts_with("GET /file ") {
+                let payload = b"attachment-payload";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"doc.bin\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(payload);
+            } else {
+                let body = b"<!doctype html><html><body><p id=\"status\">init</p><script>window.__alive = 41; document.getElementById('status').textContent = 'ready';</script></body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        }
+    });
+
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let done = Arc::new(Mutex::new(None));
+    let _dl_guard = net::with_thread_download_handler(Some(Arc::new(CaptureHandler {
+        buf: Arc::clone(&buf),
+        done: Arc::clone(&done),
+    })));
+
+    let mut engine = Engine::new();
+    engine.set_viewport(320, 240, 1.0);
+    let page_url = format!("http://{addr}/page");
+    let file_url = format!("http://{addr}/file");
+
+    assert_eq!(engine.load_page(&page_url, |_| {}), 0);
+    assert!(!engine.last_navigation_was_download());
+    assert_eq!(engine.current_url(), Some(page_url.as_str()));
+    assert_eq!(
+        engine.console_eval("window.__alive += 1; window.__alive + ':' + document.getElementById('status').textContent"),
+        "42:ready"
+    );
+
+    assert_eq!(engine.load_page(&file_url, |_| {}), 0);
+    assert!(engine.last_navigation_was_download());
+    assert_eq!(buf.lock().unwrap().as_slice(), b"attachment-payload");
+    assert_eq!(done.lock().unwrap().as_ref(), Some(&Ok(())));
+    assert_eq!(engine.current_url(), Some(page_url.as_str()));
+    assert_eq!(
+        engine.console_eval("window.__alive += 1; window.__alive + ':' + document.getElementById('status').textContent"),
+        "43:ready"
+    );
+
+    server.join().unwrap();
+}
