@@ -899,6 +899,40 @@ mod tests {
     }
 
     #[test]
+    fn text_wrap_controls_inherited_layout_and_preserves_collapse() {
+        for (decl, layout, wrap, whitespace) in [
+            ("text-wrap:nowrap", WhiteSpace::Nowrap, "nowrap", "nowrap"),
+            (
+                "white-space:pre;text-wrap:pretty",
+                WhiteSpace::PreWrap,
+                "pretty",
+                "pre-wrap",
+            ),
+            (
+                "text-wrap:nowrap balance;white-space:normal",
+                WhiteSpace::Normal,
+                "balance",
+                "normal",
+            ),
+            (
+                "text-wrap:pretty;text-wrap:nowrap",
+                WhiteSpace::Nowrap,
+                "nowrap",
+                "nowrap",
+            ),
+        ] {
+            let cs = cs_of(
+                "<div><span>Install RubyGems</span></div>",
+                &format!("div {{ {decl} }}"),
+                |e| e.tag == "span",
+            );
+            assert_eq!(cs.white_space, layout, "{decl}");
+            assert_eq!(cs.get_property("text-wrap"), wrap, "{decl}");
+            assert_eq!(cs.get_property("white-space"), whitespace, "{decl}");
+        }
+    }
+
+    #[test]
     fn white_space_pre_parses() {
         let doc =
             html::parse(r#"<html><body><span style="white-space: pre">x</span></body></html>"#);

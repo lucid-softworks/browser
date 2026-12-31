@@ -1067,7 +1067,7 @@ impl Engine {
                                     || el.attrs.keys().any(|name| name.starts_with("on")))
                         });
                         let pending_scripts = if previewed && !static_page {
-                            start_classic_downloads(scope, &final_doc, &base)
+                            start_script_downloads(scope, &final_doc, &base)
                         } else {
                             None
                         };
