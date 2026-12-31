@@ -113,11 +113,19 @@ fn fetch_independent_fonts(
 // A font-face declaration alone does not request a font. Recheck after
 // scripts run. Keep unknown selectors and canvas font selection eager.
 fn unused_web_font(styles: &[css::Stylesheet], doc: &dom::Document, family: &str) -> bool {
+    // Descriptors have decoded family names, but the declaration text
+    // still contains CSS escapes. Check both before skipping a download.
+    let mentions = |value: &str| {
+        value.to_ascii_lowercase().contains(family)
+            || (value.contains('\\')
+                && css::decode_family_string(&value.chars().collect::<Vec<_>>())
+                    .is_none_or(|name| name.to_ascii_lowercase().contains(family)))
+    };
     let mut classes = Vec::new();
     for rule in styles.iter().flat_map(|sheet| &sheet.rules) {
         if !rule.declarations.iter().any(|(name, value)| {
             (matches!(name.as_str(), "font" | "font-family") || name.starts_with("--"))
-                && value.to_ascii_lowercase().contains(family)
+                && mentions(value)
         }) {
             continue;
         }
@@ -144,12 +152,26 @@ fn unused_web_font(styles: &[css::Stylesheet], doc: &dom::Document, family: &str
             || el
                 .classes()
                 .any(|name| classes.iter().any(|class| class.eq_ignore_ascii_case(name)))
-            || ["style", "face", "font-family"].iter().any(|attr| {
-                el.attrs
-                    .get(*attr)
-                    .is_some_and(|v| v.to_ascii_lowercase().contains(family))
-            })
+            || ["style", "face", "font-family"]
+                .iter()
+                .any(|attr| el.attrs.get(*attr).is_some_and(|v| mentions(v)))
     })
+}
+
+#[test]
+fn escaped_font_references_match_decoded_face_names() {
+    let doc = html::parse("<p>Text");
+    for rule in [
+        r"body{font-family:Demo Sans\ 3, sans-serif}",
+        r"p{font:12px Demo Sans\20 3}",
+        r":root{--face:Demo Sans\ 3}",
+    ] {
+        let sheets = [css::parse(rule)];
+        assert!(!unused_web_font(&sheets, &doc, "demo sans 3"));
+        assert!(unused_web_font(&sheets, &doc, "other face"));
+    }
+    let inline = html::parse(r#"<p style="font-family:Demo Sans\ 3">Text"#);
+    assert!(!unused_web_font(&[], &inline, "demo sans 3"));
 }
 
 #[test]

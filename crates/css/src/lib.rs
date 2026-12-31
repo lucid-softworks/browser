@@ -939,19 +939,19 @@ fn parse_rule_body(
         pos = scan_to_decl_or_block(bytes, pos, end);
         if pos >= end {
             // Trailing declaration text with no terminator.
-            decl_buf.push_str(&bytes[seg_start..end].iter().collect::<String>());
+            decl_buf.extend(&bytes[seg_start..end]);
             break;
         }
         match bytes[pos] {
             ';' => {
                 // A declaration (or empty). Accumulate including the `;` for parse_declarations.
-                decl_buf.push_str(&bytes[seg_start..pos].iter().collect::<String>());
+                decl_buf.extend(&bytes[seg_start..pos]);
                 decl_buf.push(';');
                 pos += 1;
             }
             '}' => {
                 // Stray close inside the body; treat preceding text as a final declaration.
-                decl_buf.push_str(&bytes[seg_start..pos].iter().collect::<String>());
+                decl_buf.extend(&bytes[seg_start..pos]);
                 pos += 1;
             }
             '{' => {
@@ -1591,7 +1591,7 @@ fn skip_string(bytes: &[char], pos: usize, end: usize, quote: char) -> usize {
 /// and kept as-is.
 pub fn parse_declarations(s: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for chunk in split_top_level(s, ';') {
+    for chunk in top_level_parts(s, ';') {
         let chunk = chunk.trim();
         if chunk.is_empty() {
             continue;
@@ -1617,43 +1617,45 @@ pub fn parse_declarations(s: &str) -> Vec<(String, String)> {
 
 /// Split `s` on top-level occurrences of `sep` (not inside `(…)`, `[…]`, or string literals).
 pub fn split_top_level(s: &str, sep: char) -> Vec<String> {
-    let chars: Vec<char> = s.chars().collect();
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut depth = 0i32;
-    let mut quote: Option<char> = None;
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if let Some(q) = quote {
-            if c == '\\' {
-                i += 2;
-                continue;
-            }
+    top_level_parts(s, sep).map(str::to_owned).collect()
+}
+
+// Visit borrowed slices so parsing a declaration or selector list only
+// allocates for the names and values retained by the stylesheet.
+fn top_level_parts(s: &str, sep: char) -> impl Iterator<Item = &str> {
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    s.split(move |c| {
+        if std::mem::take(&mut escaped) {
+            return false;
+        }
+        if c == '\\' {
+            escaped = true;
+        } else if let Some(q) = quote {
             if c == q {
                 quote = None;
             }
-            i += 1;
-            continue;
-        }
-        if c == '\\' {
-            i += 2;
-            continue;
-        }
-        match c {
-            '"' | '\'' => quote = Some(c),
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth = (depth - 1).max(0),
-            _ if c == sep && depth == 0 => {
-                parts.push(chars[start..i].iter().collect());
-                start = i + 1;
+        } else {
+            match c {
+                '"' | '\'' => quote = Some(c),
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth = depth.saturating_sub(1),
+                _ => return depth == 0 && c == sep,
             }
-            _ => {}
         }
-        i += 1;
-    }
-    parts.push(chars[start..].iter().collect());
-    parts
+        false
+    })
+}
+
+#[test]
+fn borrowed_parts_keep_escaped_and_nested_separators() {
+    let s = r#"α\,β,:is(.a,.b),[x="a\",b"],,終,"#;
+    assert_eq!(
+        top_level_parts(s, ',').collect::<Vec<_>>(),
+        [r"α\,β", ":is(.a,.b)", r#"[x="a\",b"]"#, "", "終", ""]
+    );
+    assert_eq!(split_top_level("a•b•", '•'), ["a", "b", ""]);
 }
 
 /// Find the index (in chars-as-bytes terms via char_indices) of the first top-level `sep`.
@@ -1689,8 +1691,7 @@ pub fn find_top_level(s: &str, sep: char) -> Option<usize> {
 /// pseudo-classes with comma-separated arguments — `:is(.a, .b)`, `:not(h1, h2)`,
 /// `:nth-child(2n, …)` — and attribute values containing commas survive intact.
 fn parse_selector_list(s: &str) -> Vec<String> {
-    split_top_level(s, ',')
-        .into_iter()
+    top_level_parts(s, ',')
         .map(|sel| sel.trim().to_string())
         .filter(|sel| !sel.is_empty())
         .collect()
