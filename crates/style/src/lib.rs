@@ -3382,6 +3382,33 @@ mod tests {
     }
 
     #[test]
+    fn embedded_link_color_is_paint_only() {
+        let mut doc = html::parse("<iframe src='next'></iframe><a href='next'>link</a>");
+        let link = elem(&doc, |e| e.tag == "a");
+        let frame = elem(&doc, |e| e.tag == "iframe");
+        std::sync::Arc::make_mut(&mut doc.embedded_documents).insert(frame, "next".into());
+        let sheets = [css::parse(
+            "a:link {color:red} a:visited {color:lime; display:none}",
+        )];
+        let mut styles = cascade(&doc, &sheets);
+        assert_eq!(styles[&link].color, (255, 0, 0));
+        apply_embedded_link_colors(&doc, &sheets, &mut styles);
+        assert_eq!(styles[&link].color, (0, 255, 0));
+        assert_ne!(styles[&link].display, Display::None);
+        assert_eq!(cascade(&doc, &sheets)[&link].color, (255, 0, 0));
+    }
+
+    #[test]
+    fn escaped_final_space_is_part_of_the_id() {
+        let sheet = css::parse(r"#\  { position:fixed; color:transparent; color:hsla(0,0,0,1) }");
+        let doc = html::parse("<div id=' '></div>");
+        let styles = cascade(&doc, &[sheet]);
+        let div = &styles[&elem(&doc, |e| e.tag == "div")];
+        assert_eq!(div.position, Position::Fixed);
+        assert_eq!(div.color_alpha, 0);
+    }
+
+    #[test]
     fn escaped_identifiers_in_author_rules() {
         let sheet = css::parse(
             r".row:not(#\#):not(#\#) { display: flex }
@@ -4128,6 +4155,43 @@ mod tests {
         assert_eq!(map[&child].get_property("align-content"), "last baseline");
         assert_eq!(map[&child].get_property("justify-content"), "safe left");
         assert_eq!(map[&b].get_property("align-content"), "baseline");
+    }
+
+    #[test]
+    fn invalid_text_and_size_values_preserve_prior_declarations() {
+        let cs = cs_of("<!doctype html><p>test</p>","p {white-space:pre-wrap; white-space:bogus; width:20px; width:30; vertical-align:2em; font-size:12px}", |e|e.tag=="p");
+        assert_eq!(cs.get_property("white-space"), "pre-wrap");
+        assert_eq!(cs.width, Some(20.));
+        assert_eq!(cs.get_property("vertical-align"), "24px");
+        assert!(!media_applies(Some("(unknown)")));
+        assert!(media_applies(Some("(unknown), (min-color: 1)")));
+        assert!(!media_applies(Some(
+            "(max-color: 0) and (max-monochrome: 0)"
+        )));
+    }
+
+    #[test]
+    fn border_style_restores_the_specified_widths() {
+        let cs = cs_of(
+            "<p>test</p>",
+            "p {border: 5px black; border-style:none solid}",
+            |e| e.tag == "p",
+        );
+        assert_eq!(
+            (
+                cs.border.top,
+                cs.border.right,
+                cs.border.bottom,
+                cs.border.left
+            ),
+            (0., 5., 0., 5.)
+        );
+        let cs = cs_of(
+            "<p>test</p>",
+            "p {border-style:solid solid none; border-width: 4px}",
+            |e| e.tag == "p",
+        );
+        assert_eq!((cs.border.top, cs.border.bottom), (4., 0.));
     }
 
     #[test]

@@ -805,9 +805,8 @@ fn layout_block_children_with_floats(
             continue;
         }
 
-        let collapsible = matches!(child.content, BoxContent::Block)
-            && !child_is_inline_level(child, styles)
-            && clear == style::Clear::None;
+        let mut collapsible =
+            matches!(child.content, BoxContent::Block) && !child_is_inline_level(child, styles);
         let child_top_margin = child.dimensions.margin.top;
         if collapsible {
             // The child still applies its own margin during positioning. Omit
@@ -819,8 +818,15 @@ fn layout_block_children_with_floats(
         } else {
             cursor_y = collapse_anchor + pending_margin.value();
         }
-        if !floats.is_empty() {
-            cursor_y = floats.clear_to(clear, cursor_y);
+        if !floats.is_empty() && clear != style::Clear::None {
+            // Clearance positions the border edge, after adjoining margins
+            // have determined its hypothetical position.
+            let border_y = cursor_y + child_top_margin;
+            let cleared = floats.clear_to(clear, border_y);
+            if cleared > border_y {
+                collapsible = false;
+                cursor_y = cleared - child_top_margin;
+            }
         }
 
         // In-flow content stacks below previous siblings. A block-level box keeps the container's
@@ -925,6 +931,19 @@ fn layout_block_children_with_floats(
         }
         if collapsible && margin_collapses_through(child) {
             pending_margin.add(child.dimensions.margin.bottom);
+            // A negative margin inside a collapsing empty chain adjoins
+            // both outer margins. Combine it once with the largest positive.
+            if child.children_collapse_through {
+                for inner in &child.children {
+                    if margin_collapses_through(inner)
+                        && !is_out_of_flow(inner, styles)
+                        && float_of(inner, styles) == style::Float::None
+                    {
+                        pending_margin.add(inner.dimensions.margin.top);
+                        pending_margin.add(inner.dimensions.margin.bottom);
+                    }
+                }
+            }
             cursor_y = collapse_anchor + pending_margin.value();
         } else if collapsible {
             leading = false;

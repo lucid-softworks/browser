@@ -553,7 +553,7 @@ pub(crate) fn compile_selector(sel: &str) -> Option<Compiled> {
 /// Parse a complex selector into rightmost-first `(Combinator, Compound)` parts, computing its
 /// specificity. Returns `None` if any compound fails to parse (e.g. a pseudo-element).
 pub(crate) fn parse_complex(sel: &str) -> Option<ComplexSelector> {
-    let chars: Vec<char> = sel.trim().chars().collect();
+    let chars: Vec<char> = css::trim_selector(sel).chars().collect();
     if chars.is_empty() {
         return None;
     }
@@ -2489,7 +2489,11 @@ fn pseudo_matches(
             .unwrap_or(false),
         Pseudo::Empty => is_empty_element(doc, id),
         Pseudo::Checked => {
-            (el.tag.eq_ignore_ascii_case("input") && doc.input_checked(id))
+            (el.tag.eq_ignore_ascii_case("input")
+                && el.attrs.get("type").is_some_and(|ty| {
+                    ty.eq_ignore_ascii_case("checkbox") || ty.eq_ignore_ascii_case("radio")
+                })
+                && doc.input_checked(id))
                 || (el.tag.eq_ignore_ascii_case("option") && doc.option_selected(id))
         }
         Pseudo::Disabled => is_form_control(&el.tag) && doc.control_disabled(id),
@@ -2499,6 +2503,9 @@ fn pseudo_matches(
         Pseudo::Link => el.tag.eq_ignore_ascii_case("a") && has_attr(el, "href"),
         // A link to the current page (empty / pure-fragment href) is in history → visited.
         Pseudo::Visited => {
+            if crate::cascade::PAINT_VISITED.get() == Some(id) {
+                return true;
+            }
             el.tag.eq_ignore_ascii_case("a")
                 && el.attrs.get("href").is_some_and(|h| {
                     let h = h.trim();
@@ -2669,7 +2676,7 @@ pub(crate) fn type_index(
     Some((pos, same.len()))
 }
 
-/// `:empty` — no element children and no non-whitespace text.
+/// `:empty` — no element children and no nonempty text.
 pub(crate) fn is_empty_element(doc: &dom::Document, id: dom::NodeId) -> bool {
     for &c in &doc.get(id).children {
         if c.0 >= doc.len() {
@@ -2677,7 +2684,7 @@ pub(crate) fn is_empty_element(doc: &dom::Document, id: dom::NodeId) -> bool {
         }
         match &doc.get(c).data {
             dom::NodeData::Element(_) => return false,
-            dom::NodeData::Text(t) if !t.trim().is_empty() => return false,
+            dom::NodeData::Text(t) | dom::NodeData::Cdata(t) if !t.is_empty() => return false,
             _ => {}
         }
     }

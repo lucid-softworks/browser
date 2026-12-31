@@ -212,6 +212,9 @@ pub struct Document {
     /// Image constructor nodes can request a resource before insertion. The
     /// revision distinguishes consecutive assignments, even to the same URL.
     pub constructed_images: Arc<IndexMap<NodeId, u64>>,
+    /// Embedding elements with a live document, keyed by the declared
+    /// source. Failed objects and raster images use normal fallback/image layout.
+    pub embedded_documents: Arc<IndexMap<NodeId, String>>,
     /// Element designated by the most recent fragment navigation.
     fragment_target: Option<std::num::NonZeroU32>,
     /// Elements currently in the popover showing state.
@@ -326,6 +329,7 @@ impl Document {
             && self.picture_in_picture == other.picture_in_picture
             && self.picture_in_picture_enabled == other.picture_in_picture_enabled
             && Arc::ptr_eq(&self.constructed_images, &other.constructed_images)
+            && Arc::ptr_eq(&self.embedded_documents, &other.embedded_documents)
             && Arc::ptr_eq(&self.media_playing, &other.media_playing)
             && Arc::ptr_eq(&self.media_streams, &other.media_streams)
     }

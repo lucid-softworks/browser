@@ -718,10 +718,16 @@ fn fetch_link_response(
     if let Some(rest) = href.strip_prefix("data:") {
         let comma = rest.find(',')?;
         let (meta, data) = (&rest[..comma], &rest[comma + 1..]);
-        if meta.trim_end().ends_with(";base64") {
-            return None; // base64 data: stylesheets are rare; not decoded here
+        if !css_mime(meta) {
+            return Some(None);
         }
-        return Some(Some(percent_decode_str(data)));
+        let data = percent_decode_str(data);
+        if meta.trim_end().to_ascii_lowercase().ends_with(";base64") {
+            return Some(
+                base64_decode(&data).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+            );
+        }
+        return Some(Some(data));
     }
     let (body, ctype) = fetcher(href)?;
     // A linked stylesheet whose response declares a non-`text/css` type isn't a CSS resource and

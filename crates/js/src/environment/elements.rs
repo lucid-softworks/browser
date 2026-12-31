@@ -387,6 +387,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         }
     }
     tables::install(ctx)?;
+    activation::forms::install_collection(ctx)?;
     let ctor = ctx.new_native_fn("Option", 0, Rc::new(controls::option));
     let proto = prototype(ctx, "HTMLOptionElement")?;
     ctx.set_constructor_prototype(&ctor, &proto);

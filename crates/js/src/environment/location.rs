@@ -331,9 +331,6 @@ impl Location {
     }
 }
 fn open(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
-    if op == "document" && args.is_empty() {
-        return global(ctx, "document");
-    }
     let a = arg(args, 0);
     let s = if matches!(a, Null | Undefined) {
         Rc::from("about:blank")
@@ -491,10 +488,21 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     ctx.define_accessor_value(g, "origin", Some(get), None, true);
     let get = ctx.new_native_fn("get baseURI", 0, Rc::new(base_uri));
     ctx.define_accessor_value(&doc, "baseURI", Some(get), None, true);
+    let stream_open = ctx.member_get(&doc, "open")?;
+    ctx.set_realm_value_for_host(g, "document.streamOpen", stream_open);
     let f = ctx.new_native_fn(
         "open",
         1,
-        Rc::new(|ctx, doc, args| open(ctx, doc, "document", args)),
+        Rc::new(move |ctx, doc, args| {
+            if args.is_empty() {
+                let stream_open = ctx
+                    .realm_value_for_host(&ctx.global_this(), "document.streamOpen")
+                    .unwrap_or(Undefined);
+                ctx.invoke(stream_open, doc, args)
+            } else {
+                open(ctx, doc, "document", args)
+            }
+        }),
     );
     ctx.member_set(&doc, "open", f)?;
     methods(ctx, g, &[("open", 1)], open)?;

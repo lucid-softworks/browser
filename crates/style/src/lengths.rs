@@ -810,6 +810,26 @@ pub(crate) fn apply_border_shorthand(
     }
     // Omitted style resets to none, even over an existing UA border. A visible
     // style without an explicit width gets the initial width (medium).
+    let mask = match side {
+        EdgeSide::All => 15,
+        EdgeSide::Top => 1,
+        EdgeSide::Right => 2,
+        EdgeSide::Bottom => 4,
+        EdgeSide::Left => 8,
+    };
+    if visible == Some(true) {
+        style.hidden_border_edges &= !mask;
+    } else {
+        style.hidden_border_edges |= mask;
+    }
+    let specified = width.unwrap_or(3.);
+    match side {
+        EdgeSide::Top => style.specified_border_widths.top = specified,
+        EdgeSide::Right => style.specified_border_widths.right = specified,
+        EdgeSide::Bottom => style.specified_border_widths.bottom = specified,
+        EdgeSide::Left => style.specified_border_widths.left = specified,
+        EdgeSide::All => style.specified_border_widths = Edges::all(specified),
+    }
     let w = if visible == Some(true) {
         width.unwrap_or(3.0)
     } else {
@@ -822,9 +842,9 @@ pub(crate) fn apply_border_shorthand(
         EdgeSide::Left => style.border.left = w,
         EdgeSide::All => style.border = Edges::all(w),
     }
-    if let Some(c) = color {
-        set_border_color(style, side, c);
-    }
+    // A shorthand resets omitted longhands, including an earlier explicit color.
+    let (r, g, b) = current_color;
+    set_border_color(style, side, color.unwrap_or(Rgba { r, g, b, a: 255 }));
 }
 
 /// The common sRGB tint form mixes a color with transparent. Premultiplication

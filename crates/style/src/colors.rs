@@ -195,7 +195,11 @@ pub(crate) fn parse_color_function(func: &str, inner: &str) -> Option<(u8, u8, u
             ))
         }
         "hsl" | "hsla" => {
-            if toks.len() < 3 {
+            // Legacy comma-separated HSL requires percentages for both
+            // saturation and lightness, even when the value is zero.
+            if toks.len() < 3
+                || (inner.contains(',') && (!toks[1].ends_with('%') || !toks[2].ends_with('%')))
+            {
                 return None;
             }
             let h = parse_number(toks[0])?;

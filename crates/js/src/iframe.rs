@@ -558,7 +558,12 @@ fn prim_frame_set(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
 fn collect_scripts(doc: &dom::Document, base: &str) -> Vec<(bool, bool, String)> {
     fn walk(doc: &dom::Document, id: dom::NodeId, base: &str, out: &mut Vec<(bool, bool, String)>) {
         if let dom::NodeData::Element(e) = &doc.get(id).data {
-            if e.tag == "script" {
+            if e.tag == "script"
+                && matches!(
+                    e.namespace.as_deref(),
+                    None | Some("http://www.w3.org/1999/xhtml" | "http://www.w3.org/2000/svg")
+                )
+            {
                 let kind = e.script_type();
                 let module = kind == dom::ScriptType::Module;
                 if module || (kind == dom::ScriptType::Classic && !e.attrs.contains_key("nomodule"))
@@ -695,10 +700,18 @@ fn build_browsing_context(
     // the parent document. (Auxiliary windows have synthetic node ids and are never sandboxed here.)
     let mut frame_name = String::new();
     let mut legacy_frame = false;
+    let mut object = false;
+    let id = dom::NodeId(node_id as usize);
+    if !is_aux && page_state.doc.borrow().embedded_documents.contains_key(&id) {
+        std::sync::Arc::make_mut(&mut page_state.doc.borrow_mut().embedded_documents)
+            .shift_remove(&id);
+        page_state.bump_dom_version();
+    }
     let opaque_origin = !is_aux && {
         let doc = page_state.doc.borrow();
         match &doc.get(dom::NodeId(node_id as usize)).data {
             dom::NodeData::Element(e) => {
+                object = e.tag == "object";
                 legacy_frame = e.tag == "frame" && !e.attrs.contains_key("sandbox");
                 frame_name = e.attrs.get("name").cloned().unwrap_or_default();
                 e.attrs
@@ -735,11 +748,20 @@ fn build_browsing_context(
                 else {
                     return false;
                 };
-                let doc = html::parse_bytes(bytes, mime);
+                let doc = html::parse_frame_bytes(bytes, mime);
                 let charset = doc.source_encoding.map(str::to_owned);
                 (doc, url.to_string(), charset)
             } else if let Some((html, charset)) = decode_data_url(url) {
-                (parse_frame_text(&html), url.to_string(), charset)
+                let mime = url[5..].split([';', ',']).next().unwrap_or_default().trim();
+                let mime = if mime.is_empty() { "text/plain" } else { mime };
+                if object && !object_document_type(mime) {
+                    return false;
+                }
+                (
+                    html::parse_frame_bytes(html.as_bytes(), mime),
+                    url.to_string(),
+                    charset,
+                )
             } else if url.is_empty() || url == "about:blank" {
                 (dom::Document::new(), "about:blank".to_string(), None)
             } else {
@@ -754,7 +776,7 @@ fn build_browsing_context(
                     headers
                 };
                 let Some((doc, final_url)) = request_fetcher("GET", url, b"", &headers)
-                    .and_then(|env| parse_frame_response(&env.into_json()))
+                    .and_then(|env| parse_frame_response(&env.into_json(), object))
                 else {
                     return false;
                 };
@@ -791,6 +813,16 @@ fn build_browsing_context(
             return false;
         }
     };
+    if !is_aux && srcdoc.is_none() && !url.is_empty() && url != "about:blank" {
+        let mut parent_doc = page_state.doc.borrow_mut();
+        if let dom::NodeData::Element(e) = &parent_doc.get(id).data {
+            if let Some(src) = e.attrs.get(if object { "data" } else { "src" }).cloned() {
+                std::sync::Arc::make_mut(&mut parent_doc.embedded_documents).insert(id, src);
+                drop(parent_doc);
+                page_state.bump_dom_version();
+            }
+        }
+    }
     let shared: SharedDoc = Rc::new(RefCell::new(doc));
     let state = HostState::with_fetcher(
         shared,
@@ -821,6 +853,11 @@ fn build_browsing_context(
         "browser.frameOrigin",
         Value::str(origin),
     );
+    if !is_aux {
+        let _ = state
+            .frame_owner
+            .set((Rc::downgrade(&page_state), dom::NodeId(node_id as usize)));
+    }
     register_host_state(scope, &ctx_global.global, state);
     let parent_addr = scope.object_addr(&parent.global);
     let had_prev = with_frames(scope, |r, scope| {
@@ -1032,6 +1069,13 @@ fn prim_frame_unload(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) 
     let node_id = args.get(0).number_value(scope).unwrap_or(0.0) as u32;
     let parent_addr = scope.object_addr(&scope.global_this());
     remove_frame(scope, node_id, parent_addr);
+    let state = host_state(scope);
+    if std::sync::Arc::make_mut(&mut state.doc.borrow_mut().embedded_documents)
+        .shift_remove(&dom::NodeId(node_id as usize))
+        .is_some()
+    {
+        state.bump_dom_version();
+    }
     scope.collect_garbage_for_host();
 }
 
@@ -1189,7 +1233,7 @@ pub(super) fn decode_data_url(url: &str) -> Option<(String, Option<String>)> {
         })
         .filter(|s| !s.is_empty());
     let bytes = if meta_l.trim_end().ends_with(";base64") {
-        crate::primitives::base64_decode(data)?
+        crate::primitives::base64_decode(std::str::from_utf8(&percent_decode_bytes(data)).ok()?)?
     } else {
         // application/x-www-form-urlencoded-style spaces aren't special here; just percent-decode.
         percent_decode_bytes(data)
@@ -1229,7 +1273,19 @@ fn parse_frame_text(text: &str) -> dom::Document {
 
 /// The text field is lossy for non-UTF-8 responses. Use the original bytes
 /// so frame navigation honors the same BOM, header and meta rules as the page.
-fn parse_frame_response(env: &str) -> Option<(dom::Document, Option<String>)> {
+fn object_document_type(mime: &str) -> bool {
+    let mime = mime
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    mime.starts_with("text/")
+        || mime.ends_with("+xml")
+        || matches!(mime.as_str(), "application/xml" | "application/json")
+}
+
+fn parse_frame_response(env: &str, object: bool) -> Option<(dom::Document, Option<String>)> {
     let response: serde_json::Value = serde_json::from_str(env).ok()?;
     let url = response["url"]
         .as_str()
@@ -1244,10 +1300,19 @@ fn parse_frame_response(env: &str) -> Option<(dom::Document, Option<String>)> {
         None => response["body"].as_str()?.as_bytes(),
     };
     let content_type = response["contentType"].as_str().unwrap_or_default();
+    if object
+        && (response["ok"] == false
+            || response["status"]
+                .as_u64()
+                .is_some_and(|s| !(200..300).contains(&s))
+            || !object_document_type(content_type))
+    {
+        return None;
+    }
     let mut doc = if bytes.is_empty() {
         dom::Document::new()
     } else {
-        html::parse_bytes(bytes, content_type)
+        html::parse_frame_bytes(bytes, content_type)
     };
     // A nested frame inherits the policy of its own embedding document.
     doc.referrer_policy = response["headers"].as_array().and_then(|headers| {
@@ -1376,7 +1441,7 @@ mod tests {
     fn iframe_referrer_uses_element_meta_and_response_policy() {
         let refer = |markup: &str, headers: &str| {
             let env = format!(r#"{{"body":"{markup}","headers":[{headers}]}}"#);
-            let (doc, _) = super::parse_frame_response(&env).unwrap();
+            let (doc, _) = super::parse_frame_response(&env, false).unwrap();
             let mut ids = Vec::new();
             crate::collect_by_tag(&doc, doc.root(), "iframe", &mut ids);
             crate::scripts::element_referrer(
@@ -1555,6 +1620,47 @@ mod response_tests {
     use super::*;
 
     #[test]
+    fn objects_fall_back_on_http_errors_and_leave_raster_decoding_to_images() {
+        for (status, mime, document) in [
+            (404, "text/html", false),
+            (200, "image/png", false),
+            (200, "text/html", true),
+        ] {
+            let env = serde_json::json!({"status":status, "contentType":mime, "body":"<p>test"});
+            assert_eq!(
+                parse_frame_response(&env.to_string(), true).is_some(),
+                document
+            );
+        }
+    }
+
+    #[test]
+    fn frame_scripts_require_executable_markup_and_a_valid_namespace() {
+        let markup = "<html xmlns='http://www.w3.org/1999/xhtml'><script>run()</script></html>";
+        for (mime, body, count) in [
+            ("text/html", markup, 1),
+            ("TEXT/PLAIN; charset=UTF-8", markup, 0),
+            ("image/png", markup, 0),
+            ("text/xml", markup, 1),
+            ("text/xml", "<script>run()</script>", 0),
+            ("text/xml", "<script xmlns='urn:other'>run()</script>", 0),
+            (
+                "text/xml",
+                "<html xmlns='http://www.w3.org/1999/xhtml'><p/></p><script>run()</script></html>",
+                0,
+            ),
+        ] {
+            let env = serde_json::json!({"contentType":mime,"body":body});
+            let (doc, _) = parse_frame_response(&env.to_string(), false).unwrap();
+            assert_eq!(
+                collect_scripts(&doc, "https://example.test/").len(),
+                count,
+                "{mime} {body}"
+            );
+        }
+    }
+
+    #[test]
     fn frame_batches_decode_original_bytes_without_sharing_state() {
         for (label, pair, expected) in [
             ("big5", [0xa4, 0x40], "一"),
@@ -1570,7 +1676,7 @@ mod response_tests {
                 "body": String::from_utf8_lossy(&bytes),
                 "bodyBase64": crate::primitives::base64_encode(&bytes),
             });
-            let (doc, _) = parse_frame_response(&env.to_string()).unwrap();
+            let (doc, _) = parse_frame_response(&env.to_string(), false).unwrap();
             assert!(doc.source_encoding.unwrap().eq_ignore_ascii_case(label));
             let text = expected.repeat(1000) + "�";
             assert!(

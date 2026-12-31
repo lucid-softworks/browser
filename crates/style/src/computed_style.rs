@@ -87,6 +87,8 @@ impl Default for ComputedStyle {
             padding: Edges::default(),
             padding_pct: Edges::default(),
             border: Edges::default(),
+            specified_border_widths: Edges::all(3.),
+            hidden_border_edges: 0,
             border_colors: None,
             border_color: (0, 0, 0), // initial border-color is currentColor (black)
             overflow_scrollport: false,
@@ -148,6 +150,7 @@ impl Default for ComputedStyle {
             background_repeat: BgRepeat::Repeat,
             background_position: (BgLen::Pct(0.0), BgLen::Pct(0.0)),
             box_shadows: Vec::new(),
+            text_shadows: None,
             transform: None,
             transform_percent: [0.; 4],
             translate: None,
@@ -753,6 +756,7 @@ impl ComputedStyle {
             }
             "vertical-align" => match self.vertical_align {
                 VerticalAlign::Baseline => "baseline",
+                VerticalAlign::Raise(v) => return px(v),
                 VerticalAlign::Sub => "sub",
                 VerticalAlign::Super => "super",
                 VerticalAlign::Top => "top",

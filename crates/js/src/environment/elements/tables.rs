@@ -6,7 +6,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     for (class, keys) in [
         (
             "HTMLTableElement",
-            &["tHead", "tFoot", "tBodies", "rows"][..],
+            &["caption", "tHead", "tFoot", "tBodies", "rows"][..],
         ),
         ("HTMLTableSectionElement", &["rows"][..]),
         (
@@ -23,13 +23,13 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                 Rc::new(move |ctx, el, _| {
                     let id = reflection::checked_receiver(ctx, &el, class)?;
                     match key {
-                        "tHead" | "tFoot" => section(ctx, id, key),
+                        "caption" | "tHead" | "tFoot" => section(ctx, id, key),
                         "rows" | "cells" | "tBodies" => collection(ctx, el, id, key),
                         _ => Ok(Num(index_of(&host_state(ctx).doc.borrow(), id, key))),
                     }
                 }),
             );
-            let set = matches!(key, "tHead" | "tFoot").then(|| {
+            let set = matches!(key, "caption" | "tHead" | "tFoot").then(|| {
                 ctx.new_native_fn(
                     &format!("set {key}"),
                     1,
@@ -40,6 +40,34 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                 )
             });
             ctx.define_accessor_value(&proto, key, Some(get), set, true);
+        }
+    }
+    let table = prototype(ctx, "HTMLTableElement")?;
+    for (key, suffix) in [
+        ("caption", "Caption"),
+        ("tHead", "THead"),
+        ("tFoot", "TFoot"),
+    ] {
+        for action in ["create", "delete"] {
+            let method = format!("{action}{suffix}");
+            let f = ctx.new_native_fn(
+                &method,
+                0,
+                Rc::new(move |ctx, el, _| {
+                    let id = reflection::checked_receiver(ctx, &el, "HTMLTableElement")?;
+                    if action == "delete" {
+                        return set_section(ctx, id, key, &Null);
+                    }
+                    let existing = section(ctx, id, key)?;
+                    if !matches!(existing, Null) {
+                        return Ok(existing);
+                    }
+                    let child = creation::create(ctx, &[Value::str(section_tag(key))], false)?;
+                    set_section(ctx, id, key, &child)?;
+                    Ok(child)
+                }),
+            );
+            hidden(ctx, &table, &method, f)?;
         }
     }
     for (class, method) in [
@@ -81,7 +109,9 @@ fn html_tag(doc: &dom::Document, id: NodeId) -> &str {
 }
 
 fn section_tag(key: &str) -> &'static str {
-    if key == "tHead" {
+    if key == "caption" {
+        "caption"
+    } else if key == "tHead" {
         "thead"
     } else {
         "tfoot"
@@ -105,7 +135,15 @@ fn set_section(ctx: &mut Ctx, id: NodeId, key: &str, value: &Value) -> Js {
     let state = host_state(ctx);
     let remove = matches!(value, Null | Undefined);
     if !remove {
-        let node = reflection::checked_receiver(ctx, value, "HTMLTableSectionElement")?;
+        let node = reflection::checked_receiver(
+            ctx,
+            value,
+            if key == "caption" {
+                "HTMLTableCaptionElement"
+            } else {
+                "HTMLTableSectionElement"
+            },
+        )?;
         if html_tag(&state.doc.borrow(), node) != section_tag(key) {
             return Err(exception(
                 ctx,
@@ -119,7 +157,9 @@ fn set_section(ctx: &mut Ctx, id: NodeId, key: &str, value: &Value) -> Js {
         crate::mutations::remove_child(ctx, id, old)?;
     }
     if !remove {
-        let before = if key == "tHead" {
+        let before = if key == "caption" {
+            state.doc.borrow().get(id).children.first().copied()
+        } else if key == "tHead" {
             let doc = state.doc.borrow();
             doc.get(id).children.iter().copied().find(|&child| {
                 matches!(doc.get(child).data, NodeData::Element(_))

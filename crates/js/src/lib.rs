@@ -170,6 +170,8 @@ struct HostState {
     /// `None` until the first `getComputedStyle` call. Recomputed lazily when the tag != the current
     /// `dom_version`. Computed entirely in-Session (the JS thread holds the DOM while the engine is
     /// blocked, so we cannot reach the engine's cascade — we run `style::cascade` here ourselves).
+    frame_owner: std::cell::OnceCell<(std::rc::Weak<HostState>, dom::NodeId)>,
+    frame_viewport: Cell<Option<(f32, f32)>>,
     computed_cache: RefCell<Option<style_query::CachedCascade>>,
     previous_class_style: RefCell<Option<style_query::ClassSnapshot>>,
     /// Individual clipped fragments in paint order, in document CSS pixels.
@@ -321,6 +323,8 @@ impl HostState {
             dom_version: Cell::new(0),
             query_index: RefCell::default(),
             document_names_version: Cell::new(0),
+            frame_owner: Default::default(),
+            frame_viewport: Cell::new(None),
             computed_cache: RefCell::new(None),
             previous_class_style: RefCell::default(),
             hit_regions: RefCell::default(),
@@ -7533,6 +7537,24 @@ mod tests {
             "{:?}",
             out.error
         );
+    }
+
+    #[test]
+    fn iterator_filter_can_remove_its_own_candidate() {
+        let doc = html::parse("<body><i></i><b></b><u></u></body>");
+        let script = r#"
+            let reverse=false;
+            const it=document.createNodeIterator(document.body,1,n=>{
+                if (reverse && n.localName==='u') {n.remove();return 2}
+                if (reverse && n.localName==='b') n.remove();
+                return 1;
+            });
+            while (it.nextNode()) {}
+            reverse=true;
+            [it.previousNode().localName, it.previousNode().localName].join('|')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(out[0].value.as_deref(), Some("b|i"), "{out:?}");
     }
 
     #[test]
@@ -15004,6 +15026,79 @@ mod tests {
         assert_eq!(
             out[0].value.as_deref(),
             Some("rgb(0, 0, 0)|rgb(128, 128, 128)|true|false|rgb(0, 0, 0)|1|true|true|false|false"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn document_stream_replaces_doctype_and_sections() {
+        let doc = html::parse("<!doctype html><title>old</title><body>before");
+        let script = r#"
+            document.open();
+            document.write('<!DOCTYPE HTML PUBLIC "new"><title>after</title><span></span>');
+            document.close();
+            [document.doctype.publicId, document.head.firstChild.tagName, document.body.firstChild.tagName].join('|')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(out[0].value.as_deref(), Some("new|TITLE|SPAN"), "{out:?}");
+    }
+
+    #[test]
+    fn checked_property_updates_only_the_named_radio_group() {
+        let doc=html::parse("<form><input type=radio name=g checked><input type=radio name=g></form><input type=radio name=g checked>");
+        let script = r#"
+            const [a,b,c]=document.querySelectorAll('input');
+            b.checked=true;
+            const result=[a.checked,b.checked,c.checked,a.defaultChecked];
+            b.type="text";
+            result.concat(b.matches(':checked')).join('|')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("false|true|true|true|false"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn table_factories_reuse_and_remove_direct_children() {
+        let doc = html::parse("<table><colgroup></colgroup><tbody></tbody></table>");
+        let script = r#"
+            const t = document.querySelector('table');
+            const foot = t.createTFoot(), head = t.createTHead(), cap = t.createCaption();
+            const order = Array.from(t.children, n=>n.localName).join(',');
+            const same = t.createCaption() === cap && cap === t.caption &&
+                head === t.createTHead() && foot === t.createTFoot();
+            t.deleteCaption(); t.deleteTHead(); t.deleteTFoot(); t.deleteCaption();
+            [order,same,t.children.length,t.caption === null].join('|')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("caption,colgroup,thead,tbody,tfoot|true|2|true"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn form_collection_tracks_names_and_ownership() {
+        let doc = html::parse(
+            "<input form=f name=outside><form id=f><input type=image><input name=inside></form>",
+        );
+        let script = r#"
+            const f = document.getElementById('f'), list = f.elements;
+            const a = [list === f.elements, f.length, list[0] === list.outside];
+            list.inside.name = 'renamed';
+            a.push(list.renamed === list[1], !list.inside);
+            f.remove();
+            a.push(list.length, list[0].name);
+            a.join('|')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|2|true|true|true|1|renamed"),
             "{out:?}"
         );
     }

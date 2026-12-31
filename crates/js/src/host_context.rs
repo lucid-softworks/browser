@@ -204,6 +204,7 @@ impl HostContext {
             data.forced_colors = parent.forced_colors;
             data.isolated = parent.isolated;
             data.font = parent.font.clone();
+            data.page_measurer = parent.page_measurer.clone();
         }
         child
     }
@@ -532,7 +533,19 @@ pub(crate) fn sync_style_context(state: &crate::HostState) {
                 d.revision,
             )
         });
-    style::set_viewport_metrics(metrics.0 as f32, metrics.1 as f32, metrics.2);
+    // Synchronous cross-realm style reads can precede the next frame
+    // render. Resolve definite dimensions in the embedding document.
+    let mut size = (metrics.0 as f32, metrics.1 as f32);
+    if let Some((parent, id)) = state.frame_owner.get() {
+        if let Some(parent) = parent.upgrade() {
+            size = crate::style_query::with_computed_style(&parent, *id, |cs| {
+                cs.map_or(size, |s| {
+                    (s.width.unwrap_or(size.0), s.height.unwrap_or(size.1))
+                })
+            });
+        }
+    }
+    style::set_viewport_metrics(size.0, size.1, metrics.2);
     style::set_font_unit_resolver(|cs, unit| {
         let metrics = page_measurer()?;
         let family = cs.font_family.as_deref();
@@ -549,7 +562,9 @@ pub(crate) fn sync_style_context(state: &crate::HostState) {
     style::set_interaction_state(interaction.0, interaction.1);
     style::set_supports_declaration(crate::environment::cssom::supports_declaration);
     style::set_document_base_url(Some(&state.page_url.borrow()));
-    if state.style_context_revision.replace(revision) != revision {
+    let resized =
+        state.frame_owner.get().is_some() && state.frame_viewport.replace(Some(size)) != Some(size);
+    if state.style_context_revision.replace(revision) != revision || resized {
         *state.computed_cache.borrow_mut() = None;
         state.previous_class_style.borrow_mut().take();
         state.rects_dom_version.set(u64::MAX);

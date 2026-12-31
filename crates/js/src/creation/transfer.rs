@@ -20,9 +20,15 @@ fn doc(ctx: &mut Ctx) -> Js {
 fn stream(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
     let document = doc(ctx)?;
     if op == "close" {
+        ctx.set_realm_value_for_host(&ctx.global_this(), "document.streamStart", Bool(false));
         return Ok(Undefined);
     }
     if op == "open" {
+        let doctype = ctx.member_get(&document, "doctype")?;
+        if doctype.boolean_value(ctx) {
+            call(ctx, &document, "removeChild", &[doctype])?;
+        }
+        ctx.set_realm_value_for_host(&ctx.global_this(), "document.streamStart", Bool(true));
         let el = ctx.member_get(&document, "documentElement")?;
         if el.boolean_value(ctx) {
             loop {
@@ -49,6 +55,34 @@ fn stream(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
         html.push_str(&ctx.coerce_string(v)?);
     }
     let g = ctx.global_this();
+    // The first write after open starts a document, not a body fragment.
+    if !html.is_empty()
+        && matches!(
+            ctx.realm_value_for_host(&g, "document.streamStart"),
+            Some(Bool(true))
+        )
+    {
+        ctx.set_realm_value_for_host(&g, "document.streamStart", Bool(false));
+        let root = ctx.member_get(&document, "documentElement")?;
+        let parsed = html::parse(&html);
+        for &id in &parsed.get(parsed.root()).children {
+            if let dom::NodeData::DocumentType(d) = &parsed.get(id).data {
+                let ty = call(
+                    ctx,
+                    &document,
+                    "createDocumentType",
+                    &[
+                        Value::str(&d.name),
+                        Value::str(&d.public_id),
+                        Value::str(&d.system_id),
+                    ],
+                )?;
+                call(ctx, &document, "insertBefore", &[ty, root.clone()])?;
+            }
+        }
+        ctx.member_set(&root, "innerHTML", Value::str(html))?;
+        return Ok(Undefined);
+    }
     let insertion = host_get(ctx, "__scriptInsertionPoint");
     let point = if insertion.is_callable() {
         ctx.invoke(insertion, g.clone(), &[])?

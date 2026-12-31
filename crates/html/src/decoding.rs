@@ -67,6 +67,43 @@ pub fn parse_bytes(bytes: &[u8], content_type: &str) -> Document {
     doc
 }
 
+/// Frame navigations must never reinterpret non-HTML responses as HTML.
+/// Keep XML's fatal parse errors separate from the tolerant HTML parser.
+pub fn parse_frame_bytes(bytes: &[u8], content_type: &str) -> Document {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if mime.is_empty() || mime == "text/html" {
+        return parse_bytes(bytes, content_type);
+    }
+    let (encoding, skip) =
+        Encoding::for_bom(bytes).unwrap_or_else(|| (charset(content_type).unwrap_or(UTF_8), 0));
+    let (text, errors) = encoding.decode_without_bom_handling(&bytes[skip..]);
+    let mut doc =
+        if mime.ends_with("+xml") || matches!(mime.as_str(), "text/xml" | "application/xml") {
+            if errors {
+                return super::xml::parser_error();
+            }
+            super::xml::parse_frame_xml(&text)
+        } else {
+            let mut doc = super::parse("<html><head></head><body></body></html>");
+            if mime.starts_with("text/") || mime == "application/json" {
+                let body = (0..doc.len())
+                    .map(NodeId)
+                    .find(|&n| matches!(&doc.get(n).data,NodeData::Element(e) if e.tag=="body"))
+                    .unwrap();
+                let pre = doc.append_element(body, "pre");
+                doc.append_child(pre, NodeData::Text(text.into_owned()));
+            }
+            doc
+        };
+    doc.source_encoding = Some(encoding.name());
+    doc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

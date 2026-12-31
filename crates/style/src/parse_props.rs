@@ -425,6 +425,7 @@ pub(crate) fn parse_mask(val: &str) -> Option<MaskImage> {
 
 /// A validated single background layer. Omitted components take their initial values.
 pub(crate) struct BgShorthand {
+    pub fixed: bool,
     pub color: Option<String>,
     pub gradient: Option<Gradient>,
     pub url: Option<String>,
@@ -550,7 +551,7 @@ fn parse_background_layer(
     let mut repeat = None;
     let mut position = Vec::new();
     let mut size = None;
-    let mut attachment = false;
+    let mut attachment = None;
     let mut boxes = 0;
     let mut tokens = tokenize_paren_aware(spaced).into_iter().peekable();
     let mut in_position = false;
@@ -572,7 +573,9 @@ fn parse_background_layer(
                 }
                 repeat = Some(parse_bg_repeat(&value));
             }
-            "scroll" | "fixed" | "local" if !attachment => attachment = true,
+            "scroll" | "fixed" | "local" if attachment.is_none() => {
+                attachment = Some(lower == "fixed")
+            }
             "border-box" | "padding-box" | "content-box" if boxes < 2 => boxes += 1,
             "/" if after_position && size.is_none() => {
                 let mut value = tokens.next()?.to_ascii_lowercase();
@@ -627,6 +630,7 @@ fn parse_background_layer(
         _ => return None,
     }
     Some(BgShorthand {
+        fixed: attachment.unwrap_or(false),
         color,
         url,
         gradient,
@@ -778,11 +782,15 @@ impl ComputedStyle {
         let sizes = list("background-size");
         let positions = list("background-position");
         let repeats = list("background-repeat");
+        let attachments = list("background-attachment");
         let modes = list("background-blend-mode");
         (0..images.len().max(1))
             .map(|i| {
                 let at = |items: &[String]| i % items.len().max(1);
                 BgImage {
+                    fixed: attachments
+                        .get(at(&attachments))
+                        .is_some_and(|v| v.eq_ignore_ascii_case("fixed")),
                     url: images
                         .get(i)
                         .and_then(|s| extract_css_url(s))

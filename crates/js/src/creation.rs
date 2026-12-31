@@ -120,7 +120,7 @@ fn element_name(ctx: &mut Ctx, args: &[Value], namespaced: bool) -> Result<Name,
         Name::extract(ctx, args)?
     } else {
         let qualified = text(ctx, args.first())?.to_ascii_lowercase();
-        if !valid_name(&qualified, false) {
+        if qualified.contains('\0') || !valid_name(&qualified, false) {
             return Err(exception(ctx, false));
         }
         Name {
@@ -200,7 +200,10 @@ pub(super) fn receiver_method(
     {
         return Ok(None);
     }
-    let doc = if matches!(method, "createElement" | "createElementNS") {
+    let doc = if matches!(method, "createElement" | "createElementNS")
+        || matches!(method, "createTreeWalker" | "createNodeIterator")
+            && matches!(ctx.member_get(obj, "nodeType")?, Value::Num(9.))
+    {
         obj.clone()
     } else {
         ctx.member_get(obj, "ownerDocument")?

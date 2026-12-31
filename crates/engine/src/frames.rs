@@ -217,6 +217,8 @@ impl Engine {
                 };
             }
             let child = &mut renderer.engine;
+            child.transparent_canvas = matches!(&self.state, LoadState::Loaded {doc:Some(doc), ..}
+                if matches!(&doc.get(id).data,dom::NodeData::Element(e) if e.tag=="object"));
             child.js_context = snapshot.host;
             child.open_audio = self.open_audio.clone();
             child.background_media = self.background_media;

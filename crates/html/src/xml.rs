@@ -16,6 +16,55 @@ const XHTML_NS: &str = "http://www.w3.org/1999/xhtml";
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 
+/// Build frame documents from a checked tree. An unqualified script in XML
+/// has no HTML semantics, even though an absent namespace denotes HTML in
+/// the arena for HTML parser output.
+pub(super) fn parser_error() -> Document {
+    parse_xml("<parsererror xmlns='http://www.mozilla.org/newlayout/xml/parsererror.xml'>Invalid XML</parsererror>")
+}
+
+pub(super) fn parse_frame_xml(src: &str) -> Document {
+    let mut doc = Document::new();
+    let Ok(tree) = roxmltree::Document::parse(src) else {
+        return parser_error();
+    };
+    let mut parents = HashMap::from([(tree.root().id(), doc.root())]);
+    for node in tree.root_element().descendants() {
+        let parent = parents[&node.parent().unwrap().id()];
+        if node.is_element() {
+            let mut attrs = dom::AttrMap::new();
+            for attr in node.attributes() {
+                let key = match attr.namespace().and_then(|ns| node.lookup_prefix(ns)) {
+                    Some(prefix) => format!("{prefix}:{}", attr.name()),
+                    None => attr.name().to_owned(),
+                };
+                attrs.insert(key, attr.value().to_owned());
+            }
+            let id = doc.append_child(
+                parent,
+                NodeData::Element(ElementData {
+                    tag: node.tag_name().name().to_owned(),
+                    namespace: Some(node.tag_name().namespace().unwrap_or_default().to_owned()),
+                    attrs,
+                    value: None,
+                }),
+            );
+            parents.insert(node.id(), id);
+        } else if node.is_text() {
+            doc.append_child(
+                parent,
+                NodeData::Text(node.text().unwrap_or_default().to_owned()),
+            );
+        } else if node.is_comment() {
+            doc.append_child(
+                parent,
+                NodeData::Comment(node.text().unwrap_or_default().to_owned()),
+            );
+        }
+    }
+    doc
+}
+
 /// Parse an XML document string into a [`dom::Document`].
 pub fn parse_xml(src: &str) -> Document {
     let mut doc = Document::new();

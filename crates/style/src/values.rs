@@ -520,6 +520,10 @@ pub struct ComputedStyle {
     pub padding_pct: Edges,
     /// Border *widths* (px). Not inherited.
     pub border: Edges,
+    /// Specified widths survive a none/hidden style until another declaration
+    /// makes the edge visible. Bits follow CSS top, right, bottom, left order.
+    pub specified_border_widths: Edges,
+    pub hidden_border_edges: u8,
     /// Border color (r, g, b).
     pub border_color: (u8, u8, u8),
     /// Overrides for transparent and independently colored edges in TRBL order.
@@ -653,6 +657,7 @@ pub struct ComputedStyle {
     pub background_position: (BgLen, BgLen),
     /// `box-shadow` layers (outer + inset), painted back-to-front. Empty = none. Not inherited.
     pub box_shadows: Vec<BoxShadow>,
+    pub text_shadows: Option<std::sync::Arc<[BoxShadow]>>,
     /// A composed 2D affine `transform` `[a b c d e f]` (maps (x,y)→(a*x+c*y+e, b*x+d*y+f)),
     /// expressed in the box's local coordinate space *before* origin adjustment. `None` = identity
     /// (no transform). A paint-time remap only; does not affect layout. Not inherited.
@@ -799,10 +804,11 @@ pub enum BorderCollapse {
 }
 
 /// Vertical alignment for inline runs and table cells.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum VerticalAlign {
     #[default]
     Baseline,
+    Raise(f32),
     Sub,
     Super,
     Top,
@@ -939,6 +945,7 @@ pub enum BgRepeat {
 /// A resolved URL background layer, including the longhands that apply to it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BgImage {
+    pub fixed: bool,
     pub lighten: bool,
     /// The image source url (quotes stripped, `var()` resolved): a `data:` URL or a URL to fetch.
     pub url: String,

@@ -132,10 +132,10 @@ pub(crate) fn layout_inline_children(
     let mut cursor_x = 0.0f32;
     let mut max_fs = 0.0f32;
     let mut line_h = 0.0f32;
-    // The list item's own font sets a minimum line box for text, even
-    // when a line consists entirely of smaller inline descendants.
-    let list_strut = style_of(boxx, styles)
-        .filter(|s| s.is_list_item())
+    // The block's line-height contributes a strut even when every
+    // inline descendant uses smaller text.
+    let text_strut = style_of(boxx, styles)
+        .filter(|s| s.is_list_item() || s.line_height.is_some())
         .map_or(0., |s| {
             s.line_height
                 .unwrap_or_else(|| measurer.line_height(s.font_size, s.font_family.as_deref()))
@@ -350,7 +350,7 @@ pub(crate) fn layout_inline_children(
         max_fs = max_fs.max(fs);
         line_h = line_h.max(h);
         if matches!(item, InlineItem::Word { .. }) {
-            line_h = line_h.max(list_strut);
+            line_h = line_h.max(text_strut);
         }
         cur.push((item, cursor_x + offset));
         cursor_x += w;
@@ -722,9 +722,13 @@ fn align_inline_blocks(
         .iter()
         .any(|b| matches!(b.content, BoxContent::Text(_)) && b.style.font_size > 0.);
     if !line.iter().any(|b| {
-        (inline_block(b) && !b.children.is_empty())
+        matches!(b.style.vertical_align, style::VerticalAlign::Raise(_))
+            || (inline_block(b) && !b.children.is_empty())
             || (matches!(b.content, BoxContent::Image(_))
-                && (mixed || display_of(b, styles) == style::Display::InlineBlock)
+                && (mixed
+                    || (!parent.style.quirks_body
+                        && crate::flex::text_baseline(parent) > b.dimensions.margin_box().height)
+                    || display_of(b, styles) == style::Display::InlineBlock)
                 && b.style.vertical_align == style::VerticalAlign::Baseline)
     }) {
         return height;
@@ -734,9 +738,11 @@ fn align_inline_blocks(
     let mut descent = parent.style.line_height.unwrap_or(parent.style.font_size) - ascent;
     let mut aligned = Vec::new();
     for b in line {
-        if b.style.vertical_align != style::VerticalAlign::Baseline {
-            continue;
-        }
+        let raise = match b.style.vertical_align {
+            style::VerticalAlign::Baseline => 0.,
+            style::VerticalAlign::Raise(px) => px,
+            _ => continue,
+        };
         let mb = b.dimensions.margin_box();
         let baseline = if inline_block(b) && !b.style.clips_overflow {
             nth_line_baseline(b, u32::MAX, styles).map_or(mb.height, |y| y - mb.y)
@@ -745,6 +751,7 @@ fn align_inline_blocks(
         } else {
             mb.height
         };
+        let baseline = baseline + raise;
         ascent = ascent.max(baseline);
         let h = if matches!(b.content, BoxContent::Text(_)) {
             let text_height = b.style.line_height.unwrap_or(b.style.font_size);
@@ -823,6 +830,8 @@ pub(crate) struct InlineWord {
 }
 
 /// An inline-level item participating in line layout: either a word or an atomic inline-block.
+// Keep words inline to avoid allocating a box for every word in the paragraph.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum InlineItem {
     /// A word carrying the DOM node of its source text box (used for hit-testing). `leads_space` is
     /// whether an inter-word space precedes it on a line (true for normal words; false for a

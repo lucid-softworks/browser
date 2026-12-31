@@ -353,7 +353,7 @@ pub fn parse_fragment(html: &str, context: &str, unwrap_tables: bool) -> Documen
 
 mod decoding;
 mod entities;
-pub use decoding::parse_bytes;
+pub use decoding::{parse_bytes, parse_frame_bytes};
 
 /// Retain original bytes until the response headers and encoding declaration are available.
 /// A snapshot can end inside a multibyte character without affecting the final parse.
@@ -1184,6 +1184,12 @@ impl<'a> Parser<'a> {
             self.reconstruct_formatting();
         }
         self.fragment_table_start(&tag);
+        if matches!(tag.as_str(), "tr" | "td" | "th")
+            && self.tag_of(self.current_parent()) == "table"
+        {
+            let group = self.doc.append_element(self.current_parent(), "tbody");
+            self.open.push(group);
+        }
         // A cell directly in a table or row group implies a new row.
         if matches!(tag.as_str(), "td" | "th")
             && matches!(
@@ -2212,11 +2218,8 @@ mod tests {
                 "<table>{group}<tr><td>Name</td></tr><tab><br><tr><td>file<td>size</table>"
             ));
             let table = children(&doc, body_of(&doc))[0];
-            let parent = if group.is_empty() {
-                table
-            } else {
-                children(&doc, table)[0]
-            };
+            let parent = children(&doc, table)[0];
+            assert_eq!(tag_of(&doc, parent), "tbody");
             let rows: Vec<_> = children(&doc, parent)
                 .into_iter()
                 .filter(|&id| tag_of(&doc, id) == "tr")
@@ -2231,14 +2234,10 @@ mod tests {
         for group in ["", "<tbody>"] {
             let doc = parse(&format!("<table><tr><td><table>{group}<tr><td>A</td></tr></tr><td>B<td>C</tr></table><p>after</p></td></tr></table>"));
             let table = children(&doc, body_of(&doc))[0];
-            let outer = children(&doc, children(&doc, table)[0])[0];
+            let outer = children(&doc, children(&doc, children(&doc, table)[0])[0])[0];
             let contents = children(&doc, outer);
             assert_eq!(tag_of(&doc, contents[1]), "p");
-            let parent = if group.is_empty() {
-                contents[0]
-            } else {
-                children(&doc, contents[0])[0]
-            };
+            let parent = children(&doc, contents[0])[0];
             let rows = children(&doc, parent);
             assert_eq!(rows.len(), 2);
             assert_eq!(tag_of(&doc, rows[1]), "tr");
@@ -2252,13 +2251,13 @@ mod tests {
             "<table><tr><td><table><tr><br><br><br><td><br></td></tr></table></td></tr></table>",
         );
         let child = |id| children(&doc, id)[0];
-        let cell = child(child(child(body_of(&doc))));
+        let cell = child(child(child(child(body_of(&doc)))));
         let nodes = children(&doc, cell);
         assert_eq!(
             nodes.iter().map(|&id| tag_of(&doc, id)).collect::<Vec<_>>(),
             ["br", "br", "br", "table"]
         );
-        assert_eq!(tag_of(&doc, child(child(child(nodes[3])))), "br");
+        assert_eq!(tag_of(&doc, child(child(child(child(nodes[3]))))), "br");
     }
 
     #[test]
@@ -2267,7 +2266,7 @@ mod tests {
             "<table><tr><th>A<td><b>B<td>C<tr><td><table><tr><td>D<td>E</table><td>F</table>",
         );
         let table = children(&doc, body_of(&doc))[0];
-        let rows = children(&doc, table);
+        let rows = children(&doc, children(&doc, table)[0]);
         assert_eq!(rows.len(), 2);
         let first = children(&doc, rows[0]);
         assert_eq!(first.len(), 3);
@@ -2277,7 +2276,7 @@ mod tests {
         assert_eq!(second.len(), 2);
         let nested = children(&doc, second[0])[0];
         assert_eq!(tag_of(&doc, nested), "table");
-        let inner_row = children(&doc, nested)[0];
+        let inner_row = children(&doc, children(&doc, nested)[0])[0];
         assert_eq!(children(&doc, inner_row).len(), 2);
         assert_eq!(text_of(&doc, children(&doc, second[1])[0]), Some("F"));
     }

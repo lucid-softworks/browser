@@ -334,6 +334,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
     PaintStyle {
         color: cs.color,
         color_alpha: cs.color_alpha,
+        text_shadows: cs.text_shadows.clone(),
         text_fill: cs
             .extra_properties
             .get("-webkit-text-fill-color")
@@ -723,7 +724,24 @@ pub(crate) fn build_children(
     let mut run: Vec<LayoutBox> = Vec::new();
     for b in flat {
         if is_block_level(&b) {
-            if !run.is_empty() {
+            // A right float whose margin box takes no horizontal space
+            // does not break the adjacent inline run into separate lines.
+            // Place it beside the run so both sides share a line box.
+            let zero_width_float = !run.is_empty()
+                && style_of(&b, styles).is_some_and(|s| {
+                    s.float == style::Float::Right
+                        && s.clear == style::Clear::None
+                        && s.width.is_some_and(|w| {
+                            w + s.padding.left
+                                + s.padding.right
+                                + s.border.left
+                                + s.border.right
+                                + s.margin.left
+                                + s.margin.right
+                                <= 0.
+                        })
+                });
+            if !run.is_empty() && !zero_width_float {
                 out.push(wrap_run(std::mem::take(&mut run)));
             }
             out.push(b);
@@ -781,7 +799,10 @@ pub(crate) fn build_replaced_or_control(
         || el.tag.eq_ignore_ascii_case("iframe")
     {
         let is_canvas = el.tag.eq_ignore_ascii_case("canvas");
-        let is_frame = el.tag.eq_ignore_ascii_case("iframe");
+        let is_frame = el.tag.eq_ignore_ascii_case("iframe")
+            || (el.tag == "object"
+                && doc.embedded_documents.contains_key(&id)
+                && !intrinsic_sizes.contains_key(&id));
         // `<object>`/`<embed>` rendering an image/SVG resource behave like `<img>` for sizing: the
         // width/height attributes set the used size and a bitmap is supplied for the node id.
         let is_img = el.tag.eq_ignore_ascii_case("img")
@@ -1352,7 +1373,10 @@ pub(crate) fn build_box(
                 || (el.tag.eq_ignore_ascii_case("video") && intrinsic_sizes.contains_key(&id))
                 || el.tag.eq_ignore_ascii_case("canvas")
                 || el.tag.eq_ignore_ascii_case("svg")
-                || el.tag.eq_ignore_ascii_case("object")
+                // An unavailable object with fallback content participates in
+                // normal flow. Its descendants can include other objects.
+                || (el.tag.eq_ignore_ascii_case("object")
+                    && (intrinsic_sizes.contains_key(&id) || doc.embedded_documents.contains_key(&id) || doc.get(id).children.is_empty()))
                 || el.tag.eq_ignore_ascii_case("embed")
                 || el.tag.eq_ignore_ascii_case("iframe")
                 || el.tag.eq_ignore_ascii_case("input")

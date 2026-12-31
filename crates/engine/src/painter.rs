@@ -1009,6 +1009,31 @@ pub(crate) fn paint_box_opacity(
                 let shortened = ellipsis_end
                     .filter(|end| dx + content.width * sx > *end)
                     .map(|end| ellipsize(s, end - dx, &font, fs, b.style.letter_spacing * scale));
+                // Hard-edged shadows share the run's glyphs and advances.
+                // Blurred layers require a separate mask compositor.
+                if let Some(layers) = &b.style.text_shadows {
+                    for shadow in layers.iter().rev().filter(|s| s.blur == 0.) {
+                        let c = shadow.color;
+                        draw_run_with_fill(
+                            fb,
+                            &font,
+                            shortened.as_deref().unwrap_or(s),
+                            x + shadow.dx * scale,
+                            baseline + shadow.dy * scale,
+                            fs,
+                            Color {
+                                r: c.r,
+                                g: c.g,
+                                b: c.b,
+                                a: scale_alpha(c.a, opacity),
+                            },
+                            font.synthetic_bold(),
+                            b.style.italic,
+                            b.style.letter_spacing * scale,
+                            None,
+                        );
+                    }
+                }
                 let end_x = draw_run_with_fill(
                     fb,
                     &font,
@@ -2541,7 +2566,11 @@ pub(crate) fn paint_box_shadow(
 /// (`<html>`) background; if that's transparent, the `<body>`'s background propagates up. Defaults
 /// to white when neither sets one. Walks the first-child chain (html → body) so it never picks up a
 /// content element's background.
-pub(crate) fn page_background(root: &layout::LayoutBox, root_scheme_dark: bool) -> Color {
+pub(crate) fn page_background(
+    root: &layout::LayoutBox,
+    root_scheme_dark: bool,
+    transparent: bool,
+) -> Color {
     // In forced colors mode the viewport background comes only from the root element (`<html>`) —
     // `<body>`'s background (and its `forced-color-adjust`) does NOT propagate to the viewport — and
     // defaults to Canvas (white) otherwise.
@@ -2561,6 +2590,14 @@ pub(crate) fn page_background(root: &layout::LayoutBox, root_scheme_dark: bool) 
     }
     if forced {
         return Color::WHITE; // Canvas
+    }
+    if transparent {
+        return Color {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 0,
+        };
     }
     // No explicit html/body background: default canvas is white, or dark (`#1e1e1e`) when the page
     // opted into a dark `color-scheme` (resolved during the cascade and stored on the layout cache).

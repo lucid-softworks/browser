@@ -219,7 +219,22 @@ impl Walk {
                 n = next;
             }
             // NodeIterator never prunes descendants, even for FILTER_REJECT.
-            if self.filter(ctx, n)? == ACCEPT {
+            let accepted = self.filter(ctx, n)? == ACCEPT;
+            // A callback may detach the candidate. Continue from the live
+            // reference adjusted by pre-removal, never from a detached subtree.
+            if !self.contains(self.root, n) {
+                if accepted {
+                    return Ok(Some(n));
+                }
+                let current = ctx.member_get(&self.bag, "cursor")?;
+                n = node(ctx, &current)?;
+                step = ctx
+                    .member_get(&self.bag, "pointerBeforeReferenceNode")?
+                    .boolean_value(ctx)
+                    == reverse;
+                continue;
+            }
+            if accepted {
                 return Ok(Some(n));
             }
             step = true;
@@ -409,8 +424,18 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         let f = ctx.new_native_fn(
             factory,
             1,
-            Rc::new(move |ctx, _, args| create(ctx, args, class, iterator)),
+            Rc::new(move |ctx, _, args| {
+                // Node IDs are arena-local. Register removal notifications and
+                // resolve wrappers in the root's realm even for a borrowed factory.
+                if let Some(root) = args.first().filter(|v| v.as_obj().is_some()) {
+                    if let Some(native) = creation::receiver_method(ctx, root, factory)? {
+                        return ctx.invoke(native, Undefined, args);
+                    }
+                }
+                create(ctx, args, class, iterator)
+            }),
         );
+        ctx.set_realm_value_for_host(&g, factory, f.clone());
         wrappers::hidden(ctx, &doc, factory, f)?;
         let attributes: &[&str] = if iterator {
             &[
@@ -482,6 +507,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                         walk.walk(ctx, name)?
                     };
                     match result {
+                        Some(n) if iterator && !walk.contains(walk.root, n) => wrap(ctx, n),
                         Some(n) => walk.update(ctx, n, reverse),
                         None => Ok(Null),
                     }

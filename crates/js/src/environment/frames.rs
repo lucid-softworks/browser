@@ -95,7 +95,8 @@ fn operation(ctx: &mut Ctx, _: Value, op: &'static str, args: &[Value]) -> Js {
                     let doc = state.doc.borrow();
                     let node = doc.get(n);
                     stack.extend(node.children.iter().rev().copied());
-                    matches!(&node.data,dom::NodeData::Element(e) if matches!(e.tag.as_str(), "iframe" | "frame"))
+                    matches!(&node.data,dom::NodeData::Element(e) if matches!(e.tag.as_str(), "iframe" | "frame")
+                    || e.tag=="object" && e.attrs.get("data").is_some_and(|s|!s.is_empty()))
                 };
                 if is_frame {
                     index_frames(ctx)?;
@@ -222,6 +223,22 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     }
     for name in ["HTMLIFrameElement", "HTMLFrameElement", "HTMLObjectElement"] {
         let proto = prototype(ctx, name)?;
+        if name != "HTMLFrameElement" {
+            let get = ctx.new_native_fn("getSVGDocument",0,Rc::new(move |ctx,el,_| {
+                reflection::checked_receiver(ctx,&el,name)?;
+                let _host = enter_host(ctx);
+                let doc = proxy::content(ctx,&el,"contentDocument")?;
+                if !doc.boolean_value(ctx) {return Ok(Null);}
+                let root = ctx.member_get(&doc,"documentElement")?;
+                if root.boolean_value(ctx)
+                    && matches!(ctx.member_get(&root,"localName")?,Value::Str(s) if &*s == "svg")
+                    && matches!(ctx.member_get(&root,"namespaceURI")?,Value::Str(s) if &*s == "http://www.w3.org/2000/svg") {
+                    return Ok(doc);
+                }
+                Ok(Null)
+            }));
+            hidden(ctx, &proto, "getSVGDocument", get)?;
+        }
         for key in ["contentWindow", "contentDocument"] {
             let get = ctx.new_native_fn(
                 key,
