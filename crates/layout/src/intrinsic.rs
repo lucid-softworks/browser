@@ -242,6 +242,48 @@ pub(crate) fn intrinsic_width_for(
         return edges + vertical_block_size(boxx, measurer);
     }
 
+    // A row-major grid with auto columns contributes the widest item
+    // in each column, not just the largest child across the whole grid.
+    if let Some(cs) = style_of(boxx, styles).filter(|cs| {
+        matches!(
+            cs.display,
+            style::Display::Grid | style::Display::InlineGrid
+        ) && cs.grid_template_columns.len() > 1
+            && cs
+                .grid_template_columns
+                .iter()
+                .all(|t| *t == style::TrackSize::Auto)
+            && !cs.grid_lanes
+            && cs.grid_areas.is_none()
+    }) {
+        let mut items = boxx
+            .children
+            .iter()
+            .filter(|c| !is_out_of_flow(c, styles))
+            .collect::<Vec<_>>();
+        if items.iter().all(|item| {
+            matches!(
+                item.content,
+                BoxContent::Block | BoxContent::Image(_) | BoxContent::Widget(_)
+            ) && style_of(item, styles)
+                .is_some_and(|s| s.grid_column.is_none() && s.grid_row.is_none())
+        }) {
+            items.sort_by_key(|item| style_of(item, styles).map_or(0, |s| s.order));
+            let count = cs.grid_template_columns.len();
+            let mut widths = vec![0f32; count];
+            for (i, item) in items.into_iter().enumerate() {
+                let m = item.dimensions.margin;
+                let size = if minimum {
+                    crate::table::cell_min_content_width(item, styles, measurer)
+                } else {
+                    intrinsic_width(item, styles, measurer)
+                };
+                widths[i % count] = widths[i % count].max(size + m.left + m.right);
+            }
+            return edges + widths.iter().sum::<f32>() + cs.column_gap * (count - 1) as f32;
+        }
+    }
+
     // Flex items contribute separately, even when their original display
     // was inline. A column stacks them instead of concatenating their text.
     if let Some(cs) = style_of(boxx, styles) {

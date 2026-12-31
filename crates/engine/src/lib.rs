@@ -5722,6 +5722,44 @@ mod tests {
         );
     }
     #[test]
+    fn flex_basis_accounts_for_each_auto_grid_column() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            main {display:flex} section {display:grid;grid-template-columns:auto auto;gap:8px}
+            i {width:40px} b {width:60px} aside {flex:1}
+            </style><main><section><i></i><b></b><b></b><i></i></section><aside></aside></main>"#,
+            "grid-intrinsic-flex.html",
+            500,
+            150,
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('section').getBoundingClientRect().width"),
+            "128"
+        );
+    }
+
+    #[test]
+    fn nested_column_subgrids_share_tracks_and_center_ordered_items() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            main,section,article {display:grid}
+            main {width:400px;column-gap:16px;grid-template-columns:minmax(calc(70px + clamp(8px,10px,12px)),max-content) minmax(0,1fr)}
+            section,article {grid-column:1/-1;grid-template-columns:subgrid}
+            article {padding:0 10px;min-height:40px;align-items:center}
+            time {order:-1} span,time {height:20px}
+            </style><main><section><article><span>News</span><time>Date</time></article></section></main>"#,
+            "nested-column-subgrids.html",
+            800,
+            200,
+        );
+        assert_eq!(e.console_eval(r#"(() => {
+            const rect = s => document.querySelector(s).getBoundingClientRect();
+            const row = rect("article"), date = rect("time"), text = rect("span");
+            return [date.left-row.left,date.width,text.left-row.left,text.width,text.top-row.top,getComputedStyle(document.querySelector("time")).gridTemplateColumns].join(",");
+        })()"#), "10,70,96,294,10,none");
+    }
+
+    #[test]
     fn grid_max_content_flex_tracks_freeze_at_intrinsic_width() {
         let mut e = load_rendered(
             r#"<!doctype html><style>

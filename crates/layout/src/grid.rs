@@ -74,7 +74,21 @@ pub(crate) fn layout_grid(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) -> f32 {
-    let cs = style_of(boxx, styles).cloned().unwrap_or_default();
+    let mut cs = style_of(boxx, styles).cloned().unwrap_or_default();
+    if let Some(area) = boxx.subgrid_columns.take() {
+        let (mut widths, gap) = *area;
+        // The outer lines coincide with the parent's. Consume the item's
+        // padding, borders and margins at the two outside edges only.
+        let d = &boxx.dimensions;
+        if let Some(first) = widths.first_mut() {
+            *first = (*first - d.padding.left - d.border.left - d.margin.left).max(0.);
+        }
+        if let Some(last) = widths.last_mut() {
+            *last = (*last - d.padding.right - d.border.right - d.margin.right).max(0.);
+        }
+        cs.grid_template_columns = widths.into_iter().map(style::TrackSize::Px).collect();
+        cs.column_gap = gap;
+    }
     let mut content = boxx.dimensions.content;
 
     // In-flow item indices.
@@ -146,20 +160,21 @@ pub(crate) fn layout_grid(
     };
     items.sort_by_key(|&i| {
         if row_lanes {
-            return 0;
+            return (0, 0);
         }
-        let cs = style_of(&boxx.children[i], styles)
-            .cloned()
-            .unwrap_or_default();
+        let Some(cs) = style_of(&boxx.children[i], styles) else {
+            return (2, 0);
+        };
         let row = placement_to_cell(cs.grid_row, num_rows).0.is_some();
         let col = placement_to_cell(cs.grid_column, explicit_cols).0.is_some();
-        if row && col {
+        let phase = if row && col {
             0
         } else if row {
             1
         } else {
             2
-        }
+        };
+        (phase, cs.order)
     });
     for &i in &items {
         let child = &mut boxx.children[i];
@@ -456,6 +471,15 @@ pub(crate) fn layout_grid(
     let mut mbox_h: Vec<f32> = vec![0.0; boxx.children.len()];
     for p in &placed {
         let w = cell_width(p);
+        let item = &mut boxx.children[p.idx];
+        if style_of(item, styles).is_some_and(|s| {
+            s.extra_properties
+                .get("grid-template-columns")
+                .is_some_and(|v| v == "subgrid")
+        }) {
+            let end = (p.col + p.col_span).min(num_cols);
+            item.subgrid_columns = Some(Box::new((col_widths[p.col..end].to_vec(), cs.column_gap)));
+        }
         // Keep the structural children intact for final placement, notably nested table rows.
         let mut probe = boxx.children[p.idx].clone();
         let child = &mut probe;
@@ -547,7 +571,8 @@ pub(crate) fn layout_grid(
     // the intrinsic grid height. Resolve them once against that content box
     // without feeding the result (including overflow) back into its height.
     let total_h = container_h.unwrap_or_else(|| {
-        row_heights.iter().sum::<f32>() + cs.row_gap * gap_count(&row_tmpl) as f32
+        let natural = row_heights.iter().sum::<f32>() + cs.row_gap * gap_count(&row_tmpl) as f32;
+        clamp_height(boxx, natural, 0., styles)
     });
     if container_h.is_none() {
         for (height, track) in row_heights.iter_mut().zip(&row_tmpl) {
