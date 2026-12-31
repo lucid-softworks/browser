@@ -430,7 +430,9 @@ pub(super) fn validated(mut meta: ResponseMeta, resp: &ureq::Response) -> Option
     if resp.status() != 304 || resp.get_url() != meta.final_url {
         return None;
     }
-    if let Some((_, tag)) = meta.headers.iter().find(|(name, _)| name == "etag") {
+    let etag = meta.headers.iter().find(|(name, _)| name == "etag");
+    let tagged = etag.is_some();
+    if let Some((_, tag)) = etag {
         if resp.all("ETag").len() != 1 || resp.header("ETag")? != tag {
             return None;
         }
@@ -439,9 +441,16 @@ pub(super) fn validated(mut meta: ResponseMeta, resp: &ureq::Response) -> Option
         let name = name.to_ascii_lowercase();
         match name.as_str() {
             "connection" | "keep-alive" | "transfer-encoding" => continue,
+            // Some servers describe the empty 304 rather than the selected
+            // representation. Keep the original length after ETag confirmation.
+            "content-length" if tagged && resp.all("Content-Length") == ["0"] => continue,
+            // Transport advertisements and per-request trace identifiers
+            // can change independently of the selected representation.
             field
-                if matches!(field, "date" | "age" | "expires")
-                    || field.ends_with("-request-id") =>
+                if matches!(
+                    field,
+                    "date" | "age" | "expires" | "alt-svc" | "x-guploader-uploadid"
+                ) || field.ends_with("-request-id") =>
             {
                 meta.headers.retain(|(k, _)| k != &name);
                 let value = resp.header(&name)?.to_owned();
@@ -832,6 +841,24 @@ mod tests {
             &response(304, tag, "Content-Security-Policy: default-src 'none'")
         )
         .is_none());
+        let mut saved = hit.clone();
+        saved.headers.push(("content-length".into(), "1".into()));
+        let refreshed = validated(
+            saved.clone(),
+            &response(
+                304,
+                tag,
+                "Content-Length: 0\r\nAlt-Svc: h3=\":443\"\r\nX-GUploader-UploadID: next",
+            ),
+        )
+        .unwrap();
+        assert!(refreshed
+            .headers
+            .contains(&("content-length".into(), "1".into())));
+        assert!(refreshed
+            .headers
+            .contains(&("x-guploader-uploadid".into(), "next".into())));
+        assert!(validated(saved, &response(304, tag, "Content-Length: 2")).is_none());
         assert!(validated(hit, &check).is_some());
         invalidate(&bytes);
     }
