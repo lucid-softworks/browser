@@ -983,7 +983,7 @@ impl NavigationCss {
             } else {
                 let result = match download {
                     Some(job) => job.join().expect("stylesheet download stopped"),
-                    None => net::fetch_blocking_stylesheet(url),
+                    None => net::fetch_page_resource(url),
                 };
                 match result {
                     Ok(resp) => (resp.body, resp.content_type),
@@ -1725,7 +1725,7 @@ pub(crate) fn load_images_cached(
                         let _scope = observer.enter();
                         std::iter::from_fn(|| queue.lock().unwrap().next())
                             .map(|(node, url, is_object)| {
-                                let r = net::fetch(&url).and_then(|resp| {
+                                let r = net::fetch_page_resource(&url).and_then(|resp| {
                                     decode_src(
                                         &resp.body,
                                         &resp.content_type,

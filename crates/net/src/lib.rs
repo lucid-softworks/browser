@@ -1123,15 +1123,16 @@ pub fn request_ext(
     buffered_request(method, url, body, headers, RequestKind::Resource, opts)
 }
 
-/// Give the synchronous stylesheet and its imports first use of the
-/// document's idle connection. Parallel siblings keep their own pool.
-pub fn fetch_blocking_stylesheet(url: &str) -> Result<Response, String> {
+/// Fetch blocking stylesheets and page images in the document pool.
+/// Conditional GETs require explicit redirects, so using this pool on
+/// the initial request also leaves its connection available to validators.
+pub fn fetch_page_resource(url: &str) -> Result<Response, String> {
     buffered_request(
         "GET",
         url,
         None,
         &[],
-        RequestKind::BlockingStyle,
+        RequestKind::PageResource,
         RequestOpts::default(),
     )
 }
@@ -1274,7 +1275,7 @@ type MediaReader = Box<dyn Read + Send + Sync>;
 enum RequestKind<'a> {
     Media(&'a OnceLock<MediaReader>),
     Resource,
-    BlockingStyle,
+    PageResource,
     Bounded(usize),
     Navigation(Option<std::time::Instant>),
 }
@@ -1285,7 +1286,7 @@ const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 // has its own caller-supplied deadline and a media stream can outlive it.
 fn request_deadline(kind: RequestKind, start: std::time::Instant) -> Option<std::time::Instant> {
     match kind {
-        RequestKind::Resource | RequestKind::BlockingStyle | RequestKind::Bounded(_) => {
+        RequestKind::Resource | RequestKind::PageResource | RequestKind::Bounded(_) => {
             Some(start + REQUEST_TIMEOUT)
         }
         RequestKind::Navigation(end) => end,
@@ -1611,7 +1612,7 @@ fn request_streaming_inner(
     // a missing response. Fetch/XHR and navigations need the actual body.
     let missing_key = memory_key.filter(|_| {
         anonymous
-            && matches!(kind, RequestKind::Resource | RequestKind::BlockingStyle)
+            && matches!(kind, RequestKind::Resource | RequestKind::PageResource)
             && !url.contains('@')
             && url.len() <= 4096
     });
@@ -1636,8 +1637,8 @@ fn request_streaming_inner(
         })
     };
     // ureq ties redirect policy to the pool. Follow hops explicitly for
-    // both document and blocking CSS requests, selecting cookies per URL.
-    let manual_redirects = navigation || matches!(kind, RequestKind::BlockingStyle);
+    // documents and their page resources, selecting cookies per URL.
+    let manual_redirects = navigation || matches!(kind, RequestKind::PageResource);
     let mut conditional =
         memory_key.and_then(|key| revisit::conditional(key, url, navigation, &cookie_header));
     let mut destination = conditional
@@ -2895,7 +2896,7 @@ mod tests {
         let start = Instant::now();
         for kind in [
             RequestKind::Resource,
-            RequestKind::BlockingStyle,
+            RequestKind::PageResource,
             RequestKind::Bounded(64),
         ] {
             let end = request_deadline(kind, start).unwrap();
@@ -3057,7 +3058,7 @@ mod tests {
     }
 
     #[test]
-    fn blocking_css_and_import_reuse_the_document_socket() {
+    fn css_import_and_images_reuse_the_document_socket() {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -3070,6 +3071,7 @@ mod tests {
                 ("/", "doc"),
                 ("/main.css", "@import 'base.css';"),
                 ("/base.css", "body{}"),
+                ("/banner.gif", "image"),
             ] {
                 let mut lines = BufReader::new(&connection).lines().map(Result::unwrap);
                 assert_eq!(lines.next().unwrap(), format!("GET {path} HTTP/1.1"));
@@ -3079,23 +3081,29 @@ mod tests {
         });
         fetch_navigation(&format!("{origin}/"), &mut |_| {}).unwrap();
         assert_eq!(
-            fetch_blocking_stylesheet(&format!("{origin}/main.css"))
+            fetch_page_resource(&format!("{origin}/main.css"))
                 .unwrap()
                 .body,
             b"@import 'base.css';"
         );
         assert_eq!(
-            fetch_blocking_stylesheet(&format!("{origin}/base.css"))
+            fetch_page_resource(&format!("{origin}/base.css"))
                 .unwrap()
                 .body,
             b"body{}"
+        );
+        assert_eq!(
+            fetch_page_resource(&format!("{origin}/banner.gif"))
+                .unwrap()
+                .body,
+            b"image"
         );
         server.join().unwrap();
     }
 
     #[test]
-    fn blocking_stylesheet_reselects_cookies_after_redirect() {
-        check_redirect_cookies(|url| fetch_blocking_stylesheet(url).unwrap().final_url);
+    fn page_resource_reselects_cookies_after_redirect() {
+        check_redirect_cookies(|url| fetch_page_resource(url).unwrap().final_url);
     }
 
     #[test]

@@ -64,7 +64,7 @@ pub(super) fn fetch(
     }
     let deadline = match kind {
         RequestKind::Navigation(d) => d,
-        RequestKind::Resource | RequestKind::BlockingStyle => None,
+        RequestKind::Resource | RequestKind::PageResource => None,
         RequestKind::Bounded(_) | RequestKind::Media(_) => return Err(failure()),
     };
     let target = target(input)?;
