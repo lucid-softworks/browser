@@ -6770,6 +6770,23 @@ mod tests {
     }
 
     #[test]
+    fn inline_image_bottom_aligns_with_adjacent_heading_baseline() {
+        let mut doc = dom::Document::new();
+        let heading = doc.append_element(doc.root(), "h1");
+        let link = doc.append_element(heading, "a");
+        let img = doc.append_element(link, "img");
+        doc.append_child(heading, dom::NodeData::Text(" Heading".into()));
+        let styles = style::cascade(&doc, &[]);
+        let sizes = HashMap::from([(img, (128., 128.))]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &sizes, None);
+        let image = rect_of(&tree, img);
+        let run = collect_text_box_list(&tree)[0];
+        let text = run.dimensions.content;
+        assert!((text.y + crate::flex::text_baseline(run) - image.y - image.height).abs() < 0.01);
+        assert!(text.height < image.height);
+    }
+
+    #[test]
     fn relative_inline_image_moves_without_advancing_the_next_image() {
         let mut doc = dom::Document::new();
         let body = doc.append_element(doc.root(), "body");
