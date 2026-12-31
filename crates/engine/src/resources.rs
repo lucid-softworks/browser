@@ -698,10 +698,10 @@ impl<'scope, 'env> SheetParsers<'scope, 'env> {
                 if let Some(rx) = wait {
                     // A stalled first sheet must not serialize the downloads.
                     let _ = rx.recv_timeout(std::time::Duration::from_millis(200));
-                    net::fetch_page_resource(&target)
-                } else {
-                    net::fetch(&target)
                 }
+                // Even an independent sibling may reuse the document socket,
+                // e.g. when a third-party font sheet precedes the site's CSS.
+                net::fetch_page_resource(&target)
             }) {
                 self.downloads.insert(url.to_owned(), job);
             }
@@ -2872,6 +2872,50 @@ mod sheet_parser_tests {
             "http://example.org/a.css",
             "http://example.org/b.css"
         ));
+    }
+
+    #[test]
+    fn independent_sheet_reuses_the_document_connection() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            drop(listener); // Only the original connection can serve the sheet.
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            for (path, body) in [("/", "document"), ("/site.css", "p{color:red}")] {
+                let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+                assert_eq!(lines.next().unwrap().split_whitespace().nth(1), Some(path));
+                lines.take_while(|line| !line.is_empty()).for_each(drop);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        assert!(net::navigate_with_body(&base, None, None, &mut |_, _| {}).is_ok());
+        let url = format!("{base}site.css");
+        std::thread::scope(|scope| {
+            let mut sheets = SheetParsers::new(scope);
+            sheets.start_siblings(
+                ["https://fonts.example.org/font.css", url.as_str()].into_iter(),
+                &NavigationCss::default(),
+                &SheetVisits::default(),
+            );
+            let response = sheets
+                .downloads
+                .remove(&url)
+                .unwrap()
+                .join()
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.body, b"p{color:red}");
+        });
+        server.join().unwrap();
     }
 
     #[test]
