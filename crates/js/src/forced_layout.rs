@@ -293,22 +293,30 @@ pub(super) fn isolated_size(state: &HostState, id: dom::NodeId) -> Option<(f32, 
         }
         root = parent;
     };
-    if doc.get(body).children.first() != Some(&root)
-        || !matches!(&doc.get(root).data,dom::NodeData::Element(e) if e.attrs.get("style").is_some_and(|s|s.contains("visibility")))
+    if !matches!(&doc.get(root).data,dom::NodeData::Element(e) if e.attrs.get("style").is_some_and(|s|s.contains("visibility") || s.contains("absolute")))
     {
         return None;
     }
     let sheets = state.author_sheets(&doc);
     let styles = style::cascade_branch(&doc, &sheets, root)?;
     let cs = styles.get(&root)?;
-    if cs.visibility != style::Visibility::Hidden || cs.width.is_none() || cs.height.is_none() {
+    // An absolutely positioned probe with definite dimensions is out of
+    // flow even when appended after the page content. Static probes must
+    // precede siblings so earlier floats cannot affect their geometry.
+    let absolute = cs.position == style::Position::Absolute;
+    if cs.width.is_none()
+        || cs.height.is_none()
+        || (!absolute
+            && (cs.visibility != style::Visibility::Hidden
+                || doc.get(body).children.first() != Some(&root)))
+    {
         return None;
     }
     // In flex/grid/table layout later siblings can affect the probe's size.
     for n in [root, body, doc.get(body).parent?] {
         let style = styles.get(&n)?;
         if style.display != style::Display::Block
-            || style.position != style::Position::Static
+            || (style.position != style::Position::Static && !(n == root && absolute))
             || style.float != style::Float::None
             || style.transform.is_some()
             || style.writing_mode != style::WritingMode::HorizontalTb
@@ -385,6 +393,28 @@ pub(crate) fn ensure_layout_fresh(state: &HostState) {
 mod tests {
     use super::*;
     use layout::TextMeasurer;
+
+    #[test]
+    fn appended_absolute_probe_matches_full_layout_and_leaves_geometry_dirty() {
+        use crate::*;
+        let doc = html::parse(&format!(
+            r#"<html><body>{}<div style="position:absolute;top:0;left:-9999px;width:0;height:0"><div style="width:10px;padding:2px;border:1px solid"></div></div></body></html>"#,
+            "<aside>before</aside>".repeat(1100)
+        ));
+        let id = (0..doc.len())
+            .rev()
+            .map(dom::NodeId)
+            .find(|&id| matches!(&doc.get(id).data,dom::NodeData::Element(e) if e.tag=="div"))
+            .unwrap();
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        state.bump_dom_version();
+        let size = isolated_size(&state, id).unwrap();
+        assert_eq!(size.0, 16.);
+        assert!(state.layout_rects.borrow().is_empty());
+        ensure_layout_fresh(&state);
+        let (_, _, w, h) = state.layout_rects.borrow()[&id.0];
+        assert_eq!(size, (w, h));
+    }
 
     #[test]
     fn isolated_offset_dimensions_match_full_layout_without_overwriting_geometry() {

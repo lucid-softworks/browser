@@ -224,8 +224,10 @@ pub fn restyle_edits(
             if b.tag == "img" && matches!(name.as_str(), "height" | "width" | "src") {
                 reflow = true;
             } else {
-                let local = matches!(name.as_str(), "style" | "hidden" | "class")
-                    || name.starts_with("aria-")
+                let local = matches!(
+                    name.as_str(),
+                    "style" | "hidden" | "class" | "tabindex" | "role"
+                ) || name.starts_with("aria-")
                     || (name.starts_with("data-")
                         && !matches!(name.as_str(), "data-base-url" | "data-frame-host"))
                     || (b.tag.contains('-')
@@ -233,7 +235,7 @@ pub fn restyle_edits(
                         && !name.starts_with("data-")
                         && !matches!(
                             name.as_str(),
-                            "id" | "lang" | "dir" | "is" | "slot" | "tabindex" | "xml:lang"
+                            "id" | "lang" | "dir" | "is" | "slot" | "xml:lang"
                         ));
                 if !local {
                     return None;
