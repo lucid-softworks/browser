@@ -1368,18 +1368,21 @@ pub(crate) fn refresh_images(
 
 #[derive(Default)]
 pub(crate) struct ImageBatch {
+    pub(crate) after_css: Option<std::sync::mpsc::Receiver<()>>,
     targets: Vec<(dom::NodeId, String, bool)>,
     aliases: Vec<(dom::NodeId, dom::NodeId)>,
 }
 
 impl ImageBatch {
-    // Only queue a lone same-origin image behind blocking CSS. Other
-    // origins and batches can benefit from opening parallel connections.
+    // Reserve the document connection for the first image in a small
+    // batch. Large batches already use a separate pool.
     pub(crate) fn can_follow_stylesheet(&self, doc: &dom::Document, base: &str) -> bool {
-        let [(.., url, false)] = self.targets.as_slice() else {
+        let [(.., url, false), ..] = self.targets.as_slice() else {
             return false;
         };
-        if !can_share_https_connection(base, url) {
+        if self.targets.len() > MAX_CONCURRENT_IMAGE_FETCHES
+            || !can_share_https_connection(base, url)
+        {
             return false;
         }
         (0..doc.len()).any(|i| {
@@ -1581,7 +1584,11 @@ pub(crate) fn prepare_images(
         false
     });
     *sources = next;
-    ImageBatch { targets, aliases }
+    ImageBatch {
+        targets,
+        aliases,
+        after_css: None,
+    }
 }
 
 // Limit retained raster data across refreshes. Temporary decoder allocations
@@ -1732,7 +1739,11 @@ pub(crate) fn load_images(
 }
 
 pub(crate) fn load_images_cached(
-    ImageBatch { targets, aliases }: ImageBatch,
+    ImageBatch {
+        targets,
+        aliases,
+        mut after_css,
+    }: ImageBatch,
     base: &str,
     console: &mut Vec<String>,
     images: &mut PageImages,
@@ -1790,17 +1801,15 @@ pub(crate) fn load_images_cached(
 
     if !net_targets.is_empty() {
         // Share work so a slow response doesn't stall a whole chunk of thumbnails.
-        // Keep a burst of images from taking the document socket before
-        // blocking CSS. The separate pool can run a sixth worker while the
-        // document pool handles styles. Small batches retain warm validators.
-        let burst = net_targets.len() > MAX_CONCURRENT_IMAGE_FETCHES;
-        let fetch = if burst {
-            net::fetch_batch_image
-        } else {
-            net::fetch_page_resource
-        };
+        // While CSS owns the document connection, start the other images
+        // in the batch pool. Only one worker waits, outside the queue lock.
+        let separate = after_css.is_some() || net_targets.len() > MAX_CONCURRENT_IMAGE_FETCHES;
         let n_threads = net_targets.len().min(MAX_CONCURRENT_IMAGE_FETCHES + 1);
-        let queue = std::sync::Mutex::new(net_targets.into_iter());
+        let queue = std::sync::Mutex::new(
+            net_targets
+                .into_iter()
+                .map(move |target| (target, after_css.take())),
+        );
         std::thread::scope(|s| {
             let handles: Vec<_> = (0..n_threads)
                 .map(|_| {
@@ -1809,7 +1818,16 @@ pub(crate) fn load_images_cached(
                     s.spawn(move || {
                         let _scope = observer.enter();
                         std::iter::from_fn(|| queue.lock().unwrap().next())
-                            .map(|(node, url, is_object)| {
+                            .map(|((node, url, is_object), wait)| {
+                                let fetch = if let Some(rx) = wait {
+                                    // A stalled sheet must not block image loading indefinitely.
+                                    let _ = rx.recv_timeout(std::time::Duration::from_millis(200));
+                                    net::fetch_page_resource
+                                } else if separate {
+                                    net::fetch_batch_image
+                                } else {
+                                    net::fetch_page_resource
+                                };
                                 let r = fetch(&url).and_then(|resp| {
                                     decode_src(
                                         &resp.body,
@@ -2858,7 +2876,7 @@ mod sheet_parser_tests {
     }
 
     #[test]
-    fn lone_image_can_follow_css_only_on_the_same_https_origin() {
+    fn leading_image_can_follow_css_only_on_the_same_https_origin() {
         let base = "https://example.org/";
         let doc = html::parse("<link rel=stylesheet href=/site.css><img src=/logo.png>");
         let mut batch = ImageBatch::default();
@@ -2874,7 +2892,15 @@ mod sheet_parser_tests {
             &html::parse("<link rel=stylesheet href=https://cdn.example.org/a.css>"),
             base
         ));
-        batch.targets.push(image);
+        batch.targets.push((
+            dom::NodeId(2),
+            "https://example.org/other.png".into(),
+            false,
+        ));
+        assert!(batch.can_follow_stylesheet(&doc, base));
+        batch
+            .targets
+            .resize(MAX_CONCURRENT_IMAGE_FETCHES + 1, image);
         assert!(!batch.can_follow_stylesheet(&doc, base));
     }
 
