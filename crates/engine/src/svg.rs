@@ -271,39 +271,70 @@ fn span(surf: &mut Surface, sx: f32, ex: f32, y: i32, sample: &impl Fn(i32, i32)
     }
 }
 
-/// Stroke a polyline as a chain of thick quads (square caps/joins — approximate).
+/// Fill all segments and joins together with the same winding. This covers
+/// gaps on the outside of curves without blending translucent overlaps twice.
 fn stroke_polyline(surf: &mut Surface, pts: &[(f32, f32)], width: f32, color: Color, closed: bool) {
     if color.a == 0 || pts.len() < 2 {
         return;
     }
-    let hw = (width.max(0.1)) / 2.0;
-    let n = pts.len();
-    let segs = if closed { n } else { n - 1 };
-    for k in 0..segs {
+    let hw = width.max(0.1) / 2.0;
+    let mut parts = Vec::new();
+    let mut first = None;
+    let mut previous = None;
+    for k in 0..pts.len() - usize::from(!closed) {
         let (ax, ay) = pts[k];
-        let (bx, by) = pts[(k + 1) % n];
+        let (bx, by) = pts[(k + 1) % pts.len()];
         let dx = bx - ax;
         let dy = by - ay;
         let len = (dx * dx + dy * dy).sqrt();
-        let quad = if len <= 1e-4 {
-            [
-                (ax - hw, ay - hw),
-                (ax + hw, ay - hw),
-                (ax + hw, ay + hw),
-                (ax - hw, ay + hw),
-            ]
-        } else {
-            let nx = -dy / len * hw;
-            let ny = dx / len * hw;
-            [
-                (ax + nx, ay + ny),
-                (bx + nx, by + ny),
-                (bx - nx, by - ny),
-                (ax - nx, ay - ny),
-            ]
-        };
-        fill_subpaths(surf, std::slice::from_ref(&quad.to_vec()), color, false);
+        if len <= 1e-4 {
+            continue;
+        }
+        let normal = (-dy / len, dx / len);
+        first.get_or_insert(normal);
+        if let Some(prev) = previous {
+            stroke_join(&mut parts, (ax, ay), prev, normal, hw);
+        }
+        previous = Some(normal);
+        let (nx, ny) = (normal.0 * hw, normal.1 * hw);
+        parts.push(vec![
+            (ax + nx, ay + ny),
+            (bx + nx, by + ny),
+            (bx - nx, by - ny),
+            (ax - nx, ay - ny),
+        ]);
     }
+    if let (true, Some(last), Some(start)) = (closed, previous, first) {
+        stroke_join(&mut parts, pts[0], last, start, hw);
+    }
+    fill_subpaths(surf, &parts, color, false);
+}
+
+fn stroke_join(
+    parts: &mut Vec<Vec<(f32, f32)>>,
+    (x, y): (f32, f32),
+    a: (f32, f32),
+    b: (f32, f32),
+    hw: f32,
+) {
+    let turn = a.0 * b.1 - a.1 * b.0;
+    if turn == 0.0 {
+        return;
+    }
+    let offset = -turn.signum() * hw;
+    let mut join = vec![(x, y), (x + a.0 * offset, y + a.1 * offset)];
+    // The squared miter ratio is 2 / (1 + cos(turn)). Bevel beyond
+    // SVG's default miter limit of 4, including near-reversals.
+    let denom = 1.0 + a.0 * b.0 + a.1 * b.1;
+    if denom >= 2.0 / 16.0 {
+        let scale = offset / denom;
+        join.push((x + (a.0 + b.0) * scale, y + (a.1 + b.1) * scale));
+    }
+    join.push((x + b.0 * offset, y + b.1 * offset));
+    if turn > 0.0 {
+        join.reverse();
+    }
+    parts.push(join);
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -2210,6 +2241,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stroke_joins_cover_outer_corners_and_blend_once() {
+        let mut surf = Surface::new(20, 20);
+        let color = Color {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 128,
+        };
+        let square = [
+            (5., 5.),
+            (15., 5.),
+            (15., 5.),
+            (15., 15.),
+            (5., 15.),
+            (5., 5.),
+        ];
+        for points in [square.to_vec(), square.into_iter().rev().collect()] {
+            surf.px.fill(0);
+            stroke_polyline(&mut surf, &points, 4., color, true);
+            for y in 0..20 {
+                for x in 0..20 {
+                    let inside = |r: std::ops::Range<usize>| r.contains(&x) && r.contains(&y);
+                    let alpha = if inside(3..17) && !inside(7..13) {
+                        128
+                    } else {
+                        0
+                    };
+                    assert_eq!(surf.px[(y * 20 + x) * 4 + 3], alpha, "at {x}, {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sharp_stroke_turn_bevels_without_a_spike() {
+        let mut surf = Surface::new(40, 20);
+        stroke_polyline(
+            &mut surf,
+            &[(2., 9.), (20., 10.), (2., 11.)],
+            6.,
+            Color {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+            false,
+        );
+        assert_eq!(surf.px[(10 * 40 + 19) * 4 + 3], 255);
+        assert_eq!(surf.px[(10 * 40 + 30) * 4 + 3], 0);
+    }
+
+    #[test]
     fn scanlines_admit_and_retire_edges_at_pixel_centres() {
         let outer = vec![(1., -2.), (7., -2.), (7., 6.5), (1., 6.5)];
         let inner = vec![(3., 1.5), (5., 1.5), (5., 4.5), (3., 4.5)];
@@ -2541,6 +2625,25 @@ mod tests {
             (255, 0, 0, 255),
             "rect shifted to (50,50)"
         );
+    }
+
+    #[test]
+    fn scaled_circle_has_no_gaps_between_stroke_segments() {
+        let img = render(
+            r#"<svg viewBox="0 0 160 160">
+                <circle cx="80" cy="80" r="58" fill="none" stroke="black" stroke-width="34"/>
+            </svg>"#,
+            50,
+            50,
+        );
+        for y in 0..50 {
+            for x in 0..50 {
+                let radius = (x as f32 - 24.5).hypot(y as f32 - 24.5);
+                if (14.0..22.0).contains(&radius) {
+                    assert_eq!(px(&img, x, y).3, 255, "gap at {x}, {y}");
+                }
+            }
+        }
     }
 
     #[test]
