@@ -308,6 +308,19 @@ pub(super) fn navigation_tag(resp: &ureq::Response) -> bool {
 }
 
 pub(super) fn validator(resp: &ureq::Response) -> bool {
+    // Anonymous, unencoded public assets can use the same strict ETag
+    // confirmation as documents. Never serve them without a matching 304.
+    if resp.has("ETag") {
+        let mut public = false;
+        for item in resp.all("Cache-Control").iter().flat_map(|v| v.split(',')) {
+            if item.trim().eq_ignore_ascii_case("public") {
+                public = true;
+            } else if !item.trim().eq_ignore_ascii_case("no-cache") {
+                return false;
+            }
+        }
+        return public && navigation_tag(resp) && complete_representation(resp);
+    }
     resp.status() == 200
         && resp.all("Cache-Control").len() == 1
         && resp
@@ -323,15 +336,17 @@ pub(super) fn validator(resp: &ureq::Response) -> bool {
             "Clear-Site-Data",
             "Content-Range",
             "WWW-Authenticate",
-            "ETag",
         ]
         .iter()
         .any(|h| resp.has(h))
-        && resp
-            .all("Vary")
-            .iter()
-            .flat_map(|v| v.split(','))
-            .all(|v| v.trim().eq_ignore_ascii_case("accept-encoding"))
+        && complete_representation(resp)
+}
+
+fn complete_representation(resp: &ureq::Response) -> bool {
+    resp.all("Vary")
+        .iter()
+        .flat_map(|v| v.split(','))
+        .all(|v| v.trim().eq_ignore_ascii_case("accept-encoding"))
         && resp
             .header("Content-Length")
             .and_then(|v| v.parse::<usize>().ok())
@@ -731,6 +746,34 @@ mod tests {
             "https://example.org/a",
             "https://www.example.org/a"
         ));
+    }
+
+    #[test]
+    fn public_assets_require_strict_etag_revalidation() {
+        let response = |policy: &str, extra: &str| -> ureq::Response {
+            format!("HTTP/1.1 200 OK\r\nCache-Control: {policy}\r\nETag: \"one\"\r\nContent-Length: 3\r\n{extra}\r\n\r\n").parse().unwrap()
+        };
+        let policy = "public,no-cache";
+        let original = response(policy, "Vary: Accept-Encoding");
+        assert!(validator(&original));
+        assert!(expiry(&original).is_none());
+        for other in [
+            "private,no-cache",
+            "public,no-store,no-cache",
+            "public",
+            "no-cache",
+        ] {
+            assert!(!validator(&response(other, "")));
+        }
+        for extra in [
+            "Set-Cookie: id=1",
+            "Vary: Cookie",
+            "ETag: \"two\"",
+            "Content-Encoding: br",
+            "Content-Range: bytes 0-2/3",
+        ] {
+            assert!(!validator(&response(policy, extra)));
+        }
     }
 
     #[test]

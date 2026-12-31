@@ -664,7 +664,11 @@ impl<'scope, 'env> SheetParsers<'scope, 'env> {
             return;
         }
         let Some(first) = urls.next() else { return };
-        for (index, url) in urls.enumerate() {
+        let mut siblings = urls.peekable();
+        let mut index = 0;
+        while let Some(url) = siblings.next() {
+            let only_sibling = index == 0 && siblings.peek().is_none();
+            index += 1;
             if self.downloads.len() >= 5
                 || visits.seen.len() + self.downloads.len() + 1 >= MAX_EXTERNAL_STYLESHEETS
             {
@@ -680,9 +684,10 @@ impl<'scope, 'env> SheetParsers<'scope, 'env> {
             let observer = net::NetworkObserver::current();
             let target = url.to_owned();
             // A new TLS connection can cost several round trips. Give just
-            // the next sheet a chance to use the first one's socket. Other
-            // origins and remaining siblings still start immediately.
-            let wait = if index == 0
+            // a single sibling a chance to reuse the first socket. Larger
+            // groups open parallel connections anyway, so do not serialize
+            // a blocking sheet behind the first response.
+            let wait = if only_sibling
                 && self.waiting.is_none()
                 && !css.bodies.contains_key(first)
                 && can_share_https_connection(first, url)
