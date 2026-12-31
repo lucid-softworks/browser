@@ -447,11 +447,6 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
     let snapshot = state.tab().map(|tab| &tab.snapshot);
     let chrome = chrome::Chrome::new(dark);
     cx.caption_color(chrome.ink);
-    let mut insets = cx.chrome_insets();
-    // Rune can provide traffic-light bounds without a custom caption band.
-    if insets.height == 0.0 {
-        insets.leading = cx.titlebar_inset();
-    }
     let mut page = el()
         .key("page")
         .role("document")
@@ -612,7 +607,7 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
             10.0
         })
         .pb(10.0)
-        .child(chrome.toolbar(state, insets))
+        .child(chrome.toolbar(state, cx.chrome_insets()))
         .child(content.child(page.min_w(0.0).grow(1.0).h_full()));
     if let Some(select) = &state.select {
         let node_id = select.node_id;
@@ -933,11 +928,10 @@ pub fn app() -> rune::App<Browser> {
         ..AppSpec::new(browser_identity::NAME, (1120.0, 800.0), init, view)
     })
     .chrome(rune::Chrome {
-        traffic_lights: Some((15.0, 25.0)),
-        drag_regions: true,
+        full_size_content: false,
         ..rune::Chrome::default()
     })
-    .titlebar(rune::Titlebar::new(chrome::TOOLBAR_HEIGHT))
+    .titlebar(rune::Titlebar::new(chrome::TOOLBAR_HEIGHT).traffic_lights(15.0, 25.0))
     .on_ime(on_ime)
 }
 

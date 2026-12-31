@@ -647,3 +647,30 @@ fn desktop_workspace_matches_the_reference_geometry_in_both_themes() {
         assert_eq!(expanded, [10.0, 64.0, 980.0, 689.0]);
     }
 }
+
+#[test]
+fn toolbar_only_reserves_space_for_window_controls_on_the_current_platform() {
+    let mut rt = app()
+        .init(|| Browser::new(String::new(), true))
+        .headless_runtime((640.0, 400.0), Env::new(false, 1.0));
+    settle(&mut rt);
+    // A traffic-light preview can report a titlebar inset even with no caption buttons.
+    rt.set_titlebar_inset(75.0);
+    rt.set_chrome_insets(rune::ChromeInsets::default());
+    settle(&mut rt);
+    let (toggle, _) = rt.presented("sidebar-toggle").unwrap();
+    let (page, _) = rt.presented("page").unwrap();
+    let (address, _) = rt.presented("address").unwrap();
+    assert_eq!(toggle[0], page[0]);
+
+    let mut controls = rune::ChromeInsets::default();
+    controls.leading = 75.0;
+    controls.height = super::chrome::TOOLBAR_HEIGHT;
+    rt.set_chrome_insets(controls);
+    settle(&mut rt);
+    let (inset_toggle, _) = rt.presented("sidebar-toggle").unwrap();
+    let (inset_address, _) = rt.presented("address").unwrap();
+    assert!(inset_toggle[0] >= controls.leading);
+    assert!(address[2] > inset_address[2]);
+    assert_eq!(address[2] - inset_address[2], inset_toggle[0] - toggle[0]);
+}
