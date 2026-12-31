@@ -783,13 +783,19 @@ fn noto_cjk_collection_supplies_distinct_measurable_glyphs() {
 pub(crate) struct WebFontCache {
     // The initial layout and post-script layout share one set of failed requests.
     pub(crate) failed_urls: std::collections::HashSet<String>,
-    entries: Vec<(Vec<u8>, SystemFont, bool)>,
+    entries: Vec<(Vec<u8>, SystemFont, u8)>,
 }
 
 impl WebFontCache {
     pub(crate) fn begin_navigation(&mut self) {
         self.failed_urls.clear();
-        self.entries.retain_mut(|(_, _, used)| std::mem::take(used));
+        // Keep faces across one intervening page for Back navigation.
+        // Reclaim older faces first when the shared byte budget fills.
+        self.entries.retain_mut(|(_, _, age)| {
+            *age += 1;
+            *age <= 2
+        });
+        self.entries.sort_by_key(|(_, _, age)| *age);
     }
 
     pub(crate) fn decode(&mut self, bytes: Vec<u8>) -> Option<SystemFont> {
@@ -801,22 +807,22 @@ impl WebFontCache {
         if bytes.len() > BUDGET {
             return SystemFont::from_bytes(bytes);
         }
-        if let Some((_, face, used)) = self.entries.iter_mut().find(|(body, _, _)| *body == bytes) {
-            *used = true;
+        if let Some((_, face, age)) = self.entries.iter_mut().find(|(body, _, _)| *body == bytes) {
+            *age = 0;
             return Some(face.clone());
         }
         let face = SystemFont::from_bytes(bytes.clone())?;
         let mut remaining = BUDGET;
-        for (body, cached, used) in &self.entries {
-            if *used {
+        for (body, cached, age) in &self.entries {
+            if *age == 0 {
                 remaining -= cost(body.len(), cached);
             }
         }
         let Some(mut spare) = remaining.checked_sub(cost(bytes.len(), &face)) else {
             return Some(face);
         };
-        self.entries.retain(|(body, cached, used)| {
-            if *used {
+        self.entries.retain(|(body, cached, age)| {
+            if *age == 0 {
                 return true;
             }
             if let Some(left) = spare.checked_sub(cost(body.len(), cached)) {
@@ -826,7 +832,7 @@ impl WebFontCache {
                 false
             }
         });
-        self.entries.push((bytes, face.clone(), true));
+        self.entries.push((bytes, face.clone(), 0));
         Some(face)
     }
 }
@@ -871,6 +877,11 @@ fn web_font_reuse_requires_identical_bytes_and_recent_use() {
     assert_eq!(next.weight_range, (400, 400));
     cache.begin_navigation();
     cache.begin_navigation();
+    let back = cache.decode(bytes.to_vec()).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first.font, &back.font));
+    for _ in 0..3 {
+        cache.begin_navigation();
+    }
     assert!(cache.entries.is_empty());
 }
 

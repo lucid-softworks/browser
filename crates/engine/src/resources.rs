@@ -1653,9 +1653,9 @@ impl RasterCache {
     }
 
     fn decode(&self, url: &str, bytes: &[u8], svg: bool) -> Option<std::sync::Arc<DecodedImage>> {
-        // Keep room for both photographs and intrinsic SVG samples on
-        // revisits. Cache residency is bounded separately from page usage.
-        self.decode_with_limit(url, bytes, svg, MAX_IMAGE_BYTES / 4)
+        // Keep the usual quarter-page budget for small images. Allow one
+        // larger raster to share a hard half-page ceiling on revisits.
+        self.decode_with_limit(url, bytes, svg, MAX_IMAGE_BYTES / 4, MAX_IMAGE_BYTES / 2)
     }
 
     fn decode_with_limit(
@@ -1664,6 +1664,7 @@ impl RasterCache {
         bytes: &[u8],
         svg: bool,
         limit: usize,
+        ceiling: usize,
     ) -> Option<std::sync::Arc<DecodedImage>> {
         {
             let mut entries = self.0.lock().unwrap();
@@ -1682,7 +1683,7 @@ impl RasterCache {
         } else {
             decode_image(bytes)?
         });
-        if image.animation.is_none() && bytes.len() + image.rgba.len() + url.len() <= limit {
+        if image.animation.is_none() && bytes.len() + image.rgba.len() + url.len() <= ceiling {
             let entry = CachedRaster {
                 svg,
                 url: url.to_owned(),
@@ -1690,9 +1691,26 @@ impl RasterCache {
                 image: image.clone(),
             };
             let mut entries = self.0.lock().unwrap();
-            let mut total = entry.bytes() + entries.iter().map(CachedRaster::bytes).sum::<usize>();
-            while entries.len() >= 256 || total > limit {
-                total -= entries.pop_front().unwrap().bytes();
+            // Two oversized entries cannot coexist. Replace the old one
+            // directly so it doesn't force eviction of all smaller icons.
+            if entry.bytes() > limit {
+                entries.retain(|e| e.bytes() <= limit);
+            }
+            let mut total = entry.bytes();
+            let mut large = if total > limit { total } else { 0 };
+            for cached in entries.iter() {
+                let size = cached.bytes();
+                total += size;
+                if size > limit {
+                    large = size;
+                }
+            }
+            while entries.len() >= 256 || total > ceiling || total - large > limit {
+                let size = entries.pop_front().unwrap().bytes();
+                total -= size;
+                if size > limit {
+                    large = 0;
+                }
             }
             entries.push_back(entry);
         }
@@ -2687,7 +2705,11 @@ mod image_budget_tests {
         let cache = RasterCache::default();
         let svg = br#"<svg width="4" height="4"/>"#;
         let limit = svg.len() + 4 * 4 * 4 + 1;
-        let load = |url| cache.decode_with_limit(url, svg, true, limit).unwrap();
+        let load = |url| {
+            cache
+                .decode_with_limit(url, svg, true, limit, limit)
+                .unwrap()
+        };
         let first = load("a");
         assert!(std::sync::Arc::ptr_eq(&first, &load("a")));
         let second = load("b");
@@ -2698,6 +2720,39 @@ mod image_budget_tests {
         let large = load("long");
         assert!(!std::sync::Arc::ptr_eq(&large, &load("long")));
         assert!(std::sync::Arc::ptr_eq(&hot, &load("b")));
+    }
+
+    #[test]
+    fn raster_cache_shares_a_bounded_allowance_with_one_large_image() {
+        let cache = RasterCache::default();
+        let png = |side| {
+            let mut data = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(side, side)
+                .write_to(&mut data, image::ImageFormat::Png)
+                .unwrap();
+            data.into_inner()
+        };
+        let small = png(2);
+        let large = png(16);
+        let limit = small.len() + 16 + 1;
+        let ceiling = limit + large.len() + 1024 + 1;
+        let load = |url, bytes: &[u8]| {
+            cache
+                .decode_with_limit(url, bytes, false, limit, ceiling)
+                .unwrap()
+        };
+        let icon = load("a", &small);
+        let first = load("b", &large);
+        assert!(std::sync::Arc::ptr_eq(&first, &load("b", &large)));
+        let replacement = load("c", &large);
+        assert!(std::sync::Arc::ptr_eq(&icon, &load("a", &small)));
+        assert_eq!(std::sync::Arc::strong_count(&first), 1);
+        let oversized = load("d", &png(32));
+        assert_eq!(std::sync::Arc::strong_count(&oversized), 1);
+        assert!(std::sync::Arc::ptr_eq(&replacement, &load("c", &large)));
+        load("e", &small);
+        assert_eq!(std::sync::Arc::strong_count(&icon), 1);
+        assert!(std::sync::Arc::ptr_eq(&replacement, &load("c", &large)));
     }
 
     #[test]
