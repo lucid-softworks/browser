@@ -978,7 +978,7 @@ fn current_download_handler() -> Option<std::sync::Arc<dyn DownloadHandler>> {
         })
 }
 
-fn percent_decode_utf8(input: &str) -> String {
+fn percent_decode_bytes(input: &str) -> Vec<u8> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -995,7 +995,11 @@ fn percent_decode_utf8(input: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    String::from_utf8_lossy(&percent_decode_bytes(input)).into_owned()
 }
 
 fn sanitize_download_name(raw: &str) -> Option<String> {
@@ -1133,7 +1137,7 @@ pub fn download_url(url: &str, suggested_name: Option<&str>) -> Result<(), Strin
                 .decode(data.trim())
                 .map_err(|e| format!("invalid base64 data URL: {e}"))?
         } else {
-            percent_decode_utf8(data).into_bytes()
+            percent_decode_bytes(data)
         };
         let name = suggested_name
             .and_then(sanitize_download_name)
@@ -1163,6 +1167,9 @@ pub fn download_url(url: &str, suggested_name: Option<&str>) -> Result<(), Strin
         let hop_url = destination.as_str();
         // Always disable automatic redirects here so each hop re-evaluates proxy rules,
         // cookies, HSTS, and per-origin auth cache isolation.
+        if hop_url.starts_with("https://") {
+            prepare_tls();
+        }
         let ag = agent_for_url(hop_url, AgentPool::Manual)?;
         let cookie_header = cookies_for_request(hop_url);
         let mut req = ag
@@ -1284,8 +1291,6 @@ impl ProxyRules {
                 Some((scheme, spec)) => match scheme.to_ascii_lowercase().as_str() {
                     "http" => rules.http = Some(normalize(spec, "http")?),
                     "https" => rules.https = Some(normalize(spec, "http")?),
-                    "socks" | "socks4" => rules.other = Some(normalize(spec, "socks4")?),
-                    "socks5" => rules.other = Some(normalize(spec, "socks5")?),
                     other => return Err(format!("unsupported proxy scheme prefix '{other}'")),
                 },
                 None => rules.other = Some(normalize(entry, "http")?),
@@ -1392,10 +1397,7 @@ fn validate_proxy_spec(spec: &str) -> Result<ureq::Proxy, String> {
         return Err(format!("invalid proxy URL '{spec}': missing scheme"));
     };
     let scheme_lc = scheme.to_ascii_lowercase();
-    if !matches!(
-        scheme_lc.as_str(),
-        "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
-    ) {
+    if !matches!(scheme_lc.as_str(), "http" | "https") {
         return Err(format!(
             "invalid proxy URL '{spec}': unsupported scheme '{scheme}'"
         ));
@@ -5287,6 +5289,31 @@ mod tests {
         server.join().unwrap();
     }
 
+    #[test]
+    fn data_download_preserves_non_utf8_bytes() {
+        use std::sync::{Arc, Mutex};
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl DownloadHandler for Capture {
+            fn start(&self, info: DownloadInfo) -> Option<Box<dyn DownloadSink>> {
+                assert_eq!(info.content_length, Some(2));
+                Some(Box::new(Capture(Arc::clone(&self.0))))
+            }
+        }
+        impl DownloadSink for Capture {
+            fn write(&mut self, bytes: &[u8]) -> bool {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                true
+            }
+            fn finish(self: Box<Self>, result: Result<(), String>) {
+                result.unwrap();
+            }
+        }
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let _guard = with_thread_download_handler(Some(Arc::new(Capture(Arc::clone(&bytes)))));
+        download_url("data:application/octet-stream,%FF%00", None).unwrap();
+        assert_eq!(*bytes.lock().unwrap(), [0xff, 0]);
+    }
+
     fn proxy_test_lock() -> &'static std::sync::Mutex<()> {
         static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| std::sync::Mutex::new(()))
@@ -5312,6 +5339,9 @@ mod tests {
         assert!(set_proxy(Some("bad_scheme=proxy:8080".into()), None).is_err());
         assert!(set_proxy(Some("http://:invalid:port".into()), None).is_err());
         assert!(set_proxy(Some("ftp://proxy:21".into()), None).is_err());
+        for scheme in ["socks4", "socks4a", "socks5", "socks5h"] {
+            assert!(set_proxy(Some(format!("{scheme}://proxy:1080")), None).is_err());
+        }
 
         // Origin A (127.0.0.1, bypassed): redirects to http://localhost:<port>/target (non-bypassed).
         let origin_a = TcpListener::bind("127.0.0.1:0").unwrap();
