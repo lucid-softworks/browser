@@ -1110,6 +1110,7 @@ impl Engine {
 
                     let (session, mut snapshot, sess_console) = std::thread::scope(|scope| {
                         let mut image_job = None;
+                        let mut backgrounds = Vec::new();
                         let mut lone_request = None;
                         let mut css_done = None;
                         if previewed {
@@ -1228,6 +1229,12 @@ impl Engine {
                                 && preview
                                     .as_deref_mut()
                                     .is_some_and(|paint| self.paint_text_preview(paint));
+                            // The full fallback layout has already selected these CSS
+                            // images. Fetch them while font faces load, after first paint.
+                            if painted_fallback {
+                                backgrounds =
+                                    self.start_preview_backgrounds(scope, &meta.final_url);
+                            }
                             let LoadState::Loaded { styles, .. } = &mut self.state else {
                                 unreachable!()
                             };
@@ -1289,8 +1296,11 @@ impl Engine {
                         // the box tree. On static pages overlap one batch with the
                         // remaining parser images, after delivering the first frame.
                         // Scripts may remove or replace these URLs before first layout.
-                        if static_page && image_job.as_ref().is_some_and(|job| !job.is_finished()) {
-                            self.load_preview_backgrounds(&meta.final_url);
+                        if static_page
+                            && backgrounds.is_empty()
+                            && image_job.as_ref().is_some_and(|job| !job.is_finished())
+                        {
+                            backgrounds = self.start_preview_backgrounds(scope, &meta.final_url);
                         }
                         // Start a persistent JS runtime: runs classic scripts + ES modules and stays
                         // alive so event handlers/timers keep working. Returns the initial snapshot.
@@ -1315,6 +1325,13 @@ impl Engine {
                         if !static_page && image_job.is_some_and(|job| !job.is_finished()) {
                             if let Some(url) = lone_request {
                                 prefetched = ImageBatch::fetch_additions(&result.1, &base, &url);
+                            }
+                        }
+                        for (url, job) in backgrounds {
+                            if let Ok(Some(download)) = job.join() {
+                                if let Some(image) = download.finish(self.font.as_ref()) {
+                                    self.bg_sources.insert(url, image);
+                                }
                             }
                         }
                         result
@@ -2235,14 +2252,21 @@ impl Engine {
         self.mask_bitmaps = next;
     }
 
-    fn load_preview_backgrounds(&mut self, base: &str) {
+    fn start_preview_backgrounds<'scope>(
+        &self,
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        base: &str,
+    ) -> Vec<(
+        String,
+        std::thread::ScopedJoinHandle<'scope, Option<BackgroundDownload>>,
+    )> {
         let Some(cache) = &self.layout_cache else {
-            return;
+            return Vec::new();
         };
         let mut targets = Vec::new();
         collect_bg_targets(&cache.root, &mut targets, &mut |_| {});
         let mut seen = std::collections::HashSet::new();
-        let missing: Vec<_> = targets
+        targets
             .iter()
             .flat_map(|(_, _, layers)| layers)
             .map(|bg| &bg.url)
@@ -2252,14 +2276,17 @@ impl Engine {
                     && !self.bg_sources.contains_key(url)
             })
             .take(MAX_CONCURRENT_IMAGE_FETCHES)
-            .collect();
-        load_bg_sources(
-            &missing,
-            base,
-            self.font.as_ref(),
-            &mut self.bg_sources,
-            &self.raster_cache,
-        );
+            .filter_map(|url| {
+                let abs = background_request_url(base, url.trim())?;
+                let raster = self.raster_cache.clone();
+                let observer = net::NetworkObserver::current();
+                let job = scope.spawn(move || {
+                    let _guard = observer.enter();
+                    BackgroundDownload::fetch(&abs, &raster)
+                });
+                Some((url.clone(), job))
+            })
+            .collect()
     }
 
     /// Build a per-box `background-image` bitmap for every box with `extras.background_images`: fetch
