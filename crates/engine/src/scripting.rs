@@ -477,11 +477,16 @@ pub fn collect_module_graph(
     (entries, modules.sources, notes)
 }
 
-fn build_module_graph(
-    doc: &dom::Document,
+type ModuleGraph = (Vec<String>, js::ModuleSources, Vec<String>);
+
+fn build_module_graph(doc: &dom::Document, page_url: &str) -> ModuleGraph {
+    fetch_module_graph(collect_module_scripts(doc, page_url), page_url)
+}
+
+fn fetch_module_graph(
+    (entries_raw, maps): (Vec<ModuleEntry>, ImportMap),
     page_url: &str,
-) -> (Vec<String>, js::ModuleSources, Vec<String>) {
-    let (entries_raw, maps) = collect_module_scripts(doc, page_url);
+) -> ModuleGraph {
     if entries_raw.is_empty() {
         return (Vec::new(), HashMap::new().into(), Vec::new());
     }
@@ -878,33 +883,40 @@ pub(crate) struct ClassicSources {
     notes: Vec<String>,
 }
 
-pub(crate) enum ClassicJob<'a> {
+pub(crate) enum ScriptJob<'a> {
     Local(Vec<ClassicSlot>),
-    Downloading(std::thread::ScopedJoinHandle<'a, ClassicSources>),
+    Downloading(std::thread::ScopedJoinHandle<'a, (ClassicSources, ModuleGraph)>),
 }
 
 /// Overlap source acquisition with CSS and layout. Keep the document on
 /// the layout thread and run author code only when geometry is ready.
-pub(crate) fn start_classic_downloads<'scope>(
+pub(crate) fn start_script_downloads<'scope>(
     scope: &'scope std::thread::Scope<'scope, '_>,
     doc: &dom::Document,
     base: &str,
-) -> Option<ClassicJob<'scope>> {
+) -> Option<ScriptJob<'scope>> {
     let slots = collect_script_slots(doc, base);
-    if !slots.iter().any(|slot| {
-        matches!(&slot.source, ScriptSource::External(url)
+    let modules = collect_module_scripts(doc, base);
+    if modules.0.is_empty()
+        && !slots.iter().any(|slot| {
+            matches!(&slot.source, ScriptSource::External(url)
         if url.starts_with("https://") || url.starts_with("http://"))
-    }) {
-        return Some(ClassicJob::Local(slots));
+        })
+    {
+        return Some(ScriptJob::Local(slots));
     }
     let observer = net::NetworkObserver::current();
+    let base = base.to_owned();
     std::thread::Builder::new()
         .spawn_scoped(scope, move || {
             let _guard = observer.enter();
-            load_classics(slots, &mut None::<fn()>)
+            // Preserve request order and the existing import map snapshot.
+            // Only source acquisition moves off the layout thread.
+            let classic = load_classics(slots, &mut None::<fn()>);
+            (classic, fetch_module_graph(modules, &base))
         })
         .ok()
-        .map(ClassicJob::Downloading)
+        .map(ScriptJob::Downloading)
 }
 
 fn load_classics(slots: Vec<ClassicSlot>, preview: &mut Option<impl FnOnce()>) -> ClassicSources {
@@ -998,31 +1010,35 @@ pub(crate) fn start_session(
     base: &str,
     initial_rects: Option<js::LayoutSnapshot>,
     mut preview: Option<impl FnOnce()>,
-    pending: Option<ClassicJob<'_>>,
+    pending: Option<ScriptJob<'_>>,
 ) -> (Option<js::Session>, dom::Document, Vec<String>) {
-    let ClassicSources {
-        scripts: classic,
-        mut notes,
-    } = match pending {
-        Some(ClassicJob::Downloading(job)) => {
-            // A warm download may already be complete after layout. In that
-            // case paint concurrently with session startup, as for inline scripts.
+    let (classic, graph) = match pending {
+        Some(ScriptJob::Downloading(job)) => {
             if let Some(paint) = preview.take_if(|_| !job.is_finished()) {
                 paint();
             }
             job.join().unwrap()
         }
-        Some(ClassicJob::Local(slots)) => load_classics(slots, &mut preview),
-        None => load_classics(collect_script_slots(&doc, base), &mut preview),
-    };
-
-    // ES module graph.
-    if preview.is_some() && !collect_module_entries(&doc, base).is_empty() {
-        if let Some(paint) = preview.take() {
-            paint();
+        Some(ScriptJob::Local(slots)) => (
+            load_classics(slots, &mut preview),
+            (Vec::new(), HashMap::new().into(), Vec::new()),
+        ),
+        None => {
+            let classic = load_classics(collect_script_slots(&doc, base), &mut preview);
+            let modules = collect_module_scripts(&doc, base);
+            if !modules.0.is_empty() {
+                if let Some(paint) = preview.take() {
+                    paint();
+                }
+            }
+            (classic, fetch_module_graph(modules, base))
         }
-    }
-    let (entries, mut module_sources, mod_notes) = build_module_graph(&doc, base);
+    };
+    let ClassicSources {
+        scripts: classic,
+        mut notes,
+    } = classic;
+    let (entries, mut module_sources, mod_notes) = graph;
     let preload_observer = net::NetworkObserver::current();
     module_sources.static_dependencies = Some(static_dependencies);
     module_sources.preload = Some(std::sync::Arc::new(move |url| {
@@ -1344,6 +1360,23 @@ fn deferred_scripts_download_together_and_run_in_document_order() {
 
 #[test]
 fn classic_download_overlaps_css_but_execution_sees_styled_geometry() {
+    check_script_overlap(
+        "<script src=/measure.js></script><script>document.title += '!'</script>",
+        "137!",
+    );
+}
+
+#[test]
+fn mapped_module_download_overlaps_css_but_runs_after_classics_and_layout() {
+    check_script_overlap(
+        r#"<script type=importmap>{"imports":{"measure":"/measure.js"}}</script>
+           <script type=module>import "measure"</script><script>document.title = 'classic:'</script>"#,
+        "classic:137",
+    );
+}
+
+#[cfg(test)]
+fn check_script_overlap(scripts: &'static str, expected: &str) {
     use std::io::{BufRead, BufReader, Write};
     use std::time::{Duration, Instant};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1373,7 +1406,7 @@ fn classic_download_overlaps_css_but_execution_sees_styled_geometry() {
             lines.take_while(|line| !line.is_empty()).for_each(drop);
             let path = request.split_whitespace().nth(1).unwrap();
             if path == "/" {
-                reply(stream, "text/html", "<!doctype html><link rel=stylesheet href=/style.css><body><div id=box>Box</div><script src=/measure.js></script><script>document.title += '!'</script>");
+                reply(stream, "text/html", &format!("<!doctype html><title></title><link rel=stylesheet href=/style.css><body><div id=box>Box</div>{scripts}"));
             } else {
                 requests.insert(path.to_owned(), stream);
             }
@@ -1386,7 +1419,7 @@ fn classic_download_overlaps_css_but_execution_sees_styled_geometry() {
         reply(
             requests.remove("/measure.js").unwrap(),
             "text/javascript",
-            "document.title = String(document.getElementById('box').getBoundingClientRect().width)",
+            "document.title += String(document.getElementById('box').getBoundingClientRect().width)",
         );
         reply(
             requests.remove("/style.css").unwrap(),
@@ -1398,5 +1431,5 @@ fn classic_download_overlaps_css_but_execution_sees_styled_geometry() {
     engine.set_viewport(320, 180, 1.);
     assert_eq!(engine.load_page(&base, |_| {}), 0);
     server.join().unwrap();
-    assert_eq!(engine.console_eval("document.title"), "137!");
+    assert_eq!(engine.console_eval("document.title"), expected);
 }

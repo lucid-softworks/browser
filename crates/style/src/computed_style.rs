@@ -435,6 +435,21 @@ impl ComputedStyle {
                 _ => format!("{x} {y}"),
             };
         }
+        if name == "text-wrap" {
+            let mode = self
+                .extra_properties
+                .get("text-wrap-mode")
+                .map_or("wrap", String::as_str);
+            return match self
+                .extra_properties
+                .get("text-wrap-style")
+                .map(String::as_str)
+            {
+                None | Some("auto") => mode.into(),
+                Some(keyword) if mode == "wrap" => keyword.into(),
+                Some(keyword) => format!("{mode} {keyword}"),
+            };
+        }
         if name == "white-space" && !self.extra_properties.contains_key("white-space") {
             let collapse = self
                 .extra_properties
@@ -484,12 +499,10 @@ impl ComputedStyle {
             | "text-justify"
             | "text-wrap-style" => Some("auto"),
             "text-autospace" => Some("normal"),
-            "overflow-wrap"
-            | "white-space-collapse"
-            | "word-break"
-            | "word-wrap"
-            | "text-spacing"
-            | "text-spacing-trim" => Some("normal"),
+            "overflow-wrap" | "word-break" | "word-wrap" | "text-spacing" | "text-spacing-trim" => {
+                Some("normal")
+            }
+            "white-space-collapse" => Some("collapse"),
             "tab-size" => Some("8"),
             "text-align-all" => Some("start"),
             "shape-outside" => Some("none"),

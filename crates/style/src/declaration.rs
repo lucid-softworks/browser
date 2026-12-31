@@ -1927,11 +1927,8 @@ pub(crate) fn apply_declaration(
             | "text-wrap-style" => "auto",
             "text-autospace" => "normal",
             "letter-spacing" => "normal",
-            "overflow-wrap"
-            | "white-space"
-            | "white-space-collapse"
-            | "word-break"
-            | "word-wrap" => "normal",
+            "overflow-wrap" | "white-space" | "word-break" | "word-wrap" => "normal",
+            "white-space-collapse" => "collapse",
             "tab-size" => "8",
             "text-align" | "text-align-all" => "start",
             "text-indent" => "0px",
@@ -1947,28 +1944,55 @@ pub(crate) fn apply_declaration(
             _ => lower,
         };
         let computed = canonicalize_text_value(prop, computed, style, parent);
-        if matches!(prop, "white-space" | "white-space-collapse") && computed == "break-spaces" {
-            style.white_space = WhiteSpace::BreakSpaces;
-        }
-        if prop == "white-space-collapse" {
-            let nowrap = matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre);
-            style.white_space = match computed.as_str() {
-                "preserve" if nowrap => WhiteSpace::Pre,
-                "preserve" => WhiteSpace::PreWrap,
-                "collapse" if nowrap => WhiteSpace::Nowrap,
-                "collapse" => WhiteSpace::Normal,
-                "preserve-breaks" => WhiteSpace::PreLine,
-                _ => style.white_space,
+        // Both shorthands set text-wrap-mode. Keep the longhands authoritative
+        // so changing the wrapping mode doesn't discard preserved whitespace.
+        if matches!(
+            prop,
+            "white-space" | "white-space-collapse" | "text-wrap" | "text-wrap-mode"
+        ) {
+            let props = &mut style.extra_properties;
+            match prop {
+                "white-space" => {
+                    let collapse = match computed.as_str() {
+                        "pre" | "pre-wrap" => "preserve",
+                        "pre-line" => "preserve-breaks",
+                        "normal" | "nowrap" => "collapse",
+                        _ => computed.split_whitespace().next().unwrap_or("collapse"),
+                    };
+                    props.insert("white-space-collapse".into(), collapse.into());
+                    let nowrap = computed == "pre" || computed.ends_with("nowrap");
+                    props.insert(
+                        "text-wrap-mode".into(),
+                        if nowrap { "nowrap" } else { "wrap" }.into(),
+                    );
+                }
+                "text-wrap" => {
+                    let mode = if computed.starts_with("nowrap") {
+                        "nowrap"
+                    } else {
+                        "wrap"
+                    };
+                    let keyword = computed
+                        .split_whitespace()
+                        .find(|s| !matches!(*s, "wrap" | "nowrap"))
+                        .unwrap_or("auto");
+                    props.insert("text-wrap-mode".into(), mode.into());
+                    props.insert("text-wrap-style".into(), keyword.into());
+                }
+                _ => {
+                    props.insert(prop.into(), computed);
+                }
+            }
+            let nowrap = props.get("text-wrap-mode").is_some_and(|v| v == "nowrap");
+            style.white_space = match props.get("white-space-collapse").map(String::as_str) {
+                Some("preserve" | "break-spaces") if nowrap => WhiteSpace::Pre,
+                Some("preserve") => WhiteSpace::PreWrap,
+                Some("break-spaces") => WhiteSpace::BreakSpaces,
+                Some("preserve-breaks") => WhiteSpace::PreLine,
+                _ if nowrap => WhiteSpace::Nowrap,
+                _ => WhiteSpace::Normal,
             };
-        }
-        if prop == "text-wrap-mode" {
-            style.white_space = match (style.white_space, computed.as_str()) {
-                (WhiteSpace::Normal, "nowrap") => WhiteSpace::Nowrap,
-                (WhiteSpace::Nowrap, "wrap") => WhiteSpace::Normal,
-                (WhiteSpace::PreWrap | WhiteSpace::BreakSpaces, "nowrap") => WhiteSpace::Pre,
-                (WhiteSpace::Pre, "wrap") => WhiteSpace::PreWrap,
-                (current, _) => current,
-            };
+            return;
         }
         if prop == "text-align" {
             match computed.as_str() {
@@ -1996,17 +2020,6 @@ pub(crate) fn apply_declaration(
                 .insert(alias.to_string(), computed.clone());
         }
         style.extra_properties.insert(prop.to_string(), computed);
-        if prop == "white-space" {
-            let current = style.get_property("text-wrap");
-            let tokens: Vec<&str> = current.split_whitespace().collect();
-            let style_keyword = ["balance", "stable", "pretty"]
-                .into_iter()
-                .find(|keyword| tokens.contains(keyword));
-            style.extra_properties.insert(
-                "text-wrap".to_string(),
-                style_keyword.map_or_else(|| "wrap".to_string(), str::to_string),
-            );
-        }
     }
     match prop {
         "contain-intrinsic-width" => {
@@ -3653,15 +3666,6 @@ pub(crate) fn apply_declaration(
                 style.text_indent = px;
             }
         }
-        "white-space" => match val.trim().to_ascii_lowercase().as_str() {
-            "normal" => style.white_space = WhiteSpace::Normal,
-            "nowrap" => style.white_space = WhiteSpace::Nowrap,
-            "pre" => style.white_space = WhiteSpace::Pre,
-            "pre-wrap" => style.white_space = WhiteSpace::PreWrap,
-            // `pre-line` collapses runs of spaces/tabs but preserves newlines as forced breaks.
-            "pre-line" => style.white_space = WhiteSpace::PreLine,
-            _ => {}
-        },
         "word-break" => match val.trim().to_ascii_lowercase().as_str() {
             "normal" => style.word_break = WordBreak::Normal,
             "break-all" => style.word_break = WordBreak::BreakAll,
