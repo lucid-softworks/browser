@@ -543,21 +543,24 @@ pub(super) fn public_document_expiry(resp: &ureq::Response) -> Option<Instant> {
 fn response_expiry(resp: &ureq::Response, cookie_bound: bool) -> Option<Instant> {
     // Only extend eligibility for direct, explicitly cacheable
     // responses. A valid max-age takes precedence over Expires.
-    let anonymous_variant = resp.status() == 200
-        && resp.has("Cache-Control")
-        && resp.header("Content-Type").is_some_and(|value| {
-            let mime = value
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            // max-age also applies to anonymous HTML without Vary: Cookie.
-            // Keep the complete response metadata on these memory hits.
-            matches!(mime.as_str(), "text/css" | "text/html")
-                || mime.starts_with("image/")
-                || mime.starts_with("font/")
-        });
+    let mime = resp
+        .header("Content-Type")
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let explicit = resp.status() == 200 && resp.has("Cache-Control");
+    let document = explicit && mime == "text/html";
+    let anonymous_variant = explicit
+        && (matches!(mime.as_str(), "text/css" | "text/html")
+            || mime.starts_with("image/")
+            || mime.starts_with("font/"));
+    // A normal document GET never sends React Server Component or
+    // router state headers. Requests carrying those headers bypass
+    // this cache in can_use_body_cache, so only the absent variant
+    // can be stored or matched. Keep rejecting unknown fields and *.
     if (!cookie_bound && resp.has("Set-Cookie"))
         || [
             "Pragma",
@@ -570,6 +573,15 @@ fn response_expiry(resp: &ureq::Response, cookie_bound: bool) -> Option<Instant>
         || (!resp.has("Cache-Control") && resp.has("Expires"))
         || resp.all("Vary").iter().flat_map(|v| v.split(',')).any(|v| {
             !(v.trim().eq_ignore_ascii_case("accept-encoding")
+                || document
+                    && [
+                        "RSC",
+                        "Next-Router-State-Tree",
+                        "Next-Router-Prefetch",
+                        "Next-Router-Segment-Prefetch",
+                    ]
+                    .iter()
+                    .any(|name| v.trim().eq_ignore_ascii_case(name))
                 || anonymous_variant
                     && (v.trim().eq_ignore_ascii_case("cookie")
                     // Only default GETs with no caller headers reach this cache.
@@ -1129,7 +1141,7 @@ mod tests {
             format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nSet-Cookie: region=uk\r\nCache-Control: {policy}\r\n{extra}\r\n").parse().unwrap()
         };
         let public = "max-age=60, public";
-        let resp = response(public, "Vary: Accept-Encoding\r\n");
+        let resp = response(public, "Vary: rsc, Next-Router-State-Tree, next-router-prefetch, Next-Router-Segment-Prefetch, Accept-Encoding\r\n");
         assert!(expiry(&resp).is_none());
         let expires = public_document_expiry(&resp).unwrap();
         for policy in [
@@ -1142,6 +1154,8 @@ mod tests {
         }
         for extra in [
             "Age: 61",
+            "Vary: RSC, *",
+            "Vary: RSC, Unknown-Variant",
             "Vary: User-Agent",
             "Clear-Site-Data: *",
             "Content-Range: bytes 0-1/3",
