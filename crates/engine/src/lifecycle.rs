@@ -1113,7 +1113,7 @@ impl Engine {
                         let mut backgrounds = Vec::new();
                         let mut lone_request = None;
                         let mut css_done = None;
-                        if previewed {
+                        if previewed || painted_prefix {
                             let mut batch = prepare_images(
                                 &final_doc,
                                 &base,
@@ -1165,7 +1165,7 @@ impl Engine {
                                 dom::NodeData::Element(el) if matches!(el.tag.as_str(), "script" | "iframe" | "frame" | "object" | "embed")
                                     || el.attrs.keys().any(|name| name.starts_with("on")))
                         });
-                        let pending_scripts = if previewed && !static_page {
+                        let pending_scripts = if (previewed || painted_prefix) && !static_page {
                             start_script_downloads(scope, &final_doc, &base)
                         } else {
                             None
@@ -1220,7 +1220,7 @@ impl Engine {
                             self.state = LoadState::Loaded {
                                 url: meta.final_url.clone(),
                                 doc: Some(final_doc.clone()),
-                                styles: early_styles,
+                                styles: std::mem::take(&mut early_styles),
                                 console: Vec::new(),
                                 images: HashMap::new(),
                                 image_sources: None,
@@ -1275,6 +1275,40 @@ impl Engine {
                                 }
                                 snapshot
                             }
+                        } else if painted_prefix {
+                            // Large documents already have a styled frame. Keep the
+                            // complete sheets for final layout, and let a synchronous
+                            // geometry read trigger layout in the script session.
+                            navigation_css.refresh(
+                                &final_doc,
+                                &base,
+                                &mut early_styles,
+                                &mut console,
+                            );
+                            self.load_web_fonts(&early_styles, &base, &final_doc);
+                            // The session cannot measure custom faces or size child
+                            // browsing contexts without the engine's geometry.
+                            let needs_geometry = !self.font_faces.is_empty() ||
+                                (0..final_doc.len()).any(|i| matches!(&final_doc.get(dom::NodeId(i)).data,
+                                    dom::NodeData::Element(el) if matches!(el.tag.as_str(), "iframe" | "frame")));
+                            let mut seed = if needs_geometry {
+                                compute_initial_rects(
+                                    &final_doc,
+                                    &early_styles,
+                                    &HashMap::new(),
+                                    self.font.as_ref(),
+                                    &self.font_faces,
+                                    self.vp_w,
+                                    self.vp_h,
+                                    self.scale,
+                                    self.is_dark,
+                                )
+                                .unwrap_or_default()
+                            } else {
+                                js::LayoutSnapshot::default()
+                            };
+                            navigation_css.seed_links(&mut seed);
+                            Some(seed)
                         } else {
                             navigation_css.recycle(&mut early_styles);
                             self.load_web_fonts_early(&final_doc, &base, &mut navigation_css);
@@ -1360,6 +1394,9 @@ impl Engine {
                         if !navigation_css.refresh(d, &base, &mut styles, &mut console) {
                             preview_cascade = self.preview_cascade(d);
                         }
+                    } else if painted_prefix {
+                        styles = early_styles;
+                        navigation_css.refresh(d, &base, &mut styles, &mut console);
                     } else {
                         let sources = navigation_css.layout_sources(d, &base);
                         let (sheets, messages) = navigation_css.collect(sources, &base);
@@ -1767,8 +1804,8 @@ impl Engine {
             return false;
         };
         let changed = sources.poll_lazy(console, images);
-        if changed {
-            self.layout_cache = None;
+        if let Some(cache) = self.layout_cache.as_mut().filter(|_| changed) {
+            cache.images_changed = true;
         }
         changed
     }
@@ -1878,10 +1915,20 @@ impl Engine {
                 .as_mut()
                 .filter(|c| c.dw == dw && c.dh == dh)
             {
-                let Some(old) = cache.before_edits.take() else {
-                    return false;
-                };
-                previous = Some(old);
+                if cache.images_changed {
+                    // A completed download changes intrinsic dimensions, not
+                    // selector matches. A concurrent DOM edit still needs the
+                    // full pass, even when that edit alone was paint-only.
+                    if cache.before_edits.is_none() && self.animations.is_empty() {
+                        let cascade = (std::mem::take(&mut cache.styles), cache.root_scheme_dark);
+                        return self.rebuild_boxes(dw, dh, header_h, Some(cascade));
+                    }
+                } else {
+                    previous = cache.before_edits.take();
+                    if previous.is_none() {
+                        return false;
+                    }
+                }
             }
         }
         let mut patched = seed;
@@ -2058,6 +2105,7 @@ impl Engine {
             |(root, content_h, root_scheme_dark, styles, viewport_scroll_hidden)| LayoutCache {
                 content_images: PageImages::new(),
                 before_edits: None,
+                images_changed: false,
                 bitmaps_ready: false,
                 observer_rects: None,
                 viewport_x_hidden: viewport_scroll_hidden.0,
@@ -2609,6 +2657,14 @@ impl Engine {
             _ => Vec::new(),
         };
         Some(js::LayoutSnapshot {
+            failed_images: match &self.state {
+                LoadState::Loaded {
+                    images,
+                    image_sources: Some(sources),
+                    ..
+                } => sources.failed_images(images),
+                _ => Default::default(),
+            },
             linked_styles: Vec::new(),
             inline_fragments: geometry.fragments,
             image_requests,

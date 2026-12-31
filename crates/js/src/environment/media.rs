@@ -39,6 +39,16 @@ fn complete(ctx: &mut Ctx, img: Value, _: &[Value]) -> Js {
     if !src.boolean_value(ctx) {
         return Ok(Bool(true));
     }
+    let raw = ctx.member_get(&img, "__node")?;
+    let id = wrappers::node_id(ctx, &raw)
+        .ok_or_else(|| ctx.make_error("TypeError", "Expected an image"))?;
+    let state = host_state(ctx);
+    if !state.doc.borrow().constructed_images.contains_key(&id) {
+        return Ok(Bool(
+            state.image_natural.borrow().contains_key(&id.0)
+                || state.failed_images.borrow().contains(&id.0),
+        ));
+    }
     let size = size(ctx, &img)?;
     Ok(Bool(
         number(ctx, &img, "__finished")? == number(ctx, &size, "request")?,
@@ -87,8 +97,6 @@ pub(crate) fn init_image(ctx: &mut Ctx, img: &Value) -> Js<()> {
     hidden(ctx, img, "__finished", Num(0.))?;
     let waiting = ctx.make_array(vec![]);
     hidden(ctx, img, "__decodes", waiting)?;
-    let get = ctx.new_native_fn("get complete", 0, Rc::new(complete));
-    ctx.define_accessor_value(img, "complete", Some(get), None, true);
     let f = ctx.new_native_fn("decode", 0, Rc::new(decode));
     hidden(ctx, img, "decode", f)
 }
@@ -130,6 +138,8 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let proto = ctx.member_get(&html, "prototype")?;
     let getter = ctx.new_native_fn("get currentSrc", 0, Rc::new(current_src));
     ctx.define_accessor_value(&proto, "currentSrc", Some(getter), None, true);
+    let get = ctx.new_native_fn("get complete", 0, Rc::new(complete));
+    ctx.define_accessor_value(&proto, "complete", Some(get), None, true);
     ctx.set_constructor_prototype(&ctor, &proto);
     hidden(ctx, &g, "Image", ctor)?;
     let f = ctx.new_native_fn("__finishImage", 1, Rc::new(finish));

@@ -23,7 +23,9 @@ pub enum WebDriverClearError {
 }
 
 /// Geometry from one layout pass, shared by initial script execution and later renders.
+#[derive(Default)]
 pub struct LayoutSnapshot {
+    pub failed_images: std::collections::HashSet<usize>,
     /// Navigation stylesheet responses for the initial script cascade.
     pub linked_styles: Vec<(dom::NodeId, String, String, std::sync::Arc<str>)>,
     /// Image constructor requests processed by this render, including failures.
@@ -53,13 +55,18 @@ pub struct LayoutSnapshot {
     pub doc_height_css: f32,
 }
 impl LayoutSnapshot {
-    fn install(self, state: &HostState) {
-        for (node, url, mime, text) in self.linked_styles {
+    fn seed_links(&mut self, state: &HostState) {
+        for (node, url, mime, text) in self.linked_styles.drain(..) {
             state
                 .linked_css
                 .borrow_mut()
                 .seed_link(node, url, &mime, &text);
         }
+    }
+
+    fn install(mut self, state: &HostState) {
+        self.seed_links(state);
+        *state.failed_images.borrow_mut() = self.failed_images;
         *state.inline_fragments.borrow_mut() = self.inline_fragments;
         *state.grid_tracks.borrow_mut() = self.grid_tracks;
         *state.hit_regions.borrow_mut() = self.hit_regions;
@@ -1220,8 +1227,15 @@ pub(crate) fn session_thread_main(
         // Seed the engine-computed layout rects BEFORE scripts run, so synchronous
         // getBoundingClientRect / elementFromPoint / caret*FromPoint reads during page load see real
         // geometry (the rect table is otherwise empty until the engine's first post-load push).
-        if let Some(snapshot) = initial_rects {
-            snapshot.install(&host_state(scope));
+        if let Some(mut snapshot) = initial_rects {
+            let state = host_state(scope);
+            if snapshot.rects.is_empty() {
+                // A stylesheet-only seed must leave geometry stale so the first
+                // synchronous read measures the live DOM with the linked CSS.
+                snapshot.seed_links(&state);
+            } else {
+                snapshot.install(&state);
+            }
         }
 
         // Run parser-blocking classics, deferred classics, then the module graph.
