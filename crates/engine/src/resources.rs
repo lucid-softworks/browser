@@ -1708,19 +1708,26 @@ impl RasterCache {
                 entries.retain(|e| e.bytes() <= limit);
             }
             let mut total = entry.bytes();
-            let mut large = if total > limit { total } else { 0 };
+            // A single photo can consume most of the normal budget and
+            // evict its neighbouring images every visit. Give the largest
+            // raster its own allowance even when it fits the budget alone.
+            let mut largest = total;
             for cached in entries.iter() {
                 let size = cached.bytes();
                 total += size;
-                if size > limit {
-                    large = size;
-                }
+                largest = largest.max(size);
             }
-            while entries.len() >= 256 || total > ceiling || total - large > limit {
+            while entries.len() >= 256
+                || total > ceiling
+                || (total > limit && (largest <= limit / 2 || total - largest > limit))
+            {
                 let size = entries.pop_front().unwrap().bytes();
                 total -= size;
-                if size > limit {
-                    large = 0;
+                if size == largest {
+                    largest = entries
+                        .iter()
+                        .map(CachedRaster::bytes)
+                        .fold(entry.bytes(), usize::max);
                 }
             }
             entries.push_back(entry);
@@ -2795,6 +2802,32 @@ mod image_budget_tests {
         load("e", &small);
         assert_eq!(std::sync::Arc::strong_count(&icon), 1);
         assert!(std::sync::Arc::ptr_eq(&replacement, &load("c", &large)));
+    }
+
+    #[test]
+    fn dominant_raster_shares_space_with_smaller_images_on_revisit() {
+        let cache = RasterCache::default();
+        let photo = br#"<svg width="8" height="8"/>"#;
+        let icon = br#"<svg width="4" height="4"/>"#;
+        let limit = photo.len() + 8 * 8 * 4 + 2;
+        let load = |url, bytes: &[u8]| {
+            cache
+                .decode_with_limit(url, bytes, true, limit, 2 * limit)
+                .unwrap()
+        };
+        let first = load("a", icon);
+        let large = load("b", photo);
+        let last = load("c", icon);
+        assert!(std::sync::Arc::ptr_eq(&first, &load("a", icon)));
+        assert!(std::sync::Arc::ptr_eq(&large, &load("b", photo)));
+        assert!(std::sync::Arc::ptr_eq(&last, &load("c", icon)));
+        // Once the photo ages out, small images stay within the normal budget.
+        for url in ["d", "e", "f", "g"] {
+            load(url, icon);
+        }
+        let entries = cache.0.lock().unwrap();
+        assert!(!entries.iter().any(|e| e.url == "b"));
+        assert!(entries.iter().map(CachedRaster::bytes).sum::<usize>() <= limit);
     }
 
     #[test]
