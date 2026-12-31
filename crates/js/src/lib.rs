@@ -14420,6 +14420,27 @@ mod tests {
     }
 
     #[test]
+    fn completed_import_discovers_dependencies_while_an_earlier_import_waits() {
+        let entry = "https://x/start.js".to_owned();
+        let mut modules = ModuleSources::from(std::collections::HashMap::from([(
+            entry.clone(),
+            r#"
+                const [a,later] = await Promise.all([import('./a.js'), import('./later.js')]);
+                console.log(a.name+','+later.name);
+            "#
+            .to_owned(),
+        )]));
+        modules.static_dependencies = Some(|source| {
+            if source.starts_with("export {name}") {
+                vec!["./a.js".into(), "./b.js".into()]
+            } else {
+                vec![]
+            }
+        });
+        assert_parallel_imports(entry, modules, "https://x/a.js,https://x/b.js");
+    }
+
+    #[test]
     fn runtime_module_starts_static_siblings_before_linking() {
         let entry = "https://x/start.js".to_owned();
         let mut modules = ModuleSources::from(std::collections::HashMap::from([(
@@ -14451,6 +14472,9 @@ mod tests {
         let gate = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
         let log = gate.clone();
         modules.preload = Some(Arc::new(move |url| {
+            if url == "https://x/later.js" {
+                return Some("export {name} from './b.js'; import './a.js';".into());
+            }
             if url == "https://x/dir/parent.js" {
                 return Some("import * as a from './a.js'; import * as b from './b.js'; export {a,b,a as c};".into());
             }
