@@ -2,7 +2,15 @@ use crate::*;
 use std::sync::{mpsc, Arc, Mutex};
 
 type Preload = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
-type Job = (String, mpsc::Sender<Option<String>>);
+struct Downloads {
+    requests: mpsc::Sender<String>,
+    completed: mpsc::Receiver<(String, Option<String>)>,
+}
+
+enum Pending {
+    Fetching { imported: bool },
+    Ready(Option<String>),
+}
 
 /// A page shares a bounded worker pool across its module hints. Dropping the
 /// registry disconnects the workers and discards any unstarted requests.
@@ -10,19 +18,21 @@ struct Preloads {
     fetch: Preload,
     static_dependencies: Option<fn(&str) -> Vec<String>>,
     active: Arc<()>,
-    queue: std::cell::OnceCell<mpsc::Sender<Job>>,
-    pending: RefCell<HashMap<String, mpsc::Receiver<Option<String>>>>,
+    queue: std::cell::OnceCell<Downloads>,
+    pending: RefCell<HashMap<String, Pending>>,
     recent: Cell<Option<std::time::Instant>>,
 }
 
 impl Preloads {
-    fn start(&self) -> mpsc::Sender<Job> {
-        let (tx, rx) = mpsc::channel::<Job>();
+    fn start(&self) -> Downloads {
+        let (requests, rx) = mpsc::channel::<String>();
+        let (tx, completed) = mpsc::channel();
         let rx = Arc::new(Mutex::new(rx));
         // Keep unused hints from retaining a page full of large responses.
         let remaining = Arc::new(Mutex::new(64usize * 1024 * 1024));
         for _ in 0..8 {
             let fetch = self.fetch.clone();
+            let send = tx.clone();
             let active = Arc::downgrade(&self.active);
             let remaining = remaining.clone();
             let rx = rx.clone();
@@ -30,7 +40,7 @@ impl Preloads {
             // start, sends fail and imports use the ordinary fetcher.
             let _ = std::thread::Builder::new().spawn(move || loop {
                 let job = rx.lock().unwrap().recv();
-                let Ok((url, send)) = job else {
+                let Ok(url) = job else {
                     break;
                 };
                 if active.strong_count() == 0 || *remaining.lock().unwrap() == 0 {
@@ -44,10 +54,13 @@ impl Preloads {
                     *bytes -= s.len();
                     true
                 });
-                let _ = send.send(source);
+                let _ = send.send((url, source));
             });
         }
-        tx
+        Downloads {
+            requests,
+            completed,
+        }
     }
 }
 
@@ -135,26 +148,31 @@ impl ModuleRegistry {
         if root != doc.root() {
             return;
         }
-        self.queue(p, url);
+        self.queue(p, url, false);
     }
 
-    fn queue(&self, p: &Preloads, url: String) {
+    fn queue(&self, p: &Preloads, url: String, imported: bool) {
         let mut pending = p.pending.borrow_mut();
+        if let Some(state) = pending.get_mut(&url) {
+            if let Pending::Fetching { imported: demanded } = state {
+                *demanded |= imported;
+            }
+            return;
+        }
         if pending.len() + self.sources.borrow().len() >= MODULE_CAP
-            || pending.contains_key(&url)
             || self.sources.borrow().contains_key(&url)
             || !url.starts_with("https://") && !url.starts_with("http://")
             || !wurl::Url::parse(&url).is_ok_and(|u| u.origin() == self.origin)
         {
             return;
         }
-        let (tx, rx) = mpsc::channel();
         if p.queue
             .get_or_init(|| p.start())
-            .send((url.clone(), tx))
+            .requests
+            .send(url.clone())
             .is_ok()
         {
-            pending.insert(url, rx);
+            pending.insert(url, Pending::Fetching { imported });
             p.recent.set(Some(std::time::Instant::now()));
         }
     }
@@ -167,32 +185,58 @@ impl ModuleRegistry {
             return None;
         }
         let prefetched = self.preloads.as_ref().and_then(|p| {
-            let rx = p.pending.borrow_mut().remove(url)?;
-            // A speculative queue must not indefinitely delay a demanded import.
-            let source = rx
-                .recv_timeout(std::time::Duration::from_secs(1))
-                .ok()
-                .flatten();
+            if let Pending::Ready(source) = p.pending.borrow_mut().get_mut(url)? {
+                return source.take();
+            }
+            // An earlier import can be waiting on a slow response. Discover
+            // static children of other demanded imports as they arrive, without
+            // linking or evaluating them. Leave unused preload hints passive.
+            let completed = &p.queue.get()?.completed;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            let source = loop {
+                let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+                let (key, result) = completed.recv_timeout(remaining).ok()?;
+                if key == url {
+                    break result;
+                }
+                let Some(other) = p.pending.borrow_mut().remove(&key) else {
+                    continue;
+                };
+                if matches!(other, Pending::Fetching { imported: true }) {
+                    if let Some(text) = result {
+                        self.record_source(&key, &text);
+                        continue;
+                    }
+                }
+                p.pending.borrow_mut().insert(key, Pending::Ready(result));
+            };
             p.recent.set(Some(std::time::Instant::now()));
             source
         });
+        if let Some(pool) = &self.preloads {
+            pool.pending.borrow_mut().remove(url);
+        }
         let source = prefetched.or_else(|| (self.fetcher)(url).map(|r| r.0))?;
+        self.record_source(url, &source);
+        Some(source)
+    }
+
+    fn record_source(&self, url: &str, source: &str) {
         self.sources
             .borrow_mut()
-            .insert(url.to_string(), source.clone());
+            .insert(url.to_owned(), source.to_owned());
         // Lumen asks for dependencies synchronously while linking. Start
         // sibling downloads before returning the parent, leaving evaluation
         // and any missed or failed fetches to the normal loader.
         if let Some(pool) = &self.preloads {
             if let Some(scan) = pool.static_dependencies {
-                for name in scan(&source) {
+                for name in scan(source) {
                     if let Some(child) = self.resolve(&name, url) {
-                        self.queue(pool, child);
+                        self.queue(pool, child, false);
                     }
                 }
             }
         }
-        Some(source)
     }
 
     fn resolve(&self, specifier: &str, referrer: &str) -> Option<String> {
@@ -270,7 +314,7 @@ fn install_import_jobs(ctx: &mut Ctx, registry: &Rc<ModuleRegistry>) -> Result<(
             let Some(pool) = &registry.preloads else {
                 return finish(ctx);
             };
-            registry.queue(pool, url.clone());
+            registry.queue(pool, url.clone(), true);
             if !pool.pending.borrow().contains_key(&url) {
                 return finish(ctx);
             }

@@ -86,9 +86,15 @@ pub(super) fn http_destination(path: &Path, url: &str) -> Option<String> {
     Some(super::hsts_upgrade(&next).into_owned())
 }
 
-pub(super) fn redirect(path: &Path, url: &str) -> Option<(String, Instant)> {
-    let hit = cached_redirect(path, url)?;
-    super::cookies_for_request(&hit.0).is_empty().then_some(hit)
+// Only the source URL must be anonymous to reuse a permanent canonical
+// hop. Select the target's cookies again, just as for a live redirect.
+pub(super) fn redirect(path: &Path, url: &str) -> Option<(String, Instant, String)> {
+    let (next, expires) = cached_redirect(path, url)?;
+    let cookie = super::cookies_for_request(&next);
+    if !cookie.is_empty() && !canonical_redirect(url, &next) {
+        return None;
+    }
+    Some((next, expires, cookie))
 }
 
 // A miss has no reusable body. Keep it separate so neither navigation
@@ -1125,7 +1131,10 @@ mod tests {
         let next = "https://www.redirect-only.example/";
         let until = Instant::now() + Duration::from_secs(30);
         remember_redirect(path, url, next, until);
-        assert_eq!(redirect(path, url), Some((next.into(), until)));
+        assert_eq!(
+            redirect(path, url),
+            Some((next.into(), until, String::new()))
+        );
         assert!(lookup(path, url).is_none());
         assert!(redirect(Path::new("other"), url).is_none());
         assert!(redirect(path, next).is_none());
@@ -1364,6 +1373,28 @@ mod tests {
         let (hit, bytes) = lookup_for_request(path, url, Some("region=uk")).unwrap();
         assert_eq!(hit.headers, meta.headers[1..]);
         assert_eq!(&*bytes, &[42]);
+    }
+
+    #[test]
+    fn canonical_alias_reselects_host_only_destination_cookies() {
+        let _guard = crate::tests::COOKIE_TEST_LOCK.lock().unwrap();
+        let path = Path::new("cache-test/https-alias");
+        let url = "https://alias-nav.invalid/";
+        let dest = "https://www.alias-nav.invalid/";
+        let until = Instant::now() + Duration::from_secs(30);
+        remember_redirect(path, url, dest, until);
+        for value in ["one", "two"] {
+            let cookie = format!("variant={value}");
+            crate::set_cookie(dest, &format!("{cookie}; Secure; Path=/"));
+            assert!(crate::cookies_for_request(url).is_empty());
+            assert_eq!(redirect(path, url), Some((dest.into(), until, cookie)));
+            assert!(lookup_for_request(path, url, Some("")).is_none());
+        }
+        let unrelated = "https://different.invalid/";
+        remember_redirect(path, unrelated, dest, until);
+        assert!(redirect(path, unrelated).is_none());
+        crate::set_cookie(dest, "variant=; Secure; Max-Age=0; Path=/");
+        assert_eq!(redirect(path, url).unwrap().2, "");
     }
 
     #[test]
