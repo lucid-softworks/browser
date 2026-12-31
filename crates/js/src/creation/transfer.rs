@@ -259,6 +259,13 @@ fn import_foreign(ctx: &mut Ctx, node: &Value, deep: bool) -> Js {
     }
     Ok(copy)
 }
+pub(crate) fn coerce_node(ctx: &mut Ctx, node: &Value) -> Js {
+    if foreign(ctx, node)? {
+        import_foreign(ctx, node, true)
+    } else {
+        Ok(node.clone())
+    }
+}
 fn transfer(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
     let node = args.first().unwrap_or(&Undefined);
     if op == "adoptNode" {
@@ -278,11 +285,7 @@ fn transfer(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
         return Ok(node.clone());
     }
     if op == "__coerceNodeForRealm" {
-        return if foreign(ctx, node)? {
-            import_foreign(ctx, node, true)
-        } else {
-            Ok(node.clone())
-        };
+        return coerce_node(ctx, node);
     }
     let deep = args.get(1).is_some_and(|v| v.boolean_value(ctx));
     if op == "__importForeignNode" {

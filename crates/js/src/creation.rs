@@ -4,6 +4,7 @@ mod attributes;
 pub(super) use attributes::by_ns;
 pub(super) mod document;
 mod transfer;
+pub(crate) use transfer::coerce_node;
 
 const HTML: &str = "http://www.w3.org/1999/xhtml";
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
@@ -153,8 +154,17 @@ pub(crate) fn create(ctx: &mut Ctx, args: &[Value], namespaced: bool) -> Result<
 }
 
 fn allocate(ctx: &mut Ctx, name: Name) -> Result<Value, Value> {
-    let global = ctx.global_this();
-    let meta = name.metadata(ctx, true)?;
+    // Ordinary HTML names are fully represented in the arena. Only names
+    // whose namespace, case or prefix would be lost need an extra JS record.
+    let plain = name.ns.as_deref() == Some(HTML)
+        && name.prefix.is_none()
+        && name.local.is_ascii()
+        && !name.local.bytes().any(|b| b.is_ascii_uppercase());
+    let meta = if plain {
+        Value::Undefined
+    } else {
+        name.metadata(ctx, true)?
+    };
     let mut tag = decode_lumen_string(&name.local);
     if name.ns.as_deref() == Some(HTML) {
         tag.make_ascii_lowercase()
@@ -168,10 +178,10 @@ fn allocate(ctx: &mut Ctx, name: Name) -> Result<Value, Value> {
         }),
         None,
     );
-    let table = ctx
-        .realm_value_for_host(&global, "browser.names")
-        .expect("document name table");
-    ctx.member_set(&table, &id.0.to_string(), meta.clone())?;
+    if !plain {
+        let table = collections::root(ctx, "browser.names");
+        ctx.member_set(&table, &id.0.to_string(), meta.clone())?;
+    }
     wrappers::wrap(ctx, Value::Undefined, &[Value::Num(id.0 as f64), meta])
 }
 
@@ -321,26 +331,28 @@ pub(super) fn install_attributes(
 }
 
 fn document_nodes(ctx: &mut Ctx, doc: &Value) -> Result<(), Value> {
-    for (name, primitive) in [
-        ("body", "__bodyId"),
-        ("head", "__headId"),
-        ("documentElement", "__documentElementId"),
-    ] {
+    for name in ["body", "head", "documentElement"] {
         let getter = ctx.new_native_fn(
             &format!("get {name}"),
             0,
             Rc::new(move |ctx, _, _| {
-                let global = ctx.global_this();
-                let lookup = host_get(ctx, primitive);
-                let number = ctx.invoke(lookup, Value::Undefined, &[])?;
-                let Some(id) = wrappers::node_id(ctx, &number) else {
-                    return Ok(Value::Null);
+                let state = host_state(ctx);
+                let id = {
+                    let doc = state.doc.borrow();
+                    if name == "documentElement" {
+                        doc.get(doc.root())
+                            .children
+                            .iter()
+                            .copied()
+                            .find(|&n| matches!(doc.get(n).data, dom::NodeData::Element(_)))
+                    } else {
+                        find_by_tag(&doc, doc.root(), name)
+                    }
                 };
-                let table = ctx
-                    .realm_value_for_host(&global, "browser.names")
-                    .expect("document names");
-                let meta = ctx.member_get(&table, &id.0.to_string())?;
-                wrappers::wrap(ctx, Value::Undefined, &[number, meta])
+                match id {
+                    Some(id) => document::wrap(ctx, id),
+                    None => Ok(Value::Null),
+                }
             }),
         );
         ctx.define_accessor_value(doc, name, Some(getter), None, true);

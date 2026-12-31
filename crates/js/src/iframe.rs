@@ -436,13 +436,37 @@ fn remove_frame(scope: &mut Ctx, node_id: u32, parent_addr: Option<usize>) -> bo
 
 /// Discard browsing contexts removed with a DOM subtree, including cached parent-side facades.
 pub(crate) fn detach_subtree(scope: &mut Ctx, root: dom::NodeId, include_root: bool) {
+    let state = host_state(scope);
+    let removed = |node: dom::NodeId| {
+        let doc = state.doc.borrow();
+        if node.0 >= doc.len() || (!include_root && node == root) {
+            return false;
+        }
+        let mut ancestor = Some(node);
+        while let Some(current) = ancestor {
+            if current == root {
+                return true;
+            }
+            ancestor = doc.get(current).parent;
+        }
+        false
+    };
+    let mut pending = Vec::new();
+    state.pending_blank_frames.borrow_mut().retain(|&node| {
+        if removed(node) {
+            pending.push(node.0);
+            return false;
+        }
+        true
+    });
+    for id in pending {
+        crate::worker::call_global_fn(scope, "__frameDisconnected", &[Value::Num(id as f64)]);
+    }
     if !scope.op_state().has::<FrameRegistry>() {
         return;
     }
     let parent_addr = scope.object_addr(&scope.global_this());
-    let state = host_state(scope);
     let ids = with_frames(scope, |frames, scope| {
-        let doc = state.doc.borrow();
         frames
             .borrow()
             .iter()
@@ -450,18 +474,7 @@ pub(crate) fn detach_subtree(scope: &mut Ctx, root: dom::NodeId, include_root: b
                 if scope.object_addr(&frame.parent.global) != parent_addr {
                     return None;
                 }
-                let node = dom::NodeId(frame.node_id as usize);
-                if node.0 >= doc.len() || (!include_root && node == root) {
-                    return None;
-                }
-                let mut ancestor = Some(node);
-                while let Some(current) = ancestor {
-                    if current == root {
-                        return Some(frame.node_id);
-                    }
-                    ancestor = doc.get(current).parent;
-                }
-                None
+                removed(dom::NodeId(frame.node_id as usize)).then_some(frame.node_id)
             })
             .collect::<Vec<_>>()
     });

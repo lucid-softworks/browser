@@ -78,7 +78,13 @@ fn operation(ctx: &mut Ctx, _: Value, op: &'static str, args: &[Value]) -> Js {
             }
             let el = call(ctx, "__cachedNode", std::slice::from_ref(id))?;
             if el.as_obj().is_some() {
-                for key in ["__frameLoadedKey", "__cdocWrap", "__cwinReal"] {
+                for key in [
+                    "__frameLoadedKey",
+                    "__cdocWrap",
+                    "__cwinReal",
+                    "__initialBlank",
+                    "__cdoc",
+                ] {
                     hidden(ctx, &el, key, Undefined)?;
                 }
             }

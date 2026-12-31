@@ -102,6 +102,8 @@ struct HostState {
     // Bidirectional template element ↔ content fragment IDs. No JS wrappers are retained.
     template_pairs: RefCell<HashMap<dom::NodeId, dom::NodeId>>,
     file_lists: RefCell<HashMap<dom::NodeId, lumen::embed::WeakObject>>,
+    // Initial empty documents waiting for first access or navigation.
+    pending_blank_frames: RefCell<std::collections::HashSet<dom::NodeId>>,
     node_wrappers: RefCell<HashMap<dom::NodeId, lumen::embed::WeakObject>>,
     // Keep a detached image alive until its current request dispatches.
     pending_image_wrappers: RefCell<HashMap<dom::NodeId, Value>>,
@@ -302,6 +304,7 @@ impl HostState {
             attribute_names: RefCell::new(HashMap::new()),
             template_pairs: RefCell::default(),
             file_lists: RefCell::new(HashMap::new()),
+            pending_blank_frames: Default::default(),
             node_wrappers: RefCell::new(HashMap::new()),
             pending_image_wrappers: RefCell::new(HashMap::new()),
             clock_origin: Cell::new(std::time::Instant::now()),
@@ -11852,6 +11855,25 @@ mod tests {
         let out = &results[0];
         assert_eq!(out.error, None, "{out:?}");
         assert_eq!(out.value.as_deref(), Some("true|true|true|true|NotFoundError|true|true|NotFoundError|true|true|NotFoundError|true"));
+    }
+
+    #[test]
+    fn remote_frame_exposes_initial_document_before_navigation_task() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const frame = document.createElement("iframe");
+            frame.src = "/child";
+            document.body.appendChild(frame);
+            frame.remove();
+            document.body.appendChild(frame);
+            const initial = frame.contentDocument;
+            const same = initial === frame.contentWindow.document && initial === frame.contentDocument;
+            frame.remove();
+            [same, initial.readyState, initial !== frame.contentDocument].join(",");
+            "#,
+        );
+        assert_eq!(out.value.as_deref(), Some("true,complete,true"), "{out:?}");
     }
 
     #[test]

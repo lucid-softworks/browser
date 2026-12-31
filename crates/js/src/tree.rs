@@ -80,7 +80,29 @@ pub(super) fn descendants(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
     } else {
         String::new()
     };
-    if first && name.is_empty() {
+    if first {
+        if name.is_empty() {
+            return Ok(Num(-1.));
+        }
+        let state = host_state(ctx);
+        let doc = state.doc.borrow();
+        let mut stack = doc
+            .get(root)
+            .children
+            .iter()
+            .rev()
+            .copied()
+            .collect::<Vec<_>>();
+        while let Some(id) = stack.pop() {
+            let node = doc.get(id);
+            if node.is_shadow_root {
+                continue;
+            }
+            if matches!(&node.data, NodeData::Element(e) if e.id() == Some(&name)) {
+                return Ok(Num(id.0 as f64));
+            }
+            stack.extend(node.children.iter().rev().copied());
+        }
         return Ok(Num(-1.));
     }
     let namespace = if by_namespace && !matches!(query, Null | Undefined) {
@@ -117,13 +139,7 @@ pub(super) fn descendants(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
             let doc = state.doc.borrow();
             let n = doc.get(id);
             stack.extend(n.children.iter().rev().copied());
-            let NodeData::Element(e) = &n.data else {
-                continue;
-            };
-            if first {
-                if e.id() == Some(&name) {
-                    return Ok(Num(id.0 as f64));
-                }
+            if !matches!(n.data, NodeData::Element(_)) {
                 continue;
             }
         }
@@ -178,11 +194,7 @@ pub(super) fn descendants(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
             result.push(id);
         }
     }
-    Ok(if first {
-        Num(-1.)
-    } else {
-        primitives::js_id_array(ctx, &result)
-    })
+    Ok(primitives::js_id_array(ctx, &result))
 }
 
 pub(super) fn install(ctx: &mut Ctx, _global: &Value) -> Result<(), Value> {

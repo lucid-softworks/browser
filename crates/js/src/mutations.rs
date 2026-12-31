@@ -71,7 +71,7 @@ fn local(ctx: &mut Ctx, v: &Value) -> Js<Option<NodeId>> {
     if v.as_obj().is_none() {
         return Ok(None);
     }
-    let node = call(ctx, "__coerceNodeForRealm", std::slice::from_ref(v))?;
+    let node = creation::coerce_node(ctx, v)?;
     id(ctx, &node)
 }
 fn parent(ctx: &mut Ctx, n: NodeId) -> Option<NodeId> {
@@ -168,20 +168,45 @@ fn insert(ctx: &mut Ctx, p: NodeId, n: NodeId, before: Option<NodeId>) -> Js<()>
     if Some(n) == before {
         return Ok(());
     }
+    let state = host_state(ctx);
+    let fragment;
     let moving = if ty(ctx, n) == 11 {
         let src = source(ctx, n)?;
-        kids(ctx, src)
+        fragment = kids(ctx, src);
+        fragment.as_slice()
     } else {
-        vec![n]
+        std::slice::from_ref(&n)
     };
-    for &id in &moving {
-        call(
-            ctx,
-            "__insertBefore",
-            &[number(p), number(id), optional(before)],
-        )?;
+    for &id in moving {
+        primitives::insert_before(ctx, p, id, before);
     }
-    notify(ctx, "__documentNamedInvalidate", &[])?;
+    collections::queries::invalidate_names(ctx)?;
+    // Text and plain elements containing only character data cannot contain
+    // custom elements, frame owners, shadow roots, scripts or module preloads.
+    if let [id] = moving {
+        let doc = state.doc.borrow();
+        let node = doc.get(*id);
+        match &node.data {
+            dom::NodeData::Text(_) | dom::NodeData::Comment(_) => return Ok(()),
+            dom::NodeData::Element(e)
+                if node.is_value.is_none()
+                    && !e.tag.contains('-')
+                    && !matches!(
+                        e.tag.as_str(),
+                        "frame" | "iframe" | "object" | "script" | "link"
+                    )
+                    && node.children.iter().all(|&c| {
+                        matches!(
+                            doc.get(c).data,
+                            dom::NodeData::Text(_) | dom::NodeData::Comment(_)
+                        )
+                    }) =>
+            {
+                return Ok(())
+            }
+            _ => {}
+        }
+    }
     // Each phase runs across the entire fragment before starting the next.
     for hook in [
         "__ceOnInsert",
@@ -194,7 +219,7 @@ fn insert(ctx: &mut Ctx, p: NodeId, n: NodeId, before: Option<NodeId>) -> Js<()>
         if !f.is_callable() {
             continue;
         }
-        for &id in &moving {
+        for &id in moving {
             let result = ctx.invoke(f.clone(), g.clone(), &[number(id)]);
             if hook == "__scriptOnInsert" {
                 result?;
@@ -250,7 +275,7 @@ fn variadic(ctx: &mut Ctx, n: NodeId, op: &str, args: &[Value]) -> Js {
         };
         if op == "remove" {
             call(ctx, "__removeChild", &[number(p), number(n)])?;
-            notify(ctx, "__documentNamedInvalidate", &[])?;
+            collections::queries::invalidate_names(ctx)?;
             return Ok(Undefined);
         }
         p
@@ -382,8 +407,8 @@ fn modify(ctx: &mut Ctx, p: NodeId, op: &str, args: &[Value]) -> Js {
         if parent(ctx, n) != Some(p) {
             return Err(mutation_error(ctx, p, "NotFoundError"));
         }
-        call(ctx, "__removeChild", &[number(p), number(n)])?;
-        notify(ctx, "__documentNamedInvalidate", &[])?;
+        primitives::remove_child(ctx, p, n);
+        collections::queries::invalidate_names(ctx)?;
         return Ok(child.clone());
     }
     let before = if let Some(old) = old {
@@ -403,7 +428,7 @@ fn modify(ctx: &mut Ctx, p: NodeId, op: &str, args: &[Value]) -> Js {
     validate(ctx, p, n, before, old)?;
     if let Some(old) = old {
         call(ctx, "__removeChild", &[number(p), number(old)])?;
-        notify(ctx, "__documentNamedInvalidate", &[])?;
+        collections::queries::invalidate_names(ctx)?;
     }
     insert(ctx, p, n, before)?;
     Ok(if op == "replaceChild" { other } else { child }.clone())
@@ -426,18 +451,20 @@ fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
         op,
         "removeChild" | "replaceChild" | "insertBefore" | "appendChild"
     ) {
-        let get = ctx
-            .realm_value_for_host(&ctx.global_this(), "mutation.descriptor")
-            .unwrap();
-        let desc = ctx.invoke(get, Undefined, &[obj.clone(), Value::str(op)])?;
-        if !matches!(desc, Undefined) {
-            let f = ctx.member_get(&desc, "value")?;
-            let p = ctx
-                .realm_value_for_host(&ctx.global_this(), "mutation.node")
+        if ctx.is_proxy_value(&obj) || ctx.has_own_value(&obj, &Value::str(op))? {
+            let get = ctx
+                .realm_value_for_host(&ctx.global_this(), "mutation.descriptor")
                 .unwrap();
-            let original = ctx.member_get(&p, op)?;
-            if f.is_callable() && !ctx.values_strict_equal(&f, &original) {
-                return ctx.invoke(f, obj, args);
+            let desc = ctx.invoke(get, Undefined, &[obj.clone(), Value::str(op)])?;
+            if !matches!(desc, Undefined) {
+                let f = ctx.member_get(&desc, "value")?;
+                let p = ctx
+                    .realm_value_for_host(&ctx.global_this(), "mutation.node")
+                    .unwrap();
+                let original = ctx.member_get(&p, op)?;
+                if f.is_callable() && !ctx.values_strict_equal(&f, &original) {
+                    return ctx.invoke(f, obj, args);
+                }
             }
         }
         if op == "insertBefore" && args.len() < 2 {

@@ -95,7 +95,8 @@ fn window_trap(ctx: &mut Ctx, el: Value, op: &str, args: &[Value]) -> Js {
         let id = ctx.member_get(target, "__openId")?;
         return call(ctx, "__frameGet", &[id, prop.clone()]);
     }
-    let blank = !flag(ctx, &el, "__frameLoadedKey")?
+    let blank = flag(ctx, &el, "__initialBlank")?
+        || !flag(ctx, &el, "__frameLoadedKey")?
         || field(ctx, &el, "__frameLoadedKey")?.as_ref() == "about:blank";
     if op == "set" {
         if key.as_ref() == "location" {
@@ -281,6 +282,17 @@ fn blank_document(ctx: &mut Ctx, el: &Value) -> Js {
     Ok(doc)
 }
 pub(super) fn content(ctx: &mut Ctx, el: &Value, key: &str) -> Js {
+    let id = ctx.member_get(el, "__node")?;
+    if let Some(node) = wrappers::node_id(ctx, &id) {
+        if host_state(ctx)
+            .pending_blank_frames
+            .borrow_mut()
+            .remove(&node)
+        {
+            call(ctx, "__iframeLoad", &[id, Value::str("about:blank"), Null])?;
+            hidden(ctx, el, "__initialBlank", Bool(true))?;
+        }
+    }
     let window_requested = key == "contentWindow";
     if !flag(ctx, el, "__frameLoadedKey")? {
         let src = attr(ctx, el, "src")?;
@@ -331,7 +343,9 @@ pub(super) fn content(ctx: &mut Ctx, el: &Value, key: &str) -> Js {
     }
     // Keep initial about:blank nodes in the parent's arena. Adoption can then
     // move the original wrapper, including its listeners and expando properties.
-    if field(ctx, el, "__frameLoadedKey")?.as_ref() == "about:blank" {
+    if flag(ctx, el, "__initialBlank")?
+        || field(ctx, el, "__frameLoadedKey")?.as_ref() == "about:blank"
+    {
         let doc = blank_document(ctx, el)?;
         let win = content(ctx, el, "contentWindow")?;
         hidden(ctx, &doc, "defaultView", win)?;

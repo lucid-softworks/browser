@@ -12,6 +12,14 @@ pub(crate) fn metadata(ctx: &mut Ctx, id: NodeId) -> Js {
     ctx.member_get(&table, &id.0.to_string())
 }
 pub(crate) fn wrap(ctx: &mut Ctx, id: NodeId) -> Js {
+    if let Some(cached) = host_state(ctx)
+        .node_wrappers
+        .borrow()
+        .get(&id)
+        .and_then(|w| w.upgrade())
+    {
+        return Ok(cached);
+    }
     let meta = metadata(ctx, id)?;
     wrappers::wrap(ctx, Undefined, &[Num(id.0 as f64), meta])
 }

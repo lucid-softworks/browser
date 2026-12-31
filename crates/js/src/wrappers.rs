@@ -521,8 +521,24 @@ pub(super) fn wrap(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Val
     {
         return Ok(cached);
     }
-    let obj = Value::Obj(ctx.new_object());
-    let element = node_fields(ctx, &obj, id, meta)?;
+    // Nodes with no qualified-name overrides can use shared prototype
+    // accessors. Avoid allocating a set of closures for each new wrapper.
+    let simple = match &state.doc.borrow().get(id).data {
+        dom::NodeData::Element(e) if e.namespace.is_none() && matches!(meta, Value::Undefined) => {
+            Some((html_interface(&e.tag), Some(e.tag.clone())))
+        }
+        dom::NodeData::Text(_) => Some(("Text", None)),
+        dom::NodeData::Comment(_) => Some(("Comment", None)),
+        _ => None,
+    };
+    let (obj, element) = if let Some((class, _)) = &simple {
+        let proto = ctx.member_get(&collections::root(ctx, "browser.prototypes"), class)?;
+        (ctx.new_object_with_proto(&proto), None)
+    } else {
+        let obj = Value::Obj(ctx.new_object());
+        let element = node_fields(ctx, &obj, id, meta)?;
+        (obj, element)
+    };
     let global = ctx.global_this();
     let token = ctx
         .realm_value_for_host(&global, "browser.nodeToken")
@@ -537,7 +553,15 @@ pub(super) fn wrap(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Val
     if let Some(weak) = lumen::embed::WeakObject::new(&obj) {
         state.node_wrappers.borrow_mut().insert(id, weak);
     }
-    let obj = initialize(ctx, id, obj, element)?;
+    let obj = if let Some((_, tag)) = simple {
+        if let Some(tag) = tag {
+            environment::elements::controls::init(ctx, &obj, &tag)?;
+        }
+        events::handlers::init_listeners(ctx, &obj)?;
+        obj
+    } else {
+        initialize(ctx, id, obj, element)?
+    };
     environment::elements::controls::attributes(ctx, &obj, id)?;
     Ok(obj)
 }
@@ -580,7 +604,6 @@ fn initialize(
         None => apply_prototype(ctx, &obj, id)?,
     }
     events::handlers::init_listeners(ctx, &obj)?;
-    hidden(ctx, &obj, "__enriched", Value::Bool(true))?;
 
     Ok(obj)
 }
@@ -780,16 +803,29 @@ pub(super) fn hidden(ctx: &mut Ctx, obj: &Value, key: &str, value: Value) -> Res
     let define = ctx
         .realm_value_for_host(&ctx.global_this(), "browser.defineProperty")
         .expect("wrapper intrinsics");
-    let desc = ctx.new_object_with_proto(&Value::Null);
+    // Workers also define hidden slots, without installing the DOM. Cache
+    // on first use in each realm. A null prototype prevents user getters
+    // during descriptor conversion, which completes before any proxy trap.
+    let global = ctx.global_this();
+    let desc = match ctx.realm_value_for_host(&global, "browser.hiddenDescriptor") {
+        Some(desc) => desc,
+        None => {
+            let desc = ctx.new_object_with_proto(&Value::Null);
+            ctx.member_set(&desc, "writable", Value::Bool(true))?;
+            ctx.member_set(&desc, "configurable", Value::Bool(true))?;
+            ctx.set_realm_value_for_host(&global, "browser.hiddenDescriptor", desc.clone());
+            desc
+        }
+    };
     ctx.member_set(&desc, "value", value)?;
-    ctx.member_set(&desc, "writable", Value::Bool(true))?;
-    ctx.member_set(&desc, "configurable", Value::Bool(true))?;
-    ctx.invoke(
+    let result = ctx.invoke(
         define,
         Value::Undefined,
-        &[obj.clone(), Value::str(key), desc],
-    )?;
-    Ok(())
+        &[obj.clone(), Value::str(key), desc.clone()],
+    );
+    // Never keep the last wrapper or callback alive through the realm.
+    ctx.member_set(&desc, "value", Value::Undefined)?;
+    result.map(|_| ())
 }
 
 fn anchor(ctx: &mut Ctx, obj: &Value) -> Result<(), Value> {
