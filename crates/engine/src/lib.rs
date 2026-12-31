@@ -9034,7 +9034,7 @@ mod tests {
         )
         .unwrap();
         let url = "data:image/svg+xml,%3Csvg width='130' height='60'%3E%3Ctext style='font-size:24px'%3E%3Ctspan x='40' y='35'%3E%3Ctspan%3EHello%3C/tspan%3E%3C/tspan%3E%3C/text%3E%3C/svg%3E";
-        let image = load_bg_source(url, "about:blank", Some(&font))
+        let image = load_bg_source(url, "about:blank", Some(&font), &RasterCache::default())
             .unwrap()
             .bitmap;
         assert!(image

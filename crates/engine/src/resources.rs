@@ -2144,7 +2144,7 @@ pub(crate) fn fetch_favicon(url: &str, font: Option<&SystemFont>) -> Option<Deco
 /// empty for `data:` URLs), `url` the source URL (for the `.svg` extension hint).
 pub(crate) fn decode_any_image(bytes: &[u8], ctype: &str, url: &str) -> Option<DecodedImage> {
     let source = decode_image_source(bytes, ctype, url)?;
-    let mut bitmap = source.bitmap;
+    let mut bitmap = std::sync::Arc::unwrap_or_clone(source.bitmap);
     if source.ratio_only {
         bitmap.vector_ratio = source.ratio;
     }
@@ -2156,7 +2156,7 @@ pub(crate) fn decode_any_image(bytes: &[u8], ctype: &str, url: &str) -> Option<D
 pub(crate) struct ImageSource {
     pub(crate) ratio_only: bool,
     pub(crate) vector: Option<Box<VectorBackground>>,
-    pub(crate) bitmap: DecodedImage,
+    pub(crate) bitmap: std::sync::Arc<DecodedImage>,
     pub(crate) ratio: Option<f32>,
 }
 
@@ -2195,13 +2195,52 @@ fn decode_source(
     if is_svg_source(&ct, &path, bytes) {
         decode_svg_image(bytes, font, retain_svg)
     } else {
-        let bitmap = decode_image(bytes)?;
-        Some(ImageSource {
+        Some(ImageSource::raster(decode_image(bytes)?.into()))
+    }
+}
+
+impl ImageSource {
+    fn raster(bitmap: std::sync::Arc<DecodedImage>) -> Self {
+        Self {
             ratio_only: false,
             vector: None,
             ratio: Some(bitmap.w as f32 / bitmap.h.max(1) as f32),
             bitmap,
-        })
+        }
+    }
+}
+
+// Raster pixels are independent of document state. Keep SVG text and
+// vector geometry on the layout thread with the current page's font.
+pub(crate) enum BackgroundDownload {
+    Raster(std::sync::Arc<DecodedImage>),
+    Svg(Vec<u8>),
+}
+
+impl BackgroundDownload {
+    pub(crate) fn fetch(url: &str, cache: &RasterCache) -> Option<Self> {
+        let response = net::fetch(url).ok()?;
+        let path = url.split(['?', '#']).next()?.to_ascii_lowercase();
+        if is_svg_source(
+            &response.content_type.to_ascii_lowercase(),
+            &path,
+            &response.body,
+        ) {
+            return Some(Self::Svg(response.body));
+        }
+        let bitmap = if RasterCache::eligible(url, &response.headers) {
+            cache.decode(url, &response.body, false)?
+        } else {
+            decode_image(&response.body)?.into()
+        };
+        Some(Self::Raster(bitmap))
+    }
+
+    pub(crate) fn finish(self, font: Option<&SystemFont>) -> Option<ImageSource> {
+        match self {
+            Self::Raster(bitmap) => Some(ImageSource::raster(bitmap)),
+            Self::Svg(bytes) => decode_svg_image(&bytes, font, false),
+        }
     }
 }
 
@@ -2293,7 +2332,7 @@ fn decode_svg_image(
     Some(ImageSource {
         ratio_only,
         ratio,
-        bitmap,
+        bitmap: bitmap.into(),
         vector,
     })
 }
@@ -2725,7 +2764,7 @@ mod image_budget_tests {
                 .write_to(&mut png, image::ImageFormat::Png)
                 .unwrap();
             let bytes = png.into_inner();
-            for policy in ["no-cache", "no-cache", "no-store"] {
+            for policy in ["no-cache", "no-cache", "no-store", "no-cache", "no-store"] {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut buf = [0; 2048];
                 assert!(socket.read(&mut buf).unwrap() > 0);
@@ -2750,6 +2789,15 @@ mod image_budget_tests {
         let first = load();
         assert!(std::sync::Arc::ptr_eq(&first, &load()));
         assert!(!std::sync::Arc::ptr_eq(&first, &load()));
+        let background = || {
+            BackgroundDownload::fetch(&format!("{base}logo.png"), &cache)
+                .unwrap()
+                .finish(None)
+                .unwrap()
+                .bitmap
+        };
+        assert!(std::sync::Arc::ptr_eq(&first, &background()));
+        assert!(!std::sync::Arc::ptr_eq(&first, &background()));
         server.join().unwrap();
     }
 

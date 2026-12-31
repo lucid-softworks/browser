@@ -834,17 +834,18 @@ fn secure_backgrounds_upgrade_only_matching_origins() {
 }
 
 /// Overlap independent network reads, keeping at most one image batch in
-/// flight. Decode on the calling thread, including SVG text and font access.
+/// flight. Workers decode rasters while the caller handles font-dependent SVG.
 pub(crate) fn load_bg_sources(
     missing: &[&String],
     base: &str,
     font: Option<&SystemFont>,
     sources: &mut HashMap<String, ImageSource>,
+    cache: &RasterCache,
 ) {
     let mut requests = Vec::new();
     for &url in missing {
         if url.trim().starts_with("data:") || missing.len() == 1 {
-            if let Some(image) = load_bg_source(url, base, font) {
+            if let Some(image) = load_bg_source(url, base, font, cache) {
                 sources.insert(url.clone(), image);
             }
         } else if let Some(abs) = background_request_url(base, url.trim()) {
@@ -859,19 +860,16 @@ pub(crate) fn load_bg_sources(
                     let observer = net::NetworkObserver::current();
                     let request = scope.spawn(move || {
                         let _guard = observer.enter();
-                        net::fetch(abs)
+                        BackgroundDownload::fetch(abs, cache)
                     });
-                    (url, abs, request)
+                    (url, request)
                 })
                 .collect();
-            for (url, abs, request) in pending {
-                let Ok(Ok(response)) = request.join() else {
-                    continue;
-                };
-                if let Some(image) =
-                    decode_image_source_with_font(&response.body, &response.content_type, abs, font)
-                {
-                    sources.insert(url.clone(), image);
+            for (url, request) in pending {
+                if let Ok(Some(download)) = request.join() {
+                    if let Some(image) = download.finish(font) {
+                        sources.insert(url.clone(), image);
+                    }
                 }
             }
         });
@@ -972,6 +970,7 @@ fn check_image_overlap(page: Option<&'static str>) {
         &base,
         None,
         &mut images,
+        &RasterCache::default(),
     );
     server.join().unwrap();
     assert_eq!(images.len(), 2);
@@ -984,6 +983,7 @@ pub(crate) fn load_bg_source(
     url: &str,
     base: &str,
     font: Option<&SystemFont>,
+    cache: &RasterCache,
 ) -> Option<ImageSource> {
     let url = url.trim();
     if url.starts_with("data:") {
@@ -991,8 +991,7 @@ pub(crate) fn load_bg_source(
         return decode_image_source_with_font(&bytes, "", url, font);
     }
     let abs = background_request_url(base, url)?;
-    let resp = net::fetch(&abs).ok()?;
-    decode_image_source_with_font(&resp.body, &resp.content_type, &abs, font)
+    BackgroundDownload::fetch(&abs, cache)?.finish(font)
 }
 
 /// Resolve a [`style::BgLen`] against a box extent (px) and the image's natural extent. `auto`
@@ -1209,6 +1208,19 @@ fn paint_background_layer(
         }
         return;
     }
+    // Horizontal sampling is identical on every row. Clip and wrap once,
+    // keeping the original fractional offset for nearest-neighbour sampling.
+    let mut columns = Vec::with_capacity(box_w as usize);
+    for ox in 0..box_w {
+        let mut tx = ox as f32 - off_x;
+        if rep_x {
+            tx = tx.rem_euclid(tw);
+        } else if tx < 0.0 || tx >= tw {
+            continue;
+        }
+        let sx = (((tx / tw) * src.w as f32) as u32).min(src.w - 1);
+        columns.push((ox, sx));
+    }
     for oy in 0..box_h {
         // Tile-local y for this row (wrapped when repeating; skipped when outside a non-repeated tile).
         let mut ty = oy as f32 - off_y;
@@ -1218,14 +1230,7 @@ fn paint_background_layer(
             continue;
         }
         let sy = (((ty / th) * src.h as f32) as u32).min(src.h - 1);
-        for ox in 0..box_w {
-            let mut tx = ox as f32 - off_x;
-            if rep_x {
-                tx = tx.rem_euclid(tw);
-            } else if tx < 0.0 || tx >= tw {
-                continue;
-            }
-            let sx = (((tx / tw) * src.w as f32) as u32).min(src.w - 1);
+        for &(ox, sx) in &columns {
             let si = ((sy * src.w + sx) * 4) as usize;
             let di = ((oy * box_w + ox) * 4) as usize;
             composite_pixel(&mut out[di..di + 4], &src.rgba[si..si + 4], bg.lighten);
@@ -1585,6 +1590,29 @@ pub(crate) fn find_tag(doc: &dom::Document, root: dom::NodeId, tag: &str) -> Opt
 mod background_tests {
     use super::*;
     use style::{BgImage, BgLen, BgRepeat, BgSize};
+    #[test]
+    fn background_columns_wrap_or_clip_at_fractional_offsets() {
+        let svg = br#"<svg width="2" height="1"><rect width="1" height="1" fill="red"/><rect x="1" width="1" height="1" fill="blue"/></svg>"#;
+        let source = decode_image_source(svg, "image/svg+xml", "").unwrap();
+        let mut bg = BgImage {
+            lighten: false,
+            url: String::new(),
+            size: BgSize::Exact(BgLen::Px(2.), BgLen::Px(3.)),
+            repeat: BgRepeat::RepeatX,
+            position: (BgLen::Px(0.5), BgLen::Px(0.)),
+        };
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        for (repeat, row) in [
+            (BgRepeat::RepeatX, [blue, red, blue, red]),
+            (BgRepeat::NoRepeat, [[0; 4], red, blue, [0; 4]]),
+        ] {
+            bg.repeat = repeat;
+            let image = compose_background(&source, 4, 3, layout::Edges::default(), &bg);
+            assert_eq!(image.rgba, row.concat().repeat(3));
+        }
+    }
+
     #[test]
     fn auto_background_fits_a_ratio_only_svg_in_the_positioning_area() {
         let svg = br#"<svg viewBox="0 0 100 100"></svg>"#;

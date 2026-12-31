@@ -2198,7 +2198,13 @@ impl Engine {
             })
             .take(MAX_CONCURRENT_IMAGE_FETCHES)
             .collect();
-        load_bg_sources(&missing, base, self.font.as_ref(), &mut self.bg_sources);
+        load_bg_sources(
+            &missing,
+            base,
+            self.font.as_ref(),
+            &mut self.bg_sources,
+            &self.raster_cache,
+        );
     }
 
     /// Build a per-box `background-image` bitmap for every box with `extras.background_images`: fetch
@@ -2235,7 +2241,13 @@ impl Engine {
             .map(|bg| &bg.url)
             .filter(|&url| live.insert(url) && !self.bg_sources.contains_key(url))
             .collect();
-        load_bg_sources(&missing, &base, self.font.as_ref(), &mut self.bg_sources);
+        load_bg_sources(
+            &missing,
+            &base,
+            self.font.as_ref(),
+            &mut self.bg_sources,
+            &self.raster_cache,
+        );
         self.bg_sources.retain(|k, _| live.contains(k));
 
         // CSS background propagation: the root (`<html>`) background image — or the `<body>`'s when
