@@ -135,6 +135,16 @@ fn row_minimum(
                 width = width.max(outer + m.left + m.right);
                 continue;
             }
+            // A nonwrapping block label cannot shrink below its text and
+            // horizontal padding, even inside an auto-sized flex item.
+            if child.style.white_space == style::WhiteSpace::Nowrap
+                && style_of(child, styles).is_some_and(|cs| {
+                    !cs.contain_width && !cs.overflow_scrollport && cs.width_pct.is_none()
+                })
+            {
+                width = width.max(intrinsic_width(child, styles, measurer) + m.left + m.right);
+                continue;
+            }
             let nested = row_minimum(child, styles, measurer);
             if nested > 0. {
                 let d = child.dimensions;
