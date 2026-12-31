@@ -945,9 +945,15 @@ fn build_browsing_context(
         ctx.set_import_base_for_host(&script_base);
         for (index, (external, module, source)) in scripts.into_iter().enumerate() {
             let (key, body) = if external {
-                let Some(body) =
+                // HTTP scripts only need a successful body. Use the same cache-aware
+                // loader as module imports. Frame navigation and Fetch/XHR still
+                // require the transport's actual status and response headers.
+                let body = if source.starts_with("https://") || source.starts_with("http://") {
+                    (state.fetcher)(&source).map(|(body, _)| body)
+                } else {
                     request_fetcher("GET", &source, b"", "{}").and_then(frame_script_source)
-                else {
+                };
+                let Some(body) = body else {
                     continue;
                 };
                 (source, body)

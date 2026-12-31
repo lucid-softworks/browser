@@ -3041,6 +3041,9 @@ mod tests {
                 consider(e);
             }
         }
+        for e in index.attribute_entries(el) {
+            consider(e);
+        }
         for e in &index.universal {
             consider(e);
         }
@@ -3066,7 +3069,8 @@ mod tests {
              #hero { font-size: 20px }
              p, .foo, #hero { letter-spacing: 1px }
              a > b { color: #888888 }
-             [data-x] { color: #999999 }",
+             [data-x] { color: #999999 }
+             [DATA-X=on][title] { color: red }",
         );
         let ua = user_agent_stylesheet();
         let author = [sheet];
@@ -3074,7 +3078,7 @@ mod tests {
 
         let doc = html::parse(
             r#"<html><body>
-                 <div id="hero" class="foo bar promo">A</div>
+                 <div id="hero" data-x="on" title="test" class="foo bar promo">A</div>
                  <div class="foo">B</div>
                  <p class="promo">C</p>
                  <span>D</span>

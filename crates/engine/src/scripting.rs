@@ -720,12 +720,33 @@ fn fetch_script_source(u: &str) -> Option<(String, String)> {
         let (bytes, mime) = data_script(u)?;
         return Some((String::from_utf8_lossy(&bytes).into_owned(), mime));
     }
-    net::fetch(u).ok().map(|r| {
-        (
-            String::from_utf8_lossy(&r.body).into_owned(),
-            r.content_type,
-        )
-    })
+    let response = net::fetch(u).ok()?;
+    // A terminal 3xx (for example, 300 without Location) can still carry
+    // a body. Only successful responses are executable script sources.
+    if !(200..300).contains(&response.status) {
+        return None;
+    }
+    let source = String::from_utf8(response.body)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+    Some((source, response.content_type))
+}
+
+#[test]
+fn terminal_redirect_body_is_not_a_script_source() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/script.js", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        BufReader::new(&stream)
+            .lines()
+            .map(Result::unwrap)
+            .take_while(|line| !line.is_empty())
+            .for_each(drop);
+        write!(stream, "HTTP/1.1 300 Multiple Choices\r\nContent-Type: text/javascript\r\nContent-Length: 3\r\nConnection: close\r\n\r\n1+1").unwrap();
+    });
+    assert!(fetch_script_source(&url).is_none());
+    server.join().unwrap();
 }
 
 // Retain at most one script budget per in-flight download. Keep counting
@@ -924,77 +945,78 @@ fn load_classics(slots: Vec<ClassicSlot>, preview: &mut Option<impl FnOnce()>) -
     // Classic scripts, in document order.
     let mut classic: Vec<(Option<usize>, String)> = Vec::new();
     let mut external = ExternalScripts::default();
-    let mut slots = slots.into_iter();
-    while !slots.as_slice().is_empty() {
-        let pending = slots.as_slice();
-        // Fetch adjacent blocking or deferred classics together. Inline, async
-        // and non-network scripts stop the batch. Reserve enough
-        // budget even if every response reaches the per-script ceiling.
-        let available = (MAX_EXTERNAL_SCRIPTS - external.requests)
-            .min((MAX_EXTERNAL_SCRIPT_BYTES - external.bytes) / MAX_SCRIPT_BYTES);
-        let count = pending
-            .iter()
-            .take(4.min(available))
-            .take_while(|slot| slot.ordered_network)
-            .count();
-        if count > 1 {
-            if let Some(paint) = preview.take() {
-                paint();
-            }
-            external.requests += count;
-            std::thread::scope(|scope| {
-                let jobs: Vec<_> = pending[..count]
+    // Inline bodies are already available. Look past them when scheduling
+    // ordered network requests, but commit each result at its original slot.
+    // Async and non-network external scripts remain scheduling boundaries.
+    const MAX_IN_FLIGHT: usize = 6;
+    std::thread::scope(|scope| {
+        let mut jobs = std::collections::VecDeque::new();
+        let mut pending = slots.into_iter();
+        while let Some(first) = pending.as_slice().first() {
+            if first.ordered_network {
+                // Reserve a full per-script allowance for every pending job.
+                let available = (MAX_EXTERNAL_SCRIPTS - external.requests)
+                    .min((MAX_EXTERNAL_SCRIPT_BYTES - external.bytes) / MAX_SCRIPT_BYTES)
+                    .min(MAX_IN_FLIGHT);
+                let mut urls = pending
+                    .as_slice()
                     .iter()
-                    .map(|slot| {
-                        let ScriptSource::External(url) = &slot.source else {
+                    .filter(|slot| matches!(slot.source, ScriptSource::External(_)))
+                    .take_while(|slot| slot.ordered_network)
+                    .take(available)
+                    .skip(jobs.len());
+                // A lone request can run on the loader thread.
+                if !jobs.is_empty() || urls.clone().nth(1).is_some() {
+                    for slot in &mut urls {
+                        let ScriptSource::External(request) = &slot.source else {
                             unreachable!()
                         };
+                        let request = request.clone();
+                        if let Some(paint) = preview.take() {
+                            paint();
+                        }
                         let observer = net::NetworkObserver::current();
                         let job = std::thread::Builder::new().spawn_scoped(scope, move || {
                             let _scope = observer.enter();
-                            fetch_classic(url)
+                            fetch_classic(&request)
                         });
-                        (slot.node, url, job)
-                    })
-                    .collect();
-                // Commit sources and errors in document order, regardless
-                // of completion order. Fall back locally if spawning failed.
-                for (id, url, job) in jobs {
-                    let response = match job {
-                        Ok(job) => job.join().unwrap(),
-                        Err(_) => fetch_classic(url),
-                    };
-                    match response.and_then(|bytes| external.accept(url, bytes)) {
-                        Ok(src) => classic.push((Some(id.0), src)),
-                        Err(note) => notes.push(note),
+                        jobs.push_back(job);
                     }
                 }
-            });
-            slots.nth(count - 1);
-            continue;
-        }
-        let ClassicSlot { node, source, .. } = slots.next().unwrap();
-        match source {
-            ScriptSource::Inline(src) => {
-                if src.len() > MAX_SCRIPT_BYTES {
-                    notes.push(format!("[skipped large script: {} bytes]", src.len()));
-                } else {
-                    classic.push((Some(node.0), src));
-                }
             }
-            ScriptSource::External(url) => {
-                match external.load(&url, || {
-                    // Do not delay early paint behind an external script fetch.
+            let ClassicSlot { node, source, .. } = pending.next().unwrap();
+            let url = match source {
+                ScriptSource::External(url) => url,
+                ScriptSource::Inline(src) => {
+                    if src.len() > MAX_SCRIPT_BYTES {
+                        notes.push(format!("[skipped large script: {} bytes]", src.len()));
+                    } else {
+                        classic.push((Some(node.0), src));
+                    }
+                    continue;
+                }
+            };
+            let result = match jobs.pop_front() {
+                Some(job) => {
+                    external.requests += 1;
+                    let bytes = match job {
+                        Ok(job) => job.join().unwrap(),
+                        Err(_) => fetch_classic(&url),
+                    };
+                    bytes.and_then(|bytes| external.accept(&url, bytes))
+                }
+                None => external.load(&url, || {
                     if let Some(paint) = preview.take() {
                         paint();
                     }
-                }) {
-                    Ok(src) => classic.push((Some(node.0), src)),
-                    Err(note) => notes.push(note),
-                }
+                }),
+            };
+            match result {
+                Ok(src) => classic.push((Some(node.0), src)),
+                Err(note) => notes.push(note),
             }
         }
-    }
+    });
 
     ClassicSources {
         scripts: classic,
@@ -1327,17 +1349,23 @@ mod import_map_tests {
 #[cfg(test)]
 #[test]
 fn deferred_scripts_download_together_and_run_in_document_order() {
-    check_ordered_downloads("defer");
+    check_ordered_downloads("defer", "");
 }
 
 #[cfg(test)]
 #[test]
 fn blocking_scripts_download_together_and_run_in_document_order() {
-    check_ordered_downloads("");
+    check_ordered_downloads("", "");
 }
 
 #[cfg(test)]
-fn check_ordered_downloads(attr: &str) {
+#[test]
+fn inline_script_preserves_execution_order_without_serializing_downloads() {
+    check_ordered_downloads("", "I");
+}
+
+#[cfg(test)]
+fn check_ordered_downloads(attr: &str, middle: &str) {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/", listener.local_addr().unwrap());
@@ -1360,13 +1388,20 @@ fn check_ordered_downloads(attr: &str) {
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
         }
     });
+    let inline = if middle.is_empty() {
+        String::new()
+    } else {
+        format!("<script>document.title += '{middle}'</script>")
+    };
     let doc = html::parse(&format!(
-        "<title>Start</title><script {attr} src='a.js'></script><script {attr} src='b.js'></script>",
+        "<title>Start</title><script {attr} src='a.js'></script>{inline}<script {attr} src='b.js'></script>",
     ));
     let (_, doc, _) = start_session(doc, &base, &base, None, None::<fn()>, None);
     server.join().unwrap();
     let title = doc.get(doc.title_element().unwrap());
-    assert!(matches!(&doc.get(title.children[0]).data, dom::NodeData::Text(text) if text == "AB"));
+    assert!(
+        matches!(&doc.get(title.children[0]).data, dom::NodeData::Text(text) if text == &format!("A{middle}B"))
+    );
 }
 
 #[test]
