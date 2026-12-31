@@ -383,6 +383,7 @@ impl Default for Engine {
 }
 
 mod debug;
+pub mod headless;
 mod input;
 pub use js::WebDriverClearError;
 pub use js::{KeyAction, KeyInput};
