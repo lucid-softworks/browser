@@ -624,6 +624,7 @@ struct SheetKey {
 // Keep import discovery, fetch limits, and diagnostics on the navigation
 // thread. Independent downloads and body parses may finish out of order.
 const PARALLEL_SHEET_BYTES: usize = 32 * 1024;
+const SHEET_LOOKAHEAD: usize = 5;
 type ParseJob = Box<dyn FnOnce() + Send>;
 
 fn can_share_https_connection(first: &str, next: &str) -> bool {
@@ -675,7 +676,7 @@ impl<'scope, 'env> SheetParsers<'scope, 'env> {
         while let Some(url) = siblings.next() {
             let only_sibling = index == 0 && siblings.peek().is_none();
             index += 1;
-            if self.downloads.len() >= 5
+            if self.downloads.len() >= SHEET_LOOKAHEAD
                 || visits.seen.len() + self.downloads.len() + 1 >= MAX_EXTERNAL_STYLESHEETS
             {
                 break;
@@ -946,14 +947,24 @@ impl NavigationCss {
             .into_iter()
             .map(|(spec, media)| (resolve_url(base_url, &spec).ok_or(spec), media))
             .collect();
-        sheets.start_siblings(
-            imports.iter().filter_map(|(r, _)| r.as_deref().ok()),
-            self,
-            visits,
-        );
-        for (import, media) in imports {
+        let mut imports = imports.into_iter();
+        while let Some((import, media)) = imports.next() {
             match import {
                 Ok(abs) => {
+                    // Refill the download window as earlier imports are consumed.
+                    // Only the fetches overlap. Recursion and cascade order stay serial.
+                    if !imports.as_slice().is_empty() && sheets.downloads.len() < SHEET_LOOKAHEAD {
+                        let next = imports
+                            .as_slice()
+                            .iter()
+                            .take(SHEET_LOOKAHEAD)
+                            .filter_map(|(r, _)| r.as_deref().ok());
+                        sheets.start_siblings(
+                            std::iter::once(abs.as_str()).chain(next),
+                            self,
+                            visits,
+                        );
+                    }
                     if let Some(query) = media {
                         visits.imports.push(query.into());
                         self.fetch_css(&abs, sheets, console, visits);
@@ -3219,6 +3230,69 @@ mod sheet_parser_tests {
             .map(|s| (s.rules[0].selectors[0].as_str(), s.owner_media.as_deref()))
             .collect();
         assert_eq!(order, [(".b", None), (".a", None), (".b", Some("print"))]);
+    }
+
+    #[test]
+    fn imports_beyond_the_first_download_window_overlap_in_source_order() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::time::{Duration, Instant};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        let count = SHEET_LOOKAHEAD + 3;
+        let server = std::thread::spawn(move || {
+            // Hold both requests beyond the initial window until they overlap.
+            // Bound the wait so a serial implementation fails without hanging.
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut late = Vec::new();
+            let respond = |mut stream: std::net::TcpStream, index| {
+                let body = format!(".s{index}{{color:red}}");
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            };
+            for _ in 0..count {
+                let stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "imports did not overlap");
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+                let request = lines.next().unwrap();
+                lines.take_while(|line| !line.is_empty()).for_each(drop);
+                let index = request.split_whitespace().nth(1).unwrap()[1..]
+                    .parse::<usize>()
+                    .unwrap();
+                if index >= count - 2 {
+                    late.push((index, stream));
+                } else {
+                    respond(stream, index);
+                }
+            }
+            assert_eq!(late.len(), 2);
+            late.sort_by_key(|(index, _)| *index);
+            for (index, stream) in late.into_iter().rev() {
+                respond(stream, index);
+            }
+        });
+        let imports = (0..count)
+            .map(|i| format!("@import '{i}';"))
+            .collect::<String>();
+        let (sheets, notes) =
+            NavigationCss::default().collect(vec![StyleSource::Inline(imports, None, None)], &base);
+        server.join().unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        for (i, sheet) in sheets[..count].iter().enumerate() {
+            assert_eq!(sheet.rules[0].selectors[0], format!(".s{i}"));
+        }
     }
 
     #[test]
