@@ -204,6 +204,11 @@ fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
         _ => readonly(ctx),
     }
 }
+pub(crate) fn property_value(ctx: &mut Ctx, element: Value, name: String) -> Js {
+    let style = declaration(ctx, Undefined, &[element])?;
+    method(ctx, style, "getPropertyValue", &[Value::str(name)])
+}
+
 fn declaration(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     let el = args.first().unwrap_or(&Undefined);
     let id = if el.boolean_value(ctx) {

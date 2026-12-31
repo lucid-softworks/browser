@@ -66,7 +66,7 @@ pub(crate) fn clear(ctx: &mut Ctx, handle: Option<usize>) -> Js<Result<(), WebDr
     let Some(handle) = handle else {
         return Ok(Err(NoSuchElement));
     };
-    let handles = ctx.member_get(&ctx.global_this(), "__wd_elements")?;
+    let handles = crate::session::webdriver_handles(ctx);
     if handles.as_obj().is_none() {
         return Ok(Err(NoSuchElement));
     }

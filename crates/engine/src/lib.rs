@@ -365,7 +365,10 @@ mod traversal;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use js::ScriptAllocator;
-pub use js::{WebDriverFrame, WebDriverFrameError, WebDriverShadow, WebDriverShadowError};
+pub use js::{
+    WebDriverCommand, WebDriverFrame, WebDriverFrameError, WebDriverRead, WebDriverShadow,
+    WebDriverShadowError,
+};
 pub(crate) use painter::*;
 pub use resources::*;
 pub use scripting::*;

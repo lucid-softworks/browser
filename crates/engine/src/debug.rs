@@ -5,6 +5,14 @@ impl Engine {
     pub fn document_ready_state(&self) -> Option<String> {
         self.session.as_ref().map(js::Session::document_ready_state)
     }
+    /// The live top-level URL, including same-document history changes.
+    pub fn document_url(&self) -> Option<String> {
+        self.session
+            .as_ref()
+            .map(js::Session::document_url)
+            .filter(|url| !url.is_empty())
+    }
+
     /// Whether the current page's JavaScript was stopped by a deadline or host cancellation.
     pub fn script_execution_stopped(&self) -> bool {
         self.session
@@ -49,11 +57,18 @@ impl Engine {
             .webdriver_frame(parent, target)
     }
 
-    pub fn webdriver_frame_eval(&mut self, frame: u64, source: &str) -> Option<String> {
-        let (display, snapshot, console) =
-            self.session.as_ref()?.webdriver_frame_eval(frame, source)?;
+    pub fn webdriver_command(
+        &mut self,
+        frame: Option<u64>,
+        command: WebDriverCommand,
+    ) -> Result<String, WebDriverShadowError> {
+        let session = self
+            .session
+            .as_ref()
+            .ok_or(WebDriverShadowError::NoSuchWindow)?;
+        let (result, snapshot, console) = session.webdriver_command(frame, command);
         self.adopt_session_result(snapshot, console);
-        Some(display)
+        result
     }
 
     /// First viewport-relative client rect of a WebDriver element in CSS pixels.

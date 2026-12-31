@@ -118,9 +118,7 @@ pub(crate) fn webdriver_child(
         }
         WebDriverFrame::Element(handle) => {
             let handle = handle.ok_or(NoSuchElement)?;
-            let handles = ctx
-                .member_get(&ctx.global_this(), "__wd_elements")
-                .map_err(|_| NoSuchElement)?;
+            let handles = crate::session::webdriver_handles(ctx);
             let el = ctx
                 .member_get(&handles, &handle.to_string())
                 .map_err(|_| NoSuchElement)?;

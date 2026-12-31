@@ -605,6 +605,12 @@ fn frame_commands_select_nested_documents_and_scope_element_handles() {
     script(
         r#"document.body.innerHTML = '<p>top</p><iframe></iframe><iframe srcdoc="<p>child</p><iframe srcdoc=&quot;<p>nested</p>&quot;></iframe>"></iframe>';"#,
     );
+    let get = |path: &str| {
+        let (status, body) = request(port, "GET", &format!("/session/{sid}/{path}"), None);
+        assert_eq!(status, 200, "{path}: {body}");
+        value(&body)
+    };
+    let top_url = get("url");
     let top = find("p");
     for invalid in [
         "null",
@@ -633,6 +639,25 @@ fn frame_commands_select_nested_documents_and_scope_element_handles() {
     switch(Json::Num(1.));
     let child = find("p");
     assert_ne!(child, top);
+    assert_eq!(get("url"), top_url);
+    assert!(get("source").as_str().unwrap().contains("<p>child</p>"));
+    let handle = child
+        .get("element-6066-11e4-a52e-4f735466cecf")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        get(&format!("element/{handle}/text")).as_str(),
+        Some("child")
+    );
+    assert_eq!(
+        post(
+            "execute/async",
+            r#"{"script":"arguments[0](document.querySelector('p'))"}"#,
+            200
+        ),
+        child
+    );
     let nested = find("iframe");
     switch(nested);
     let read = "return document.querySelector('p').textContent";

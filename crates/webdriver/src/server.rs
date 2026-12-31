@@ -1,6 +1,6 @@
 //! The W3C WebDriver server: a tiny blocking HTTP/1.1 server plus the command dispatcher.
 //!
-//! Concurrency model: each `Engine` (and its V8 isolate) is single-threaded, so we serialize all
+//! Concurrency model: each `Engine` (and its Lumen runtime) is single-threaded, so we serialize all
 //! work behind one mutex-guarded [`Sessions`] map and process one HTTP request per connection. This
 //! is plenty for a single WebDriver client (`wptrunner` drives one session at a time).
 
@@ -13,6 +13,7 @@ use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use engine::{WebDriverCommand, WebDriverRead};
 
 use crate::json::{obj, parse, Json};
 
@@ -92,14 +93,17 @@ fn window_engine(width: u32, height: u32, scale: f32) -> Result<engine::Engine, 
 }
 
 impl Session {
-    fn eval(&mut self, source: &str) -> Result<String, WdError> {
-        match self.frames.last() {
-            Some(&generation) => self
-                .engine
-                .webdriver_frame_eval(generation, source)
-                .ok_or_else(WdError::no_such_window),
-            None => Ok(self.engine.console_eval(source)),
+    fn command(&mut self, command: WebDriverCommand) -> WdResult {
+        if self.closed_window {
+            return Err(WdError::no_such_window());
         }
+        let result = self
+            .engine
+            .webdriver_command(self.frames.last().copied(), command);
+        if self.engine.script_execution_stopped() {
+            return Err(WdError::script_timeout());
+        }
+        decode_command(result.map_err(shadow::error)?)
     }
 
     // Every document and child realm has its own element table starting at zero.
@@ -182,17 +186,6 @@ impl Session {
             _ => {}
         }
         Ok(())
-    }
-
-    fn script_args(&self, args: &mut [Json]) -> Result<String, WdError> {
-        if self.engine.script_execution_stopped() {
-            return Err(WdError::script_timeout());
-        }
-        shadow::resolve(self, engine::WebDriverShadow::PrepareScript)?;
-        for arg in args.iter_mut() {
-            self.map_elements(arg, false)?;
-        }
-        Ok(build_args_js(args))
     }
 
     fn output(&self, mut value: Json) -> WdResult {
@@ -568,18 +561,27 @@ fn dispatch(method: &str, path: &str, body: &str, sessions: &Mutex<Sessions>) ->
         }
         ("POST", ["session", id, "element"]) => find_elements(id, body, sessions, false),
         ("POST", ["session", id, "elements"]) => find_elements(id, body, sessions, true),
-        ("GET", ["session", id, "element", eid, "text"]) => element_text(id, eid, sessions),
-        ("GET", ["session", id, "element", eid, "attribute", name]) => {
-            element_attribute(id, eid, name, sessions)
+        ("GET", ["session", id, "element", eid, "text"]) => {
+            read_element(id, eid, WebDriverRead::Text, sessions)
         }
+        ("GET", ["session", id, "element", eid, "attribute", name]) => read_element(
+            id,
+            eid,
+            WebDriverRead::Attribute(name.to_string()),
+            sessions,
+        ),
         ("GET", ["session", id, "element", eid, "property", name]) => {
-            element_property(id, eid, name, sessions)
+            read_element(id, eid, WebDriverRead::Property(name.to_string()), sessions)
         }
         ("GET", ["session", id, "element", eid, "css", prop]) => {
-            element_css(id, eid, prop, sessions)
+            read_element(id, eid, WebDriverRead::Css(prop.to_string()), sessions)
         }
-        ("GET", ["session", id, "element", eid, "name"]) => element_name(id, eid, sessions),
-        ("GET", ["session", id, "element", eid, "rect"]) => element_rect(id, eid, sessions),
+        ("GET", ["session", id, "element", eid, "name"]) => {
+            read_element(id, eid, WebDriverRead::Name, sessions)
+        }
+        ("GET", ["session", id, "element", eid, "rect"]) => {
+            read_element(id, eid, WebDriverRead::Rect, sessions)
+        }
         ("POST", ["session", id, "element", eid, "clear"]) => element_clear(id, eid, sessions),
         ("POST", ["session", id, "element", eid, "click"]) => element_click(id, eid, sessions),
         ("POST", ["session", id, "element", eid, "value"]) => {
@@ -1051,14 +1053,13 @@ fn traverse_history(id: &str, delta: isize, sessions: &Mutex<Sessions>) -> WdRes
 
 fn get_url(id: &str, sessions: &Mutex<Sessions>) -> WdResult {
     with_session(id, sessions, |s| {
-        // Prefer the live document URL; fall back to the last requested URL.
-        let live = s.engine.console_eval("location.href || document.URL");
-        let url = if live.is_empty() || live == "undefined" || live == "(no live page)" {
-            s.url.clone()
-        } else {
-            live
-        };
-        Ok(Json::Str(url))
+        if s.closed_window {
+            return Err(WdError::no_such_window());
+        }
+        // A committed navigation can have no live scripting realm.
+        Ok(Json::Str(
+            s.engine.document_url().unwrap_or_else(|| s.url.clone()),
+        ))
     })
 }
 
@@ -1069,10 +1070,7 @@ fn get_title(id: &str, sessions: &Mutex<Sessions>) -> WdResult {
 }
 
 fn get_source(id: &str, sessions: &Mutex<Sessions>) -> WdResult {
-    with_session(id, sessions, |s| {
-        let html = s.eval("document.documentElement.outerHTML")?;
-        Ok(Json::Str(html))
-    })
+    with_session(id, sessions, |s| s.command(WebDriverCommand::Source))
 }
 
 fn refresh(id: &str, sessions: &Mutex<Sessions>) -> WdResult {
@@ -1087,96 +1085,19 @@ fn refresh(id: &str, sessions: &Mutex<Sessions>) -> WdResult {
 // Script execution
 // ---------------------------------------------------------------------------------------------
 
-/// Build a JS array literal of the (already JSON) argument values, with WebDriver element
-/// references rewritten to `window.__wd_elements[<handle>]` so the live node is passed in.
-fn build_args_js(args: &[Json]) -> String {
-    let mut out = String::from("[");
-    for (i, a) in args.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&arg_to_js(a));
-    }
-    out.push(']');
-    out
-}
-
-/// Translate one argument value to a JS expression. Element references become a live-node lookup;
-/// everything else is its JSON form (valid JS).
-fn arg_to_js(a: &Json) -> String {
-    if let Json::Obj(o) = a {
-        if o.len() == 1 {
-            if let Some(Json::Str(handle)) = o.get(ELEMENT_KEY) {
-                if handle.chars().all(|c| c.is_ascii_digit()) {
-                    return format!("(window.__wd_elements||[])[{handle}]");
-                }
-            }
-        }
-    }
-    match a {
-        Json::Arr(arr) => {
-            let mut s = String::from("[");
-            for (i, v) in arr.iter().enumerate() {
-                if i > 0 {
-                    s.push(',');
-                }
-                s.push_str(&arg_to_js(v));
-            }
-            s.push(']');
-            s
-        }
-        Json::Obj(o) => {
-            let mut s = String::from("{");
-            for (i, (k, v)) in o.iter().enumerate() {
-                if i > 0 {
-                    s.push(',');
-                }
-                s.push_str(&Json::Str(k.clone()).to_string());
-                s.push(':');
-                s.push_str(&arg_to_js(v));
-            }
-            s.push('}');
-            s
-        }
-        other => other.to_string(),
-    }
+fn decode_command(raw: String) -> WdResult {
+    parse(&raw).ok_or_else(|| WdError::javascript_error("invalid WebDriver result"))
 }
 
 fn execute_sync(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
-    let parsed = parse(body).unwrap_or(Json::Null);
-    let script = parsed
-        .get("script")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| WdError::invalid_argument("missing script"))?
-        .to_string();
-    let mut args = parsed
-        .get("args")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    with_session(id, sessions, |s| {
-        let args_js = s.script_args(&mut args)?;
-        // Run the user script as a function body, serialize the result to JSON.
-        let wrapped = format!(
-            "(function(){{ try {{ var __r = (function(){{ {script} \n}}).apply(null, {args_js}); return window.__wd_serialize(__r); }} catch(e) {{ return '__WD_ERR__' + (e && e.message ? e.message : String(e)); }} }})()"
-        );
-        let start = Instant::now();
-        let raw = s.eval(&wrapped)?;
-        if s.timeouts
-            .script
-            .is_some_and(|limit| start.elapsed() >= limit)
-        {
-            return Err(WdError::script_timeout());
-        }
-        // Apply pending scrolls and deliver postMessage (including WPT testdriver
-        // replies). A tick can also paint an entire frame. The server loop pumps
-        // subsequent tasks between requests, so leave later animation frames to it.
-        s.engine.tick();
-        s.output(decode_eval_result(&raw)?)
-    })
+    execute(id, body, sessions, false)
 }
 
 fn execute_async(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
+    execute(id, body, sessions, true)
+}
+
+fn execute(id: &str, body: &str, sessions: &Mutex<Sessions>, asynchronous: bool) -> WdResult {
     let parsed = parse(body).unwrap_or(Json::Null);
     let script = parsed
         .get("script")
@@ -1189,86 +1110,41 @@ fn execute_async(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
         .cloned()
         .unwrap_or_default();
     with_session(id, sessions, |s| {
-        let head_args_js = s.script_args(&mut args)?;
-        // Install the result holders + the resolver callback, then run the script with it appended.
-        let setup = format!(
-            r#"window.__wd_async_done = 0; window.__wd_async_result = null; window.__wd_async_err = null;
-(function(){{
-  var __cb = function(v){{ try {{ window.__wd_async_result = window.__wd_serialize(v); }} catch(e){{ window.__wd_async_result = JSON.stringify(null); }} window.__wd_async_done = 1; }};
-  var __args = {head_args_js}; __args.push(__cb);
-  try {{ (function(){{ {script}
-  }}).apply(null, __args); }} catch(e){{ window.__wd_async_err = (e && e.message ? e.message : String(e)); window.__wd_async_done = 1; }}
-}})();
-"#
-        );
+        if s.engine.script_execution_stopped() {
+            return Err(WdError::script_timeout());
+        }
+        for arg in &mut args {
+            s.map_elements(arg, false)?;
+        }
+        let (sender, receiver) = mpsc::channel();
         let start = Instant::now();
-        let _ = s.eval(&setup)?;
-
-        // Tick the event loop until the callback fires or we hit the session's script timeout.
+        let result = s.command(WebDriverCommand::Execute {
+            body: script,
+            arguments: Json::Arr(args).to_string(),
+            completion: asynchronous.then_some(sender),
+        })?;
         loop {
-            // A stopped script context cannot run the callback. Waiting out the
-            // WebDriver timeout here also blocks other commands on the session.
-            if s.engine.script_execution_stopped() {
-                return Err(WdError::script_timeout());
-            }
-            if s.timeouts
-                .script
-                .is_some_and(|limit| start.elapsed() >= limit)
+            if s.engine.script_execution_stopped()
+                || s.timeouts
+                    .script
+                    .is_some_and(|limit| start.elapsed() >= limit)
             {
                 return Err(WdError::script_timeout());
             }
-            if s.eval("window.__wd_async_done || 0")? == "1" {
-                break;
+            if !asynchronous {
+                // Deliver pending scrolls and postMessage without consuming subsequent animation frames.
+                s.engine.tick();
+                return s.output(result);
+            }
+            if let Ok(result) = receiver.try_recv() {
+                return s.output(decode_command(result.map_err(shadow::error)?)?);
             }
             for _ in 0..5 {
                 s.engine.tick();
             }
             std::thread::sleep(Duration::from_millis(3));
         }
-
-        let err = s.eval("window.__wd_async_err")?;
-        if err != "null" && !err.is_empty() && err != "undefined" {
-            return Err(WdError::javascript_error(err));
-        }
-        let raw = s.eval("window.__wd_async_result")?;
-        // `raw` is already a JSON string produced by __wd_serialize.
-        s.output(parse(&raw).ok_or_else(|| WdError::javascript_error("bad async result"))?)
     })
-}
-
-/// Decode the string `console_eval` returned for an execute wrapper: either our `__WD_ERR__`
-/// sentinel (→ javascript error) or a JSON string of the result.
-fn decode_eval_result(raw: &str) -> WdResult {
-    if let Some(msg) = raw.strip_prefix("__WD_ERR__") {
-        return Err(WdError::javascript_error(msg.to_string()));
-    }
-    parse(raw).ok_or_else(|| WdError::javascript_error(format!("could not parse result: {raw}")))
-}
-
-// ---------------------------------------------------------------------------------------------
-// Elements
-// ---------------------------------------------------------------------------------------------
-
-/// Convert a `using` strategy + value into a CSS selector string (best-effort for non-css ones).
-fn selector_for(using: &str, value: &str) -> Result<String, WdError> {
-    match using {
-        "css selector" => Ok(value.to_string()),
-        "tag name" => Ok(value.to_string()),
-        "id" => Ok(format!("#{value}")),
-        "class name" => Ok(format!(".{value}")),
-        // link text strategies are handled separately (need text matching), not via selector.
-        "link text" | "partial link text" | "xpath" => Err(WdError::invalid_argument(format!(
-            "unsupported locator strategy handled elsewhere: {using}"
-        ))),
-        other => Err(WdError::invalid_argument(format!(
-            "invalid locator strategy: {other}"
-        ))),
-    }
-}
-
-/// JS string literal (double-quoted, escaped) for embedding a selector/value in eval.
-fn js_string(s: &str) -> String {
-    Json::Str(s.to_string()).to_string()
 }
 
 fn find_elements(id: &str, body: &str, sessions: &Mutex<Sessions>, all: bool) -> WdResult {
@@ -1282,12 +1158,27 @@ fn find_elements(id: &str, body: &str, sessions: &Mutex<Sessions>, all: bool) ->
         .and_then(|v| v.as_str())
         .ok_or_else(|| WdError::invalid_argument("missing value"))?;
 
-    let find_expr = element_find_expr(using, value, all)?;
+    let (selector, link) = match using {
+        "css selector" | "tag name" => (value.to_owned(), None),
+        "id" => (format!("#{value}"), None),
+        "class name" => (format!(".{value}"), None),
+        "link text" | "partial link text" => (
+            "a".into(),
+            Some((value.to_owned(), using == "partial link text")),
+        ),
+        _ => {
+            return Err(WdError::invalid_argument(format!(
+                "invalid locator strategy: {using}"
+            )))
+        }
+    };
     with_session(id, sessions, |s| {
-        shadow::resolve(s, engine::WebDriverShadow::PrepareScript)?;
         wait_for_elements(s, all, |s| {
-            let raw = s.eval(&find_expr)?;
-            parse(&raw).ok_or_else(|| WdError::javascript_error(format!("bad find result: {raw}")))
+            s.command(WebDriverCommand::Find {
+                selector: selector.clone(),
+                link: link.clone(),
+                all,
+            })
         })
     })
 }
@@ -1317,111 +1208,15 @@ fn wait_for_elements(
     }
 }
 
-/// Build the eval expression that finds element(s) and serializes them to element ref(s).
-/// `all` selects querySelectorAll vs querySelector. Link-text strategies scan by text.
-fn element_find_expr(using: &str, value: &str, all: bool) -> Result<String, WdError> {
-    if using == "link text" || using == "partial link text" {
-        let partial = using == "partial link text";
-        let val = js_string(value);
-        let matcher = if partial {
-            format!("(a.textContent||'').indexOf({val}) !== -1")
-        } else {
-            format!("(a.textContent||'').trim() === {val}.trim()")
-        };
-        if all {
-            return Ok(format!(
-                "(function(){{ var as = document.querySelectorAll('a'); var out = []; for (var i=0;i<as.length;i++){{ var a=as[i]; if ({matcher}) out.push(a); }} return window.__wd_serialize(out); }})()"
-            ));
-        }
-        return Ok(format!(
-            "(function(){{ var as = document.querySelectorAll('a'); for (var i=0;i<as.length;i++){{ var a=as[i]; if ({matcher}) return window.__wd_serialize(a); }} return JSON.stringify(null); }})()"
-        ));
-    }
-
-    let sel = selector_for(using, value)?;
-    let sel_js = js_string(&sel);
-    if all {
-        Ok(format!(
-            "(function(){{ var ns = document.querySelectorAll({sel_js}); var out = []; for (var i=0;i<ns.length;i++) out.push(ns[i]); return window.__wd_serialize(out); }})()"
-        ))
-    } else {
-        Ok(format!(
-            "(function(){{ var n = document.querySelector({sel_js}); return window.__wd_serialize(n); }})()"
-        ))
-    }
-}
-
-/// JS expression that resolves an element handle to the live node, or `null` if stale/unknown.
-fn handle_node_js(eid: &str) -> Result<String, WdError> {
-    if !eid.chars().all(|c| c.is_ascii_digit()) {
-        return Err(WdError::no_such_element());
-    }
-    Ok(format!("((window.__wd_elements||[])[{eid}])"))
-}
-
-/// Run an eval that reads a string property from the resolved element. Returns `no such element`
-/// if the handle does not resolve to a live node.
-fn element_eval(id: &str, eid: &str, expr_on_node: &str, sessions: &Mutex<Sessions>) -> WdResult {
+fn read_element(id: &str, eid: &str, field: WebDriverRead, sessions: &Mutex<Sessions>) -> WdResult {
     with_session(id, sessions, |s| {
-        let node = handle_node_js(s.local_handle(eid)?)?;
-        // `__n` is the node; if null → sentinel; else evaluate expr and JSON-stringify it.
-        let wrapped = format!(
-            "(function(){{ var __n = {node}; if (!__n) return '__WD_NOELEM__'; try {{ var __v = (function(__el){{ return ({expr_on_node}); }})(__n); return JSON.stringify(__v === undefined ? null : __v); }} catch(e){{ return '__WD_ERR__' + (e && e.message ? e.message : String(e)); }} }})()"
-        );
-        let raw = s.eval(&wrapped)?;
-        if raw == "__WD_NOELEM__" {
-            return Err(WdError::no_such_element());
-        }
-        if let Some(msg) = raw.strip_prefix("__WD_ERR__") {
-            return Err(WdError::javascript_error(msg.to_string()));
-        }
-        parse(&raw).ok_or_else(|| WdError::javascript_error(format!("bad element result: {raw}")))
+        let handle = s
+            .local_handle(eid)?
+            .parse()
+            .map_err(|_| WdError::no_such_element())?;
+        let result = s.command(WebDriverCommand::Read { handle, field })?;
+        s.output(result)
     })
-}
-
-fn element_text(id: &str, eid: &str, sessions: &Mutex<Sessions>) -> WdResult {
-    // Prefer innerText; fall back to textContent.
-    element_eval(
-        id,
-        eid,
-        "(__el.innerText !== undefined && __el.innerText !== null ? __el.innerText : (__el.textContent||''))",
-        sessions,
-    )
-}
-
-fn element_attribute(id: &str, eid: &str, name: &str, sessions: &Mutex<Sessions>) -> WdResult {
-    let n = js_string(name);
-    element_eval(id, eid, &format!("__el.getAttribute({n})"), sessions)
-}
-
-fn element_property(id: &str, eid: &str, name: &str, sessions: &Mutex<Sessions>) -> WdResult {
-    let n = js_string(name);
-    element_eval(id, eid, &format!("__el[{n}]"), sessions)
-}
-
-fn element_css(id: &str, eid: &str, prop: &str, sessions: &Mutex<Sessions>) -> WdResult {
-    let p = js_string(prop);
-    element_eval(
-        id,
-        eid,
-        &format!(
-            "(window.getComputedStyle ? window.getComputedStyle(__el).getPropertyValue({p}) : '')"
-        ),
-        sessions,
-    )
-}
-
-fn element_name(id: &str, eid: &str, sessions: &Mutex<Sessions>) -> WdResult {
-    element_eval(id, eid, "(__el.tagName||'').toLowerCase()", sessions)
-}
-
-fn element_rect(id: &str, eid: &str, sessions: &Mutex<Sessions>) -> WdResult {
-    element_eval(
-        id,
-        eid,
-        "(function(){ var r = __el.getBoundingClientRect(); return {x: r.left, y: r.top, width: r.width, height: r.height}; })()",
-        sessions,
-    )
 }
 
 /// Validate key values before any source can change the page. Within each
@@ -1728,7 +1523,10 @@ fn element_value(id: &str, eid: &str, body: &str, sessions: &Mutex<Sessions>) ->
         .map(webdriver_key)
         .collect::<Result<Vec<_>, _>>()?;
     with_session(id, sessions, |s| {
-        let node = handle_node_js(s.local_handle(eid)?)?;
+        let handle = s
+            .local_handle(eid)?
+            .parse()
+            .map_err(|_| WdError::no_such_element())?;
         // Keyboard focus is currently owned by the top-level renderer. Never forward a
         // child-local node ID into its document.
         if !s.frames.is_empty() {
@@ -1738,17 +1536,7 @@ fn element_value(id: &str, eid: &str, body: &str, sessions: &Mutex<Sessions>) ->
                 "Sending keys into a frame is not supported",
             ));
         }
-        let expr = format!(
-            "(function(){{ var n = {node}; return n ? String(n.__node) : '__WD_NOELEM__'; }})()"
-        );
-
-        let raw = s.eval(&expr)?;
-        if raw == "__WD_NOELEM__" {
-            return Err(WdError::no_such_element());
-        }
-        let node_id = raw
-            .parse::<usize>()
-            .map_err(|_| WdError::javascript_error("invalid element node id"))?;
+        let node_id = shadow::resolve(s, engine::WebDriverShadow::NodeId(handle))? as usize;
         if !s.engine.focus_text_field(node_id) {
             return Err(WdError::invalid_argument(
                 "element is not an editable text field",
@@ -2076,6 +1864,101 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned()
+    }
+
+    #[test]
+    fn native_commands_ignore_replaced_page_methods_and_globals() {
+        let sessions = Mutex::default();
+        let id = create_session(&sessions, r#"{"capabilities":{}}"#);
+        let setup = r#"
+            document.body.innerHTML = '<a id="link" style="display:block;width:71px">Open page</a><input>';
+            const link = document.getElementById('link');
+            const fail = () => { throw new Error('page override'); };
+            link.getAttribute = link.getBoundingClientRect = fail;
+            document.querySelector = document.querySelectorAll = fail;
+            window.getComputedStyle = window.Function = JSON.stringify = JSON.parse = fail;
+            return link;
+        "#;
+        let link = execute_sync(
+            &id,
+            &serde_json::json!({"script":setup}).to_string(),
+            &sessions,
+        )
+        .unwrap();
+        let eid = link.get(ELEMENT_KEY).unwrap().as_str().unwrap();
+        let find = |using, value, all| {
+            find_elements(
+                &id,
+                &serde_json::json!({"using": using, "value": value}).to_string(),
+                &sessions,
+                all,
+            )
+            .unwrap()
+        };
+        assert_eq!(find("css selector", "#link", false), link);
+        assert_eq!(find("link text", "Open page", false), link);
+        assert_eq!(
+            find("partial link text", "page", true),
+            Json::Arr(vec![link.clone()])
+        );
+        let read = |field| read_element(&id, eid, field, &sessions).unwrap();
+        assert_eq!(read(WebDriverRead::Text).as_str(), Some("Open page"));
+        assert_eq!(read(WebDriverRead::Name).as_str(), Some("a"));
+        assert_eq!(
+            read(WebDriverRead::Attribute("ID".into())).as_str(),
+            Some("link")
+        );
+        assert_eq!(
+            read(WebDriverRead::Property("id".into())).as_str(),
+            Some("link")
+        );
+        assert_eq!(
+            read(WebDriverRead::Css("DISPLAY".into())).as_str(),
+            Some("block")
+        );
+        assert_eq!(
+            read(WebDriverRead::Rect).get("width"),
+            Some(&Json::Num(71.))
+        );
+        assert!(get_source(&id, &sessions)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("Open page"));
+        let input = find("tag name", "input", false);
+        let handle = input.get(ELEMENT_KEY).unwrap().as_str().unwrap();
+        element_value(&id, handle, r#"{"text":"abc"}"#, &sessions).unwrap();
+        assert_eq!(
+            read_element(
+                &id,
+                handle,
+                WebDriverRead::Property("value".into()),
+                &sessions
+            )
+            .unwrap()
+            .as_str(),
+            Some("abc")
+        );
+        let result = execute_async(&id, r#"{"script":"arguments[0]([typeof __wd_elements, typeof __wd_serialize, typeof __wd_async_done])"}"#, &sessions).unwrap();
+        assert_eq!(result, Json::Arr(vec![Json::Str("undefined".into()); 3]));
+    }
+
+    #[test]
+    fn async_callbacks_complete_only_their_own_request_once() {
+        let sessions = Mutex::default();
+        let id = create_session(&sessions, r#"{"capabilities":{}}"#);
+        set_timeouts(&id, r#"{"script":10}"#, &sessions).unwrap();
+        let error = execute_async(&id, r#"{"script":"window.late = arguments[0]"}"#, &sessions)
+            .unwrap_err();
+        assert_eq!(error.code, "script timeout");
+        set_timeouts(&id, r#"{"script":5000}"#, &sessions).unwrap();
+        let result = execute_async(&id, r#"{"script":"late(1); const done = arguments[0]; setTimeout(() => {done(2);done(3)}, 5)"}"#, &sessions).unwrap();
+        assert_eq!(result, Json::Num(2.));
+        for execute in [execute_sync, execute_async] {
+            let err =
+                execute(&id, r#"{"script":"throw new Error('boom')"}"#, &sessions).unwrap_err();
+            assert_eq!(err.code, "javascript error");
+        }
     }
 
     #[test]

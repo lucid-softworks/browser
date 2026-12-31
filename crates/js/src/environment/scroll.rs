@@ -317,7 +317,7 @@ fn offsets(ctx: &mut Ctx, _: Value, _: &[Value]) -> Js {
     }
     Ok(Value::str(out.join(";")))
 }
-fn rect(ctx: &mut Ctx, el: Value, op: &'static str, _: &[Value]) -> Js {
+pub(crate) fn rect(ctx: &mut Ctx, el: Value, op: &'static str, _: &[Value]) -> Js {
     let raw = ctx.member_get(&el, "__node")?;
     let ids = scrolled(ctx);
     let mut args = vec![raw.clone()];
@@ -403,7 +403,7 @@ pub(crate) fn padding_edge(ctx: &mut Ctx, el: &Value, vertical: bool) -> Js<f64>
 }
 /// Read the first client rectangle without invoking a page-provided method.
 pub(crate) fn webdriver_first_rect(ctx: &mut Ctx, handle: usize) -> Js<Option<layout::Rect>> {
-    let handles = ctx.member_get(&ctx.global_this(), "__wd_elements")?;
+    let handles = crate::session::webdriver_handles(ctx);
     let element = ctx.member_get(&handles, &handle.to_string())?;
     if element.as_obj().is_none() {
         return Ok(None);

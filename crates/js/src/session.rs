@@ -2,7 +2,10 @@ use crate::*;
 use environment::{call, global, invoke, object};
 use Value::Num;
 
+mod webdriver;
+pub use webdriver::{WebDriverCommand, WebDriverRead};
 mod shadow;
+pub(crate) use shadow::webdriver_handles;
 pub use shadow::{WebDriverShadow, WebDriverShadowError};
 
 // Only owned inputs cross the thread boundary. Lumen values are created and
@@ -333,6 +336,10 @@ impl Session {
             return String::new();
         }
         self.receive(&rx, 0).unwrap_or_default()
+    }
+
+    pub fn document_url(&self) -> String {
+        self.inspect(|ctx| Ok(Value::str(environment::location::document_url(ctx))))
     }
 
     /// Read the lifecycle phase without running page code or taking a DOM snapshot.
@@ -851,32 +858,6 @@ impl Session {
             .map_err(|_| WebDriverFrameError::NoSuchWindow)?;
         self.receive(&rx, 0)
             .unwrap_or(Err(WebDriverFrameError::NoSuchWindow))
-    }
-
-    /// Keep the top-level snapshot while running the command inside the selected realm.
-    pub fn webdriver_frame_eval(
-        &self,
-        frame: u64,
-        source: &str,
-    ) -> Option<(String, dom::Document, Vec<String>)> {
-        let source = source.to_owned();
-        let (out, doc, console) = self.run(move |ctx| {
-            iframe::in_frame(ctx, Some(frame), move |ctx| {
-                let value = eval_value(ctx, &source)?;
-                Ok(if value.is_undefined() {
-                    Value::str("undefined")
-                } else {
-                    value
-                })
-            })
-            .unwrap_or(Ok(Value::Undefined))
-        });
-        let display = if let Some(err) = out.error {
-            format!("Uncaught {err}")
-        } else {
-            out.value?
-        };
-        Some((display, doc, console))
     }
 
     /// Resolve a WebDriver handle on the runtime thread. Geometry is viewport-relative in CSS pixels.

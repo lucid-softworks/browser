@@ -3,23 +3,26 @@ use super::*;
 use engine::{WebDriverShadow, WebDriverShadowError};
 
 pub(super) fn resolve(s: &Session, command: WebDriverShadow) -> Result<u64, WdError> {
-    use WebDriverShadowError::*;
     if s.closed_window {
         return Err(WdError::no_such_window());
     }
     s.engine
         .webdriver_shadow(s.frames.last().copied(), command)
-        .map_err(|e| match e {
-            NoSuchWindow => WdError::no_such_window(),
-            NoSuchFrame => WdError::new(404, "no such frame", "Unknown frame"),
-            NoSuchElement => WdError::no_such_element(),
-            StaleElement => WdError::new(404, "stale element reference", "Detached element"),
-            NoSuchRoot => WdError::new(404, "no such shadow root", "Unknown shadow root"),
-            DetachedRoot => WdError::new(404, "detached shadow root", "Detached shadow root"),
-            InvalidSelector => {
-                WdError::new(400, "invalid selector", "Invalid shadow root selector")
-            }
-        })
+        .map_err(error)
+}
+
+pub(super) fn error(e: WebDriverShadowError) -> WdError {
+    use WebDriverShadowError::*;
+    match e {
+        Script(message) => WdError::javascript_error(message),
+        NoSuchWindow => WdError::no_such_window(),
+        NoSuchFrame => WdError::new(404, "no such frame", "Unknown frame"),
+        NoSuchElement => WdError::no_such_element(),
+        StaleElement => WdError::new(404, "stale element reference", "Detached element"),
+        NoSuchRoot => WdError::new(404, "no such shadow root", "Unknown shadow root"),
+        DetachedRoot => WdError::new(404, "detached shadow root", "Detached shadow root"),
+        InvalidSelector => WdError::new(400, "invalid selector", "Invalid selector"),
+    }
 }
 
 pub(super) const SHADOW_KEY: &str = "shadow-6066-11e4-a52e-4f735466cecf";
@@ -127,7 +130,9 @@ mod tests {
         let found = find("button").unwrap();
         let eid = found.get(ELEMENT_KEY).unwrap().as_str().unwrap();
         assert_eq!(
-            element_text(id, eid, &sessions).unwrap().as_str(),
+            read_element(id, eid, WebDriverRead::Text, &sessions)
+                .unwrap()
+                .as_str(),
             Some("inside")
         );
         assert_eq!(find("button").unwrap(), found);
