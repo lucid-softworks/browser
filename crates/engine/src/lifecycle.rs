@@ -1997,6 +1997,7 @@ impl Engine {
         self.element_scroll_offsets.clear();
         self.layout_cache = computed.map(
             |(root, content_h, root_scheme_dark, styles, viewport_scroll_hidden)| LayoutCache {
+                content_images: PageImages::new(),
                 before_edits: None,
                 bitmaps_ready: false,
                 observer_rects: None,
@@ -2236,7 +2237,7 @@ impl Engine {
             return;
         };
         let mut targets = Vec::new();
-        collect_bg_targets(&cache.root, &mut targets);
+        collect_bg_targets(&cache.root, &mut targets, &mut |_| {});
         let mut seen = std::collections::HashSet::new();
         let missing: Vec<_> = targets
             .iter()
@@ -2265,10 +2266,28 @@ impl Engine {
     /// clear the caches and pay nothing. Call AFTER `ensure_layout`.
     pub(crate) fn update_bg_image_bitmaps(&mut self) {
         let mut targets = Vec::new();
-        if let Some(cache) = &self.layout_cache {
-            collect_bg_targets(&cache.root, &mut targets);
+        let mut replacements = Vec::new();
+        if let Some(cache) = &mut self.layout_cache {
+            cache.content_images.clear();
+            collect_bg_targets(&cache.root, &mut targets, &mut |id| {
+                let Some(cs) = cache.styles.get(&id) else {
+                    return;
+                };
+                if cs.content.is_none() {
+                    return;
+                }
+                let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
+                    return;
+                };
+                if matches!(&doc.get(id).data,dom::NodeData::Element(el) if el.tag.eq_ignore_ascii_case("img"))
+                {
+                    if let Some(url) = cs.content_image_url() {
+                        replacements.push((id, url));
+                    }
+                }
+            });
         }
-        if targets.is_empty() {
+        if targets.is_empty() && replacements.is_empty() {
             if !self.bg_bitmaps.is_empty() {
                 self.bg_bitmaps.clear();
             }
@@ -2290,6 +2309,7 @@ impl Engine {
             .iter()
             .flat_map(|(_, _, layers)| layers)
             .map(|bg| &bg.url)
+            .chain(replacements.iter().map(|(_, url)| url))
             .filter(|&url| live.insert(url) && !self.bg_sources.contains_key(url))
             .collect();
         load_bg_sources(
@@ -2300,6 +2320,13 @@ impl Engine {
             &self.raster_cache,
         );
         self.bg_sources.retain(|k, _| live.contains(k));
+        if let Some(cache) = &mut self.layout_cache {
+            for (id, url) in replacements {
+                if let Some(source) = self.bg_sources.get(&url) {
+                    cache.content_images.insert(id, source.bitmap.clone());
+                }
+            }
+        }
 
         // CSS background propagation: the root (`<html>`) background image — or the `<body>`'s when
         // html has none — is painted on the canvas at the viewport size, not on its own box. (Without
@@ -2807,6 +2834,15 @@ impl Engine {
                             (0.0, dw as f32),
                             has_bg_image,
                         );
+                        let mut painted = self.videos.overlay(images);
+                        if !cache.content_images.is_empty() {
+                            painted.to_mut().extend(
+                                cache
+                                    .content_images
+                                    .iter()
+                                    .map(|(&id, img)| (id, img.clone())),
+                            );
+                        }
                         paint_box(
                             &mut fb,
                             Fonts {
@@ -2818,7 +2854,7 @@ impl Engine {
                             header_h - scroll_y,
                             header_h,
                             page_max_y,
-                            &self.videos.overlay(images),
+                            &painted,
                             &mut video,
                             &self.canvas_bitmaps,
                             &self.svg_bitmaps,

@@ -132,6 +132,8 @@ enum LoadState {
 /// Cached cascade+layout result, reused across renders when only the scroll offset changes.
 /// Invalidated on navigation (`load_url`) and when the device viewport size changes.
 struct LayoutCache {
+    /// CSS content overrides only the painted pixels, never currentSrc or canvas reads.
+    content_images: PageImages,
     /// Keep the original snapshot until the next layout opportunity, even
     /// when several observer callbacks supply edits in the same turn.
     before_edits: Option<dom::Document>,
@@ -7991,6 +7993,29 @@ mod tests {
         assert_eq!(px_at(&e, 10, 32), (255, 0, 0));
         assert_eq!(e.link_at(10., 32.).as_deref(), Some("https://example.org/"));
         assert_eq!(e.link_at(85., 10.), None);
+    }
+
+    #[test]
+    fn css_content_replaces_img_and_reverts_without_changing_src() {
+        let mut e = load_rendered(
+            r#"<style>body{margin:0} img{display:block}
+            .dark img { content:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Crect width='10' height='10' fill='blue'/%3E%3C/svg%3E") }
+            </style><body class="dark"><img width="20" height="20" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Crect width='10' height='10' fill='red'/%3E%3C/svg%3E">"#,
+            "image_content_theme.html",
+            64,
+            64,
+        );
+        assert_eq!(px_at(&e, 8, 8), (0, 0, 255));
+        assert_eq!(
+            e.console_eval("document.querySelector('img').src.includes('red')"),
+            "true"
+        );
+        e.console_eval("document.body.className=''");
+        e.render();
+        assert_eq!(px_at(&e, 8, 8), (255, 0, 0));
+        e.console_eval("document.body.className='dark'");
+        e.render();
+        assert_eq!(px_at(&e, 8, 8), (0, 0, 255));
     }
 
     #[test]

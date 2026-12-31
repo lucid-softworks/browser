@@ -775,7 +775,14 @@ pub(crate) fn collect_mask_targets(
 
 /// Each box paints its layers together, with the first CSS image on top.
 pub(crate) type BackgroundTarget = (layout::BoxOrigin, layout::Dimensions, Vec<style::BgImage>);
-pub(crate) fn collect_bg_targets(b: &layout::LayoutBox, out: &mut Vec<BackgroundTarget>) {
+pub(crate) fn collect_bg_targets(
+    b: &layout::LayoutBox,
+    out: &mut Vec<BackgroundTarget>,
+    image: &mut impl FnMut(dom::NodeId),
+) {
+    if let layout::BoxContent::Image(id) = &b.content {
+        image(*id);
+    }
     if let Some(node) = b.origin() {
         if let Some(bg) = b
             .style
@@ -787,7 +794,7 @@ pub(crate) fn collect_bg_targets(b: &layout::LayoutBox, out: &mut Vec<Background
         }
     }
     for c in &b.children {
-        collect_bg_targets(c, out);
+        collect_bg_targets(c, out, image);
     }
 }
 

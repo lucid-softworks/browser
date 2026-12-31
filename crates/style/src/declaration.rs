@@ -3893,6 +3893,13 @@ pub(crate) fn apply_declaration(
                 return;
             }
             style.content = parse_content(value);
+            if let Some(url) = single_content_url(value) {
+                let url = resolve_css_url(&url, base);
+                style
+                    .extra_properties
+                    .insert(prop.into(), format!("url({})", serialize_css_string(&url)));
+                return;
+            }
             let serialized = crate::gradient::computed_gradient(
                 value,
                 style.font_size,

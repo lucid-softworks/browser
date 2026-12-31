@@ -385,6 +385,15 @@ fn css_url_and_tail(value: &str) -> Option<(String, &str)> {
     None
 }
 
+/// A single CSS image can replace an element. Lists and strings are distinct.
+pub(crate) fn single_content_url(value: &str) -> Option<String> {
+    if !value.get(..4)?.eq_ignore_ascii_case("url(") {
+        return None;
+    }
+    let (url, tail) = css_url_and_tail(value)?;
+    tail.trim().is_empty().then_some(url)
+}
+
 pub(crate) fn extract_css_url(val: &str) -> Option<String> {
     css_url_and_tail(val).map(|(url, _)| url)
 }
@@ -762,6 +771,11 @@ pub(crate) fn parse_position(val: &str) -> Option<(BgLen, BgLen)> {
 }
 
 impl ComputedStyle {
+    /// The computed replacement image, independent of the DOM image request.
+    pub fn content_image_url(&self) -> Option<String> {
+        single_content_url(self.extra_properties.get("content")?)
+    }
+
     /// Match longhands to URL layers after cascade. Shorter CSS lists repeat
     /// cyclically, independent of the order in which declarations appeared.
     pub fn background_images(&self) -> Vec<BgImage> {
