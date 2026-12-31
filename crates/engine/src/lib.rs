@@ -3628,6 +3628,38 @@ mod tests {
     }
 
     #[test]
+    fn pointer_events_all_reopens_a_menu_and_its_children() {
+        let mut e = load_rendered(
+            r#"<style>
+                body { margin:0 }
+                #menu { position:absolute; inset:0; pointer-events:none }
+                #menu.open { pointer-events:all }
+                #item { width:100px; height:50px }
+            </style><div id="menu"><div id="item"></div></div>
+            <script>document.addEventListener('click', e => document.body.dataset.hit = e.target.id)</script>"#,
+            "browser_pointer_events_all.html",
+            300,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("getComputedStyle(item).pointerEvents"),
+            "none"
+        );
+        e.console_eval("menu.classList.add('open')");
+        e.render();
+        assert_eq!(
+            e.console_eval("getComputedStyle(item).pointerEvents"),
+            "all"
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(20,20).id"),
+            "item"
+        );
+        assert!(e.dispatch_click(20., 20.));
+        assert_eq!(e.body_attr("data-hit").as_deref(), Some("item"));
+    }
+
+    #[test]
     fn anchor_insets_use_border_boxes_and_the_containing_block_origin() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
