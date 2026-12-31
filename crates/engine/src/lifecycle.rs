@@ -123,11 +123,31 @@ fn unused_web_font(styles: &[css::Stylesheet], doc: &dom::Document, family: &str
                 && css::decode_family_string(&value.chars().collect::<Vec<_>>())
                     .is_none_or(|name| name.to_ascii_lowercase().contains(family)))
     };
+    // A library can advertise optional faces through custom properties
+    // without ever consuming them. Keep indirect and escaped uses eager.
+    let referenced = |property: &str| {
+        let uses = |value: &str| value.contains(property) || value.contains('\\');
+        styles.iter().flat_map(|sheet| &sheet.rules).any(|rule| {
+            rule.declarations.iter().any(|(name, value)| {
+                (matches!(name.as_str(), "font" | "font-family") || name.starts_with("--"))
+                    && uses(value)
+            })
+        }) || (0..doc.len()).any(|i| {
+            let dom::NodeData::Element(el) = &doc.get(dom::NodeId(i)).data else {
+                return false;
+            };
+            ["style", "font-family"]
+                .iter()
+                .any(|attr| el.attrs.get(*attr).is_some_and(|v| uses(v)))
+        })
+    };
     let mut classes = Vec::new();
     for rule in styles.iter().flat_map(|sheet| &sheet.rules) {
         if !rule.declarations.iter().any(|(name, value)| {
-            (matches!(name.as_str(), "font" | "font-family") || name.starts_with("--"))
-                && mentions(value)
+            if !matches!(name.as_str(), "font" | "font-family") && !name.starts_with("--") {
+                return false;
+            }
+            mentions(value) && (!name.starts_with("--") || referenced(name))
         }) {
             continue;
         }
@@ -174,6 +194,36 @@ fn escaped_font_references_match_decoded_face_names() {
     }
     let inline = html::parse(r#"<p style="font-family:Demo Sans\ 3">Text"#);
     assert!(!unused_web_font(&[], &inline, "demo sans 3"));
+}
+
+#[test]
+fn optional_font_properties_need_a_reference() {
+    let sheet = ":root{--icons:Icons} .icon{font-family:Icons}";
+    let doc = html::parse("<p>Text");
+    assert!(unused_web_font(&[css::parse(sheet)], &doc, "icons"));
+    for markup in [
+        "<i class=icon>",
+        "<p style='font-family:var(--icons)'>",
+        "<canvas>",
+    ] {
+        assert!(!unused_web_font(
+            &[css::parse(sheet)],
+            &html::parse(markup),
+            "icons"
+        ));
+    }
+    for use_site in [
+        "p{font:12px var(--icons)}",
+        ":root{--alt:var(--icons)}p{font-family:var(--alt)}",
+        "p{font-family:var(--missing,var(--icons))}",
+        r"p{font-family:var(--ic\6f ns)}",
+    ] {
+        assert!(!unused_web_font(
+            &[css::parse(sheet), css::parse(use_site)],
+            &doc,
+            "icons"
+        ));
+    }
 }
 
 #[test]

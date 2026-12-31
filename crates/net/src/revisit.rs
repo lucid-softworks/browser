@@ -308,6 +308,19 @@ pub(super) fn navigation_tag(resp: &ureq::Response) -> bool {
 }
 
 pub(super) fn validator(resp: &ureq::Response) -> bool {
+    // Anonymous, unencoded public assets can use the same strict ETag
+    // confirmation as documents. Never serve them without a matching 304.
+    if resp.has("ETag") {
+        let mut public = false;
+        for item in resp.all("Cache-Control").iter().flat_map(|v| v.split(',')) {
+            if item.trim().eq_ignore_ascii_case("public") {
+                public = true;
+            } else if !item.trim().eq_ignore_ascii_case("no-cache") {
+                return false;
+            }
+        }
+        return public && navigation_tag(resp) && complete_representation(resp);
+    }
     resp.status() == 200
         && resp.all("Cache-Control").len() == 1
         && resp
@@ -323,15 +336,17 @@ pub(super) fn validator(resp: &ureq::Response) -> bool {
             "Clear-Site-Data",
             "Content-Range",
             "WWW-Authenticate",
-            "ETag",
         ]
         .iter()
         .any(|h| resp.has(h))
-        && resp
-            .all("Vary")
-            .iter()
-            .flat_map(|v| v.split(','))
-            .all(|v| v.trim().eq_ignore_ascii_case("accept-encoding"))
+        && complete_representation(resp)
+}
+
+fn complete_representation(resp: &ureq::Response) -> bool {
+    resp.all("Vary")
+        .iter()
+        .flat_map(|v| v.split(','))
+        .all(|v| v.trim().eq_ignore_ascii_case("accept-encoding"))
         && resp
             .header("Content-Length")
             .and_then(|v| v.parse::<usize>().ok())
@@ -415,7 +430,9 @@ pub(super) fn validated(mut meta: ResponseMeta, resp: &ureq::Response) -> Option
     if resp.status() != 304 || resp.get_url() != meta.final_url {
         return None;
     }
-    if let Some((_, tag)) = meta.headers.iter().find(|(name, _)| name == "etag") {
+    let etag = meta.headers.iter().find(|(name, _)| name == "etag");
+    let tagged = etag.is_some();
+    if let Some((_, tag)) = etag {
         if resp.all("ETag").len() != 1 || resp.header("ETag")? != tag {
             return None;
         }
@@ -424,9 +441,16 @@ pub(super) fn validated(mut meta: ResponseMeta, resp: &ureq::Response) -> Option
         let name = name.to_ascii_lowercase();
         match name.as_str() {
             "connection" | "keep-alive" | "transfer-encoding" => continue,
+            // Some servers describe the empty 304 rather than the selected
+            // representation. Keep the original length after ETag confirmation.
+            "content-length" if tagged && resp.all("Content-Length") == ["0"] => continue,
+            // Transport advertisements and per-request trace identifiers
+            // can change independently of the selected representation.
             field
-                if matches!(field, "date" | "age" | "expires")
-                    || field.ends_with("-request-id") =>
+                if matches!(
+                    field,
+                    "date" | "age" | "expires" | "alt-svc" | "x-guploader-uploadid"
+                ) || field.ends_with("-request-id") =>
             {
                 meta.headers.retain(|(k, _)| k != &name);
                 let value = resp.header(&name)?.to_owned();
@@ -734,6 +758,34 @@ mod tests {
     }
 
     #[test]
+    fn public_assets_require_strict_etag_revalidation() {
+        let response = |policy: &str, extra: &str| -> ureq::Response {
+            format!("HTTP/1.1 200 OK\r\nCache-Control: {policy}\r\nETag: \"one\"\r\nContent-Length: 3\r\n{extra}\r\n\r\n").parse().unwrap()
+        };
+        let policy = "public,no-cache";
+        let original = response(policy, "Vary: Accept-Encoding");
+        assert!(validator(&original));
+        assert!(expiry(&original).is_none());
+        for other in [
+            "private,no-cache",
+            "public,no-store,no-cache",
+            "public",
+            "no-cache",
+        ] {
+            assert!(!validator(&response(other, "")));
+        }
+        for extra in [
+            "Set-Cookie: id=1",
+            "Vary: Cookie",
+            "ETag: \"two\"",
+            "Content-Encoding: br",
+            "Content-Range: bytes 0-2/3",
+        ] {
+            assert!(!validator(&response(policy, extra)));
+        }
+    }
+
+    #[test]
     fn navigation_tags_require_matching_request_and_confirmation() {
         let _guard = crate::tests::COOKIE_TEST_LOCK.lock().unwrap();
         let response = |status, tag: &str, extra: &str| -> ureq::Response {
@@ -789,6 +841,24 @@ mod tests {
             &response(304, tag, "Content-Security-Policy: default-src 'none'")
         )
         .is_none());
+        let mut saved = hit.clone();
+        saved.headers.push(("content-length".into(), "1".into()));
+        let refreshed = validated(
+            saved.clone(),
+            &response(
+                304,
+                tag,
+                "Content-Length: 0\r\nAlt-Svc: h3=\":443\"\r\nX-GUploader-UploadID: next",
+            ),
+        )
+        .unwrap();
+        assert!(refreshed
+            .headers
+            .contains(&("content-length".into(), "1".into())));
+        assert!(refreshed
+            .headers
+            .contains(&("x-guploader-uploadid".into(), "next".into())));
+        assert!(validated(saved, &response(304, tag, "Content-Length: 2")).is_none());
         assert!(validated(hit, &check).is_some());
         invalidate(&bytes);
     }
