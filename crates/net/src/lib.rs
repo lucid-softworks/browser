@@ -1626,6 +1626,7 @@ fn request_streaming_inner(
     let mut redirect_expiry = None;
     let mut credentialed_redirect = None;
     let mut moved_homepage = None;
+    let mut temporary_target = None;
     if navigation && anonymous && conditional.is_none() {
         if let Some((next, expires)) = memory_key.and_then(|key| revisit::redirect(key, url)) {
             // Only canonical aliases may share response bodies or validators.
@@ -1767,6 +1768,14 @@ fn request_streaming_inner(
                                 .map(|expires| (cookie_header.clone(), expires));
                     }
                     let canonical = revisit::canonical_redirect(url, &target);
+                    if canonical
+                        && navigation
+                        && anonymous
+                        && memory_key.is_some()
+                        && matches!(resp.status(), 302 | 303 | 307)
+                    {
+                        temporary_target = self::cache_path(&target);
+                    }
                     if canonical || revisit::homepage_move(url, &target) {
                         if let (Some(key), Some(expires)) =
                             (memory_key.filter(|_| anonymous), revisit::expiry(&resp))
@@ -1784,6 +1793,18 @@ fn request_streaming_inner(
                 }
                 destination = hsts_upgrade(&next.href()).into_owned();
                 cookie_header = cookies_for_request(&destination);
+                // Always request a temporary redirect again. Its exact target
+                // can independently have a fresh anonymous representation.
+                if redirects == 0 && cookie_header.is_empty() {
+                    if let Some((meta, bytes)) = temporary_target
+                        .as_deref()
+                        .and_then(|key| revisit::lookup(key, &destination))
+                        .filter(|(meta, _)| meta.final_url == destination && meta.status == 200)
+                    {
+                        on_chunk(&bytes, Some((&meta.final_url, &meta.content_type)));
+                        return Ok(meta);
+                    }
+                }
                 redirects += 1;
                 attempt = 0;
             }
@@ -1992,6 +2013,7 @@ fn request_streaming_inner(
         }
         let expiry = revisit::expiry(&resp)?;
         match redirects {
+            1 if temporary_target.is_some() => Some(expiry),
             0 => Some(expiry),
             1 => Some(expiry.min(redirect_expiry?)),
             _ => None,
@@ -2011,6 +2033,7 @@ fn request_streaming_inner(
             verified_ipfs: false,
         });
     }
+    let memory_limit = revisit::body_limit(&content_type);
     let mut cache_buf: Vec<u8> = Vec::new();
     // CORS preflight is decided from the status and headers. Do not wait
     // for a body that might never end, even on a rejected preflight.
@@ -2049,7 +2072,7 @@ fn request_streaming_inner(
         if n == 0 {
             break;
         }
-        if cache_buf.len() + n > revisit::MAX_BYTES {
+        if cache_buf.len() + n > memory_limit {
             memory_expiry = None;
             if tagged_navigation {
                 revalidate = None;
@@ -2096,6 +2119,9 @@ fn request_streaming_inner(
         verified_ipfs: false,
     };
     if let (Some(key), Some(expiry)) = (memory_key, memory_expiry) {
+        let (key, url) = temporary_target
+            .as_deref()
+            .map_or((key, url), |path| (path, destination.as_str()));
         revisit::store(
             key,
             url,
