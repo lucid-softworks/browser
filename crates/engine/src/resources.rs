@@ -1369,11 +1369,63 @@ pub(crate) fn refresh_images(
 #[derive(Default)]
 pub(crate) struct ImageBatch {
     pub(crate) after_css: Option<std::sync::mpsc::Receiver<()>>,
+    pub(crate) prefetched: HashMap<String, Result<net::Response, String>>,
     targets: Vec<(dom::NodeId, String, bool)>,
     aliases: Vec<(dom::NodeId, dom::NodeId)>,
 }
 
 impl ImageBatch {
+    pub(crate) fn lone_request(&self) -> Option<String> {
+        match self.targets.as_slice() {
+            [(_, url, false)]
+                if self.aliases.is_empty()
+                    && (url.starts_with("http://") || url.starts_with("https://")) =>
+            {
+                Some(url.clone())
+            }
+            _ => None,
+        }
+    }
+
+    // A script can add eager images while the lone parser image is still
+    // downloading. Use the normal candidate selection, including lazy loading
+    // and aliases. Only overlap the network part of a small batch so decoding
+    // and memory accounting still happen after the parser bitmap is installed.
+    pub(crate) fn fetch_additions(
+        doc: &dom::Document,
+        base: &str,
+        pending: &str,
+    ) -> HashMap<String, Result<net::Response, String>> {
+        let batch = prepare_images(
+            doc,
+            base,
+            &mut Vec::new(),
+            &mut ImageSources::for_viewport(),
+            &mut PageImages::new(),
+        );
+        if batch.targets.len() > MAX_CONCURRENT_IMAGE_FETCHES {
+            return HashMap::new();
+        }
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for (_, url, object) in batch.targets {
+                if object
+                    || url == pending
+                    || !(url.starts_with("https://") || url.starts_with("http://"))
+                {
+                    continue;
+                }
+                let observer = net::NetworkObserver::current();
+                jobs.push(scope.spawn(move || {
+                    let _guard = observer.enter();
+                    let result = net::fetch_page_resource(&url);
+                    (url, result)
+                }));
+            }
+            jobs.into_iter().map(|job| job.join().unwrap()).collect()
+        })
+    }
+
     // Reserve the document connection for the first image in a small
     // batch. Large batches already use a separate pool.
     pub(crate) fn can_follow_stylesheet(&self, doc: &dom::Document, base: &str) -> bool {
@@ -1587,7 +1639,7 @@ pub(crate) fn prepare_images(
     ImageBatch {
         targets,
         aliases,
-        after_css: None,
+        ..Default::default()
     }
 }
 
@@ -1750,6 +1802,7 @@ pub(crate) fn load_images_cached(
         targets,
         aliases,
         mut after_css,
+        mut prefetched,
     }: ImageBatch,
     base: &str,
     console: &mut Vec<String>,
@@ -1812,11 +1865,14 @@ pub(crate) fn load_images_cached(
         // in the batch pool. Only one worker waits, outside the queue lock.
         let separate = after_css.is_some() || net_targets.len() > MAX_CONCURRENT_IMAGE_FETCHES;
         let n_threads = net_targets.len().min(MAX_CONCURRENT_IMAGE_FETCHES + 1);
-        let queue = std::sync::Mutex::new(
-            net_targets
-                .into_iter()
-                .map(move |target| (target, after_css.take())),
-        );
+        let queue = std::sync::Mutex::new(net_targets.into_iter().map(move |target| {
+            let response = if target.2 {
+                None
+            } else {
+                prefetched.remove(&target.1)
+            };
+            (target, after_css.take(), response)
+        }));
         std::thread::scope(|s| {
             let handles: Vec<_> = (0..n_threads)
                 .map(|_| {
@@ -1825,7 +1881,7 @@ pub(crate) fn load_images_cached(
                     s.spawn(move || {
                         let _scope = observer.enter();
                         std::iter::from_fn(|| queue.lock().unwrap().next())
-                            .map(|((node, url, is_object), wait)| {
+                            .map(|((node, url, is_object), wait, response)| {
                                 let fetch = if let Some(rx) = wait {
                                     // A stalled sheet must not block image loading indefinitely.
                                     let _ = rx.recv_timeout(std::time::Duration::from_millis(200));
@@ -1835,7 +1891,7 @@ pub(crate) fn load_images_cached(
                                 } else {
                                     net::fetch_page_resource
                                 };
-                                let r = fetch(&url).and_then(|resp| {
+                                let r = response.unwrap_or_else(|| fetch(&url)).and_then(|resp| {
                                     decode_src(
                                         &resp.body,
                                         &resp.content_type,

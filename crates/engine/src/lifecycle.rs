@@ -1049,6 +1049,7 @@ impl Engine {
                     prefix_styles.unwrap_or((next_css, Vec::new()));
                 let mut images = HashMap::new();
                 let mut sources = ImageSources::for_viewport();
+                let mut prefetched = HashMap::new();
                 let doc = if scriptable {
                     // Start parser-discovered images before stylesheet loading and initial
                     // layout. Only the layout thread selects responsive candidates.
@@ -1056,6 +1057,7 @@ impl Engine {
 
                     let (session, mut snapshot, sess_console) = std::thread::scope(|scope| {
                         let mut image_job = None;
+                        let mut lone_request = None;
                         let mut css_done = None;
                         if previewed {
                             let mut batch = prepare_images(
@@ -1074,6 +1076,7 @@ impl Engine {
                                 });
                             }
                             if !batch.is_empty() {
+                                lone_request = batch.lone_request();
                                 if !painted_prefix && batch.can_follow_stylesheet(&final_doc, &base)
                                 {
                                     let (tx, rx) = std::sync::mpsc::channel();
@@ -1248,14 +1251,20 @@ impl Engine {
                                         })
                                     })
                             });
-                        start_session(
+                        let result = start_session(
                             final_doc,
                             &meta.final_url,
                             &base,
                             initial_rects,
                             preview.map(|paint| || paint(self.render_owned())),
                             pending_scripts,
-                        )
+                        );
+                        if !static_page && image_job.is_some_and(|job| !job.is_finished()) {
+                            if let Some(url) = lone_request {
+                                prefetched = ImageBatch::fetch_additions(&result.1, &base, &url);
+                            }
+                        }
+                        result
                     });
                     console.extend(image_log);
                     console.extend(sess_console);
@@ -1290,11 +1299,13 @@ impl Engine {
                 // Reconcile removals, changed candidates and script-created images
                 // without fetching unchanged sources a second time.
                 if let Some(d) = &doc {
-                    refresh_images(
-                        d,
+                    let mut batch =
+                        prepare_images(d, &base, &mut console, &mut sources, &mut images);
+                    batch.prefetched = prefetched;
+                    load_images_cached(
+                        batch,
                         &base,
                         &mut console,
-                        &mut sources,
                         &mut images,
                         Some(&self.raster_cache),
                     );

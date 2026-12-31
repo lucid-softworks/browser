@@ -890,6 +890,13 @@ fn static_preview_overlaps_background_and_parser_image_requests() {
     ));
 }
 
+#[test]
+fn script_images_overlap_a_pending_parser_image() {
+    check_image_overlap(Some(
+        "<!doctype html><body><img src=a.svg><script>document.body.insertAdjacentHTML('beforeend', '<img src=b.svg><img src=b.svg>')</script>",
+    ));
+}
+
 #[cfg(test)]
 fn check_image_overlap(page: Option<&'static str>) {
     use std::io::{BufRead, BufReader, Write};
@@ -943,13 +950,20 @@ fn check_image_overlap(page: Option<&'static str>) {
             write!(client,"HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{svg}",svg.len()).unwrap();
         }
     });
-    if page.is_some() {
+    if let Some(markup) = page {
         let mut engine = Engine::new();
         engine.set_viewport(160, 100, 1.);
         assert_eq!(engine.load_page(&base, |_| {}), 0);
         server.join().unwrap();
-        assert_eq!(engine.bg_sources.len(), 1);
-        assert!(engine.canvas_bg.is_some());
+        if markup.contains("<script>") {
+            let LoadState::Loaded { images, .. } = &engine.state else {
+                panic!("expected loaded page")
+            };
+            assert_eq!(images.len(), 3);
+        } else {
+            assert_eq!(engine.bg_sources.len(), 1);
+            assert!(engine.canvas_bg.is_some());
+        }
         return;
     }
     let mut images = HashMap::new();
