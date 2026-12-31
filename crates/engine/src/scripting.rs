@@ -932,6 +932,22 @@ pub(crate) fn start_script_downloads<'scope>(
             let _guard = observer.enter();
             // Preserve execution order and the existing import map snapshot.
             // Only source acquisition moves off the layout thread.
+            if !modules.0.is_empty()
+                && slots
+                    .iter()
+                    .any(|s| matches!(s.source, ScriptSource::External(_)))
+            {
+                return std::thread::scope(|scope| {
+                    let observer = net::NetworkObserver::current();
+                    let base = &base;
+                    let graph = scope.spawn(move || {
+                        let _guard = observer.enter();
+                        fetch_module_graph(modules, base)
+                    });
+                    let classic = load_classics(slots, &mut None::<fn()>);
+                    (classic, graph.join().unwrap())
+                });
+            }
             let classic = load_classics(slots, &mut None::<fn()>);
             (classic, fetch_module_graph(modules, &base))
         })
@@ -1421,6 +1437,14 @@ fn mapped_module_download_overlaps_css_but_runs_after_classics_and_layout() {
     );
 }
 
+#[test]
+fn classic_and_module_downloads_overlap_but_execution_stays_ordered() {
+    check_script_overlap(
+        r#"<script src="/classic.js"></script><script type=module src="/measure.js"></script>"#,
+        "classic:137",
+    );
+}
+
 #[cfg(test)]
 fn check_script_overlap(scripts: &'static str, expected: &str) {
     use std::io::{BufRead, BufReader, Write};
@@ -1434,7 +1458,12 @@ fn check_script_overlap(scripts: &'static str, expected: &str) {
         let mut requests = HashMap::new();
         listener.set_nonblocking(true).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while requests.len() < 2 && Instant::now() < deadline {
+        let count = if scripts.contains("/classic.js") {
+            3
+        } else {
+            2
+        };
+        while requests.len() < count && Instant::now() < deadline {
             let stream = match listener.accept() {
                 Ok((stream, _)) => stream,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1459,14 +1488,17 @@ fn check_script_overlap(scripts: &'static str, expected: &str) {
         }
         assert_eq!(
             requests.len(),
-            2,
-            "both requests should start before either response"
+            count,
+            "all requests should start before any response"
         );
         reply(
             requests.remove("/measure.js").unwrap(),
             "text/javascript",
             "document.title += String(document.getElementById('box').getBoundingClientRect().width)",
         );
+        if let Some(stream) = requests.remove("/classic.js") {
+            reply(stream, "text/javascript", "document.title = 'classic:'");
+        }
         reply(
             requests.remove("/style.css").unwrap(),
             "text/css",

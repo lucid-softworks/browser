@@ -14768,6 +14768,47 @@ mod tests {
     }
 
     #[test]
+    fn script_created_content_paints_before_its_image_finishes() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (painted, wait) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for mut stream in listener.incoming().take(2).map(Result::unwrap) {
+                let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
+                let request = lines.next().unwrap();
+                lines.take_while(|line| !line.is_empty()).for_each(drop);
+                let (mime, body) = if request.starts_with("GET /hero.svg ") {
+                    wait.recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                    (
+                        "image/svg+xml",
+                        r#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"></svg>"#,
+                    )
+                } else {
+                    (
+                        "text/html",
+                        r#"<!doctype html><style>main{background:red;height:50px}body{margin:0}</style><body><script>document.body.innerHTML='<main>News</main><img src="/hero.svg">'</script>"#,
+                    )
+                };
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        let mut engine = Engine::new();
+        engine.set_viewport(200, 100, 1.);
+        assert_eq!(
+            engine.load_page(&format!("http://{addr}/"), |frame| {
+                if frame.pixels[..3] == [255, 0, 0] {
+                    painted.send(()).unwrap();
+                }
+            }),
+            0
+        );
+        server.join().unwrap();
+        assert_eq!(&engine.render().pixels[..3], &[255, 0, 0]);
+    }
+
+    #[test]
     fn desktop_paints_styled_text_before_external_font_finishes() {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
