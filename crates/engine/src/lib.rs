@@ -9497,6 +9497,83 @@ mod tests {
     }
 
     #[test]
+    fn list_box_contains_floated_rows_and_accepts_modified_clicks() {
+        let path = std::env::temp_dir().join("browser_list_box_pointer.html");
+        std::fs::write(&path, r#"<fieldset><div style="float:left">
+          <select multiple><option id=a>A</option><option>B</option><option id=c>C</option><option id=d>D</option></select>
+          </div></fieldset><div id=after>Results</div>
+          <script>document.querySelector('select').onchange = e => {
+            document.body.setAttribute('data-changed',Array.from(e.target.selectedOptions).map(o=>o.value).join(','))
+          }</script>"#).unwrap();
+        let mut e = Engine::new();
+        e.set_viewport(400, 220, 1.);
+        assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
+        e.render();
+        let center = |e: &Engine, id: &str| {
+            e.node_center_device(e.node_by_attr_id(id).unwrap())
+                .unwrap()
+        };
+        assert!(center(&e, "after").1 > center(&e, "d").1);
+        let (x, y) = center(&e, "a");
+        e.dispatch_click(x, y);
+        e.render();
+        let (x, y) = center(&e, "c");
+        e.dispatch_modified_click(
+            x,
+            y,
+            KeyInput {
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(e.visible_attr_body("data-changed").as_deref(), Some("A,C"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn list_box_keeps_multiple_values_and_skips_disabled_options() {
+        let path = std::env::temp_dir().join("browser_list_box_test.html");
+        std::fs::write(&path, r#"<form action="https://example.org/search">
+          <select multiple size=2 name=repo id=s>
+            <option id=a>A</option><option disabled>B</option><option>C</option>
+          </select><button id=go>Go</button></form>
+          <script>document.querySelector('select').onchange = e => {
+            document.body.setAttribute('data-changed',Array.from(e.target.selectedOptions).map(o=>o.value).join(','))
+          }</script>"#).unwrap();
+        let mut e = Engine::new();
+        e.set_viewport(400, 220, 1.);
+        assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
+        e.render();
+        let (x, y) = e
+            .node_center_device(e.node_by_attr_id("a").unwrap())
+            .unwrap();
+        assert!(e.select_at(x, y).is_none());
+        e.dispatch_mouse("mousedown", x, y);
+        e.dispatch_mouse("mouseup", x, y);
+        e.dispatch_click(x, y);
+        assert_eq!(e.visible_attr_body("data-changed").as_deref(), Some("A"));
+        e.dispatch_key_input(
+            "ArrowDown",
+            "ArrowDown",
+            KeyInput {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(e.visible_attr_body("data-changed").as_deref(), Some("A,C"));
+        e.render();
+        let (x, y) = e
+            .node_center_device(e.node_by_attr_id("go").unwrap())
+            .unwrap();
+        e.dispatch_click(x, y);
+        assert_eq!(
+            e.take_navigation_request().unwrap().0,
+            "https://example.org/search?repo=A&repo=C"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn select_at_reports_options_and_set_select_index_fires_change() {
         let html = "<html><body>\
             <select id=s>\

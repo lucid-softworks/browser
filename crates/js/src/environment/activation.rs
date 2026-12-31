@@ -5,6 +5,7 @@ pub(crate) mod forms;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
+    ListOption,
     Check,
     Radio,
     Command,
@@ -77,6 +78,7 @@ fn kind(ctx: &mut Ctx, el: &Value, descendants: &[Value]) -> Js<Option<Kind>> {
         return Ok(None);
     }
     Ok(match tag(ctx, el).as_str() {
+        "option" => Some(ListOption),
         "input" => match control_type(ctx, el, "text").as_str() {
             "checkbox" => Some(Check),
             "radio" => Some(Radio),
@@ -263,7 +265,7 @@ fn invoke_command(ctx: &mut Ctx, button: &Value) -> Js<()> {
     Ok(())
 }
 impl Activation {
-    pub(crate) fn finish(self, ctx: &mut Ctx, canceled: bool) -> Js<()> {
+    pub(crate) fn finish(self, ctx: &mut Ctx, canceled: bool, event: &Value) -> Js<()> {
         if canceled {
             for (el, old) in self.prior {
                 set_checked(ctx, &el, old)?;
@@ -272,6 +274,17 @@ impl Activation {
         }
         let el = self.el;
         match self.kind {
+            ListOption => {
+                let id = ctx.member_get(&el, "__node")?;
+                if let Some(option) = wrappers::node_id(ctx, &id) {
+                    let owner = host_state(ctx).doc.borrow().option_owner(option);
+                    if let Some(select) = owner {
+                        let shift = flag(ctx, event, "shiftKey")?;
+                        let toggle = flag(ctx, event, "ctrlKey")? || flag(ctx, event, "metaKey")?;
+                        list_box::choose(ctx, select, Some(option), "", shift, toggle)?;
+                    }
+                }
+            }
             Inert => {}
             Command => invoke_command(ctx, &el)?,
             Check | Radio => {
@@ -412,6 +425,7 @@ pub(crate) fn report(ctx: &mut Ctx, error: Value) -> Js<()> {
 }
 
 pub(super) mod keyboard;
+mod list_box;
 fn pick(ctx: &mut Ctx, el: &Value, id: &Value, index: &Value) -> Js<Option<bool>> {
     let list = ctx.member_get(el, "options")?;
     let options = items(ctx, &list)?;

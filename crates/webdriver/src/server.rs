@@ -1602,8 +1602,11 @@ fn perform_actions(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult
                             px as f32 * s.scale,
                             py as f32 * s.scale,
                         );
-                        s.engine
-                            .dispatch_click(px as f32 * s.scale, py as f32 * s.scale);
+                        s.engine.dispatch_modified_click(
+                            px as f32 * s.scale,
+                            py as f32 * s.scale,
+                            s.keyboard.modifiers(),
+                        );
                     }
                     _ => {} // pause / pointerCancel / unknown: nothing to dispatch
                 }

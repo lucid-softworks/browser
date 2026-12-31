@@ -19,6 +19,7 @@ pub enum Command {
     },
     Active(bool),
     Click {
+        modifiers: engine::KeyInput,
         x: f32,
         y: f32,
     },
@@ -39,6 +40,7 @@ pub enum Command {
     },
     Scroll(f32),
     Key {
+        modifiers: engine::KeyInput,
         key: String,
         code: String,
     },
@@ -103,6 +105,7 @@ pub struct Snapshot {
     pub can_forward: bool,
     pub hover_link: Option<String>,
     pub text_focus: bool,
+    pub list_box_focus: bool,
 }
 
 pub enum Event {
@@ -435,6 +438,7 @@ impl Tab {
         self.snapshot.can_back = self.history.can_back();
         self.snapshot.can_forward = self.history.can_forward();
         self.snapshot.text_focus = self.engine.has_text_focus();
+        self.snapshot.list_box_focus = self.engine.has_list_box_focus();
         if !self.snapshot.loading {
             if self.engine.script_execution_stopped() {
                 self.snapshot.error =
@@ -650,7 +654,7 @@ impl Tab {
                     // Bind the handoff to the actual link before page handlers
                     // run. Never carry activation across timers or other commands.
                     let link = match &command {
-                        Command::Click { x, y } => self.engine.link_at(*x, *y),
+                        Command::Click { x, y, .. } => self.engine.link_at(*x, *y),
                         Command::Key { key, .. } if key == "Enter" => self.engine.focused_link(),
                         _ => None,
                     };
@@ -720,12 +724,12 @@ impl Tab {
                 self.active = active;
                 false
             }
-            Command::Click { x, y } => {
+            Command::Click { x, y, modifiers } => {
                 if let Some(hit) = self.engine.select_at(x, y) {
                     self.event(Event::Select(hit));
                     return;
                 }
-                self.engine.dispatch_click(x, y)
+                self.engine.dispatch_modified_click(x, y, modifiers)
             }
             Command::Mouse { kind, x, y } => self.engine.dispatch_mouse(&kind, x, y),
             Command::Move { x, y } => {
@@ -747,7 +751,11 @@ impl Tab {
                 self.engine.scroll_by(dy);
                 true
             }
-            Command::Key { key, code } => self.engine.dispatch_key(&key, &code),
+            Command::Key {
+                key,
+                code,
+                modifiers,
+            } => self.engine.dispatch_key_input(&key, &code, modifiers),
             Command::Tab { backward } => {
                 if !self.engine.dispatch_tab(backward) {
                     self.event(Event::LeavePage);
@@ -1038,7 +1046,11 @@ mod tests {
             assert!(queue.push(viewport(width)));
         }
         for _ in 1..INPUT_LIMIT {
-            assert!(queue.push(Message::Command(Command::Click { x: 1., y: 2. })));
+            assert!(queue.push(Message::Command(Command::Click {
+                modifiers: Default::default(),
+                x: 1.,
+                y: 2.
+            })));
         }
         assert!(!queue.push(Message::Command(Command::Reload)));
         for width in (1100..1200).rev() {
@@ -1131,11 +1143,16 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let click = || Command::Click { x: 20., y: 17. };
+        let click = || Command::Click {
+            modifiers: Default::default(),
+            x: 20.,
+            y: 17.,
+        };
         assert!(mails(Command::Eval("document.querySelector('a').click()".into())).is_empty());
         assert!(mails(Command::Tab { backward: false }).is_empty());
         assert_eq!(
             mails(Command::Key {
+                modifiers: Default::default(),
                 key: "Enter".into(),
                 code: "Enter".into()
             }),
@@ -1207,12 +1224,20 @@ mod tests {
         let worker = Worker::spawn(Arc::new(|| {}), false, false).unwrap();
         assert!(worker.send(Command::Navigate(url.clone())));
         wait_for(&worker, |s| !s.loading && s.url == url);
-        assert!(worker.send(Command::Click { x: 30.0, y: 25.0 }));
+        assert!(worker.send(Command::Click {
+            modifiers: Default::default(),
+            x: 30.0,
+            y: 25.0
+        }));
         assert!(worker.send(Command::Eval(
             "document.getElementById('button').textContent".into()
         )));
         wait_for_console(&worker, "clicked");
-        assert!(worker.send(Command::Click { x: 30.0, y: 85.0 }));
+        assert!(worker.send(Command::Click {
+            modifiers: Default::default(),
+            x: 30.0,
+            y: 85.0
+        }));
         wait_for(&worker, |s| s.text_focus);
         assert!(worker.send(Command::Text("hello".into())));
         assert!(worker.send(Command::Eval(

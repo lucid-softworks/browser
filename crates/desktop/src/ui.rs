@@ -466,7 +466,11 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
                         y,
                     });
                     if !drag.cancelled() && drag.dx.hypot(drag.dy) < 4.0 {
-                        s.send(Command::Click { x, y });
+                        s.send(Command::Click {
+                            x,
+                            y,
+                            modifiers: page_modifiers(tx.mods()),
+                        });
                         if drag.clicks == 2 {
                             s.send(Command::Mouse {
                                 kind: "dblclick".into(),
@@ -774,6 +778,16 @@ fn shortcuts(state: &mut Browser, event: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
+fn page_modifiers(mods: rune::Mods) -> engine::KeyInput {
+    engine::KeyInput {
+        shift: mods.shift,
+        ctrl: mods.ctrl,
+        alt: mods.alt,
+        meta: mods.logo,
+        ..Default::default()
+    }
+}
+
 fn page_key(state: &mut Browser, event: &KeyEvent, tx: &mut Tx) -> bool {
     if shortcuts(state, event, tx) {
         return true;
@@ -814,7 +828,11 @@ fn page_key(state: &mut Browser, event: &KeyEvent, tx: &mut Tx) -> bool {
         _ => return false,
     };
     // Enter also activates a focused button. The engine ignores it without a target.
-    if !matches!(event.key, Key::Enter) && !state.tab().is_some_and(|t| t.snapshot.text_focus) {
+    if !matches!(event.key, Key::Enter)
+        && !state
+            .tab()
+            .is_some_and(|t| t.snapshot.text_focus || t.snapshot.list_box_focus)
+    {
         let dy = match event.key {
             Key::Down => 40.0,
             Key::Up => -40.0,
@@ -827,6 +845,7 @@ fn page_key(state: &mut Browser, event: &KeyEvent, tx: &mut Tx) -> bool {
         state.send(Command::Scroll(dy * state.environment.get().0));
     } else {
         state.send(Command::Key {
+            modifiers: page_modifiers(event.mods),
             key: key.into(),
             code: key.into(),
         });
