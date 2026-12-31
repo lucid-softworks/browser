@@ -14,7 +14,7 @@ struct Entry {
     expires: Instant,
     meta: ResponseMeta,
     bytes: Arc<[u8]>,
-    navigation_cookie: Option<String>,
+    request_cookie: Option<String>,
 }
 static ENTRIES: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
 // Keep the original 64 × 512 KiB aggregate bound. A photograph can
@@ -178,6 +178,15 @@ pub(super) fn lookup_for_request(
     url: &str,
     navigation_cookie: Option<&str>,
 ) -> Option<(ResponseMeta, Arc<[u8]>)> {
+    lookup_scoped(path, url, navigation_cookie, None)
+}
+
+pub(super) fn lookup_scoped(
+    path: &Path,
+    url: &str,
+    navigation_cookie: Option<&str>,
+    image_cookie: Option<&str>,
+) -> Option<(ResponseMeta, Arc<[u8]>)> {
     let entries = ENTRIES.lock().ok()?;
     let entry = entries
         .iter()
@@ -185,8 +194,13 @@ pub(super) fn lookup_for_request(
         .find(|e| e.path == path && e.url == url && e.expires > Instant::now())?;
     // Cookie-bound documents are never exposed to subresources, cached_body
     // or a navigation with different credentials.
-    if let Some(cookie) = &entry.navigation_cookie {
-        if Some(cookie.as_str()) != navigation_cookie {
+    if let Some(cookie) = &entry.request_cookie {
+        let selected = if is_image(&entry.meta.content_type) {
+            image_cookie
+        } else {
+            navigation_cookie
+        };
+        if Some(cookie.as_str()) != selected {
             return None;
         }
         let hit = (entry.meta.clone(), entry.bytes.clone());
@@ -194,7 +208,7 @@ pub(super) fn lookup_for_request(
         // A host-only or path-scoped destination cookie can change while
         // the original URL still selects exactly the cached credentials.
         if hit.0.final_url != url
-            && Some(super::cookies_for_request(&hit.0.final_url).as_str()) != navigation_cookie
+            && Some(super::cookies_for_request(&hit.0.final_url).as_str()) != selected
         {
             return None;
         }
@@ -237,7 +251,7 @@ pub(super) fn store(
     expires: Instant,
     meta: &ResponseMeta,
     bytes: Vec<u8>,
-    navigation_cookie: Option<String>,
+    request_cookie: Option<String>,
 ) {
     let mut meta = meta.clone();
     // Set-Cookie was applied once by the network request. Never retain
@@ -257,7 +271,7 @@ pub(super) fn store(
             expires,
             meta,
             bytes: bytes.into(),
-            navigation_cookie,
+            request_cookie,
         });
     }
 }
@@ -392,7 +406,7 @@ pub(super) fn remember(
             expires,
             meta: meta.clone(),
             bytes: bytes.into(),
-            navigation_cookie,
+            request_cookie: navigation_cookie,
         });
     }
 }
@@ -407,7 +421,7 @@ pub(super) fn conditional(
     let e = entries
         .iter()
         .find(|e| e.path == path && e.url == url && e.expires > Instant::now())?;
-    if let Some(saved) = &e.navigation_cookie {
+    if let Some(saved) = &e.request_cookie {
         return (navigation && saved == cookie && e.meta.final_url == url)
             .then(|| (e.meta.clone(), e.bytes.clone()));
     }
@@ -563,6 +577,25 @@ pub(super) fn credentialed_redirect_expiry(
         return None;
     }
     response_expiry(resp, true)
+}
+
+// For a direct GET with unchanged credentials, an explicit freshness
+// lifetime can be honored by this private, cookie-partitioned memory cache.
+// Do not extend heuristic freshness or replay a cookie-setting response.
+pub(super) fn direct_expiry(
+    resp: &ureq::Response,
+    navigation: bool,
+    page_resource: bool,
+) -> Option<Instant> {
+    let mime = resp.header("Content-Type")?.split(';').next()?.trim();
+    if resp.status() != 200
+        || !resp.has("Cache-Control")
+        || !(navigation && mime.eq_ignore_ascii_case("text/html")
+            || page_resource && is_image(mime))
+    {
+        return None;
+    }
+    expiry(resp)
 }
 
 // An HTML navigation can refresh cookies while explicitly allowing
@@ -982,7 +1015,7 @@ mod tests {
                 verified_ipfs: false,
             },
             bytes: vec![0; n].into(),
-            navigation_cookie: None,
+            request_cookie: None,
         };
         let mut entries = VecDeque::from([entry(4), entry(3), entry(2)]);
         make_room(&mut entries, 1, 10);
@@ -1316,6 +1349,58 @@ mod tests {
         meta.final_url = url.into();
         store(path, url, Instant::now(), &meta, vec![1, 2], None);
         assert!(redirect_target(path, url, false).is_none());
+    }
+
+    #[test]
+    fn direct_revisits_require_explicit_freshness_and_matching_cookie_and_kind() {
+        let _guard = crate::tests::COOKIE_TEST_LOCK.lock().unwrap();
+        let path = Path::new("cache-test/direct-cookie");
+        let url = "https://direct-cookie.invalid/";
+        for (mime, navigation) in [("image/png", false), ("text/html", true)] {
+            let response = |extra: &str| -> ureq::Response {
+                format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\n{extra}\r\n\r\n")
+                    .parse()
+                    .unwrap()
+            };
+            for extra in [
+                "Last-Modified: Wed, 22 May 1996 15:24:50 GMT",
+                "Cache-Control: max-age=60, no-store",
+                "Cache-Control: private, max-age=60",
+                "Cache-Control: max-age=60\r\nAge: 60",
+                "Cache-Control: max-age=60\r\nSet-Cookie: changed=1",
+                "Cache-Control: max-age=60\r\nVary: *",
+            ] {
+                assert!(
+                    direct_expiry(&response(extra), navigation, !navigation).is_none(),
+                    "{extra}"
+                );
+            }
+            let resp = response("Cache-Control: max-age=60");
+            assert!(direct_expiry(&resp, !navigation, navigation).is_none());
+            let expiry = direct_expiry(&resp, navigation, !navigation).unwrap();
+            let meta = ResponseMeta {
+                status: 200,
+                status_text: "OK".into(),
+                final_url: url.into(),
+                content_type: mime.into(),
+                headers: vec![("cache-control".into(), "max-age=60".into())],
+                cross_origin_isolated: false,
+                verified_ipfs: false,
+            };
+            store(path, url, expiry, &meta, vec![42], Some("region=uk".into()));
+            assert!(lookup(path, url).is_none());
+            for cookie in ["", "region=de", "region=uk"] {
+                let same = cookie == "region=uk";
+                assert_eq!(
+                    lookup_scoped(path, url, Some(cookie), None).is_some(),
+                    same && navigation
+                );
+                assert_eq!(
+                    lookup_scoped(path, url, None, Some(cookie)).is_some(),
+                    same && !navigation
+                );
+            }
+        }
     }
 
     #[test]

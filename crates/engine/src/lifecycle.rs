@@ -1319,7 +1319,9 @@ impl Engine {
                             &meta.final_url,
                             &base,
                             initial_rects,
-                            preview.map(|paint| || paint(self.render_owned())),
+                            preview
+                                .as_deref_mut()
+                                .map(|paint| || paint(self.render_owned())),
                             pending_scripts,
                         );
                         if !static_page && image_job.is_some_and(|job| !job.is_finished()) {
@@ -1372,13 +1374,50 @@ impl Engine {
                     let mut batch =
                         prepare_images(d, &base, &mut console, &mut sources, &mut images);
                     batch.prefetched = prefetched;
-                    load_images_cached(
-                        batch,
-                        &base,
-                        &mut console,
-                        &mut images,
-                        Some(&self.raster_cache),
-                    );
+                    // A script-only shell had no useful pre-script frame. Give
+                    // the new content a chance to paint while its images load.
+                    let paint = preview.filter(|_| {
+                        !painted_prefix && !self.has_layout_content() && batch.has_network_request()
+                    });
+                    if let Some(paint) = paint {
+                        let cache = self.raster_cache.clone();
+                        let observer = net::NetworkObserver::current();
+                        std::thread::scope(|scope| {
+                            let (done, wait) = std::sync::mpsc::channel();
+                            let (images, console, base) = (&mut images, &mut console, &base);
+                            scope.spawn(move || {
+                                let _guard = observer.enter();
+                                load_images_cached(batch, base, console, images, Some(&cache));
+                                let _ = done.send(());
+                            });
+                            // Avoid a second layout for immediately available images.
+                            if wait
+                                .recv_timeout(std::time::Duration::from_millis(8))
+                                .is_err()
+                            {
+                                self.state = LoadState::Loaded {
+                                    url: meta.final_url.clone(),
+                                    doc: Some(d.clone()),
+                                    styles: std::mem::take(&mut styles),
+                                    console: Vec::new(),
+                                    images: HashMap::new(),
+                                    image_sources: None,
+                                };
+                                self.paint_text_preview(paint);
+                                if let LoadState::Loaded { styles: sheets, .. } = &mut self.state {
+                                    styles = std::mem::take(sheets);
+                                }
+                            }
+                        });
+                    } else {
+                        load_images_cached(
+                            batch,
+                            &base,
+                            &mut console,
+                            &mut images,
+                            Some(&self.raster_cache),
+                        );
+                    }
                     sources.sprites.refresh(d, &base, &meta.final_url);
                 }
 

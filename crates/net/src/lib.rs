@@ -1608,14 +1608,19 @@ fn request_streaming_inner(
     let cache = cache_path
         .as_ref()
         .filter(|_| !navigation || cookie_header.is_empty());
-    // Credentialed document entries are memory-only and restricted to
-    // identical navigation cookies. Static resources use anonymous entries.
+    // Bind credentialed memory entries to the exact cookie and request type.
+    let page_resource = matches!(kind, RequestKind::ImageBatch | RequestKind::PageResource);
     let memory_key = cache_path
         .as_deref()
         .filter(|_| url.starts_with("https://") && !url.contains('?'));
     let anonymous = cookie_header.is_empty();
     if let Some((meta, bytes)) = memory_key.and_then(|key| {
-        revisit::lookup_for_request(key, url, navigation.then_some(cookie_header.as_str()))
+        revisit::lookup_scoped(
+            key,
+            url,
+            navigation.then_some(cookie_header.as_str()),
+            page_resource.then_some(cookie_header.as_str()),
+        )
     }) {
         on_chunk(&bytes, Some((&meta.final_url, &meta.content_type)));
         return Ok(meta);
@@ -2087,6 +2092,11 @@ fn request_streaming_inner(
     let mut memory_expiry = memory_key.and_then(|_| {
         if want_cache || status != 200 || final_url != destination {
             return None;
+        }
+        if !anonymous && redirects == 0 && cookies_for_request(url) == cookie_header {
+            if let Some(expiry) = revisit::direct_expiry(&resp, navigation, page_resource) {
+                return Some(expiry);
+            }
         }
         if navigation && !anonymous {
             let expiry = revisit::public_document_expiry(&resp)?;

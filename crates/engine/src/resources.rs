@@ -1405,6 +1405,13 @@ pub(crate) struct ImageBatch {
 }
 
 impl ImageBatch {
+    pub(crate) fn has_network_request(&self) -> bool {
+        self.targets.iter().any(|(_, url, _)| {
+            (url.starts_with("https://") || url.starts_with("http://"))
+                && !self.prefetched.contains_key(url)
+        })
+    }
+
     pub(crate) fn lone_request(&self) -> Option<String> {
         match self.targets.as_slice() {
             [(_, url, false)]
