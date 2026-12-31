@@ -254,13 +254,17 @@ pub(crate) fn xf_rect(xf: &Affine, x: f32, y: f32, w: f32, h: f32) -> Rect {
     }
 }
 
+fn filter_rgb(mut rgb: [f32; 3], filters: &[style::ColorMatrix]) -> [f32; 3] {
+    for m in filters {
+        rgb = m.map(|[r, g, b, k]| (r * rgb[0] + g * rgb[1] + b * rgb[2] + k).clamp(0., 1.));
+    }
+    rgb
+}
+
 fn image_sample(mut color: Color, filters: &[style::ColorMatrix], opacity: f32) -> Color {
     if !filters.is_empty() {
-        let mut rgb = [color.r, color.g, color.b].map(|v| f32::from(v) / 255.);
-        for m in filters {
-            rgb = m.map(|[r, g, b, k]| (r * rgb[0] + g * rgb[1] + b * rgb[2] + k).clamp(0., 1.));
-        }
-        [color.r, color.g, color.b] = rgb.map(|v| (v * 255.).round() as u8);
+        let rgb = [color.r, color.g, color.b].map(|v| f32::from(v) / 255.);
+        [color.r, color.g, color.b] = filter_rgb(rgb, filters).map(|v| (v * 255.).round() as u8);
     }
     color.a = scale_alpha(color.a, opacity);
     color
@@ -537,8 +541,10 @@ pub(crate) fn paint_box_opacity(
     let remaining_budget = mask_budget - mask.as_ref().map_or(0, |(m, _, _)| m.pixels.len());
     // Include visible overflow. Save the clipped backdrop and paint the group
     // over transparent black so gaps between descendants stay transparent.
-    let invert = extras.map_or(0., |e| e.invert);
-    let layer = if invert > 0. {
+    let filters = extras
+        .and_then(|e| e.group_filters.as_deref())
+        .unwrap_or_default();
+    let layer = if !filters.is_empty() {
         let viewport = Rect {
             x: 0,
             y: 0,
@@ -1362,7 +1368,7 @@ pub(crate) fn paint_box_opacity(
     fb.clip = outer_clip;
     // Interpolate with the backdrop once, after all children have painted.
     if let Some(layer) = layer {
-        layer.composite_inverted(fb, invert);
+        layer.composite_filtered(fb, filters);
     }
     if let Some((mask, gradient, dst)) = mask {
         mask.composite_mask(fb, gradient, dst);
@@ -1453,7 +1459,7 @@ impl Backdrop {
         }
     }
 
-    fn composite_inverted(&self, fb: &mut Framebuffer, amount: f32) {
+    fn composite_filtered(&self, fb: &mut Framebuffer, filters: &[style::ColorMatrix]) {
         self.for_each_row(fb, |_, row, saved| {
             for (pixel, old) in row
                 .as_chunks_mut::<4>()
@@ -1466,12 +1472,13 @@ impl Backdrop {
                     pixel.copy_from_slice(old);
                     continue;
                 }
-                // Source-over on transparent black accumulates premultiplied RGB.
-                // Inverting a premultiplied channel gives alpha - channel.
+                // Unpremultiply before applying offsets and clamping each
+                // operation, then composite the filtered group exactly once.
+                let a = f32::from(alpha);
+                let rgb = [pixel[0], pixel[1], pixel[2]].map(|c| f32::from(c) / a);
+                let filtered = filter_rgb(rgb, filters);
                 for i in 0..3 {
-                    let c = f32::from(pixel[i]);
-                    let filtered = c + amount * (f32::from(alpha) - 2. * c);
-                    pixel[i] = (filtered + f32::from(old[i]) * f32::from(255 - alpha) / 255.)
+                    pixel[i] = (filtered[i] * a + f32::from(old[i]) * f32::from(255 - alpha) / 255.)
                         .round() as u8;
                 }
                 pixel[3] = alpha + (u16::from(old[3]) * u16::from(255 - alpha) / 255) as u8;

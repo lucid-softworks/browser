@@ -190,8 +190,8 @@ pub struct PaintExtras {
     /// box's background through the mask's opaque (alpha) pixels. `None` = unmasked.
     pub mask_image: Option<style::MaskImage>,
     pub backdrop_blur: f32,
-    /// Single invert() applied to the rendered subtree.
-    pub invert: f32,
+    /// Ordered color operations applied to the rendered subtree.
+    pub group_filters: Option<Box<[style::ColorMatrix]>>,
     pub mask_gradient: Option<Box<style::Gradient>>,
     /// URL background layers in front-to-back CSS order. The engine fetches/decodes it and composes a
     /// per-box bitmap (honoring size/repeat/position) the painter blits as the background.

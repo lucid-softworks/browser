@@ -7994,6 +7994,37 @@ mod tests {
     }
 
     #[test]
+    fn generated_background_filters_apply_in_order_over_the_backdrop() {
+        let e = load_rendered(
+            r#"<style>body{margin:0;background:lime}
+            section::before{content:"";position:absolute;width:20px;height:20px;
+            background:white;filter:brightness(.4)contrast(1.6);z-index:-1}
+            </style><section></section>"#,
+            "generated_filter_group.html",
+            64,
+            64,
+        );
+        assert_eq!(px_at(&e, 5, 5), (87, 87, 87));
+        assert_eq!(px_at(&e, 30, 5), (0, 255, 0));
+    }
+
+    #[test]
+    fn group_filters_clamp_each_stage_and_preserve_alpha() {
+        let e = load_rendered(
+            r#"<style>body{margin:0;background:blue}
+            section{filter:brightness(2)invert(1)}
+            div{background:rgba(255,0,0,.5);height:10px}</style>
+            <section><div></div></section>"#,
+            "translucent_filter_group.html",
+            64,
+            64,
+        );
+        let (r, g, b) = px_at(&e, 5, 5);
+        assert_eq!((r, b), (0, 255));
+        assert!((127..=128).contains(&g));
+    }
+
+    #[test]
     fn invert_group_preserves_backdrop_and_includes_overflow() {
         let e = load_rendered(
             r#"<style>body{margin:0;background:lime}section{filter:invert(1);width:12px}

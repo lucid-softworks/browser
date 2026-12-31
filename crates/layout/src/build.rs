@@ -301,13 +301,7 @@ pub(crate) fn is_caret_field(el: &dom::ElementData) -> bool {
 
 /// Build the paint style for an element from its computed style.
 pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
-    // Computed percentages are already normalized to a scalar. Leave
-    // compound filters intact until we can render the entire chain.
-    let invert = cs
-        .extra_properties
-        .get("filter")
-        .and_then(|s| s.strip_prefix("invert(")?.strip_suffix(')')?.parse().ok())
-        .unwrap_or(0.);
+    let group_filters = cs.image_filters();
     // Only apply a single blur. Applying part of a filter chain changes its meaning.
     let backdrop_blur = cs
         .extra_properties
@@ -404,7 +398,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             || cs.border_radius_pct.is_some()
             || cs.mask_image.is_some()
             || cs.modal_backdrop.is_some()
-            || invert > 0.
+            || group_filters.is_some()
             || backdrop_blur > 0.
             || cs.mask_gradient.is_some()
             || cs.background_image_url.is_some()
@@ -442,7 +436,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                 border_radius: cs.border_radius,
                 border_radius_pct: cs.border_radius_pct,
                 mask_image: cs.mask_image.clone(),
-                invert,
+                group_filters,
                 backdrop_blur,
                 mask_gradient: cs.mask_gradient.clone(),
                 background_images: cs.background_images(),
@@ -931,10 +925,9 @@ pub(crate) fn build_replaced_or_control(
         }
         let mut bx = LayoutBox::new(BoxContent::Image(id), paint_style_of(cs), Some(id));
         bx.style.is_iframe = is_frame;
-        bx.style.image_filters = cs.image_filters();
         // Filter replaced pixels directly to avoid allocating a layer per icon.
         if let Some(extras) = bx.style.extras.as_mut() {
-            extras.invert = 0.;
+            bx.style.image_filters = extras.group_filters.take();
         }
         if is_img && !is_frame {
             bx.style.image_fit = match cs.extra_properties.get("object-fit").map(String::as_str) {
@@ -1523,7 +1516,7 @@ pub(crate) fn build_box(
             // its only paint is a single image, apply the wrapper's color operations
             // after the image's own filters without creating an offscreen layer.
             if ps.background_color.is_none() && cs.border == style::Edges::default() {
-                if let Some(filters) = cs.image_filters() {
+                if let Some(filters) = ps.extras.as_ref().and_then(|e| e.group_filters.as_deref()) {
                     let mut chain = children.as_mut_slice();
                     while let [child] = chain {
                         if matches!(child.content, BoxContent::Image(_)) {
@@ -1533,10 +1526,10 @@ pub(crate) fn build_box(
                                 .take()
                                 .unwrap_or_default()
                                 .into_vec();
-                            combined.extend_from_slice(&filters);
+                            combined.extend_from_slice(filters);
                             child.style.image_filters = Some(combined.into_boxed_slice());
                             if let Some(extras) = ps.extras.as_mut() {
-                                extras.invert = 0.;
+                                extras.group_filters = None;
                             }
                             break;
                         }
@@ -1545,7 +1538,11 @@ pub(crate) fn build_box(
                             BoxContent::Inline | BoxContent::Block | BoxContent::Anonymous
                         ) || child.style.background_color.is_some()
                             || child.dimensions.border != Edges::default()
-                            || child.style.extras.as_ref().is_some_and(|e| e.invert > 0.)
+                            || child
+                                .style
+                                .extras
+                                .as_ref()
+                                .is_some_and(|e| e.group_filters.is_some())
                         {
                             break;
                         }
