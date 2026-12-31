@@ -70,6 +70,8 @@ struct DecodedImage {
     /// SVG with a viewBox but neither intrinsic dimension. The sampled
     /// bitmap size must not become its natural CSS width and height.
     vector_ratio: Option<f32>,
+    /// Standalone viewBox artwork can be redrawn after layout without refetching.
+    svg_bytes: Option<std::sync::Arc<[u8]>>,
     animation: Option<gif::Playback>,
     rgba: Vec<u8>,
     w: u32,
@@ -10125,6 +10127,24 @@ mod tests {
             None,
         );
         assert_eq!(images.len(), MAX_IMAGES + 2);
+    }
+
+    #[test]
+    fn enlarged_svg_image_resolves_subpixel_detail_without_changing_natural_size() {
+        let mut e = load_rendered(
+            r#"<img width="100" height="50" src="data:image/svg+xml,%3Csvg%20width='10'%20height='5'%20viewBox='0%200%2010%205'%3E%3Crect%20x='2.2'%20width='0.2'%20height='5'/%3E%3C/svg%3E">"#,
+            "browser-enlarged-svg-image.html",
+            200,
+            100,
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('img').naturalWidth"),
+            "10"
+        );
+        let bitmap = e.svg_bitmaps.values().next().unwrap();
+        assert_eq!((bitmap.w, bitmap.h), (100, 50));
+        assert_eq!(bitmap.rgba[22 * 4 + 3], 255);
+        assert_eq!(bitmap.rgba[25 * 4 + 3], 0);
     }
 
     #[test]

@@ -37,6 +37,7 @@ pub fn rasterize_canvas(
     let img = paint::canvas::rasterize_canvas(cv, font, sources);
     DecodedImage {
         vector_ratio: None,
+        svg_bytes: None,
         animation: None,
         rgba: img.rgba,
         w: img.w,

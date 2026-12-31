@@ -130,6 +130,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<DecodedImage> {
     if stream.at_end {
         return Some(DecodedImage {
             vector_ratio: None,
+            svg_bytes: None,
             animation: None,
             rgba: stream.displayed,
             w,
@@ -145,6 +146,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<DecodedImage> {
     });
     Some(DecodedImage {
         vector_ratio: None,
+        svg_bytes: None,
         animation,
         rgba,
         w,
