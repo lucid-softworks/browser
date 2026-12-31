@@ -620,7 +620,7 @@ struct SheetKey {
 const PARALLEL_SHEET_BYTES: usize = 32 * 1024;
 type ParseJob = Box<dyn FnOnce() + Send>;
 
-fn share_sheet_connection(first: &str, next: &str) -> bool {
+fn can_share_https_connection(first: &str, next: &str) -> bool {
     first != next
         && first.starts_with("https://")
         && wurl::Url::parse(first)
@@ -685,7 +685,7 @@ impl<'scope, 'env> SheetParsers<'scope, 'env> {
             let wait = if index == 0
                 && self.waiting.is_none()
                 && !css.bodies.contains_key(first)
-                && share_sheet_connection(first, url)
+                && can_share_https_connection(first, url)
             {
                 let (tx, rx) = std::sync::mpsc::channel();
                 self.waiting = Some((first.to_owned(), tx));
@@ -1373,6 +1373,26 @@ pub(crate) struct ImageBatch {
 }
 
 impl ImageBatch {
+    // Only queue a lone same-origin image behind blocking CSS. Other
+    // origins and batches can benefit from opening parallel connections.
+    pub(crate) fn can_follow_stylesheet(&self, doc: &dom::Document, base: &str) -> bool {
+        let [(.., url, false)] = self.targets.as_slice() else {
+            return false;
+        };
+        if !can_share_https_connection(base, url) {
+            return false;
+        }
+        (0..doc.len()).any(|i| {
+            let dom::NodeData::Element(e) = &doc.get(dom::NodeId(i)).data else {
+                return false;
+            };
+            e.tag == "link"
+                && e.stylesheet_link()
+                    .and_then(|(href, _)| resolve_url(base, href))
+                    .is_some_and(|sheet| can_share_https_connection(&sheet, url))
+        })
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.targets.is_empty() && self.aliases.is_empty()
     }
@@ -2758,18 +2778,42 @@ mod sheet_parser_tests {
     }
 
     #[test]
+    fn lone_image_can_follow_css_only_on_the_same_https_origin() {
+        let base = "https://example.org/";
+        let doc = html::parse("<link rel=stylesheet href=/site.css><img src=/logo.png>");
+        let mut batch = ImageBatch::default();
+        let image = (
+            dom::NodeId(1),
+            "https://example.org/logo.png".to_owned(),
+            false,
+        );
+        batch.targets.push(image.clone());
+        assert!(batch.can_follow_stylesheet(&doc, base));
+        assert!(!batch.can_follow_stylesheet(&html::parse("<img src=/logo.png>"), base));
+        assert!(!batch.can_follow_stylesheet(
+            &html::parse("<link rel=stylesheet href=https://cdn.example.org/a.css>"),
+            base
+        ));
+        batch.targets.push(image);
+        assert!(!batch.can_follow_stylesheet(&doc, base));
+    }
+
+    #[test]
     fn only_distinct_https_siblings_can_wait_for_socket_reuse() {
         let first = "https://example.org/a.css";
-        assert!(share_sheet_connection(first, "https://example.org/b.css"));
+        assert!(can_share_https_connection(
+            first,
+            "https://example.org/b.css"
+        ));
         for other in [
             first,
             "https://other.org/b.css",
             "https://example.org:444/b.css",
             "http://example.org/b.css",
         ] {
-            assert!(!share_sheet_connection(first, other));
+            assert!(!can_share_https_connection(first, other));
         }
-        assert!(!share_sheet_connection(
+        assert!(!can_share_https_connection(
             "http://example.org/a.css",
             "http://example.org/b.css"
         ));

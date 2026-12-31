@@ -983,6 +983,7 @@ impl Engine {
 
                     let (session, mut snapshot, sess_console) = std::thread::scope(|scope| {
                         let mut image_job = None;
+                        let mut css_done = None;
                         if previewed {
                             let batch = prepare_images(
                                 &final_doc,
@@ -1000,11 +1001,26 @@ impl Engine {
                                 });
                             }
                             if !batch.is_empty() {
+                                let wait = if !painted_prefix
+                                    && batch.can_follow_stylesheet(&final_doc, &base)
+                                {
+                                    let (tx, rx) = std::sync::mpsc::channel();
+                                    css_done = Some(tx);
+                                    Some(rx)
+                                } else {
+                                    None
+                                };
                                 let observer = net::NetworkObserver::current();
                                 let (base, log, bitmaps) = (&base, &mut image_log, &mut images);
                                 let raster_cache = self.raster_cache.clone();
                                 image_job = Some(scope.spawn(move || {
                                     let _guard = observer.enter();
+                                    // Reuse the stylesheet socket when available, but
+                                    // do not block on a slow or stalled stylesheet.
+                                    if let Some(rx) = wait {
+                                        let _ =
+                                            rx.recv_timeout(std::time::Duration::from_millis(200));
+                                    }
                                     load_images_cached(
                                         batch,
                                         base,
@@ -1040,6 +1056,9 @@ impl Engine {
                                 &mut early_styles,
                                 &mut console,
                             );
+                            if let Some(tx) = css_done {
+                                let _ = tx.send(());
+                            }
                             let prefix_cascade = if painted_prefix && !sheets_changed {
                                 self.preview_cascade(&final_doc)
                             } else {
