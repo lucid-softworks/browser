@@ -20,12 +20,15 @@ static ENTRIES: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
 // Keep the original 64 × 512 KiB aggregate bound. A photograph can
 // occupy more than one average slot without raising the resident budget.
 const BODY_BUDGET: usize = 32 * 1024 * 1024;
-pub(super) fn body_limit(content_type: &str) -> usize {
-    if content_type
+pub(super) fn is_image(content_type: &str) -> bool {
+    content_type
         .trim_start()
         .get(..6)
         .is_some_and(|s| s.eq_ignore_ascii_case("image/"))
-    {
+}
+
+pub(super) fn body_limit(content_type: &str) -> usize {
+    if is_image(content_type) {
         BODY_BUDGET
     } else {
         512 * 1024
@@ -151,6 +154,17 @@ pub(super) fn clear() {
 
 pub(super) fn lookup(path: &Path, url: &str) -> Option<(ResponseMeta, Arc<[u8]>)> {
     lookup_for_request(path, url, None)
+}
+
+// A cached alias must not introduce a second, unvalidated redirect.
+pub(super) fn redirect_target(
+    path: &Path,
+    url: &str,
+    navigation: bool,
+) -> Option<(ResponseMeta, Arc<[u8]>)> {
+    lookup(path, url).filter(|(meta, _)| {
+        meta.final_url == url && meta.status == 200 && (navigation || is_image(&meta.content_type))
+    })
 }
 
 pub(super) fn lookup_for_request(
@@ -1133,6 +1147,58 @@ mod tests {
             url,
             "region=; Max-Age=0; Domain=refresh-alias.example; Path=/",
         );
+    }
+
+    #[test]
+    fn redirected_image_reuse_requires_the_exact_fresh_target() {
+        let path = Path::new("cache-test/redirect-image");
+        let url = "https://images.invalid/draw/?count=2";
+        let response: ureq::Response = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nCache-Control: max-age=300\r\nAge: 100\r\n\r\n".parse().unwrap();
+        let mut meta = ResponseMeta {
+            status: 200,
+            status_text: "OK".into(),
+            final_url: url.into(),
+            content_type: "image/png".into(),
+            headers: vec![("cache-control".into(), "max-age=300".into())],
+            cross_origin_isolated: false,
+            verified_ipfs: false,
+        };
+        store(
+            path,
+            url,
+            expiry(&response).unwrap(),
+            &meta,
+            vec![1, 2],
+            None,
+        );
+        assert_eq!(&*redirect_target(path, url, false).unwrap().1, &[1, 2]);
+        assert!(redirect_target(path, "https://images.invalid/draw/?count=3", false).is_none());
+        assert!(redirect_target(path, "https://source.invalid/counter", false).is_none());
+        meta.content_type = "text/html".into();
+        store(
+            path,
+            url,
+            expiry(&response).unwrap(),
+            &meta,
+            vec![1, 2],
+            None,
+        );
+        assert!(redirect_target(path, url, false).is_none());
+        assert!(redirect_target(path, url, true).is_some());
+        meta.content_type = "image/png".into();
+        meta.final_url = "https://images.invalid/other".into();
+        store(
+            path,
+            url,
+            expiry(&response).unwrap(),
+            &meta,
+            vec![1, 2],
+            None,
+        );
+        assert!(redirect_target(path, url, false).is_none());
+        meta.final_url = url.into();
+        store(path, url, Instant::now(), &meta, vec![1, 2], None);
+        assert!(redirect_target(path, url, false).is_none());
     }
 
     #[test]
