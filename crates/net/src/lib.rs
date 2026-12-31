@@ -1323,7 +1323,15 @@ impl ProxyRules {
         let host = host.to_ascii_lowercase();
         self.bypass.iter().any(|pattern| {
             if pattern == "<local>" {
-                !host.contains('.') || host == "localhost" || host == "127.0.0.1" || host == "::1"
+                // wurl retains the brackets around IPv6 literals.
+                let address = host
+                    .strip_prefix('[')
+                    .and_then(|h| h.strip_suffix(']'))
+                    .unwrap_or(&host);
+                match address.parse::<std::net::IpAddr>() {
+                    Ok(ip) => ip.to_canonical().is_loopback(),
+                    Err(_) => !host.contains(['.', ':']),
+                }
             } else if let Some(suffix) = pattern.strip_prefix("*.") {
                 host == suffix || host.ends_with(&format!(".{suffix}"))
             } else if let Some(suffix) = pattern.strip_prefix('.') {
@@ -5312,6 +5320,27 @@ mod tests {
         let _guard = with_thread_download_handler(Some(Arc::new(Capture(Arc::clone(&bytes)))));
         download_url("data:application/octet-stream,%FF%00", None).unwrap();
         assert_eq!(*bytes.lock().unwrap(), [0xff, 0]);
+    }
+
+    #[test]
+    fn local_proxy_bypass_distinguishes_hostnames_and_ip_literals() {
+        let proxy = "http://proxy.example:8080";
+        let rules = ProxyRules::parse(proxy, Some("<local>")).unwrap();
+        for url in [
+            "http://printer/",
+            "http://localhost/",
+            "http://127.0.0.2/",
+            "http://[::1]/",
+        ] {
+            assert_eq!(rules.proxy_for_url(url), None, "{url}");
+        }
+        for url in [
+            "https://[2001:db8::1]/",
+            "http://192.0.2.1/",
+            "http://printer.example/",
+        ] {
+            assert_eq!(rules.proxy_for_url(url), Some(proxy), "{url}");
+        }
     }
 
     fn proxy_test_lock() -> &'static std::sync::Mutex<()> {
