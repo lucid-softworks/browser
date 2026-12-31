@@ -1551,6 +1551,7 @@ impl ImageBudget {
 pub(crate) struct RasterCache(std::sync::Mutex<std::collections::VecDeque<CachedRaster>>);
 
 struct CachedRaster {
+    svg: bool,
     url: String,
     encoded: Box<[u8]>,
     image: std::sync::Arc<DecodedImage>,
@@ -1577,13 +1578,24 @@ impl RasterCache {
             })
     }
 
-    fn decode(&self, url: &str, bytes: &[u8]) -> Option<std::sync::Arc<DecodedImage>> {
-        const LIMIT: usize = 32 * 1024 * 1024;
+    fn decode(&self, url: &str, bytes: &[u8], svg: bool) -> Option<std::sync::Arc<DecodedImage>> {
+        // Keep room for both photographs and intrinsic SVG samples on
+        // revisits. Cache residency is bounded separately from page usage.
+        self.decode_with_limit(url, bytes, svg, MAX_IMAGE_BYTES / 4)
+    }
+
+    fn decode_with_limit(
+        &self,
+        url: &str,
+        bytes: &[u8],
+        svg: bool,
+        limit: usize,
+    ) -> Option<std::sync::Arc<DecodedImage>> {
         {
             let mut entries = self.0.lock().unwrap();
             if let Some(i) = entries.iter().position(|e| e.url == url) {
                 let entry = entries.remove(i).unwrap();
-                if &*entry.encoded == bytes {
+                if entry.svg == svg && &*entry.encoded == bytes {
                     let hit = entry.image.clone();
                     entries.push_back(entry);
                     return Some(hit);
@@ -1591,16 +1603,21 @@ impl RasterCache {
             }
         }
         // Keep decoding outside the lock so parallel downloads stay independent.
-        let image = std::sync::Arc::new(decode_image(bytes)?);
-        if image.animation.is_none() && bytes.len() + image.rgba.len() + url.len() <= LIMIT {
+        let image = std::sync::Arc::new(if svg {
+            decode_any_image(bytes, "image/svg+xml", url)?
+        } else {
+            decode_image(bytes)?
+        });
+        if image.animation.is_none() && bytes.len() + image.rgba.len() + url.len() <= limit {
             let entry = CachedRaster {
+                svg,
                 url: url.to_owned(),
                 encoded: bytes.into(),
                 image: image.clone(),
             };
             let mut entries = self.0.lock().unwrap();
             let mut total = entry.bytes() + entries.iter().map(CachedRaster::bytes).sum::<usize>();
-            while entries.len() >= 256 || total > LIMIT {
+            while entries.len() >= 256 || total > limit {
                 total -= entries.pop_front().unwrap().bytes();
             }
             entries.push_back(entry);
@@ -1644,16 +1661,15 @@ pub(crate) fn load_images_cached(
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
-        if is_svg_source(&ct, &path, bytes) {
-            return if is_object {
-                decode_svg_object(bytes, base)
-            } else {
-                decode_any_image(bytes, ctype, url)
-            }
-            .map(Into::into);
+        let svg = is_svg_source(&ct, &path, bytes);
+        // Object backgrounds can depend on external resources and the
+        // document base. Only standalone image SVGs are self-contained.
+        if svg && is_object {
+            return decode_svg_object(bytes, base).map(Into::into);
         }
         match cache {
-            Some(cache) => cache.decode(url, bytes),
+            Some(cache) => cache.decode(url, bytes, svg),
+            None if svg => decode_any_image(bytes, ctype, url).map(Into::into),
             None => decode_image(bytes).map(Into::into),
         }
     }
@@ -2543,20 +2559,62 @@ mod image_budget_tests {
         let cache = RasterCache::default();
         let url = "https://example.org/image.png";
         let red = png(255);
-        let first = cache.decode(url, &red).unwrap();
-        let hit = cache.decode(url, &red).unwrap();
+        let first = cache.decode(url, &red, false).unwrap();
+        let hit = cache.decode(url, &red, false).unwrap();
         assert!(std::sync::Arc::ptr_eq(&first, &hit));
         assert!(ImageBudget(3.into()).retain(hit).is_err());
-        let changed = cache.decode(url, &png(0)).unwrap();
+        let changed = cache.decode(url, &png(0), false).unwrap();
         assert_eq!(changed.rgba[0], 0);
         assert_eq!(first.rgba[0], 255);
-        assert!(cache.decode(url, b"broken").is_none());
+        assert!(cache.decode(url, b"broken", false).is_none());
         assert!(RasterCache::eligible(url, &[]));
         assert!(!RasterCache::eligible(
             url,
             &[("cache-control".into(), "private, NO-STORE".into())]
         ));
         assert!(!RasterCache::eligible("file:///photo.png", &[]));
+    }
+
+    #[test]
+    fn standalone_svg_cache_preserves_ratio_and_checks_decoder_and_content() {
+        let cache = RasterCache::default();
+        let url = "https://example.org/icon";
+        let icon = br#"<svg viewBox="0 0 20 10"><rect width="20" height="10" fill="red"/></svg>"#;
+        let first = cache.decode(url, icon, true).unwrap();
+        assert_eq!(first.vector_ratio, Some(2.));
+        assert!(std::sync::Arc::ptr_eq(
+            &first,
+            &cache.decode(url, icon, true).unwrap()
+        ));
+        let changed = cache
+            .decode(url, br#"<svg viewBox="0 0 10 20"/>"#, true)
+            .unwrap();
+        assert_eq!(changed.vector_ratio, Some(0.5));
+        assert_eq!(first.vector_ratio, Some(2.));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(1, 1)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        assert!(cache.decode(url, png.get_ref(), false).is_some());
+        assert!(cache.decode(url, png.get_ref(), true).is_none());
+    }
+
+    #[test]
+    fn raster_cache_bounds_encoded_and_decoded_bytes_together() {
+        let cache = RasterCache::default();
+        let svg = br#"<svg width="4" height="4"/>"#;
+        let limit = svg.len() + 4 * 4 * 4 + 1;
+        let load = |url| cache.decode_with_limit(url, svg, true, limit).unwrap();
+        let first = load("a");
+        assert!(std::sync::Arc::ptr_eq(&first, &load("a")));
+        let second = load("b");
+        assert!(!std::sync::Arc::ptr_eq(&first, &load("a")));
+        assert!(!std::sync::Arc::ptr_eq(&second, &load("b")));
+        // An oversized entry still decodes, without displacing a hot hit.
+        let hot = load("b");
+        let large = load("long");
+        assert!(!std::sync::Arc::ptr_eq(&large, &load("long")));
+        assert!(std::sync::Arc::ptr_eq(&hot, &load("b")));
     }
 
     #[test]
@@ -2568,10 +2626,10 @@ mod image_budget_tests {
         let bytes = data.into_inner();
         let cache = RasterCache::default();
         for i in 0..256 {
-            cache.decode(&i.to_string(), &bytes).unwrap();
+            cache.decode(&i.to_string(), &bytes, false).unwrap();
         }
-        cache.decode("0", &bytes).unwrap();
-        cache.decode("256", &bytes).unwrap();
+        cache.decode("0", &bytes, false).unwrap();
+        cache.decode("256", &bytes, false).unwrap();
         let entries = cache.0.lock().unwrap();
         assert_eq!(entries.len(), 256);
         assert!(entries.iter().any(|e| e.url == "0"));

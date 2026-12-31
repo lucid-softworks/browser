@@ -17,7 +17,30 @@ struct Entry {
     navigation_cookie: Option<String>,
 }
 static ENTRIES: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
-pub(super) const MAX_BYTES: usize = 512 * 1024;
+// Keep the original 64 × 512 KiB aggregate bound. A photograph can
+// occupy more than one average slot without raising the resident budget.
+const BODY_BUDGET: usize = 32 * 1024 * 1024;
+pub(super) fn body_limit(content_type: &str) -> usize {
+    if content_type
+        .trim_start()
+        .get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case("image/"))
+    {
+        BODY_BUDGET
+    } else {
+        512 * 1024
+    }
+}
+
+fn make_room(entries: &mut VecDeque<Entry>, size: usize, budget: usize) {
+    let mut used = entries.iter().map(|e| e.bytes.len()).sum::<usize>();
+    while entries.len() >= 64 || used + size > budget {
+        let Some(old) = entries.pop_front() else {
+            break;
+        };
+        used -= old.bytes.len();
+    }
+}
 
 // The redirect and its destination have independent cache policies. A fresh
 // redirect can save a hop even when the destination must be fetched each time.
@@ -194,9 +217,10 @@ pub(super) fn store(
     if let Ok(mut entries) = ENTRIES.lock() {
         let now = Instant::now();
         entries.retain(|e| e.expires > now && (e.path != path || e.url != url));
-        if entries.len() >= 64 {
-            entries.pop_front();
+        if bytes.len() > BODY_BUDGET {
+            return;
         }
+        make_room(&mut entries, bytes.len(), BODY_BUDGET);
         entries.push_back(Entry {
             path: path.to_owned(),
             url: url.to_owned(),
@@ -316,13 +340,7 @@ pub(super) fn remember(
     if let Ok(mut entries) = VALIDATORS.lock() {
         let now = Instant::now();
         entries.retain(|e| e.expires > now && (e.path != path || e.url != url));
-        let mut used = entries.iter().map(|e| e.bytes.len()).sum::<usize>();
-        while entries.len() >= 64 || used + size > VALIDATOR_BUDGET {
-            let Some(old) = entries.pop_front() else {
-                break;
-            };
-            used -= old.bytes.len();
-        }
+        make_room(&mut entries, size, VALIDATOR_BUDGET);
         entries.push_back(Entry {
             path: path.to_owned(),
             url: url.to_owned(),
@@ -537,7 +555,12 @@ fn response_expiry(resp: &ureq::Response, cookie_bound: bool) -> Option<Instant>
         || (!resp.has("Cache-Control") && resp.has("Expires"))
         || resp.all("Vary").iter().flat_map(|v| v.split(',')).any(|v| {
             !(v.trim().eq_ignore_ascii_case("accept-encoding")
-                || anonymous_variant && v.trim().eq_ignore_ascii_case("cookie"))
+                || anonymous_variant
+                    && (v.trim().eq_ignore_ascii_case("cookie")
+                    // Only default GETs with no caller headers reach this cache.
+                    // Accept-Language is fixed and Negotiate is always absent.
+                    || v.trim().eq_ignore_ascii_case("accept-language")
+                    || v.trim().eq_ignore_ascii_case("negotiate")))
         })
     {
         return None;
@@ -779,6 +802,34 @@ mod tests {
     }
 
     #[test]
+    fn large_images_share_the_existing_memory_budget() {
+        assert!(body_limit("image/jpeg") > 863551);
+        assert_eq!(body_limit("text/html"), 512 * 1024);
+        let entry = |n| Entry {
+            path: PathBuf::new(),
+            url: String::new(),
+            expires: Instant::now(),
+            meta: ResponseMeta {
+                status: 200,
+                status_text: String::new(),
+                content_type: "image/jpeg".into(),
+                final_url: String::new(),
+                headers: vec![],
+                cross_origin_isolated: false,
+                verified_ipfs: false,
+            },
+            bytes: vec![0; n].into(),
+            navigation_cookie: None,
+        };
+        let mut entries = VecDeque::from([entry(4), entry(3), entry(2)]);
+        make_room(&mut entries, 1, 10);
+        assert_eq!(entries.len(), 3);
+        make_room(&mut entries, 7, 10);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].bytes.len(), 2);
+    }
+
+    #[test]
     fn public_assets_must_still_be_fresh() {
         let eligible = |policy: &str, age: u64| {
             let response: ureq::Response = format!(
@@ -849,6 +900,16 @@ mod tests {
             "text/html",
             "no-store, max-age=60",
             "Accept-Encoding"
+        ));
+        assert!(eligible(
+            "text/html",
+            "max-age=60",
+            "Negotiate, Accept-Language, Cookie, Accept-Encoding"
+        ));
+        assert!(!eligible(
+            "text/html",
+            "max-age=60",
+            "Negotiate, Accept-Language, Origin"
         ));
         assert!(!eligible("text/html", "max-age=60", "Cookie, Origin"));
         assert!(!eligible("text/html", "max-age=60, private", vary));
