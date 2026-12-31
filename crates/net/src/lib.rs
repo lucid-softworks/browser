@@ -2289,6 +2289,12 @@ fn deliver_cached_body(
     }
 }
 
+/// Scheduling hint for anonymous subresources that need a conditional GET.
+/// The actual request still checks cookies, expiry and server confirmation.
+pub fn has_resource_validator(url: &str) -> bool {
+    cache_path(url).is_some_and(|path| revisit::conditional(&path, url, false, "").is_some())
+}
+
 /// Read a previously cached subresource without opening a connection.
 pub fn cached_body(url: &str) -> Option<Vec<u8>> {
     cached_body_with_type(url).map(|(body, _)| body)

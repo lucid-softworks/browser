@@ -864,6 +864,44 @@ mod tests {
     }
 
     #[test]
+    fn resource_hint_requires_an_exact_anonymous_validator() {
+        let _guard = crate::tests::COOKIE_TEST_LOCK.lock().unwrap();
+        let url = "https://image-scheduling.invalid/logo.gif";
+        let Some(path) = crate::cache_path(url) else {
+            assert!(!crate::has_resource_validator(url));
+            return;
+        };
+        let meta = ResponseMeta {
+            status: 200,
+            status_text: "OK".into(),
+            content_type: "image/gif".into(),
+            final_url: url.into(),
+            headers: vec![
+                ("content-length".into(), "3".into()),
+                ("cache-control".into(), "no-cache".into()),
+                (
+                    "last-modified".into(),
+                    "Tue, 20 Oct 2026 01:04:31 GMT".into(),
+                ),
+            ],
+            cross_origin_isolated: false,
+            verified_ipfs: false,
+        };
+        let until = Instant::now() + Duration::from_secs(60);
+        remember(&path, url, until, &meta, vec![1, 2, 3], Some("a=b".into()));
+        assert!(!crate::has_resource_validator(url));
+        remember(&path, url, until, &meta, vec![1, 2, 3], None);
+        assert!(crate::has_resource_validator(url));
+        assert!(!crate::has_resource_validator(
+            "https://image-scheduling.invalid/other.gif"
+        ));
+        assert!(lookup(&path, url).is_none());
+        let (_, bytes) = conditional(&path, url, false, "").unwrap();
+        invalidate(&bytes);
+        assert!(!crate::has_resource_validator(url));
+    }
+
+    #[test]
     fn no_cache_requires_revalidation_and_keeps_the_original_metadata() {
         let _guard = crate::tests::COOKIE_TEST_LOCK.lock().unwrap();
         let response = |status, extra: &str| -> ureq::Response {

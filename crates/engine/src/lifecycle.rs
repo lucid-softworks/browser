@@ -885,6 +885,7 @@ impl Engine {
         let mut preview_bytes = None;
         let mut prefix_styles = None;
         let mut pending_css: Option<PendingCss> = None;
+        let navigation_start = Instant::now();
         let (parser, result) = loop {
             let mut parser = html::StreamParser::new();
             let mut last_paint: Option<Instant> = None;
@@ -1131,7 +1132,7 @@ impl Engine {
                                 {
                                     let (tx, rx) = std::sync::mpsc::channel();
                                     css_done = Some(tx);
-                                    batch.after_css = Some(rx);
+                                    batch.after_css = Some((rx, navigation_start.elapsed()));
                                 }
                                 let observer = net::NetworkObserver::current();
                                 let (base, log, bitmaps) = (&base, &mut image_log, &mut images);
