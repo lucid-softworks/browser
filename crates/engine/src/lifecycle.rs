@@ -70,12 +70,12 @@ fn start_prefix_css(bytes: &[u8], url: &str, mime: &str) -> Option<PendingCss> {
 type PendingFace<'a> = (String, (u16, u16), &'a css::FontFaceRule);
 
 // Only the first source can be requested before earlier candidates are
-// decoded. Keep decoding and face registration on the layout thread.
+// decoded. Decode independent responses on the existing download threads.
 fn fetch_independent_fonts(
     batch: &[PendingFace],
     doc_base: &str,
-    failed: &std::collections::HashSet<String>,
-) -> HashMap<String, Option<Vec<u8>>> {
+    cache: &font::WebFontCache,
+) -> HashMap<String, Option<font::PreparedFont>> {
     if batch.len() < 2 {
         return HashMap::new();
     }
@@ -92,7 +92,8 @@ fn fetch_independent_fonts(
             let Some(url) = resolve_url(ff.base_url.as_deref().unwrap_or(doc_base), src) else {
                 continue;
             };
-            if failed.contains(&url) || !(url.starts_with("https://") || url.starts_with("http://"))
+            if cache.failed_urls.contains(&url)
+                || !(url.starts_with("https://") || url.starts_with("http://"))
             {
                 continue;
             }
@@ -101,7 +102,7 @@ fn fetch_independent_fonts(
                 let url = url.clone();
                 scope.spawn(move || {
                     let _guard = observer.enter();
-                    net::fetch(&url).ok().map(|resp| resp.body)
+                    net::fetch(&url).ok().map(|resp| cache.prepare(resp.body))
                 })
             });
         }
@@ -1520,7 +1521,7 @@ impl Engine {
                 sources.insert((ff.base_url.as_deref().unwrap_or(doc_base), ff.src.first()));
                 batch.push(pending.next().unwrap());
             }
-            let mut bodies = fetch_independent_fonts(&batch, doc_base, &web_font_cache.failed_urls);
+            let mut bodies = fetch_independent_fonts(&batch, doc_base, web_font_cache);
             let mut decoded = HashMap::new();
             for (key, weight, ff) in batch {
                 let sheet_base = ff.base_url.as_deref().unwrap_or(doc_base);
@@ -1542,15 +1543,17 @@ impl Engine {
                         decoded
                             .entry(url)
                             .or_insert_with_key(|url| {
-                                let body = bodies
-                                    .remove(url)
-                                    .unwrap_or_else(|| net::fetch(url).ok().map(|resp| resp.body));
+                                let body = bodies.remove(url).unwrap_or_else(|| {
+                                    net::fetch(url)
+                                        .ok()
+                                        .map(|resp| web_font_cache.prepare(resp.body))
+                                });
                                 if body.is_none()
                                     && (url.starts_with("https://") || url.starts_with("http://"))
                                 {
                                     web_font_cache.failed_urls.insert(url.clone());
                                 }
-                                body.and_then(|bytes| web_font_cache.decode(bytes))
+                                body.and_then(|prepared| web_font_cache.commit(prepared))
                             })
                             .clone()
                     };
