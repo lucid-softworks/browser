@@ -786,7 +786,32 @@ pub(crate) struct WebFontCache {
     entries: Vec<(Vec<u8>, SystemFont, u8)>,
 }
 
+// Decoders may finish out of order. Only the layout thread updates cache
+// ages and decides which faces to retain, in stylesheet order.
+pub(crate) struct PreparedFont {
+    bytes: Vec<u8>,
+    face: Option<SystemFont>,
+}
+
 impl WebFontCache {
+    const BUDGET: usize = 4 * 1024 * 1024;
+
+    pub(crate) fn prepare(&self, bytes: Vec<u8>) -> PreparedFont {
+        if bytes.len() > Self::BUDGET {
+            return PreparedFont {
+                bytes: Vec::new(),
+                face: SystemFont::from_bytes(bytes),
+            };
+        }
+        let face = self
+            .entries
+            .iter()
+            .find(|(body, _, _)| *body == bytes)
+            .map(|(_, face, _)| face.clone())
+            .or_else(|| SystemFont::from_bytes(bytes.clone()));
+        PreparedFont { bytes, face }
+    }
+
     pub(crate) fn begin_navigation(&mut self) {
         self.failed_urls.clear();
         // Keep faces across one intervening page for Back navigation.
@@ -799,20 +824,25 @@ impl WebFontCache {
     }
 
     pub(crate) fn decode(&mut self, bytes: Vec<u8>) -> Option<SystemFont> {
+        self.commit(self.prepare(bytes))
+    }
+
+    pub(crate) fn commit(&mut self, prepared: PreparedFont) -> Option<SystemFont> {
+        let PreparedFont { bytes, face } = prepared;
+        let face = face?;
+        if bytes.is_empty() {
+            return Some(face);
+        }
+        // Another URL in the same batch may have supplied identical bytes.
         // Share the previous 8 × 512 KiB input allowance across subsets.
         // Charge decoded data too, with a floor for per-face overhead. This
         // bounds retention, never the size or number of fonts a page can use.
-        const BUDGET: usize = 4 * 1024 * 1024;
         let cost = |len: usize, face: &SystemFont| (len + face.font.sfnt_len).max(32 * 1024);
-        if bytes.len() > BUDGET {
-            return SystemFont::from_bytes(bytes);
-        }
         if let Some((_, face, age)) = self.entries.iter_mut().find(|(body, _, _)| *body == bytes) {
             *age = 0;
             return Some(face.clone());
         }
-        let face = SystemFont::from_bytes(bytes.clone())?;
-        let mut remaining = BUDGET;
+        let mut remaining = Self::BUDGET;
         for (body, cached, age) in &self.entries {
             if *age == 0 {
                 remaining -= cost(body.len(), cached);
@@ -835,6 +865,26 @@ impl WebFontCache {
         self.entries.push((bytes, face.clone(), 0));
         Some(face)
     }
+}
+
+#[test]
+fn concurrently_prepared_fonts_share_cache_entries_in_commit_order() {
+    let bytes = include_bytes!("../../desktop/assets/Inter-Regular.ttf");
+    let mut cache = WebFontCache::default();
+    let first = cache.prepare(bytes.to_vec());
+    let second = cache.prepare(bytes.to_vec());
+    let a = cache.commit(second).unwrap();
+    let b = cache.commit(first).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&a.font, &b.font));
+    assert_eq!(cache.entries.len(), 1);
+    cache.begin_navigation();
+    let hit = cache.prepare(bytes.to_vec());
+    assert_eq!(cache.entries[0].2, 1);
+    assert!(std::sync::Arc::ptr_eq(
+        &a.font,
+        &cache.commit(hit).unwrap().font
+    ));
+    assert_eq!(cache.entries[0].2, 0);
 }
 
 #[test]
