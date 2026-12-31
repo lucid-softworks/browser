@@ -394,6 +394,7 @@ fn layout_block_beside_floats(
     }
     if !matches!(position_of(boxx, styles), style::Position::Static) {
         child_ctx.positioned = boxx.dimensions.padding_box();
+        child_ctx.defer_stretch = definite_content_h.is_none();
     }
     if style_of(boxx, styles).is_some_and(|cs| cs.overflow_scrollport) {
         child_ctx.scrollport = Some(boxx.dimensions.content);
@@ -552,6 +553,7 @@ fn layout_block_beside_floats(
     let resolve_ctx = if !matches!(position_of(boxx, styles), style::Position::Static) {
         Ctx {
             positioned: boxx.dimensions.padding_box(),
+            defer_stretch: false,
             ..child_ctx
         }
     } else {
@@ -560,8 +562,10 @@ fn layout_block_beside_floats(
     reanchor_nested_absolutes(
         boxx,
         child_ctx.positioned.height,
-        resolve_ctx.positioned.height,
+        child_ctx.defer_stretch,
+        resolve_ctx,
         styles,
+        measurer,
     );
     resolve_out_of_flow(boxx, resolve_ctx, styles, measurer);
 
@@ -1276,13 +1280,31 @@ pub(crate) fn layout_multicol(
     (bottom - content.y).max(0.)
 }
 
+fn needs_final_height(
+    wrapper: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> bool {
+    wrapper.children.iter().any(|child| {
+        position_of(child, styles) == style::Position::Absolute
+            && matches!(child.content, BoxContent::Block)
+            && style_of(child, styles).is_some_and(|cs| {
+                cs.height.is_none()
+                    && cs.top_spec.resolve_px(0.).or(cs.top).is_some()
+                    && cs.bottom_spec.resolve_px(0.).or(cs.bottom).is_some()
+            })
+    })
+}
+
 fn reanchor_nested_absolutes(
     boxx: &mut LayoutBox,
     old_height: f32,
-    new_height: f32,
+    deferred: bool,
+    ctx: Ctx,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
 ) {
-    if old_height != new_height {
+    let new_height = ctx.positioned.height;
+    if !ctx.defer_stretch && (deferred || old_height != new_height) {
         // Direct children use the final padding box below. Descendants inside static
         // wrappers already resolved their vertical insets against the provisional height.
         let mut pending: Vec<_> = boxx
@@ -1291,6 +1313,20 @@ fn reanchor_nested_absolutes(
             .filter(|child| position_of(child, styles) == style::Position::Static)
             .collect();
         while let Some(wrapper) = pending.pop() {
+            // Opposing insets stretch an auto-height box. Moving it alone leaves
+            // its overflow clip and percentage descendants at the provisional
+            // size. Resolve the wrapper's positioned children together to retain
+            // their static positions and anchor order.
+            if needs_final_height(wrapper, styles) {
+                resolve_out_of_flow(wrapper, ctx.for_children(wrapper, styles), styles, measurer);
+                pending.extend(
+                    wrapper
+                        .children
+                        .iter_mut()
+                        .filter(|c| position_of(c, styles) == style::Position::Static),
+                );
+                continue;
+            }
             for child in &mut wrapper.children {
                 match position_of(child, styles) {
                     style::Position::Static => pending.push(child),
@@ -1666,6 +1702,11 @@ pub(crate) fn resolve_out_of_flow(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) {
+    // Avoid repeated subtree layout at each nesting level. The positioning
+    // ancestor visits this wrapper once its auto height has been resolved.
+    if ctx.defer_stretch && needs_final_height(boxx, styles) {
+        return;
+    }
     // The out-of-flow box's static position (used for the resolved value when both opposite insets
     // are `auto`) is its hypothetical in-flow origin — approximated by this parent's content-box
     // top-left. Captured before the loop so each child sees the same parent content rect.
@@ -1885,6 +1926,7 @@ pub(crate) fn layout_out_of_flow(
     // Resolve descendants once, using the chosen box's final containing block.
     let resolve_ctx = Ctx {
         positioned: boxx.dimensions.padding_box(),
+        defer_stretch: false,
         ..ctx.for_children(boxx, styles)
     };
     resolve_out_of_flow(boxx, resolve_ctx, styles, measurer);
@@ -2160,6 +2202,7 @@ fn layout_position_candidate(
     // This box is itself positioned, so it's the containing block for its abs descendants.
     let child_ctx = Ctx {
         positioned: boxx.dimensions.padding_box(),
+        defer_stretch: explicit_h.is_none(),
         ..ctx.for_children(boxx, styles)
     };
 
@@ -2212,8 +2255,14 @@ fn layout_position_candidate(
     reanchor_nested_absolutes(
         boxx,
         child_ctx.positioned.height,
-        boxx.dimensions.padding_box().height,
+        child_ctx.defer_stretch,
+        Ctx {
+            positioned: boxx.dimensions.padding_box(),
+            defer_stretch: false,
+            ..child_ctx
+        },
         styles,
+        measurer,
     );
 
     // Resolve vertical auto margins once the content height is known.

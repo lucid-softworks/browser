@@ -136,6 +136,7 @@ pub fn layout_document_with_images(
         measuring_flex: false,
         parent_flow: (style::WritingMode::HorizontalTb, style::Direction::Ltr),
         positioned: viewport,
+        defer_stretch: false,
         query_height: viewport.height,
         quirks_table_basis: None,
         viewport,
@@ -1922,6 +1923,42 @@ mod tests {
         assert_eq!((a.y, b.y), (c.y, c.y));
         assert_eq!((a.width, b.width, c.width), (100., 100., 100.));
         assert_eq!(c.x, a.x + 200.);
+    }
+
+    #[test]
+    fn nested_absolute_stretches_clip_and_percentage_child_after_auto_height() {
+        for position in ["relative", "absolute"] {
+            let mut doc = dom::Document::new();
+            let root = doc.append_element(doc.root(), "div");
+            let banner = doc.append_element(root, "div");
+            set_attr(
+                &mut doc,
+                banner,
+                "style",
+                &format!("position:{position};width:400px;padding-bottom:20px"),
+            );
+            let wrapper = doc.append_element(banner, "div");
+            set_attr(&mut doc, wrapper, "style", "height:100px");
+            let clip = doc.append_element(wrapper, "div");
+            set_attr(
+                &mut doc,
+                clip,
+                "style",
+                "position:absolute;inset:10px 0;overflow:hidden",
+            );
+            let art = doc.append_element(clip, "div");
+            set_attr(
+                &mut doc,
+                art,
+                "style",
+                "position:absolute;bottom:0;height:50%;width:100%",
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, clip).height, 100., "{position}");
+            assert_eq!(rect_of(&tree, art).height, 50., "{position}");
+            assert_eq!(rect_of(&tree, art).y, 60., "{position}");
+        }
     }
 
     #[test]

@@ -13,6 +13,8 @@ pub(crate) struct Ctx<'a> {
     /// Logical axes for anonymous line boxes and out-of-flow static positions.
     pub(crate) parent_flow: (style::WritingMode, style::Direction),
     pub(crate) positioned: Rect,
+    /// Stretch nested absolute boxes only after their containing block is sized.
+    pub(crate) defer_stretch: bool,
     /// Nearest size query container's content height, falling back to the viewport.
     pub(crate) query_height: f32,
     /// Percentage basis for tables through auto-height blocks in a quirks body.

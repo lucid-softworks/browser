@@ -446,8 +446,12 @@ fn explicit_lifetime(resp: &ureq::Response, anonymous_variant: bool) -> Option<u
                 return None;
             }
             let seconds = value.parse::<u64>().ok()?;
-            // Shared-cache freshness never overrides browser freshness.
-            if name.trim().eq_ignore_ascii_case("s-maxage") {
+            // Shared caches and stale reuse have separate policies. None
+            // of their windows extend or invalidate a fresh max-age hit.
+            if ["s-maxage", "stale-while-revalidate", "stale-if-error"]
+                .iter()
+                .any(|key| name.trim().eq_ignore_ascii_case(key))
+            {
                 continue;
             }
             if !name.trim().eq_ignore_ascii_case("max-age")
@@ -791,6 +795,14 @@ mod tests {
         assert!(eligible(repeated, 59));
         assert!(!eligible(repeated, 60));
         assert!(!eligible("public, s-maxage=60", 0));
+        for extension in ["Stale-While-Revalidate", "stale-if-error"] {
+            let policy = format!("public, max-age=60, {extension}=600");
+            assert!(eligible(&policy, 59));
+            assert!(!eligible(&policy, 60));
+            assert!(!eligible(&format!("public, {extension}=600"), 0));
+            assert!(!eligible(&format!("{policy}, no-store"), 0));
+            assert!(!eligible(&format!("{policy}, {extension}=-1"), 0));
+        }
         assert!(eligible(public, 120));
         assert!(!eligible(public, 14400));
         for policy in [
