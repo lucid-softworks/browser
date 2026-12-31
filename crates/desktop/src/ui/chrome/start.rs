@@ -117,7 +117,6 @@ impl Chrome {
             .label("New tab")
             .focusable(true)
             .min_h(0.0)
-            .clip_rounded(11.0)
             .center()
             .gap(24.0)
             .px(12.0)

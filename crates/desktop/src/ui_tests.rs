@@ -236,6 +236,7 @@ fn console_logs_and_drafts_follow_their_tab_and_reload_discards_old_results() {
     let mut runtime = runtime(1.0);
     let first = runtime.state.tabs[0].id;
     assert_eq!(evaluate(&mut runtime, "'first tab'"), "first tab");
+    click(&mut runtime, "menu");
     click(&mut runtime, "console-toggle");
     click(&mut runtime, "console-input");
     runtime.paste("unfinished first draft");
@@ -307,6 +308,7 @@ fn browser_history_shortcuts_work_before_focused_editor_handling() {
     assert_eq!(runtime.state.tab().unwrap().snapshot.url, page.url);
 
     // The console's editor has the same pre-editor shortcut routing.
+    click(&mut runtime, "menu");
     click(&mut runtime, "console-toggle");
     click(&mut runtime, "console-input");
     runtime.paste("draft");
@@ -530,4 +532,255 @@ fn script_dialog_routes_actions_to_the_affected_tab() {
         assert_eq!(rx.try_recv(), Ok(decision));
         assert!(runtime.find("script-dialog").is_none());
     }
+}
+
+#[test]
+fn workspace_groups_and_search_reveal_a_folded_tab_in_focus_mode() {
+    let mut rt = runtime(1.0);
+    let page = Page::new();
+    navigate(&mut rt, &page);
+    click(&mut rt, "organize");
+    rt.paste("Research");
+    settle(&mut rt);
+    key(&mut rt, Key::Enter);
+    assert!(matches!(&rt.state.tabs[0].section, super::Section::Group(name) if name == "Research"));
+    click(&mut rt, "new-tab");
+    click(&mut rt, "group-0");
+    assert!(rt.find("activate-1").is_none());
+    click(&mut rt, "sidebar-toggle");
+    click(&mut rt, "tab-search");
+    rt.paste("PORTABLE");
+    settle(&mut rt);
+    assert!(rt.find("switch-2").is_none());
+    key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.tab().unwrap().id, 1);
+    assert!(!rt.state.sidebar_open);
+    click(&mut rt, "sidebar-toggle");
+    assert!(rt.find("activate-1").is_some());
+}
+
+#[test]
+fn pinned_pages_reopen_in_place_and_blank_tabs_are_not_saved() {
+    let mut rt = runtime(1.0);
+    click(&mut rt, "new-tab");
+    let page = Page::new();
+    navigate(&mut rt, &page);
+    click(&mut rt, "pin-tab");
+    assert_eq!(rt.state.tabs[0].id, 2);
+    assert_eq!(rt.state.active, 0);
+    click(&mut rt, "close-2");
+    click(&mut rt, "close-1");
+    assert_eq!(rt.state.workspace.closed.len(), 1);
+    click(&mut rt, "recent");
+    click(&mut rt, "reopen-2");
+    assert!(rt.state.workspace.closed.is_empty());
+    assert_eq!(rt.state.active, 0);
+    assert!(matches!(rt.state.tabs[0].section, super::Section::Pinned));
+    assert_eq!(rt.state.tabs[0].snapshot.url, page.url);
+    click(&mut rt, "pin-tab");
+    assert!(matches!(
+        rt.state.tab().unwrap().section,
+        super::Section::Loose
+    ));
+}
+
+#[test]
+fn theme_toggle_and_search_do_not_resize_or_navigate_the_page() {
+    let mut rt = runtime(1.0);
+    let size = rt.state.viewport;
+    click(&mut rt, "theme");
+    assert!(rt.state.applied_environment.1);
+    click(&mut rt, "find-tabs");
+    assert!(rt.find("workspace-panel").is_some());
+    key(&mut rt, Key::Escape);
+    assert!(rt.find("workspace-panel").is_none());
+    click(&mut rt, "theme");
+    assert!(!rt.state.applied_environment.1);
+    assert_eq!(rt.state.viewport, size);
+    assert_eq!(rt.state.tabs.len(), 1);
+}
+
+#[test]
+fn workspace_shortcuts_work_from_the_address_field() {
+    let mut rt = runtime(1.0);
+    let page = Page::new();
+    navigate(&mut rt, &page);
+    click(&mut rt, "close-1");
+    click(&mut rt, "address");
+    for (letter, shift) in [('t', true), ('k', false)] {
+        rt.key(KeyEvent {
+            key: Key::Command(letter),
+            mods: Mods {
+                cmd: true,
+                shift,
+                ..Mods::default()
+            },
+        });
+        settle(&mut rt);
+    }
+    assert_eq!(rt.state.tab().unwrap().snapshot.url, page.url);
+    assert!(rt.find("workspace-input").is_some());
+    rt.paste("no-such-page");
+    settle(&mut rt);
+    key(&mut rt, Key::Enter);
+    assert!(rt.find("workspace-input").is_some());
+    assert_eq!(rt.state.tabs.len(), 2);
+}
+
+#[test]
+fn desktop_workspace_matches_the_reference_geometry_in_both_themes() {
+    for dark in [false, true] {
+        let mut rt = app()
+            .init(|| Browser::new(String::new(), true))
+            .headless_runtime((1000.0, 763.0), Env::new(dark, 1.0));
+        settle(&mut rt);
+        let (page, _) = rt.presented("page").unwrap();
+        assert_eq!(page, [265.0, 64.0, 725.0, 689.0]);
+        let (row, _) = rt.presented("tab-1").unwrap();
+        assert_eq!((row[2], row[3]), (245.0, 43.0));
+        click(&mut rt, "tab-search");
+        let (panel, _) = rt.presented("workspace-panel").unwrap();
+        assert_eq!((panel[0], panel[1], panel[2]), (280.0, 120.0, 440.0));
+        key(&mut rt, Key::Escape);
+        click(&mut rt, "sidebar-toggle");
+        let (expanded, _) = rt.presented("page").unwrap();
+        assert_eq!(expanded, [10.0, 64.0, 980.0, 689.0]);
+    }
+}
+
+#[test]
+fn toolbar_only_reserves_space_for_window_controls_on_the_current_platform() {
+    let mut rt = app()
+        .init(|| Browser::new(String::new(), true))
+        .headless_runtime((640.0, 400.0), Env::new(false, 1.0));
+    settle(&mut rt);
+    // A traffic-light preview can report a titlebar inset even with no caption buttons.
+    rt.set_titlebar_inset(75.0);
+    rt.set_chrome_insets(rune::ChromeInsets::default());
+    settle(&mut rt);
+    let (toggle, _) = rt.presented("sidebar-toggle").unwrap();
+    let (page, _) = rt.presented("page").unwrap();
+    let (address, _) = rt.presented("address").unwrap();
+    assert_eq!(toggle[0], page[0]);
+
+    let mut controls = rune::ChromeInsets::default();
+    controls.leading = 75.0;
+    controls.height = super::chrome::TOOLBAR_HEIGHT;
+    rt.set_chrome_insets(controls);
+    settle(&mut rt);
+    let (inset_toggle, _) = rt.presented("sidebar-toggle").unwrap();
+    let (inset_address, _) = rt.presented("address").unwrap();
+    assert!(inset_toggle[0] >= controls.leading);
+    assert!(address[2] > inset_address[2]);
+    assert_eq!(address[2] - inset_address[2], inset_toggle[0] - toggle[0]);
+}
+
+fn immersive_key(rt: &mut Runtime<Browser>, letter: char, shift: bool) {
+    rt.key(KeyEvent {
+        key: Key::Command(letter),
+        mods: Mods {
+            cmd: true,
+            shift,
+            ..Mods::default()
+        },
+    });
+    settle(rt);
+}
+
+fn hover(rt: &mut Runtime<Browser>, x: f32, y: f32) {
+    rt.pointer_move(x, y);
+    for _ in 0..12 {
+        rt.frame(1.0 / 60.0);
+    }
+    settle(rt);
+}
+
+#[test]
+fn immersive_edges_overlay_the_page_and_preserve_input_and_sidebar_preference() {
+    let mut rt = runtime(2.0);
+    let page = Page::new();
+    navigate(&mut rt, &page);
+    click(&mut rt, "sidebar-toggle");
+    click(&mut rt, "menu");
+    click(&mut rt, "immersive-toggle");
+    hover(&mut rt, 500.0, 300.0);
+    assert!(rt.find("navigation").is_none());
+    assert!(rt.find("tabs").is_none());
+    let bounds = [0.0, 0.0, 1000.0, 700.0];
+    assert_eq!(rt.presented("page").unwrap().0, bounds);
+    hover(&mut rt, 500.0, 2.0);
+    assert!(rt.find("address").is_some());
+    hover(&mut rt, 500.0, 36.0);
+    assert!(rt.find("address").is_some());
+    assert_eq!(rt.presented("page").unwrap().0, bounds);
+    hover(&mut rt, 2.0, 350.0);
+    assert!(rt.find("navigation").is_none());
+    assert!(rt.find("tabs").is_some());
+    hover(&mut rt, 130.0, 220.0);
+    assert!(rt.find("tabs").is_some());
+    assert_eq!(rt.presented("page").unwrap().0, bounds);
+    hover(&mut rt, 600.0, 450.0);
+    assert!(rt.find("tabs").is_none());
+    click_at(&mut rt, 30.0, 25.0);
+    assert_eq!(evaluate(&mut rt, "clicks"), "1");
+    immersive_key(&mut rt, 'f', true);
+    assert!(rt.find("navigation").is_some());
+    assert!(rt.find("tabs").is_none());
+}
+
+#[test]
+fn immersive_address_focus_survives_pointer_exit_and_releases_on_escape_and_submit() {
+    let mut rt = runtime(1.0);
+    hover(&mut rt, 500.0, 350.0);
+    immersive_key(&mut rt, 'f', true);
+    immersive_key(&mut rt, 'l', false);
+    assert!(rt.state.address.focused);
+    hover(&mut rt, 400.0, 2.0);
+    hover(&mut rt, 400.0, 300.0);
+    rt.paste("draft");
+    settle(&mut rt);
+    assert_eq!(rt.state.address.text, "draft");
+    key(&mut rt, Key::Escape);
+    assert_eq!(rt.state.address.text, "about:blank");
+    assert!(rt.find("navigation").is_none());
+    let page = Page::new();
+    navigate(&mut rt, &page);
+    assert!(rt.find("navigation").is_none());
+    immersive_key(&mut rt, 't', false);
+    assert!(rt.state.address.focused);
+    assert!(rt.find("address").is_some());
+}
+
+#[test]
+fn immersive_menu_remains_anchored_after_leaving_top_edge() {
+    let mut rt = runtime(1.0);
+    immersive_key(&mut rt, 'f', true);
+    hover(&mut rt, 600.0, 1.0);
+    click(&mut rt, "menu");
+    hover(&mut rt, 860.0, 160.0);
+    assert!(rt.find("menu").is_some());
+    click(&mut rt, "immersive-toggle");
+    assert!(rt.state.immersive.is_none());
+    assert!(rt.find("tabs").is_some());
+}
+
+#[test]
+fn immersive_toolbar_can_open_tabs_without_shifting_them_when_pointer_crosses() {
+    let mut rt = runtime(1.0);
+    immersive_key(&mut rt, 'f', true);
+    hover(&mut rt, 400.0, 1.0);
+    click(&mut rt, "sidebar-toggle");
+    let bounds = rt.presented("sidebar-overlay").unwrap().0;
+    hover(&mut rt, 150.0, 240.0);
+    assert_eq!(rt.presented("sidebar-overlay").unwrap().0, bounds);
+    hover(&mut rt, 700.0, 350.0);
+    assert!(rt.find("tabs").is_none());
+    assert!(rt.find("address").is_none());
+    key(&mut rt, Key::Function(11));
+    assert!(rt.state.immersive.is_some());
+    hover(&mut rt, 1.0, 300.0);
+    assert_eq!(rt.presented("sidebar-overlay").unwrap().0[1], 0.0);
+    click(&mut rt, "new-tab");
+    assert_eq!(rt.state.tabs.len(), 2);
+    assert!(rt.state.address.focused);
 }
