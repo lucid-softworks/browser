@@ -236,6 +236,7 @@ fn console_logs_and_drafts_follow_their_tab_and_reload_discards_old_results() {
     let mut runtime = runtime(1.0);
     let first = runtime.state.tabs[0].id;
     assert_eq!(evaluate(&mut runtime, "'first tab'"), "first tab");
+    click(&mut runtime, "menu");
     click(&mut runtime, "console-toggle");
     click(&mut runtime, "console-input");
     runtime.paste("unfinished first draft");
@@ -307,6 +308,7 @@ fn browser_history_shortcuts_work_before_focused_editor_handling() {
     assert_eq!(runtime.state.tab().unwrap().snapshot.url, page.url);
 
     // The console's editor has the same pre-editor shortcut routing.
+    click(&mut runtime, "menu");
     click(&mut runtime, "console-toggle");
     click(&mut runtime, "console-input");
     runtime.paste("draft");
@@ -529,5 +531,119 @@ fn script_dialog_routes_actions_to_the_affected_tab() {
         click(&mut runtime, key);
         assert_eq!(rx.try_recv(), Ok(decision));
         assert!(runtime.find("script-dialog").is_none());
+    }
+}
+
+#[test]
+fn workspace_groups_and_search_reveal_a_folded_tab_in_focus_mode() {
+    let mut rt = runtime(1.0);
+    let page = Page::new();
+    navigate(&mut rt, &page);
+    click(&mut rt, "organize");
+    rt.paste("Research");
+    settle(&mut rt);
+    key(&mut rt, Key::Enter);
+    assert!(matches!(&rt.state.tabs[0].section, super::Section::Group(name) if name == "Research"));
+    click(&mut rt, "new-tab");
+    click(&mut rt, "group-0");
+    assert!(rt.find("activate-1").is_none());
+    click(&mut rt, "sidebar-toggle");
+    click(&mut rt, "tab-search");
+    rt.paste("PORTABLE");
+    settle(&mut rt);
+    assert!(rt.find("switch-2").is_none());
+    key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.tab().unwrap().id, 1);
+    assert!(!rt.state.sidebar_open);
+    click(&mut rt, "sidebar-toggle");
+    assert!(rt.find("activate-1").is_some());
+}
+
+#[test]
+fn pinned_pages_reopen_in_place_and_blank_tabs_are_not_saved() {
+    let mut rt = runtime(1.0);
+    click(&mut rt, "new-tab");
+    let page = Page::new();
+    navigate(&mut rt, &page);
+    click(&mut rt, "pin-tab");
+    assert_eq!(rt.state.tabs[0].id, 2);
+    assert_eq!(rt.state.active, 0);
+    click(&mut rt, "close-2");
+    click(&mut rt, "close-1");
+    assert_eq!(rt.state.workspace.closed.len(), 1);
+    click(&mut rt, "recent");
+    click(&mut rt, "reopen-2");
+    assert!(rt.state.workspace.closed.is_empty());
+    assert_eq!(rt.state.active, 0);
+    assert!(matches!(rt.state.tabs[0].section, super::Section::Pinned));
+    assert_eq!(rt.state.tabs[0].snapshot.url, page.url);
+    click(&mut rt, "pin-tab");
+    assert!(matches!(
+        rt.state.tab().unwrap().section,
+        super::Section::Loose
+    ));
+}
+
+#[test]
+fn theme_toggle_and_search_do_not_resize_or_navigate_the_page() {
+    let mut rt = runtime(1.0);
+    let size = rt.state.viewport;
+    click(&mut rt, "theme");
+    assert!(rt.state.applied_environment.1);
+    click(&mut rt, "find-tabs");
+    assert!(rt.find("workspace-panel").is_some());
+    key(&mut rt, Key::Escape);
+    assert!(rt.find("workspace-panel").is_none());
+    click(&mut rt, "theme");
+    assert!(!rt.state.applied_environment.1);
+    assert_eq!(rt.state.viewport, size);
+    assert_eq!(rt.state.tabs.len(), 1);
+}
+
+#[test]
+fn workspace_shortcuts_work_from_the_address_field() {
+    let mut rt = runtime(1.0);
+    let page = Page::new();
+    navigate(&mut rt, &page);
+    click(&mut rt, "close-1");
+    click(&mut rt, "address");
+    for (letter, shift) in [('t', true), ('k', false)] {
+        rt.key(KeyEvent {
+            key: Key::Command(letter),
+            mods: Mods {
+                cmd: true,
+                shift,
+                ..Mods::default()
+            },
+        });
+        settle(&mut rt);
+    }
+    assert_eq!(rt.state.tab().unwrap().snapshot.url, page.url);
+    assert!(rt.find("workspace-input").is_some());
+    rt.paste("no-such-page");
+    settle(&mut rt);
+    key(&mut rt, Key::Enter);
+    assert!(rt.find("workspace-input").is_some());
+    assert_eq!(rt.state.tabs.len(), 2);
+}
+
+#[test]
+fn desktop_workspace_matches_the_reference_geometry_in_both_themes() {
+    for dark in [false, true] {
+        let mut rt = app()
+            .init(|| Browser::new(String::new(), true))
+            .headless_runtime((1000.0, 763.0), Env::new(dark, 1.0));
+        settle(&mut rt);
+        let (page, _) = rt.presented("page").unwrap();
+        assert_eq!(page, [265.0, 64.0, 725.0, 689.0]);
+        let (row, _) = rt.presented("tab-1").unwrap();
+        assert_eq!((row[2], row[3]), (245.0, 43.0));
+        click(&mut rt, "tab-search");
+        let (panel, _) = rt.presented("workspace-panel").unwrap();
+        assert_eq!((panel[0], panel[1], panel[2]), (280.0, 120.0, 440.0));
+        key(&mut rt, Key::Escape);
+        click(&mut rt, "sidebar-toggle");
+        let (expanded, _) = rt.presented("page").unwrap();
+        assert_eq!(expanded, [10.0, 64.0, 980.0, 689.0]);
     }
 }

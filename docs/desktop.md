@@ -33,6 +33,25 @@ The release executable is `target/release/browser` on Linux/macOS and
 .\scripts\run-browser.ps1 --url https://example.com
 ```
 
+### Workspace
+
+Use the sidebar button to hide or show tabs. The sidebar closes automatically below
+800 points and restores its previous state when the window widens. The sliders beside
+**Recently closed** switch between light and dark for this session. The toolbar menu
+can restore the system appearance and open developer tools.
+
+- Pin the current tab with the star in the address bar. Pinned tabs stay above groups.
+- Select **Studio** above the tab list to create a named group or move the current tab
+  into an existing group. Select a group heading to collapse or expand it.
+- Press **Ctrl+K** (**Command+K** on macOS) to search titles and addresses, including
+  tabs in collapsed groups. Enter chooses the first result. Escape dismisses the panel.
+- Choose **Recently closed** or press **Ctrl+Shift+T** (**Command+Shift+T** on macOS)
+  to reopen a page. The browser keeps the last 25 eligible destinations in memory
+  (HTTP, HTTPS, file, IPFS and IPNS). Reopening loads the URL in a fresh tab and
+  restores its section. Page history, form values and scroll position are discarded.
+
+Pins, groups and recently closed pages last until the window closes.
+
 ### Page loading
 
 Each desktop tab prepares one fresh JavaScript environment in the background when
