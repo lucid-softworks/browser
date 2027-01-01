@@ -1601,6 +1601,25 @@ mod tests {
     }
 
     #[test]
+    fn location_redirect_during_load_replaces_the_intermediate_entry() {
+        let mut e = load_rendered(
+            "<script>location.href = 'https://example.org/results'</script>",
+            "browser_location_redirect.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.take_navigation_request(),
+            Some(("https://example.org/results".into(), true))
+        );
+        e.console_eval("location.assign('https://example.org/next')");
+        assert_eq!(
+            e.take_navigation_request(),
+            Some(("https://example.org/next".into(), false))
+        );
+    }
+
+    #[test]
     fn location_reload_requests_current_url_without_appending_history() {
         let mut e = load_rendered(
             "<body><script>window.ready = true</script></body>",
@@ -8761,19 +8780,20 @@ mod tests {
 
     #[test]
     fn absolute_content_after_fixed_backdrop_paints_in_tree_order() {
-        for (name, wrapper, visible) in [
-            ("flex", "display:flex", true),
-            ("nested", "display:block", true),
-            ("context", "position:relative;z-index:-1", false),
+        for (name, parent, wrapper, visible) in [
+            ("flex", "relative", "display:flex", true),
+            ("nested", "relative", "display:block", true),
+            ("viewport", "static", "display:block", true),
+            ("context", "relative", "position:relative;z-index:-1", false),
         ] {
             let html = format!(
                 r#"<!doctype html><style>
                 body {{margin:0}}
-                main {{position:relative}}
+                main {{position:{parent}}}
                 aside {{position:fixed;inset:0;background:red}}
                 section {{{wrapper}}}
                 a {{position:absolute;top:10px;left:10px;width:100px;height:70px;background:lime}}
-            </style><main><aside></aside><section><div><a id="feed" href="/feed"></a></div></section></main>
+            </style><main><div><aside></aside></div><section><div><a id="feed" href="/feed"></a></div></section></main>
             <script>void 0</script>"#
             );
             let mut e = load_rendered(&html, &format!("absolute_backdrop_{name}.html"), 150, 110);

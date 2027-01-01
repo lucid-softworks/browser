@@ -549,6 +549,9 @@ pub(crate) fn parse_inset_value(val: &str, font_size: f32) -> InsetValue {
     // calc() / math functions that mention a percentage: split into percentage + length terms.
     if has_math_func(&v) {
         if v.contains('%') {
+            if let Some(comparison) = inset_comparison(&v, font_size) {
+                return comparison;
+            }
             if let Some(iv) = parse_calc_percent(&v, font_size) {
                 return iv;
             }
@@ -563,6 +566,30 @@ pub(crate) fn parse_inset_value(val: &str, font_size: f32) -> InsetValue {
         Some(px) => InsetValue::Length(px),
         None => InsetValue::Auto,
     }
+}
+
+// A viewport-based approximation can choose the wrong branch, especially
+// for vertical insets. Keep the two sums until layout supplies the basis.
+fn inset_comparison(value: &str, font_size: f32) -> Option<InsetValue> {
+    let value = value
+        .strip_prefix("calc(")
+        .and_then(|v| v.strip_suffix(')'))
+        .unwrap_or(value)
+        .trim();
+    let (name, args) = value.strip_suffix(')')?.split_once('(')?;
+    let minimum = match name {
+        "min" => true,
+        "max" => false,
+        _ => return None,
+    };
+    let args = split_top_commas(args);
+    let [a, b] = args.as_slice() else { return None };
+    let term = |arg: &str| match math::parse(arg, math::Metrics::current(font_size))? {
+        math::Quantity::Length(px, pct) => Some((pct as f32, px as f32)),
+        _ => None,
+    };
+    let terms = [term(a)?, term(b)?];
+    (terms[0].0 != terms[1].0).then_some(InsetValue::Compare { minimum, terms })
 }
 
 /// Parse a `calc()` of the form `calc(<percentage> [+|-] <length>)` (or just `calc(<percentage>)`)

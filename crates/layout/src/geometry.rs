@@ -328,6 +328,17 @@ fn order_subtree(
                 target.push(boxx.children.remove(index));
                 continue;
             }
+            // With only static wrappers up to the initial containing block,
+            // collect level-zero absolute boxes alongside fixed backdrops.
+            // Keep negative levels behind content in their original branch.
+            if !is_context
+                && !positioned_parent
+                && !clips.absolute
+                && style.is_some_and(|s| s.z_index.unwrap_or(0) == 0)
+            {
+                overlays.push(boxx.children.remove(index));
+                continue;
+            }
         }
         // Insert after the originating branch so the stable sort retains
         // tree order for overlays at equal stack levels.

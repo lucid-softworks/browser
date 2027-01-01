@@ -1570,6 +1570,72 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_classic_scripts_share_strict_globals_without_calling_page_eval() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            var events = [];
+            function append(text) {
+                const script = document.createElement('script');
+                script.text = text;
+                document.head.appendChild(script);
+            }
+            window.eval = () => events.push('intercepted');
+            append('// deferred helper\n"use strict"; var helper = () => 42;');
+            append('events.push(window.helper(), helper())');
+            events.join('|')
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].value.as_deref(), Some("42|42"), "{out:?}");
+    }
+
+    #[test]
+    fn dynamic_blob_scripts_capture_source_before_revocation() {
+        let (session, _, outputs) = Session::new(
+            html::parse("<body></body>"),
+            vec![r#"
+                var events = [];
+                function add(url, type, label) {
+                    const script = document.createElement('script');
+                    script.type = type;
+                    script.src = url;
+                    script.onload = () => events.push(label + ':load');
+                    script.onerror = () => events.push(label + ':error');
+                    document.head.appendChild(script);
+                }
+                const body = "events.push(document.currentScript ? 'classic' : 'module')";
+                const url = URL.createObjectURL(new Blob([body], {type:'text/javascript'}));
+                add(url, 'text/javascript', 'first');
+                add(url, 'module', 'second');
+                URL.revokeObjectURL(url);
+                add(url, 'text/javascript', 'revoked');
+                add(URL.createObjectURL(new Blob([body])), 'module', 'untyped');
+                events.push('inserted');
+            "#
+            .into()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.com/",
+            Box::new(|_| panic!("object URL reached network fetcher")),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(outputs.iter().all(|o| o.error.is_none()), "{outputs:?}");
+        assert_eq!(
+            session
+                .repl_eval("events.shift() + ':' + events.sort().join('|')")
+                .0,
+            "inserted:classic|first:load|module|revoked:error|second:load|untyped:error"
+        );
+    }
+
+    #[test]
     fn dynamic_classic_scripts_execute_once_with_current_script() {
         let doc = html::parse("<body></body>");
         let (session, _, outputs) = Session::new(

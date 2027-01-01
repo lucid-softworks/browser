@@ -3197,6 +3197,11 @@ pub(crate) fn apply_declaration(
                             format!("calc({}% - {}px)", num(pct), num(-length))
                         };
                     }
+                    InsetValue::Compare { .. } => {
+                        style.flex_basis = None;
+                        style.flex_basis_pct = None;
+                        style.flex_basis_css = resolved;
+                    }
                     InsetValue::Auto => {}
                 }
             } else {

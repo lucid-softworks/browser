@@ -5423,6 +5423,26 @@ mod tests {
     }
 
     #[test]
+    fn relative_inset_comparisons_use_the_containing_block_axis() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let row = doc.append_element(parent, "div");
+        set_attr(&mut doc, row, "style",
+            "position:relative; height:40px; top:calc(max(120px, 100% - 12.6875rem)); left:min(10% + 4px, 80px)");
+        for (size, expected) in [
+            ("width:1280px;height:615px", (80., 412.)),
+            ("width:400px;height:200px", (44., 120.)),
+            ("width:400px;height:auto", (44., 0.)),
+        ] {
+            set_attr(&mut doc, parent, "style", size);
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 1280., 800., &Stub, &HashMap::new(), None);
+            let r = rect_of(&tree, row);
+            assert_eq!((r.x, r.y), expected, "{size}");
+        }
+    }
+
+    #[test]
     fn relative_percentage_offset_resolves_against_containing_block() {
         // `position: relative` with a percentage offset shifts by that fraction of the containing
         // block (width for left, height for top).

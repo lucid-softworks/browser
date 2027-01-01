@@ -2,7 +2,7 @@
 use super::*;
 const PROPERTIES: [&str; 5] = ["address", "email", "icon", "name", "tel"];
 
-fn activation(ctx: &mut Ctx, sticky: bool) -> Js {
+pub(super) fn activation(ctx: &mut Ctx, sticky: bool) -> Js {
     let Some(Num(stamp)) = ctx.realm_value_for_host(&ctx.global_this(), "browser.activationStamp")
     else {
         return Ok(Bool(false));

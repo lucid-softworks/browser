@@ -2439,7 +2439,9 @@ pub(crate) fn apply_relative_offset(
             && !definite_cb_height
             && matches!(
                 spec,
-                style::InsetValue::Percent(_) | style::InsetValue::Calc { .. }
+                style::InsetValue::Percent(_)
+                    | style::InsetValue::Calc { .. }
+                    | style::InsetValue::Compare { .. }
             )
         {
             None

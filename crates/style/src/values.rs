@@ -137,6 +137,11 @@ pub enum InsetValue {
     Percent(f32),
     /// `calc()` mixing a percentage and a length: `pct`% of the basis plus `px` px.
     Calc { pct: f32, px: f32 },
+    /// Two (percentage, px) sums whose ordering depends on the inset axis.
+    Compare {
+        minimum: bool,
+        terms: [(f32, f32); 2],
+    },
 }
 
 impl InsetValue {
@@ -146,6 +151,20 @@ impl InsetValue {
             InsetValue::Auto => "auto".to_string(),
             InsetValue::Length(v) => px(*v),
             InsetValue::Percent(p) => format!("{}%", num(*p)),
+            InsetValue::Compare { minimum, terms } => {
+                let name = if *minimum { "min" } else { "max" };
+                let [a, b] = terms.map(|(pct, length)| {
+                    if pct == 0. {
+                        px(length)
+                    } else if length == 0. {
+                        format!("{}%", num(pct))
+                    } else {
+                        let sign = if length < 0. { "-" } else { "+" };
+                        format!("{}% {sign} {}", num(pct), px(length.abs()))
+                    }
+                });
+                format!("{name}({a}, {b})")
+            }
             // calc() with a percentage serializes in canonical form.
             InsetValue::Calc { pct, px: l } => {
                 if *l == 0.0 {
@@ -167,6 +186,10 @@ impl InsetValue {
             InsetValue::Length(v) => Some(*v),
             InsetValue::Percent(p) => Some(p / 100.0 * basis),
             InsetValue::Calc { pct, px: l } => Some(pct / 100.0 * basis + l),
+            InsetValue::Compare { minimum, terms } => {
+                let [a, b] = terms.map(|(pct, px)| pct / 100. * basis + px);
+                Some(if *minimum { a.min(b) } else { a.max(b) })
+            }
         }
     }
 }

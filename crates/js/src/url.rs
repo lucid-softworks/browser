@@ -476,7 +476,13 @@ fn blob(ctx: &mut Ctx, args: &[Value]) -> Js {
             ) || (mime.is_empty() && std::str::from_utf8(&data).is_ok())
             {
                 let source = String::from_utf8_lossy(&data).into_owned();
-                return worker::object_url(ctx, worker::ObjectUrlData::Script(source));
+                return worker::object_url(
+                    ctx,
+                    worker::ObjectUrlData::Script {
+                        source,
+                        javascript_mime: !mime.is_empty(),
+                    },
+                );
             }
             if essence == "text/html" {
                 return worker::object_url(
