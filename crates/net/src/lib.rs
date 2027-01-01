@@ -1357,21 +1357,76 @@ pub fn open_media(url: &str) -> Option<Box<dyn Read + Send + Sync>> {
 /// Read a small HTTP resource, stopping at the first byte over budget.
 /// Never cache a partial response or materialize an unbounded cache hit.
 pub fn fetch_bounded_http(url: &str, limit: usize) -> Option<Vec<u8>> {
+    Some(bounded_response(url, limit, &[], RequestOpts::default())?.body)
+}
+
+/// Fetch an anonymous icon. Never forward a validator to a redirect target.
+pub fn fetch_icon(
+    url: &str,
+    limit: usize,
+    etag: Option<&str>,
+    modified: Option<&str>,
+) -> Option<Response> {
+    let headers = if let Some(tag) = etag {
+        vec![("If-None-Match".into(), tag.to_owned())]
+    } else if let Some(date) = modified {
+        vec![("If-Modified-Since".into(), date.to_owned())]
+    } else {
+        Vec::new()
+    };
+    let opts = RequestOpts {
+        allow_error_status: true,
+        credentials: false,
+        follow_redirects: headers.is_empty(),
+    };
+    let response = bounded_response(url, limit, &headers, opts)?;
+    if !headers.is_empty() && matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+        return bounded_response(
+            url,
+            limit,
+            &[],
+            RequestOpts {
+                follow_redirects: true,
+                ..opts
+            },
+        );
+    }
+    Some(response)
+}
+
+fn bounded_response(
+    url: &str,
+    limit: usize,
+    headers: &[(String, String)],
+    opts: RequestOpts,
+) -> Option<Response> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return None;
     }
-    let mut bytes = Vec::new();
-    request_streaming_core(
-        "GET",
-        url,
-        None,
-        &[],
-        RequestKind::Bounded(limit),
-        RequestOpts::default(),
-        &mut |chunk, _| bytes.extend_from_slice(chunk),
+    let response =
+        buffered_request("GET", url, None, headers, RequestKind::Bounded(limit), opts).ok()?;
+    (response.body.len() <= limit).then_some(response)
+}
+
+/// Respect the network cache switch and isolate custom browser profiles.
+pub fn favicon_cache_dir() -> Option<std::path::PathBuf> {
+    let root = cache_dir().or_else(|| {
+        if std::env::var_os("NET_CACHE_DIR").is_some() {
+            return None;
+        }
+        std::env::var_os("LOCALAPPDATA")
+            .map(|d| std::path::PathBuf::from(d).join("dev.imlunahey.browser"))
+    })?;
+    Some(
+        std::env::var_os("BROWSER_STORAGE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or(root)
+            .join("favicons-v1"),
     )
-    .ok()?;
-    (bytes.len() <= limit).then_some(bytes)
+}
+
+pub fn http_date_seconds(value: &str) -> Option<u64> {
+    parse_cookie_date(value)
 }
 
 /// Stream the response and record one network log entry per logical request.

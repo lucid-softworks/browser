@@ -27,6 +27,7 @@ struct Tab {
     script_prompt: Option<std::sync::mpsc::Sender<engine::ScriptDecision>>,
     snapshot: Snapshot,
     pixels: Pixels,
+    favicon: Option<Pixels>,
     pip: Option<pip::Presentation>,
     last_frame: u64,
     network: network::Panel,
@@ -180,6 +181,7 @@ impl Browser {
             script_prompt: None,
             snapshot: Snapshot::default(),
             pixels: Pixels::default(),
+            favicon: None,
             pip: None,
             last_frame: 0,
             network: Default::default(),
@@ -325,6 +327,15 @@ fn poll(state: &mut Browser, _time: f64, tx: &mut Tx) -> bool {
                     browser_identity::NAME.into()
                 } else {
                     format!("{} — {}", snapshot.title, browser_identity::NAME)
+                });
+            }
+            if snapshot.favicon.as_ref().map(std::sync::Arc::as_ptr)
+                != tab.snapshot.favicon.as_ref().map(std::sync::Arc::as_ptr)
+            {
+                tab.favicon = snapshot.favicon.as_ref().map(|icon| {
+                    let pixels = Pixels::new();
+                    pixels.set(icon.width, icon.height, icon.rgba.clone());
+                    pixels
                 });
             }
             tab.snapshot = snapshot;

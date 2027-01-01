@@ -21,3 +21,35 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "1dba3423fd1f190455342
 
 [lints]
 workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+authenticator = { version = "0.5", default-features = false, features = ["crypto_rust"] }
+pinentry = "0.8"
+secrecy = "0.10"
+serde_cbor = "0.11"
+sha2 = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WindowsWebServices", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSError", "NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSWindow"] }
+objc2-authentication-services = { version = "0.3.2", default-features = false, features = [
+    "std", "block2", "ASFoundation", "ASAuthorization", "ASAuthorizationController",
+    "ASAuthorizationCredential", "ASAuthorizationRequest", "ASPublicKeyCredential",
+    "ASPublicKeyCredentialClientData", "ASAuthorizationPublicKeyCredentialConstants",
+    "ASAuthorizationPublicKeyCredentialAssertion", "ASAuthorizationPublicKeyCredentialRegistration",
+    "ASAuthorizationPublicKeyCredentialAssertionRequest", "ASAuthorizationPublicKeyCredentialRegistrationRequest",
+    "ASAuthorizationPlatformPublicKeyCredentialProvider", "ASAuthorizationPlatformPublicKeyCredentialDescriptor",
+    "ASAuthorizationPlatformPublicKeyCredentialRegistration", "ASAuthorizationPlatformPublicKeyCredentialAssertion",
+    "ASAuthorizationPlatformPublicKeyCredentialRegistrationRequest", "ASAuthorizationPlatformPublicKeyCredentialAssertionRequest",
+    "ASAuthorizationWebBrowserPublicKeyCredentialManager", "ASAuthorizationWebBrowserPlatformPublicKeyCredentialProvider",
+    "ASAuthorizationWebBrowserPlatformPublicKeyCredentialRegistrationRequest",
+    "ASAuthorizationSecurityKeyPublicKeyCredentialProvider", "ASAuthorizationWebBrowserSecurityKeyPublicKeyCredentialProvider",
+    "ASAuthorizationSecurityKeyPublicKeyCredentialAssertionRequest", "ASAuthorizationSecurityKeyPublicKeyCredentialAssertion",
+    "ASAuthorizationSecurityKeyPublicKeyCredentialDescriptor",
+] }

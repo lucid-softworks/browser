@@ -8,6 +8,7 @@
 mod avif;
 mod canvas;
 mod error_page;
+mod favicon;
 mod font;
 mod frames;
 mod gif;
@@ -63,6 +64,13 @@ impl HistoryEntry {
     pub fn new(url: String) -> Self {
         Self { url, scroll: None }
     }
+}
+
+/// A small, straight-alpha RGBA8 image for a shell's tab strip.
+pub struct Favicon {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 /// A decoded raster image ready to blit: straight-alpha RGBA8 pixels plus dimensions.
@@ -215,6 +223,7 @@ impl InterruptHandle {
     }
 }
 
+pub use js::passkeys;
 pub use js::{ScriptDecision, ScriptPrompt};
 
 impl Engine {
@@ -312,7 +321,7 @@ pub struct Engine {
     /// The current page's decoded favicon (RGBA8), resolved from `<link rel=icon>` (or the
     /// origin's `/favicon.ico`) during `load_url`. `None` until one loads. Read by the shell to show
     /// the site icon in the tab and address bar. Cleared at the start of each navigation.
-    favicon: Option<DecodedImage>,
+    favicon: Option<std::sync::Arc<Favicon>>,
     verified_ipfs: bool,
     /// Decoded `background-image` sources at natural size, keyed by resolved url (fetched once,
     /// shared across boxes that use the same image). Rebuilt per navigation.

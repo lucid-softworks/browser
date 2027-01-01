@@ -110,7 +110,12 @@ impl Chrome {
         let mut first = None;
         let mut last_heading = "";
         let mut height: f32 = 64.0;
-        let mut add = |key: String, title: &str, detail: &str, url: &str, action: Action| {
+        let mut add = |key: String,
+                       title: &str,
+                       detail: &str,
+                       url: &str,
+                       favicon: Option<&rune::Pixels>,
+                       action: Action| {
             let heading = match action {
                 Action::Switch(_) => "Open tabs",
                 Action::Reopen(_) => "Recently closed",
@@ -150,7 +155,7 @@ impl Chrome {
                 .child(if url.is_empty() {
                     icon(&FOLDER, 18.0).color(self.muted)
                 } else {
-                    self.badge(title, url)
+                    self.badge(title, url, favicon)
                 })
                 .child(
                     text(title)
@@ -183,6 +188,7 @@ impl Chrome {
                     query,
                     "Move to group",
                     "",
+                    None,
                     Action::Move(Section::Group(query.into())),
                 );
             }
@@ -192,6 +198,7 @@ impl Chrome {
                     "Move out of section",
                     "Tabs",
                     "",
+                    None,
                     Action::Move(Section::Loose),
                 );
             }
@@ -207,6 +214,7 @@ impl Chrome {
                             name,
                             "Move to group",
                             "",
+                            None,
                             Action::Move(group[0].section.clone()),
                         );
                     }
@@ -231,6 +239,7 @@ impl Chrome {
                                 Section::Loose => "Studio",
                             },
                             &tab.snapshot.url,
+                            tab.favicon.as_ref(),
                             Action::Switch(tab.id),
                         );
                     }
@@ -249,6 +258,7 @@ impl Chrome {
                         &tab.title,
                         &age,
                         &tab.url,
+                        tab.favicon.as_ref(),
                         Action::Reopen(tab.id),
                     );
                 }

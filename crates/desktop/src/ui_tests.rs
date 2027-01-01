@@ -120,6 +120,35 @@ fn evaluate(runtime: &mut Runtime<Browser>, expression: &str) -> String {
 }
 
 #[test]
+fn favicon_follows_the_document_and_is_retained_when_closed() {
+    let page = Page::new();
+    std::fs::write(&page.path, r#"<title>Portable input fixture</title>
+        <link rel="shortcut ICON" href="data:image/svg+xml,%3Csvg viewBox='0 0 10 10'%3E%3Crect width='10' height='10' fill='red'/%3E%3C/svg%3E">"#).unwrap();
+    let mut rt = runtime(1.0);
+    navigate(&mut rt, &page);
+    let start = std::time::Instant::now();
+    while rt.state.tab().unwrap().favicon.is_none() {
+        assert!(start.elapsed().as_secs() < 10, "missing favicon");
+        settle(&mut rt);
+    }
+    let tab = rt.state.tab().unwrap();
+    let id = tab.id;
+    let icon = tab.snapshot.favicon.as_ref().unwrap();
+    assert_eq!((icon.width, icon.height), (32, 32));
+    assert_eq!(&icon.rgba[0..4], &[255, 0, 0, 255]);
+    click(&mut rt, &format!("close-{id}"));
+    assert_eq!(
+        rt.state.workspace.closed[0]
+            .favicon
+            .as_ref()
+            .unwrap()
+            .size(),
+        (32, 32)
+    );
+    assert!(rt.state.tab().unwrap().favicon.is_none());
+}
+
+#[test]
 fn tab_buttons_activate_close_and_keep_one_tab_open() {
     let mut runtime = runtime(1.0);
     let first = runtime.state.tabs[0].id;
