@@ -394,6 +394,18 @@ mod tests {
     }
 
     #[test]
+    fn inline_writing_mode_uses_the_nearest_box_parent() {
+        let doc = html::parse(
+            r#"<div style="writing-mode:vertical-lr"><span style="display:contents;writing-mode:horizontal-tb"><b>atomic</b><i style="writing-mode:vertical-lr">inline</i></span></div>"#,
+        );
+        let map = cascade(&doc, &[]);
+        let bold = elem(&doc, |e| e.tag == "b");
+        let italic = elem(&doc, |e| e.tag == "i");
+        assert_eq!(map[&bold].get_property("display"), "inline-block");
+        assert_eq!(map[&italic].get_property("display"), "inline");
+    }
+
+    #[test]
     fn logical_margin_padding_longhands_map_to_physical_sides() {
         // margin-block-start/-end and margin-inline-start/-end (and the padding equivalents) map to
         // physical top/bottom/left/right under the engine's LTR horizontal-tb assumption. A negative

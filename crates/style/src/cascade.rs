@@ -2104,6 +2104,11 @@ pub(crate) fn compute_element_style<'a>(
         static_position_block: false,
         display: Display::Inline,
         display_detail: None,
+        box_parent_writing_mode: if parent.display == Display::Contents {
+            parent.box_parent_writing_mode
+        } else {
+            parent.writing_mode
+        },
         box_parent_display: if parent.display == Display::Contents {
             parent.box_parent_display
         } else {
@@ -3300,6 +3305,12 @@ pub(crate) fn compute_element_style<'a>(
     if style.float != Float::None || matches!(style.position, Position::Absolute | Position::Fixed)
     {
         style.blockify();
+    }
+    // A change of writing mode establishes an independent formatting
+    // context. Keep an in-flow inline atomic in its parent's line box.
+    if style.display == Display::Inline && style.writing_mode != style.box_parent_writing_mode {
+        style.display = Display::InlineBlock;
+        style.display_detail = None;
     }
     // `float` has no effect on absolutely positioned boxes (CSS 2.2 §9.7): `position:absolute`/
     // `fixed` wins and the box is taken out of flow, not floated.

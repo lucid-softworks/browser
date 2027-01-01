@@ -39,6 +39,7 @@ impl Default for ComputedStyle {
             display: Display::Inline,
             display_detail: None,
             box_parent_display: Display::Inline,
+            box_parent_writing_mode: WritingMode::HorizontalTb,
             box_sizing: BoxSizing::ContentBox,
             clip_rect: None,
             position: Position::Static,

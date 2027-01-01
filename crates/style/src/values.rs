@@ -507,6 +507,8 @@ pub struct ComputedStyle {
     pub display_detail: Option<&'static str>,
     /// Nearest box-generating ancestor, for blockification across display:contents.
     pub box_parent_display: Display,
+    /// Writing mode of the nearest ancestor that generates a box.
+    pub box_parent_writing_mode: WritingMode,
     /// CSS `box-sizing`: whether `width`/`height` include padding+border. Not inherited.
     pub box_sizing: BoxSizing,
     /// CSS `visibility`. Inherited.
