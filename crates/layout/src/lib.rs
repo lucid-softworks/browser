@@ -7043,6 +7043,24 @@ mod tests {
     }
 
     #[test]
+    fn grid_without_in_flow_items_does_not_size_implicit_tracks() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, grid, "style", "display:grid;position:relative;width:min-content;grid-auto-columns:200px;grid-auto-rows:200px");
+        let item = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            item,
+            "style",
+            "position:absolute;width:40px;height:10px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let rect = rect_of(&root, grid);
+        assert_eq!((rect.width, rect.height), (0., 0.));
+    }
+
+    #[test]
     fn grid_fractional_rows_resolve_against_their_intrinsic_extent() {
         let rects = grid_item_rects(
             "display:grid;grid-template-rows:repeat(2,minmax(0,0.4fr))",

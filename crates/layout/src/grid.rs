@@ -1285,6 +1285,16 @@ pub(crate) fn layout_grid(
     {
         *track = *size;
     }
+    // The internal fallback cell supports placement only. No implicit
+    // tracks exist until an in-flow item creates them.
+    if placed.is_empty() {
+        if col_start == 0 {
+            col_tracks.fill(style::TrackSize::Px(0.));
+        }
+        if explicit_rows.is_empty() {
+            row_tmpl.fill(style::TrackSize::Px(0.));
+        }
+    }
     for track in &mut col_tracks {
         *track = resolve_relative_track(*track, Some(content.width));
     }
