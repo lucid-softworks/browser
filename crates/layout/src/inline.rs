@@ -525,6 +525,7 @@ pub(crate) fn layout_inline_children(
         y += (content.height - lines_height).max(0.) / 2.;
     }
     let mut total_h = 0.0f32;
+    let single_line = lines.len() <= 1;
     for (line_idx, line) in lines.into_iter().enumerate() {
         let first_child = new_children.len();
         let line_font = if line.max_font_size > 0.0 {
@@ -586,6 +587,20 @@ pub(crate) fn layout_inline_children(
             TextAlignLocal::Right => start + indent + (line_avail - line.width).max(0.0),
         };
 
+        if single_line {
+            for (index, empty) in &mut spans.empty {
+                let rect = &mut empty.dimensions.content;
+                rect.x = line_x
+                    + line
+                        .items
+                        .get(*index)
+                        .map_or(line.width, |(_, offset)| *offset);
+                rect.height = measurer
+                    .font_box_height(empty.style.font_size, empty.style.font_family.as_deref())
+                    .unwrap_or(empty.style.font_size);
+                rect.y = y + ((text_lh - rect.height) * 0.5).floor();
+            }
+        }
         if !line.items.is_empty() {
             boxx.last_line_end = Some((line_x + line.width - content.x, y - content.y));
         }
@@ -731,7 +746,11 @@ pub(crate) fn layout_inline_children(
         // A line containing only an empty anchor must not push later content down.
         let only_anchors = !placed.is_empty() && placed.iter().all(|b| b.empty_anchor);
         for anchor in placed.iter_mut().filter(|b| b.empty_anchor) {
-            anchor.dimensions.content.height = anchor.style.font_size;
+            anchor.dimensions.content.height = if only_anchors {
+                0.
+            } else {
+                anchor.style.font_size
+            };
             anchor.dimensions.content.y = y + if only_anchors {
                 0.
             } else {
@@ -787,6 +806,21 @@ pub(crate) fn layout_inline_children(
                 style::Direction::Ltr => content.x + content.width - rect.width,
                 style::Direction::Rtl => content.x,
             };
+        }
+    }
+    if single_line {
+        for (_, mut empty) in spans.empty {
+            if total_h == 0. {
+                // No line box was generated. CSSOM still exposes a zero-size
+                // rectangle at the insertion point in normal flow.
+                empty.dimensions.content = Rect {
+                    x: content.x,
+                    y: content.y,
+                    width: 0.,
+                    height: 0.,
+                };
+            }
+            new_children.push(empty);
         }
     }
     boxx.children = new_children;
@@ -1203,6 +1237,8 @@ pub(crate) enum TextAlignLocal {
 
 #[derive(Default)]
 struct InlineSpans {
+    // Preserve empty inline positions without introducing line-break opportunities.
+    empty: Vec<(usize, LayoutBox)>,
     has_nowrap: bool,
     pointer_parent: Option<dom::NodeId>,
     pointer_targets: HashMap<dom::NodeId, dom::NodeId>,
@@ -1558,6 +1594,12 @@ fn collect_inline_items(
                         d.margin.top = -d.padding.top - d.border.top;
                         d.margin.bottom = -d.padding.bottom - d.border.bottom;
                         out.push(InlineItem::Atomic(Box::new(child)));
+                    } else if child.node.is_some()
+                        && d.padding == Edges::default()
+                        && d.margin == Edges::default()
+                        && d.border == Edges::default()
+                    {
+                        spans.empty.push((start, child));
                     }
                     continue;
                 }

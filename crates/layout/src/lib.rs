@@ -6169,6 +6169,30 @@ mod tests {
     }
 
     #[test]
+    fn empty_inline_siblings_keep_their_insertion_point_without_a_line_box() {
+        let mut doc = dom::Document::new();
+        doc.quirks_mode = false;
+        let parent = doc.append_element(doc.root(), "main");
+        set_attr(&mut doc, parent, "style", "padding:10px");
+        let before = doc.append_element(parent, "div");
+        set_attr(&mut doc, before, "style", "height:20px");
+        let span = doc.append_element(parent, "span");
+        let anchor = doc.append_element(parent, "i");
+        set_attr(&mut doc, anchor, "id", "target");
+        let host = doc.append_element(parent, "x-notice");
+        let after = doc.append_element(parent, "div");
+        set_attr(&mut doc, after, "style", "height:20px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 400., &Stub, &HashMap::new(), None);
+        for id in [span, anchor, host] {
+            let r = rect_of(&tree, id);
+            assert_eq!((r.x, r.y, r.width, r.height), (10., 30., 0., 0.));
+        }
+        assert_eq!(rect_of(&tree, after).y, 30.);
+        assert_eq!(rect_of(&tree, parent).height, 60.);
+    }
+
+    #[test]
     fn bottom_margin_escapes_a_block_inside_an_inline_shadow_host() {
         for trailing in [false, true] {
             let mut doc = dom::Document::new();
