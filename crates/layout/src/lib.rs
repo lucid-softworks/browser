@@ -6985,6 +6985,19 @@ mod tests {
     }
 
     #[test]
+    fn fit_content_rows_respect_explicit_and_automatic_minimums() {
+        let rects = grid_item_rects(
+            "display:grid;grid-template-columns:60px;grid-auto-rows:fit-content(10px);height:100px",
+            &[
+                ("font:20px/1 monospace;min-height:0", "A"),
+                ("font:20px/1 monospace", "B"),
+            ],
+        );
+        assert_eq!(rects[0].height, 10.);
+        assert_eq!(rects[1].height, 20.);
+    }
+
+    #[test]
     fn overlapping_row_spans_plan_against_the_same_track_sizes() {
         let items = [
             ("grid-area:1/1/3/2;height:80px", ""),

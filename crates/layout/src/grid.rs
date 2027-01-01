@@ -4431,6 +4431,26 @@ pub(crate) fn resolve_row_heights(
                 );
                 continue;
             }
+            // Fit-content caps max-content growth but leaves the automatic
+            // minimum intact. A smaller explicit minimum permits clipping
+            // the contribution to the sum of the track limits.
+            let contribution = if specified.is_none()
+                && style_of(child, styles)
+                    .is_some_and(|s| s.min_height.is_some() || s.overflow_scrollport)
+            {
+                let limit = tracks[r..r + span]
+                    .iter()
+                    .map(|t| match t {
+                        style::TrackSize::FitContent(v) => Some(*v),
+                        _ => None,
+                    })
+                    .sum::<Option<f32>>();
+                limit.map_or(contribution, |v| {
+                    contribution.min((v + gap * (span - 1) as f32 - v_edges).max(0.))
+                })
+            } else {
+                contribution
+            };
             let h = clamp_height(child, contribution, 0., styles) + v_edges;
             if span == 1
                 && lane_rows.is_some_and(|grid| {
@@ -4564,7 +4584,7 @@ pub(crate) fn resolve_row_heights(
             let weight = |track: &style::TrackSize| match track {
                 Fr(f) | MinFr(_, f) | MaxContentFr(f) if flex => f.max(0.),
                 MinIntrinsic(_) | MaxIntrinsic(_) if !flex && !intrinsic_min => 1.,
-                Auto | MinAuto(_) | MinContent | MaxContent if !flex => 1.,
+                Auto | MinAuto(_) | MinContent | MaxContent | FitContent(_) if !flex => 1.,
                 Pct(_) if !flex && container_h.is_none() => 1.,
                 _ => 0.,
             };
