@@ -16156,6 +16156,25 @@ mod tests {
     }
 
     #[test]
+    fn scrollable_grid_includes_empty_track_space_and_padding() {
+        let doc = html::parse(
+            r#"<body><div id="box" style="display:grid;grid:160px / 70px 80px;gap:10px;overflow:auto;width:80px;height:80px;padding:3px 5px"><div style="width:10px;height:10px"></div></div></body>"#,
+        );
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const box = document.getElementById('box');
+            const before = [box.scrollWidth, box.scrollHeight];
+            box.firstElementChild.style.transform = 'translateX(1px)';
+            before.concat([box.scrollWidth, box.scrollHeight]).join(',')
+        "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].value.as_deref(), Some("170,166,170,166"), "{out:?}");
+    }
+
+    #[test]
     fn scroll_ranges_exclude_owner_borders_on_both_axes() {
         let doc = html::parse(
             r#"<body>

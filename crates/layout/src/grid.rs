@@ -4005,7 +4005,14 @@ pub(crate) fn layout_grid(
     }
 
     let positioned = cs.position != style::Position::Static || crate::sizing::captures_fixed(&cs);
+    let x_end = col_x.last().copied().unwrap_or_default();
+    let y_end = row_y.last().copied().unwrap_or_default();
     let mut geometry = GridGeometry {
+        track_end: if vertical {
+            [y_end, x_end]
+        } else {
+            [x_end, y_end]
+        },
         lane_edges: Default::default(),
         vertical_baselines: [None; 2],
         baseline_items: if column_lanes || vertical {

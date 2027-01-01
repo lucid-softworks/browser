@@ -53,6 +53,8 @@ fn expand(r: Rect, e: Edges) -> Rect {
 /// Measurements for one logical grid axis exposed to CSSOM.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UsedGridAxis {
+    /// Distance to the final grid line including padding on both ends.
+    pub scroll_extent: f32,
     pub sizes: Vec<f32>,
     pub subgrid: bool,
     pub implicit_before: usize,
@@ -62,6 +64,8 @@ pub struct UsedGridAxis {
 /// Resolved grid line geometry for a laid-out grid container, in physical coordinates.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GridGeometry {
+    /// End of the grid in logical axis order, relative to the content start.
+    pub track_end: [f32; 2],
     /// Children at the first and last packing edges, for baseline export.
     pub lane_edges: [Box<[usize]>; 2],
     /// Vertical first and last baselines measured from the content left.

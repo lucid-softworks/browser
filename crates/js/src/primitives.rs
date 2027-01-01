@@ -1387,6 +1387,14 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                 .unwrap_or_default();
             crate::style_query::with_metric_styles(&state, path, |doc, map| {
                 let container = map.get(&owner);
+                // The grid itself contributes to scrollable overflow, even
+                // when its items are smaller than their tracks.
+                if let Some(axes) = state.grid_tracks.borrow().get(&owner.0) {
+                    let vertical = container
+                        .is_some_and(|s| s.writing_mode != style::WritingMode::HorizontalTb);
+                    width = width.max(axes[usize::from(vertical)].scroll_extent);
+                    height = height.max(axes[usize::from(!vertical)].scroll_extent);
+                }
                 let ((leftward, upward), (placed_right, placed_bottom)) =
                     container.map(reversed_scroll_axes).unwrap_or_default();
                 // Block layout already positions children from the physical

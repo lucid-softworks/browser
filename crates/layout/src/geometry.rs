@@ -14,6 +14,17 @@ pub fn collect_used_geometry(
         tracks.insert(
             node.0,
             std::array::from_fn(|i| crate::UsedGridAxis {
+                scroll_extent: {
+                    let pad = b.dimensions.padding;
+                    let horizontal =
+                        (i == 0) == (grid.writing_mode == style::WritingMode::HorizontalTb);
+                    let padding = if horizontal {
+                        pad.left + pad.right
+                    } else {
+                        pad.top + pad.bottom
+                    };
+                    (grid.track_end[i] + padding) * inv
+                },
                 sizes: grid.tracks[i].iter().map(|size| size * inv).collect(),
                 subgrid: grid.subgrid[i],
                 implicit_before: grid.implicit_before[i],
