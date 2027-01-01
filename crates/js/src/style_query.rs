@@ -965,20 +965,21 @@ pub(crate) fn resolved_property(
                     if cs.display_none || ancestor_display_none(doc, map, n) {
                         return "0px".to_string();
                     }
-                    let parent_flex_grid = doc
-                        .get(n)
-                        .parent
-                        .and_then(|p| map.get(&p))
-                        .map(|p| {
-                            matches!(
-                                p.display,
-                                style::Display::Flex
-                                    | style::Display::InlineFlex
-                                    | style::Display::Grid
-                                    | style::Display::InlineGrid
-                            )
-                        })
-                        .unwrap_or(false);
+                    // A display:contents ancestor generates no box. The
+                    // next ancestor with a box determines item status.
+                    let parent_flex_grid =
+                        std::iter::successors(doc.get(n).parent, |id| doc.get(*id).parent)
+                            .filter_map(|id| map.get(&id))
+                            .find(|s| s.display != style::Display::Contents)
+                            .is_some_and(|p| {
+                                matches!(
+                                    p.display,
+                                    style::Display::Flex
+                                        | style::Display::InlineFlex
+                                        | style::Display::Grid
+                                        | style::Display::InlineGrid
+                                )
+                            });
                     if cs.aspect_ratio_set || parent_flex_grid {
                         "auto".to_string()
                     } else {

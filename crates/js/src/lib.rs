@@ -5520,6 +5520,18 @@ mod tests {
     }
 
     #[test]
+    fn computed_grid_item_minimum_skips_contents_ancestors() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(doc,vec![r#"
+            document.body.innerHTML = '<div style="display:grid"><div style="display:contents"><div id="child" style="min-width:auto;min-height:auto"></div></div></div>';
+            var s=getComputedStyle(document.getElementById("child"));
+            [s.minWidth,s.minHeight].join("|")
+        "#.into()], "https://example.com/");
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("auto|auto"));
+    }
+
+    #[test]
     fn computed_grid_tracks_serialize_as_expanded_used_pixels() {
         let (mut doc, body) = doc_with_body("");
         let grid = doc.append_element(body, "div");
