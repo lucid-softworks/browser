@@ -1994,10 +1994,19 @@ pub(crate) fn layout_grid(
             // this item. Normal alignment in the stacking axis is start.
             if let Some(item) = style_of(&boxx.children[p.idx], styles) {
                 let alignment = item_alignment(item, &cs, false);
-                if !matches!(alignment, "normal" | "start" | "auto") {
+                if !matches!(alignment, "normal" | "auto" | "flow-start") {
                     let end = occupied_lanes
                         .next_start(p.col..p.col + p.col_span, offset)
-                        .map_or(natural_height, |next| next - cs.row_gap);
+                        .map_or_else(
+                            || {
+                                if matches!(cs.align_content_css.as_str(), "normal" | "stretch") {
+                                    total_h.max(natural_height)
+                                } else {
+                                    natural_height
+                                }
+                            },
+                            |next| next - cs.row_gap,
+                        );
                     h = height.max(end - offset);
                     if fill_reverse {
                         cell_y -= h - height;
@@ -2069,9 +2078,32 @@ pub(crate) fn layout_grid(
         } else if let Some((x, _)) = p.lane {
             let end = occupied_lanes
                 .next_start(p.row..p.row + p.row_span, x)
-                .map_or(lane_width, |next| next - cs.column_gap);
+                .map_or_else(
+                    || {
+                        if matches!(cs.justify_content_css.as_str(), "normal" | "stretch") {
+                            content.width.max(lane_width)
+                        } else {
+                            lane_width
+                        }
+                    },
+                    |next| next - cs.column_gap,
+                );
             let free = (end - x - cw - edges_h).max(0.);
             match item_alignment(&ccs, &cs, true) {
+                "stretch"
+                    if ccs.width.is_none()
+                        && ccs.width_pct.is_none()
+                        && !ccs.margin_auto[1]
+                        && !ccs.margin_auto[3] =>
+                {
+                    let original = cw;
+                    cw = clamp_width(child, cw + free, w, styles);
+                    if rtl ^ fill_reverse {
+                        original - cw
+                    } else {
+                        0.
+                    }
+                }
                 "normal" | "auto" | "flow-start" => 0.,
                 "flow-end" => {
                     if rtl ^ fill_reverse {

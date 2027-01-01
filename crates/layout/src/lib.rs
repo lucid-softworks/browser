@@ -6883,6 +6883,14 @@ mod tests {
     }
 
     #[test]
+    fn last_lane_item_stretches_to_the_container_edge() {
+        let rows=grid_item_rects("display:grid-lanes;width:300px;height:50px;grid-template-rows:50px;justify-items:stretch;gap:10px",&[("width:100px",""),("","X")]);
+        assert_eq!(rows[1].width, 190.);
+        let columns=grid_item_rects("display:grid-lanes;width:50px;height:300px;grid-template-columns:50px;align-items:stretch;gap:10px",&[("height:100px",""),("","X")]);
+        assert_eq!(columns[1].height, 190.);
+    }
+
+    #[test]
     fn lane_repeat_distributes_spanning_contributions_across_tracks() {
         let rects=grid_item_rects("display:grid-lanes;width:320px;column-gap:10px;grid-template-columns:repeat(auto-fill,auto)",&[("width:100px;height:10px",""),("grid-column:span 2;width:210px;height:10px","")]);
         assert_eq!(rects[1].x - rects[0].x, 110.);
