@@ -2454,13 +2454,20 @@ pub(crate) fn layout_grid(
                     *packed_width = clamp_width(sub, fit, content.width, styles);
                 }
             }
-            let border_width =
-                width + d.padding.left + d.padding.right + d.border.left + d.border.right;
-            let size = border_width.max(crate::intrinsic::definite_min_border_width(sub, styles))
-                + d.margin.left
-                + d.margin.right;
-            minima[p.col] = minima[p.col].max(size);
-            maxima[p.col] = maxima[p.col].max(size);
+            // A specified standalone width was already accounted for
+            // during normal item sizing. Overflowing descendants cannot
+            // override it or an explicit maximum on the subgrid.
+            if s.width.is_none() && s.width_pct.is_none() {
+                let border_width =
+                    width + d.padding.left + d.padding.right + d.border.left + d.border.right;
+                let size = border_width
+                    .min(item_max_width(sub, styles))
+                    .max(crate::intrinsic::definite_min_border_width(sub, styles))
+                    + d.margin.left
+                    + d.margin.right;
+                minima[p.col] = minima[p.col].max(size);
+                maxima[p.col] = maxima[p.col].max(size);
+            }
         }
         if s.writing_mode != style::WritingMode::HorizontalTb || !shares_grid_axis(s, true) {
             continue;

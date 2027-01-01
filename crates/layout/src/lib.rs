@@ -7464,6 +7464,32 @@ mod tests {
     }
 
     #[test]
+    fn standalone_subgrid_constraints_limit_overflowing_contributions() {
+        for rule in ["width:100px", "width:max-content;max-width:100px"] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                grid,
+                "style",
+                "display:inline-grid;grid-template-rows:100px",
+            );
+            let sub = doc.append_element(grid, "div");
+            set_attr(
+                &mut doc,
+                sub,
+                "style",
+                &format!("display:grid;grid-template-rows:subgrid;{rule}"),
+            );
+            let item = doc.append_element(sub, "div");
+            set_attr(&mut doc, item, "style", "width:200px");
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 400., 200., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, grid).width, 100., "{rule}");
+        }
+    }
+
+    #[test]
     fn orthogonal_text_wraps_inside_definite_flexible_rows() {
         let rects = grid_item_rects(
             "display:grid;height:100px;width:100px;grid-template-rows:repeat(4,1fr)",
