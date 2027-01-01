@@ -876,7 +876,12 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
                 if matches!(field, "ot" | "ol") {
                     return environment::scroll::sticky(ctx, &this, field == "ot", value);
                 }
-                if value.as_num_opt() == Some(0.) && matches!(field, "ow" | "sw" | "oh" | "sh") {
+                if value.as_num_opt() == Some(0.)
+                    && matches!(field, "ow" | "oh" | "sw" | "sh")
+                    && (!matches!(field, "sw" | "sh")
+                        || node_id(ctx, &id)
+                            .is_some_and(|n| environment::scroll::viewport_owner(ctx, n)))
+                {
                     for key in ["__documentElementId", "__bodyId"] {
                         let root = host_get(ctx, key);
                         if ctx.invoke(root, Value::Undefined, &[])?.as_num_opt() == id.as_num_opt()

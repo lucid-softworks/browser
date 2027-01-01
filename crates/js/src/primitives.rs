@@ -1290,8 +1290,8 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
             }
         }
     };
-    // Document-root special case: report the full page height as scrollHeight so sites that size
-    // off `documentElement.scrollHeight` / `body.scrollHeight` see the real content height.
+    // Both root elements have special offset-parent behavior. Only the
+    // scrolling element inherits the dimensions of the viewport scroll area.
     let is_root = node
         .map(|n| {
             let doc = state.doc.borrow();
@@ -1305,7 +1305,11 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
         })
         .unwrap_or(false);
     let (client_w, client_h, client_left, client_top) = client_box.unwrap_or((w, h, 0., 0.));
-    let (sw, sh) = if is_root {
+    let viewport = is_root
+        && node.is_some_and(|id| {
+            id == state.doc.borrow().root() || crate::environment::scroll::viewport_owner(scope, id)
+        });
+    let (sw, sh) = if viewport {
         (state.doc_width.get().max(w), state.doc_height.get().max(h))
     } else {
         // Count a clipping box itself, then propagate only the axes on which
@@ -1344,8 +1348,33 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                 // the clipping boundary on its way to the host.
                 let mut slots = std::collections::HashMap::new();
                 let mut roots = std::collections::HashSet::new();
-                let mut pending = vec![(owner, true, true, left + client_w, top + client_h, true)];
-                while let Some((parent, x, y, origin_x, origin_y, direct)) = pending.pop() {
+                // A positioned descendant contributes only if its containing
+                // block belongs to this subtree. Carry that fact down the
+                // composed tree, including across shadow and slot boundaries.
+                #[derive(Clone, Copy, Default)]
+                struct ContainingBlocks {
+                    absolute: bool,
+                    fixed: bool,
+                }
+                let mut pending = vec![(
+                    owner,
+                    (true, true),
+                    (left + client_w, top + client_h),
+                    true,
+                    ContainingBlocks::default(),
+                )];
+                while let Some((parent, (x, y), (origin_x, origin_y), direct, mut blocks)) =
+                    pending.pop()
+                {
+                    if let Some(cs) = map.get(&parent).filter(|_| rects.contains_key(&parent.0)) {
+                        blocks.fixed |= cs.transform.is_some()
+                            || cs.extra_properties.get("contain").is_some_and(|value| {
+                                value.split_ascii_whitespace().any(|part| {
+                                    matches!(part, "paint" | "layout" | "strict" | "content")
+                                })
+                            });
+                        blocks.absolute |= blocks.fixed || cs.position != style::Position::Static;
+                    }
                     let node = doc.get(parent);
                     let children = if let Some(&root) =
                         node.children.iter().find(|&&id| doc.get(id).is_shadow_root)
@@ -1362,6 +1391,11 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                         &node.children
                     };
                     for &child in children {
+                        match map.get(&child).map(|s| s.position) {
+                            Some(style::Position::Absolute) if !blocks.absolute => continue,
+                            Some(style::Position::Fixed) if !blocks.fixed => continue,
+                            _ => {}
+                        }
                         let mut axes = (x, y);
                         let (mut start_x, mut start_y) = (origin_x, origin_y);
                         if let Some(&(rx, ry, rw, rh)) = rects.get(&child.0) {
@@ -1433,7 +1467,7 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                             // A boxless wrapper forwards the direct block's
                             // end margin to the same scrolling area.
                             let direct = direct && !rects.contains_key(&child.0);
-                            pending.push((child, axes.0, axes.1, start_x, start_y, direct));
+                            pending.push((child, axes, (start_x, start_y), direct, blocks));
                         }
                     }
                 }

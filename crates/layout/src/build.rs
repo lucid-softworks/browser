@@ -591,11 +591,16 @@ pub(crate) fn build_children(
         return flat;
     }
 
-    // Each element is a flex item, including inline and replaced elements.
+    // Each element is a flex or grid item, including inline and replaced elements.
     // Only consecutive text runs need an anonymous item for line layout.
     if matches!(
         styles.get(&parent_id).map(|s| s.display),
-        Some(style::Display::Flex | style::Display::InlineFlex)
+        Some(
+            style::Display::Flex
+                | style::Display::InlineFlex
+                | style::Display::Grid
+                | style::Display::InlineGrid
+        )
     ) {
         let mut items = Vec::new();
         let mut run = Vec::new();

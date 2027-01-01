@@ -3136,7 +3136,7 @@ mod tests {
         e.console_eval("window.scrollTo(900,100)");
         e.apply_pending_scroll();
         e.render();
-        assert_eq!(e.console_eval("[scrollX,pageXOffset,scrollY,document.body.scrollWidth,product.getBoundingClientRect().left,document.elementFromPoint(210,60).id,document.elementFromPoint(10,10).id].join()"),"400,400,100,700,200,product,pin");
+        assert_eq!(e.console_eval("[scrollX,pageXOffset,scrollY,document.documentElement.scrollWidth,document.body.scrollWidth,product.getBoundingClientRect().left,document.elementFromPoint(210,60).id,document.elementFromPoint(10,10).id].join()"),"400,400,100,700,300,200,product,pin");
         e.console_eval("scrollBy({left:-100})");
         e.apply_pending_scroll();
         e.render();
@@ -3155,6 +3155,22 @@ mod tests {
             e.take_navigation_request().unwrap().0,
             "https://example.org/"
         );
+    }
+
+    #[test]
+    fn body_scroll_area_excludes_overflow_positioned_outside_it() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0;height:600px">
+            <section><div style="position:absolute;left:600px;top:650px;width:100px;height:50px"></div></section>
+            <div style="position:fixed;left:900px;top:900px;width:80px;height:80px"></div>"#,
+            "body_scroll_area.html",
+            300,
+            200,
+        );
+        let metrics = "[document.body.scrollWidth,document.body.scrollHeight,document.documentElement.scrollWidth,document.documentElement.scrollHeight].join()";
+        assert_eq!(e.console_eval(metrics), "300,600,700,700");
+        e.console_eval("document.body.style.position='relative'");
+        assert_eq!(e.console_eval(metrics), "700,700,700,700");
     }
 
     #[test]
@@ -7625,6 +7641,25 @@ mod tests {
             300,
         );
         assert_eq!(e.console_eval("var a=document.querySelectorAll('a');[a[0].offsetWidth,a[0].offsetHeight,...Array.from(a,e=>getComputedStyle(e).display)].join('|')"),"28|28|flex|grid|inline");
+    }
+
+    #[test]
+    fn anonymous_grid_text_aligns_like_a_block_item() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0; color:white }
+                div { display:grid; align-items:center; padding:2px 6px;
+                      font:600 10px/16px Arial; background:black }
+                span { display:block }
+            </style><div> 15:01</div><div><span>15:01</span></div>"#,
+            "grid_anonymous_text.html",
+            100,
+            60,
+        );
+        let frame = e.render();
+        let row = frame.stride as usize * 20;
+        assert!(frame.pixels[..row].chunks_exact(4).any(|p| p[0] > 128));
+        assert!(frame.pixels[..row] == frame.pixels[row..2 * row]);
     }
 
     #[test]

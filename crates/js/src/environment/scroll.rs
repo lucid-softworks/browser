@@ -145,7 +145,7 @@ pub(crate) fn sticky(ctx: &mut Ctx, el: &Value, vertical: bool, fallback: Value)
 }
 // CSSOM View delegates scrolling to the viewport on the root in standards
 // mode, or the body in quirks mode unless it can scroll independently.
-fn viewport_owner(ctx: &mut Ctx, id: NodeId) -> bool {
+pub(crate) fn viewport_owner(ctx: &mut Ctx, id: NodeId) -> bool {
     let state = host_state(ctx);
     let root = {
         let doc = state.doc.borrow();
