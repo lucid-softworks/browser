@@ -7006,6 +7006,17 @@ mod tests {
     }
 
     #[test]
+    fn auto_fill_uses_hypothetical_size_only_for_counting_lanes() {
+        let rows = grid_item_rects(
+            "display:grid-lanes;grid-template-rows:repeat(auto-fill,auto);height:200px;width:100px",
+            &[("grid-row:-2;height:50px;width:100px", "")],
+        );
+        assert_eq!(rows[0].y, 112.5);
+        let cols = grid_item_rects("display:grid-lanes;grid-template-columns:repeat(auto-fill,auto);height:100px;width:200px", &[("grid-column:-2;width:50px;height:100px","")]);
+        assert_eq!(cols[0].x, 112.5);
+    }
+
+    #[test]
     fn grid_fractional_rows_resolve_against_their_intrinsic_extent() {
         let rects = grid_item_rects(
             "display:grid;grid-template-rows:repeat(2,minmax(0,0.4fr))",

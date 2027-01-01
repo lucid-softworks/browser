@@ -3355,13 +3355,9 @@ fn expand_pattern(
         .min(limit);
     let mut expanded = tracks[..range.start].to_vec();
     for _ in 0..count {
-        expanded.extend(tracks[range.clone()].iter().map(|t| match t {
-            // An auto-placed lane item can occupy any repeated track.
-            // Use its contribution as a floor, then stretch the remaining space.
-            Auto if contribution > 0. => MinAuto(contribution),
-            MinContent | MaxContent | FitContent(_) => Px(breadth(t)),
-            _ => *t,
-        }));
+        // Hypothetical breadths determine only the repetition count.
+        // Actual sizing still depends on which tracks the items occupy.
+        expanded.extend_from_slice(&tracks[range.clone()]);
     }
     let collapse = if *fit {
         range.start..expanded.len()
