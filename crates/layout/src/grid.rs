@@ -1429,6 +1429,7 @@ pub(crate) fn layout_grid(
     let mut lane_min = 0f32;
     let mut lane_max = 0f32;
     let mut lane_auto = 0f32;
+    let mut lane_floor = 0f32;
     let intrinsic_lane = column_lanes
         && col_tracks.iter().any(|t| {
             !matches!(
@@ -1609,6 +1610,15 @@ pub(crate) fn layout_grid(
             } else {
                 min.max(floor)
             };
+            // Only the content-based part of an automatic minimum is
+            // capped. Margins, decoration and a specified size still fit.
+            let d = &child.dimensions;
+            let outer = if explicit_width(child, styles).is_some() {
+                min
+            } else {
+                d.padding.left + d.padding.right + d.border.left + d.border.right
+            };
+            lane_floor = lane_floor.max(outer.max(floor) + edges);
             lane_auto = lane_auto.max(auto + edges);
             lane_min = lane_min.max(min.max(floor) + edges);
             let max = if definite {
@@ -1670,7 +1680,7 @@ pub(crate) fn layout_grid(
             use style::TrackSize::*;
             let min = match track {
                 Auto | Fr(_) | FitContent(_) => lane_auto,
-                AutoCapped(limit) => lane_auto.min(*limit),
+                AutoCapped(limit) => lane_auto.min(*limit).max(lane_floor),
                 MinContent | MaxContent | MinContentCapped(_) | MaxContentCapped(_)
                 | MinIntrinsic(_) | MaxIntrinsic(_) | MinAuto(_) | MaxContentFr(_) => lane_min,
                 _ => continue,
@@ -4179,10 +4189,16 @@ pub(crate) fn resolve_row_heights(
                 est.max(measured)
             };
             let contribution = match tracks[r] {
-                style::TrackSize::AutoCapped(limit)
-                    if span == 1 && explicit_height(child, styles).is_none() =>
-                {
-                    contribution.min((limit - v_edges).max(0.))
+                style::TrackSize::AutoCapped(limit) if span == 1 => {
+                    if let Some(height) = explicit_height(child, styles) {
+                        if box_sizing_of(child, styles) == style::BoxSizing::BorderBox {
+                            (height - b.top - b.bottom - p.top - p.bottom).max(0.)
+                        } else {
+                            height
+                        }
+                    } else {
+                        contribution.min((limit - v_edges).max(0.))
+                    }
                 }
                 _ => contribution,
             };
