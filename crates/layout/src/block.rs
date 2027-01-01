@@ -1961,6 +1961,10 @@ pub(crate) fn layout_multicol(
                 .max(0.);
             translate_layout_subtree(child, col * (col_width + gap), -col * stride);
         }
+        boxx.column_geometry = Some((
+            (extent / stride).ceil().clamp(1., 1024.) as usize,
+            col_width + gap,
+        ));
         return extent.min(content.height);
     }
     // Ordinary block siblings share a formatting context across column
@@ -1982,6 +1986,7 @@ pub(crate) fn layout_multicol(
         let extent = layout_block_children(boxx, ctx, styles, measurer);
         boxx.dimensions.content = content;
         let columns = (extent / content.height).ceil().clamp(1., 1024.) as usize;
+        boxx.column_geometry = Some((columns, col_width + gap));
         balance_column_set(
             &mut boxx.children,
             0,
@@ -2164,6 +2169,14 @@ pub(crate) fn layout_multicol(
         prev_break_after = ccs.break_after_column;
     }
     let bottom = close_set(&mut boxx.children, set_start, col_top, col, &col_y);
+    let count = if content.height > 0. {
+        ((bottom - content.y) / content.height)
+            .ceil()
+            .clamp(1., 1024.) as usize
+    } else {
+        1
+    };
+    boxx.column_geometry = Some((count.max(col + 1), col_width + gap));
     resolve_out_of_flow(boxx, ctx, styles, measurer);
     (bottom - content.y).max(0.)
 }

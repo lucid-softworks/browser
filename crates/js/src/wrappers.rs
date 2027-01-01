@@ -847,14 +847,19 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
                     let _host = environment::enter_host(ctx);
                     let (width, height, _) = device_metrics();
                     let state = host_state(ctx);
-                    let gutter = crate::style_query::with_metric_styles(&state,None,|doc,styles| {
-                        doc.get(doc.root()).children.iter().find_map(|id|styles.get(id))
-                            .map(|s|s.scrollbar_gutters(true,[false;2])).unwrap_or_default()
-                    });
+                    let gutter =
+                        crate::style_query::with_metric_styles(&state, None, |doc, styles| {
+                            doc.get(doc.root())
+                                .children
+                                .iter()
+                                .find_map(|id| styles.get(id))
+                                .map(|s| s.scrollbar_gutters(true, [false; 2]))
+                                .unwrap_or_default()
+                        });
                     let client = if field == "cw" {
-                        width-f64::from(gutter.left + gutter.right)
+                        width - f64::from(gutter.left + gutter.right)
                     } else {
-                        height-f64::from(gutter.top + gutter.bottom)
+                        height - f64::from(gutter.top + gutter.bottom)
                     };
                     return Ok(Value::Num(client.max(0.)));
                 }

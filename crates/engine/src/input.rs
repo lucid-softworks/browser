@@ -498,7 +498,9 @@ impl Engine {
             .filter(|origin| {
                 matches!(
                     origin,
-                    layout::BoxOrigin::ScrollButton(..) | layout::BoxOrigin::ScrollMarker(..)
+                    layout::BoxOrigin::ColumnMarker(..)
+                        | layout::BoxOrigin::ScrollButton(..)
+                        | layout::BoxOrigin::ScrollMarker(..)
                 )
             });
         let (mut snapshot, mut console, allowed) =

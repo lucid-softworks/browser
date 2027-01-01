@@ -768,6 +768,7 @@ pub struct ComputedStyle {
     /// Style for the first typographic letter, applied when building inline runs.
     pub first_letter: Option<Box<ComputedStyle>>,
     pub first_line_height: Option<f32>,
+    pub first_line_font: Option<std::sync::Arc<FirstLineFont>>,
     /// Applied after line breaking to text inheriting the block foreground.
     pub first_line_color: Option<Rgba>,
     pub first_line_background: Option<Rgba>,
@@ -782,6 +783,8 @@ pub struct ComputedStyle {
     pub marker_group: Option<Box<ComputedStyle>>,
     pub scroll_marker: Option<Box<ComputedStyle>>,
     pub current_marker: Option<Box<ComputedStyle>>,
+    /// Normal and current styles of a generated column marker.
+    pub column_markers: Option<Box<[Option<Box<ComputedStyle>>; 2]>>,
     /// Computed style of the `::after` pseudo-element (see [`before`](Self::before)).
     pub after: Option<Box<ComputedStyle>>,
 
@@ -1298,4 +1301,14 @@ impl Default for TransformOrigin {
             offset: (0., 0.),
         }
     }
+}
+
+/// Font changes applied to the first formatted line, before measuring runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FirstLineFont {
+    pub size: f32,
+    pub weight: f32,
+    pub italic: bool,
+    pub height: Option<f32>,
+    pub family: Option<String>,
 }

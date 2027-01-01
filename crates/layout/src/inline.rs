@@ -202,6 +202,9 @@ pub(crate) fn layout_inline_children(
     } else {
         run_width(measurer, &marker, &boxx.style)
     };
+    let first_font = style_of(boxx, styles)
+        .and_then(|s| s.first_line_font.as_deref())
+        .or(boxx.first_line_font.as_deref());
     let mut group_end = 0;
     let mut last_break = (0, 0., 0., 0.);
     for (index, (mut item, first_piece)) in items
@@ -272,7 +275,30 @@ pub(crate) fn layout_inline_children(
                 *text = " ".into();
             }
         }
-        let (mut w, fs, h, leads_space) = item.line_metrics(measurer, rtl_override);
+        // ::first-line affects fitting. Keep the ordinary run style for
+        // a word that wraps to the next line. The block marker is appended
+        // afterwards and uses the root inline's unmodified font.
+        let mut ordinary = None;
+        if let (true, Some(font), InlineItem::Word { style, .. }) =
+            (lines.is_empty(), first_font, &mut item)
+        {
+            ordinary = Some(style.clone());
+            let run = Rc::make_mut(style);
+            if run.font_size == boxx.style.font_size {
+                run.font_size = font.size;
+                run.line_height = font.height;
+            }
+            if run.font_weight == boxx.style.font_weight {
+                run.font_weight = font.weight;
+            }
+            if run.italic == boxx.style.italic {
+                run.italic = font.italic;
+            }
+            if run.font_family == boxx.style.font_family {
+                run.font_family = font.family.as_deref().map(Into::into);
+            }
+        }
+        let (mut w, mut fs, mut h, leads_space) = item.line_metrics(measurer, rtl_override);
         let mut offset = 0.;
         if let InlineItem::Word {
             leading, trailing, ..
@@ -412,6 +438,21 @@ pub(crate) fn layout_inline_children(
             cursor_x = 0.0;
             max_fs = 0.0;
             line_h = 0.0;
+            if let (
+                Some(original),
+                InlineItem::Word {
+                    style,
+                    leading,
+                    trailing,
+                    ..
+                },
+            ) = (ordinary, &mut item)
+            {
+                *style = original;
+                let edges = *leading + *trailing;
+                (w, fs, h, _) = item.line_metrics(measurer, rtl_override);
+                w += edges;
+            }
         }
         if cur.is_empty() {
             if let Some(f) = floats {

@@ -262,6 +262,30 @@ fn access(ctx: &mut Ctx, obj: Value, vertical: bool, set: bool, args: &[Value]) 
             let y = metric(ctx, &obj, "__scrollTopVal") as f32;
             update_marker_target(ctx, node, (x, y));
             let state = host_state(ctx);
+            if !vertical {
+                let column =
+                    crate::style_query::with_metric_styles(&state, Some(node), |_, styles| {
+                        let s = styles.get(&node)?;
+                        s.column_markers.as_ref()?;
+                        let count = s.column_count.unwrap_or(1).max(1);
+                        let width = state.layout_rects.borrow().get(&node.0)?.2
+                            - s.border.left
+                            - s.border.right
+                            - s.padding.left
+                            - s.padding.right;
+                        let step = (width + s.column_gap) / count as f32;
+                        Some(if range > 0. && value.abs() >= range {
+                            usize::MAX
+                        } else {
+                            (x.abs() / step.max(1.)).round() as usize
+                        })
+                    });
+                if let Some(column) = column {
+                    let mut doc = state.doc.borrow_mut();
+                    std::sync::Arc::make_mut(&mut doc.scroll_column_target).insert(node, column);
+                    state.bump_dom_version();
+                }
+            }
             let enabled =
                 crate::style_query::with_metric_styles(&state, Some(node), |doc, styles| {
                     let s = styles.get(&node)?;
@@ -447,6 +471,20 @@ fn wheel(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
 /// scroll only their own group, even when nested inside another scrollport.
 pub(crate) fn activate(ctx: &mut Ctx, origin: layout::BoxOrigin) -> Js {
     let state = host_state(ctx);
+    if let layout::BoxOrigin::ColumnMarker(owner, index, _) = origin {
+        let port = call(ctx, "__nodeFor", &[Num(owner.0 as f64)])?;
+        let width = metric(ctx, &port, "clientWidth");
+        let step = crate::style_query::with_metric_styles(&state, Some(owner), |_, styles| {
+            styles.get(&owner).map_or(width, |s| {
+                (width + f64::from(s.column_gap)) / f64::from(s.column_count.unwrap_or(1).max(1))
+            })
+        });
+        ctx.member_set(&port, "scrollLeft", Num(index as f64 * step))?;
+        let mut doc = state.doc.borrow_mut();
+        std::sync::Arc::make_mut(&mut doc.scroll_column_target).insert(owner, index);
+        state.bump_dom_version();
+        return Ok(Undefined);
+    }
     let (target, button) = match origin {
         layout::BoxOrigin::ScrollMarker(id, _) => (id, None),
         layout::BoxOrigin::ScrollButton(id, index) => (id, Some(index)),

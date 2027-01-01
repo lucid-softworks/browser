@@ -2322,6 +2322,7 @@ pub(crate) fn compute_element_style<'a>(
         generated_images: Box::default(),
         placeholder_color: None,
         first_line_height: None,
+        first_line_font: None,
         first_line_color: None,
         first_line_background: None,
         first_line_align: VerticalAlign::Baseline,
@@ -2332,6 +2333,7 @@ pub(crate) fn compute_element_style<'a>(
         marker_group: None,
         scroll_marker: None,
         current_marker: None,
+        column_markers: None,
         after: None,
         // `color-scheme` inherits (initial `Normal`).
         color_scheme: parent.color_scheme,
@@ -2485,6 +2487,8 @@ pub(crate) fn compute_element_style<'a>(
     let mut group_matches = Vec::new();
     let mut marker_matches = Vec::new();
     let mut current_matches = Vec::new();
+    let mut column_markers = Vec::new();
+    let mut current_columns = Vec::new();
     let mut backdrop_matches = Vec::new();
     let mut placeholder_matches = Vec::new();
     let mut first_line_matches = Vec::new();
@@ -2525,6 +2529,12 @@ pub(crate) fn compute_element_style<'a>(
             }
             Some(PseudoElement::Other(key)) if key == "scroll-marker-group" => {
                 group_matches.push(rule)
+            }
+            Some(PseudoElement::Other(key)) if key == "column::scroll-marker" => {
+                column_markers.push(rule)
+            }
+            Some(PseudoElement::Other(key)) if key == "column::scroll-marker:target-current" => {
+                current_columns.push(rule)
             }
             Some(PseudoElement::Other(key)) if key == "scroll-marker" => marker_matches.push(rule),
             Some(PseudoElement::Other(key)) if key == "scroll-marker:target-current" => {
@@ -3475,6 +3485,16 @@ pub(crate) fn compute_element_style<'a>(
                 .insert("contain".into(), "size layout".into());
         }
     }
+    if !column_markers.is_empty() || !current_columns.is_empty() {
+        let base = cascade_pseudo(&style, Some(el), &column_markers, &vars);
+        let active = if current_columns.is_empty() {
+            None
+        } else {
+            current_columns.extend(column_markers);
+            cascade_pseudo(&style, Some(el), &current_columns, &vars)
+        };
+        style.column_markers = Some(Box::new([base, active]));
+    }
     style.scroll_marker = cascade_pseudo(&style, Some(el), &marker_matches, &vars);
     if !current_matches.is_empty() {
         current_matches.extend(marker_matches);
@@ -3544,6 +3564,19 @@ pub(crate) fn compute_element_style<'a>(
     ) {
         if let Some(line) = cascade_pseudo(&style, None, &first_line_matches, &vars) {
             style.first_line_height = line.line_height;
+            if line.font_size != style.font_size
+                || line.font_weight != style.font_weight
+                || line.italic != style.italic
+                || line.font_family != style.font_family
+            {
+                style.first_line_font = Some(Arc::new(crate::FirstLineFont {
+                    size: line.font_size,
+                    weight: line.font_weight,
+                    italic: line.italic,
+                    height: line.line_height,
+                    family: line.font_family.clone(),
+                }));
+            }
             style.first_line_align = line.vertical_align;
             style.first_line_background = line.background_color.map(|(r, g, b)| Rgba {
                 r,
@@ -3642,6 +3675,7 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.marker_group = None;
     ps.scroll_marker = None;
     ps.current_marker = None;
+    ps.column_markers = None;
     ps.extra_properties.remove("scroll-marker-group");
     ps.background_color = None;
     ps.background_alpha = 255;
@@ -3726,6 +3760,7 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.extra_properties.remove("counter-reset");
     ps.extra_properties.remove("counter-increment");
     ps.first_line_height = None;
+    ps.first_line_font = None;
     ps.first_line_color = None;
     ps.first_line_background = None;
     ps.first_line_align = VerticalAlign::Baseline;

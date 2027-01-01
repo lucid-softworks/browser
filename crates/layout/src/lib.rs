@@ -155,79 +155,83 @@ fn layout_flow(
     capture_table_spans(doc);
     // Measure auto scrollports with their full inline size first. Reserve
     // tracks together in bounded passes, including nested scrollers.
-    let layout = |auto_scrollbars: &std::collections::HashMap<dom::NodeId, [bool; 2]>| {
-        let mut root = LayoutBox::new(BoxContent::Block, PaintStyle::default(), None);
-        let bx_ctx = BuildCtx {
-            auto_scrollbars,
-            slots: Default::default(),
-            measurer,
-            styles,
-            intrinsic_sizes: images.sizes,
-            generated_sizes: images.generated,
-            vector_sizes: images.vector_sizes,
-            focused,
-        };
-        if let Some(block) = branch {
-            build_box(
-                doc,
-                block,
-                doc.get(block).parent,
-                &bx_ctx,
-                &mut root.children,
-            );
-        } else {
-            root.children = build_children(doc, doc.root(), Some(doc.root()), &bx_ctx);
-        }
+    let layout =
+        |columns: &std::collections::HashMap<dom::NodeId, usize>,
+         auto_scrollbars: &std::collections::HashMap<dom::NodeId, [bool; 2]>| {
+            let mut root = LayoutBox::new(BoxContent::Block, PaintStyle::default(), None);
+            let bx_ctx = BuildCtx {
+                columns,
+                auto_scrollbars,
+                slots: Default::default(),
+                measurer,
+                styles,
+                intrinsic_sizes: images.sizes,
+                generated_sizes: images.generated,
+                vector_sizes: images.vector_sizes,
+                focused,
+            };
+            if let Some(block) = branch {
+                build_box(
+                    doc,
+                    block,
+                    doc.get(block).parent,
+                    &bx_ctx,
+                    &mut root.children,
+                );
+            } else {
+                root.children = build_children(doc, doc.root(), Some(doc.root()), &bx_ctx);
+            }
 
-        // 2. The root is the viewport block. Lay it out against a containing block that is the
-        //    viewport: origin (0,0), width = viewport_width.
-        let gutter = root
-            .children
-            .iter()
-            .find_map(|b| b.node)
-            .filter(|&id| doc.get(id).parent == Some(doc.root()))
-            .and_then(|id| styles.get(&id))
-            .map(|cs| cs.scrollbar_gutters(true, [false; 2]))
-            .unwrap_or_default();
-        let viewport = Rect {
-            x: gutter.left,
-            y: gutter.top,
-            width: (viewport_width - gutter.left - gutter.right).max(0.),
-            height: (viewport_height - gutter.top - gutter.bottom).max(0.),
+            // 2. The root is the viewport block. Lay it out against a containing block that is the
+            //    viewport: origin (0,0), width = viewport_width.
+            let gutter = root
+                .children
+                .iter()
+                .find_map(|b| b.node)
+                .filter(|&id| doc.get(id).parent == Some(doc.root()))
+                .and_then(|id| styles.get(&id))
+                .map(|cs| cs.scrollbar_gutters(true, [false; 2]))
+                .unwrap_or_default();
+            let viewport = Rect {
+                x: gutter.left,
+                y: gutter.top,
+                width: (viewport_width - gutter.left - gutter.right).max(0.),
+                height: (viewport_height - gutter.top - gutter.bottom).max(0.),
+            };
+            let containing = Rect {
+                height: 0.,
+                ..viewport
+            };
+            let root_rtl = root
+                .children
+                .iter()
+                .find_map(|b| style_of(b, styles))
+                .is_some_and(|s| s.direction == style::Direction::Rtl);
+            // The initial containing block (for absolutes with no positioned ancestor) is the viewport.
+            let ctx = Ctx {
+                grid_probes: &Default::default(),
+                table_probes: &Default::default(),
+                flex_probes: &Default::default(),
+                measuring_flex: false,
+                parent_flow: (style::WritingMode::HorizontalTb, style::Direction::Ltr),
+                clamp: None,
+                positioned: viewport,
+                positioned_rtl: root_rtl,
+                fixed_rtl: root_rtl,
+                fixed: viewport,
+                defer_stretch: false,
+                query_height: viewport.height,
+                quirks_table_basis: None,
+                viewport,
+                // Sticky offsets use the viewport until a scrolling ancestor replaces it.
+                scrollport: Some(viewport),
+            };
+            layout_block(&mut root, containing, ctx, styles, measurer);
+            root
         };
-        let containing = Rect {
-            height: 0.,
-            ..viewport
-        };
-        let root_rtl = root
-            .children
-            .iter()
-            .find_map(|b| style_of(b, styles))
-            .is_some_and(|s| s.direction == style::Direction::Rtl);
-        // The initial containing block (for absolutes with no positioned ancestor) is the viewport.
-        let ctx = Ctx {
-            grid_probes: &Default::default(),
-            table_probes: &Default::default(),
-            flex_probes: &Default::default(),
-            measuring_flex: false,
-            parent_flow: (style::WritingMode::HorizontalTb, style::Direction::Ltr),
-            clamp: None,
-            positioned: viewport,
-            positioned_rtl: root_rtl,
-            fixed_rtl: root_rtl,
-            fixed: viewport,
-            defer_stretch: false,
-            query_height: viewport.height,
-            quirks_table_basis: None,
-            viewport,
-            // Sticky offsets use the viewport until a scrolling ancestor replaces it.
-            scrollport: Some(viewport),
-        };
-        layout_block(&mut root, containing, ctx, styles, measurer);
-        root
-    };
     let mut auto = std::collections::HashMap::new();
-    let mut root = layout(&auto);
+    let mut columns = std::collections::HashMap::new();
+    let mut root = layout(&columns, &auto);
     // Measure the second axis after reflow. A horizontal bar may grow
     // an auto-height container, while a fixed height loses client space.
     for _ in 0..2 {
@@ -235,6 +239,13 @@ fn layout_flow(
         let mut pending = vec![&root];
         while let Some(b) = pending.pop() {
             pending.extend(b.children.iter());
+            if let Some((id, (count, _))) = b.node.zip(b.column_geometry) {
+                if styles.get(&id).is_some_and(|s| s.column_markers.is_some())
+                    && columns.insert(id, count) != Some(count)
+                {
+                    changed = true;
+                }
+            }
             if !b.style.clips_overflow || b.children.is_empty() {
                 continue;
             }
@@ -278,7 +289,7 @@ fn layout_flow(
             break;
         }
         drop(root);
-        root = layout(&auto);
+        root = layout(&columns, &auto);
     }
     root
 }

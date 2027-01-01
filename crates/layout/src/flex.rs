@@ -2018,7 +2018,31 @@ pub(crate) fn layout_item_contents_with_height(
         .map(|cs| cs.scrollbar_gutters(false, boxx.style.auto_scrollbar))
         .unwrap_or_default();
     crate::block::inset_scrollport(&mut boxx.dimensions.content, gutter);
-    let ctx = ctx.for_children(boxx, styles);
+    let mut ctx = ctx.for_children(boxx, styles);
+    // A positioned child can split a flex item's text into anonymous
+    // blocks. Give those runs the same shared budget as ordinary blocks.
+    if let Some((owner, cs)) = boxx
+        .node
+        .zip(style_of(boxx, styles))
+        .filter(|(_, cs)| cs.line_clamp.is_some() || cs.auto_line_clamp())
+    {
+        boxx.clamp_lines = 0;
+        boxx.was_clamped = false;
+        let end = if cs.auto_line_clamp() {
+            let height = clamp_height(boxx, definite_height.unwrap_or(f32::INFINITY), 0., styles);
+            height
+                .is_finite()
+                .then_some(boxx.dimensions.content.y + height)
+        } else {
+            None
+        };
+        ctx.clamp = Some(crate::sizing::LineClamp {
+            owner,
+            remaining: cs.line_clamp.unwrap_or(u32::MAX),
+            end,
+            more: false,
+        });
+    }
     let child_ctx = if !matches!(position_of(boxx, styles), style::Position::Static) {
         Ctx {
             positioned: boxx.dimensions.padding_box(),

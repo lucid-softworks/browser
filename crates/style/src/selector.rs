@@ -960,6 +960,24 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
                             after_pe = n;
                             Some(PseudoElement::Other(key))
                         }
+                        "column" if double_colon && pe_arg.is_none() && after_pe < n => {
+                            let tail = chars[after_pe..]
+                                .iter()
+                                .collect::<String>()
+                                .to_ascii_lowercase();
+                            let suffix = tail.strip_prefix("::scroll-marker")?;
+                            if !matches!(suffix, "" | ":target-current") {
+                                return None;
+                            }
+                            spec.c += 1;
+                            if !suffix.is_empty() {
+                                spec.b += 1;
+                            }
+                            after_pe = n;
+                            Some(PseudoElement::Other(format!(
+                                "column::scroll-marker{suffix}"
+                            )))
+                        }
                         "scroll-button" | "scroll-marker" | "scroll-marker-group"
                             if double_colon =>
                         {

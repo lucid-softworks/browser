@@ -919,6 +919,11 @@ fn scaled_rects(
         for (flag, measured) in end.2.iter_mut().zip(b.style.auto_scrollbar) {
             *flag |= measured;
         }
+        if let Some((count, step)) = b.column_geometry {
+            end.0 = end.0.max((count as f32 * step - cs.column_gap) * to_css);
+            end.1 = end.1.max(port.height * to_css);
+            continue;
+        }
         for child in &b.children {
             if crate::is_out_of_flow(child, styles) {
                 continue;

@@ -332,7 +332,11 @@ pub(crate) fn deepest_box_at(b: &layout::LayoutBox, x: f32, y: f32) -> Option<&l
             return Some(
                 if matches!(
                     b.origin(),
-                    Some(layout::BoxOrigin::ScrollButton(..) | layout::BoxOrigin::ScrollMarker(..))
+                    Some(
+                        layout::BoxOrigin::ColumnMarker(..)
+                            | layout::BoxOrigin::ScrollButton(..)
+                            | layout::BoxOrigin::ScrollMarker(..)
+                    )
                 ) {
                     b
                 } else {

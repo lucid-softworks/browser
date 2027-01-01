@@ -147,6 +147,12 @@ pub(crate) fn style_of<'a>(
             styles.get(&id)?.scroll_buttons.as_ref()?[index].as_deref()
         }
         Some(GeneratedPseudo::ScrollMarkerGroup(id)) => styles.get(&id)?.marker_group.as_deref(),
+        Some(GeneratedPseudo::ColumnMarker(id, _, current)) => {
+            let styles = styles.get(&id)?.column_markers.as_ref()?;
+            styles[usize::from(current)]
+                .as_deref()
+                .or(styles[0].as_deref())
+        }
         Some(GeneratedPseudo::ScrollMarker(id, current)) => {
             let s = styles.get(&id)?;
             if current {

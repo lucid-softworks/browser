@@ -388,6 +388,7 @@ fn ellipsize<'a>(
     px: f32,
     spacing: f32,
     word_spacing: f32,
+    at_line_start: bool,
 ) -> &'a str {
     let mut width = marker_width;
     let mut previous = None;
@@ -407,7 +408,7 @@ fn ellipsize<'a>(
         }
         if width > available {
             // When the first character cannot fit with the marker, clip it instead.
-            if start == 0 {
+            if start == 0 && at_line_start {
                 return cluster;
             }
             return &text[..start];
@@ -1286,6 +1287,7 @@ pub(crate) fn paint_box_opacity(
                         fs,
                         b.style.letter_spacing * scale,
                         b.style.word_spacing * scale,
+                        dx <= line_x.0 + 0.01,
                     )
                 });
                 if let Some(layers) = &b.style.text_shadows {

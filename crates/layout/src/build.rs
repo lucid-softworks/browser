@@ -687,6 +687,7 @@ pub(crate) fn edges_of(e: style::Edges) -> Edges {
 /// one reference keeps the recursive `build_box`/`build_children` stack frames small (deep DOM
 /// nesting recurses here), and gives the caret/checkbox code access to the focused node id.
 pub(crate) struct BuildCtx<'a> {
+    pub(crate) columns: &'a std::collections::HashMap<dom::NodeId, usize>,
     pub(crate) auto_scrollbars: &'a std::collections::HashMap<dom::NodeId, [bool; 2]>,
     pub(crate) slots: std::cell::RefCell<HashMap<dom::NodeId, Vec<dom::NodeId>>>,
     pub(crate) measurer: &'a dyn TextMeasurer,
@@ -726,6 +727,35 @@ fn scroll_marker_group(
         bx.generated_sizes,
     )?;
     apply_ch_lengths(&mut group, cs, bx.measurer);
+    if let Some(markers) = scroller.column_markers.as_ref() {
+        let count = bx.columns.get(&id).copied().unwrap_or(0);
+        let selected = doc
+            .scroll_column_target
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+            .min(count.saturating_sub(1));
+        for index in 0..count {
+            let current = index == selected;
+            let Some(marker) = markers[usize::from(current)]
+                .as_deref()
+                .or(markers[0].as_deref())
+            else {
+                continue;
+            };
+            if let Some(mut b) = build_pseudo_box(
+                doc,
+                bx.styles,
+                id,
+                marker,
+                BoxOrigin::ColumnMarker(id, index, current),
+                bx.generated_sizes,
+            ) {
+                apply_ch_lengths(&mut b, marker, bx.measurer);
+                group.children.push(b);
+            }
+        }
+    }
     let targets = style::overflow::marker_targets(doc, bx.styles, id);
     let selected = doc
         .scroll_marker_targets
@@ -2409,6 +2439,7 @@ pub(crate) fn build_box(
                         _ => break,
                     }
                     first.first_line_color = Some(color);
+                    first.first_line_font = cs.first_line_font.clone();
                     first.first_line_background = cs.first_line_background;
                     container = first;
                 }

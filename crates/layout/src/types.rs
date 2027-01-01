@@ -421,6 +421,7 @@ pub struct LayoutBox {
     pub(crate) stacked_item: bool,
     pub(crate) empty_anchor: bool,
     /// Foreground inherited when this box owns an ancestor's first line.
+    pub(crate) first_line_font: Option<std::sync::Arc<style::FirstLineFont>>,
     pub(crate) first_line_color: Option<style::Rgba>,
     pub(crate) first_line_background: Option<style::Rgba>,
     /// A collapsed separator after an atomic inline, consumed only if another item follows on the line.
@@ -433,6 +434,8 @@ pub struct LayoutBox {
     /// Line boxes contributed to a surrounding clamp scope, excluding
     /// nested formatting contexts, and whether content was discarded.
     pub(crate) clamp_lines: u32,
+    /// Actual fragment count and inline stride of a multicolumn box.
+    pub(crate) column_geometry: Option<(usize, f32)>,
     pub(crate) was_clamped: bool,
     /// Baseline of the last middle-aligned line relative to the content top.
     /// Its children may all be atomic, leaving no text leaf to measure.
@@ -505,6 +508,7 @@ pub enum BoxOrigin {
     ScrollButton(dom::NodeId, usize),
     ScrollMarkerGroup(dom::NodeId),
     ScrollMarker(dom::NodeId, bool),
+    ColumnMarker(dom::NodeId, usize, bool),
     BeforeImage(dom::NodeId, usize),
     AfterImage(dom::NodeId, usize),
 }
@@ -550,6 +554,7 @@ impl LayoutBox {
             match self.generated_pseudo {
                 Some(
                     BoxOrigin::ScrollButton(id, _)
+                    | BoxOrigin::ColumnMarker(id, ..)
                     | BoxOrigin::ScrollMarker(id, _)
                     | BoxOrigin::ScrollMarkerGroup(id),
                 ) => Some(id),
@@ -598,11 +603,13 @@ impl LayoutBox {
             stacked_item: false,
             empty_anchor: false,
             first_line_color: None,
+            first_line_font: None,
             first_line_background: None,
             trailing_space: false,
             ends_with_break: false,
             last_line_end: None,
             clamp_lines: 0,
+            column_geometry: None,
             was_clamped: false,
             middle_baseline: None,
             inline_font_box: None,
