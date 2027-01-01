@@ -24,6 +24,43 @@ enum Shape {
 fn coords(ctx: &mut Ctx, points: &[Point], [dx, dy]: Point) -> Value {
     array(ctx, points.iter().flat_map(|[x, y]| [x + dx, y + dy]))
 }
+
+// The rasterizer consumes sRGB bytes. Resolve CSS Color 4 functions while
+// recording the command, leaving the observable fill/stroke styles intact.
+fn command_color(value: Value) -> Value {
+    let Value::Str(text) = &value else {
+        return value;
+    };
+    let Some((function, _)) = text.trim().split_once('(') else {
+        return value;
+    };
+    if matches!(
+        function.to_ascii_lowercase().as_str(),
+        "color" | "color-mix" | "contrast-color" | "lab" | "lch" | "oklab" | "oklch" | "hwb"
+    ) || text.contains("none")
+    {
+        if let Some(c) = style::parse_rgba_ctx(text, (0, 0, 0), (0, 0, 0)) {
+            return Value::str(format!("#{:02x}{:02x}{:02x}{:02x}", c.r, c.g, c.b, c.a));
+        }
+    }
+    value
+}
+
+#[test]
+fn modern_canvas_colors_reach_the_rasterizer_as_srgb() {
+    for (input, expected) in [
+        ("color(srgb-linear 0 0.5 1 / 0.5)", [0, 188, 255, 128]),
+        ("lab(50 0 0)", [119, 119, 119, 255]),
+        ("oklch(0.5 0 none)", [99, 99, 99, 255]),
+    ] {
+        let Value::Str(text) = command_color(Value::str(input)) else {
+            panic!()
+        };
+        let c = paint::canvas::parse_css_color_pub(&text).unwrap();
+        assert_eq!([c.r, c.g, c.b, c.a], expected, "{input}");
+    }
+}
+
 fn color(ctx: &mut Ctx, cmd: &Value, paint: Value, m: Matrix) -> Js<()> {
     if paint.as_obj().is_some() {
         if flag(ctx, &paint, "__pattern")? {
@@ -55,7 +92,7 @@ fn color(ctx: &mut Ctx, cmd: &Value, paint: Value, m: Matrix) -> Js<()> {
             let mut copy = vec![];
             for stop in items(ctx, &list)? {
                 let offset = ctx.member_get(&stop, "offset")?;
-                let color = ctx.member_get(&stop, "color")?;
+                let color = command_color(ctx.member_get(&stop, "color")?);
                 copy.push(object(ctx, &[("offset", offset), ("color", color)])?);
             }
             let stops = ctx.make_array(copy);
@@ -67,7 +104,7 @@ fn color(ctx: &mut Ctx, cmd: &Value, paint: Value, m: Matrix) -> Js<()> {
     } else {
         Value::str(ctx.coerce_string(&paint)?)
     };
-    ctx.member_set(cmd, "color", c)
+    ctx.member_set(cmd, "color", command_color(c))
 }
 fn shadow(s: &State) -> bool {
     if (s.shadow == [0., 0.] && s.blur == 0.) || &*s.color == "transparent" {

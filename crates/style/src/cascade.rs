@@ -870,13 +870,16 @@ pub(crate) struct Entry {
 /// by id, class, tag, attribute name, or the universal/`:root` catch-all) instead of
 /// every rule in every sheet.
 ///
-/// Built once per [`cascade`]. Rules whose `@media`/`@container` doesn't apply are dropped at
-/// build time (those conditions don't depend on the element). Selectors that the matcher would
-/// never match (combinators etc.) are dropped entirely.
+/// Filter media conditions once per cascade. Size queries are evaluated
+/// later because matching elements can have different containers.
 pub(crate) struct SelectorIndex<'a> {
     // Keep live scope separate from reusable selector buckets.
     scopes: Vec<Option<usize>>,
+    boundary_rules: Vec<(usize, &'a str)>,
+    layers: HashMap<&'a str, usize>,
+    functions: HashMap<&'a str, &'a css::CustomFunction>,
     has_cache: HasCache,
+    keyframes: HashMap<&'a str, &'a [css::Rule]>,
     position_tries: HashMap<&'a str, &'a css::PositionTryRule>,
     pub(crate) rules: Vec<&'a css::Rule>,
     buckets: Arc<SelectorBuckets>,
@@ -1190,7 +1193,7 @@ mod selector_cache_tests {
             assert!(index.by_class.contains_key("always"));
             assert_eq!(index.by_class.contains_key("small"), width <= 800.);
             assert_eq!(index.by_class.contains_key("also-small"), width <= 800.);
-            assert_eq!(index.by_class.contains_key("medium"), width == 600.);
+            assert_eq!(index.by_class.contains_key("medium"), width <= 800.);
             assert_eq!(index.by_class.contains_key("wide"), width > 800.);
         }
         set_viewport_metrics(original.0, original.1, original.2);
@@ -1249,6 +1252,83 @@ mod selector_cache_tests {
     }
 }
 
+fn scope_root(
+    doc: &dom::Document,
+    id: dom::NodeId,
+    selector: &str,
+) -> Option<(dom::NodeId, usize)> {
+    let mut node = Some(id);
+    let mut hops = 0;
+    while let Some(n) = node {
+        if el_of(doc, n).is_some() && element_matches(doc, n, selector) == Some(true) {
+            return Some((n, hops));
+        }
+        node = doc.get(n).parent;
+        hops += 1;
+    }
+    None
+}
+
+fn boundary_match(
+    doc: &dom::Document,
+    id: dom::NodeId,
+    el: &dom::ElementData,
+    scope: Option<dom::NodeId>,
+    selector: &str,
+) -> Option<(bool, u32)> {
+    let matches = |node, text: &str| {
+        if text.is_empty() {
+            return Some(0);
+        }
+        let compiled = compile_selector(text)?;
+        match_selector(doc, node, &compiled.selector, None).then_some(compiled.specificity)
+    };
+    let host = |root: dom::NodeId| {
+        (root.0 < doc.len() && doc.get(root).is_shadow_root)
+            .then(|| doc.get(root).parent)
+            .flatten()
+    };
+    if let Some(rest) = selector.strip_prefix(":host") {
+        if host(scope?)? != id {
+            return None;
+        }
+        let inner = if rest.is_empty() {
+            ""
+        } else {
+            rest.strip_prefix('(')?.strip_suffix(')')?
+        };
+        return Some((false, 100 + matches(id, inner)?));
+    }
+    if let Some((prefix, names)) = selector.split_once("::part(") {
+        let parts = el.attrs.get("part")?;
+        let component = host(doc.containing_shadow_root(id)?)?;
+        if doc.containing_shadow_root(component) != scope
+            || !names
+                .strip_suffix(')')?
+                .split_whitespace()
+                .all(|n| parts.split_whitespace().any(|p| p == n))
+        {
+            return None;
+        }
+        return Some((true, 1 + matches(component, prefix)?));
+    }
+    let (prefix, arg) = selector.split_once("::slotted(")?;
+    let root = scope?;
+    if doc.get(id).parent? != host(root)? {
+        return None;
+    }
+    let name = el.attrs.get("slot").map_or("", String::as_str);
+    let slot = query_descendants(doc, root, "slot", None)?
+        .into_iter()
+        .find(|&node| {
+            el_of(doc, node).is_some_and(|s| s.attrs.get("name").map_or("", String::as_str) == name)
+        })?;
+    Some((
+        false,
+        1 + matches(slot, prefix)? + matches(id, arg.strip_suffix(')')?)?,
+    ))
+}
+
 impl<'a> SelectorIndex<'a> {
     pub(crate) fn matches(&self, doc: &dom::Document, id: dom::NodeId, entry: &Entry) -> bool {
         if entry.origin != 0
@@ -1256,6 +1336,14 @@ impl<'a> SelectorIndex<'a> {
             && self.scopes[entry.order] != doc.containing_shadow_root(id).map(|n| n.0)
         {
             return false;
+        }
+        if let Some(scope) = self.rules[entry.order].scope.as_deref() {
+            let Some((root, _)) = scope_root(doc, id, scope) else {
+                return false;
+            };
+            let mut selector = entry.compiled.selector.clone();
+            return crate::selector::prepare_query(&mut selector, None, Some(root))
+                && match_selector(doc, id, &selector, Some(&self.has_cache));
         }
         entry.compiled.in_adopted_scope(doc, id)
             && match_selector(doc, id, &entry.compiled.selector, Some(&self.has_cache))
@@ -1267,11 +1355,15 @@ impl<'a> SelectorIndex<'a> {
     ) -> SelectorIndex<'a> {
         #[cfg(test)]
         INDEX_BUILDS.set(INDEX_BUILDS.get() + 1);
+        let mut keyframes = HashMap::new();
         let mut position_tries = HashMap::new();
         let mut rules = Vec::with_capacity(
             ua.rules.len() + author.iter().map(|s| s.rules.len()).sum::<usize>(),
         );
         let mut scopes = Vec::new();
+        let mut boundary_rules = Vec::new();
+        let mut layers = HashMap::new();
+        let mut functions = HashMap::new();
         let scoped = author.iter().any(|s| s.shadow_root.is_some());
         let mut counts = Vec::with_capacity(rules.capacity());
         // A single @media block expands to many rules with identical query
@@ -1291,6 +1383,16 @@ impl<'a> SelectorIndex<'a> {
         for (i, sheet) in std::iter::once(ua).chain(author).enumerate() {
             let enabled = i == 0 || sheet_applies(sheet);
             if enabled && i != 0 {
+                for layer in &sheet.layers {
+                    let order = layers.len();
+                    layers.entry(layer.as_str()).or_insert(order);
+                }
+                for f in &sheet.functions {
+                    functions.insert(f.name.as_str(), f);
+                }
+                for (name, frames) in &sheet.keyframes {
+                    keyframes.insert(name.as_str(), frames.as_slice());
+                }
                 for rule in &sheet.position_try_rules {
                     position_tries.insert(rule.name.as_str(), rule);
                 }
@@ -1300,9 +1402,17 @@ impl<'a> SelectorIndex<'a> {
                 if scoped {
                     scopes.push(sheet.shadow_root);
                 }
-                let active = enabled
-                    && rule.media.as_deref().is_none_or(&mut matches_media)
-                    && container_applies(rule.container.as_deref());
+                let active = enabled && rule.media.as_deref().is_none_or(&mut matches_media);
+                if active && i != 0 {
+                    for selector in &rule.selectors {
+                        if (sheet.shadow_root.is_some() && selector.starts_with(":host"))
+                            || selector.contains("::part(")
+                            || (sheet.shadow_root.is_some() && selector.contains("::slotted("))
+                        {
+                            boundary_rules.push((rules.len() - 1, selector.as_str()));
+                        }
+                    }
+                }
                 counts.push(if active { rule.selectors.len() } else { 0 });
             }
         }
@@ -1368,9 +1478,13 @@ impl<'a> SelectorIndex<'a> {
         };
         LAST_SELECTORS.set(cache);
         SelectorIndex {
+            boundary_rules,
+            layers,
+            functions,
             scopes,
             has_cache: HasCache::default(),
             position_tries,
+            keyframes,
             rules,
             buckets,
         }
@@ -1863,6 +1977,38 @@ pub(crate) fn compute_element_style<'a>(
         contain_intrinsic_width: None,
         contain_intrinsic_height: None,
         contain_width: false,
+        query_containers: if parent.extra_properties.contains_key("container-name")
+            || parent
+                .extra_properties
+                .get("container-type")
+                .is_some_and(|v| v != "normal")
+        {
+            Some(Arc::new(QueryContainer {
+                names: parent
+                    .extra_properties
+                    .get("container-name")
+                    .cloned()
+                    .unwrap_or_default(),
+                size: (parent.width, parent.height),
+                font_size: parent.font_size,
+                variables: parent.custom_props.clone(),
+                outer: parent.query_containers.clone(),
+            }))
+        } else {
+            parent.query_containers.clone()
+        },
+        query_size: match parent
+            .extra_properties
+            .get("container-type")
+            .map(String::as_str)
+        {
+            Some("size") => (parent.width, parent.height),
+            Some("inline-size") if parent.writing_mode == WritingMode::HorizontalTb => {
+                (parent.width, parent.query_size.1)
+            }
+            Some("inline-size") => (parent.query_size.0, parent.height),
+            _ => parent.query_size,
+        },
         contain_height: false,
         min_width: None,
         max_width: None,
@@ -1918,6 +2064,9 @@ pub(crate) fn compute_element_style<'a>(
         grid_lanes: false,
         grid_template_columns: Vec::new(),
         grid_template_rows: Vec::new(),
+        grid_auto_columns: Vec::new(),
+        grid_auto_rows: Vec::new(),
+        grid_flow_column: false,
         grid_areas: None,
         grid_column: None,
         grid_row: None,
@@ -1977,55 +2126,75 @@ pub(crate) fn compute_element_style<'a>(
     // These CSSOM-only entries are non-inherited; `extra_properties` otherwise begins as the
     // inherited text-property set.
     style.extra_properties.retain(|name, _| {
-        !matches!(
-            name.as_str(),
-            "filter"
-                | "grid-template-columns"
-                | "backdrop-filter"
-                | "background-clip"
-                | "background-image"
-                | "background-size"
-                | "background-position"
-                | "background-repeat"
-                | "background-attachment"
-                | "background-blend-mode"
-                | "object-fit"
-                | "shape-outside"
-                | "object-position"
-                | "text-overflow"
-                | "text-decoration-line"
-                | "unicode-bidi"
-                | "overflow-x"
-                | "overflow-y"
-                | "position-area"
-                | "scroll-padding-top"
-                | "scroll-margin-top"
-                | "scroll-padding-right"
-                | "scroll-margin-right"
-                | "scroll-padding-bottom"
-                | "scroll-margin-bottom"
-                | "scroll-padding-left"
-                | "scroll-margin-left"
-                | "contain"
-                | "content-visibility"
-                | "content"
-                | "background-color"
-                | "contain-intrinsic-size"
-                | "contain-intrinsic-width"
-                | "rotate"
-                | "transition-delay"
-                | "scale"
-                | "contain-intrinsic-height"
-                | "contain-intrinsic-inline-size"
-                | "contain-intrinsic-block-size"
-                | "anchor-name"
-                | "position-anchor"
-                | "position-try-fallbacks"
-                | "left"
-                | "right"
-                | "top"
-                | "bottom"
-        )
+        !name.starts_with("animation-")
+            && !matches!(
+                name.as_str(),
+                "filter"
+                    | "grid-template-columns"
+                    | "grid-template-rows"
+                    | "backdrop-filter"
+                    | "background-clip"
+                    | "background-image"
+                    | "background-size"
+                    | "background-position"
+                    | "background-repeat"
+                    | "background-attachment"
+                    | "background-blend-mode"
+                    | "object-fit"
+                    | "shape-outside"
+                    | "shape-margin"
+                    | "outline-offset"
+                    | "mask-size"
+                    | "clip-path"
+                    | "perspective"
+                    | "transform-origin"
+                    | "scroll-snap-type"
+                    | "transition-duration"
+                    | "transition-behavior"
+                    | "border-top-left-radius"
+                    | "border-top-right-radius"
+                    | "border-bottom-left-radius"
+                    | "border-bottom-right-radius"
+                    | "object-position"
+                    | "text-overflow"
+                    | "text-decoration-line"
+                    | "unicode-bidi"
+                    | "overflow-x"
+                    | "overflow-y"
+                    | "position-area"
+                    | "scroll-padding-top"
+                    | "scroll-margin-top"
+                    | "scroll-padding-right"
+                    | "scroll-margin-right"
+                    | "scroll-padding-bottom"
+                    | "scroll-margin-bottom"
+                    | "scroll-padding-left"
+                    | "scroll-margin-left"
+                    | "contain"
+                    | "container-type"
+                    | "container-name"
+                    | "content-visibility"
+                    | "content"
+                    | "background-color"
+                    | "contain-intrinsic-size"
+                    | "contain-intrinsic-width"
+                    | "rotate"
+                    | "offset-path"
+                    | "offset-distance"
+                    | "offset-rotate"
+                    | "transition-delay"
+                    | "scale"
+                    | "contain-intrinsic-height"
+                    | "contain-intrinsic-inline-size"
+                    | "contain-intrinsic-block-size"
+                    | "anchor-name"
+                    | "position-anchor"
+                    | "position-try-fallbacks"
+                    | "left"
+                    | "right"
+                    | "top"
+                    | "bottom"
+            )
     });
     // The SVG painter carries presentation paint (including gradients and
     // none) down the subtree. A local attribute replaces inherited CSS paint
@@ -2062,7 +2231,7 @@ pub(crate) fn compute_element_style<'a>(
     // origins. We process origins lowest-precedence-first and rely on a stable sort that puts
     // later, higher-specificity entries last so they win when applied in order.
     struct MatchEntry<'a> {
-        origin: u8, // 0 = UA, 1 = presentational hints, 2 = author, 3 = inline
+        origin: u8, // 0 UA, 1 hints, 2 inner tree, 3 author, 4 outer tree, 5 inline
         specificity: u32,
         order: usize,
         decls: &'a [(String, String)],
@@ -2094,6 +2263,11 @@ pub(crate) fn compute_element_style<'a>(
         // The compound must match the originating element for every pseudo-element.
         if !ancestors.allows(&entry.required) || !index.matches(doc, node_id, entry) {
             return;
+        }
+        if let Some(query) = &index.rules[entry.order].container {
+            if !container_matches(query, &style, parent) {
+                return;
+            }
         }
         let rule = (
             entry.origin,
@@ -2167,20 +2341,33 @@ pub(crate) fn compute_element_style<'a>(
         consider(e);
     }
 
-    // Cascade-origin levels (sorted ascending, winner last): 0 = UA, 1 = presentational hints,
-    // 2 = author, 3 = inline. The selector index tags UA entries 0 and author entries 1; remap
-    // author to level 2 here so presentational hints (level 1) slot strictly between UA and author —
-    // regardless of selector specificity (a UA `td { padding: 1px }` has specificity 1, but a hint
-    // must still beat it for `cellpadding` to work, so origin level — not specificity — separates
-    // them).
+    // Reserve a level on either side of author declarations for styles
+    // from nested and enclosing trees. Important rules reverse their order.
     for (order, (origin, specificity, decls, base)) in best_by_order {
-        let level = if origin == 0 { 0 } else { 2 };
+        let level = if origin == 0 { 0 } else { 3 };
         matches.push(MatchEntry {
             origin: level,
             specificity,
             order,
             decls,
             base,
+        });
+    }
+
+    // Cross-boundary selectors target a different element from the one
+    // indexed by the rightmost compound (the host, part or assigned node).
+    for &(order, selector) in &index.boundary_rules {
+        let scope = index.scopes.get(order).copied().flatten().map(dom::NodeId);
+        let Some((outer, specificity)) = boundary_match(doc, node_id, el, scope, selector) else {
+            continue;
+        };
+        let rule = index.rules[order];
+        matches.push(MatchEntry {
+            origin: if outer { 4 } else { 2 },
+            specificity,
+            order,
+            decls: &rule.declarations,
+            base: rule.base_url.as_deref(),
         });
     }
 
@@ -2198,7 +2385,7 @@ pub(crate) fn compute_element_style<'a>(
         });
     }
 
-    // Inline style is its own origin (level 3) with highest precedence.
+    // Inline style overrides normal declarations in the same tree.
     let inline_decls: Vec<(String, String)> = el
         .attrs
         .get("style")
@@ -2229,7 +2416,7 @@ pub(crate) fn compute_element_style<'a>(
         // same origin/specificity, so the exact value is immaterial. Use MAX to keep the
         // "applied last" intent explicit.
         matches.push(MatchEntry {
-            origin: 3,
+            origin: 5,
             specificity: 0,
             order: usize::MAX,
             decls: &inline_decls,
@@ -2237,11 +2424,30 @@ pub(crate) fn compute_element_style<'a>(
         });
     }
 
-    // Sort by (origin, specificity, order) ascending so the winner is applied last.
+    let layer = |order: usize| {
+        index
+            .rules
+            .get(order)
+            .and_then(|r| r.layer.as_deref())
+            .and_then(|l| index.layers.get(l))
+            .copied()
+            .unwrap_or(usize::MAX)
+    };
+    let proximity = |order: usize| {
+        index
+            .rules
+            .get(order)
+            .and_then(|r| r.scope.as_deref())
+            .and_then(|s| scope_root(doc, node_id, s))
+            .map_or(usize::MAX, |(_, h)| h)
+    };
+    // Later layers win normal declarations. Proximity breaks specificity ties.
     matches.sort_by(|a, b| {
         a.origin
             .cmp(&b.origin)
+            .then_with(|| layer(a.order).cmp(&layer(b.order)))
             .then(a.specificity.cmp(&b.specificity))
+            .then_with(|| proximity(b.order).cmp(&proximity(a.order)))
             .then(a.order.cmp(&b.order))
     });
 
@@ -2263,7 +2469,11 @@ pub(crate) fn compute_element_style<'a>(
                 if has_registered {
                     declared_here.insert(prop.as_str());
                 }
-                let value = (!val.eq_ignore_ascii_case("initial")).then_some(val);
+                let value = if matches!(val.trim(), "inherit" | "unset") {
+                    parent_vars.get(prop)
+                } else {
+                    (!val.eq_ignore_ascii_case("initial")).then_some(val)
+                };
                 update_custom_property(&mut vars, prop, value);
             }
         }
@@ -2384,21 +2594,123 @@ pub(crate) fn compute_element_style<'a>(
             update_custom_property(&mut vars, &name, value.as_ref());
         }
     }
+    // Logical properties depend on the final flow, even when writing-mode
+    // or direction follows the logical declaration in source order.
+    for pass in [false, true] {
+        for m in &matches {
+            for (prop, val) in m.decls {
+                if matches!(prop.as_str(), "direction" | "writing-mode") {
+                    let (val, important) = split_importance(val);
+                    if pass == important {
+                        let color = style.color;
+                        apply_declaration(
+                            &mut style,
+                            prop,
+                            val,
+                            parent,
+                            color,
+                            inherited_color,
+                            m.base,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // Animation controls must cascade before any var() consumer of
+    // a registered property whose value is supplied by a paused animation.
+    let mut animated = Vec::new();
+    if !index.keyframes.is_empty() {
+        for pass in [false, true] {
+            for m in &matches {
+                for (prop, value) in m.decls {
+                    if prop != "animation" && !prop.starts_with("animation-") {
+                        continue;
+                    }
+                    let (value, important) = split_importance(value);
+                    if pass != important {
+                        continue;
+                    }
+                    let value = Environment::element(&vars, parent_vars, el, style.font_size)
+                        .declaration(prop, value);
+                    let color = style.color;
+                    apply_declaration(
+                        &mut style,
+                        prop,
+                        &value,
+                        parent,
+                        color,
+                        inherited_color,
+                        m.base,
+                    );
+                }
+            }
+        }
+        if style
+            .extra_properties
+            .get("animation-play-state")
+            .is_some_and(|s| s == "paused")
+        {
+            if let Some(frames) = style
+                .extra_properties
+                .get("animation-name")
+                .and_then(|n| index.keyframes.get(n.as_str()))
+            {
+                animated = REGISTERED_PROPERTIES
+                    .with(|c| crate::animations::paused_values(&style, frames, &c.borrow()));
+                for (prop, value) in &animated {
+                    if prop.starts_with("--") {
+                        update_custom_property(&mut vars, prop, Some(value));
+                    }
+                }
+            }
+        }
+    }
     // Apply ordinary declarations immediately. Only retain the important
     // declarations for replay, in cascade order, with their original URL bases.
     let mut important_decls = Vec::new();
+    // A winning revert-layer discards preceding values of that property
+    // only in its own layer. Later declarations can still override it.
+    let mut reverted = HashMap::new();
+    for m in &matches {
+        for (position, (prop, value)) in m.decls.iter().enumerate() {
+            if value.starts_with("revert-layer") {
+                let (val, important) = split_importance(value);
+                if val == "revert-layer" {
+                    reverted.insert(
+                        (m.origin, layer(m.order), prop.as_str(), important),
+                        (m.specificity, m.order, position),
+                    );
+                }
+            }
+        }
+    }
     let mut scroll_padding = Vec::new();
     let mut apply = |prop: &str, val: &str, base: Option<&str>| {
         let mut resolved =
             Environment::element(&vars, parent_vars, el, style.font_size).declaration(prop, val);
+        if resolved.starts_with("--") {
+            if let Some((name, args)) = resolved.split_once('(') {
+                if let (Some(f), Some(args)) = (index.functions.get(name), args.strip_suffix(')')) {
+                    let args = crate::selector::split_selector_list(args);
+                    if args.len() == f.parameters.len() {
+                        let mut locals = (*vars).clone();
+                        locals.extend(f.parameters.iter().cloned().zip(args));
+                        resolved = crate::variables::resolve_vars(&f.result, &locals).into();
+                    }
+                }
+            }
+        }
         if resolved.contains('(') && !resolved.contains(['\'', '"']) {
             let lower = resolved.to_ascii_lowercase();
-            if lower.contains("sibling-index()")
-                && (math::has_exponential(&lower) || math::has_inverse_trig(&lower))
+            if (lower.contains("sibling-index()") || lower.contains("sibling-count()"))
                 && !lower.contains("url(")
             {
-                let index = crate::selector::element_index(doc, node_id).map_or(1, |(i, _)| i + 1);
-                resolved = lower.replace("sibling-index()", &index.to_string()).into();
+                let (index, count) = crate::selector::element_index(doc, node_id).unwrap_or((0, 1));
+                resolved = lower
+                    .replace("sibling-index()", &(index + 1).to_string())
+                    .replace("sibling-count()", &count.to_string())
+                    .into();
             }
         }
         if !doc.quirks_mode
@@ -2426,22 +2738,46 @@ pub(crate) fn compute_element_style<'a>(
         }
     };
     for m in &matches {
-        for (prop, val) in m.decls {
+        for (position, (prop, val)) in m.decls.iter().enumerate() {
             if prop.starts_with("--")
                 || prop.eq_ignore_ascii_case("font-size")
                 || prop.eq_ignore_ascii_case("color-scheme")
+                || matches!(prop.as_str(), "writing-mode" | "direction")
             {
                 continue;
             }
             let (val, important) = split_importance(val);
+            if !reverted.is_empty()
+                && reverted
+                    .get(&(m.origin, layer(m.order), prop.as_str(), important))
+                    .is_some_and(|&end| (m.specificity, m.order, position) <= end)
+            {
+                continue;
+            }
             if important {
-                important_decls.push((prop, val, m.base));
+                let precedence = match m.origin {
+                    2 => 6,
+                    4 => 1,
+                    other => other,
+                };
+                important_decls.push((
+                    (precedence, std::cmp::Reverse(layer(m.order))),
+                    prop,
+                    val,
+                    m.base,
+                ));
             } else {
                 apply(prop, val, m.base);
             }
         }
     }
-    for (prop, val, base) in important_decls {
+    for (prop, value) in &animated {
+        if !prop.starts_with("--") {
+            apply(prop, value, None);
+        }
+    }
+    important_decls.sort_by_key(|d| d.0);
+    for (_, prop, val, base) in important_decls {
         apply(prop, val, base);
     }
     for (name, value) in scroll_padding {
@@ -2769,7 +3105,14 @@ fn cascade_pseudo(
     }
     if let Some(el) = generated {
         let content = ps.content.take()?;
-        ps.content = Some(resolve_content_attr(&content, el));
+        let resolved = resolve_content_attr(&content, el);
+        if content.starts_with("attr(") {
+            ps.extra_properties.insert(
+                "content".into(),
+                crate::serialize::serialize_css_string(&resolved),
+            );
+        }
+        ps.content = Some(resolved);
     } else {
         ps.content = None;
         ps.extra_properties.remove("content");
@@ -2908,7 +3251,14 @@ pub fn compute_pseudo_style(
 
     // Resolve `content`'s `attr()` now that we have the element (if any content was set).
     if let Some(content) = ps.content.take() {
-        ps.content = Some(resolve_content_attr(&content, &el));
+        let resolved = resolve_content_attr(&content, &el);
+        if content.starts_with("attr(") {
+            ps.extra_properties.insert(
+                "content".into(),
+                crate::serialize::serialize_css_string(&resolved),
+            );
+        }
+        ps.content = Some(resolved);
     }
 
     blockify_item(element_style.display, &mut ps);

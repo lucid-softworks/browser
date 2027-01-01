@@ -3310,6 +3310,42 @@ mod tests {
     }
 
     #[test]
+    fn flex_reverse_and_safe_overflow_use_the_correct_edge() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        let child = doc.append_element(row, "div");
+        for (width, alignment, css, x) in [
+            (30., style::JustifyContent::FlexStart, "normal", 70.),
+            (30., style::JustifyContent::FlexEnd, "flex-end", 0.),
+            (130., style::JustifyContent::Center, "safe center", 0.),
+        ] {
+            let styles = HashMap::from([
+                (
+                    row,
+                    style::ComputedStyle {
+                        display: style::Display::Flex,
+                        width: Some(100.),
+                        flex_direction: style::FlexDirection::RowReverse,
+                        justify_content: alignment,
+                        justify_content_css: css.into(),
+                        ..block_style(true)
+                    },
+                ),
+                (
+                    child,
+                    style::ComputedStyle {
+                        width: Some(width),
+                        flex_shrink: 0.,
+                        ..block_style(true)
+                    },
+                ),
+            ]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&root, child).x - rect_of(&root, row).x, x);
+        }
+    }
+
+    #[test]
     fn flex_overflow_keeps_alignment_offsets_but_not_negative_gaps() {
         use style::JustifyContent::*;
         let mut doc = dom::Document::new();
@@ -5207,6 +5243,59 @@ mod tests {
                 assert_eq!(snapshot.bounds, full.bounds);
                 assert_eq!(snapshot.fragments, full.fragments);
             }
+        }
+    }
+
+    #[test]
+    fn transformed_client_rects_project_the_border_box_around_its_origin() {
+        for (css, left, width, height) in [
+            ("scale:1.5", -20., 120., 30.),
+            ("rotate:90deg", 30., 20., 80.),
+            ("transform:rotate(.25turn)", 30., 20., 80.),
+            ("transform:skewX(45deg)", -10., 100., 20.),
+            ("transform:translate3d(30px,0,10px)", 30., 80., 20.),
+            ("transform:matrix(2,0,0,1,0,0)", -40., 160., 20.),
+            ("transform:scale(2) translateX(30px)", 20., 160., 40.),
+            ("translate:20px;scale:2", -20., 160., 40.),
+            (
+                "transform:perspective(200px) translateZ(100px)",
+                -40.,
+                160.,
+                40.,
+            ),
+            (
+                "offset-path:path('M 0 0 L 200 0');offset-distance:50%",
+                60.,
+                80.,
+                20.,
+            ),
+        ] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "div");
+            let item = doc.append_element(parent, "div");
+            set_attr(
+                &mut doc,
+                parent,
+                "style",
+                "position:relative;width:240px;height:120px",
+            );
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("width:80px;height:20px;{css}"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 600., 800., &Stub, &HashMap::new(), None);
+            let rects = client_rects(&tree, &doc, &styles, 1.);
+            let r = rects.bounds[&item.0];
+            let x = r.x - rects.bounds[&parent.0].x;
+            assert!(
+                (x - left).abs() < 0.01
+                    && (r.width - width).abs() < 0.01
+                    && (r.height - height).abs() < 0.01,
+                "{css}: {r:?}"
+            );
         }
     }
 

@@ -73,6 +73,20 @@ impl<'a> Anchors<'a> {
                 }
             }
             let rect = self.boxes.get(name?)?;
+            if matches!(edge, "width" | "height") {
+                return match side.unwrap_or(edge) {
+                    "width" => Some(rect.width),
+                    "height" => Some(rect.height),
+                    "inline" | "block" => Some(
+                        if (side == Some("inline")) == (self.flow.0 == WritingMode::HorizontalTb) {
+                            rect.width
+                        } else {
+                            rect.height
+                        },
+                    ),
+                    _ => None,
+                };
+            }
             let (start, size) = if horizontal {
                 (rect.x, rect.width)
             } else {

@@ -208,6 +208,12 @@ pub(crate) fn layout_flex_with_height(
         style::WritingMode::VerticalRl | style::WritingMode::VerticalLr
     );
     let main_horizontal = is_row ^ vertical_wm;
+    let start_at_end = if is_row {
+        cs.direction == style::Direction::Rtl
+    } else {
+        cs.writing_mode == style::WritingMode::VerticalRl
+    };
+    let reverse = reverse ^ start_at_end;
     let main_gap = if main_horizontal {
         cs.column_gap
     } else {
@@ -345,7 +351,20 @@ pub(crate) fn layout_flex_with_height(
         } else if let Some(pct) = ccs.flex_basis_pct.filter(|_| main_avail.is_finite()) {
             (main_avail * pct - main_edges).max(0.0)
         } else if main_horizontal {
-            content_width()
+            if let Some((ratio, height)) = ccs
+                .aspect_ratio
+                .zip(ccs.height)
+                .filter(|_| resolved_width(child, styles, content.width).is_none())
+            {
+                let edges = if ccs.box_sizing == style::BoxSizing::BorderBox {
+                    main_edges
+                } else {
+                    0.
+                };
+                (height * ratio - edges).max(0.)
+            } else {
+                content_width()
+            }
         } else {
             ccs.height
                 .or_else(|| {
@@ -1022,6 +1041,31 @@ pub(crate) fn layout_flex_with_height(
                 (each, each)
             }
         };
+
+        // Items are traversed in physical order. Resolve the leading space
+        // from the same edge, including the fallback for distributed alignment.
+        let keyword = cs.justify_content_css.split_ascii_whitespace().next_back();
+        let at_end = match keyword {
+            Some("start") => start_at_end,
+            Some("end") => !start_at_end,
+            Some("left") if main_horizontal => false,
+            Some("right") if main_horizontal => true,
+            _ => match cs.justify_content {
+                style::JustifyContent::FlexStart => reverse,
+                style::JustifyContent::FlexEnd => !reverse,
+                style::JustifyContent::SpaceBetween if n <= 1 || free_space < 0. => reverse,
+                _ => false,
+            },
+        };
+        if free_space < 0. && cs.justify_content_css.starts_with("safe ") {
+            pos = if start_at_end { free_space } else { 0. };
+        } else if at_end {
+            pos = free_space;
+        } else if matches!(cs.justify_content, style::JustifyContent::FlexEnd)
+            || matches!(keyword, Some("start" | "end" | "left" | "right"))
+        {
+            pos = 0.;
+        }
 
         // ---- Pass B: position each item now that the line cross size is known. For column flex
         // the per-item main extent grows to the laid-out height too, so items stack without

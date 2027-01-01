@@ -434,6 +434,7 @@ pub(crate) fn parse_mask(val: &str) -> Option<MaskImage> {
 
 /// A validated single background layer. Omitted components take their initial values.
 pub(crate) struct BgShorthand {
+    pub clip: Option<String>,
     pub fixed: bool,
     pub color: Option<String>,
     pub gradient: Option<Gradient>,
@@ -443,11 +444,10 @@ pub(crate) struct BgShorthand {
     pub position: (BgLen, BgLen),
 }
 
-/// Parse one `background-size`/`-position` component: `auto`, a percentage, or a `px`/`em`/`rem`
-/// length (em/rem approximated at 16px). Returns `None` for anything else.
-fn parse_bg_len(tok: &str) -> Option<BgLen> {
+/// Resolve relative units at the element's font size, retaining percentages for layout.
+fn parse_bg_len(tok: &str, font_size: f32) -> Option<BgLen> {
     let t = tok.trim().to_ascii_lowercase();
-    if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(&t, 16.) {
+    if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(&t, font_size) {
         return Some(BgLen::Calc(pct / 100., px));
     }
     if t == "auto" {
@@ -459,20 +459,12 @@ fn parse_bg_len(tok: &str) -> Option<BgLen> {
     if let Some(p) = t.strip_suffix('%') {
         return p.trim().parse::<f32>().ok().map(|v| BgLen::Pct(v / 100.0));
     }
-    if let Some(n) = t.strip_suffix("px") {
-        return n.trim().parse::<f32>().ok().map(BgLen::Px);
+    if t.contains('(') || t.parse::<f32>().is_ok_and(|n| n != 0.) {
+        return None;
     }
-    if let Some(n) = t.strip_suffix("rem") {
-        return n
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .map(|v| BgLen::Px(v * crate::cascade::root_em()));
-    }
-    if let Some(n) = t.strip_suffix("em") {
-        return n.trim().parse::<f32>().ok().map(|v| BgLen::Px(v * 16.0));
-    }
-    None
+    parse_length_fs(&t, font_size)
+        .filter(|n| n.is_finite())
+        .map(BgLen::Px)
 }
 
 /// Validate each layer before committing any shorthand resets.
@@ -562,6 +554,7 @@ fn parse_background_layer(
     let mut size = None;
     let mut attachment = None;
     let mut boxes = 0;
+    let mut clip = None;
     let mut tokens = tokenize_paren_aware(spaced).into_iter().peekable();
     let mut in_position = false;
     while let Some(token) = tokens.next() {
@@ -585,7 +578,12 @@ fn parse_background_layer(
             "scroll" | "fixed" | "local" if attachment.is_none() => {
                 attachment = Some(lower == "fixed")
             }
-            "border-box" | "padding-box" | "content-box" if boxes < 2 => boxes += 1,
+            "border-box" | "padding-box" | "content-box" if boxes < 2 => {
+                boxes += 1;
+                // A single visual box sets both origin and clip. With two,
+                // the second one specifies the clipping area.
+                clip = Some(lower);
+            }
             "/" if after_position && size.is_none() => {
                 let mut value = tokens.next()?.to_ascii_lowercase();
                 if !matches!(value.as_str(), "cover" | "contain") {
@@ -602,7 +600,7 @@ fn parse_background_layer(
             }
             "inherit" | "auto" => return None,
             t if matches!(t, "left" | "right" | "center" | "top" | "bottom")
-                || parse_bg_len(t).is_some() =>
+                || parse_bg_len(t, font_size).is_some() =>
             {
                 if !after_position && !position.is_empty() {
                     return None;
@@ -629,8 +627,8 @@ fn parse_background_layer(
         [a, b] => {
             let horizontal = |v: &str| matches!(v, "left" | "right" | "center");
             let vertical = |v: &str| matches!(v, "top" | "bottom" | "center");
-            let xy = (horizontal(a) || parse_bg_len(a).is_some())
-                && (vertical(b) || parse_bg_len(b).is_some());
+            let xy = (horizontal(a) || parse_bg_len(a, font_size).is_some())
+                && (vertical(b) || parse_bg_len(b, font_size).is_some());
             let yx = vertical(a) && horizontal(b);
             if !xy && !yx {
                 return None;
@@ -639,13 +637,14 @@ fn parse_background_layer(
         _ => return None,
     }
     Some(BgShorthand {
+        clip,
         fixed: attachment.unwrap_or(false),
         color,
         url,
         gradient,
         repeat: repeat.unwrap_or(BgRepeat::Repeat),
         size: size.unwrap_or(BgSize::Auto),
-        position: parse_bg_position(&position.join(" ")),
+        position: parse_bg_position(&position.join(" "), font_size),
     })
 }
 
@@ -667,7 +666,7 @@ pub(crate) fn parse_bg_size(val: &str, font_size: f32) -> BgSize {
     if tokens.next().is_some() {
         return BgSize::Auto;
     }
-    match (parse_bg_len(&x), parse_bg_len(&y)) {
+    match (parse_bg_len(&x, font_size), parse_bg_len(&y, font_size)) {
         (Some(w), Some(h)) => BgSize::Exact(w, h),
         _ if valid_bg_dimension(&x, font_size) && valid_bg_dimension(&y, font_size) => {
             BgSize::Calculated(std::sync::Arc::new(CalculatedBgSize {
@@ -680,7 +679,7 @@ pub(crate) fn parse_bg_size(val: &str, font_size: f32) -> BgSize {
 }
 
 fn valid_bg_dimension(v: &str, font_size: f32) -> bool {
-    match parse_bg_len(v) {
+    match parse_bg_len(v, font_size) {
         Some(BgLen::Calc(_, _) | BgLen::Auto) => true,
         Some(BgLen::Pct(n) | BgLen::Px(n)) => n >= 0.,
         None => math::Metrics::current(font_size)
@@ -723,11 +722,11 @@ fn edge_position(edge: &str, offset: BgLen) -> BgLen {
 }
 
 /// Shared CSS position grammar for background tiles and replaced content.
-pub(crate) fn parse_position(val: &str) -> Option<(BgLen, BgLen)> {
+pub(crate) fn parse_position(val: &str, font_size: f32) -> Option<(BgLen, BgLen)> {
     let parts = tokenize_paren_aware(&val.trim().to_ascii_lowercase());
     let tokens: Vec<&str> = parts.iter().map(String::as_str).collect();
     let center = BgLen::Pct(0.5);
-    let length = |s: &str| parse_bg_len(s).filter(|v| *v != BgLen::Auto);
+    let length = |s: &str| parse_bg_len(s, font_size).filter(|v| *v != BgLen::Auto);
     let horizontal = |s: &str| match s {
         "left" => Some(BgLen::Pct(0.)),
         "right" => Some(BgLen::Pct(1.)),
@@ -815,7 +814,9 @@ impl ComputedStyle {
                     ),
                     position: positions
                         .get(at(&positions))
-                        .map_or(self.background_position, |s| parse_bg_position(s)),
+                        .map_or(self.background_position, |s| {
+                            parse_bg_position(s, self.font_size)
+                        }),
                     repeat: repeats
                         .get(at(&repeats))
                         .map_or(self.background_repeat, |s| parse_bg_repeat(s)),
@@ -828,8 +829,8 @@ impl ComputedStyle {
     }
 }
 
-pub(crate) fn parse_bg_position(val: &str) -> (BgLen, BgLen) {
-    parse_position(val).unwrap_or((BgLen::Pct(0.), BgLen::Pct(0.)))
+pub(crate) fn parse_bg_position(val: &str, font_size: f32) -> (BgLen, BgLen) {
+    parse_position(val, font_size).unwrap_or((BgLen::Pct(0.), BgLen::Pct(0.)))
 }
 
 fn percentage_ellipse(prelude: &str) -> Option<([f32; 2], [f32; 2])> {
@@ -1289,18 +1290,39 @@ pub(crate) fn parse_transform(val: &str, font_size: f32) -> Option<([f32; 6], [f
     }
     let mut m = IDENTITY;
     let mut percent = [0.; 4];
+    // With no out-of-plane rotation, depth is constant across the element.
+    // Track the z column and homogeneous divisor until the entire list is
+    // composed, then project back to our affine painting plane.
+    let mut z = [0.; 3];
+    let mut w: f32 = 1.;
     let mut any = false;
     for (name, args) in transform_functions(v) {
         let parts = split_top_commas(&args);
-        // A zero depth leaves translate3d entirely in our affine plane.
-        let name = if name == "translate3d"
-            && parts.len() == 3
-            && !parts[2].trim().ends_with('%')
-            && transform_arg(&parts[2], font_size) == Some(0.)
-        {
-            "translate"
-        } else {
-            name.as_str()
+        let name = match name.as_str() {
+            "perspective" => {
+                let distance = transform_arg(&args, font_size)?.max(1.);
+                z[0] -= m[4] / distance;
+                z[1] -= m[5] / distance;
+                z[2] -= w / distance;
+                any = true;
+                continue;
+            }
+            "translate3d" | "translatez" => {
+                let depth = parts.get(if name == "translatez" { 0 } else { 2 })?;
+                if depth.trim().ends_with('%') {
+                    return None;
+                }
+                let depth = transform_arg(depth, font_size)?;
+                m[4] += z[0] * depth;
+                m[5] += z[1] * depth;
+                w += z[2] * depth;
+                any = true;
+                if name == "translatez" {
+                    continue;
+                }
+                "translate"
+            }
+            _ => name.as_str(),
         };
         // As with the px translation in mat_mul, the functions to the left
         // determine the direction and scale of each new translation.
@@ -1393,8 +1415,8 @@ pub(crate) fn parse_transform(val: &str, font_size: f32) -> Option<([f32; 6], [f
         m = mat_mul(m, t);
         any = true;
     }
-    if any {
-        Some((m, percent))
+    if any && w > 0. {
+        Some((m.map(|n| n / w), percent.map(|n| n / w)))
     } else {
         None
     }

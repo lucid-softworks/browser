@@ -483,7 +483,9 @@ pub(crate) fn parse_length_fs(val: &str, font_size: f32) -> Option<f32> {
         return math::Metrics::current(font_size).length(&v, None);
     }
     if has_math_func(&v) {
-        return eval_length(&v, font_size);
+        return math::Metrics::current(font_size)
+            .length(&v, None)
+            .or_else(|| eval_length(&v, font_size));
     }
     if v.ends_with('%') {
         return None; // percentages unsupported for now

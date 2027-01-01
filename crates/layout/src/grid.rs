@@ -97,6 +97,18 @@ pub(crate) fn layout_grid(
     assigned_height: Option<f32>,
 ) -> f32 {
     let mut cs = style_of(boxx, styles).cloned().unwrap_or_default();
+    if let Some(area) = boxx.subgrid_rows.take() {
+        let (mut heights, gap) = *area;
+        let d = &boxx.dimensions;
+        if let Some(first) = heights.first_mut() {
+            *first = (*first - d.padding.top - d.border.top - d.margin.top).max(0.);
+        }
+        if let Some(last) = heights.last_mut() {
+            *last = (*last - d.padding.bottom - d.border.bottom - d.margin.bottom).max(0.);
+        }
+        cs.grid_template_rows = heights.into_iter().map(style::TrackSize::Px).collect();
+        cs.row_gap = gap;
+    }
     if let Some(area) = boxx.subgrid_columns.take() {
         let (mut widths, gap) = *area;
         // The outer lines coincide with the parent's. Consume the item's
@@ -131,6 +143,11 @@ pub(crate) fn layout_grid(
     if let Some(areas) = &cs.grid_areas {
         col_tracks.resize(col_tracks.len().max(areas.columns), style::TrackSize::Auto);
     }
+    let col_start = if cs.grid_template_columns.is_empty() && cs.grid_areas.is_none() {
+        0
+    } else {
+        col_tracks.len()
+    };
     let explicit_cols = col_tracks.len().max(1);
     let mut num_cols = explicit_cols;
 
@@ -142,6 +159,8 @@ pub(crate) fn layout_grid(
     }
     let num_rows = if !explicit_rows.is_empty() {
         explicit_rows.len()
+    } else if cs.grid_flow_column {
+        1
     } else {
         items.len().div_ceil(num_cols).max(1)
     };
@@ -268,6 +287,20 @@ pub(crate) fn layout_grid(
                 }
                 (r, c)
             }
+            (None, None) if cs.grid_flow_column => {
+                let (mut r, mut c) = (cursor_r, cursor_c);
+                loop {
+                    if r + row_span > num_rows.max(row_span) {
+                        c += 1;
+                        r = 0;
+                    }
+                    if fits(r, c) {
+                        break;
+                    }
+                    r += 1;
+                }
+                (r, c)
+            }
             (None, None) => {
                 let mut r = cursor_r;
                 let mut c = cursor_c;
@@ -292,7 +325,10 @@ pub(crate) fn layout_grid(
             }
         }
         // Advance auto cursor past this item.
-        if row_opt.is_none() {
+        if cs.grid_flow_column && col.is_none() {
+            cursor_c = final_c;
+            cursor_r = final_r + row_span;
+        } else if row_opt.is_none() {
             cursor_r = final_r;
             cursor_c = final_c + col_span;
             if cursor_c >= num_cols {
@@ -324,6 +360,18 @@ pub(crate) fn layout_grid(
 
     // Size newly created implicit columns using the existing Auto track policy.
     col_tracks.resize(num_cols, style::TrackSize::Auto);
+    for (track, size) in col_tracks[col_start..]
+        .iter_mut()
+        .zip(cs.grid_auto_columns.iter().cycle())
+    {
+        *track = *size;
+    }
+    for (track, size) in row_tmpl[explicit_rows.len()..]
+        .iter_mut()
+        .zip(cs.grid_auto_rows.iter().cycle())
+    {
+        *track = *size;
+    }
     finish_repeats(
         &mut col_tracks,
         placed
@@ -455,7 +503,22 @@ pub(crate) fn layout_grid(
     placed.sort_by_key(|p| p.idx);
 
     // Column x offsets (cumulative + gaps).
-    let col_x = track_offsets(&col_tracks, &col_widths, cs.column_gap);
+    let mut col_x = track_offsets(&col_tracks, &col_widths, cs.column_gap);
+    let align_tracks = |offsets: &mut [f32], extent: f32, alignment: &str| {
+        let free = extent - offsets.last().copied().unwrap_or_default();
+        if free < 0. && alignment.starts_with("safe ") {
+            return;
+        }
+        let lead = match alignment.split_whitespace().next_back() {
+            Some("end" | "flex-end" | "right") => free,
+            Some("center") => free * 0.5,
+            _ => return,
+        };
+        for offset in offsets {
+            *offset += lead;
+        }
+    };
+    align_tracks(&mut col_x, content.width, &cs.justify_content_css);
 
     if cs.width_max_content && !row_lanes {
         content.width = clamp_width(boxx, col_x[num_cols], content.width, styles);
@@ -688,7 +751,10 @@ pub(crate) fn layout_grid(
             }
         }
     }
-    let row_y = track_offsets(&row_tmpl, &row_heights, cs.row_gap);
+    let mut row_y = track_offsets(&row_tmpl, &row_heights, cs.row_gap);
+    if let Some(height) = container_h {
+        align_tracks(&mut row_y, height, &cs.align_content_css);
+    }
 
     // Cross-axis (`align-items`/`align-self`) baseline references per row: the deepest first-line
     // ascent for `baseline` groups, and the deepest descent (margin box below the last baseline) for
@@ -806,6 +872,13 @@ pub(crate) fn layout_grid(
             width: cw,
             height: ch,
         };
+        if ccs
+            .extra_properties
+            .get("grid-template-rows")
+            .is_some_and(|v| v == "subgrid")
+        {
+            child.subgrid_rows = Some(Box::new((row_heights[p.row..end_row].to_vec(), cs.row_gap)));
+        }
         // Only the final pass knows the stretched grid area.
         let assigned =
             definite.is_some() || (align == style::AlignSelf::Stretch && !auto_top && !auto_bottom);

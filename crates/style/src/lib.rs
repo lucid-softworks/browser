@@ -19,6 +19,7 @@ mod cursor;
 pub use cursor::serialize_cursor;
 mod declaration;
 mod display;
+mod effects;
 pub use display::display_value;
 mod filters;
 pub use filters::{serialize_filter, ColorMatrix};
@@ -607,6 +608,63 @@ mod tests {
         assert_eq!(map[&div].box_shadows.len(), 1);
         assert_eq!(map[&div].transform, Some([2.0, 0.0, 0.0, 2.0, 10.0, 20.0]));
         assert_eq!(map[&div].transform_origin, (0.0, 0.0));
+    }
+
+    #[test]
+    fn filtered_sibling_positions_and_live_form_states() {
+        let doc = html::parse(
+            r#"<div dir="rtl"><b class="pick"></b><em></em><input class="pick" type="number" min="2" max="10" value="1"><input required placeholder="name"></div>"#,
+        );
+        let inputs = query_descendants(&doc, doc.root(), "input", None).unwrap();
+        for selector in [
+            ":nth-child(2 of .pick)",
+            ":nth-last-child(1 of b, .pick)",
+            ":dir(rtl)",
+            ":out-of-range",
+            ":invalid",
+            ":read-write",
+        ] {
+            assert_eq!(
+                element_matches(&doc, inputs[0], selector),
+                Some(true),
+                "{selector}"
+            );
+        }
+        for selector in [":valid", ":in-range", ":placeholder-shown", ":read-only"] {
+            assert_eq!(
+                element_matches(&doc, inputs[0], selector),
+                Some(false),
+                "{selector}"
+            );
+        }
+        assert_eq!(
+            element_matches(&doc, inputs[1], ":invalid:placeholder-shown"),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn layer_precedence_scope_and_computed_arguments() {
+        let doc = html::parse(
+            r#"<main><section><div id="target" data-width="14"></div></section></main>"#,
+        );
+        let id = elem(&doc, |e| e.id() == Some("target"));
+        for (source,width) in [
+            ("@layer first,second; @layer second{div{width:32px}} @layer first{#target{width:76px}}",32.),
+            ("@layer first,second; @layer second{#target{width:32px!important}} @layer first{div{width:76px!important}}",76.),
+            ("@layer a{div{width:33px}} @layer b{div{width:44px;width:revert-layer}}",33.),
+            ("@scope (section){:scope > div{width:42px}} @scope (main){:scope div{width:79px}}",42.),
+            ("@scope (aside){div{width:12px}} div{width:attr(data-width px, 3px)}",14.),
+            ("@function --triple(--x <length>) returns <length> {result:calc(var(--x) * 3)} div{width:--triple(7px)}",21.),
+            ("section{--measure:12px} div{--measure:inherit;width:env(unknown,var(--measure))}",12.),
+            ("main{container:outer / size;width:400px} section{container:inner / size;width:100px} @container outer (width > 300px){div{width:23px}} @container missing (width > 1px){div{width:74px}}",23.),
+            ("section{container:inner / size;width:120px;font-size:12px;--state:on} @container (width = 10em) and style(--state:on){div{width:18px}} @container style(--state:off){div{width:43px}}",18.),
+            ("section{width:120px;height:48px;container-type:size} @container (width < 140px){div{width:50cqmin}}",24.),
+            ("div{width:calc(sibling-count() * 32px * sin(30deg))}",16.),
+        ] {
+            let styles=cascade(&doc,&[css::parse(source)]);
+            assert_eq!(styles[&id].width,Some(width),"{source}");
+        }
     }
 
     #[test]

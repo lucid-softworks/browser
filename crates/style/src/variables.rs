@@ -111,6 +111,53 @@ impl<'a> Environment<'a> {
     }
 
     pub(crate) fn declaration<'v>(self, prop: &str, value: &'v str) -> std::borrow::Cow<'v, str> {
+        self.declaration_inner(prop, value, 0)
+    }
+
+    fn declaration_inner<'v>(
+        self,
+        prop: &str,
+        value: &'v str,
+        depth: usize,
+    ) -> std::borrow::Cow<'v, str> {
+        if depth >= VAR_MAX_DEPTH {
+            return "".into();
+        }
+        if let Some(body) = value.strip_prefix("env(").and_then(|v| v.strip_suffix(')')) {
+            let (name, fallback) = split_first_comma(body);
+            if matches!(
+                name.trim(),
+                "safe-area-inset-top"
+                    | "safe-area-inset-bottom"
+                    | "safe-area-inset-left"
+                    | "safe-area-inset-right"
+            ) {
+                return "0px".into();
+            }
+            return fallback.map_or("".into(), |v| {
+                self.declaration_inner(prop, v.trim(), depth + 1)
+            });
+        }
+        if let Some(body) = value
+            .strip_prefix("attr(")
+            .and_then(|v| v.strip_suffix(')'))
+        {
+            let (head, fallback) = split_first_comma(body);
+            let mut fields = head.split_whitespace();
+            if let (Some(key), Some(unit), None) = (fields.next(), fields.next(), fields.next()) {
+                if let Some(n) = self
+                    .element
+                    .and_then(|e| e.attrs.get(key))
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .filter(|n| n.is_finite())
+                {
+                    return format!("{n}{}", if unit == "number" { "" } else { unit }).into();
+                }
+                return fallback.map_or("".into(), |v| {
+                    self.declaration_inner(prop, v.trim(), depth + 1)
+                });
+            }
+        }
         if !value.contains('(') || (!value.contains("var(") && !value.contains("if(")) {
             return std::borrow::Cow::Borrowed(value);
         }

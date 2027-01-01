@@ -1,3 +1,4 @@
+use crate::svg::geometry::Affine;
 use crate::{LayoutBox, Rect};
 use std::collections::HashMap;
 
@@ -597,6 +598,42 @@ fn scaled_rects(
     ClientRects { bounds, fragments }
 }
 
+/// Layout already applied translations to boxes and their descendants.
+/// Compose the remaining linear map around each shifted border-box origin.
+fn client_transform(b: &LayoutBox, parent: Option<Affine>) -> Option<Affine> {
+    let Some(extras) = b.style.extras.as_deref() else {
+        return parent;
+    };
+    let Some([a, bx, c, d, e, f]) = extras.transform else {
+        return parent;
+    };
+    let border = b.dimensions.border_box();
+    let x = border.x + extras.transform_origin.0 * border.width;
+    let y = border.y + extras.transform_origin.1 * border.height;
+    let local = Affine {
+        a,
+        b: bx,
+        c,
+        d,
+        e: e + x - a * x - c * y,
+        f: f + y - bx * x - d * y,
+    };
+    Some(parent.map_or(local, |outer| outer.then(local)))
+}
+
+fn projected_bounds(rect: Rect, matrix: Option<Affine>) -> Rect {
+    let Some(m) = matrix else { return rect };
+    let (x, y) = m.apply(rect.x, rect.y);
+    let (u, v) = (m.a * rect.width, m.c * rect.height);
+    let (s, t) = (m.b * rect.width, m.d * rect.height);
+    Rect {
+        x: x + u.min(0.) + v.min(0.),
+        y: y + s.min(0.) + t.min(0.),
+        width: u.abs() + v.abs(),
+        height: s.abs() + t.abs(),
+    }
+}
+
 fn collect_rects(
     root: &LayoutBox,
     doc: &dom::Document,
@@ -655,6 +692,7 @@ fn collect_rects(
         out: &mut HashMap<usize, Rect>,
         fragments: &mut Option<&mut HashMap<usize, Vec<Rect>>>,
         skip_fixed: bool,
+        parent: Option<Affine>,
     ) {
         if skip_fixed && crate::position_of(boxx, styles) == style::Position::Fixed {
             return;
@@ -664,6 +702,8 @@ fn collect_rects(
         if matches!(boxx.content, crate::BoxContent::Marker(_)) {
             return;
         }
+        let matrix = client_transform(boxx, parent);
+        let rect = projected_bounds(boxx.dimensions.border_box(), matrix);
         // A generated block splits its inline origin into continuations.
         // Include the intervening in-flow fragment even when visibility:hidden
         // suppresses its ink (e.g. a spacer above a named fragment target).
@@ -672,11 +712,10 @@ fn collect_rects(
                 && !crate::is_out_of_flow(boxx, styles)
                 && crate::float_of(boxx, styles) == style::Float::None
             {
-                add(out, fragments, id, boxx.dimensions.border_box());
+                add(out, fragments, id, rect);
             }
         }
         if let Some(node) = boxx.node {
-            let rect = boxx.dimensions.border_box();
             let out_of_flow = |id| {
                 styles.get(&id).is_some_and(|cs| {
                     matches!(
@@ -728,12 +767,20 @@ fn collect_rects(
             return;
         }
         for child in &boxx.children {
-            walk(child, doc, styles, out, fragments, skip_fixed);
+            walk(child, doc, styles, out, fragments, skip_fixed, matrix);
         }
     }
 
     let mut out = HashMap::new();
-    walk(root, doc, styles, &mut out, &mut fragments, skip_fixed);
+    walk(
+        root,
+        doc,
+        styles,
+        &mut out,
+        &mut fragments,
+        skip_fixed,
+        None,
+    );
     out
 }
 
@@ -757,11 +804,15 @@ impl HitRegions {
             r
         }
         let mut regions = Vec::new();
-        let mut pending = vec![(root, None)];
-        while let Some((b, clip)) = pending.pop() {
-            let clip = b.clip_rect().map(|r| clipped(r, clip)).or(clip);
+        let mut pending = vec![(root, None, None)];
+        while let Some((b, clip, parent)) = pending.pop() {
+            let matrix = client_transform(b, parent);
+            let clip = b
+                .clip_rect()
+                .map(|r| clipped(projected_bounds(r, matrix), clip))
+                .or(clip);
             let mut add = |id, rect| {
-                let r = clipped(rect, clip);
+                let r = clipped(projected_bounds(rect, matrix), clip);
                 if r.width > 0. && r.height > 0. {
                     regions.push((
                         id,
@@ -782,7 +833,7 @@ impl HitRegions {
                 add(id, b.dimensions.border_box());
             }
             let clip = if b.style.clips_overflow {
-                let r = clipped(b.dimensions.padding_box(), clip);
+                let r = clipped(projected_bounds(b.dimensions.padding_box(), matrix), clip);
                 if r.width <= 0. || r.height <= 0. {
                     continue;
                 }
@@ -790,7 +841,7 @@ impl HitRegions {
             } else {
                 clip
             };
-            pending.extend(b.children.iter().rev().map(|child| (child, clip)));
+            pending.extend(b.children.iter().rev().map(|child| (child, clip, matrix)));
         }
         Self(regions)
     }

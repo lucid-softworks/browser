@@ -2,6 +2,17 @@ use crate::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Definite dimensions and inherited values of an ancestor query container.
+/// Descendants share the chain until another eligible container is encountered.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryContainer {
+    pub names: String,
+    pub size: (Option<f32>, Option<f32>),
+    pub font_size: f32,
+    pub variables: Arc<HashMap<String, String>>,
+    pub outer: Option<Arc<QueryContainer>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct GridAreas {
     pub rows: usize,
@@ -489,6 +500,9 @@ pub struct ComputedStyle {
     /// Whether `contain` applies physical width/height size containment. `content-visibility:
     /// hidden` also suppresses both axes and uses the same substitutes.
     pub contain_width: bool,
+    /// Nearest definite size query container, in physical CSS pixels.
+    pub query_size: (Option<f32>, Option<f32>),
+    pub query_containers: Option<Arc<QueryContainer>>,
     pub contain_height: bool,
     /// Whether `aspect-ratio` specifies a ratio (not just `auto`). Used for the CSSOM resolved value
     /// of `min-width`/`min-height: auto`, which stays `auto` when a box has a preferred aspect ratio.
@@ -598,6 +612,9 @@ pub struct ComputedStyle {
     pub grid_template_columns: Vec<TrackSize>,
     pub grid_areas: Option<Arc<GridAreas>>,
     pub grid_template_rows: Vec<TrackSize>,
+    pub grid_auto_rows: Vec<TrackSize>,
+    pub grid_auto_columns: Vec<TrackSize>,
+    pub grid_flow_column: bool,
 
     // --- Grid item placement ---
     pub grid_column: Option<GridPlacement>,

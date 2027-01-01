@@ -654,6 +654,7 @@ pub(super) const KNOWN_PROPERTIES: &[&str] = &[
     "transform-origin",
     "transform-style",
     "transition",
+    "transition-behavior",
     "transition-delay",
     "transition-duration",
     "transition-property",

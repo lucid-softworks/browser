@@ -324,14 +324,21 @@ fn layout_block_beside_floats(
         margin.left + margin.right + border.left + border.right + padding.left + padding.right;
     let border_box = box_sizing_of(boxx, styles) == style::BoxSizing::BorderBox;
     let pb_h = padding.left + padding.right + border.left + border.right;
-    let intrinsic_row = style_of(boxx, styles)
-        .filter(|cs| is_flex_row(cs) && (cs.width_min_content || cs.width_max_content));
+    let intrinsic_row = style_of(boxx, styles).filter(|cs| {
+        (is_flex_row(cs) || cs.display == style::Display::Block)
+            && (cs.width_min_content || cs.width_max_content)
+    });
     let tentative_width = match explicit_w {
         Some(w) if border_box => (w - pb_h).max(0.0),
         Some(w) => w,
         None => intrinsic_row
             .map(|cs| {
-                (intrinsic_width_for(boxx, styles, measurer, cs.width_min_content) - pb_h).max(0.)
+                let width = if cs.width_min_content && cs.display == style::Display::Block {
+                    crate::table::cell_min_content_width(boxx, styles, measurer)
+                } else {
+                    intrinsic_width_for(boxx, styles, measurer, cs.width_min_content)
+                };
+                (width - pb_h).max(0.)
             })
             .or_else(|| boxx.textarea_width(measurer))
             .or_else(|| {
@@ -741,6 +748,7 @@ fn layout_block_children_with_floats(
         return height;
     }
     let definite_cb_height = content.height > 0. || explicit_height(boxx, styles).is_some();
+    let rtl = style_of(boxx, styles).is_some_and(|s| s.direction == style::Direction::Rtl);
     let parent_align = text_align_of(boxx.node, styles);
     // `text-indent` applies to the first formatted line of the block container — i.e. the first
     // in-flow inline (anonymous) box. Tracked so later anonymous boxes aren't re-indented.
@@ -952,6 +960,19 @@ fn layout_block_children_with_floats(
                 );
             }
         }
+        // For an over-constrained normal-flow box the end margin
+        // absorbs the difference. In RTL that is the physical left.
+        if rtl
+            && matches!(
+                child.content,
+                BoxContent::Block | BoxContent::Image(_) | BoxContent::Widget(_)
+            )
+        {
+            let dx = containing.width - child.dimensions.margin_box().width;
+            if dx != 0. {
+                shift_relative_subtree(child, dx, 0., styles);
+            }
+        }
         if collapsible && margin_collapses_through(child) {
             pending_margin.add(child.dimensions.margin.bottom);
             // A negative margin inside a collapsing empty chain adjoins
@@ -1030,8 +1051,15 @@ fn layout_block_children_with_floats(
     let height = bottom - content.y;
     // Match the vertical centering used for a button's inline contents.
     // Positioned decorations use the button's own containing block.
-    if boxx.style.is_button && content.height > height {
-        let offset = (content.height - height) / 2.;
+    let alignment = style_of(boxx, styles).and_then(|s| s.align_content);
+    if (boxx.style.is_button || alignment.is_some()) && content.height > height {
+        let offset = (content.height - height)
+            * match alignment {
+                Some(style::JustifyContent::FlexEnd) => 1.,
+                Some(style::JustifyContent::Center) => 0.5,
+                _ if boxx.style.is_button => 0.5,
+                _ => 0.,
+            };
         for child in &mut boxx.children {
             if !is_out_of_flow(child, styles) {
                 translate_layout_subtree(child, 0., offset);
@@ -2041,6 +2069,7 @@ fn layout_position_candidate(
         let expression = cs.extra_properties.get(name)?;
         if let Some(args) = expression
             .strip_prefix("anchor(")
+            .or_else(|| expression.strip_prefix("anchor-size("))
             .and_then(|s| s.strip_suffix(')'))
         {
             return anchors.inset(cs, cb, name, args);
@@ -2144,6 +2173,12 @@ fn layout_position_candidate(
         replaced_w
     } else if let Some(w) = explicit_w {
         w
+    } else if cs
+        .extra_properties
+        .get("width")
+        .is_some_and(|v| v == "stretch")
+    {
+        (cb.width - horizontal).max(0.)
     } else if let Some(width) = boxx
         .textarea_width(measurer)
         .filter(|_| inset_left.is_none() || inset_right.is_none())

@@ -1791,6 +1791,29 @@ pub(crate) fn apply_declaration(
     inherited_color: (u8, u8, u8),
     base: Option<&str>,
 ) {
+    let resolved;
+    let val = if val.contains("cq") && !val.contains('(') {
+        let (vw, vh, _) = viewport_metrics();
+        let w = style.query_size.0.unwrap_or(vw);
+        let h = style.query_size.1.unwrap_or(vh);
+        let vertical = style.writing_mode != WritingMode::HorizontalTb;
+        resolved = [
+            ("cqw", w),
+            ("cqh", h),
+            ("cqi", if vertical { h } else { w }),
+            ("cqb", if vertical { w } else { h }),
+            ("cqmin", w.min(h)),
+            ("cqmax", w.max(h)),
+        ]
+        .into_iter()
+        .find_map(|(unit, basis)| {
+            let amount = val.trim().strip_suffix(unit)?.parse::<f32>().ok()?;
+            Some(format!("{}px", amount * basis / 100.))
+        });
+        resolved.as_deref().unwrap_or(val)
+    } else {
+        val
+    };
     let val = if matches!(prop, "color" | "background" | "background-color")
         && val
             .get(..11)
@@ -1840,32 +1863,40 @@ pub(crate) fn apply_declaration(
         val
     };
     // Use the same writing-mode mapping for cascade and computed values.
+    if matches!(prop, "border-block" | "border-inline") {
+        for edge in ["start", "end"] {
+            apply_declaration(
+                style,
+                &format!("{prop}-{edge}"),
+                val,
+                parent,
+                current_color,
+                inherited_color,
+                base,
+            );
+        }
+        return;
+    }
     let physical = (prop.starts_with("inset-")
+        || prop.starts_with("margin-")
+        || prop.starts_with("padding-")
+        || prop.ends_with("-size")
         || prop.starts_with("border-block-")
         || prop.starts_with("border-inline-"))
     .then(|| style.physical_for_logical(prop))
     .flatten();
     let prop = physical.as_deref().unwrap_or(prop);
-    // Logical sizing longhands resolve to physical width/height (the engine's LTR horizontal-tb
-    // assumption), so the existing physical arms below handle them (incl. percentage / min-max).
-    let prop = match prop {
-        "inline-size" => "width",
-        "block-size" => "height",
-        "min-inline-size" => "min-width",
-        "max-inline-size" => "max-width",
-        "min-block-size" => "min-height",
-        "max-block-size" => "max-height",
-        other => other,
-    };
     // Preserve size-dependent expressions until out-of-flow layout has
     // established the query container. A later ordinary declaration wins.
     if matches!(
         prop,
         "width" | "height" | "left" | "right" | "top" | "bottom"
     ) {
-        if matches!(prop, "left" | "right" | "top" | "bottom")
+        if (matches!(prop, "left" | "right" | "top" | "bottom")
             && val.starts_with("anchor(")
-            && val.ends_with(')')
+            && val.ends_with(')'))
+            || (matches!(prop, "width" | "height")
+                && (val == "stretch" || val.starts_with("anchor-size(")))
         {
             style.extra_properties.insert(prop.into(), val.into());
         } else if val.to_ascii_lowercase().contains("cqh") {
@@ -2135,6 +2166,20 @@ pub(crate) fn apply_declaration(
                 }
             }
         }
+        "container" => {
+            let (name, kind) = val.split_once('/').unwrap_or((val, "normal"));
+            style
+                .extra_properties
+                .insert("container-name".into(), name.trim().into());
+            style
+                .extra_properties
+                .insert("container-type".into(), kind.trim().into());
+        }
+        "container-name" => {
+            style
+                .extra_properties
+                .insert(prop.into(), val.trim().into());
+        }
         "container-type" => {
             let lower = val.trim().to_ascii_lowercase();
             if matches!(lower.as_str(), "size" | "inline-size" | "normal") {
@@ -2257,14 +2302,16 @@ pub(crate) fn apply_declaration(
                 style.color_alpha = 255;
                 style.color_is_system = false;
                 style.color_explicit = false;
-            } else if let Some((c, text)) =
-                if trimmed.starts_with("color(") || trimmed.starts_with("lab(") {
-                    let value = resolve_sign_cqw(&trimmed, parent.width, style.font_size);
-                    crate::absolute_color::compute(&value, style.font_size)
-                } else {
-                    crate::relative_rgb::compute(&trimmed, current_color, inherited_color)
-                }
-                .or_else(|| crate::color_mix::compute(&trimmed, inherited_color))
+            } else if let Some((c, text)) = if trimmed.starts_with("color(")
+                || trimmed.starts_with("lab(")
+                || trimmed.starts_with("lch(")
+            {
+                let value = resolve_sign_cqw(&trimmed, parent.width, style.font_size);
+                crate::absolute_color::compute(&value, style.font_size)
+            } else {
+                crate::relative_rgb::compute(&trimmed, current_color, inherited_color)
+            }
+            .or_else(|| crate::color_mix::compute(&trimmed, inherited_color))
             {
                 style.extra_properties.insert("color".into(), text);
                 style.color = (c.r, c.g, c.b);
@@ -2350,6 +2397,7 @@ pub(crate) fn apply_declaration(
                         .background_gradient
                         .clone_from(&parent.background_gradient);
                     for key in [
+                        "background-clip",
                         "background-image",
                         "background-size",
                         "background-position",
@@ -2377,7 +2425,13 @@ pub(crate) fn apply_declaration(
                 ) else {
                     return;
                 };
-                style.extra_properties.remove("background-clip");
+                if let Some(clip) = bg.clip {
+                    style
+                        .extra_properties
+                        .insert("background-clip".into(), clip);
+                } else {
+                    style.extra_properties.remove("background-clip");
+                }
                 style.background_image_url = bg.url.as_deref().map(|u| resolve_css_url(u, base));
                 style.background_gradient = bg.gradient;
                 for key in [
@@ -2460,7 +2514,9 @@ pub(crate) fn apply_declaration(
             match prop {
                 "background-size" => style.background_size = parse_bg_size(first, style.font_size),
                 "background-repeat" => style.background_repeat = parse_bg_repeat(first),
-                "background-position" => style.background_position = parse_bg_position(first),
+                "background-position" => {
+                    style.background_position = parse_bg_position(first, style.font_size)
+                }
                 _ => {}
             }
         }
@@ -2589,6 +2645,11 @@ pub(crate) fn apply_declaration(
                 style.box_shadows = shadows;
             }
         }
+        "offset-path" | "offset-distance" | "offset-rotate" => {
+            style
+                .extra_properties
+                .insert(prop.into(), val.trim().into());
+        }
         "translate" => {
             if val.eq_ignore_ascii_case("none") {
                 style.translate = None;
@@ -2615,7 +2676,15 @@ pub(crate) fn apply_declaration(
             }
         }
         "transform-origin" => {
-            style.transform_origin = parse_transform_origin(val);
+            let origin = match val.trim().to_ascii_lowercase().as_str() {
+                "inherit" => Some(parent.get_property(prop)),
+                "initial" | "unset" => Some("50% 50%".to_owned()),
+                _ => crate::effects::origin(val, style.font_size),
+            };
+            if let Some(origin) = origin {
+                style.transform_origin = parse_transform_origin(&origin);
+                style.extra_properties.insert(prop.into(), origin);
+            }
         }
         "font" => apply_font_shorthand(style, val, parent),
         "font-size" => {
@@ -2862,6 +2931,19 @@ pub(crate) fn apply_declaration(
             "inline-end" => style.clear = Clear::Right,
             _ => {}
         },
+        "mask-size"
+        | "clip-path"
+        | "outline-offset"
+        | "perspective"
+        | "shape-margin"
+        | "scroll-snap-type"
+        | "transition"
+        | "transition-duration"
+        | "transition-behavior"
+        | "border-top-left-radius"
+        | "border-top-right-radius"
+        | "border-bottom-left-radius"
+        | "border-bottom-right-radius" => crate::effects::apply(style, parent, prop, val),
         "shape-outside" => {
             let value = match val.trim().to_ascii_lowercase().as_str() {
                 "initial" | "unset" | "none" => "none".to_string(),
@@ -2879,8 +2961,12 @@ pub(crate) fn apply_declaration(
             let value = match val.trim().to_ascii_lowercase().as_str() {
                 "initial" | "unset" => "50% 50%".to_owned(),
                 "inherit" => parent.get_property(prop),
-                value if parse_position(value).is_some() => value.to_owned(),
-                _ => return,
+                value => {
+                    let Some(position) = parse_position(value, style.font_size) else {
+                        return;
+                    };
+                    crate::effects::position(position)
+                }
             };
             style.extra_properties.insert(prop.into(), value);
         }
@@ -3299,6 +3385,25 @@ pub(crate) fn apply_declaration(
         "caption-side" => style.caption_side_bottom = val.trim().eq_ignore_ascii_case("bottom"),
 
         // --- Grid ---
+        "grid-auto-rows" => style.grid_auto_rows = parse_track_list_fs(val, style.font_size),
+        "grid-auto-columns" => style.grid_auto_columns = parse_track_list_fs(val, style.font_size),
+        "grid-auto-flow" => style.grid_flow_column = val.split_whitespace().any(|v| v == "column"),
+        "place-content" => {
+            let (a, j) = if parse_content_value(val, false).is_some() {
+                (val, val)
+            } else {
+                val.split_once(' ').unwrap_or((val, val))
+            };
+            if let (Some(a), Some(j)) =
+                (parse_content_value(a, false), parse_content_value(j, true))
+            {
+                style.align_content = content_layout_value(&a);
+                style.justify_content =
+                    content_layout_value(&j).unwrap_or(JustifyContent::FlexStart);
+                style.align_content_css = a;
+                style.justify_content_css = j;
+            }
+        }
         "grid-template" | "grid" => {
             if let Some((rows, cols)) = val.split_once('/') {
                 let c = parse_track_list_fs(cols, style.font_size);
@@ -3333,9 +3438,13 @@ pub(crate) fn apply_declaration(
         }
         "grid-template-columns" | "grid-template-rows" => {
             let value = math::Metrics::current(style.font_size).dimension(prop, val, parent.width);
-            if prop == "grid-template-columns" && val.trim().eq_ignore_ascii_case("subgrid") {
+            if val.trim().eq_ignore_ascii_case("subgrid") {
                 style.extra_properties.insert(prop.into(), "subgrid".into());
-                style.grid_template_columns.clear();
+                if prop == "grid-template-columns" {
+                    style.grid_template_columns.clear();
+                } else {
+                    style.grid_template_rows.clear();
+                }
                 return;
             }
             let tracks = parse_track_list_fs(value.as_deref().unwrap_or(val), style.font_size);
@@ -3344,6 +3453,7 @@ pub(crate) fn apply_declaration(
                     style.extra_properties.remove(prop);
                     style.grid_template_columns = tracks;
                 } else {
+                    style.extra_properties.remove(prop);
                     style.grid_template_rows = tracks;
                 }
             }
@@ -3586,6 +3696,7 @@ pub(crate) fn apply_declaration(
                 && (val.contains("min(")
                     || val.contains("max(")
                     || val.contains("clamp(")
+                    || val.contains("sign(")
                     || val.contains("round("))
                 && math::Metrics::current(style.font_size)
                     .length(val, Some(100.))
@@ -3598,7 +3709,11 @@ pub(crate) fn apply_declaration(
                 style.width_pct_offset = px;
             } else {
                 style.width_pct_offset = 0.;
-                style.width = parse_length_fs(val, style.font_size);
+                style.width = val
+                    .strip_suffix("lh")
+                    .and_then(|n| n.parse::<f32>().ok())
+                    .map(|n| n * style.line_height.unwrap_or(style.font_size * 1.2))
+                    .or_else(|| parse_length_fs(val, style.font_size));
                 style.width_pct = parse_percent(val).map(|p| p / 100.);
             }
         }
@@ -3712,13 +3827,6 @@ pub(crate) fn apply_declaration(
                 set_margin_side(style, EdgeSide::Bottom, 2, end);
             }
         }
-        // Logical margin/padding longhands → physical sides, assuming LTR horizontal-tb (the same
-        // assumption the engine makes elsewhere, e.g. the `margin-block`/`margin-inline` shorthands
-        // and logical `float`/`clear` above).
-        "margin-block-start" => set_margin_side(style, EdgeSide::Top, 0, val),
-        "margin-block-end" => set_margin_side(style, EdgeSide::Bottom, 2, val),
-        "margin-inline-start" => set_margin_side(style, EdgeSide::Left, 3, val),
-        "margin-inline-end" => set_margin_side(style, EdgeSide::Right, 1, val),
         // --- Typography extras ---
         "line-height" => match val.trim().to_ascii_lowercase().as_str() {
             "normal" | "initial" => {
@@ -3944,11 +4052,52 @@ pub(crate) fn apply_declaration(
             } else {
                 style.extra_properties.remove("text-decoration-line");
             }
+            if prop == "text-decoration" {
+                style.underline_style.thickness =
+                    tokens_with_offsets(val).into_iter().find_map(|(_, token)| {
+                        parse_length_fs(token, style.font_size).filter(|v| *v >= 0.)
+                    });
+            }
             apply_text_decoration(style, val);
         }
 
         // --- opacity ---
+        "animation" => {
+            let mut duration = false;
+            style
+                .extra_properties
+                .retain(|key, _| !key.starts_with("animation-"));
+            for (_, token) in tokens_with_offsets(val) {
+                let key = match token {
+                    "paused" | "running" => "play-state",
+                    "normal" | "reverse" | "alternate" | "alternate-reverse" => "direction",
+                    "both" | "backwards" | "forwards" | "none" => "fill-mode",
+                    "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" | "step-start"
+                    | "step-end" => "timing-function",
+                    t if t.starts_with("steps(")
+                        || t.starts_with("linear(")
+                        || t.starts_with("cubic-bezier(") =>
+                    {
+                        "timing-function"
+                    }
+                    t if crate::animations::seconds(t).is_some() => {
+                        if duration {
+                            "delay"
+                        } else {
+                            duration = true;
+                            "duration"
+                        }
+                    }
+                    t if t == "infinite" || t.parse::<f32>().is_ok() => "iteration-count",
+                    _ => "name",
+                };
+                style
+                    .extra_properties
+                    .insert(format!("animation-{key}"), token.into());
+            }
+        }
         "animation-name"
+        | "animation-timeline"
         | "animation-duration"
         | "animation-delay"
         | "animation-fill-mode"
@@ -3974,6 +4123,7 @@ pub(crate) fn apply_declaration(
 
         // --- border-radius ---
         "border-radius" => {
+            crate::effects::apply(style, parent, prop, val);
             if val.trim().eq_ignore_ascii_case("inherit") {
                 style.border_radius = parent.border_radius;
                 style.border_radius_pct = parent.border_radius_pct;
