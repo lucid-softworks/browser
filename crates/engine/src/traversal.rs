@@ -1490,8 +1490,22 @@ fn paint_background_layer(
     } else {
         src.mip_for(tw, th)
     };
-    let scale_x = src.w as f32 / tw;
-    let scale_y = src.h as f32 / th;
+    // For proportional raster sizing use the constrained axis directly.
+    // Dividing by the rounded tile extent on the other axis can drop a
+    // sample by a full filter step. Odd-sized mip levels have their own ratio.
+    let (scale_x, scale_y) = if !source.is_svg
+        && std::ptr::eq(src, source.bitmap.as_ref())
+        && matches!(bg.size, style::BgSize::Cover | style::BgSize::Contain)
+    {
+        let scale = if th == height as f32 {
+            src.h as f32 / th
+        } else {
+            src.w as f32 / tw
+        };
+        (scale, scale)
+    } else {
+        (src.w as f32 / tw, src.h as f32 / th)
+    };
     let filter = !source.is_svg && (scale_x != 1. || scale_y != 1.);
     // Horizontal sampling is identical on every row. Clip and wrap once.
     let mut columns = Vec::with_capacity(box_w as usize);
@@ -1920,6 +1934,39 @@ mod background_tests {
             &[255, 0, 0, 255, 191, 0, 63, 255, 63, 0, 191, 255, 0, 0, 255, 255]
         );
         assert_eq!(&large.rgba[16..], &[0; 16]);
+    }
+
+    #[test]
+    fn cover_samples_both_axes_at_the_same_scale() {
+        let source = ImageSource {
+            is_svg: false,
+            ratio_only: false,
+            vector: None,
+            ratio: Some(48. / 27.),
+            bitmap: std::sync::Arc::new(DecodedImage {
+                half: Default::default(),
+                vector_ratio: None,
+                svg_bytes: None,
+                animation: None,
+                w: 48,
+                h: 27,
+                rgba: (0..27)
+                    .flat_map(|y| (0..48).flat_map(move |x| [240 * (x % 2), 240 * (y % 2), 0, 255]))
+                    .collect(),
+            }),
+        };
+        let bg = BgImage {
+            fixed: false,
+            lighten: false,
+            url: String::new(),
+            size: BgSize::Cover,
+            repeat: BgRepeat::NoRepeat,
+            position: (BgLen::Px(0.), BgLen::Px(0.)),
+        };
+        let pixels = compose_background(&source, 20, 20, layout::Edges::default(), &bg);
+        for i in 0..20 {
+            assert_eq!(pixels.rgba[4 * i], pixels.rgba[4 * i * 20 + 1]);
+        }
     }
 
     #[test]
