@@ -729,7 +729,27 @@ pub(crate) fn vertical_atomic_metrics(
         cs.display,
         style::Display::Flex | style::Display::InlineFlex
     ) {
-        return None;
+        // Forced line breaks start new vertical lines. Each line's
+        // largest atomic margin box determines its block extent.
+        let mut first = None;
+        let mut last = 0f32;
+        let mut width = 0f32;
+        for line in boxx
+            .children
+            .split(|c| matches!(c.content, BoxContent::LineBreak))
+        {
+            let mut extent = 0f32;
+            for child in line {
+                extent = extent.max(atomic(child)?);
+            }
+            if extent == 0. {
+                return None;
+            }
+            first.get_or_insert(extent / 2.);
+            last = extent / 2.;
+            width += extent;
+        }
+        return Some((width, first?, last));
     }
     use style::FlexDirection::*;
     let row = matches!(cs.flex_direction, Row | RowReverse);
