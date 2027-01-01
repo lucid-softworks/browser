@@ -1749,6 +1749,7 @@ pub(crate) fn build_box(
             // CSS Overflow §3.3: the viewport already clips the rendered page. Applying
             // propagated overflow again at a short root/body would cut off overlays
             // and exclude them from pointer hit testing.
+            let mut propagated_body = false;
             if ps.clips_overflow || doc.quirks_mode {
                 let at_root = node.parent == Some(doc.root());
                 let primary_body = el.tag.eq_ignore_ascii_case("body")
@@ -1761,7 +1762,7 @@ pub(crate) fn build_box(
                             }) == Some(&id)
                     });
                 ps.quirks_body = doc.quirks_mode && primary_body;
-                let propagated_body = primary_body
+                propagated_body = primary_body
                     && ps.clips_overflow
                     && node
                         .parent
@@ -1894,7 +1895,7 @@ pub(crate) fn build_box(
                     styles.get(&parent).is_some_and(|s| matches!(s.display, style::Display::Block | style::Display::Inline))
                 })
             {
-                collapse_block_edges(&mut bx, cs, styles);
+                collapse_block_edges(&mut bx, propagated_body, cs, styles);
             }
             out.push(bx);
         }

@@ -133,13 +133,14 @@ pub(crate) fn resolve_block_margins(
 /// a first child's margin pass through several ancestors before sibling layout.
 pub(crate) fn collapse_block_edges(
     parent: &mut LayoutBox,
+    propagated_overflow: bool,
     cs: &style::ComputedStyle,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) {
     if cs.display != style::Display::Block
         || matches!(cs.display_detail, Some("flow-root" | "flow-root list-item"))
         || cs.writing_mode != style::WritingMode::HorizontalTb
-        || cs.overflow_scrollport
+        || (cs.overflow_scrollport && !propagated_overflow)
         || cs.column_count.is_some()
         || cs.column_width.is_some()
         || crate::sizing::isolates_layout(cs)

@@ -6990,6 +6990,22 @@ mod tests {
     }
 
     #[test]
+    fn overflow_propagated_to_viewport_allows_body_margin_collapse() {
+        for (overflow, y) in [("visible", 16.), ("hidden", 24.)] {
+            let mut doc = dom::Document::new();
+            let html = doc.append_element(doc.root(), "html");
+            let body = doc.append_element(html, "body");
+            let child = doc.append_element(body, "div");
+            set_attr(&mut doc, html, "style", &format!("overflow:{overflow}"));
+            set_attr(&mut doc, body, "style", "overflow:hidden;margin:8px");
+            set_attr(&mut doc, child, "style", "margin-top:16px;height:10px");
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&root, child).y, y, "{overflow}");
+        }
+    }
+
+    #[test]
     fn grid_fractional_rows_resolve_against_their_intrinsic_extent() {
         let rects = grid_item_rects(
             "display:grid;grid-template-rows:repeat(2,minmax(0,0.4fr))",
