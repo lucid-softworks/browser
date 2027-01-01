@@ -2978,6 +2978,7 @@ pub(crate) fn compute_element_style<'a>(
             vw: vw.into(),
             vh: vh.into(),
             ch: None,
+            lh: None,
         };
         REGISTERED_PROPERTIES.with(|c| {
             for rule in c.borrow().iter() {
@@ -3146,14 +3147,12 @@ pub(crate) fn compute_element_style<'a>(
             prop,
             "height" | "width" | "min-height" | "max-height" | "min-width" | "max-width"
         ) {
-            line_relative_sizes.retain(|(key, _): &(String, f32)| key != prop);
-            if let Some(n) = resolved
-                .trim()
-                .strip_suffix("lh")
-                .and_then(|v| v.parse::<f32>().ok())
-                .filter(|v| v.is_finite() && *v >= 0.)
+            line_relative_sizes.retain(|(key, _): &(String, String)| key != prop);
+            if resolved.contains("lh")
+                && crate::math::compute(&resolved, crate::math::Metrics::current(style.font_size))
+                    .is_some()
             {
-                line_relative_sizes.push((prop.to_owned(), n));
+                line_relative_sizes.push((prop.to_owned(), resolved.into_owned()));
                 return;
             }
         }
@@ -3227,13 +3226,19 @@ pub(crate) fn compute_element_style<'a>(
             apply(&mut style, prop, value, None, false);
         }
     }
-    for (prop, n) in line_relative_sizes {
-        let px = n * style.line_height.unwrap_or(style.font_size * 1.2);
+    for (prop, value) in line_relative_sizes {
+        let metrics = crate::math::Metrics {
+            lh: style.line_height.map(f64::from),
+            ..crate::math::Metrics::current(style.font_size)
+        };
+        let Some(length) = crate::math::compute(&value, metrics) else {
+            continue;
+        };
         let color = style.color;
         apply_declaration(
             &mut style,
             &prop,
-            &format!("{px}px"),
+            &length,
             parent,
             color,
             inherited_color,

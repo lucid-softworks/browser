@@ -154,7 +154,7 @@ fn layout_flow(
     // the box tree + styles) can honor them without a new threaded parameter.
     capture_table_spans(doc);
     // Measure auto scrollports with their full inline size first. Reserve
-    // tracks together in one bounded second pass, including nested scrollers.
+    // tracks together in bounded passes, including nested scrollers.
     let layout = |auto_scrollbars: &std::collections::HashMap<dom::NodeId, [bool; 2]>| {
         let mut root = LayoutBox::new(BoxContent::Block, PaintStyle::default(), None);
         let bx_ctx = BuildCtx {
@@ -227,52 +227,60 @@ fn layout_flow(
         root
     };
     let mut auto = std::collections::HashMap::new();
-    let root = layout(&auto);
-    let mut pending = vec![&root];
-    while let Some(b) = pending.pop() {
-        pending.extend(b.children.iter());
-        if !b.style.clips_overflow || b.children.is_empty() {
-            continue;
-        }
-        let Some((id, cs)) = b.node.and_then(|id| styles.get(&id).map(|s| (id, s))) else {
-            continue;
-        };
-        if !cs.overflow_scrollport {
-            continue;
-        }
-        let empty = cs.scrollbar_gutters(false, [false; 2]);
-        if empty == cs.scrollbar_gutters(false, [true; 2])
-            && cs.scrollbar_tracks([false; 2]) == cs.scrollbar_tracks([true; 2])
-        {
-            continue;
-        }
-        let port = b.dimensions.content;
-        let mut extent = [0f32; 2];
-        for child in &b.children {
-            let edge = child.dimensions.margin_box();
-            extent[0] = extent[0].max(edge.x + edge.width - port.x - empty.left);
-            extent[1] = extent[1].max(edge.y + edge.height - port.y - empty.top);
-            if edge.x < port.x - 0.01 && cs.writing_mode == style::WritingMode::VerticalRl {
-                extent[0] = extent[0].max(port.width + port.x - edge.x);
+    let mut root = layout(&auto);
+    // Measure the second axis after reflow. A horizontal bar may grow
+    // an auto-height container, while a fixed height loses client space.
+    for _ in 0..2 {
+        let mut changed = false;
+        let mut pending = vec![&root];
+        while let Some(b) = pending.pop() {
+            pending.extend(b.children.iter());
+            if !b.style.clips_overflow || b.children.is_empty() {
+                continue;
+            }
+            let Some((id, cs)) = b.node.and_then(|id| styles.get(&id).map(|s| (id, s))) else {
+                continue;
+            };
+            if !cs.overflow_scrollport
+                || cs.scrollbar_tracks([false; 2]) == cs.scrollbar_tracks([true; 2])
+            {
+                continue;
+            }
+            let mut axes = b.style.auto_scrollbar;
+            let gutter = cs.scrollbar_gutters(false, axes);
+            let mut port = b.dimensions.content;
+            block::inset_scrollport(&mut port, gutter);
+            let mut children: Vec<_> = b.children.iter().map(|c| (c, [true; 2])).collect();
+            while let Some((child, visible)) = children.pop() {
+                let edge = child.dimensions.margin_box();
+                axes[0] |= visible[0]
+                    && (edge.x + edge.width > port.x + port.width + 0.01
+                        || (edge.x < port.x - 0.01
+                            && cs.writing_mode == style::WritingMode::VerticalRl));
+                axes[1] |= visible[1] && edge.y + edge.height > port.y + port.height + 0.01;
+                if child.style.clips_overflow && child.style.clip_axes == [false; 2] {
+                    continue;
+                }
+                let propagate = [
+                    visible[0] && !child.style.clip_axes[0],
+                    visible[1] && !child.style.clip_axes[1],
+                ];
+                if propagate != [false; 2] && axes != [true; 2] {
+                    children.extend(child.children.iter().map(|c| (c, propagate)));
+                }
+            }
+            if cs.scrollbar_tracks(axes) != cs.scrollbar_tracks(b.style.auto_scrollbar) {
+                auto.insert(id, axes);
+                changed = true;
             }
         }
-        let mut axes = [false; 2];
-        // A newly occupied track can cause overflow on the opposite axis.
-        for _ in 0..2 {
-            let gutter = cs.scrollbar_gutters(false, axes);
-            axes[0] |= extent[0] > (port.width - gutter.left - gutter.right).max(0.) + 0.01;
-            axes[1] |= extent[1] > (port.height - gutter.top - gutter.bottom).max(0.) + 0.01;
+        if !changed {
+            break;
         }
-        if cs.scrollbar_tracks(axes) != cs.scrollbar_tracks([false; 2]) {
-            auto.insert(id, axes);
-        }
-    }
-    if auto.is_empty() {
-        root
-    } else {
         drop(root);
-        layout(&auto)
+        root = layout(&auto);
     }
+    root
 }
 
 #[cfg(test)]

@@ -151,6 +151,16 @@ fn overflow_values() {
 }
 
 impl crate::ComputedStyle {
+    /// Containment on either HTML or BODY prevents viewport propagation.
+    pub fn propagates_body_overflow(&self, body: &Self) -> bool {
+        let contained = |s: &Self| {
+            s.extra_properties
+                .get("contain")
+                .is_some_and(|v| v != "none")
+        };
+        !contained(self) && !contained(body) && self.get_property("overflow") == "visible"
+    }
+
     /// Physical scrollbar tracks. Stable empty gutters never paint a track.
     pub fn scrollbar_tracks(&self, overflows: [bool; 2]) -> [bool; 2] {
         let has = |axis, overflow| match self.get_property(axis).as_str() {

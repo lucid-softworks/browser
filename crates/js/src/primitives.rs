@@ -1293,7 +1293,7 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                 map.get(&n).map_or((w, h, 0., 0.), |cs| {
                     let propagated = doc.get(n).parent == Some(doc.root()) ||
                         matches!(&doc.get(n).data,dom::NodeData::Element(el) if el.tag=="body" &&
-                            doc.get(n).parent.and_then(|id|map.get(&id)).is_some_and(|s|s.get_property("overflow")=="visible"));
+                            doc.get(n).parent.and_then(|id|map.get(&id)).is_some_and(|s|s.propagates_body_overflow(cs)));
                     let gutter = if propagated {style::Edges::default()} else {cs.scrollbar_gutters(false,state.flow_ends.borrow().get(&n.0).map(|end|end.2).unwrap_or_default())};
                     (
                         (w - cs.border.left - cs.border.right-gutter.left-gutter.right).max(0.0).round(),

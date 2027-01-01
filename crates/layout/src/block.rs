@@ -1134,7 +1134,14 @@ fn layout_height_clamp(
     });
     if boxx.was_clamped
         && boxx.clamp_lines > 0
-        && last.is_some_and(|child| child.clamp_lines > 0 && !child.was_clamped)
+        && last.is_some_and(|child| {
+            child.clamp_lines > 0
+                && !child.was_clamped
+                && !child.style.clips_overflow
+                && !style_of(child, styles).is_some_and(|s| {
+                    s.display_detail == Some("flow-root") || crate::sizing::isolates_layout(s)
+                })
+        })
     {
         if let Some(clamp) = &mut ctx.clamp {
             clamp.remaining = boxx.clamp_lines;
@@ -1758,6 +1765,9 @@ fn layout_block_children_with_floats(
     // when the block also contains in-flow children.
     let bottom = if let Some(parent) = outer {
         floats.export_local_to(parent);
+        cursor_y
+    } else if ctx.clamp.is_some_and(|c| Some(c.owner) == boxx.node) {
+        // Floats still narrow the lines, but do not add clearance at a clamp.
         cursor_y
     } else {
         floats.max_bottom(cursor_y)

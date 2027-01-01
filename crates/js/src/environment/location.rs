@@ -92,7 +92,9 @@ fn scroll_fragment(ctx: &mut Ctx, href: &str) -> bool {
         let margin = crate::style_query::with_computed_style(&state, id, |s| {
             s.map_or(0., style::ComputedStyle::scroll_margin_top)
         });
-        set_pending_scroll((y - margin).max(0.));
+        let top = (y - margin).max(0.);
+        set_pending_scroll(top);
+        super::scroll::viewport_markers(ctx, (state.viewport_scroll_x.get(), top));
     } else if fragment.eq_ignore_ascii_case("top") {
         set_pending_scroll(0.);
     }

@@ -251,6 +251,13 @@ fn access(ctx: &mut Ctx, obj: Value, vertical: bool, set: bool, args: &[Value]) 
         Ok(Num(value))
     }
 }
+pub(super) fn viewport_markers(ctx: &mut Ctx, offset: (f32, f32)) {
+    let state = host_state(ctx);
+    let root = state.doc.borrow().root();
+    crate::forced_layout::ensure_layout_fresh(&state);
+    update_marker_target(ctx, root, offset);
+}
+
 fn update_marker_target(ctx: &mut Ctx, owner: NodeId, offset: (f32, f32)) {
     let state = host_state(ctx);
     let selected = crate::style_query::with_metric_styles(&state, None, |doc, styles| {
@@ -266,11 +273,29 @@ fn update_marker_target(ctx: &mut Ctx, owner: NodeId, offset: (f32, f32)) {
                 targets.push(target);
             }
         }
+        // An existing destination may acquire a link after the scroll
+        // (including when a group is created by a class change).
+        if targets.is_empty() && owner != doc.root() {
+            let mut pending = doc.get(owner).children.clone();
+            while let Some(id) = pending.pop() {
+                if matches!(&doc.get(id).data,dom::NodeData::Element(el) if el.id().is_some()) {
+                    targets.push(id);
+                }
+                if !styles.get(&id).is_some_and(|s| s.overflow_scrollport) {
+                    pending.extend(doc.get(id).children.iter().copied());
+                }
+            }
+        }
         if targets.is_empty() {
             return None;
         }
         let rects = state.layout_rects.borrow();
-        let &(left, top, w, h) = rects.get(&owner.0)?;
+        let (left, top, w, h) = if owner == doc.root() {
+            let (w, h, _) = style::viewport_metrics();
+            (0., 0., w, h)
+        } else {
+            *rects.get(&owner.0)?
+        };
         let (old_x, old_y) = state
             .applied_scroll
             .borrow()

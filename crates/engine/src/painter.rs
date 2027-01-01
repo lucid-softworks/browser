@@ -1773,6 +1773,21 @@ pub(crate) fn paint_box_opacity(
             corners = fb.push_corners(r, (radius - inset) * scale);
         }
     }
+    let track_clip = fb.clip;
+    if axis && b.style.scroll_tracks != [0; 2] {
+        // Hidden scrollbars still reduce the visible area of descendants
+        // that explicitly override inherited visibility.
+        let mut port = b.dimensions.padding_box();
+        let [x, y] = b.style.scroll_tracks.map(f32::from);
+        port.x += (-y).max(0.);
+        port.y += (-x).max(0.);
+        port.width = (port.width - y.abs()).max(0.);
+        port.height = (port.height - x.abs()).max(0.);
+        fb.clip = Some(intersect_clip(
+            track_clip,
+            xf_rect(xf, port.x, port.y, port.width, port.height),
+        ));
+    }
     let grid_clip = fb.clip;
     for child in &b.children {
         // Caption boxes are siblings of the grid inside the wrapper.
@@ -1829,6 +1844,7 @@ pub(crate) fn paint_box_opacity(
         );
         fb.clip = grid_clip;
     }
+    fb.clip = track_clip;
     // The opaque classic tracks cover the scrolling contents and background.
     if axis && b.style.visible && !offscreen && opacity > 0. && b.style.scroll_tracks != [0; 2] {
         let p = b.dimensions.padding_box();

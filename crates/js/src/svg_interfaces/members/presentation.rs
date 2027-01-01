@@ -233,6 +233,7 @@ fn length(ctx: &mut Ctx, el: &Value, raw: &str, nonnegative: bool) -> Js<String>
     let root = ctx.member_get(&doc, "documentElement")?;
     let metrics = Metrics {
         ch: None,
+        lh: None,
         fs: font_size(ctx, el),
         rfs: font_size(ctx, &root),
         vw: ctx
