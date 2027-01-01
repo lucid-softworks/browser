@@ -6697,8 +6697,11 @@ mod tests {
             100,
         );
         let offsets = "[label,badge].map(n=>n.getBoundingClientRect().top-control.getBoundingClientRect().top).join()";
+        // The default border box leaves 34px for the 20px label.
+        assert_eq!(e.console_eval(offsets), "8,1");
+        e.console_eval("control.style.boxSizing='content-box'");
         assert_eq!(e.console_eval(offsets), "9,1");
-        e.console_eval("control.style.height='16px'");
+        e.console_eval("control.style.boxSizing='';control.style.height='16px'");
         assert_eq!(e.console_eval(offsets), "1,1");
     }
 
