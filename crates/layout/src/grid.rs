@@ -1795,15 +1795,28 @@ pub(crate) fn layout_grid(
             };
             let width = packed.unwrap_or_else(|| {
                 let mut widths = Vec::<f32>::new();
-                for (index, item) in sub
-                    .children
-                    .iter()
-                    .filter(|c| !is_out_of_flow(c, styles))
-                    .enumerate()
-                {
-                    let column = index / p.row_span;
-                    if column == widths.len() {
-                        widths.push(0.);
+                // Column flow advances by occupied rows, not by item
+                // count. A spanning child can consume the entire column.
+                let mut cursor = 0;
+                for item in sub.children.iter().filter(|c| !is_out_of_flow(c, styles)) {
+                    let child_style = style_of(item, styles);
+                    let (row, span) =
+                        placement_to_cell(child_style.and_then(|s| s.grid_row), p.row_span);
+                    let (fixed_column, _) = placement_to_cell(
+                        child_style.and_then(|s| s.grid_column),
+                        s.grid_template_columns.len(),
+                    );
+                    let span = span.min(p.row_span);
+                    let next = cursor % p.row_span;
+                    let advance = row.map_or(next + span > p.row_span, |r| r < next);
+                    let column = fixed_column.unwrap_or(cursor / p.row_span + usize::from(advance));
+                    if fixed_column.is_none() {
+                        cursor = column * p.row_span
+                            + row.unwrap_or(if advance { 0 } else { next })
+                            + span;
+                    }
+                    if column >= widths.len() {
+                        widths.resize(column + 1, 0.);
                     }
                     let margin = item.dimensions.margin;
                     widths[column] = widths[column]
