@@ -11,6 +11,7 @@ use rune::{
 use crate::worker::{Command, Event, Snapshot, Worker};
 
 mod chrome;
+mod compositor;
 mod immersive;
 mod network;
 mod pip;
@@ -307,8 +308,10 @@ fn poll(state: &mut Browser, _time: f64, tx: &mut Tx) -> bool {
             tab.begin_console_document(snapshot.document_id);
             if let Some(frame) = &snapshot.frame {
                 if frame.sequence != tab.last_frame {
-                    tab.pixels
-                        .set(frame.width, frame.height, frame.rgba.clone());
+                    if frame.layers.is_none() {
+                        tab.pixels
+                            .set(frame.width, frame.height, frame.rgba.clone());
+                    }
                     tab.last_frame = frame.sequence;
                 }
             }
@@ -541,7 +544,16 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
         } else if tab.is_start(&tab.snapshot) {
             chrome.start_page(tab)
         } else {
-            page.pixels(&tab.pixels)
+            if tab
+                .snapshot
+                .frame
+                .as_ref()
+                .is_some_and(|f| f.layers.is_some())
+            {
+                page.effect(compositor::PAGE)
+            } else {
+                page.pixels(&tab.pixels)
+            }
         };
     }
     if !immersive {
@@ -966,6 +978,7 @@ pub fn app() -> rune::App<Browser> {
         min_size: Some((640.0, 400.0)),
         ..AppSpec::new(browser_identity::NAME, (1120.0, 800.0), init, view)
     })
+    .compositor(compositor::PageCompositor::default())
     .chrome(rune::Chrome {
         full_size_content: false,
         ..rune::Chrome::default()

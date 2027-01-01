@@ -71,11 +71,16 @@ pub enum Command {
     Close,
 }
 
+fn software_compositor() -> bool {
+    std::env::var_os("BROWSER_SOFTWARE_COMPOSITOR").is_some()
+}
+
 pub struct Frame {
     pub width: u32,
     pub height: u32,
     /// Tightly packed, straight-alpha RGBA8 pixels.
     pub rgba: Vec<u8>,
+    pub layers: Option<engine::PageLayers>,
     pub sequence: u64,
 }
 
@@ -279,6 +284,7 @@ impl Worker {
                 width: frame.width,
                 height: frame.height,
                 rgba,
+                layers: None,
                 sequence: next_sequence(),
             }));
         } else if !changed {
@@ -404,7 +410,23 @@ impl Tab {
         }
     }
 
-    fn store_frame(frame: engine::Framebuffer, snapshot: &mut Snapshot) {
+    fn paint(&mut self, pixels: Vec<u8>) {
+        let (frame, layers) = if software_compositor() {
+            (self.engine.render_reusing(pixels), None)
+        } else {
+            let (frame, layers) = self.engine.render_layers(pixels);
+            let supported = frame.width.max(frame.height) <= 8192;
+            (frame, supported.then_some(layers))
+        };
+        Self::store_frame(frame, layers, &mut self.snapshot);
+        self.snapshot.video = self.engine.take_video_layer();
+    }
+
+    fn store_frame(
+        frame: engine::Framebuffer,
+        layers: Option<engine::PageLayers>,
+        snapshot: &mut Snapshot,
+    ) {
         let row_bytes = frame.width as usize * 4;
         let rgba = if frame.stride as usize == row_bytes {
             frame.pixels
@@ -420,15 +442,14 @@ impl Tab {
             width: frame.width,
             height: frame.height,
             rgba,
+            layers,
             sequence: next_sequence(),
         }));
     }
 
     fn publish(&mut self, render: bool) {
         if render {
-            let frame = self.engine.render_owned();
-            Self::store_frame(frame, &mut self.snapshot);
-            self.snapshot.video = self.engine.take_video_layer();
+            self.paint(Vec::new());
         }
         self.snapshot.pip = if self.snapshot.loading {
             None
@@ -527,7 +548,7 @@ impl Tab {
             if self.snapshot.gateway.is_some() {
                 return;
             }
-            Self::store_frame(frame, &mut self.snapshot);
+            Self::store_frame(frame, None, &mut self.snapshot);
             self.mailbox
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -557,8 +578,7 @@ impl Tab {
             .map(|frame| frame.rgba)
             .unwrap_or_default();
         self.engine.restore_history_scroll(scroll);
-        let frame = self.engine.render_reusing(pixels);
-        Self::store_frame(frame, &mut self.snapshot);
+        self.paint(pixels);
         self.publish(false);
         self.engine.prepare_navigation();
     }
@@ -644,7 +664,7 @@ impl Tab {
             match message {
                 Some(Message::Command(Command::Close)) => break,
                 Some(Message::Barrier(reply)) => {
-                    self.engine.tick();
+                    self.engine.tick_for_presentation();
                     self.follow_page_navigation(shutdown, None);
                     self.publish(true);
                     last_tick = Instant::now();
@@ -670,14 +690,8 @@ impl Tab {
                 // Measure from the start of the turn. A slow page must not
                 // pay another whole frame interval after it finishes painting.
                 last_tick = Instant::now();
-                if self.engine.tick() {
-                    if let Some(frame) = self.engine.take_framebuffer() {
-                        Self::store_frame(frame, &mut self.snapshot);
-                        self.snapshot.video = self.engine.take_video_layer();
-                        self.publish(false);
-                    } else {
-                        self.publish(true);
-                    }
+                if self.engine.tick_for_presentation() {
+                    self.publish(true);
                 }
             }
             self.follow_page_navigation(shutdown, None);

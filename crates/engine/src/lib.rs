@@ -153,6 +153,7 @@ struct LayoutCache {
     script_scroll_y: f32,
     /// Paths to outermost viewport-fixed boxes in the cached tree.
     fixed_paths: Vec<Vec<usize>>,
+    reads_backdrop: bool,
     fixed_geometry: layout::FixedScrollGeometry,
     fixed_scroll_x: f32,
     fixed_scroll_y: f32,
@@ -372,6 +373,7 @@ pub use js::{
     WebDriverShadowError,
 };
 pub(crate) use painter::*;
+pub use painter::{PageLayers, PageSurface};
 pub use resources::*;
 pub use scripting::*;
 pub(crate) use text_helpers::*;
@@ -12775,6 +12777,7 @@ mod tests {
             &[],
             &mut 0,
             &std::collections::HashMap::new(),
+            None,
         );
 
         // The root box should exist; with the parallel layout stub it may have no children yet,
@@ -12842,6 +12845,7 @@ mod tests {
                 &[],
                 &mut 0,
                 &std::collections::HashMap::new(),
+                None,
             );
             // Sample a pixel inside the div.
             let i = (50 * fb.stride + 50 * 4) as usize;
@@ -12927,6 +12931,7 @@ mod tests {
             &[],
             &mut 0,
             &std::collections::HashMap::new(),
+            None,
         );
         fb
     }

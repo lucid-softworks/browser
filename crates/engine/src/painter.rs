@@ -1,4 +1,7 @@
 use crate::*;
+mod surfaces;
+pub(crate) use surfaces::{reads_backdrop, Collector};
+pub use surfaces::{PageLayers, PageSurface};
 
 /// Recursively paint a layout box and its children, translating every box by the fixed
 /// pixel offset `(ox, oy)` and vertically clipping to `[clip_top, clip_bottom]`.
@@ -24,6 +27,7 @@ pub(crate) fn paint_box(
     sel_ranges: &[Option<(usize, usize)>],
     run_idx: &mut usize,
     sel_styles: &HashMap<dom::NodeId, SelStyle>,
+    collector: Option<&mut Collector<'_>>,
 ) {
     // The base device-space transform is a pure translation by the scroll offset. CSS `transform`
     // declarations compose additional affines on top per-box.
@@ -50,6 +54,8 @@ pub(crate) fn paint_box(
         None,
         None,
         sel_styles,
+        collector,
+        false,
     );
 }
 
@@ -415,9 +421,69 @@ pub(crate) fn paint_box_opacity(
     ellipsis_end: Option<f32>,
     inherited_fill: Option<&dyn Fn(i32, i32) -> Color>,
     sel_styles: &HashMap<dom::NodeId, SelStyle>,
+    mut collector: Option<&mut Collector<'_>>,
+    surface_root: bool,
 ) {
+    if let Some(c) = collector.as_deref_mut().filter(|c| c.candidate(b)) {
+        let transform = Affine::for_box(b).map_or(*xf, |local| xf.then(&local));
+        let clip = intersect_clip(fb.clip, surfaces::viewport(fb));
+        if let Some(r) = surfaces::local_bounds(b, transform, fb)
+            .filter(|r| (r.w as usize * r.h as usize * 4) <= c.budget && clip.w > 0 && clip.h > 0)
+        {
+            let mut local = Framebuffer::solid(
+                r.w as u32,
+                r.h as u32,
+                Color {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 0,
+                },
+            );
+            c.budget -= local.pixels.len();
+            let offset = Affine::translate(-r.x as f32, -r.y as f32);
+            paint_box_opacity(
+                &mut local,
+                fonts,
+                b,
+                &offset,
+                0.,
+                r.h as f32,
+                images,
+                video,
+                canvas_bitmaps,
+                svg_bitmaps,
+                mask_bitmaps,
+                bg_bitmaps,
+                canvas_bg_node,
+                mask_budget,
+                1.,
+                sel_ranges,
+                run_idx,
+                (0., r.w as f32),
+                None,
+                None,
+                sel_styles,
+                None,
+                true,
+            );
+            c.split(fb);
+            c.push(
+                local,
+                transform.then(&Affine::translate(r.x as f32, r.y as f32)),
+                parent_opacity * b.style.opacity.clamp(0., 1.),
+                clip,
+                b.node.map(|n| n.0),
+            );
+            return;
+        }
+    }
     // This box's opacity multiplies into the inherited (effective) opacity for itself + subtree.
-    let opacity = parent_opacity * b.style.opacity.clamp(0.0, 1.0);
+    let opacity = if surface_root {
+        1.
+    } else {
+        parent_opacity * b.style.opacity.clamp(0.0, 1.0)
+    };
 
     let border = b.dimensions.border_box();
     let content = b.dimensions.content;
@@ -449,7 +515,7 @@ pub(crate) fn paint_box_opacity(
     // *and its whole subtree* are remapped by that affine (translate/scale exactly; rotate/skew via
     // transformed quads for fills).
     let local_xf;
-    let xf: &Affine = if let Some(transform) = Affine::for_box(b) {
+    let xf: &Affine = if let Some(transform) = Affine::for_box(b).filter(|_| !surface_root) {
         local_xf = xf.then(&transform);
         &local_xf
     } else {
@@ -1374,6 +1440,18 @@ pub(crate) fn paint_box_opacity(
             },
             text_background,
             sel_styles,
+            // A backdrop saved by an ancestor must be restored into the same buffer.
+            if corners.is_empty()
+                && layer.is_none()
+                && mask.is_none()
+                && text_background.is_none()
+                && ellipsis_end.is_none()
+            {
+                collector.as_deref_mut()
+            } else {
+                None
+            },
+            false,
         );
     }
     // Keep the thumb stationary relative to the scrollport, inside its

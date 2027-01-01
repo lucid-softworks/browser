@@ -982,6 +982,15 @@ impl Engine {
     /// Run any due timers / microtasks in the live page JS (e.g. deferred work, animation steps)
     /// and adopt the updated DOM snapshot. Returns `true` if a re-render is warranted.
     pub fn tick(&mut self) -> bool {
+        self.tick_inner(true)
+    }
+
+    /// The desktop paints dirty state immediately into page layers.
+    pub fn tick_for_presentation(&mut self) -> bool {
+        self.tick_inner(false)
+    }
+
+    fn tick_inner(&mut self, paint: bool) -> bool {
         // Make sure the JS side has up-to-date element geometry BEFORE this tick runs page script.
         // Scripts execute inside `session.tick()` and may synchronously read layout-dependent APIs
         // (`getBoundingClientRect`, `elementFromPoint`, `caretPositionFromPoint`, `caretRangeFromPoint`,
@@ -1017,7 +1026,7 @@ impl Engine {
         }
         // Headless drivers also need rendering opportunities: a subsequent animation callback
         // must observe the cost of painting the previous task, including child documents.
-        if dirty {
+        if dirty && paint {
             self.render();
         }
         dirty
