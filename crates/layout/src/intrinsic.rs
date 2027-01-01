@@ -239,16 +239,6 @@ pub(crate) fn intrinsic_width_for(
             + if search { s.font_size } else { 0. };
     }
 
-    // Vertical writing mode: the physical width is the BLOCK size — the sum of the (unwrapped) line
-    // heights — not the inline text width. Mirror the vertical branch of `layout_inline_children` so
-    // the flex cross size and the laid-out box agree.
-    if matches!(
-        style_of(boxx, styles).map(|cs| cs.writing_mode),
-        Some(mode) if mode != style::WritingMode::HorizontalTb
-    ) {
-        return edges + vertical_block_size(boxx, measurer);
-    }
-
     // Fixed tracks contribute their own breadth even when their items are
     // empty or overflow. In a vertical grid the rows run along physical x.
     if let Some(cs) = style_of(boxx, styles)
@@ -274,6 +264,16 @@ pub(crate) fn intrinsic_width_for(
                 return edges + width + gap * (tracks.len() - 1) as f32;
             }
         }
+    }
+
+    // Vertical writing mode: the physical width is the BLOCK size — the sum of the (unwrapped) line
+    // heights — not the inline text width. Mirror the vertical branch of `layout_inline_children` so
+    // the flex cross size and the laid-out box agree.
+    if matches!(
+        style_of(boxx, styles).map(|cs| cs.writing_mode),
+        Some(mode) if mode != style::WritingMode::HorizontalTb
+    ) {
+        return edges + vertical_block_size(boxx, measurer);
     }
 
     // An auto-sized grid contributes the widest item

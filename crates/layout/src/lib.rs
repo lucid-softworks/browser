@@ -8079,6 +8079,24 @@ mod tests {
     }
 
     #[test]
+    fn vertical_inline_grid_uses_fixed_rows_and_aligns_positioned_items() {
+        let mut doc = dom::Document::new();
+        let outer = doc.append_element(doc.root(), "div");
+        let grid = doc.append_element(outer, "div");
+        set_attr(&mut doc,grid,"style","position:relative;display:inline-grid;writing-mode:vertical-rl;grid:150px 100px / 100px 150px");
+        let item = doc.append_element(grid, "div");
+        set_attr(&mut doc,item,"style","position:absolute;grid-area:1/1/2/2;width:10px;height:60px;justify-self:right;align-self:start");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 600., 400., &Stub, &HashMap::new(), None);
+        let parent = rect_of(&tree, grid);
+        let child = rect_of(&tree, item);
+        assert_eq!(
+            (parent.width, child.x - parent.x, child.y - parent.y),
+            (250., 240., 40.)
+        );
+    }
+
+    #[test]
     fn grid_item_edges_use_the_area_inline_size() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");

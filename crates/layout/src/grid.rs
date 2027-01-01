@@ -73,6 +73,8 @@ pub(crate) fn alignment_offset(
             "center" => return free * 0.5,
             "left" if horizontal => false,
             "right" if horizontal => true,
+            "right" => !reversed,
+            "baseline" if alignment.starts_with("last ") => !reversed,
             "self-start" => reversed_axis(item, horizontal),
             "self-end" => !reversed_axis(item, horizontal),
             "end" | "flex-end" => !reversed,
