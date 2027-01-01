@@ -3,7 +3,6 @@ use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_WATCH_ID: AtomicU64 = AtomicU64::new(1);
 
-const FULLSCREEN_EL: &str = "remote.fullscreenElement";
 fn page_origin(ctx: &mut Ctx) -> String {
     let url = host_state(ctx).page_url.borrow().clone();
     wurl::Url::parse(&url)
@@ -307,63 +306,87 @@ fn install_geolocation_api(ctx: &mut Ctx, nav: &Value) -> Js<()> {
 
 // Fullscreen API (Element.requestFullscreen, document.exitFullscreen, fullscreenElement)
 
-fn set_fullscreen_element(ctx: &mut Ctx, el: Value) -> Js<()> {
-    let g = ctx.global_this();
-    let entered = !matches!(el, Null | Undefined);
-    ctx.set_realm_value_for_host(&g, FULLSCREEN_EL, el.clone());
-    if let Some(handler) = host_context::fullscreen_handler() {
-        handler(entered);
-    }
-    let doc = global(ctx, "document")?;
+fn fullscreen_change(ctx: &mut Ctx, target: Value) -> Js {
     let ev = event(
         ctx,
         "Event",
         "fullscreenchange",
         &[("bubbles", Bool(true)), ("cancelable", Bool(false))],
     )?;
-    if entered && el.as_obj().is_some() {
-        let _ = invoke(ctx, &el, "dispatchEvent", std::slice::from_ref(&ev));
-    } else if doc.as_obj().is_some() {
-        let _ = invoke(ctx, &doc, "dispatchEvent", std::slice::from_ref(&ev));
+    let _ = invoke(ctx, &target, "dispatchEvent", &[ev]);
+    Ok(Undefined)
+}
+
+/// Release the shell even when the old realm can no longer run script.
+pub(crate) fn clear_fullscreen(state: &HostState) -> bool {
+    if state.fullscreen_element.take().is_none() {
+        return false;
     }
-    Ok(())
+    if let Some(handler) = host_context::fullscreen_handler() {
+        handler(false);
+    }
+    true
+}
+
+/// Check after the mutation so replacing children preserves a fullscreen
+/// container and any shadow tree that remains attached to it.
+pub(crate) fn exit_if_detached(ctx: &mut Ctx, state: &HostState) {
+    let Some(target) = state.fullscreen_element.get() else {
+        return;
+    };
+    if state.doc.borrow().in_document(target) {
+        return;
+    }
+    clear_fullscreen(state);
+    // The getter must change immediately, but listeners must see the completed mutation.
+    let task = ctx.new_native_fn(
+        "fullscreenchange",
+        0,
+        Rc::new(|ctx, _, _| {
+            let doc = global(ctx, "document")?;
+            fullscreen_change(ctx, doc)
+        }),
+    );
+    let _ = crate::timers::queue_task(ctx, task);
 }
 
 pub(crate) fn exit_fullscreen(ctx: &mut Ctx) -> Js {
     let _host = enter_host(ctx);
-    let g = ctx.global_this();
-    let current = ctx.realm_value_for_host(&g, FULLSCREEN_EL).unwrap_or(Null);
-    if !matches!(current, Null | Undefined) {
-        set_fullscreen_element(ctx, Null)?;
+    if clear_fullscreen(&host_state(ctx)) {
+        let doc = global(ctx, "document")?;
+        fullscreen_change(ctx, doc)?;
     }
     Ok(Undefined)
 }
 
 fn install_fullscreen_api(ctx: &mut Ctx) -> Js<()> {
-    let g = ctx.global_this();
-    ctx.set_realm_value_for_host(&g, FULLSCREEN_EL, Null);
     let el_proto = prototype(ctx, "Element")?;
     let req_fs = ctx.new_native_fn(
         "requestFullscreen",
         0,
         Rc::new(|ctx, this, _| {
             let _host = enter_host(ctx);
-            let connected = nodes::check(ctx, &this).ok().flatten().is_some_and(|id| {
-                let state = host_state(ctx);
+            let state = host_state(ctx);
+            let connected = nodes::check(ctx, &this).ok().flatten().filter(|&id| {
                 let doc = state.doc.borrow();
                 id.0 < doc.len()
                     && matches!(doc.get(id).data, dom::NodeData::Element(_))
                     && doc.in_document(id)
             });
-            if !connected {
+            let Some(id) = connected else {
                 let err = ctx.make_error("TypeError", "Expected an element in the active document");
                 return promise(ctx, Err(err));
-            }
+            };
             if !navigator::consume_activation(ctx)? {
                 let err = ctx.make_error("TypeError", "Fullscreen requires user activation");
                 return promise(ctx, Err(err));
             }
-            set_fullscreen_element(ctx, this)?;
+            if state.fullscreen_element.replace(Some(id)).is_none() {
+                if let Some(handler) = host_context::fullscreen_handler() {
+                    handler(true);
+                }
+            }
+            fullscreen_change(ctx, this)?;
             promise(ctx, Ok(Undefined))
         }),
     );
@@ -374,10 +397,9 @@ fn install_fullscreen_api(ctx: &mut Ctx) -> Js<()> {
         let get_el = ctx.new_native_fn(
             "get fullscreenElement",
             0,
-            Rc::new(|ctx, _, _| {
-                Ok(ctx
-                    .realm_value_for_host(&ctx.global_this(), FULLSCREEN_EL)
-                    .unwrap_or(Null))
+            Rc::new(|ctx, _, _| match host_state(ctx).fullscreen_element.get() {
+                Some(id) => creation::document::wrap(ctx, id),
+                None => Ok(Null),
             }),
         );
         ctx.define_accessor_value(&doc, "fullscreenElement", Some(get_el), None, true);

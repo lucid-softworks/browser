@@ -477,6 +477,7 @@ pub(crate) fn set_html(ctx: &mut Ctx, target: NodeId, args: &[Value]) -> Js {
         }
     }
     drop(doc);
+    remote::exit_if_detached(ctx, &state);
     state.note_document_names(target);
     Ok(Undefined)
 }

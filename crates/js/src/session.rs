@@ -1736,6 +1736,9 @@ pub(crate) fn session_thread_main(
             break;
         }
     }
+    // Retire the shell state before acknowledging Stop. A canceled navigation or
+    // download handoff keeps this session running and never reaches this point.
+    environment::remote::clear_fullscreen(&host_state(engine.ctx()));
     // Loop ended (Stop or sender dropped). Drop worker realms + the page-context handle BEFORE the
     // engine so the thread-local doesn't outlive the engine it holds handles into.
     crate::clear_workers(engine.ctx());

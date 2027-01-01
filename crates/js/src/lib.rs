@@ -93,6 +93,7 @@ struct MutationRec {
 /// Callbacks recover an Rc through host_state; RefCell permits DOM mutation on the session thread.
 struct HostState {
     // Only active links from the last author-sheet collection in this document.
+    fullscreen_element: Cell<Option<dom::NodeId>>,
     pip_activation: Cell<bool>,
     pip_sequence: Cell<u64>,
     linked_css: RefCell<LinkedCss>,
@@ -308,6 +309,7 @@ impl HostState {
     ) -> Rc<Self> {
         Rc::new(HostState {
             webdriver_roots: RefCell::default(),
+            fullscreen_element: Cell::new(None),
             pip_activation: Cell::new(false),
             pip_sequence: Cell::new(0),
             linked_css: RefCell::default(),
@@ -8127,6 +8129,33 @@ mod tests {
             "true"
         );
         assert_eq!(*changes.lock().unwrap(), [true]);
+        assert_eq!(
+            session
+                .repl_eval("target.remove(); document.fullscreenElement === null")
+                .0,
+            "true"
+        );
+        assert_eq!(*changes.lock().unwrap(), [true, false]);
+        session
+            .repl_eval("document.exitFullscreen(); document.documentElement.appendChild(target)");
+        assert_eq!(*changes.lock().unwrap(), [true, false]);
+        session.dispatch_event(body.0, "click", 0., 0.);
+        assert_eq!(
+            session
+                .repl_eval("target.innerHTML = '<p>new</p>'; document.fullscreenElement === target")
+                .0,
+            "true"
+        );
+        assert_eq!(
+            session
+                .repl_eval(
+                    "target.parentNode.textContent = ''; document.fullscreenElement === null"
+                )
+                .0,
+            "true"
+        );
+        drop(session);
+        assert_eq!(*changes.lock().unwrap(), [true, false, true, false]);
     }
 
     #[test]
