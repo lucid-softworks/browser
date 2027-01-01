@@ -1577,6 +1577,16 @@ pub(crate) fn layout_grid(
                 maxima[i] = maxima[i].max(planned_max[local]);
             }
         }
+        // A spanning minimum distributed beyond the other tracks'
+        // growth limits increases the base itself, even when the
+        // container is too narrow to maximize the tracks later.
+        for (i, track) in col_tracks.iter_mut().enumerate() {
+            if let style::TrackSize::MinIntrinsic(floor) = track {
+                if minima[i] > initial_min[i] {
+                    *floor = floor.max(minima[i]);
+                }
+            }
+        }
     }
     if shared_columns
         && cs.display == style::Display::InlineGrid
