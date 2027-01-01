@@ -1593,7 +1593,7 @@ pub(crate) fn flex_item_baseline(
         style_of(item, styles).map(|cs| cs.display),
         Some(style::Display::Grid | style::Display::InlineGrid)
     ) {
-        if let Some(b) = grid_baseline(item, last, styles) {
+        if let Some(b) = grid_baseline(item, last, styles, line_baseline) {
             return b - top;
         }
     }
@@ -1632,10 +1632,11 @@ pub(crate) fn flex_item_baseline(
 /// (grouped by border-box top) that participate in baseline alignment — i.e. whose resolved
 /// `align-self` is `[first|last] baseline`, not start/center/end/stretch — the deepest first-line
 /// baseline. `None` if no such item.
-pub(crate) fn grid_baseline(
+fn grid_baseline(
     item: &LayoutBox,
     last: bool,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    line_baseline: &dyn Fn(&LayoutBox) -> f32,
 ) -> Option<f32> {
     // Grid placement identifies the first or last occupied track and
     // gives matching baseline participants priority within that track.
@@ -1655,8 +1656,13 @@ pub(crate) fn grid_baseline(
             return Some(border.y + border.height);
         }
         return Some(
-            nth_line_baseline(child, if last { u32::MAX } else { 1 }, styles)
-                .unwrap_or(border.y + border.height),
+            measured_line_baseline(
+                child,
+                if last { u32::MAX } else { 1 },
+                styles,
+                line_baseline,
+            )
+            .unwrap_or(border.y + border.height),
         );
     }
     shared_grid_baseline(item, last, styles)
