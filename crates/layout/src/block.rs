@@ -2081,7 +2081,11 @@ pub(crate) fn resolve_out_of_flow(
                 } else {
                     grid_cb.unwrap_or(ctx.positioned)
                 };
-                let static_rect = grid_cb.unwrap_or(parent_content);
+                let static_rect = if is_grid_parent {
+                    grid_cb.unwrap_or(parent_content)
+                } else {
+                    parent_content
+                };
                 let grid_style = is_grid_parent.then(|| style_of(boxx, styles)).flatten();
                 let anchors = anchors.get_or_insert_with(|| anchors::Anchors::new(boxx, styles));
                 let child = &mut boxx.children[i];
@@ -2280,6 +2284,10 @@ fn layout_position_candidate(
     measurer: &dyn TextMeasurer,
     cs: &style::ComputedStyle,
 ) {
+    resolve_padding(boxx, cs, cb.width);
+    let rtl_static = ctx.parent_flow == (style::WritingMode::HorizontalTb, style::Direction::Rtl)
+        && flex_align.is_none()
+        && inline_static.is_some();
     let mut margin = boxx.dimensions.margin;
     let border = boxx.dimensions.border;
     let padding = boxx.dimensions.padding;
@@ -2448,7 +2456,16 @@ fn layout_position_candidate(
         } else {
             // A single specified inset consumes space on the anchored side.
             // Opposing insets use the stretch branch above.
-            let inset = inset_left.or(inset_right).unwrap_or_default();
+            let inset = inset_left.or(inset_right).unwrap_or_else(|| {
+                // A descendant can start before its containing grid area.
+                // Available space extends from that static position to
+                // the opposite edge, including a negative start inset.
+                if rtl_static {
+                    cb.x + cb.width - parent_content.x - parent_content.width
+                } else {
+                    inline_static.map_or(0., |(x, _)| x - cb.x)
+                }
+            });
             let available = (cb.width - horizontal - inset).max(0.);
             if preferred <= available {
                 preferred
@@ -2496,7 +2513,12 @@ fn layout_position_candidate(
     let margin_box_w = content_width + horizontal;
     let (writing_mode, direction) = ctx.parent_flow;
     let vertical_static = writing_mode != style::WritingMode::HorizontalTb && flex_align.is_none();
-    let margin_left_x = if let Some(l) = inset_left {
+    // In an over-constrained absolute box, the containing block's
+    // direction determines which horizontal inset wins.
+    let rtl = ctx.positioned_grid.map_or(direction, |grid| grid.direction) == style::Direction::Rtl;
+    let margin_left_x = if let Some(r) = inset_right.filter(|_| rtl) {
+        cb.x + cb.width - r - margin_box_w
+    } else if let Some(l) = inset_left {
         cb.x + l
     } else if let Some(r) = inset_right {
         cb.x + cb.width - r - margin_box_w
@@ -2510,6 +2532,8 @@ fn layout_position_candidate(
             flex_align_offset(align, free)
         };
         parent_content.x + off
+    } else if rtl_static {
+        parent_content.x + parent_content.width - margin_box_w
     } else if writing_mode.block_reversed() {
         inline_static
             .map(|(x, _)| x)
@@ -2692,7 +2716,7 @@ fn layout_position_candidate(
     } else {
         mb.y
     };
-    let mb_left = if horiz_auto && !vertical_static {
+    let mb_left = if horiz_auto && !vertical_static && !rtl_static {
         inline_static.map(|(x, _)| x).unwrap_or(parent_content.x)
     } else {
         mb.x
