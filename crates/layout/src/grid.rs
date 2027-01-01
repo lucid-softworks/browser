@@ -54,7 +54,7 @@ fn reversed_axis(style: &style::ComputedStyle, horizontal: bool) -> bool {
     }
 }
 
-fn alignment_offset(
+pub(crate) fn alignment_offset(
     item: &style::ComputedStyle,
     parent: &style::ComputedStyle,
     horizontal: bool,
@@ -268,6 +268,18 @@ pub(crate) fn layout_grid(
     let container_h = assigned_height
         .or_else(|| explicit_height(boxx, styles))
         .or_else(|| (cs.height_pct.is_some() && content.height > 0.).then_some(content.height));
+    // The sizing passes operate in physical x/y coordinates. Map logical
+    // tracks and placements at the boundary, then restore CSSOM axis order.
+    let vertical = cs.writing_mode != style::WritingMode::HorizontalTb;
+    let x_placement = |s: &style::ComputedStyle| if vertical { s.grid_row } else { s.grid_column };
+    let y_placement = |s: &style::ComputedStyle| if vertical { s.grid_column } else { s.grid_row };
+    if vertical {
+        std::mem::swap(&mut cs.grid_template_rows, &mut cs.grid_template_columns);
+        std::mem::swap(&mut cs.grid_auto_rows, &mut cs.grid_auto_columns);
+        std::mem::swap(&mut cs.row_gap, &mut cs.column_gap);
+        cs.gap_fractions.swap(0, 1);
+        std::mem::swap(&mut cs.align_content_css, &mut cs.justify_content_css);
+    }
     cs.row_gap += cs.gap_fractions[0].unwrap_or_default() * container_h.unwrap_or_default();
     cs.column_gap += cs.gap_fractions[1].unwrap_or_default() * content.width;
     if let Some(area) = boxx.subgrid_rows.take() {
@@ -320,14 +332,19 @@ pub(crate) fn layout_grid(
     let mut col_tracks =
         expand_auto_repeat_tracks(&cs.grid_template_columns, content.width, cs.column_gap);
     if let Some(areas) = &cs.grid_areas {
-        col_tracks.resize(col_tracks.len().max(areas.columns), style::TrackSize::Auto);
+        col_tracks.resize(
+            col_tracks
+                .len()
+                .max(if vertical { areas.rows } else { areas.columns }),
+            style::TrackSize::Auto,
+        );
     }
     let before_cols = prepend_implicit_tracks(
         &mut col_tracks,
         &cs.grid_auto_columns,
         items
             .iter()
-            .filter_map(|&i| style_of(&boxx.children[i], styles)?.grid_column),
+            .filter_map(|&i| x_placement(style_of(&boxx.children[i], styles)?)),
     );
     let col_start = col_tracks.len();
     if col_tracks.is_empty() {
@@ -340,30 +357,37 @@ pub(crate) fn layout_grid(
     let mut explicit_rows =
         expand_auto_repeat_tracks(&cs.grid_template_rows, content.height, cs.row_gap);
     if let Some(areas) = &cs.grid_areas {
-        explicit_rows.resize(explicit_rows.len().max(areas.rows), style::TrackSize::Auto);
+        explicit_rows.resize(
+            explicit_rows
+                .len()
+                .max(if vertical { areas.columns } else { areas.rows }),
+            style::TrackSize::Auto,
+        );
     }
     let before_rows = prepend_implicit_tracks(
         &mut explicit_rows,
         &cs.grid_auto_rows,
         items
             .iter()
-            .filter_map(|&i| style_of(&boxx.children[i], styles)?.grid_row),
+            .filter_map(|&i| y_placement(style_of(&boxx.children[i], styles)?)),
     );
     let flow = cs
         .extra_properties
         .get("grid-auto-flow")
         .map_or("row", String::as_str);
-    let column_flow = flow.starts_with("column") && !cs.grid_lanes;
+    let column_flow = (flow.starts_with("column") ^ vertical) && !cs.grid_lanes;
     let dense = flow.ends_with("dense");
     let direction = cs
         .extra_properties
         .get("grid-lanes-direction")
         .map_or("normal", String::as_str);
     let row_lanes = cs.grid_lanes
-        && (direction.starts_with("row")
-            || (direction == "normal"
-                && !explicit_rows.is_empty()
-                && cs.grid_template_columns.is_empty()));
+        && if direction == "normal" {
+            !explicit_rows.is_empty() && cs.grid_template_columns.is_empty()
+                || vertical && explicit_rows.is_empty() && cs.grid_template_columns.is_empty()
+        } else {
+            direction.starts_with("row") ^ vertical
+        };
     let track_reverse = cs.grid_lanes && direction.contains("track-reverse");
     let fill_reverse = cs.grid_lanes && direction.contains("fill-reverse");
     let num_rows = explicit_rows.len().max(1);
@@ -413,7 +437,7 @@ pub(crate) fn layout_grid(
             items
                 .iter()
                 .filter_map(|&i| {
-                    let placement = style_of(&boxx.children[i], styles)?.grid_row;
+                    let placement = y_placement(style_of(&boxx.children[i], styles)?);
                     let (start, span) =
                         placement_to_cell(shift_positive(placement, before_rows), num_rows);
                     Some(start.unwrap_or_default() + span)
@@ -435,8 +459,10 @@ pub(crate) fn layout_grid(
         let Some(cs) = style_of(&boxx.children[i], styles) else {
             return (2, 0);
         };
-        let row = placement_to_cell(cs.grid_row, num_rows).0.is_some();
-        let col = placement_to_cell(cs.grid_column, explicit_cols).0.is_some();
+        let row = placement_to_cell(y_placement(cs), num_rows).0.is_some();
+        let col = placement_to_cell(x_placement(cs), explicit_cols)
+            .0
+            .is_some();
         let locked = if column_flow { col } else { row };
         let phase = if row && col {
             0
@@ -455,9 +481,12 @@ pub(crate) fn layout_grid(
             continue;
         };
         let (start, span) = if column_flow {
-            placement_to_cell(shift_positive(item.grid_row, before_rows), num_rows)
+            placement_to_cell(shift_positive(y_placement(item), before_rows), num_rows)
         } else {
-            placement_to_cell(shift_positive(item.grid_column, before_cols), explicit_cols)
+            placement_to_cell(
+                shift_positive(x_placement(item), before_cols),
+                explicit_cols,
+            )
         };
         minor_count = minor_count.max(start.unwrap_or_default() + span);
     }
@@ -465,9 +494,11 @@ pub(crate) fn layout_grid(
         let child = &mut boxx.children[i];
         let ccs = style_of(child, styles).cloned().unwrap_or_default();
         // Explicit placement?
-        let (col, col_span) =
-            placement_to_cell(shift_positive(ccs.grid_column, before_cols), explicit_cols);
-        let (row_opt, row_span) = match ccs.grid_row {
+        let (col, col_span) = placement_to_cell(
+            shift_positive(x_placement(&ccs), before_cols),
+            explicit_cols,
+        );
+        let (row_opt, row_span) = match y_placement(&ccs) {
             Some(p) => placement_to_cell(shift_positive(Some(p), before_rows), num_rows.max(1)),
             None => (None, 1),
         };
@@ -796,7 +827,8 @@ pub(crate) fn layout_grid(
         content.width = clamp_width(boxx, natural_width, content.width, styles);
         boxx.dimensions.content.width = content.width;
     }
-    let rtl = cs.direction == style::Direction::Rtl;
+    let rtl = reversed_axis(&cs, true);
+    let reverse_y = reversed_axis(&cs, false);
     let (lead, distributed) = if row_lanes {
         (0., 0.)
     } else {
@@ -888,7 +920,7 @@ pub(crate) fn layout_grid(
         let mut y = 0.;
         let mut fixed = None;
         if column_lanes {
-            let placement = style_of(&boxx.children[p.idx], styles).and_then(|s| s.grid_column);
+            let placement = style_of(&boxx.children[p.idx], styles).and_then(x_placement);
             fixed = placement_to_cell(shift_positive(placement, before_cols), explicit_cols).0;
             (p.col, y) = select_lane(
                 &lane_ends,
@@ -903,7 +935,11 @@ pub(crate) fn layout_grid(
         let item = &mut boxx.children[p.idx];
         if style_of(item, styles).is_some_and(|s| {
             s.extra_properties
-                .get("grid-template-columns")
+                .get(if s.writing_mode == style::WritingMode::HorizontalTb {
+                    "grid-template-columns"
+                } else {
+                    "grid-template-rows"
+                })
                 .is_some_and(|v| v == "subgrid")
         }) {
             let end = (p.col + p.col_span).min(num_cols);
@@ -1169,14 +1205,18 @@ pub(crate) fn layout_grid(
 
     let mut geometry = GridGeometry {
         tracks: Default::default(),
-        column_lines: match cs.direction {
-            style::Direction::Ltr => col_x.iter().map(|x| content.x + *x).collect(),
-            style::Direction::Rtl => col_x
+        column_lines: match rtl {
+            false => col_x.iter().map(|x| content.x + *x).collect(),
+            true => col_x
                 .iter()
                 .map(|x| content.x + content.width - *x)
                 .collect(),
         },
-        row_lines: row_y.iter().map(|y| content.y + *y).collect(),
+        row_lines: row_y
+            .iter()
+            .map(|y| content.y + if reverse_y { total_h - *y } else { *y })
+            .collect(),
+        writing_mode: cs.writing_mode,
         direction: cs.direction,
     };
 
@@ -1248,6 +1288,9 @@ pub(crate) fn layout_grid(
                     }
                 }
             }
+        }
+        if reverse_y {
+            cell_y = content.y + total_h - (cell_y - content.y) - h;
         }
         let child = &mut boxx.children[p.idx];
         let ccs = style_of(child, styles).cloned().unwrap_or_default();
@@ -1348,7 +1391,11 @@ pub(crate) fn layout_grid(
         };
         if ccs
             .extra_properties
-            .get("grid-template-rows")
+            .get(if ccs.writing_mode == style::WritingMode::HorizontalTb {
+                "grid-template-rows"
+            } else {
+                "grid-template-columns"
+            })
             .is_some_and(|v| v == "subgrid")
         {
             child.subgrid_rows = Some(Box::new((row_heights[p.row..end_row].to_vec(), cs.row_gap)));
@@ -1364,7 +1411,11 @@ pub(crate) fn layout_grid(
         );
     }
 
-    geometry.tracks = [col_widths, row_heights];
+    geometry.tracks = if vertical {
+        [row_heights, col_widths]
+    } else {
+        [col_widths, row_heights]
+    };
     boxx.grid_geometry = Some(geometry);
 
     total_h
@@ -1985,19 +2036,32 @@ pub(crate) fn abspos_grid_containing_block(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<Rect> {
     let cs = style_of(child, styles)?;
+    let vertical = geometry.writing_mode != style::WritingMode::HorizontalTb;
     let (left, right) = grid_axis_edges(
-        cs.grid_column,
+        if vertical {
+            cs.grid_row
+        } else {
+            cs.grid_column
+        },
         &geometry.column_lines,
         pad.x,
         pad.x + pad.width,
-        geometry.direction == style::Direction::Ltr,
+        if vertical {
+            !geometry.writing_mode.block_reversed()
+        } else {
+            geometry.direction == style::Direction::Ltr
+        },
     );
     let (top, bottom) = grid_axis_edges(
-        cs.grid_row,
+        if vertical {
+            cs.grid_column
+        } else {
+            cs.grid_row
+        },
         &geometry.row_lines,
         pad.y,
         pad.y + pad.height,
-        true,
+        !vertical || !geometry.writing_mode.inline_reversed(geometry.direction),
     );
     Some(Rect {
         x: left,

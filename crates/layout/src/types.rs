@@ -54,6 +54,7 @@ fn expand(r: Rect, e: Edges) -> Rect {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GridGeometry {
     pub tracks: [Vec<f32>; 2],
+    pub writing_mode: style::WritingMode,
     pub column_lines: Vec<f32>,
     pub row_lines: Vec<f32>,
     pub direction: style::Direction,

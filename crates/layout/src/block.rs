@@ -2010,6 +2010,7 @@ pub(crate) fn resolve_out_of_flow(
                     grid_cb.unwrap_or(ctx.positioned)
                 };
                 let static_rect = grid_cb.unwrap_or(parent_content);
+                let grid_style = is_grid_parent.then(|| style_of(boxx, styles)).flatten();
                 let anchors = anchors.get_or_insert_with(|| anchors::Anchors::new(boxx, styles));
                 let child = &mut boxx.children[i];
                 layout_out_of_flow(
@@ -2038,6 +2039,45 @@ pub(crate) fn resolve_out_of_flow(
                     styles,
                     measurer,
                 );
+                // A static grid may have an outer positioning ancestor.
+                // Keep explicit insets relative to that ancestor, but align
+                // each auto-inset pair inside the grid's static rectangle.
+                if let (Some(parent), Some(item)) = (grid_style, style_of(child, styles)) {
+                    let bounds = child.dimensions.margin_box();
+                    let dx = if item.left.is_none()
+                        && item.right.is_none()
+                        && item.left_spec == style::InsetValue::Auto
+                        && item.right_spec == style::InsetValue::Auto
+                    {
+                        static_rect.x - bounds.x
+                            + crate::grid::alignment_offset(
+                                item,
+                                parent,
+                                true,
+                                static_rect.width - bounds.width,
+                            )
+                    } else {
+                        0.
+                    };
+                    let dy = if item.top.is_none()
+                        && item.bottom.is_none()
+                        && item.top_spec == style::InsetValue::Auto
+                        && item.bottom_spec == style::InsetValue::Auto
+                    {
+                        static_rect.y - bounds.y
+                            + crate::grid::alignment_offset(
+                                item,
+                                parent,
+                                false,
+                                static_rect.height - bounds.height,
+                            )
+                    } else {
+                        0.
+                    };
+                    if dx != 0. || dy != 0. {
+                        translate_layout_subtree(child, dx, dy);
+                    }
+                }
                 anchors.add(child, styles);
             }
             // In-flow sibling (static / relative / sticky): advance the inline cursor past its

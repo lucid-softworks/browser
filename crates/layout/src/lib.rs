@@ -7152,6 +7152,37 @@ mod tests {
     }
 
     #[test]
+    fn grid_vertical_tracks_use_logical_lines_and_physical_sizes() {
+        for (mode, direction, x, y) in [
+            ("vertical-lr", "ltr", 45., 33.),
+            ("vertical-rl", "ltr", 0., 33.),
+            ("vertical-rl", "rtl", 0., 0.),
+            ("sideways-lr", "ltr", 45., 0.),
+        ] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, grid, "style", &format!(
+                "display:grid;writing-mode:{mode};direction:{direction};grid:40px 60px / 30px 20px;gap:5px 3px;width:105px;height:53px"
+            ));
+            let item = doc.append_element(grid, "div");
+            set_attr(&mut doc, item, "style", "grid-area:2 / 2");
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 300., &Stub, &HashMap::new(), None);
+            let grid = find_box(&tree, &|b| b.node == Some(grid)).unwrap();
+            let rect = grid.children[0].dimensions.content;
+            assert_eq!(
+                (rect.x, rect.y, rect.width, rect.height),
+                (x, y, 60., 20.),
+                "{mode} {direction}"
+            );
+            assert_eq!(
+                grid.grid_geometry.as_ref().unwrap().tracks,
+                [vec![30., 20.], vec![40., 60.]]
+            );
+        }
+    }
+
+    #[test]
     fn grid_distributes_free_space_in_gutters_and_mirrors_rtl_columns() {
         for (distribution, first, second) in [
             ("space-between", 0., 180.),
