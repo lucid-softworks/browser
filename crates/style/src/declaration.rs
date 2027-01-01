@@ -2273,8 +2273,8 @@ pub(crate) fn apply_declaration(
         }
         style.extra_properties.insert(prop.to_string(), computed);
     }
-    if prop.starts_with("grid-") {
-        crate::grid_lines::remember(style, parent, prop, val);
+    if prop.starts_with("grid-") && !crate::grid_lines::remember(style, parent, prop, val) {
+        return;
     }
     match prop {
         "contain-intrinsic-width" => {

@@ -81,11 +81,18 @@ fn computed_line(value: &str) -> Option<String> {
     Some(fields.join(" "))
 }
 
-pub(crate) fn remember(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &str) {
+/// Reject invalid placement declarations before either CSSOM or layout
+/// can apply a partial shorthand. Other grid properties pass through.
+pub(crate) fn remember(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    name: &str,
+    value: &str,
+) -> bool {
     let names = longhands(name);
     let names = if names.is_empty() {
         if !AREA_LINES.contains(&name) {
-            return;
+            return true;
         }
         std::slice::from_ref(&name)
     } else {
@@ -103,17 +110,17 @@ pub(crate) fn remember(style: &mut ComputedStyle, parent: &ComputedStyle, name: 
             };
             style.extra_properties.insert(key.into(), val);
         }
-        return;
+        return true;
     }
     let Some(mut fields) = value
         .split('/')
         .map(computed_line)
         .collect::<Option<Vec<_>>>()
     else {
-        return;
+        return false;
     };
     if fields.len() > names.len() {
-        return;
+        return false;
     }
     while fields.len() < names.len() {
         let from = usize::from(fields.len() == 3);
@@ -122,6 +129,7 @@ pub(crate) fn remember(style: &mut ComputedStyle, parent: &ComputedStyle, name: 
     for (&key, val) in names.iter().zip(fields) {
         style.extra_properties.insert(key.into(), val);
     }
+    true
 }
 
 pub(crate) fn shorthand(style: &ComputedStyle, name: &str) -> String {

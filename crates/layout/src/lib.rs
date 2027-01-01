@@ -7061,6 +7061,15 @@ mod tests {
     }
 
     #[test]
+    fn invalid_grid_span_rejects_both_sides_of_the_shorthand() {
+        let rects = grid_item_rects(
+            "display:grid;grid-template-columns:30px 40px",
+            &[("", ""), ("grid-column:span / span 3;grid-row:1", "")],
+        );
+        assert_eq!((rects[1].x, rects[1].width), (0., 30.));
+    }
+
+    #[test]
     fn grid_fractional_rows_resolve_against_their_intrinsic_extent() {
         let rects = grid_item_rects(
             "display:grid;grid-template-rows:repeat(2,minmax(0,0.4fr))",
