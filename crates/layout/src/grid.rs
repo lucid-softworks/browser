@@ -793,6 +793,7 @@ pub(crate) fn layout_grid(
                 .fold(0., f32::max)
         },
     );
+    let sized_columns = col_tracks.len();
     if let Some(areas) = cs
         .grid_areas
         .as_ref()
@@ -850,6 +851,7 @@ pub(crate) fn layout_grid(
                 .fold(0., f32::max)
         },
     );
+    let sized_rows = explicit_rows.len();
     if let Some(areas) = cs
         .grid_areas
         .as_ref()
@@ -1174,15 +1176,17 @@ pub(crate) fn layout_grid(
         row_tmpl.push(style::TrackSize::Auto);
     }
 
-    // Size newly created implicit columns using the existing Auto track policy.
+    // Tracks created by grid-template-areas belong to the explicit grid
+    // for placement, but their sizes come from the same repeating list as
+    // implicit tracks. Start that list after the last authored size.
     col_tracks.resize(num_cols, style::TrackSize::Auto);
-    for (track, size) in col_tracks[col_start..]
+    for (track, size) in col_tracks[before_cols + sized_columns..]
         .iter_mut()
         .zip(cs.grid_auto_columns.iter().cycle())
     {
         *track = *size;
     }
-    for (track, size) in row_tmpl[explicit_rows.len()..]
+    for (track, size) in row_tmpl[before_rows + sized_rows..]
         .iter_mut()
         .zip(cs.grid_auto_rows.iter().cycle())
     {

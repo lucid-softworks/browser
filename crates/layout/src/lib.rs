@@ -7219,6 +7219,23 @@ mod tests {
     }
 
     #[test]
+    fn grid_area_tracks_continue_into_implicit_auto_size_lists() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, grid, "style", "display:grid;grid-template-columns:10px;grid-template-areas:'a b' 'c d';grid-auto-columns:30px 40px;grid-auto-rows:20px 25px");
+        let named = doc.append_element(grid, "div");
+        set_attr(&mut doc, named, "style", "grid-area:d");
+        let implicit = doc.append_element(grid, "div");
+        set_attr(&mut doc, implicit, "style", "grid-area:3/3");
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let r = rect_of(&root, named);
+        assert_eq!((r.x, r.y, r.width, r.height), (10., 20., 30., 25.));
+        let r = rect_of(&root, implicit);
+        assert_eq!((r.x, r.y, r.width, r.height), (40., 45., 40., 20.));
+    }
+
+    #[test]
     fn grid_implicit_tracks_include_spans_and_end_only_placement() {
         for (placement, expected_x, expected_width) in [
             ("auto / 3", 40., 40.),
