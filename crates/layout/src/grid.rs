@@ -652,6 +652,10 @@ pub(crate) fn layout_grid(
     let mut content = boxx.dimensions.content;
     let container_h = assigned_height
         .or_else(|| explicit_height(boxx, styles))
+        .or_else(|| {
+            cs.contain_intrinsic_height
+                .filter(|_| cs.contain_height && cs.height_pct.is_none())
+        })
         .or_else(|| (cs.height_pct.is_some() && content.height > 0.).then_some(content.height));
     // The sizing passes operate in physical x/y coordinates. Map logical
     // tracks and placements at the boundary, then restore CSSOM axis order.
@@ -1892,6 +1896,7 @@ pub(crate) fn layout_grid(
         .any(|t| matches!(t, style::TrackSize::Pct(_)));
     if (cs.width_max_content || cs.width_min_content || auto_block_width || baseline_sized)
         && !cyclic_columns
+        && !cs.contain_width
         && !row_lanes
     {
         content.width = clamp_width(boxx, natural_width, content.width, styles);
