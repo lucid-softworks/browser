@@ -201,6 +201,7 @@ fn layout_flow(
         flex_probes: &Default::default(),
         measuring_flex: false,
         parent_flow: (style::WritingMode::HorizontalTb, style::Direction::Ltr),
+        min_content_height: false,
         parent_line_clamp: None,
         positioned: viewport,
         positioned_grid: None,
@@ -9434,6 +9435,15 @@ mod tests {
         );
         assert!(rects[0].width > 10.);
         assert_eq!(rects[0].height, 20.);
+    }
+
+    #[test]
+    fn vertical_grid_float_respects_parent_min_content_height() {
+        let rects = grid_item_rects(
+            "writing-mode:vertical-lr;height:min-content",
+            &[("float:left;display:grid;grid-template-columns:minmax(40px,90px);grid-template-rows:30px", "")],
+        );
+        assert_eq!(rects[0].height, 40.);
     }
 
     #[test]

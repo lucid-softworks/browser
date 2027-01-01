@@ -22,6 +22,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) parent_flow: (style::WritingMode, style::Direction),
     /// Line limit for an anonymous run split off by positioned siblings.
     pub(crate) parent_line_clamp: Option<u32>,
+    /// A vertical shrink-to-fit float can inherit a min-content constraint.
+    pub(crate) min_content_height: bool,
     pub(crate) positioned: Rect,
     /// Grid lines remain available through intervening static wrappers.
     pub(crate) positioned_grid: Option<&'a GridGeometry>,
@@ -65,6 +67,16 @@ impl Ctx<'_> {
                 self.positioned_rtl = cs.direction == style::Direction::Rtl;
             }
             self.parent_line_clamp = cs.line_clamp;
+            self.min_content_height = cs.writing_mode != style::WritingMode::HorizontalTb
+                && (cs
+                    .extra_properties
+                    .get("height")
+                    .is_some_and(|h| h == "min-content")
+                    || (self.min_content_height
+                        && cs.float != style::Float::None
+                        && cs.height.is_none()
+                        && cs.height_pct.is_none()
+                        && !cs.extra_properties.contains_key("height")));
             if cs.position != style::Position::Static || captures_fixed(cs) {
                 self.positioned_grid = None;
             }

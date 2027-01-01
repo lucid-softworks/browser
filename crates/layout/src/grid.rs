@@ -3533,6 +3533,7 @@ pub(crate) fn layout_grid(
             styles,
             measurer,
             &measured_h,
+            ctx.min_content_height,
             |sub, range| {
                 let ambiguous =
                     row_lanes && placement_to_cell(y_placement(sub), num_rows).0.is_none();
@@ -5401,6 +5402,7 @@ pub(crate) fn resolve_row_heights(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
     measured_h: &[f32], // per-child laid-out content height (0 if not measured)
+    min_content_height: bool,
     row_names: impl Fn(&style::ComputedStyle, std::ops::Range<usize>) -> Vec<Vec<String>>,
 ) -> Vec<f32> {
     // Establish track sizes from single-row contributions first. Use the
@@ -5928,12 +5930,7 @@ pub(crate) fn resolve_row_heights(
                 // Explicit minima may still exceed a fixed maximum.
                 style::TrackSize::AutoCapped(limit) => limit.max(content_rows[i]),
                 style::TrackSize::FixedRange(min, limit) => {
-                    if style_of(boxx, styles).is_some_and(|s| {
-                        s.writing_mode != style::WritingMode::HorizontalTb
-                            && s.extra_properties
-                                .get("height")
-                                .is_some_and(|h| h == "min-content")
-                    }) {
+                    if min_content_height {
                         *min
                     } else {
                         *limit
