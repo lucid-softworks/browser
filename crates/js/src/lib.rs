@@ -8237,7 +8237,7 @@ mod tests {
               const data=JSON.parse(new TextDecoder().decode(key.response.clientDataJSON));
               results.push(key instanceof Credential,key instanceof PublicKeyCredential,
                 key.response instanceof AuthenticatorAttestationResponse,data.origin,data.type,data.challenge,
-                key.id,key.toJSON().response.attestationObject);
+                key.id,key.toJSON().response.attestationObject,new Uint8Array(key.response.clientDataJSON).at(-1));
               return navigator.credentials.get({publicKey:{challenge,rpId:"passkeys.test",allowCredentials:[{type:key.type,id:key.rawId}]}});
             }).then(key=>{
               const json=JSON.parse(JSON.stringify(key));
@@ -8252,7 +8252,7 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert_eq!(s.repl_eval("results.join('|')").0,"SecurityError|aborted|true|true|true|https://login.passkeys.test:8443|webauthn.create|-_8|-_8|AQI|true|BA|Bw|done");
+        assert_eq!(s.repl_eval("results.join('|')").0,"SecurityError|aborted|true|true|true|https://login.passkeys.test:8443|webauthn.create|-_8|-_8|AQI|32|true|BA|Bw|done");
     }
 
     #[test]

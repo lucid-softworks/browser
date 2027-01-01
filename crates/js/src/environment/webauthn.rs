@@ -205,6 +205,7 @@ fn parse(ctx: &mut Ctx, url: &wurl::Url, opts: &Value, create: bool) -> Js<Reque
         None
     };
     Ok(Request {
+        challenge,
         origin,
         rp,
         client,
@@ -307,7 +308,7 @@ fn start(ctx: &mut Ctx, receiver: Value, op: &str, args: &[Value]) -> Js {
     if signal.boolean_value(ctx) && flag(ctx, &signal, "aborted")? {
         return Err(ctx.member_get(&signal, "reason")?);
     }
-    let req = parse(ctx, &client.url, opts, op == "create")?;
+    let mut req = parse(ctx, &client.url, opts, op == "create")?;
     let d = deferred(ctx)?;
     if client.pending.borrow().is_some() {
         return Err(exception(ctx, DENIED, "A request is in progress"));
@@ -325,7 +326,7 @@ fn start(ctx: &mut Ctx, receiver: Value, op: &str, args: &[Value]) -> Js {
     std::thread::Builder::new()
         .name("webauthn".into())
         .spawn(move || {
-            let result = perform(&req, cancelled);
+            let result = perform(&mut req, cancelled);
             let _ = tx.send((req.client, result));
         })
         .map_err(|_| exception(ctx, DENIED, "Authenticator unavailable"))?;
@@ -481,10 +482,12 @@ pub(crate) fn install(ctx: &mut Ctx, url: &str) -> Js<()> {
 }
 
 #[cfg(test)]
-fn fixture(req: &Request, _: Receiver<()>) -> Outcome {
-    if req.rp != "passkeys.test" {
+fn fixture(req: &mut Request, _: Receiver<()>) -> Outcome {
+    if req.rp != "passkeys.test" || req.challenge != [251, 255] {
         return Err(DENIED);
     }
+    // A native provider can sign a different serialization of the same data.
+    req.client.push(b' ');
     let id = vec![251, 255];
     match &req.registration {
         Some(reg) if reg.user_id == [7] && reg.resident == "required" && reg.algorithms == [-7] => {

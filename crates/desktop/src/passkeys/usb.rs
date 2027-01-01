@@ -29,6 +29,7 @@ fn error(err: AuthenticatorError) -> &'static str {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(super) fn available() -> bool {
     false
 }

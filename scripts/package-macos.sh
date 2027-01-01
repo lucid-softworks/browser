@@ -2,7 +2,7 @@
 # Package the Rune desktop executable as a drag-to-Applications disk image.
 # Usage: package-macos.sh BINARY OUTPUT_DIR VERSION ARCH BUILD_SHA
 # ARCH is arm64 or x86_64. Build with MACOSX_DEPLOYMENT_TARGET=13.0.
-# Uses an ad-hoc signature for testing; this is not Developer ID signing/notarization.
+# Defaults to ad-hoc signing. See docs/desktop.md for provisioned passkey builds.
 set -euo pipefail
 
 if [[ $# != 5 ]]; then
@@ -70,7 +70,33 @@ cp "$ROOT/crates/desktop/macos/Info.plist" "$CONTENTS/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :BrowserBuildCommit $BUILD_SHA" "$CONTENTS/Info.plist"
 plutil -lint "$CONTENTS/Info.plist"
 printf 'APPL????' > "$CONTENTS/PkgInfo"
-codesign --force --deep --sign - --timestamp=none "$STAGING/volume/Untitled Browser.app"
+# Browser passkeys require an Apple-approved profile and matching signing identity.
+# Leave the managed entitlement off ordinary ad-hoc test builds.
+if [[ -n "${BROWSER_MACOS_SIGN_IDENTITY:-}" || -n "${BROWSER_MACOS_PASSKEY_PROFILE:-}" ]]; then
+    : "${BROWSER_MACOS_SIGN_IDENTITY:?Set a matching Developer ID Application identity}"
+    : "${BROWSER_MACOS_PASSKEY_PROFILE:?Set the path to the browser passkey provisioning profile}"
+    profile="$STAGING/profile.plist"
+    entitlements="$STAGING/passkeys.plist"
+    security cms -D -i "$BROWSER_MACOS_PASSKEY_PROFILE" > "$profile"
+    capability=com.apple.developer.web-browser.public-key-credential
+    app_id="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.application-identifier' "$profile")"
+    team="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.developer.team-identifier' "$profile")"
+    bundle="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$CONTENTS/Info.plist")"
+    if [[ "$app_id" != *."$bundle" || "$(/usr/libexec/PlistBuddy -c "Print :Entitlements:$capability" "$profile")" != true ]]; then
+        echo "Profile must authorize browser passkeys for $bundle." >&2
+        exit 1
+    fi
+    cp "$BROWSER_MACOS_PASSKEY_PROFILE" "$CONTENTS/embedded.provisionprofile"
+    /usr/libexec/PlistBuddy -c "Add :com.apple.application-identifier string $app_id" \
+        -c "Add :com.apple.developer.team-identifier string $team" \
+        -c "Add :$capability bool true" "$entitlements"
+    codesign --force --sign "$BROWSER_MACOS_SIGN_IDENTITY" --timestamp --options runtime \
+        --entitlements "$entitlements" "$STAGING/volume/Untitled Browser.app"
+    signing_note="This Developer ID build has not been notarized."
+else
+    codesign --force --deep --sign - --timestamp=none "$STAGING/volume/Untitled Browser.app"
+    signing_note="This testing build is ad-hoc signed, not Developer ID signed or notarized."
+fi
 codesign --verify --deep --strict --verbose=2 "$STAGING/volume/Untitled Browser.app"
 # Rune's tooling-enabled --help exits before creating a native window. Run the bundled
 # executable to catch loader/signature problems that static bundle checks cannot detect.
@@ -86,7 +112,7 @@ Untitled Browser $VERSION ($ARCH), commit $BUILD_SHA
 Drag Untitled Browser.app to Applications, then eject this disk image.
 Requires macOS 13 or later.
 
-This testing build is ad-hoc signed, not Developer ID signed or notarized.
+$signing_note
 macOS may block its first launch. Only if you trust this download, use
 System Settings > Privacy & Security > Open Anyway after attempting to open it.
 

@@ -3,9 +3,15 @@ use engine::passkeys::{self, Outcome, Request, Response, DENIED};
 #[cfg(windows)]
 #[path = "passkeys/windows.rs"]
 mod platform;
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+#[path = "passkeys/macos.rs"]
+mod platform;
+#[cfg(not(any(windows, target_os = "macos")))]
 #[path = "passkeys/usb.rs"]
 mod platform;
+#[cfg(target_os = "macos")]
+#[path = "passkeys/usb.rs"]
+mod usb;
 
 pub fn install() {
     passkeys::install(passkeys::Provider {

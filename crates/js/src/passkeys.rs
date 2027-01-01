@@ -3,6 +3,7 @@ pub type Outcome = Result<Response, &'static str>;
 pub const DENIED: &str = "NotAllowedError";
 pub const UNSUPPORTED: &str = "NotSupportedError";
 
+#[derive(Clone)]
 pub struct Registration {
     pub rp_name: String,
     pub user_id: Vec<u8>,
@@ -12,9 +13,12 @@ pub struct Registration {
     pub resident: String,
     pub attachment: String,
 }
+#[derive(Clone)]
 pub struct Request {
     pub origin: String,
     pub rp: String,
+    pub challenge: Vec<u8>,
+    /// Providers that serialize client data must return exactly the bytes they signed here.
     pub client: Vec<u8>,
     pub timeout: u32,
     pub verification: String,
@@ -37,7 +41,7 @@ pub enum Response {
 
 pub struct Provider {
     /// Dropping the sender requests cancellation on abort or realm teardown.
-    pub perform: fn(&Request, std::sync::mpsc::Receiver<()>) -> Outcome,
+    pub perform: fn(&mut Request, std::sync::mpsc::Receiver<()>) -> Outcome,
     pub platform_available: fn() -> bool,
 }
 pub(crate) static PROVIDER: std::sync::OnceLock<Provider> = std::sync::OnceLock::new();

@@ -201,16 +201,39 @@ On a top-level HTTPS page or HTTP localhost, choose the site's passkey registrat
 or sign-in action. Windows uses the Windows WebAuthn picker, including Windows Hello
 and supported security keys. The browser must be in the foreground.
 
-On Linux and macOS, use a USB FIDO2 security key with discoverable credential support.
-Install a graphical Pinentry executable on the browser's PATH (`pinentry` on Linux,
-`pinentry-mac` or `pinentry` on macOS). Linux also needs permission to access the
-key's hidraw device. Confirm the site and relying party in the native prompt, then
-touch the key and enter its PIN in Pinentry if asked. Private keys stay on the
-authenticator. The browser does not synchronize credentials.
+On macOS 14.4 or later, a provisioned build can use iCloud Keychain and other
+passkey providers through Apple's system sheet. Allow browser access when macOS
+asks, then follow the system prompt to verify with Touch ID or another available
+method. macOS controls verification and keeps biometric data outside Browser.
+The system sheet can also offer a security key at sign-in.
+
+Linux, ad-hoc macOS builds and explicit USB registrations on macOS use a USB FIDO2
+security key with discoverable credential support. Install a graphical Pinentry
+executable on the browser's PATH (`pinentry` on Linux, `pinentry-mac` or `pinentry`
+on macOS). Linux also needs permission to access the key's hidraw device.
+Confirm the site and relying party in the native prompt, then touch the key
+and enter its PIN in Pinentry if asked.
 
 This implementation supports interactive registration and sign-in. It does not
-provide conditional autofill, WebAuthn extensions, direct attestation, iframe
-requests or access to iCloud Keychain. Headless clients have no provider by default.
+provide conditional autofill, WebAuthn extensions, direct attestation or iframe
+requests. Headless clients have no provider by default.
+
+### Provisioning a macOS build for passkeys
+
+The organization's Apple Developer Account Holder must request Apple's
+[browser public-key credential entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.web-browser.public-key-credential)
+for `com.lucidsoftworks.browser`. After approval, generate a Developer ID
+provisioning profile with that capability. Set `BROWSER_MACOS_PASSKEY_PROFILE`
+to the profile path and `BROWSER_MACOS_SIGN_IDENTITY` to the matching Developer ID
+Application signing identity when running `scripts/package-macos.sh`.
+The script embeds the profile, checks the bundle ID and capability, and signs
+the app with the managed entitlement. Notarization is separate. Leave both
+settings unset for the usual ad-hoc test build.
+
+To verify a provisioned build, use a test account on an HTTPS site. Register a
+platform passkey, sign out, then sign back in with Touch ID. Cancel a second
+attempt and confirm that no USB prompt follows. Repeat sign-in with a previously
+registered USB key to check the security-key option.
 
 ## Experimental decentralized navigation
 
