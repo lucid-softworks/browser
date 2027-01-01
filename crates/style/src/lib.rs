@@ -24,7 +24,7 @@ pub use display::display_value;
 mod filters;
 mod grid_lines;
 pub use filters::{serialize_filter, ColorMatrix};
-pub use grid_lines::resolved_subgrid;
+pub use grid_lines::{resolved_subgrid, serialize_grid_template_tracks, GridPattern};
 mod font_face;
 pub use font_face::font_face_range;
 mod gradient;

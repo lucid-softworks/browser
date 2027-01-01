@@ -56,6 +56,7 @@ pub struct UsedGridAxis {
     pub sizes: Vec<f32>,
     pub subgrid: bool,
     pub implicit_before: usize,
+    pub repetitions: usize,
 }
 
 /// Resolved grid line geometry for a laid-out grid container, in physical coordinates.
@@ -64,6 +65,7 @@ pub struct GridGeometry {
     pub tracks: [Vec<f32>; 2],
     pub subgrid: [bool; 2],
     pub implicit_before: [usize; 2],
+    pub repetitions: [usize; 2],
     pub writing_mode: style::WritingMode,
     pub column_lines: Vec<f32>,
     pub row_lines: Vec<f32>,

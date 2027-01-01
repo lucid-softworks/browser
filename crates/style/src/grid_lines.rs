@@ -231,3 +231,271 @@ fn subgrid_line_lists_fill_between_fixed_groups() {
     );
     assert_eq!(resolved_subgrid("subgrid [a b]", 1), "subgrid [a b] []");
 }
+/// A track list stores one copy of an auto-repeat group. Its used repetition
+/// count depends on the space available on the corresponding layout axis.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridPattern {
+    boundary: Vec<String>,
+    pub names: Vec<Vec<String>>,
+    pub repeat: Option<(std::ops::Range<usize>, bool)>,
+}
+
+impl GridPattern {
+    pub fn expanded_names(&self, count: usize) -> Vec<Vec<String>> {
+        let Some((group, _)) = &self.repeat else {
+            return self.names.clone();
+        };
+        let mut result = self.names[..group.start].to_vec();
+        for n in 0..count {
+            if n == 0 {
+                result.push(self.names[group.start].clone());
+            } else {
+                result.push(self.boundary.clone());
+            }
+            result.extend_from_slice(&self.names[group.start + 1..group.end]);
+        }
+        result.extend_from_slice(&self.names[group.end..]);
+        result
+    }
+}
+
+fn tokens(value: &str) -> Option<Vec<&str>> {
+    let mut result = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (i, ch) in value.char_indices() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+        if depth == 0 && ch.is_ascii_whitespace() {
+            if i > start {
+                result.push(&value[start..i]);
+            }
+            start = i + 1;
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    if start < value.len() {
+        result.push(&value[start..]);
+    }
+    Some(result)
+}
+
+pub(crate) fn pattern(value: &str, font: f32) -> Option<(Vec<crate::TrackSize>, GridPattern)> {
+    use crate::{parse_track_size_fs, split_first_comma, MAX_GRID_TRACKS};
+    let mut tracks = Vec::new();
+    let mut data = GridPattern::default();
+    data.names.push(Vec::new());
+    let mut append = |word: &str| -> Option<()> {
+        if let Some(names) = word.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            for name in names.split_whitespace() {
+                data.names.last_mut()?.push(custom_ident(name)?);
+            }
+        } else {
+            if tracks.len() >= MAX_GRID_TRACKS {
+                return None;
+            }
+            tracks.push(parse_track_size_fs(&word.to_ascii_lowercase(), font)?);
+            data.names.push(Vec::new());
+        }
+        Some(())
+    };
+    let mut index = 0usize;
+    for token in tokens(value)? {
+        if let Some(body) = token
+            .strip_prefix("repeat(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let (mode, body) = split_first_comma(body);
+            let parts = tokens(body?)?;
+            let size = parts.iter().filter(|s| !s.starts_with('[')).count();
+            if size == 0 {
+                return None;
+            }
+            let mode = mode.trim();
+            let count = if matches!(mode, "auto-fill" | "auto-fit") {
+                if data.repeat.is_some() {
+                    return None;
+                }
+                for part in parts
+                    .iter()
+                    .rev()
+                    .take_while(|s| s.starts_with('['))
+                    .chain(parts.iter().take_while(|s| s.starts_with('[')))
+                {
+                    data.boundary.extend(
+                        part.trim_matches(['[', ']'])
+                            .split_whitespace()
+                            .map(str::to_string),
+                    );
+                }
+                data.repeat = Some((index..index + size, mode == "auto-fit"));
+                1
+            } else {
+                let n = math::number(mode)?;
+                if n < 1. || n.fract() != 0. {
+                    return None;
+                }
+                (n as usize).min(MAX_GRID_TRACKS)
+            };
+            for _ in 0..count {
+                for part in &parts {
+                    append(part)?;
+                }
+                index += size;
+            }
+        } else {
+            append(token)?;
+            index += usize::from(!token.starts_with('['));
+        }
+    }
+    (!tracks.is_empty()).then_some((tracks, data))
+}
+
+#[test]
+fn names_merge_at_repeated_boundaries() {
+    let (tracks, data) = pattern("[a] repeat(auto-fill, [b] 10px [c] 20px [d]) [e]", 16.).unwrap();
+    assert_eq!(tracks.len(), 2);
+    let lines = data.expanded_names(2);
+    assert_eq!(lines[0], ["a", "b"]);
+    assert_eq!(lines[2], ["d", "b"]);
+    assert_eq!(lines[4], ["d", "e"]);
+}
+
+/// Serialize a specified or computed explicit track list without expanding
+/// repeats. Used values on a grid container are supplied by layout instead.
+pub fn serialize_grid_template_tracks(value: &str, font: Option<f32>) -> Option<String> {
+    fn sequence(
+        input: &str,
+        font: Option<f32>,
+        nested: bool,
+        fixed: bool,
+        subgrid: bool,
+    ) -> Option<String> {
+        let mut fields = Vec::new();
+        let mut prev_names = false;
+        let mut seen_track = false;
+        let mut seen_auto = false;
+        for part in tokens(input)? {
+            if let Some(names) = part.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                if prev_names && !subgrid {
+                    return None;
+                }
+                prev_names = true;
+                let mut labels = Vec::new();
+                for label in names.split_whitespace() {
+                    if label.eq_ignore_ascii_case("auto") || label.eq_ignore_ascii_case("span") {
+                        return None;
+                    }
+                    custom_ident(label)?;
+                    labels.push(label);
+                }
+                if subgrid || !labels.is_empty() {
+                    fields.push(format!("[{}]", labels.join(" ")));
+                }
+                continue;
+            }
+            prev_names = false;
+            seen_track = true;
+            if let Some(body) = part
+                .strip_prefix("repeat(")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                if nested {
+                    return None;
+                }
+                let (mode, body) = crate::split_first_comma(body);
+                let mode = mode.trim();
+                let count = if matches!(mode, "auto-fill" | "auto-fit") {
+                    if seen_auto || (subgrid && mode == "auto-fit") {
+                        return None;
+                    }
+                    seen_auto = true;
+                    mode.into()
+                } else if mode.contains('(') {
+                    let n = math::number(mode)?;
+                    if font.is_some() {
+                        format!("{}", (n + 0.5).floor().max(1.))
+                    } else {
+                        mode.into()
+                    }
+                } else {
+                    let n = mode.parse::<usize>().ok()?;
+                    if n == 0 {
+                        return None;
+                    }
+                    n.to_string()
+                };
+                let child = sequence(body?, font, true, fixed, subgrid)?;
+                if child.is_empty() {
+                    return None;
+                }
+                fields.push(format!("repeat({count}, {child})"));
+            } else {
+                if subgrid {
+                    return None;
+                }
+                let size = crate::serialize_grid_auto_tracks(part, font)?;
+                if fixed {
+                    let definite = |v: &str| {
+                        !matches!(v.trim(), "auto" | "min-content" | "max-content")
+                            && !v.trim().ends_with("fr")
+                            && !v.starts_with("fit-content(")
+                    };
+                    if let Some(minmax) = size
+                        .strip_prefix("minmax(")
+                        .and_then(|v| v.strip_suffix(')'))
+                    {
+                        let (min, max) = crate::split_first_comma(minmax);
+                        if !definite(min) && !definite(max?) {
+                            return None;
+                        }
+                    } else if !definite(&size) {
+                        return None;
+                    }
+                }
+                fields.push(size);
+            }
+        }
+        (seen_track || subgrid).then(|| fields.join(" "))
+    }
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("none") {
+        return Some("none".into());
+    }
+    if let Some(rest) = value.strip_prefix("subgrid") {
+        let lines = sequence(rest, font, false, false, true)?;
+        return Some(format!("subgrid {lines}").trim_end().into());
+    }
+    sequence(
+        value,
+        font,
+        false,
+        value.contains("auto-fill") || value.contains("auto-fit"),
+        false,
+    )
+}
+
+#[test]
+fn explicit_repeat_syntax_and_relative_lengths() {
+    assert_eq!(
+        serialize_grid_template_tracks("[A] repeat(2, 2em [b c] 1fr) []", Some(10.)).unwrap(),
+        "[A] repeat(2, 20px [b c] 1fr)"
+    );
+    for invalid in [
+        "[auto] 1px",
+        "1px [a] [b]",
+        "repeat(auto-fit, auto)",
+        "repeat(2, repeat(2, 1px))",
+        "repeat(auto-fill, 1px) repeat(auto-fit, 1px)",
+    ] {
+        assert!(
+            serialize_grid_template_tracks(invalid, None).is_none(),
+            "{invalid}"
+        );
+    }
+}

@@ -271,9 +271,8 @@ pub(crate) fn layout_grid(
     // The sizing passes operate in physical x/y coordinates. Map logical
     // tracks and placements at the boundary, then restore CSSOM axis order.
     let vertical = cs.writing_mode != style::WritingMode::HorizontalTb;
-    let x_placement = |s: &style::ComputedStyle| if vertical { s.grid_row } else { s.grid_column };
-    let y_placement = |s: &style::ComputedStyle| if vertical { s.grid_column } else { s.grid_row };
     if vertical {
+        cs.grid_patterns.swap(0, 1);
         std::mem::swap(&mut cs.grid_template_rows, &mut cs.grid_template_columns);
         std::mem::swap(&mut cs.grid_auto_rows, &mut cs.grid_auto_columns);
         std::mem::swap(&mut cs.row_gap, &mut cs.column_gap);
@@ -333,8 +332,12 @@ pub(crate) fn layout_grid(
         .collect();
 
     // Column tracks: default to a single auto track if unspecified.
-    let mut col_tracks =
-        expand_auto_repeat_tracks(&cs.grid_template_columns, content.width, cs.column_gap);
+    let (mut col_tracks, cols_fit, col_count) = expand_pattern(
+        &cs.grid_template_columns,
+        cs.grid_patterns[0].as_deref(),
+        content.width,
+        cs.column_gap,
+    );
     if let Some(areas) = &cs.grid_areas {
         col_tracks.resize(
             col_tracks
@@ -343,6 +346,11 @@ pub(crate) fn layout_grid(
             style::TrackSize::Auto,
         );
     }
+    let x_names = cs.grid_patterns[0]
+        .as_ref()
+        .map(|p| p.expanded_names(col_count))
+        .unwrap_or_default();
+    let x_placement = |s: &style::ComputedStyle| named_placement(s, !vertical, &x_names);
     let before_cols = prepend_implicit_tracks(
         &mut col_tracks,
         &cs.grid_auto_columns,
@@ -358,8 +366,12 @@ pub(crate) fn layout_grid(
     let mut num_cols = explicit_cols;
 
     // Determine number of rows: explicit rows, else enough to fit all items row-major.
-    let mut explicit_rows =
-        expand_auto_repeat_tracks(&cs.grid_template_rows, content.height, cs.row_gap);
+    let (mut explicit_rows, rows_fit, row_count) = expand_pattern(
+        &cs.grid_template_rows,
+        cs.grid_patterns[1].as_deref(),
+        container_h.unwrap_or_default(),
+        cs.row_gap,
+    );
     if let Some(areas) = &cs.grid_areas {
         explicit_rows.resize(
             explicit_rows
@@ -368,6 +380,11 @@ pub(crate) fn layout_grid(
             style::TrackSize::Auto,
         );
     }
+    let y_names = cs.grid_patterns[1]
+        .as_ref()
+        .map(|p| p.expanded_names(row_count))
+        .unwrap_or_default();
+    let y_placement = |s: &style::ComputedStyle| named_placement(s, vertical, &y_names);
     let before_rows = prepend_implicit_tracks(
         &mut explicit_rows,
         &cs.grid_auto_rows,
@@ -674,12 +691,17 @@ pub(crate) fn layout_grid(
     }
     finish_repeats(
         &mut col_tracks,
+        cols_fit.start + before_cols..cols_fit.end + before_cols,
         placed
             .iter()
             .filter(|p| p.lane.is_none())
             .map(|p| (p.col, p.col_span)),
     );
-    finish_repeats(&mut row_tmpl, placed.iter().map(|p| (p.row, p.row_span)));
+    finish_repeats(
+        &mut row_tmpl,
+        rows_fit.start + before_rows..rows_fit.end + before_rows,
+        placed.iter().map(|p| (p.row, p.row_span)),
+    );
     // Under a max-content constraint, auto tracks grow to each column’s
     // max-content contribution, including implicit columns. Sharing the
     // viewport width would wrap each card before its scroller could overflow.
@@ -1276,6 +1298,11 @@ pub(crate) fn layout_grid(
     let mut geometry = GridGeometry {
         tracks: Default::default(),
         subgrid,
+        repetitions: if vertical {
+            [row_count, col_count]
+        } else {
+            [col_count, row_count]
+        },
         implicit_before: if vertical {
             [before_rows, before_cols]
         } else {
@@ -1507,6 +1534,15 @@ pub(crate) fn layout_grid(
         );
     }
 
+    // A fallback lane used to lay out an empty grid is not a CSS track.
+    if placed.is_empty() {
+        if col_start == 0 {
+            col_widths.clear();
+        }
+        if explicit_rows.is_empty() {
+            row_heights.clear();
+        }
+    }
     geometry.tracks = if vertical {
         [row_heights, col_widths]
     } else {
@@ -1515,6 +1551,108 @@ pub(crate) fn layout_grid(
     boxx.grid_geometry = Some(geometry);
 
     total_h
+}
+
+/// Resolve an occurrence against the expanded list, keeping the identifier
+/// and occurrence intact in computed style. Lines outside the explicit grid
+/// count as matching when a requested occurrence is missing.
+fn named_placement(
+    item: &style::ComputedStyle,
+    columns: bool,
+    lines: &[Vec<String>],
+) -> Option<style::GridPlacement> {
+    let (placement, start, end) = if columns {
+        (item.grid_column, "grid-column-start", "grid-column-end")
+    } else {
+        (item.grid_row, "grid-row-start", "grid-row-end")
+    };
+    if lines.is_empty() {
+        return placement;
+    }
+    let resolve = |key: &str| -> Option<i32> {
+        let field = item.extra_properties.get(key)?;
+        let mut words = field.split_whitespace();
+        let first = words.next()?;
+        if matches!(first, "auto" | "span") {
+            return None;
+        }
+        let (n, name) = match first.parse::<i32>() {
+            Ok(n) => (n, words.next()?),
+            Err(_) => (1, first),
+        };
+        let mut left = n.unsigned_abs();
+        for i in 0..lines.len() {
+            let index = if n < 0 { lines.len() - 1 - i } else { i };
+            if lines[index].iter().any(|label| label == name) {
+                left -= 1;
+                if left == 0 {
+                    return Some(index as i32 + 1);
+                }
+            }
+        }
+        let distance = left.min(style::MAX_GRID_TRACKS as u32) as i32;
+        let line = lines.len() as i32 + distance;
+        Some(if n < 0 { -line } else { line })
+    };
+    let a = resolve(start);
+    let b = resolve(end);
+    if a.is_none() && b.is_none() {
+        return placement;
+    }
+    let mut result = placement.unwrap_or_default();
+    if let Some(line) = a {
+        result.start = Some(line);
+        result.start_span = None;
+    }
+    if let Some(line) = b {
+        result.end = style::GridEnd::Line(line);
+    }
+    Some(result)
+}
+
+fn expand_pattern(
+    tracks: &[style::TrackSize],
+    pattern: Option<&style::GridPattern>,
+    available: f32,
+    gap: f32,
+) -> (Vec<style::TrackSize>, std::ops::Range<usize>, usize) {
+    use style::TrackSize::*;
+    let Some((range, fit)) = pattern
+        .and_then(|p| p.repeat.as_ref())
+        .filter(|(r, _)| r.end <= tracks.len())
+    else {
+        return (expand_auto_repeat_tracks(tracks, available, gap), 0..0, 1);
+    };
+    let breadth = |track: &style::TrackSize| match *track {
+        Px(v) | MinFr(v, _) => v,
+        Pct(p) => p * available / 100.,
+        FixedRange(_, max) => max,
+        _ => 0.,
+    };
+    let fixed = tracks[..range.start]
+        .iter()
+        .chain(&tracks[range.end..])
+        .map(|t| breadth(t) + gap)
+        .sum::<f32>();
+    let unit = tracks[range.clone()]
+        .iter()
+        .map(|t| breadth(t).max(1.) + gap)
+        .sum::<f32>();
+    let limit = style::MAX_GRID_TRACKS.saturating_sub(tracks.len() - range.len()) / range.len();
+    let count = (((available + gap - fixed) / unit).floor() as usize)
+        .max(1)
+        .min(limit);
+    let mut expanded = tracks[..range.start].to_vec();
+    for _ in 0..count {
+        expanded.extend_from_slice(&tracks[range.clone()]);
+    }
+    let collapse = if *fit {
+        range.start..expanded.len()
+    } else {
+        0..0
+    };
+    expanded.extend_from_slice(&tracks[range.end..]);
+    (expanded, collapse, count)
 }
 
 fn expand_auto_repeat_tracks(
@@ -1556,14 +1694,20 @@ fn expand_auto_repeat_tracks(
 
 // Collapse only after placement so explicit lines, spans and later rows
 // participate in deciding which tracks are empty.
-fn finish_repeats(tracks: &mut [style::TrackSize], spans: impl Iterator<Item = (usize, usize)>) {
+fn finish_repeats(
+    tracks: &mut [style::TrackSize],
+    fit: std::ops::Range<usize>,
+    spans: impl Iterator<Item = (usize, usize)>,
+) {
     use style::TrackSize::*;
-    if !tracks.iter().any(|t| {
-        matches!(
-            t,
-            AutoRepeatFill(_) | AutoRepeatFit(_) | AutoRepeatMinFr { .. }
-        )
-    }) {
+    if fit.is_empty()
+        && !tracks.iter().any(|t| {
+            matches!(
+                t,
+                AutoRepeatFill(_) | AutoRepeatFit(_) | AutoRepeatMinFr { .. }
+            )
+        })
+    {
         return;
     }
     let mut occupied = vec![false; tracks.len()];
@@ -1572,7 +1716,11 @@ fn finish_repeats(tracks: &mut [style::TrackSize], spans: impl Iterator<Item = (
             occupied[start..(start + span).min(tracks.len())].fill(true);
         }
     }
-    for (t, used) in tracks.iter_mut().zip(occupied) {
+    for (i, (t, used)) in tracks.iter_mut().zip(occupied).enumerate() {
+        if !used && fit.contains(&i) {
+            *t = Collapsed;
+            continue;
+        }
         *t = match *t {
             AutoRepeatFit(_) | AutoRepeatMinFr { fit: true, .. } if !used => Collapsed,
             AutoRepeatFit(v) | AutoRepeatFill(v) => Px(v),
@@ -1659,7 +1807,7 @@ pub fn resolve_unmeasured_grid_tracks(
     item_count: usize,
 ) -> Vec<f32> {
     let mut tracks = expand_auto_repeat_tracks(template, avail, gap);
-    finish_repeats(&mut tracks, std::iter::once((0, item_count)));
+    finish_repeats(&mut tracks, 0..0, std::iter::once((0, item_count)));
     for t in &mut tracks {
         if let style::TrackSize::MaxContentFr(f) = *t {
             *t = style::TrackSize::Fr(f);

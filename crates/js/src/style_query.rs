@@ -873,6 +873,23 @@ pub(crate) fn resolved_property(
                                 };
                             }
                         }
+                        if let Some(pattern) = &cs.grid_patterns[usize::from(!columns)] {
+                            let names = pattern.expanded_names(axis.repetitions);
+                            let mut parts = Vec::new();
+                            for i in 0..=axis.sizes.len() {
+                                if let Some(group) = i
+                                    .checked_sub(axis.implicit_before)
+                                    .and_then(|line| names.get(line))
+                                    .filter(|group| !group.is_empty())
+                                {
+                                    parts.push(format!("[{}]", group.join(" ")));
+                                }
+                                if let Some(size) = axis.sizes.get(i) {
+                                    parts.push(style::serialize_px(*size));
+                                }
+                            }
+                            return parts.join(" ");
+                        }
                         if !axis.sizes.is_empty() {
                             return axis
                                 .sizes

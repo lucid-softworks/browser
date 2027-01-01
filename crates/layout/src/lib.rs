@@ -8079,6 +8079,27 @@ mod tests {
     }
 
     #[test]
+    fn grid_placement_counts_named_lines_between_auto_repeats() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;width:90px;grid-template-columns:repeat(auto-fill,[A] 10px [B] 20px)",
+        );
+        let item = doc.append_element(grid, "div");
+        set_attr(&mut doc, item, "style", "grid-column:2 A / -1 B");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 300., &Stub, &HashMap::new(), None);
+        let r = find_box(&tree, &|b| b.node == Some(item))
+            .unwrap()
+            .dimensions
+            .content;
+        assert_eq!((r.x, r.width), (30., 40.));
+    }
+
+    #[test]
     fn abspos_grid_descendant_uses_lines_through_static_wrappers() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");

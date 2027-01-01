@@ -1170,7 +1170,7 @@ pub(crate) fn parse_track_size(tok: &str) -> Option<TrackSize> {
     parse_track_size_fs(tok, 16.)
 }
 
-fn parse_track_size_fs(tok: &str, font_size: f32) -> Option<TrackSize> {
+pub(crate) fn parse_track_size_fs(tok: &str, font_size: f32) -> Option<TrackSize> {
     let t = tok.trim();
     if let Some(inner) = t
         .strip_prefix("fit-content(")
@@ -3705,9 +3705,11 @@ pub(crate) fn apply_declaration(
                     parse_track_list_fs(rows, style.font_size)
                 };
                 if !r.is_empty() {
+                    style.grid_patterns[1] = None;
                     style.grid_template_rows = r;
                 }
                 if !c.is_empty() {
+                    style.grid_patterns[0] = None;
                     style.extra_properties.remove("grid-template-columns");
                     style.grid_template_columns = c;
                 }
@@ -3779,6 +3781,7 @@ pub(crate) fn apply_declaration(
             style.extra_properties.insert(prop.into(), flow);
         }
         "grid-template-columns" | "grid-template-rows" => {
+            let axis = usize::from(prop == "grid-template-rows");
             let value = math::Metrics::current(style.font_size).dimension(prop, val, parent.width);
             if val.trim().eq_ignore_ascii_case("none")
                 || val
@@ -3786,6 +3789,7 @@ pub(crate) fn apply_declaration(
                     .next()
                     .is_some_and(|s| s.eq_ignore_ascii_case("subgrid"))
             {
+                style.grid_patterns[axis] = None;
                 if val.trim().eq_ignore_ascii_case("none") {
                     style.extra_properties.remove(prop);
                 } else {
@@ -3800,13 +3804,29 @@ pub(crate) fn apply_declaration(
                 }
                 return;
             }
-            let tracks = parse_track_list_fs(value.as_deref().unwrap_or(val), style.font_size);
+            let input = value.as_deref().unwrap_or(val);
+            let pattern = (input.contains('[')
+                || input.contains("repeat(auto-")
+                || input.contains("repeat(calc("))
+            .then(|| crate::grid_lines::pattern(input, style.font_size))
+            .flatten();
+            let (tracks, data) = match pattern {
+                Some((tracks, pattern)) => (tracks, Some(pattern.into())),
+                None => (parse_track_list_fs(input, style.font_size), None),
+            };
             if !tracks.is_empty() {
+                style.grid_patterns[axis] = data;
+                style.extra_properties.remove(prop);
+                if input.contains('[') || input.contains("repeat(") {
+                    if let Some(s) =
+                        crate::serialize_grid_template_tracks(input, Some(style.font_size))
+                    {
+                        style.extra_properties.insert(prop.into(), s);
+                    }
+                }
                 if prop == "grid-template-columns" {
-                    style.extra_properties.remove(prop);
                     style.grid_template_columns = tracks;
                 } else {
-                    style.extra_properties.remove(prop);
                     style.grid_template_rows = tracks;
                 }
             }

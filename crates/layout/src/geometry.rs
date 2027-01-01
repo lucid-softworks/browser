@@ -16,6 +16,7 @@ pub fn collect_used_geometry(
                 sizes: grid.tracks[i].iter().map(|size| size * inv).collect(),
                 subgrid: grid.subgrid[i],
                 implicit_before: grid.implicit_before[i],
+                repetitions: grid.repetitions[i],
             }),
         );
     }

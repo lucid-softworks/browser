@@ -277,6 +277,9 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
         }
         "grid-auto-flow" => style::serialize_grid_auto_flow(v).is_some(),
         "grid-template-areas" => style::serialize_grid_areas(value).is_some(),
+        "grid-template-columns" | "grid-template-rows" => {
+            style::serialize_grid_template_tracks(value, None).is_some()
+        }
         "grid-lanes-direction" => style::parse_grid_lanes_direction(v).is_some(),
         "grid-lanes-pack" => matches!(v, "normal" | "dense"),
         "place-content" => style::parse_place_content(v).is_some(),

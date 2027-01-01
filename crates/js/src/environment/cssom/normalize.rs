@@ -148,6 +148,11 @@ pub(super) fn value(name: &str, v: &str) -> String {
                     .into()
             }
             "grid-template-areas" => return style::serialize_grid_areas(v).unwrap_or_default(),
+            "grid-template-columns" | "grid-template-rows"
+                if !calc::has_sign(v) && !calc::has_exponential(v) =>
+            {
+                return style::serialize_grid_template_tracks(v, None).unwrap_or_default()
+            }
             _ => {}
         }
     }

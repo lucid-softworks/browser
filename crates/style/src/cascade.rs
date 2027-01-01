@@ -2235,6 +2235,7 @@ pub(crate) fn compute_element_style<'a>(
         caption_side_bottom: parent.caption_side_bottom, // inherited
         grid_lanes: false,
         fit_tolerance: Some(InsetValue::Auto),
+        grid_patterns: Default::default(),
         grid_template_columns: Vec::new(),
         grid_template_rows: Vec::new(),
         grid_auto_columns: Vec::new(),
