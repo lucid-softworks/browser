@@ -564,6 +564,7 @@ pub(crate) struct TextRun {
     pub(crate) font_size: f32,
     pub(crate) letter_spacing: f32,
     pub(crate) word_spacing: f32,
+    pub(crate) kerning: bool,
     /// The originating element's node id (text boxes carry their element, not the text node), for
     /// mapping a programmatic (`getSelection()`) selection's element boundaries to painted runs.
     pub(crate) node: Option<dom::NodeId>,
@@ -583,6 +584,7 @@ pub(crate) fn collect_text_runs(root: &layout::LayoutBox) -> Vec<TextRun> {
                     font_size: b.style.font_size,
                     letter_spacing: b.style.letter_spacing,
                     word_spacing: b.style.word_spacing,
+                    kerning: b.style.kerning,
                     node: b.node,
                 });
             }
@@ -601,7 +603,11 @@ pub(crate) fn collect_text_runs(root: &layout::LayoutBox) -> Vec<TextRun> {
 pub(crate) fn char_index_in_run(run: &TextRun, font: &SystemFont, x: f32) -> usize {
     let px = run.font_size;
     let mut pen = run.rect.x;
+    let mut previous = None;
     for (i, ch) in run.text.chars().enumerate() {
+        if let Some(left) = previous.replace(ch).filter(|_| run.kerning) {
+            pen += font.kerning(left, ch, px);
+        }
         let adv = font.advance(ch, px)
             + run.letter_spacing
             + if matches!(ch, ' ' | '\u{a0}') {

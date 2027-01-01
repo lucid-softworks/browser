@@ -343,6 +343,34 @@ impl Face {
 }
 
 #[test]
+fn gpos_pairs_kern_measured_and_painted_text() {
+    use layout::TextMeasurer;
+    // Inter has GPOS kerning and no `kern` table.
+    let font =
+        SystemFont::from_bytes(include_bytes!("../../desktop/assets/Inter-Regular.ttf").to_vec())
+            .unwrap();
+    let pair = font.kerning('A', 'V', 32.);
+    assert!((-6. ..-1.).contains(&pair), "{pair}");
+    assert_eq!(font.kerning('A', 'V', 16.), pair / 2.);
+    assert_eq!(font.kerning('H', 'H', 32.), 0.);
+    let faces = std::collections::HashMap::from([("inter".to_string(), font.clone())]);
+    let measurer = crate::traversal::FontMeasurer {
+        font: &font,
+        faces: &faces,
+    };
+    let advances = font.advance('A', 32.) + font.advance('V', 32.);
+    for family in [None, Some("Inter")] {
+        let width = measurer.text_width("AV", 32., 400., family);
+        assert!((width - advances - pair).abs() < 0.01, "{family:?} {width}");
+        let fonts = Fonts {
+            system: &font,
+            faces: &faces,
+        };
+        assert_eq!(fonts.pick(family, 400.).kerning('A', 'V', 32.), pair);
+    }
+}
+
+#[test]
 fn on_demand_faces_match_fully_parsed_faces() {
     let bundled = include_bytes!("../assets/noto-scripts/NotoSansGeorgian-Regular.ttf").to_vec();
     let system = fallback_paths()
@@ -786,6 +814,24 @@ fn rectangular_ink_snaps_to_device_rows_without_changing_curves() {
     assert_eq!(diagonal, original);
 }
 
+impl SystemFont {
+    /// Pair kerning at a weight, which selects the instance of a variable face.
+    fn kerning_at(&self, left: char, right: char, px: f32, weight: f32) -> f32 {
+        let face = self.font_for(left);
+        if !std::ptr::eq(face, self.font_for(right)) {
+            return 0.;
+        }
+        // Modern fonts position pairs in GPOS and leave out the older `kern` table. The shaper
+        // reads both, and does not need every glyph of an on-demand face.
+        if let Some(font) = face.outline.as_deref() {
+            return font.pair_kerning(left, right, px, weight);
+        }
+        face.base()
+            .and_then(|font| font.horizontal_kern(left, right, px))
+            .unwrap_or(0.)
+    }
+}
+
 impl GlyphRasterizer for SystemFont {
     fn line_extents(&self, px: f32) -> Option<(f32, f32)> {
         let m = self.font.base()?.horizontal_line_metrics(px)?;
@@ -793,16 +839,7 @@ impl GlyphRasterizer for SystemFont {
     }
 
     fn kerning(&self, left: char, right: char, px: f32) -> f32 {
-        let face = self.font_for(left);
-        if face.variable.is_some() || !std::ptr::eq(face, self.font_for(right)) {
-            return 0.;
-        }
-        if face.unparsed().is_some_and(|font| !font.has_kern_table()) {
-            return 0.;
-        }
-        face.base()
-            .and_then(|font| font.horizontal_kern(left, right, px))
-            .unwrap_or(0.)
+        self.kerning_at(left, right, px, 400.)
     }
 
     fn shape_run(
@@ -1020,9 +1057,13 @@ impl GlyphRasterizer for RunFont<'_> {
         if self.fixed_pitch || !self.kerning {
             return 0.;
         }
+        let weight = self.weight;
         match (self.alternate(left), self.alternate(right)) {
-            (Some(a), Some(b)) if std::ptr::eq(a, b) => a.kerning(left, right, px),
-            (None, None) => self.fallback.kerning(left, right, px),
+            (Some(a), Some(b)) if std::ptr::eq(a, b) => a.kerning_at(left, right, px, weight),
+            (None, None) => match self.web {
+                Some(web) => web.kerning_at(left, right, px, weight),
+                None => self.fallback.kerning(left, right, px),
+            },
             _ => 0.,
         }
     }

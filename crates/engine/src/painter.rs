@@ -1227,7 +1227,11 @@ pub(crate) fn paint_box_opacity(
                         let ls = b.style.letter_spacing * scale;
                         let mut hx0 = x;
                         let mut pen = x;
+                        let mut previous = None;
                         for (i, ch) in s.chars().enumerate() {
+                            if let Some(left) = previous.replace(ch) {
+                                pen += font.kerning(left, ch, fs);
+                            }
                             if i == cs {
                                 hx0 = pen;
                             }
