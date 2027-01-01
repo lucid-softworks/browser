@@ -3286,10 +3286,25 @@ pub(crate) fn layout_grid(
             // Placement is already in order-modified document order.
             // Preserve that ordering when multiple items share a cell.
             [
-                placed.iter().min_by_key(|p| (p.row, p.col)).map(|p| p.idx),
                 placed
                     .iter()
-                    .max_by_key(|p| (p.row + p.row_span, p.col + p.col_span))
+                    .min_by_key(|p| {
+                        (
+                            p.row,
+                            resolved_align[p.idx] != style::AlignSelf::Baseline,
+                            p.col,
+                        )
+                    })
+                    .map(|p| p.idx),
+                placed
+                    .iter()
+                    .max_by_key(|p| {
+                        (
+                            p.row + p.row_span,
+                            resolved_align[p.idx] == style::AlignSelf::LastBaseline,
+                            p.col + p.col_span,
+                        )
+                    })
                     .map(|p| p.idx),
             ]
         },
