@@ -2271,6 +2271,51 @@ mod tests {
     }
 
     #[test]
+    fn column_auto_flow_fills_rows_then_creates_implicit_columns() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc,grid,"style","display:grid;grid-auto-flow:column;grid-template-rows:32px 32px;column-gap:8px;justify-content:start");
+        let items = [60, 50, 32].map(|width| {
+            let item = doc.append_element(grid, "div");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("width:{width}px;height:32px"),
+            );
+            item
+        });
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let [a, b, c] = items.map(|id| rect_of(&tree, id));
+        assert_eq!((b.x - a.x, b.y - a.y), (0., 32.));
+        assert_eq!((c.x - a.x, c.y - a.y), (68., 0.));
+    }
+
+    #[test]
+    fn absolute_grid_overlay_uses_one_track_at_coincident_lines() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc,grid,"style","display:grid;position:relative;width:200px;height:246px;grid-template-rows:126px 106px 14px");
+        let items = ["1/1", "2/2", "2"].map(|placement| {
+            let item = doc.append_element(grid, "div");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("position:absolute;inset:0;grid-row:{placement}"),
+            );
+            item
+        });
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(
+            items.map(|id| rect_of(&tree, id).height),
+            [126., 106., 120.]
+        );
+    }
+
+    #[test]
     fn centered_grid_tracks_and_implicit_named_column() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");

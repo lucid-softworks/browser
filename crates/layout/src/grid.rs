@@ -140,7 +140,15 @@ pub(crate) fn layout_grid(
     if let Some(areas) = &cs.grid_areas {
         explicit_rows.resize(explicit_rows.len().max(areas.rows), style::TrackSize::Auto);
     }
-    let num_rows = if !explicit_rows.is_empty() {
+    let flow = cs
+        .extra_properties
+        .get("grid-auto-flow")
+        .map_or("row", String::as_str);
+    let column_flow = flow.starts_with("column") && !cs.grid_lanes;
+    let dense = flow.ends_with("dense");
+    let num_rows = if column_flow {
+        explicit_rows.len().max(1)
+    } else if !explicit_rows.is_empty() {
         explicit_rows.len()
     } else {
         items.len().div_ceil(num_cols).max(1)
@@ -189,15 +197,17 @@ pub(crate) fn layout_grid(
         };
         let row = placement_to_cell(cs.grid_row, num_rows).0.is_some();
         let col = placement_to_cell(cs.grid_column, explicit_cols).0.is_some();
+        let locked = if column_flow { col } else { row };
         let phase = if row && col {
             0
-        } else if row {
+        } else if locked {
             1
         } else {
             2
         };
         (phase, cs.order)
     });
+    let mut minor_count = if column_flow { num_rows } else { num_cols };
     for &i in &items {
         let child = &mut boxx.children[i];
         let ccs = style_of(child, styles).cloned().unwrap_or_default();
@@ -249,10 +259,23 @@ pub(crate) fn layout_grid(
             });
             continue;
         }
-        let fits = |r: usize, c: usize| {
-            (0..row_span).all(|dr| (0..col_span).all(|dc| !occupied.contains(&(r + dr, c + dc))))
+        // Run the same placement algorithm in flow coordinates. Column
+        // flow fills rows first and creates implicit columns as it wraps.
+        let (major, minor, major_span, minor_span) = if column_flow {
+            (col, row_opt, col_span, row_span)
+        } else {
+            (row_opt, col, row_span, col_span)
         };
-        let (final_r, final_c) = match (row_opt, col) {
+        minor_count = minor_count.max(minor.unwrap_or(0) + minor_span);
+        if dense {
+            cursor_r = 0;
+            cursor_c = 0;
+        }
+        let fits = |r: usize, c: usize| {
+            (0..major_span)
+                .all(|dr| (0..minor_span).all(|dc| !occupied.contains(&(r + dr, c + dc))))
+        };
+        let (r, c) = match (major, minor) {
             (Some(r), Some(c)) => (r, c),
             (Some(r), None) => {
                 let mut c = 0;
@@ -269,10 +292,9 @@ pub(crate) fn layout_grid(
                 (r, c)
             }
             (None, None) => {
-                let mut r = cursor_r;
-                let mut c = cursor_c;
+                let (mut r, mut c) = (cursor_r, cursor_c);
                 loop {
-                    if c + col_span > num_cols {
+                    if c + minor_span > minor_count {
                         r += 1;
                         c = 0;
                     }
@@ -284,22 +306,22 @@ pub(crate) fn layout_grid(
                 (r, c)
             }
         };
-        num_cols = num_cols.max(final_c + col_span);
-
-        for dr in 0..row_span {
-            for dc in 0..col_span {
-                occupied.insert((final_r + dr, final_c + dc));
+        minor_count = minor_count.max(c + minor_span);
+        for dr in 0..major_span {
+            for dc in 0..minor_span {
+                occupied.insert((r + dr, c + dc));
             }
         }
-        // Advance auto cursor past this item.
-        if row_opt.is_none() {
-            cursor_r = final_r;
-            cursor_c = final_c + col_span;
-            if cursor_c >= num_cols {
+        if major.is_none() {
+            cursor_r = r;
+            cursor_c = c + minor_span;
+            if cursor_c >= minor_count {
                 cursor_c = 0;
                 cursor_r += 1;
             }
         }
+        let (final_r, final_c) = if column_flow { (c, r) } else { (r, c) };
+        num_cols = num_cols.max(final_c + col_span);
         placed.push(Placed {
             idx: i,
             row: final_r,
@@ -1342,6 +1364,11 @@ fn grid_axis_edges(
         })
         .and_then(|line| line_pos(lines, line));
     let end_line = match pl.end {
+        // Coincident explicit grid lines describe one occupied track. A
+        // missing end instead extends to the containing padding edge.
+        style::GridEnd::Line(line) if pl.start == Some(line) => {
+            line_pos(lines, line.saturating_add(1))
+        }
         style::GridEnd::Line(line) => line_pos(lines, line),
         style::GridEnd::Span(span) => pl
             .start

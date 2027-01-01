@@ -2065,6 +2065,7 @@ pub(crate) fn compute_element_style<'a>(
             name.as_str(),
             "filter"
                 | "grid-template-columns"
+                | "grid-auto-flow"
                 | "backdrop-filter"
                 | "background-clip"
                 | "background-image"

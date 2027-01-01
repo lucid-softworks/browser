@@ -894,6 +894,7 @@ impl ComputedStyle {
             }
 
             // --- grid ---
+            "grid-auto-flow" => "row".into(),
             "grid-template-columns" => tracks_str(&self.grid_template_columns),
             "grid-template-rows" => tracks_str(&self.grid_template_rows),
 

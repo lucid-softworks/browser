@@ -3344,6 +3344,19 @@ pub(crate) fn apply_declaration(
                 style.grid_areas = Some(areas.into());
             }
         }
+        "grid-auto-flow" => {
+            let value = val.trim().to_ascii_lowercase();
+            let fields = value.split_ascii_whitespace().collect::<Vec<_>>();
+            let flow = match fields.as_slice() {
+                ["inherit"] => parent.get_property(prop),
+                ["row" | "initial" | "unset" | "revert" | "revert-layer"] => "row".into(),
+                ["column"] => "column".into(),
+                ["dense"] | ["row", "dense"] | ["dense", "row"] => "dense".into(),
+                ["column", "dense"] | ["dense", "column"] => "column dense".into(),
+                _ => return,
+            };
+            style.extra_properties.insert(prop.into(), flow);
+        }
         "grid-template-columns" | "grid-template-rows" => {
             let value = math::Metrics::current(style.font_size).dimension(prop, val, parent.width);
             if prop == "grid-template-columns" && val.trim().eq_ignore_ascii_case("subgrid") {
