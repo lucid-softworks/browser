@@ -64,6 +64,8 @@ pub struct UsedGridAxis {
 pub struct GridGeometry {
     /// Children at the first and last packing edges, for baseline export.
     pub lane_edges: [Box<[usize]>; 2],
+    /// Vertical first and last baselines measured from the content left.
+    pub vertical_baselines: [Option<f32>; 2],
     /// Child indices in grid order for fallback baseline synthesis.
     pub baseline_items: [Option<usize>; 2],
     pub tracks: [Vec<f32>; 2],

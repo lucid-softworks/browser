@@ -3150,6 +3150,7 @@ pub(crate) fn layout_grid(
             matches!(item.content, BoxContent::Block)
                 && item.generated_pseudo.is_none()
                 && item.subgrid_columns.is_none()
+                && x_baselines[p.idx].is_none()
                 && !matches!(
                     align,
                     style::AlignSelf::Baseline | style::AlignSelf::LastBaseline
@@ -3265,6 +3266,22 @@ pub(crate) fn layout_grid(
                 natural.max(preferred.unwrap_or_default())
             };
             measured_h[p.idx] = laid;
+            // A nested vertical grid can supply its own first/last line
+            // only after its tracks have been measured.
+            if let Some((_, _, offset, right)) = &mut x_baselines[p.idx] {
+                let last = *right != ccs.writing_mode.block_reversed();
+                if let Some(distance) = child
+                    .grid_geometry
+                    .as_ref()
+                    .and_then(|g| g.vertical_baselines[usize::from(last)])
+                {
+                    *offset = if *right {
+                        m.right + b.right + pad.right + child.dimensions.content.width - distance
+                    } else {
+                        m.left + b.left + pad.left + distance
+                    };
+                }
+            }
             if let Some(id) = key {
                 ctx.grid_probes.borrow_mut().insert(
                     id,
@@ -3769,11 +3786,17 @@ pub(crate) fn layout_grid(
     // Lane placement can change after the items' heights are known.
     if column_lanes {
         (x_baselines, x_groups) = inline_baselines(&placed, boxx, &cs);
+    } else {
+        x_groups.fill([0.; 2]);
+        for &(col, dir, offset, _) in x_baselines.iter().flatten() {
+            x_groups[col][dir] = x_groups[col][dir].max(offset);
+        }
     }
 
     let positioned = cs.position != style::Position::Static || crate::sizing::captures_fixed(&cs);
     let mut geometry = GridGeometry {
         lane_edges: Default::default(),
+        vertical_baselines: [None; 2],
         baseline_items: if cs.grid_lanes || vertical {
             [None; 2]
         } else {
@@ -4301,6 +4324,54 @@ pub(crate) fn layout_grid(
     } else {
         [col_widths, row_heights]
     };
+    if vertical && !cs.grid_lanes {
+        for (i, baseline) in geometry.vertical_baselines.iter_mut().enumerate() {
+            let last = i == 1;
+            let selected = placed.iter().min_by_key(|p| {
+                let col = if last {
+                    num_cols - p.col - p.col_span
+                } else {
+                    p.col
+                };
+                let row = if last {
+                    used_rows - p.row - p.row_span
+                } else {
+                    p.row
+                };
+                let priority = match x_baselines[p.idx] {
+                    Some((_, _, _, right)) if right == (rtl ^ last) => 0,
+                    Some(_) if p.col_span == 1 => 1,
+                    _ => 2,
+                };
+                (col, priority, row)
+            });
+            let Some(p) = selected else {
+                continue;
+            };
+            let child = &boxx.children[p.idx];
+            let rect = child.dimensions.margin_box();
+            let distance = if let Some((_, _, offset, right)) = x_baselines[p.idx] {
+                if right {
+                    rect.width - offset
+                } else {
+                    offset
+                }
+            } else if let Some((_, first, end)) =
+                crate::intrinsic::vertical_atomic_metrics(child, styles, measurer)
+            {
+                let d = &child.dimensions;
+                let offset = if last { end } else { first };
+                if rtl ^ last {
+                    rect.width - d.margin.right - d.border.right - d.padding.right - offset
+                } else {
+                    d.margin.left + d.border.left + d.padding.left + offset
+                }
+            } else {
+                continue;
+            };
+            *baseline = Some(rect.x + distance - content.x);
+        }
+    }
     boxx.grid_geometry = Some(geometry);
 
     total_h
