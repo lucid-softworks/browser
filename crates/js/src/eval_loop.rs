@@ -115,6 +115,7 @@ pub(crate) fn bind_page(scope: &mut Ctx, url: &str) -> Result<(), &'static str> 
     environment::performance::bind_page(scope).map_err(|_| "page binding")?;
     environment::pip::install(scope).map_err(|_| "Picture-in-Picture")?;
     environment::webauthn::install(scope, url).map_err(|_| "WebAuthn")?;
+    environment::remote::install(scope, url).map_err(|_| "embedder APIs")?;
     environment::locks::install(scope).map_err(|_| "Web Locks")?;
     environment::clipboard::install(scope).map_err(|_| "ClipboardItem")?;
     // A prewarmed realm starts at about:blank. Open the origin bucket only

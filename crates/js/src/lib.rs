@@ -8026,6 +8026,62 @@ mod tests {
     }
 
     #[test]
+    fn embedder_services_are_scoped_to_the_page() {
+        let host = HostContext::default();
+        let _guard = host.enter();
+        host.set_languages(vec!["fr-CA".into(), "fr".into()]);
+        host.set_timezone(Some("America/Toronto".into()));
+        host.set_idle_state(false, true);
+        host.set_permission_handler(Some(Arc::new(|kind, origin, prompt| {
+            assert_eq!(origin, "https://example.test");
+            assert_eq!(kind, PermissionKind::Geolocation);
+            if prompt {
+                PermissionStatus::Denied
+            } else {
+                PermissionStatus::Prompt
+            }
+        })));
+        host.set_dialog_handler(Some(Arc::new(|kind| DialogAnswer {
+            accept: matches!(kind, DialogKind::Confirm(_)),
+            text: String::new(),
+        })));
+        let script = r#"
+            var calls=0, statusText='', code=0;
+            navigator.permissions.query({name:'geolocation'}).then(p=>statusText=p.state);
+            navigator.geolocation.getCurrentPosition(()=>{},e=>code=e.code);
+            var idle=new IdleDetector();
+            var zone=Intl.DateTimeFormat().resolvedOptions().timeZone;
+            var explicit=new Intl.DateTimeFormat('en',{timeZone:'UTC'}).resolvedOptions().timeZone;
+        "#;
+        let (session, _, outputs) = Session::new(
+            html::parse("<body></body>"),
+            vec![script.to_owned()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.test/",
+            no_fetch(),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(outputs[0].error.is_none(), "{:?}", outputs[0]);
+
+        assert_eq!(session.repl_eval("[navigator.language,zone,explicit,idle.userState,statusText,code,confirm('yes')].join('|')").0,"fr-CA|America/Toronto|UTC|idle|prompt|1|true");
+        assert!(session.fire_beforeunload(false));
+        session.repl_eval("onbeforeunload=()=>{calls++;return 'stay'}");
+        assert!(!session.fire_beforeunload(true));
+        assert_eq!(session.repl_eval("calls").0, "1");
+        session.repl_eval(
+            "onbeforeunload=null;addEventListener('beforeunload',e=>e.preventDefault())",
+        );
+        assert!(!session.fire_beforeunload(false));
+        let out = env_eval("http://example.test/", "typeof IdleDetector");
+        assert_eq!(out.value.as_deref(), Some("undefined"));
+    }
+
+    #[test]
     fn media_time_ranges_are_independent_read_only_snapshots() {
         let mut engine = Engine::new();
         let ctx = engine.ctx();

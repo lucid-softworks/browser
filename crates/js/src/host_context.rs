@@ -36,7 +36,84 @@ pub(crate) fn font_action(action: FontAction) -> bool {
     loader.is_some_and(|load| load(&HostContext::current(), action))
 }
 
+/// Kind of modal browser dialog initiated by page script or navigation (`beforeunload`).
+#[derive(Clone, Debug)]
+pub enum DialogKind {
+    Alert(String),
+    Confirm(String),
+    Prompt {
+        message: String,
+        default_value: String,
+    },
+    BeforeUnload {
+        is_reload: bool,
+    },
+}
+
+/// Answer returned by an embedder [`DialogHandler`].
+#[derive(Clone, Debug, Default)]
+pub struct DialogAnswer {
+    pub accept: bool,
+    pub text: String,
+}
+
+pub type DialogHandler = Arc<dyn Fn(DialogKind) -> DialogAnswer + Send + Sync>;
+
+/// Web permission categories queryable via `navigator.permissions` or prompted on API use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermissionKind {
+    Geolocation,
+    Camera,
+    Microphone,
+    Notifications,
+}
+
+/// Resolution of a web permission check or interactive prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermissionStatus {
+    Granted,
+    Denied,
+    Prompt,
+}
+
+/// Callback checking (and when `prompt` is true, optionally asking the user for) a web permission
+/// for `(kind, origin, prompt)`.
+pub type PermissionHandler =
+    Arc<dyn Fn(PermissionKind, &str, bool) -> PermissionStatus + Send + Sync>;
+
+/// Remote client geolocation reading supplied by the embedder (never host OS location).
+#[derive(Clone, Copy, Debug)]
+pub struct GeolocationFix {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub accuracy: f64,
+    pub altitude: Option<f64>,
+    pub altitude_accuracy: Option<f64>,
+    pub heading: Option<f64>,
+    pub speed: Option<f64>,
+    pub timestamp_ms: f64,
+}
+
+/// Process-private clipboard bridge for `navigator.clipboard.readText` / `writeText`.
+pub trait ClipboardBridge: Send + Sync {
+    fn read_text(&self) -> Option<String>;
+    fn write_text(&self, text: &str);
+}
+
+pub type FullscreenHandler = Arc<dyn Fn(bool) + Send + Sync>;
+pub type PrintHandler = Arc<dyn Fn() + Send + Sync>;
+
 struct HostData {
+    dialog_handler: Option<DialogHandler>,
+    permission_handler: Option<PermissionHandler>,
+    geolocation: Option<GeolocationFix>,
+    clipboard_bridge: Option<Arc<dyn ClipboardBridge>>,
+    fullscreen_handler: Option<FullscreenHandler>,
+    print_handler: Option<PrintHandler>,
+    languages: Vec<String>,
+    timezone: Option<String>,
+    idle_state: Option<(bool, bool)>,
+
     script_prompt: Option<crate::ScriptPrompt>,
     font_loader: Option<FontLoader>,
     execution: crate::ExecutionControl,
@@ -74,6 +151,16 @@ impl Default for HostContext {
     fn default() -> Self {
         Self(Arc::new(Mutex::new(HostData {
             script_prompt: None,
+            dialog_handler: Default::default(),
+            permission_handler: Default::default(),
+            geolocation: Default::default(),
+            clipboard_bridge: Default::default(),
+            fullscreen_handler: Default::default(),
+            print_handler: Default::default(),
+            languages: Default::default(),
+            timezone: Default::default(),
+            idle_state: Default::default(),
+
             execution: crate::ExecutionControl::default(),
             spare: None,
             classics: Default::default(),
@@ -120,6 +207,61 @@ pub struct HostContextGuard {
 }
 
 impl HostContext {
+    pub fn set_dialog_handler(&self, handler: Option<DialogHandler>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dialog_handler = handler;
+    }
+
+    pub fn set_permission_handler(&self, handler: Option<PermissionHandler>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .permission_handler = handler;
+    }
+
+    pub fn set_geolocation(&self, fix: Option<GeolocationFix>) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).geolocation = fix;
+    }
+
+    pub fn set_clipboard_bridge(&self, bridge: Option<Arc<dyn ClipboardBridge>>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clipboard_bridge = bridge;
+    }
+
+    pub fn set_fullscreen_handler(&self, handler: Option<FullscreenHandler>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fullscreen_handler = handler;
+    }
+
+    pub fn set_print_handler(&self, handler: Option<PrintHandler>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .print_handler = handler;
+    }
+
+    pub fn set_languages(&self, languages: Vec<String>) {
+        if languages.is_empty() {
+            return;
+        }
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).languages = languages;
+    }
+
+    pub fn set_timezone(&self, timezone: Option<String>) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).timezone = timezone;
+    }
+
+    pub fn set_idle_state(&self, user_active: bool, screen_unlocked: bool) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).idle_state =
+            Some((user_active, screen_unlocked));
+    }
+
     pub fn has_pending_navigation(&self) -> bool {
         self.0
             .lock()
@@ -542,6 +684,33 @@ pub(crate) fn forced_colors_explicit() -> bool {
 }
 pub(crate) fn forced_colors() -> bool {
     with_data(|d| d.forced_colors) || style::forced_colors_env_active()
+}
+pub(crate) fn dialog_handler() -> Option<DialogHandler> {
+    with_data(|d| d.dialog_handler.clone())
+}
+pub(crate) fn permission_handler() -> Option<PermissionHandler> {
+    with_data(|d| d.permission_handler.clone())
+}
+pub(crate) fn geolocation_fix() -> Option<GeolocationFix> {
+    with_data(|d| d.geolocation)
+}
+pub(crate) fn clipboard_bridge() -> Option<Arc<dyn ClipboardBridge>> {
+    with_data(|d| d.clipboard_bridge.clone())
+}
+pub(crate) fn fullscreen_handler() -> Option<FullscreenHandler> {
+    with_data(|d| d.fullscreen_handler.clone())
+}
+pub(crate) fn print_handler() -> Option<PrintHandler> {
+    with_data(|d| d.print_handler.clone())
+}
+pub(crate) fn configured_languages() -> Vec<String> {
+    with_data(|d| d.languages.clone())
+}
+pub(crate) fn configured_timezone() -> Option<String> {
+    with_data(|d| d.timezone.clone())
+}
+pub(crate) fn idle_state() -> Option<(bool, bool)> {
+    with_data(|d| d.idle_state)
 }
 pub fn set_interaction_state(hover: Option<usize>, focus: Option<usize>) {
     with_data(|d| {

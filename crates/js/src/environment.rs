@@ -41,6 +41,7 @@ pub(super) mod performance;
 pub(super) mod pip;
 pub(super) mod points;
 pub(super) mod ranges;
+pub(crate) mod remote;
 pub(crate) mod sanitizer;
 pub(super) mod scroll;
 pub(super) mod service;

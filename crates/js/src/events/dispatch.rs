@@ -242,8 +242,16 @@ impl Dispatch<'_> {
             }
             let on = ctx.member_get(target, &name)?;
             if on.is_callable() {
-                if let Err(err) = ctx.invoke(on, target.clone(), std::slice::from_ref(self.event)) {
-                    activation::report(ctx, err)?;
+                match ctx.invoke(on, target.clone(), std::slice::from_ref(self.event)) {
+                    Ok(value)
+                        if self.kind == "beforeunload"
+                            && s.cancelable.get()
+                            && !matches!(value, Undefined | Null) =>
+                    {
+                        s.canceled.set(true)
+                    }
+                    Ok(_) => {}
+                    Err(err) => activation::report(ctx, err)?,
                 }
             }
         }

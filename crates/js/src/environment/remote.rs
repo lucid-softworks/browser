@@ -1,0 +1,483 @@
+//! Native page bindings for optional, per-browser host services.
+use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+static NEXT_WATCH_ID: AtomicU64 = AtomicU64::new(1);
+
+const FULLSCREEN_EL: &str = "remote.fullscreenElement";
+fn page_origin(ctx: &mut Ctx) -> String {
+    let url = host_state(ctx).page_url.borrow().clone();
+    wurl::Url::parse(&url)
+        .map(|u| u.origin())
+        .unwrap_or_default()
+}
+fn map_permission_name(name: &str) -> Option<PermissionKind> {
+    match name {
+        "geolocation" => Some(PermissionKind::Geolocation),
+        "camera" => Some(PermissionKind::Camera),
+        "microphone" => Some(PermissionKind::Microphone),
+        "notifications" => Some(PermissionKind::Notifications),
+        _ => None,
+    }
+}
+
+fn check_permission(ctx: &mut Ctx, kind: PermissionKind, prompt: bool) -> PermissionStatus {
+    let origin = page_origin(ctx);
+    match host_context::permission_handler() {
+        Some(handler) => handler(kind, &origin, prompt),
+        None => PermissionStatus::Denied,
+    }
+}
+
+fn status_str(status: PermissionStatus) -> &'static str {
+    match status {
+        PermissionStatus::Granted => "granted",
+        PermissionStatus::Denied => "denied",
+        PermissionStatus::Prompt => "prompt",
+    }
+}
+
+fn dialog_op(ctx: &mut Ctx, _: Value, name: &'static str, args: &[Value]) -> Js {
+    let _host = enter_host(ctx);
+    if name == "print" {
+        if let Some(handler) = host_context::print_handler() {
+            handler();
+        }
+        return Ok(Undefined);
+    }
+    let Some(handler) = host_context::dialog_handler() else {
+        return Ok(match name {
+            "confirm" => Bool(false),
+            "prompt" => Null,
+            _ => Undefined,
+        });
+    };
+    let msg = if args.is_empty() || matches!(arg(args, 0), Undefined) {
+        String::new()
+    } else {
+        ctx.coerce_string(arg(args, 0))?.to_string()
+    };
+    match name {
+        "alert" => {
+            let _ = handler(DialogKind::Alert(msg));
+            Ok(Undefined)
+        }
+        "confirm" => {
+            let ans = handler(DialogKind::Confirm(msg));
+            Ok(Bool(ans.accept))
+        }
+        "prompt" => {
+            let default_value = if args.len() < 2 || matches!(arg(args, 1), Undefined) {
+                String::new()
+            } else {
+                ctx.coerce_string(arg(args, 1))?.to_string()
+            };
+            let ans = handler(DialogKind::Prompt {
+                message: msg,
+                default_value,
+            });
+            if ans.accept {
+                Ok(Value::str(ans.text))
+            } else {
+                Ok(Null)
+            }
+        }
+        _ => Ok(Undefined),
+    }
+}
+
+pub(crate) fn fire_beforeunload(ctx: &mut Ctx, is_reload: bool) -> Js<bool> {
+    let _host = enter_host(ctx);
+    let ev = event(
+        ctx,
+        "BeforeUnloadEvent",
+        "beforeunload",
+        &[("bubbles", Bool(false)), ("cancelable", Bool(true))],
+    )?;
+    let g = ctx.global_this();
+    let allowed = invoke(ctx, &g, "dispatchEvent", std::slice::from_ref(&ev))?.boolean_value(ctx);
+    let legacy =
+        matches!(ctx.member_get(&ev,"returnValue")?,Value::Str(value) if !value.is_empty());
+    if allowed && !legacy {
+        return Ok(true);
+    }
+    Ok(host_context::dialog_handler()
+        .is_none_or(|handler| handler(DialogKind::BeforeUnload { is_reload }).accept))
+}
+fn install_clipboard_api(ctx: &mut Ctx, nav: &Value) -> Js<()> {
+    let clip = ctx.member_get(nav, "clipboard")?;
+    if clip.as_obj().is_none() {
+        return Ok(());
+    }
+    let read_text = ctx.new_native_fn(
+        "readText",
+        0,
+        Rc::new(|ctx, _, _| {
+            let _host = enter_host(ctx);
+            let Some(bridge) = host_context::clipboard_bridge() else {
+                let err = exception(ctx, "NotAllowedError", "Clipboard access is unavailable.");
+                return promise(ctx, Err(err));
+            };
+            let text = bridge.read_text().unwrap_or_default();
+            promise(ctx, Ok(Value::str(text)))
+        }),
+    );
+    let write_text = ctx.new_native_fn(
+        "writeText",
+        1,
+        Rc::new(|ctx, _, args| {
+            let _host = enter_host(ctx);
+            let Some(bridge) = host_context::clipboard_bridge() else {
+                let err = exception(ctx, "NotAllowedError", "Clipboard access is unavailable.");
+                return promise(ctx, Err(err));
+            };
+            let text = ctx.coerce_string(arg(args, 0))?;
+            bridge.write_text(&text);
+            promise(ctx, Ok(Undefined))
+        }),
+    );
+    ctx.member_set(&clip, "readText", read_text)?;
+    ctx.member_set(&clip, "writeText", write_text)?;
+    Ok(())
+}
+
+// Permissions API (navigator.permissions.query)
+
+fn install_permissions_api(ctx: &mut Ctx, nav: &Value) -> Js<()> {
+    let perms = Value::Obj(ctx.new_object());
+    let query = ctx.new_native_fn(
+        "query",
+        1,
+        Rc::new(|ctx, _, args| {
+            let _host = enter_host(ctx);
+            let desc = arg(args, 0);
+            if desc.as_obj().is_none() {
+                let err = ctx.make_error("TypeError", "Expected a PermissionDescriptor object");
+                return promise(ctx, Err(err));
+            }
+            let raw_name = ctx.member_get(desc, "name")?;
+            let name = ctx.coerce_string(&raw_name)?;
+            let Some(kind) = map_permission_name(&name) else {
+                let err =
+                    ctx.make_error("TypeError", format!("Unsupported permission name: {name}"));
+                return promise(ctx, Err(err));
+            };
+            let state = status_str(check_permission(ctx, kind, false));
+            let obj = object(
+                ctx,
+                &[
+                    ("name", Value::str(&*name)),
+                    ("state", Value::str(state)),
+                    ("onchange", Null),
+                ],
+            )?;
+            noop(ctx, &obj, "addEventListener removeEventListener")?;
+            promise(ctx, Ok(obj))
+        }),
+    );
+    ctx.member_set(&perms, "query", query)?;
+    ctx.member_set(nav, "permissions", perms)
+}
+
+// Geolocation API (navigator.geolocation)
+
+fn make_geo_error(ctx: &mut Ctx, code: u32, message: &str) -> Js {
+    object(
+        ctx,
+        &[
+            ("code", Num(f64::from(code))),
+            ("message", Value::str(message)),
+            ("PERMISSION_DENIED", Num(1.)),
+            ("POSITION_UNAVAILABLE", Num(2.)),
+            ("TIMEOUT", Num(3.)),
+        ],
+    )
+}
+
+fn deliver_geolocation(ctx: &mut Ctx, ok_cb: &Value, err_cb: &Value) -> Js<()> {
+    let status = check_permission(ctx, PermissionKind::Geolocation, true);
+    if status != PermissionStatus::Granted {
+        if err_cb.is_callable() {
+            let err = make_geo_error(ctx, 1, "User denied Geolocation")?;
+            let _ = ctx.invoke(err_cb.clone(), Undefined, &[err]);
+        }
+        return Ok(());
+    }
+    let Some(fix) = host_context::geolocation_fix() else {
+        if err_cb.is_callable() {
+            let err = make_geo_error(ctx, 2, "Geolocation position unavailable")?;
+            let _ = ctx.invoke(err_cb.clone(), Undefined, &[err]);
+        }
+        return Ok(());
+    };
+    let opt_num = |v: Option<f64>| v.map_or(Null, Num);
+    let coords = object(
+        ctx,
+        &[
+            ("latitude", Num(fix.latitude)),
+            ("longitude", Num(fix.longitude)),
+            ("accuracy", Num(fix.accuracy)),
+            ("altitude", opt_num(fix.altitude)),
+            ("altitudeAccuracy", opt_num(fix.altitude_accuracy)),
+            ("heading", opt_num(fix.heading)),
+            ("speed", opt_num(fix.speed)),
+        ],
+    )?;
+    let pos = object(
+        ctx,
+        &[("coords", coords), ("timestamp", Num(fix.timestamp_ms))],
+    )?;
+    if ok_cb.is_callable() {
+        let _ = ctx.invoke(ok_cb.clone(), Undefined, &[pos]);
+    }
+    Ok(())
+}
+
+fn install_geolocation_api(ctx: &mut Ctx, nav: &Value) -> Js<()> {
+    let geo = ctx.member_get(nav, "geolocation")?;
+    if geo.as_obj().is_none() {
+        return Ok(());
+    }
+    let get_cur = ctx.new_native_fn(
+        "getCurrentPosition",
+        1,
+        Rc::new(|ctx, _, args| {
+            let _host = enter_host(ctx);
+            let ok_cb = arg(args, 0);
+            if !ok_cb.is_callable() {
+                return Err(ctx.make_error("TypeError", "Expected a success callback"));
+            }
+            let err_cb = arg(args, 1);
+            deliver_geolocation(ctx, ok_cb, err_cb)?;
+            Ok(Undefined)
+        }),
+    );
+    let watch = ctx.new_native_fn(
+        "watchPosition",
+        1,
+        Rc::new(|ctx, _, args| {
+            let _host = enter_host(ctx);
+            let ok_cb = arg(args, 0);
+            if !ok_cb.is_callable() {
+                return Err(ctx.make_error("TypeError", "Expected a success callback"));
+            }
+            let err_cb = arg(args, 1);
+            let id = NEXT_WATCH_ID.fetch_add(1, Ordering::Relaxed);
+            deliver_geolocation(ctx, ok_cb, err_cb)?;
+            Ok(Num(id as f64))
+        }),
+    );
+    let clear = ctx.new_native_fn("clearWatch", 1, Rc::new(|_, _, _| Ok(Undefined)));
+    ctx.member_set(&geo, "getCurrentPosition", get_cur)?;
+    ctx.member_set(&geo, "watchPosition", watch)?;
+    ctx.member_set(&geo, "clearWatch", clear)
+}
+
+// Fullscreen API (Element.requestFullscreen, document.exitFullscreen, fullscreenElement)
+
+fn set_fullscreen_element(ctx: &mut Ctx, el: Value) -> Js<()> {
+    let g = ctx.global_this();
+    let entered = !matches!(el, Null | Undefined);
+    ctx.set_realm_value_for_host(&g, FULLSCREEN_EL, el.clone());
+    if let Some(handler) = host_context::fullscreen_handler() {
+        handler(entered);
+    }
+    let doc = global(ctx, "document")?;
+    let ev = event(
+        ctx,
+        "Event",
+        "fullscreenchange",
+        &[("bubbles", Bool(true)), ("cancelable", Bool(false))],
+    )?;
+    if entered && el.as_obj().is_some() {
+        let _ = invoke(ctx, &el, "dispatchEvent", std::slice::from_ref(&ev));
+    } else if doc.as_obj().is_some() {
+        let _ = invoke(ctx, &doc, "dispatchEvent", std::slice::from_ref(&ev));
+    }
+    Ok(())
+}
+
+pub(crate) fn exit_fullscreen(ctx: &mut Ctx) -> Js {
+    let _host = enter_host(ctx);
+    let g = ctx.global_this();
+    let current = ctx.realm_value_for_host(&g, FULLSCREEN_EL).unwrap_or(Null);
+    if !matches!(current, Null | Undefined) {
+        set_fullscreen_element(ctx, Null)?;
+    }
+    Ok(Undefined)
+}
+
+fn install_fullscreen_api(ctx: &mut Ctx) -> Js<()> {
+    let g = ctx.global_this();
+    ctx.set_realm_value_for_host(&g, FULLSCREEN_EL, Null);
+    let el_proto = prototype(ctx, "Element")?;
+    let req_fs = ctx.new_native_fn(
+        "requestFullscreen",
+        0,
+        Rc::new(|ctx, this, _| {
+            let _host = enter_host(ctx);
+            set_fullscreen_element(ctx, this)?;
+            promise(ctx, Ok(Undefined))
+        }),
+    );
+    hidden(ctx, &el_proto, "requestFullscreen", req_fs)?;
+
+    let doc = global(ctx, "document")?;
+    if doc.as_obj().is_some() {
+        let get_el = ctx.new_native_fn(
+            "get fullscreenElement",
+            0,
+            Rc::new(|ctx, _, _| {
+                Ok(ctx
+                    .realm_value_for_host(&ctx.global_this(), FULLSCREEN_EL)
+                    .unwrap_or(Null))
+            }),
+        );
+        ctx.define_accessor_value(&doc, "fullscreenElement", Some(get_el), None, true);
+        let get_enabled = ctx.new_native_fn(
+            "get fullscreenEnabled",
+            0,
+            Rc::new(|_, _, _| Ok(Bool(true))),
+        );
+        ctx.define_accessor_value(&doc, "fullscreenEnabled", Some(get_enabled), None, true);
+        let exit_fs = ctx.new_native_fn(
+            "exitFullscreen",
+            0,
+            Rc::new(|ctx, _, _| {
+                exit_fullscreen(ctx)?;
+                promise(ctx, Ok(Undefined))
+            }),
+        );
+        ctx.member_set(&doc, "exitFullscreen", exit_fs)?;
+    }
+    Ok(())
+}
+
+fn install_idle(ctx: &mut Ctx, g: &Value) -> Js<()> {
+    let idle_ctor = constructor(ctx, "IdleDetector", 0, |ctx, obj, _| {
+        let get_user = ctx.new_native_fn(
+            "get userState",
+            0,
+            Rc::new(|ctx, _, _| {
+                let _host = enter_host(ctx);
+                let (active, _) = host_context::idle_state().unwrap_or_default();
+                Ok(Value::str(if active { "active" } else { "idle" }))
+            }),
+        );
+        let get_screen = ctx.new_native_fn(
+            "get screenState",
+            0,
+            Rc::new(|ctx, _, _| {
+                let _host = enter_host(ctx);
+                let (_, unlocked) = host_context::idle_state().unwrap_or_default();
+                Ok(Value::str(if unlocked { "unlocked" } else { "locked" }))
+            }),
+        );
+        ctx.define_accessor_value(obj, "userState", Some(get_user), None, true);
+        ctx.define_accessor_value(obj, "screenState", Some(get_screen), None, true);
+        let start = ctx.new_native_fn("start", 0, Rc::new(|ctx, _, _| promise(ctx, Ok(Undefined))));
+        ctx.member_set(obj, "start", start)?;
+        noop(ctx, obj, "addEventListener removeEventListener")?;
+        Ok(Undefined)
+    })?;
+    let req_perm = ctx.new_native_fn(
+        "requestPermission",
+        0,
+        Rc::new(|ctx, _, _| promise(ctx, Ok(Value::str("granted")))),
+    );
+    ctx.member_set(&idle_ctor, "requestPermission", req_perm)?;
+    hidden(ctx, g, "IdleDetector", idle_ctor)?;
+    Ok(())
+}
+
+// Apply defaults at construction so formatting and resolvedOptions agree.
+fn install_timezone(ctx: &mut Ctx) -> Js<()> {
+    let intl = global(ctx, "Intl")?;
+    let original = ctx.member_get(&intl, "DateTimeFormat")?;
+    let handler = ctx.new_object_with_proto(&Null);
+    for trap in ["construct", "apply"] {
+        let callback = ctx.new_native_fn(
+            trap,
+            3,
+            Rc::new(move |ctx, _, args| {
+                let _host = enter_host(ctx);
+                let mut params = items(ctx, arg(args, if trap == "construct" { 1 } else { 2 }))?;
+                if let Some(zone) = host_context::configured_timezone() {
+                    let options = arg(&params, 1);
+                    if matches!(options, Undefined)
+                        || (options.as_obj().is_some()
+                            && matches!(ctx.member_get(options, "timeZone")?, Undefined))
+                    {
+                        let defaults = if matches!(options, Undefined) {
+                            ctx.new_object_with_proto(&Null)
+                        } else {
+                            ctx.new_object_with_proto(options)
+                        };
+                        readonly(ctx, &defaults, "timeZone", Value::str(zone))?;
+                        if params.len() < 2 {
+                            params.resize(2, Undefined);
+                        }
+                        params[1] = defaults;
+                    }
+                }
+                if trap == "construct" {
+                    ctx.construct_value(arg(args, 0).clone(), &params)
+                } else {
+                    ctx.invoke(arg(args, 0).clone(), arg(args, 1).clone(), &params)
+                }
+            }),
+        );
+        ctx.member_set(&handler, trap, callback)?;
+    }
+    let wrapped = ctx.construct_value(
+        collections::root(ctx, "collections.proxy"),
+        &[original, handler],
+    )?;
+    ctx.member_set(&intl, "DateTimeFormat", wrapped)
+}
+
+pub(crate) fn install(ctx: &mut Ctx, url: &str) -> Js<()> {
+    if host_state(ctx).frame_owner.get().is_some() {
+        return Ok(());
+    }
+    let g = ctx.global_this();
+    let nav = global(ctx, "navigator")?;
+    if host_context::dialog_handler().is_some() || host_context::print_handler().is_some() {
+        methods(
+            ctx,
+            &g,
+            &[("alert", 0), ("confirm", 0), ("prompt", 0), ("print", 0)],
+            dialog_op,
+        )?;
+    }
+    if host_context::fullscreen_handler().is_some() {
+        install_fullscreen_api(ctx)?;
+    }
+    let languages = host_context::configured_languages();
+    if let Some(first) = languages.first() {
+        ctx.member_set(&nav, "language", Value::str(first))?;
+        let values = ctx.make_array(languages.into_iter().map(Value::str).collect());
+        ctx.member_set(&nav, "languages", values)?;
+    }
+    if host_context::configured_timezone().is_some() {
+        install_timezone(ctx)?;
+    }
+    let secure = wurl::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "https"
+            || u.scheme() == "http"
+                && matches!(u.hostname().as_str(), "localhost" | "127.0.0.1" | "[::1]")
+    });
+    if !secure {
+        return Ok(());
+    }
+    if host_context::clipboard_bridge().is_some() {
+        install_clipboard_api(ctx, &nav)?;
+    }
+    if host_context::permission_handler().is_some() {
+        install_permissions_api(ctx, &nav)?;
+        install_geolocation_api(ctx, &nav)?;
+    }
+    if host_context::idle_state().is_some() {
+        install_idle(ctx, &g)?;
+    }
+    Ok(())
+}

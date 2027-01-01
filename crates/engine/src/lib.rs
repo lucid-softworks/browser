@@ -387,6 +387,8 @@ mod input;
 pub use js::WebDriverClearError;
 pub use js::{KeyAction, KeyInput};
 mod lifecycle;
+mod web_apis;
+pub use web_apis::*;
 mod painter;
 mod resources;
 mod scripting;

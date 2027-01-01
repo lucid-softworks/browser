@@ -824,6 +824,20 @@ impl Session {
         let _ = self.tx.send(SessionCmd::SetCanvasPixels { pixels });
     }
 
+    /// Fires `beforeunload` on `window`. Returns `true` if navigation may proceed.
+    pub fn fire_beforeunload(&self, is_reload: bool) -> bool {
+        let (out, _, _) = self.run(move |ctx| {
+            let allow = environment::remote::fire_beforeunload(ctx, is_reload)?;
+            Ok(Value::Bool(allow))
+        });
+        out.value.as_deref() != Some("false")
+    }
+
+    /// Exits document fullscreen if active and dispatches `fullscreenchange`.
+    pub fn exit_fullscreen(&self) -> (dom::Document, Vec<String>) {
+        self.interact(environment::remote::exit_fullscreen)
+    }
+
     /// Notify the page that the OS appearance (prefers-color-scheme) changed: re-evaluates every
     /// live `MediaQueryList` and fires `change` on those whose `.matches` flipped. The session host
     /// flag is already updated via [`set_color_scheme_dark`]; this just dispatches the JS events and
