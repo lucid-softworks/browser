@@ -535,6 +535,11 @@ impl SystemFont {
 }
 
 impl GlyphRasterizer for SystemFont {
+    fn line_extents(&self, px: f32) -> Option<(f32, f32)> {
+        let m = self.font.base.horizontal_line_metrics(px)?;
+        (m.ascent > 0. && m.descent <= 0.).then_some((m.ascent, -m.descent))
+    }
+
     fn kerning(&self, left: char, right: char, px: f32) -> f32 {
         let face = self.font_for(left);
         if face.variable.is_some() || !std::ptr::eq(face, self.font_for(right)) {
@@ -618,6 +623,10 @@ impl RunFont<'_> {
 }
 
 impl GlyphRasterizer for RunFont<'_> {
+    fn line_extents(&self, px: f32) -> Option<(f32, f32)> {
+        self.fallback.line_extents(px)
+    }
+
     fn kerning(&self, left: char, right: char, px: f32) -> f32 {
         if self.fixed_pitch {
             return 0.;

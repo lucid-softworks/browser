@@ -1031,13 +1031,8 @@ pub(crate) fn paint_box_opacity(
                     a: scale_alpha(alpha, opacity),
                 };
                 let x = dx;
-                // Split the extra space above and below the em box. The line may
-                // also be shorter than the font, giving negative half-leading.
-                let half_leading = b
-                    .style
-                    .line_height
-                    .map_or(0., |lh| (lh - b.style.font_size) * 0.5);
-                let baseline = dy + half_leading * scale + fs * 0.8;
+                let baseline =
+                    dy + text_baseline(&font, fs, b.style.line_height.map(|v| v * scale));
                 // Selection highlight: if this run (identified by its DFS index) has a selected
                 // character sub-range, fill a rect behind those glyphs BEFORE drawing the text so the
                 // glyphs stay legible on top. Advance widths use the SAME scaled font size +
@@ -1234,8 +1229,9 @@ pub(crate) fn paint_box_opacity(
                     b: b.style.color.2,
                     a: ta,
                 };
-                let baseline = dy + fs * 0.8;
                 let font = fonts.pick(b.style.font_family.as_deref(), b.style.font_weight);
+                let baseline =
+                    dy + text_baseline(&font, fs, b.style.line_height.map(|v| v * scale));
                 draw_run(
                     fb,
                     &font,
@@ -2923,7 +2919,7 @@ pub(crate) fn draw_text_spaced(
 ) -> f32 {
     let mut draw = |pen: f32, baseline_y: f32, g: &paint::GlyphBitmap| {
         if !italic && fill.is_none() {
-            fb.draw_glyph(pen as i32, baseline_y as i32, g, color);
+            fb.draw_glyph(pen.round() as i32, baseline_y.round() as i32, g, color);
             return;
         }
         for row in 0..g.height {
@@ -2932,12 +2928,12 @@ pub(crate) fn draw_text_spaced(
             // without changing advances, kerning or selection geometry.
             let y = g.top + row as i32;
             let quarter_pixels = if italic { -y } else { 0 };
-            let start = pen as i32 + g.left + quarter_pixels.div_euclid(4);
+            let start = pen.round() as i32 + g.left + quarter_pixels.div_euclid(4);
             let fraction = quarter_pixels.rem_euclid(4) as u16;
             let pixels = &g.coverage[row * g.width..(row + 1) * g.width];
             let mut blend = |col: usize, cov: u8| {
                 if cov != 0 {
-                    let (x, y) = (start + col as i32, baseline_y as i32 + y);
+                    let (x, y) = (start + col as i32, baseline_y.round() as i32 + y);
                     if let Some(sample) = fill {
                         fb.blend_coverage(x, y, cov, sample(x, y));
                     }
@@ -2988,4 +2984,35 @@ pub(crate) fn draw_text_spaced(
         pen += letter_spacing;
     }
     pen
+}
+
+/// Center the pixel-aligned font metrics inside the line box. Odd leading
+/// puts the extra pixel below the baseline, including for tight lines.
+fn text_baseline(font: &dyn GlyphRasterizer, size: f32, line_height: Option<f32>) -> f32 {
+    if let Some((ascent, descent)) = font.line_extents(size) {
+        let ascent = ascent.round();
+        let leading = line_height.map_or(0., |height| height - ascent - descent.round());
+        ascent + (leading * 0.5).floor()
+    } else {
+        size * 0.8 + (line_height.unwrap_or(size) - size) * 0.5
+    }
+}
+
+#[test]
+fn baseline_splits_leading_around_rounded_font_metrics() {
+    struct Font;
+    impl GlyphRasterizer for Font {
+        fn line_extents(&self, _: f32) -> Option<(f32, f32)> {
+            Some((14.6, 3.1))
+        }
+        fn rasterize(&self, _: char, _: f32) -> Option<paint::GlyphBitmap> {
+            None
+        }
+        fn advance(&self, _: char, _: f32) -> f32 {
+            0.
+        }
+    }
+    assert_eq!(text_baseline(&Font, 16., None), 15.);
+    assert_eq!(text_baseline(&Font, 16., Some(23.)), 17.);
+    assert_eq!(text_baseline(&Font, 16., Some(15.)), 13.);
 }
