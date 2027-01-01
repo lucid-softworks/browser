@@ -190,6 +190,9 @@ pub(crate) fn collapse_block_edges(
         && cs.height.is_none()
         && cs.height_pct.is_none()
     {
+        // After layout a chain of empty blocks or anonymous runs can
+        // expose another adjoining margin behind the last child.
+        parent.collapse_trailing_margin = cs.min_height.is_none() && d.margin.bottom >= 0.;
         if let Some(child) = parent
             .children
             .iter_mut()
@@ -983,6 +986,13 @@ fn layout_block_children_with_floats(
                 );
             }
         }
+        // A run of empty inline boxes produces no line box. Leave its
+        // position after the preceding margin without breaking adjacency.
+        if matches!(child.content, BoxContent::Anonymous)
+            && child.dimensions.margin_box().height == 0.
+        {
+            continue;
+        }
         if collapsible && margin_collapses_through(child) {
             pending_margin.add(child.dimensions.margin.bottom);
             // A negative margin inside a collapsing empty chain adjoins
@@ -1008,9 +1018,7 @@ fn layout_block_children_with_floats(
             pending_margin.replace(child.dimensions.margin.bottom);
             cursor_y = collapse_anchor + pending_margin.value();
         } else {
-            // Whitespace in empty inline wrappers generates no line box.
-            leading &= matches!(child.content, BoxContent::Anonymous)
-                && child.dimensions.margin_box().height == 0.;
+            leading = false;
             at_start = false;
             collapse_anchor = cursor_y + child.dimensions.margin_box().height;
             pending_margin = CollapsingMargin::default();
@@ -1049,6 +1057,12 @@ fn layout_block_children_with_floats(
                 && !s.contain_height
                 && !s.contain_width
         });
+    // Keep the empty siblings at their laid-out positions, but let the
+    // adjoining gap escape through this block and any auto-height parents.
+    if boxx.collapse_trailing_margin && !at_start && pending_margin.value() > 0. {
+        boxx.dimensions.margin.bottom = boxx.dimensions.margin.bottom.max(pending_margin.value());
+        cursor_y -= pending_margin.value();
+    }
     // Only a formatting context root grows to enclose its floats. In a
     // normal block, later siblings wrap around any protruding floats even
     // when the block also contains in-flow children.

@@ -1707,10 +1707,11 @@ pub(crate) fn build_box(
                 }
             }
             if !doc.quirks_mode
-                && node.parent.is_some_and(|parent| {
-                    styles
-                        .get(&parent)
-                        .is_some_and(|s| s.display == style::Display::Block)
+                // The shadow fragment and display:contents ancestors have
+                // no box. A split inline also leaves its block children in
+                // the enclosing block formatting context.
+                && layout_parent.is_some_and(|parent| {
+                    styles.get(&parent).is_some_and(|s| matches!(s.display, style::Display::Block | style::Display::Inline))
                 })
             {
                 collapse_block_edges(&mut bx, cs, styles);

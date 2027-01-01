@@ -388,6 +388,8 @@ pub struct LayoutBox {
     pub(crate) is_fieldset: bool,
     /// Block layout found no in-flow content separating the vertical margins.
     pub(crate) children_collapse_through: bool,
+    /// Whether a margin can escape through trailing empty boxes.
+    pub(crate) collapse_trailing_margin: bool,
     /// Parent and child bottom margins awaiting the used min-height check.
     pub(crate) pending_bottom_collapse: Option<(f32, f32)>,
     /// Widest option label plus the dropdown indicator, in CSS pixels.
@@ -491,6 +493,7 @@ impl LayoutBox {
             split_inline_parent: None,
             is_fieldset: false,
             children_collapse_through: false,
+            collapse_trailing_margin: false,
             pending_bottom_collapse: None,
             select_width: None,
             input_size: None,

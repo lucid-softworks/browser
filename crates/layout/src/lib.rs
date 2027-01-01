@@ -6169,6 +6169,53 @@ mod tests {
     }
 
     #[test]
+    fn bottom_margin_escapes_a_block_inside_an_inline_shadow_host() {
+        for trailing in [false, true] {
+            let mut doc = dom::Document::new();
+            doc.quirks_mode = false;
+            let outer = doc.append_element(doc.root(), "main");
+            set_attr(&mut doc, outer, "style", "padding:12px");
+            let section = doc.append_element(outer, "section");
+            let host = doc.append_element(section, "x-host");
+            let shadow = doc.append_element(host, "shadow-root");
+            doc.get_mut(shadow).is_shadow_root = true;
+            let holder = doc.append_element(shadow, "div");
+            set_attr(&mut doc, holder, "style", "position:relative");
+            let row = doc.append_element(holder, "div");
+            set_attr(
+                &mut doc,
+                row,
+                "style",
+                "display:flex;height:100px;margin-bottom:33px",
+            );
+            let marker = doc.append_element(holder, "div");
+            set_attr(
+                &mut doc,
+                marker,
+                "style",
+                "position:absolute;bottom:0;height:1px",
+            );
+            let last = trailing.then(|| {
+                let action = doc.append_element(shadow, "x-action");
+                let root = doc.append_element(action, "shadow-root");
+                doc.get_mut(root).is_shadow_root = true;
+                doc.append_element(root, "div");
+                doc.append_element(shadow, "span");
+                doc.append_element(shadow, "div")
+            });
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 400., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, holder).height, 100.);
+            assert_eq!(rect_of(&tree, marker).y, 111.);
+            assert_eq!(rect_of(&tree, section).height, 100.);
+            assert_eq!(rect_of(&tree, outer).height, 157.);
+            if let Some(last) = last {
+                assert_eq!(rect_of(&tree, last).y, 145.);
+            }
+        }
+    }
+
+    #[test]
     fn inline_at_shadow_boundary_keeps_host_percentage_height_basis() {
         let mut doc = dom::Document::new();
         doc.quirks_mode = false;
