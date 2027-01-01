@@ -8072,6 +8072,119 @@ mod tests {
     }
 
     #[test]
+    fn embedder_fullscreen_requires_a_connected_element_and_consumes_activation() {
+        let host = HostContext::default();
+        let _guard = host.enter();
+        let changes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent = changes.clone();
+        host.set_fullscreen_handler(Some(Arc::new(move |entered| {
+            sent.lock().unwrap().push(entered);
+        })));
+        let script = r#"
+            var target = document.body, events = [];
+            function request(element, label) {
+                element.requestFullscreen().then(
+                    () => events.push(label + ':ok'),
+                    e => events.push(label + ':' + e.name)
+                );
+            }
+            request(target, 'load');
+            target.onclick = () => {
+                request(document.createElement('div'), 'detached');
+                request(target, 'active');
+                request(document.documentElement, 'repeat');
+            };
+        "#;
+        let (session, snapshot, outputs) = Session::new(
+            html::parse("<body></body>"),
+            vec![script.to_owned()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.test/",
+            no_fetch(),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert_eq!(outputs[0].error, None, "{:?}", outputs[0]);
+        assert_eq!(session.repl_eval("events.join()").0, "load:TypeError");
+        assert_eq!(
+            session.repl_eval("document.fullscreenElement === null").0,
+            "true"
+        );
+        assert!(changes.lock().unwrap().is_empty());
+
+        let body = find_by_tag(&snapshot, snapshot.root(), "body").unwrap();
+        session.dispatch_event(body.0, "click", 0., 0.);
+        assert_eq!(
+            session.repl_eval("events.join()").0,
+            "load:TypeError,detached:TypeError,active:ok,repeat:TypeError"
+        );
+        assert_eq!(
+            session.repl_eval("document.fullscreenElement === target").0,
+            "true"
+        );
+        assert_eq!(*changes.lock().unwrap(), [true]);
+    }
+
+    #[test]
+    fn embedder_geolocation_queues_callbacks_and_cancels_pending_watches() {
+        for (permission, expected) in [
+            (PermissionStatus::Granted, "45"),
+            (PermissionStatus::Denied, "error1"),
+        ] {
+            let host = HostContext::default();
+            let _guard = host.enter();
+            host.set_permission_handler(Some(Arc::new(move |_, _, _| permission)));
+            host.set_geolocation(Some(GeolocationFix {
+                latitude: 45.,
+                longitude: -73.,
+                accuracy: 5.,
+                altitude: None,
+                altitude_accuracy: None,
+                heading: None,
+                speed: None,
+                timestamp_ms: 1.,
+            }));
+            let script = r#"
+                var geo = navigator.geolocation, events = [];
+                function record(value) {
+                    events.push(value);
+                    geo.clearWatch(id);
+                }
+                function success(pos) { record(pos.coords.latitude); }
+                function denied(err) { record('error' + err.code); }
+                function unexpected() { events.push('cancelled'); }
+                var id = geo.watchPosition(success, denied);
+                geo.clearWatch(geo.watchPosition(unexpected, unexpected));
+                geo.getCurrentPosition(success, denied);
+                events.push('returned');
+                Promise.resolve().then(()=>events.push('microtask'));
+            "#;
+            let (session, _, outputs) = Session::new(
+                html::parse("<body></body>"),
+                vec![script.to_owned()],
+                Vec::new(),
+                HashMap::new(),
+                "https://example.test/",
+                no_fetch(),
+                no_request(),
+                no_ws(),
+                noop_cookie_get(),
+                noop_cookie_set(),
+                None,
+            );
+            assert_eq!(outputs[0].error, None, "{:?}", outputs[0]);
+            assert_eq!(
+                session.repl_eval("events.join()").0,
+                format!("returned,microtask,{expected},{expected}")
+            );
+        }
+    }
+
+    #[test]
     fn embedder_services_are_scoped_to_the_page() {
         let host = HostContext::default();
         let _guard = host.enter();

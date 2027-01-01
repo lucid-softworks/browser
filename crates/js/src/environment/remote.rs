@@ -252,38 +252,56 @@ fn install_geolocation_api(ctx: &mut Ctx, nav: &Value) -> Js<()> {
     if geo.as_obj().is_none() {
         return Ok(());
     }
-    let get_cur = ctx.new_native_fn(
-        "getCurrentPosition",
+    let pending = Rc::new(RefCell::new(std::collections::HashSet::new()));
+    for name in ["getCurrentPosition", "watchPosition"] {
+        let watches = pending.clone();
+        let request = ctx.new_native_fn(
+            name,
+            1,
+            Rc::new(move |ctx, _, args| {
+                let success = arg(args, 0);
+                if !success.is_callable() {
+                    return Err(ctx.make_error("TypeError", "Expected a success callback"));
+                }
+                let id = (name == "watchPosition")
+                    .then(|| NEXT_WATCH_ID.fetch_add(1, Ordering::Relaxed));
+                let queued = watches.clone();
+                let task = ctx.new_native_fn(
+                    "deliverGeolocation",
+                    2,
+                    Rc::new(move |ctx, _, callbacks| {
+                        let _host = enter_host(ctx);
+                        if id.is_none_or(|id| queued.borrow_mut().remove(&id)) {
+                            deliver_geolocation(ctx, arg(callbacks, 0), arg(callbacks, 1))?;
+                        }
+                        Ok(Undefined)
+                    }),
+                );
+                // Keep both callbacks in the traced task queue until delivery.
+                let task = bind(
+                    ctx,
+                    task,
+                    &[Undefined, success.clone(), arg(args, 1).clone()],
+                )?;
+                crate::timers::queue_task(ctx, task)?;
+                if let Some(id) = id {
+                    watches.borrow_mut().insert(id);
+                    return Ok(Num(id as f64));
+                }
+                Ok(Undefined)
+            }),
+        );
+        ctx.member_set(&geo, name, request)?;
+    }
+    let clear = ctx.new_native_fn(
+        "clearWatch",
         1,
-        Rc::new(|ctx, _, args| {
-            let _host = enter_host(ctx);
-            let ok_cb = arg(args, 0);
-            if !ok_cb.is_callable() {
-                return Err(ctx.make_error("TypeError", "Expected a success callback"));
-            }
-            let err_cb = arg(args, 1);
-            deliver_geolocation(ctx, ok_cb, err_cb)?;
+        Rc::new(move |ctx, _, args| {
+            let id = ctx.coerce_number(arg(args, 0))? as u64;
+            pending.borrow_mut().remove(&id);
             Ok(Undefined)
         }),
     );
-    let watch = ctx.new_native_fn(
-        "watchPosition",
-        1,
-        Rc::new(|ctx, _, args| {
-            let _host = enter_host(ctx);
-            let ok_cb = arg(args, 0);
-            if !ok_cb.is_callable() {
-                return Err(ctx.make_error("TypeError", "Expected a success callback"));
-            }
-            let err_cb = arg(args, 1);
-            let id = NEXT_WATCH_ID.fetch_add(1, Ordering::Relaxed);
-            deliver_geolocation(ctx, ok_cb, err_cb)?;
-            Ok(Num(id as f64))
-        }),
-    );
-    let clear = ctx.new_native_fn("clearWatch", 1, Rc::new(|_, _, _| Ok(Undefined)));
-    ctx.member_set(&geo, "getCurrentPosition", get_cur)?;
-    ctx.member_set(&geo, "watchPosition", watch)?;
     ctx.member_set(&geo, "clearWatch", clear)
 }
 
@@ -330,6 +348,21 @@ fn install_fullscreen_api(ctx: &mut Ctx) -> Js<()> {
         0,
         Rc::new(|ctx, this, _| {
             let _host = enter_host(ctx);
+            let connected = nodes::check(ctx, &this).ok().flatten().is_some_and(|id| {
+                let state = host_state(ctx);
+                let doc = state.doc.borrow();
+                id.0 < doc.len()
+                    && matches!(doc.get(id).data, dom::NodeData::Element(_))
+                    && doc.in_document(id)
+            });
+            if !connected {
+                let err = ctx.make_error("TypeError", "Expected an element in the active document");
+                return promise(ctx, Err(err));
+            }
+            if !navigator::consume_activation(ctx)? {
+                let err = ctx.make_error("TypeError", "Fullscreen requires user activation");
+                return promise(ctx, Err(err));
+            }
             set_fullscreen_element(ctx, this)?;
             promise(ctx, Ok(Undefined))
         }),
