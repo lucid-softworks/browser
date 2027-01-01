@@ -1222,10 +1222,16 @@ fn scan_to_decl_or_block(bytes: &[char], mut pos: usize, end: usize) -> usize {
     pos
 }
 
-/// Combine a parent selector list with a nested selector list per CSS Nesting, expanding both
-/// comma lists combinatorially. For each (parent, nested) pair: every `&` in the nested selector
-/// is replaced by the parent; a nested selector with no `&` becomes `parent nested` (descendant).
+/// The nesting selector takes the greatest specificity in the parent list,
+/// including selectors that do not match this element, just like :is().
 fn combine_selectors(parents: &[String], nested: &[String]) -> Vec<String> {
+    if parents.len() > 1 {
+        let parent = format!(":is({})", parents.join(", "));
+        return nested
+            .iter()
+            .map(|child| combine_one(&parent, child))
+            .collect();
+    }
     let mut out = Vec::with_capacity(parents.len() * nested.len());
     for child in nested {
         for parent in parents {
@@ -1517,15 +1523,19 @@ fn parse_at_rule(
             parse_rules(bytes, body_start, body_end, media, container, out);
             for rule in &mut out[first..] {
                 if name == "layer" {
-                    rule.layer = Some(if prelude.is_empty() {
+                    let outer = if prelude.is_empty() {
                         format!("#anonymous-{start}")
                     } else {
                         prelude.to_owned()
+                    };
+                    rule.layer = Some(match rule.layer.take() {
+                        Some(inner) => format!("{outer}.{inner}"),
+                        None => outer,
                     });
                 } else if let Some(root) =
                     prelude.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
                 {
-                    rule.scope = Some(root.trim().to_owned());
+                    rule.scope.get_or_insert_with(|| root.trim().to_owned());
                 }
             }
         }
@@ -2245,7 +2255,7 @@ mod tests {
     fn nesting_comma_expansion() {
         let sheet = parse(".a, .b { & .c { color: red } }");
         assert_eq!(sheet.rules.len(), 1);
-        assert_eq!(sheet.rules[0].selectors, vec![".a .c", ".b .c"]);
+        assert_eq!(sheet.rules[0].selectors, vec![":is(.a, .b) .c"]);
     }
 
     #[test]

@@ -128,46 +128,6 @@ pub(crate) fn parse_size_constraint(val: &str, font_size: f32) -> Option<SizeCon
     parse_length_fs(val, font_size).map(SizeConstraint::Px)
 }
 
-/// Parse an `inset` shorthand of 1–4 values into per-side `Option<f32>` (auto → None).
-/// CSS order: `all` / `vert horiz` / `top horiz bottom` / `top right bottom left`.
-pub(crate) struct OptionalEdges {
-    pub(crate) top: Option<f32>,
-    pub(crate) right: Option<f32>,
-    pub(crate) bottom: Option<f32>,
-    pub(crate) left: Option<f32>,
-}
-
-pub(crate) fn parse_optional_edges_shorthand(val: &str) -> Option<OptionalEdges> {
-    let parts: Vec<Option<f32>> = val.split_whitespace().map(parse_length).collect();
-    match parts.len() {
-        1 => Some(OptionalEdges {
-            top: parts[0],
-            right: parts[0],
-            bottom: parts[0],
-            left: parts[0],
-        }),
-        2 => Some(OptionalEdges {
-            top: parts[0],
-            bottom: parts[0],
-            right: parts[1],
-            left: parts[1],
-        }),
-        3 => Some(OptionalEdges {
-            top: parts[0],
-            right: parts[1],
-            left: parts[1],
-            bottom: parts[2],
-        }),
-        n if n >= 4 => Some(OptionalEdges {
-            top: parts[0],
-            right: parts[1],
-            bottom: parts[2],
-            left: parts[3],
-        }),
-        _ => None,
-    }
-}
-
 /// Keep percentage padding separate until layout knows the containing width.
 /// Expand shorthands before committing so one invalid side rejects the rule.
 pub(crate) fn apply_padding(style: &mut ComputedStyle, prop: &str, val: &str) {
@@ -1241,20 +1201,53 @@ pub(crate) fn tokenize_paren_aware(s: &str) -> Vec<String> {
     out
 }
 
-/// For an axis-angle rotation CSSOM exposes the full column-major matrix.
+/// CSSOM exposes the full column-major matrix for a 3D function.
 /// The affine painter can use its projection onto the element's z=0 plane.
-pub(crate) fn rotation_3d(value: &str, font_size: f32) -> Option<[f64; 16]> {
+pub(crate) fn transform_3d(value: &str, font_size: f32) -> Option<[f64; 16]> {
     let (name, args) = value.split_once('(')?;
-    if !name.eq_ignore_ascii_case("rotate3d") {
+    if !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "rotatex" | "rotatey" | "rotatez" | "rotate3d" | "scale3d" | "matrix3d"
+    ) {
         return None;
     }
     let args = split_top_commas(args.strip_suffix(')')?);
-    let [x, y, z, angle] = args.as_slice() else {
-        return None;
-    };
     let metrics = math::Metrics::current(font_size);
-    let axis = |s: &str| metrics.number(s, None);
-    let (x, y, z) = (axis(x)?, axis(y)?, axis(z)?);
+    let scalar = |s: &str| metrics.number(s, None);
+    let (x, y, z, angle) = match (name.to_ascii_lowercase().as_str(), args.as_slice()) {
+        ("rotatex", [a]) => (1., 0., 0., a),
+        ("rotatey", [a]) => (0., 1., 0., a),
+        ("rotatez", [a]) => (0., 0., 1., a),
+        ("rotate3d", [x, y, z, a]) => (scalar(x)?, scalar(y)?, scalar(z)?, a),
+        ("matrix3d", values) if values.len() == 16 => {
+            let mut matrix = [0.; 16];
+            for (entry, value) in matrix.iter_mut().zip(values) {
+                *entry = scalar(value)?;
+            }
+            return Some(matrix);
+        }
+        ("scale3d", [x, y, z]) => {
+            return Some([
+                scalar(x)?,
+                0.,
+                0.,
+                0.,
+                0.,
+                scalar(y)?,
+                0.,
+                0.,
+                0.,
+                0.,
+                scalar(z)?,
+                0.,
+                0.,
+                0.,
+                0.,
+                1.,
+            ])
+        }
+        _ => return None,
+    };
     let n = x.hypot(y).hypot(z);
     let math::Quantity::Angle(angle) = math::parse(angle, metrics)? else {
         return None;

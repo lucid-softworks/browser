@@ -10,6 +10,18 @@ pub(crate) struct CachedCascade {
     classes: Option<std::sync::Arc<style::ClassDependencies>>,
 }
 
+/// A transition requires a before-change style from an earlier style update.
+/// Avoid forcing a new cascade for each CSSOM write.
+pub(crate) fn before_change_style<R>(
+    state: &HostState,
+    id: dom::NodeId,
+    read: impl FnOnce(&style::ComputedStyle) -> R,
+) -> Option<R> {
+    let cache = state.computed_cache.borrow();
+    let style = cache.as_ref()?.styles.get(&id)?;
+    Some(read(style))
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum CascadeScope {
     Document,

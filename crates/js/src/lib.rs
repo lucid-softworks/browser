@@ -1273,6 +1273,26 @@ mod tests {
     }
 
     #[test]
+    fn assigned_elements_track_slot_variables_and_host_classes() {
+        let doc = html::parse("<body><div><section></section></div></body>");
+        let (_,out)=run_with_dom(doc,vec![r#"
+            const host=document.querySelector("div");
+            const light=host.firstElementChild;
+            const root=host.attachShadow({mode:"open"});
+            root.innerHTML="<style>slot{--size:17px}::slotted(*){width:var(--size)}:host(.active) ::slotted(.wide){width:66px}</style><slot></slot>";
+            const widths=[light.offsetWidth];
+            root.querySelector("slot").style.setProperty("--size","26px");
+            widths.push(light.offsetWidth);
+            host.className="active";
+            light.className="wide";
+            widths.push(light.offsetWidth);
+            widths.join(",")
+        "#.into()],"https://example.com/");
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("17,26,66"));
+    }
+
+    #[test]
     fn shadow_sheets_stay_live_and_validate_adoption_atomically() {
         let out = env_eval(
             "https://example.com/",
@@ -6757,6 +6777,28 @@ mod tests {
         assert!(
             all.iter().any(|l| l == "finished:finished"),
             "animation finished promise did not resolve: {all:?}"
+        );
+    }
+
+    #[test]
+    fn inline_css_transitions_can_be_sought_without_rewriting_the_destination() {
+        let doc = html::parse("<style>div{transition: width 1s linear, transform 2s linear; width:10px; transform:translateX(4px)}</style><body><div></div></body>");
+        let (_,out)=run_with_dom(doc,vec![r#"
+            const el=document.querySelector('div');
+            void el.offsetWidth;
+            el.style.width='50px';
+            el.style.transform='translateX(44px)';
+            const list=el.getAnimations();
+            for(const a of list){a.pause();a.currentTime=500}
+            const answer=[list.length,el.style.width,getComputedStyle(el).width,getComputedStyle(el).transform];
+            list[0].cancel();
+            answer.push(getComputedStyle(el).width);
+            answer.join('|')
+        "#.into()],"https://example.com/");
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("2|50px|30px|matrix(1, 0, 0, 1, 14, 0)|50px")
         );
     }
 

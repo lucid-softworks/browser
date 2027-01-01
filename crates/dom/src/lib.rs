@@ -201,6 +201,8 @@ pub mod stream;
 /// An arena of nodes. Node 0 is always the [`NodeData::Document`] root.
 #[derive(Debug, Clone, Default)]
 pub struct Document {
+    /// Current CSS transition samples, separate from author declarations.
+    pub transition_samples: Arc<IndexMap<NodeId, IndexMap<String, String>>>,
     /// Script registrations take precedence over author @property rules.
     pub registered_properties: Arc<Vec<css::PropertyRule>>,
     /// Set by the HTML parser. Editing the doctype later cannot change the mode.

@@ -237,6 +237,7 @@ fn parse_oklch(body: &str) -> Option<Polar> {
 }
 
 struct Stop {
+    missing_rgb: [bool; 3],
     color: Polar,
     text: String,
     weight: Option<f32>,
@@ -369,7 +370,8 @@ fn stop(raw: &str, current: Rgb, depth: usize) -> Option<Stop> {
         }
         _ => return None,
     };
-    let (color, text) = if let Some([r, g, b, a]) = crate::relative_rgb::rgb_origin(value) {
+    let rgb = crate::relative_rgb::rgb_origin(value);
+    let (color, text) = if let Some([r, g, b, a]) = rgb {
         let channels = [r, g, b];
         let mut c = Polar::from_srgb(channels.map(|v| v.unwrap_or_default() / 255.), a);
         if channels.iter().all(Option::is_none) {
@@ -397,7 +399,35 @@ fn stop(raw: &str, current: Rgb, depth: usize) -> Option<Stop> {
     } else if let Some(body) = value.strip_prefix("hwb(").and_then(|v| v.strip_suffix(')')) {
         // HWB uses the same hue and alpha syntax. In the achromatic
         // region, the sum of whiteness and blackness normalizes to one.
-        let c = parse_hsl(body)?;
+        let c = if body.trim_start().starts_with("from ") {
+            if depth >= 16 {
+                return None;
+            }
+            let parsed = crate::relative_rgb::parse_body(body)?;
+            let origin = stop(&parsed.origin, current, depth + 1)?
+                .color
+                .in_space(Space::Hsl);
+            let [r, g, b] = origin.rgb();
+            let [h, w, k, a] = parsed.substitute(
+                [
+                    origin.h,
+                    Some(100. * r.min(g).min(b)),
+                    Some(100. * (1. - r.max(g).max(b))),
+                    origin.a,
+                ],
+                ["h", "w", "b", "alpha"],
+                [360., 100., 100., 1.],
+            )?;
+            Polar {
+                space: Space::Hsl,
+                h,
+                c: w.map(|n| n / 100.),
+                l: k.map(|n| n / 100.),
+                a,
+            }
+        } else {
+            parse_hsl(body)?
+        };
         let white = c.c.unwrap_or_default();
         let black = c.l.unwrap_or_default();
         let mut hsl = if white + black >= 1. {
@@ -451,6 +481,7 @@ fn stop(raw: &str, current: Rgb, depth: usize) -> Option<Stop> {
         (Polar::from_rgb(rgba), text)
     };
     Some(Stop {
+        missing_rgb: rgb.map_or([false; 3], |[r, g, b, _]| [r, g, b].map(|c| c.is_none())),
         color,
         text,
         weight,
@@ -477,7 +508,25 @@ fn rectangular_mix(name: &str, stops: &[Stop], share: f32, total: f32) -> (Polar
     let mut sums = [0.; 3];
     let mut alpha = 0.;
     let fallback = stops.iter().find_map(|s| s.color.a);
+    // Carry analogous missing channels forward from the other stop before premultiplication.
+    let mut replacement = [0.; 3];
+    if name != "oklab" && stops.iter().any(|s| s.missing_rgb.contains(&true)) {
+        for (i, v) in replacement.iter_mut().enumerate() {
+            if let Some(other) = stops.iter().find(|s| !s.missing_rgb[i]) {
+                *v = other.color.rgb()[i];
+            }
+        }
+    }
     for stop in stops {
+        let rgb = || {
+            let mut rgb = stop.color.rgb();
+            for (i, missing) in stop.missing_rgb.iter().enumerate() {
+                if *missing {
+                    rgb[i] = replacement[i];
+                }
+            }
+            rgb
+        };
         let weight = stop.weight.unwrap_or(share) * stop.color.a.or(fallback).unwrap_or(1.);
         let coords = match name {
             "oklab" => {
@@ -486,8 +535,8 @@ fn rectangular_mix(name: &str, stops: &[Stop], share: f32, total: f32) -> (Polar
                 let c = color.c.unwrap_or_default();
                 [color.l.unwrap_or_default(), c * h.cos(), c * h.sin()]
             }
-            "srgb-linear" => stop.color.rgb().map(linear_channel),
-            _ => stop.color.rgb(),
+            "srgb-linear" => rgb().map(linear_channel),
+            _ => rgb(),
         };
         for (sum, channel) in sums.iter_mut().zip(coords) {
             *sum += weight * channel;
@@ -696,7 +745,70 @@ fn relative_oklch(body: &str, current: Rgb, depth: usize) -> Option<Polar> {
     })
 }
 
+// Convert the origin to Cartesian Lab coordinates before channel substitution.
+// CIE Lab uses a D50 white point, while OKLab shares OKLCH's D65 conversion.
+fn relative_lab(space: &str, body: &str, current: Rgb) -> Option<(Rgba, String)> {
+    let parsed = crate::relative_rgb::parse_body(body)?;
+    let origin = stop(&parsed.origin, current, 0)?.color;
+    let (channels, scales) = if space == "oklab" {
+        let ok = origin.in_space(Space::Oklch);
+        let h = ok.h.unwrap_or_default().to_radians();
+        (
+            [
+                ok.l,
+                ok.c.map(|c| c * h.cos()),
+                ok.c.map(|c| c * h.sin()),
+                ok.a,
+            ],
+            [1., 0.4, 0.4, 1.],
+        )
+    } else {
+        let [r, g, b] = origin.rgb().map(linear_channel);
+        let f = |x: f32| {
+            if x > 216. / 24389. {
+                x.cbrt()
+            } else {
+                (24389. / 27. * x + 16.) / 116.
+            }
+        };
+        let x = f((0.436066 * r + 0.385151 * g + 0.143078 * b) * 0.3585 / 0.3457);
+        let y = f(0.222493 * r + 0.716887 * g + 0.06062 * b);
+        let z = f((0.013924 * r + 0.097081 * g + 0.7141 * b) * 0.3585 / 0.2958);
+        (
+            [
+                Some(116. * y - 16.),
+                Some(500. * (x - y)),
+                Some(200. * (y - z)),
+                origin.a,
+            ],
+            [100., 125., 125., 1.],
+        )
+    };
+    let [l, a, b, alpha] = parsed.substitute(channels, ["l", "a", "b", "alpha"], scales)?;
+    let light = l.unwrap_or_default().clamp(0., scales[0]);
+    let alpha = alpha.unwrap_or_default();
+    let suffix = if alpha == 1. {
+        String::new()
+    } else {
+        format!(" / {}", num(alpha))
+    };
+    let text = format!(
+        "{space}({} {} {}{suffix})",
+        num(light),
+        num(a.unwrap_or_default()),
+        num(b.unwrap_or_default())
+    );
+    Some((parse_rgba_ctx(&text, current, current)?, text))
+}
+
 pub(crate) fn compute(value: &str, current: Rgb) -> Option<(Rgba, String)> {
+    if let Some((space @ ("lab" | "oklab"), body)) =
+        value.strip_suffix(')').and_then(|s| s.split_once('('))
+    {
+        if body.trim_start().starts_with("from ") && body.matches('(').take(32).count() < 32 {
+            return relative_lab(space, body, current);
+        }
+    }
     if let Some(body) = value
         .strip_prefix("oklch(")
         .and_then(|v| v.strip_suffix(')'))
@@ -808,5 +920,23 @@ mod tests {
             Some("color-mix(in hsl, red calc(20%), blue)")
         );
         assert!(serialize_color_mix("color-mix(in hsl, red 42% 1%, blue)").is_none());
+    }
+}
+
+#[test]
+fn rectangular_missing_channels_and_relative_color_math() {
+    for (value, expected) in [
+        (
+            "color-mix(in srgb, rgb(20 none 80), rgb(40 60 100))",
+            [30, 60, 90],
+        ),
+        ("rgb(calc(100 / 2) 0 calc(3 * 15))", [50, 0, 45]),
+        ("hwb(from blue calc(h + 120) w b)", [255, 0, 0]),
+        ("oklab(from white .75 a b)", [174, 174, 174]),
+        ("lab(from black 75 a b)", [185, 185, 185]),
+        ("lab(from red l a b)", [255, 0, 0]),
+    ] {
+        let c = parse_rgba_ctx(value, (0, 0, 0), (0, 0, 0)).unwrap();
+        assert_eq!([c.r, c.g, c.b], expected, "{value}");
     }
 }

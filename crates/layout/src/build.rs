@@ -433,6 +433,44 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         percent[3] += v;
     }
     let drop_shadow = cs.opaque_drop_shadow();
+    let clip_path = cs
+        .extra_properties
+        .get("clip-path")
+        .filter(|v| *v != "none");
+    let corners = [
+        "border-top-left-radius",
+        "border-top-right-radius",
+        "border-bottom-right-radius",
+        "border-bottom-left-radius",
+    ];
+    let corner_radii = corners
+        .iter()
+        .any(|c| cs.extra_properties.contains_key(*c))
+        .then(|| Box::new(corners.map(|key| cs.get_property(key))));
+    let backface_hidden = cs
+        .extra_properties
+        .get("backface-visibility")
+        .is_some_and(|v| v == "hidden")
+        && cs
+            .extra_properties
+            .get("transform")
+            // m33 determines which side faces the viewer. A reflected
+            // in-plane axis alone must not hide a front-facing surface.
+            .and_then(|v| {
+                v.strip_prefix("matrix3d(")?
+                    .split(',')
+                    .nth(10)?
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+            })
+            .is_some_and(|m33| m33 < 0.);
+    let clip_overflow = cs.extra_properties.get("contain").is_some_and(|v| {
+        v.split_whitespace()
+            .any(|t| matches!(t, "paint" | "content" | "strict"))
+    }) || ["overflow-x", "overflow-y"]
+        .iter()
+        .all(|k| cs.extra_properties.get(*k).is_some_and(|v| v == "clip"));
     PaintStyle {
         color: cs.color,
         color_alpha: cs.color_alpha,
@@ -485,7 +523,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             .is_some_and(|v| v == "none"),
         visited_link: cs.visited_link,
         display_block: cs.display_block,
-        clips_overflow: cs.overflow_scrollport,
+        clips_overflow: cs.overflow_scrollport || clip_overflow,
         text_ellipsis: cs
             .extra_properties
             .get("text-overflow")
@@ -495,7 +533,9 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         font_family: cs.font_family.as_deref().map(Box::from),
         // Only allocate the extras box when the element actually has a gradient/shadow/transform/
         // border-radius (all rare). border-radius lives here to keep the common PaintStyle small.
-        extras: if cs.clip_rect.is_some()
+        extras: if clip_path.is_some()
+            || corner_radii.is_some()
+            || cs.clip_rect.is_some()
             || (cs.overflow_scrollport
                 && matches!(cs.get_property("overflow-x").as_str(), "auto" | "scroll"))
             || cs.extra_properties.contains_key("background-clip")
@@ -516,6 +556,9 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         {
             Some(Box::new(PaintExtras {
                 horizontal_scroll: None,
+                clip_path: clip_path.map(|s| s.as_str().into()),
+                corner_radii,
+                backface_hidden,
                 modal_backdrop: cs.modal_backdrop,
                 clip_rect: if matches!(
                     cs.position,
@@ -1478,6 +1521,14 @@ pub(crate) fn build_box(
             }
             // <br>: a forced line break. Emit a LineBreak box (inline-level, no glyphs); inline
             // layout ends the current line and starts a new one when it sees it.
+            if el.tag.eq_ignore_ascii_case("wbr") {
+                out.push(LayoutBox::new(
+                    BoxContent::Text("\u{200b}".into()),
+                    paint_style_of(cs),
+                    Some(id),
+                ));
+                return;
+            }
             if el.tag.eq_ignore_ascii_case("br") {
                 out.push(LayoutBox::new(
                     BoxContent::LineBreak,

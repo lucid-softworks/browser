@@ -1,7 +1,7 @@
 //! Computed values for image geometry, clipping and transitions.
 use crate::{
     computed_style::{num, px},
-    math, parse_bg_size, parse_length_fs, parse_position, shape_outside, split_top_level_commas,
+    math, parse_bg_size, parse_length_fs, parse_position, split_top_level_commas,
     tokenize_paren_aware, BgLen, BgSize, ComputedStyle,
 };
 
@@ -140,6 +140,8 @@ fn ellipse(x: &str, y: &str) -> String {
 }
 
 fn transition(style: &mut ComputedStyle, value: &str) -> Option<()> {
+    let mut properties = Vec::new();
+    let mut easings = Vec::new();
     let mut durations = Vec::new();
     let mut delays = Vec::new();
     let mut behaviors = Vec::new();
@@ -147,8 +149,8 @@ fn transition(style: &mut ComputedStyle, value: &str) -> Option<()> {
         let mut duration = None;
         let mut delay = None;
         let mut behavior = None;
-        let mut property = false;
-        let mut easing = false;
+        let mut property = None;
+        let mut easing = None;
         if layer.trim().is_empty() {
             return None;
         }
@@ -181,12 +183,11 @@ fn transition(style: &mut ComputedStyle, value: &str) -> Option<()> {
                 .iter()
                 .any(|fn_name| token.starts_with(fn_name) && token.ends_with(')'))
             {
-                if easing {
+                if easing.replace(token).is_some() {
                     return None;
                 }
-                easing = true;
             } else {
-                if property
+                if property.is_some()
                     || token.starts_with(|c: char| c.is_ascii_digit() || c == '.')
                     || !token
                         .chars()
@@ -194,14 +195,18 @@ fn transition(style: &mut ComputedStyle, value: &str) -> Option<()> {
                 {
                     return None;
                 }
-                property = true;
+                property = Some(token);
             }
         }
+        properties.push(property.unwrap_or_else(|| "all".into()));
+        easings.push(easing.unwrap_or_else(|| "ease".into()));
         durations.push(duration.unwrap_or_else(|| "0s".into()));
         delays.push(delay.unwrap_or_else(|| "0s".into()));
         behaviors.push(behavior.unwrap_or_else(|| "normal".into()));
     }
     for (name, values) in [
+        ("transition-property", properties),
+        ("transition-timing-function", easings),
         ("transition-duration", durations),
         ("transition-delay", delays),
         ("transition-behavior", behaviors),
@@ -214,12 +219,15 @@ fn transition(style: &mut ComputedStyle, value: &str) -> Option<()> {
 }
 
 pub(crate) fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, prop: &str, value: &str) {
+    let original = value;
     let lower = value.trim().to_ascii_lowercase();
     let value = lower.as_str();
     if matches!(value, "inherit" | "initial" | "unset") {
         let keys: &[&str] = match prop {
             "border-radius" => &CORNERS,
             "transition" => &[
+                "transition-property",
+                "transition-timing-function",
                 "transition-duration",
                 "transition-delay",
                 "transition-behavior",
@@ -262,7 +270,7 @@ pub(crate) fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, prop: &st
             values.map(|list| list.join(", "))
         }
         "clip-path" if value == "none" => Some(value.into()),
-        "clip-path" => shape_outside(value, Some(style)),
+        "clip-path" => crate::shapes::clip_shape(original, style),
         "scroll-snap-type" => match value.split_whitespace().collect::<Vec<_>>().as_slice() {
             ["none"] => Some("none".into()),
             [axis @ ("x" | "y" | "both" | "inline" | "block")]

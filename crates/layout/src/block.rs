@@ -124,6 +124,7 @@ pub(crate) fn collapse_block_edges(
         || cs.overflow_scrollport
         || cs.column_count.is_some()
         || cs.column_width.is_some()
+        || crate::sizing::isolates_layout(cs)
         || cs.contain_height
         || cs.contain_width
         || cs.float != style::Float::None
@@ -549,7 +550,7 @@ fn layout_block_beside_floats(
         }
         style_of(boxx, styles)
             .filter(|cs| cs.contain_height)
-            .and_then(|cs| cs.contain_intrinsic_height)
+            .map(|cs| cs.contain_intrinsic_height.unwrap_or_default())
             .unwrap_or(content_height)
     });
     // A table height is a minimum. Rows may require more than the percentage allocation.
@@ -579,8 +580,14 @@ fn layout_block_beside_floats(
     // block for absolutes) is known. `child_ctx.positioned` was captured before this box's height
     // was resolved, so recompute the padding box here — otherwise `bottom`/`right` anchoring would
     // see a zero-height/zero-width containing block.
-    let resolve_ctx = if !matches!(position_of(boxx, styles), style::Position::Static) {
+    let captures = style_of(boxx, styles).is_some_and(crate::sizing::captures_fixed);
+    let resolve_ctx = if captures || !matches!(position_of(boxx, styles), style::Position::Static) {
         Ctx {
+            fixed: if captures {
+                boxx.dimensions.padding_box()
+            } else {
+                child_ctx.fixed
+            },
             positioned: boxx.dimensions.padding_box(),
             defer_stretch: false,
             ..child_ctx
@@ -681,8 +688,8 @@ fn vertical_block_children(
     {
         return None;
     }
-    let rl = cs.writing_mode == style::WritingMode::VerticalRl;
-    let rtl = cs.direction == style::Direction::Rtl;
+    let rl = cs.writing_mode.block_reversed();
+    let rtl = cs.writing_mode.inline_reversed(cs.direction);
     let mut pending = CollapsingMargin::default();
     let mut cursor = 0.;
     let mut height = 0f32;
@@ -898,6 +905,7 @@ fn layout_block_children_with_floats(
                     || child.style.clips_overflow
                     || style_of(child, styles).is_some_and(|s| {
                         matches!(s.display_detail, Some("flow-root" | "flow-root list-item"))
+                            || crate::sizing::isolates_layout(s)
                             || s.contain_width
                             || s.contain_height
                     });
@@ -1307,7 +1315,9 @@ pub(crate) fn layout_multicol(
             );
         let fragment_rows = content.height > 0.
             && end > col_top
-            && (wrapped_rows || ccs.display == style::Display::Grid || ccs.column_count.is_some());
+            && (wrapped_rows
+                || matches!(ccs.display, style::Display::Grid | style::Display::Block)
+                || ccs.column_count.is_some());
         if col + 1 < n
             && (prev_break_after
                 || (ccs.break_before_column && col_y[col] > col_top)
@@ -1384,6 +1394,9 @@ fn reanchor_nested_absolutes(
             .filter(|child| position_of(child, styles) == style::Position::Static)
             .collect();
         while let Some(wrapper) = pending.pop() {
+            if style_of(wrapper, styles).is_some_and(crate::sizing::captures_fixed) {
+                continue;
+            }
             // Opposing insets stretch an auto-height box. Moving it alone leaves
             // its overflow clip and percentage descendants at the provisional
             // size. Resolve the wrapper's positioned children together to retain
@@ -1744,12 +1757,12 @@ fn inline_end_position(
         // Vertical strips are emitted in logical order. Use the last column's
         // block-start edge and its inline end, even when it is shorter.
         let last = b.children.last()?.dimensions.border_box();
-        let x = if flow.0 == style::WritingMode::VerticalRl {
+        let x = if flow.0.block_reversed() {
             last.x + last.width
         } else {
             last.x
         };
-        let y = if flow.1 == style::Direction::Rtl {
+        let y = if flow.0.inline_reversed(flow.1) {
             last.y
         } else {
             last.y + last.height
@@ -1881,7 +1894,7 @@ pub(crate) fn resolve_out_of_flow(
                 // Fixed boxes resolve explicit insets against the viewport,
                 // but auto inset pairs still use their normal-flow position.
                 let cb = if position == style::Position::Fixed {
-                    ctx.viewport
+                    ctx.fixed
                 } else {
                     grid_cb.unwrap_or(ctx.positioned)
                 };
@@ -2267,7 +2280,7 @@ fn layout_position_candidate(
             flex_align_offset(align, free)
         };
         cb.x + off
-    } else if writing_mode == style::WritingMode::VerticalRl {
+    } else if writing_mode.block_reversed() {
         inline_static
             .map(|(x, _)| x)
             .unwrap_or(parent_content.x + parent_content.width)
@@ -2285,7 +2298,7 @@ fn layout_position_candidate(
     } else if vertical_static {
         inline_static
             .map(|(_, y)| y)
-            .unwrap_or(if direction == style::Direction::Rtl {
+            .unwrap_or(if writing_mode.inline_reversed(direction) {
                 parent_content.y + parent_content.height
             } else {
                 parent_content.y
@@ -2407,7 +2420,7 @@ fn layout_position_candidate(
     // Flex static position on the vertical axis (cross for a row container, main for a column), now
     // that the height is known. Only when both vertical insets are `auto`.
     if inset_top.is_none() && inset_bottom.is_none() {
-        if vertical_static && direction == style::Direction::Rtl {
+        if vertical_static && writing_mode.inline_reversed(direction) {
             shift_subtree(boxx, 0., -boxx.dimensions.margin_box().height);
         }
         if let Some((is_row, reverse, justify, align)) = flex_align {

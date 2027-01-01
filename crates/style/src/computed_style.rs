@@ -116,6 +116,7 @@ impl Default for ComputedStyle {
             order: 0,
             row_gap: 0.0,
             column_gap: 0.0,
+            gap_fractions: [None; 2],
             column_width: None,
             column_count: None,
             break_before_column: false,
@@ -165,6 +166,7 @@ impl Default for ComputedStyle {
             mask_gradient: None,
             content: None,
             placeholder_color: None,
+            first_line_height: None,
             first_letter: None,
             modal_backdrop: None,
             before: None,
@@ -540,6 +542,9 @@ impl ComputedStyle {
             | "contain-intrinsic-inline-size"
             | "contain-intrinsic-block-size"
             | "contain-intrinsic-size" => Some("none"),
+            "isolation" | "will-change" => Some("auto"),
+            "backface-visibility" => Some("visible"),
+            "mix-blend-mode" => Some("normal"),
             "contain" => Some("none"),
             "content-visibility" => Some("visible"),
             "pointer-events" => Some("auto"),
@@ -695,6 +700,8 @@ impl ComputedStyle {
                 WritingMode::HorizontalTb => "horizontal-tb".to_string(),
                 WritingMode::VerticalRl => "vertical-rl".to_string(),
                 WritingMode::VerticalLr => "vertical-lr".to_string(),
+                WritingMode::SidewaysRl => "sideways-rl".to_string(),
+                WritingMode::SidewaysLr => "sideways-lr".to_string(),
             },
             "text-align" => match self.text_align {
                 TextAlign::Start => "start",
@@ -894,14 +901,17 @@ impl ComputedStyle {
             "order" => self.order.to_string(),
 
             // --- gaps ---
-            "row-gap" => px(self.row_gap),
-            "column-gap" => px(self.column_gap),
-            "gap" => {
-                if self.row_gap == self.column_gap {
-                    px(self.row_gap)
-                } else {
-                    format!("{} {}", px(self.row_gap), px(self.column_gap))
+            "row-gap" | "column-gap" => {
+                let column = name == "column-gap";
+                match self.gap_fractions[usize::from(column)] {
+                    Some(p) if p != 0. => size_constraint_str(SizeConstraint::Pct(p)),
+                    _ => px(if column { self.column_gap } else { self.row_gap }),
                 }
+            }
+            "gap" => {
+                let row = self.get_property("row-gap");
+                let column = self.get_property("column-gap");
+                if row == column { row } else { format!("{row} {column}") }
             }
 
             // --- grid ---

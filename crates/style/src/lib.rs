@@ -30,7 +30,7 @@ pub use gradient::serialize_gradient;
 mod animations;
 mod lengths;
 pub mod math;
-pub use animations::Animations;
+pub use animations::{ease as animation_ease, interpolate_css, Animations};
 mod parse_props;
 mod position_area;
 mod property;
@@ -1833,13 +1833,21 @@ mod tests {
 
     #[test]
     fn gap_one_and_two_values() {
+        let length = |px| (px, Some(0.));
+        assert_eq!(
+            parse_gap("10% normal", 16.),
+            Some(((0., Some(0.1)), (0., None)))
+        );
         assert_eq!(
             parse_gap("calc(0.25rem * 10) calc(2px + 3px)", 16.),
-            Some((40., 5.))
+            Some((length(40.), length(5.)))
         );
         assert_eq!(parse_gap("10px invalid", 16.), None);
-        assert_eq!(parse_gap("10px", 16.), Some((10.0, 10.0)));
-        assert_eq!(parse_gap("10px 20px", 16.), Some((10.0, 20.0)));
+        assert_eq!(parse_gap("10px", 16.), Some((length(10.), length(10.))));
+        assert_eq!(
+            parse_gap("10px 20px", 16.),
+            Some((length(10.), length(20.)))
+        );
     }
 
     #[test]
@@ -4868,6 +4876,21 @@ mod tests {
         );
         // Box-less (display:none): even an absolutely-positioned element reports the computed value.
         assert_eq!(cs.resolved_inset(EdgeSide::Left, true, 400.0), "25%");
+    }
+
+    #[test]
+    fn cascade_preserves_valid_widths_and_inherited_substitutions() {
+        for sheet in [
+            "div{width:29px;width:-3px;width:11xyz;width:calc(3px+4px)}",
+            "div{width:29px}div,:unknown-state{width:72px}div:has(b,:unknown-state){width:81px}",
+            "section{--a:29px;--b:var(--a)}div{--a:15px;width:var(--b)}",
+            "@layer base{div{--a:29px}}@layer theme{div{--a:17px;--a:revert-layer}}div{width:var(--a)}",
+            "@layer x{@layer y{div{width:29px!important}}div{width:41px!important}}",
+            "#absent,section{& div{width:29px}}section div.x{width:72px}",
+        ]{
+            let cs=cs_of("<section><div class=x><b></b></div></section>",sheet,|e|e.tag=="div");
+            assert_eq!(cs.width,Some(29.),"{sheet}");
+        }
     }
 
     #[test]

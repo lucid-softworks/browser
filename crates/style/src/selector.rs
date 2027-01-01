@@ -77,6 +77,11 @@ impl NonlocalSelectors {
             }
             for pseudo in &compound.pseudos {
                 match pseudo {
+                    Pseudo::FilteredNth(_, _, list) => {
+                        for nested in list {
+                            self.record(nested, true);
+                        }
+                    }
                     Pseudo::Has(list) => {
                         // Keep the simple tests on the anchor so unrelated
                         // tags and classes never require a descendant scan.
@@ -167,6 +172,17 @@ pub struct ClassDependencies {
     attributes: Vec<AttrSel>,
 }
 
+pub(crate) fn valid_pseudos(selector: &ComplexSelector) -> bool {
+    selector.parts.iter().all(|(_, c)| {
+        c.pseudos.iter().all(|p| match p {
+            Pseudo::Unknown => false,
+            Pseudo::Not(args) | Pseudo::Has(args) | Pseudo::FilteredNth(_, _, args) => {
+                args.iter().all(valid_pseudos)
+            }
+            _ => true,
+        })
+    })
+}
 impl ClassDependencies {
     pub(crate) fn record(&mut self, selector: &ComplexSelector) {
         for (_, compound) in &selector.parts {
@@ -182,6 +198,7 @@ impl ClassDependencies {
                 if let Pseudo::Has(list)
                 | Pseudo::Not(list)
                 | Pseudo::Is(list)
+                | Pseudo::FilteredNth(_, _, list)
                 | Pseudo::Where(list) = pseudo
                 {
                     for nested in list {
@@ -260,6 +277,7 @@ pub(crate) enum Pseudo {
     Empty,
     // State (attribute-derived)
     Checked,
+    Indeterminate,
     Disabled,
     Enabled,
     Required,
@@ -1435,6 +1453,7 @@ pub(crate) fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<(Pseudo, Spe
         "root" => Pseudo::Root,
         "empty" => Pseudo::Empty,
         "checked" => Pseudo::Checked,
+        "indeterminate" => Pseudo::Indeterminate,
         "disabled" => Pseudo::Disabled,
         "enabled" => Pseudo::Enabled,
         "required" => Pseudo::Required,
@@ -1458,7 +1477,7 @@ pub(crate) fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<(Pseudo, Spe
         }),
         "default" | "placeholder-shown" | "read-only" | "read-write" | "in-range"
         | "out-of-range" | "valid" | "invalid" => Pseudo::ControlState(name.into()),
-        "defined" | "host" | "host-context" | "indeterminate" | "autofill" => Pseudo::NeverMatch,
+        "defined" | "host" | "host-context" | "autofill" => Pseudo::NeverMatch,
         "lang" => {
             let a = arg?.trim().trim_matches(|c| c == '"' || c == '\'').trim();
             if a.is_empty() {
@@ -2648,6 +2667,7 @@ fn pseudo_matches(
                 && doc.input_checked(id))
                 || (el.tag.eq_ignore_ascii_case("option") && doc.option_selected(id))
         }
+        Pseudo::Indeterminate => el.tag == "input" && doc.get(id).indeterminate,
         Pseudo::Disabled => is_form_control(&el.tag) && doc.control_disabled(id),
         Pseudo::Enabled => is_form_control(&el.tag) && !doc.control_disabled(id),
         Pseudo::Required => is_form_control(&el.tag) && has_attr(el, "required"),

@@ -164,6 +164,9 @@ pub struct PaintStyle {
 pub struct PaintExtras {
     /// Horizontal scroll range and current offset, in layout pixels.
     pub horizontal_scroll: Option<(f32, f32)>,
+    pub clip_path: Option<Box<str>>,
+    pub corner_radii: Option<Box<[String; 4]>>,
+    pub backface_hidden: bool,
     pub modal_backdrop: Option<style::Rgba>,
     pub clip_rect: Option<[Option<f32>; 4]>,
     /// Position of fitted image content within the content box. Defaults to center.

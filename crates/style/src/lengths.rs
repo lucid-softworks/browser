@@ -174,6 +174,15 @@ impl<'a> MathParser<'a> {
         let mut acc = self.parse_term()?;
         loop {
             self.skip_ws();
+            if matches!(self.peek(), Some('+' | '-'))
+                && !(self.chars[self.pos - 1].is_whitespace()
+                    && self
+                        .chars
+                        .get(self.pos + 1)
+                        .is_some_and(|c| c.is_whitespace()))
+            {
+                return None;
+            }
             match self.peek() {
                 Some('+') => {
                     self.pos += 1;

@@ -1,4 +1,4 @@
-//! Single-iteration CSS animations with explicit start and end frames.
+//! CSS animations with explicit start and end frames.
 use crate::{apply_declaration, sheet_applies, ComputedStyle};
 use std::{collections::HashMap, time::Instant};
 
@@ -82,7 +82,7 @@ fn steps(x: f32, body: &str) -> Option<f32> {
     (n > 0. && jumps > 0.).then(|| (((x * n).floor() + start) / jumps).clamp(0., 1.))
 }
 
-fn ease(x: f32, name: &str) -> f32 {
+pub fn ease(x: f32, name: &str) -> f32 {
     let args = |prefix: &str| name.strip_prefix(prefix)?.strip_suffix(')');
     let (x1, y1, x2, y2) = match name {
         "linear" => return x,
@@ -128,29 +128,184 @@ fn ease(x: f32, name: &str) -> f32 {
     cubic(y1, y2, (lo + hi) * 0.5)
 }
 
+/// A length-percentage remains unresolved until layout knows its reference box.
+fn mix_length(a: &str, b: &str, t: f32, font_size: f32) -> Option<String> {
+    let metrics = crate::math::Metrics::current(font_size);
+    let length = |s: &str| {
+        if let Some(p) = s.strip_suffix('%') {
+            Some((0., p.parse::<f32>().ok()?))
+        } else {
+            Some((metrics.length(s, None)?, 0.))
+        }
+    };
+    let ((x, p), (y, q)) = (length(a)?, length(b)?);
+    let (px, pct) = (x + (y - x) * t, p + (q - p) * t);
+    Some(if pct == 0. {
+        format!("{px}px")
+    } else if px == 0. {
+        format!("{pct}%")
+    } else {
+        format!("calc({pct}% + {px}px)")
+    })
+}
+
+/// Interpolate compatible numeric arguments, retaining units and whole turns.
+fn numeric_pair(a: &str, b: &str, t: f32) -> Option<String> {
+    let split = |v: &str| {
+        v.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%')
+            .len()
+    };
+    let (x, u) = a.split_at(split(a));
+    let (y, v) = b.split_at(split(b));
+    let (x, y) = (x.parse::<f32>().ok()?, y.parse::<f32>().ok()?);
+    (u == v).then(|| format!("{}{u}", x + (y - x) * t))
+}
+
+fn mix_functions(a: &str, b: &str, t: f32) -> Option<String> {
+    let (left, right) = (crate::transform_functions(a), crate::transform_functions(b));
+    if left.len() != right.len() || left.is_empty() {
+        return None;
+    }
+    let mut result = Vec::new();
+    for ((f, x), (g, y)) in left.into_iter().zip(right) {
+        if f != g || f.starts_with("matrix") {
+            return None;
+        }
+        let (x, y) = (crate::split_top_commas(&x), crate::split_top_commas(&y));
+        if x.len() != y.len() {
+            return None;
+        }
+        let args = x
+            .iter()
+            .zip(y)
+            .map(|(a, b)| numeric_pair(a.trim(), b.trim(), t))
+            .collect::<Option<Vec<_>>>()?;
+        result.push(format!("{f}({})", args.join(", ")));
+    }
+    Some(result.join(" "))
+}
+
+/// Interpolate CSS values shared by keyframe samples and Web Animations seeks.
+pub fn interpolate_css(prop: &str, a: &str, b: &str, t: f32, font_size: f32) -> Option<String> {
+    match prop {
+        "transform" => {
+            if let Some(value) = mix_functions(a, b, t) {
+                return Some(value);
+            }
+            let matrix = |s: &str| {
+                if s == "none" {
+                    Some((crate::IDENTITY, [0.; 4]))
+                } else {
+                    crate::parse_transform(s, font_size)
+                }
+            };
+            let ((m, p), (n, q)) = (matrix(a)?, matrix(b)?);
+            // Axis-aligned translation and scale decompose independently.
+            if [m[1], m[2], n[1], n[2]].iter().any(|v| *v != 0.) || p != [0.; 4] || q != [0.; 4] {
+                return None;
+            }
+            let args = (0..6)
+                .map(|i| (m[i] + (n[i] - m[i]) * t).to_string())
+                .collect::<Vec<_>>();
+            Some(format!("matrix({})", args.join(", ")))
+        }
+        "filter" | "backdrop-filter" => mix_functions(a, b, t),
+        "color" | "background-color" | "border-color" => {
+            let space = if [a, b]
+                .iter()
+                .all(|v| !v.contains('(') || v.starts_with("rgb") || v.starts_with("hsl"))
+            {
+                "srgb"
+            } else {
+                "oklab"
+            };
+            Some(format!(
+                "color-mix(in {space}, {a}, {b} {}%)",
+                t.clamp(0., 1.) * 100.
+            ))
+        }
+        "z-index" | "order" => {
+            let (x, y) = (a.parse::<f32>().ok()?, b.parse::<f32>().ok()?);
+            Some((x + (y - x) * t + 0.5).floor().to_string())
+        }
+        "visibility" if (a == "visible" || b == "visible") && t > 0. && t < 1. => {
+            Some("visible".into())
+        }
+        "opacity" | "font-weight" | "scale" | "rotate" | "translate" | "transform-origin" => {
+            let (x, y) = (
+                crate::tokenize_paren_aware(a),
+                crate::tokenize_paren_aware(b),
+            );
+            if x.len() != y.len() {
+                return None;
+            }
+            Some(
+                x.iter()
+                    .zip(y)
+                    .map(|(a, b)| {
+                        numeric_pair(a, &b, t).or_else(|| mix_length(a, &b, t, font_size))
+                    })
+                    .collect::<Option<Vec<_>>>()?
+                    .join(" "),
+            )
+        }
+        "width" | "height" | "letter-spacing" | "word-spacing" | "top" | "right" | "bottom"
+        | "left" => mix_length(a, b, t, font_size),
+        _ if prop.starts_with("margin-")
+            || prop.starts_with("padding-")
+            || prop.starts_with("border-") && prop.ends_with("-width") =>
+        {
+            mix_length(a, b, t, font_size)
+        }
+        _ => None,
+    }
+}
+
+fn iterations(style: &ComputedStyle) -> f32 {
+    match style
+        .extra_properties
+        .get("animation-iteration-count")
+        .map(String::as_str)
+    {
+        Some("infinite") => f32::INFINITY,
+        Some(n) => n.parse::<f32>().ok().filter(|v| *v >= 0.).unwrap_or(1.),
+        None => 1.,
+    }
+}
+
 fn progress(style: &ComputedStyle, time: f32) -> Option<f32> {
     let prop = |key: &str| style.extra_properties.get(key).map_or("", String::as_str);
     let elapsed = time - seconds(prop("animation-delay")).unwrap_or(0.);
     let duration = seconds(prop("animation-duration")).unwrap_or(0.).max(0.);
     let fill = prop("animation-fill-mode");
+    let count = iterations(style);
+    let end = if duration == 0. { 0. } else { duration * count };
     if elapsed < 0. && !matches!(fill, "backwards" | "both")
-        || elapsed >= duration && !matches!(fill, "forwards" | "both")
+        || elapsed >= end && !matches!(fill, "forwards" | "both")
     {
         return None;
     }
-    let fraction = if elapsed < 0. {
+    let overall = if elapsed < 0. {
         0.
-    } else if elapsed >= duration {
-        1.
+    } else if elapsed >= end {
+        count
     } else {
         elapsed / duration
     };
-    Some(directed_progress(style, fraction))
+    // An integer active end belongs to the preceding iteration's last frame.
+    let fraction = if elapsed >= end && count > 0. && overall.fract() == 0. {
+        1.
+    } else {
+        overall.fract()
+    };
+    Some(directed_progress(style, fraction, overall - fraction))
 }
 
-fn directed_progress(style: &ComputedStyle, fraction: f32) -> f32 {
+fn directed_progress(style: &ComputedStyle, fraction: f32, iteration: f32) -> f32 {
     let prop = |key: &str| style.extra_properties.get(key).map_or("", String::as_str);
-    let reverse = matches!(prop("animation-direction"), "reverse" | "alternate-reverse");
+    let direction = prop("animation-direction");
+    let reverse = matches!(direction, "reverse" | "alternate-reverse")
+        ^ (direction.starts_with("alternate") && iteration % 2. == 1.);
     ease(
         if reverse { 1. - fraction } else { fraction },
         prop("animation-timing-function"),
@@ -180,23 +335,19 @@ pub(crate) fn paused_values(
     let (Some((from, to)), Some(t)) = (endpoints(frames), progress(style, 0.)) else {
         return Vec::new();
     };
-    let metrics = crate::math::Metrics::current(style.font_size);
     from.declarations
         .iter()
         .filter_map(|(prop, a)| {
             let b = &to.declarations.iter().rev().find(|(p, _)| p == prop)?.1;
-            let (a, b, unit) = if prop == "opacity" {
-                (a.parse::<f32>().ok()?, b.parse::<f32>().ok()?, "")
-            } else if matches!(prop.as_str(), "width" | "height")
-                || registered
-                    .iter()
-                    .any(|r| r.name == *prop && r.syntax.trim() == "<length>")
+            let value = if registered
+                .iter()
+                .any(|r| r.name == *prop && r.syntax.trim() == "<length>")
             {
-                (metrics.length(a, None)?, metrics.length(b, None)?, "px")
+                mix_length(a, b, t, style.font_size)?
             } else {
-                return None;
+                interpolate_css(prop, a, b, t, style.font_size)?
             };
-            Some((prop.clone(), format!("{}{unit}", a + (b - a) * t)))
+            Some((prop.clone(), value))
         })
         .collect()
 }
@@ -264,7 +415,7 @@ impl Animations {
             .find(|(key, _)| Some(key) == name)
             .and_then(|(_, frames)| endpoints(frames));
         if let Some((from, to)) = frames {
-            let t = directed_progress(base, progress.clamp(0., 1.));
+            let t = directed_progress(base, progress.clamp(0., 1.), 0.);
             interpolate(&mut frame, from, to, t);
         }
         frame
@@ -295,7 +446,6 @@ impl Animations {
             let name = prop("animation-name");
             if matches!(name, "" | "none")
                 || prop("animation-play-state") == "paused"
-                || !matches!(prop("animation-iteration-count"), "" | "1")
                 || prop("animation-timeline").starts_with("scroll(")
             {
                 continue;
@@ -320,7 +470,7 @@ impl Animations {
             self.starts.insert(id, start);
             self.running |= time
                 < seconds(prop("animation-delay")).unwrap_or(0.)
-                    + seconds(prop("animation-duration")).unwrap_or(0.).max(0.);
+                    + seconds(prop("animation-duration")).unwrap_or(0.).max(0.) * iterations(style);
             let Some(t) = progress(style, time) else {
                 continue;
             };
@@ -386,4 +536,72 @@ fn delayed_fade_keeps_its_endpoint_until_removed() {
     }
     animations.sample(&[], &mut base.clone(), start);
     assert!(animations.is_empty());
+}
+
+#[test]
+fn paused_animation_composes_before_important_declarations() {
+    for (control, expected) in [
+        ("animation-composition:add", 45.),
+        ("animation-composition:accumulate", 45.),
+        ("animation-composition:add;width:14px!important", 14.),
+        (
+            "animation-iteration-count:2;animation-direction:alternate;animation-delay:-5s",
+            70.,
+        ),
+        ("animation-iteration-count:1.5;animation-delay:-8s", 50.),
+    ] {
+        let doc = html::parse("<div></div>");
+        let sheet=css::parse(&format!("@keyframes resize{{from{{width:10px}}to{{width:90px}}}}div{{width:15px;animation:resize 4s linear -1s paused both;{control}}}"));
+        let styles = crate::cascade(&doc, &[sheet]);
+        let target = styles
+            .values()
+            .find(|s| s.extra_properties.contains_key("animation-name"))
+            .unwrap();
+        assert_eq!(target.width, Some(expected), "{control}");
+    }
+}
+
+#[test]
+fn paused_keyframes_interpolate_typed_components() {
+    let doc = html::parse("<div></div>");
+    let sheet=css::parse("@keyframes pulse{
+        from{color:oklab(0 0 0);margin-left:0px;letter-spacing:2px;filter:blur(0px);font-weight:300;z-index:0;transform:translateX(20px)}
+        to{color:oklab(1 0 0);margin-left:50%;letter-spacing:6px;filter:blur(6px);font-weight:700;z-index:5;transform:scale(2)}
+    }div{animation:pulse 4s -2s linear paused both}");
+    let styles = crate::cascade(&doc, &[sheet]);
+    let target = styles
+        .values()
+        .find(|s| s.extra_properties.contains_key("animation-name"))
+        .unwrap();
+    assert_eq!(target.transform, Some([1.5, 0., 0., 1.5, 10., 0.]));
+    assert_eq!(target.color, (99, 99, 99));
+    for (name, expected) in [
+        ("letter-spacing", "4px"),
+        ("filter", "blur(3px)"),
+        ("font-weight", "500"),
+        ("z-index", "3"),
+    ] {
+        assert_eq!(target.get_property(name), expected, "{name}");
+    }
+}
+
+#[test]
+fn project_3d_transforms_onto_element_plane() {
+    for (value, expected) in [
+        ("rotateX(60deg)", [1., 0., 0., 0.5, 0., 0.]),
+        ("rotateY(60deg)", [0.5, 0., 0., 1., 0., 0.]),
+        ("scale3d(4,-2,3)", [4., 0., 0., -2., 0., 0.]),
+        (
+            "matrix3d(1,0,0,0,0,2,0,0,0,0,1,0,12,6,0,1)",
+            [1., 0., 0., 2., 12., 6.],
+        ),
+    ] {
+        let doc = html::parse("<div></div>");
+        let styles = crate::cascade(&doc, &[css::parse(&format!("div{{transform:{value}}}"))]);
+        assert_eq!(
+            styles.values().find_map(|s| s.transform),
+            Some(expected),
+            "{value}"
+        );
+    }
 }

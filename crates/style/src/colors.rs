@@ -71,7 +71,17 @@ pub fn parse_rgba_ctx(val: &str, current: (u8, u8, u8), inherited: (u8, u8, u8))
             a: 255,
         });
     }
+    if lower.starts_with("rgb") && lower.contains("calc(") && !lower.contains("from ") {
+        let [r, g, b, a] = crate::relative_rgb::rgb_origin(&lower)?.map(Option::unwrap_or_default);
+        return Some(Rgba {
+            r: r.round() as u8,
+            g: g.round() as u8,
+            b: b.round() as u8,
+            a: (a * 255.).round() as u8,
+        });
+    }
     if lower.starts_with("color-mix(")
+        || ((lower.starts_with("lab(") || lower.starts_with("oklab(")) && lower.contains("from "))
         || lower.starts_with("hwb(")
         || ((lower.starts_with("oklch(") || lower.starts_with("hsl("))
             && (lower.contains("none") || lower.contains("from ")))

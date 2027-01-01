@@ -52,6 +52,24 @@ impl Document {
             return true;
         }
         match self.control_tag(id) {
+            "input" | "button" | "textarea" | "select" | "fieldset" => {
+                let mut child = id;
+                while let Some(parent) = self.get(child).parent {
+                    if self.control_tag(parent) == "fieldset"
+                        && self.control_attr(parent, "disabled")
+                        && self
+                            .get(parent)
+                            .children
+                            .iter()
+                            .find(|&&node| self.control_tag(node) == "legend")
+                            != Some(&child)
+                    {
+                        return true;
+                    }
+                    child = parent;
+                }
+                false
+            }
             "option" => {
                 let mut parent = self.get(id).parent;
                 while let Some(p) = parent {

@@ -108,12 +108,10 @@ impl<'a> Anchors<'a> {
                     } else {
                         self.flow
                     };
-                    let reverse = match (horizontal, writing) {
-                        (false, WritingMode::HorizontalTb) | (true, WritingMode::VerticalLr) => {
-                            false
-                        }
-                        (true, WritingMode::VerticalRl) => true,
-                        _ => direction == Direction::Rtl,
+                    let reverse = if horizontal == (writing == WritingMode::HorizontalTb) {
+                        writing.inline_reversed(direction)
+                    } else {
+                        writing.block_reversed()
                     };
                     let f = match logical {
                         "start" | "self-start" => 0.,

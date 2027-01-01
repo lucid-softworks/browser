@@ -26,6 +26,21 @@ pub(crate) struct GridProbe {
     height: f32,
 }
 
+fn horizontal_alignment<'a>(
+    item: &'a style::ComputedStyle,
+    parent: &'a style::ComputedStyle,
+) -> &'a str {
+    if parent.writing_mode == style::WritingMode::HorizontalTb {
+        return inline_alignment(item, parent);
+    }
+    let value = if item.align_self_css == "auto" {
+        &parent.align_items_css
+    } else {
+        &item.align_self_css
+    };
+    value.split_whitespace().last().unwrap_or("normal")
+}
+
 fn inline_alignment<'a>(
     item: &'a style::ComputedStyle,
     parent: &'a style::ComputedStyle,
@@ -63,7 +78,7 @@ fn grid_item_width(
         crate::table::cell_min_content_width(child, styles, measurer) - edges
     } else if auto_margin
         || !matches!(
-            inline_alignment(cs, parent),
+            horizontal_alignment(cs, parent),
             "stretch" | "normal" | "legacy"
         )
     {
@@ -85,6 +100,20 @@ fn grid_item_width(
     Some(cw)
 }
 
+// A subgrid shares line centers with the parent. Different gutter widths
+// change the usable size on each side of each internal line.
+fn subgrid_gap(tracks: &mut [f32], parent: f32, own: &mut f32, specified: bool) {
+    if !specified {
+        *own = parent;
+        return;
+    }
+    let half = (parent - *own) / 2.;
+    for line in 1..tracks.len() {
+        tracks[line - 1] = (tracks[line - 1] + half).max(0.);
+        tracks[line] = (tracks[line] + half).max(0.);
+    }
+}
+
 /// Lay out the grid items of `boxx`. Resolves `grid-template-columns`/`rows` into pixel tracks,
 /// places items row-major into cells (honoring explicit `grid-column`/`grid-row` start lines and
 /// spans where parsed), applies gaps, and positions each item's content within its cell.
@@ -97,6 +126,12 @@ pub(crate) fn layout_grid(
     assigned_height: Option<f32>,
 ) -> f32 {
     let mut cs = style_of(boxx, styles).cloned().unwrap_or_default();
+    let mut content = boxx.dimensions.content;
+    let container_h = assigned_height
+        .or_else(|| explicit_height(boxx, styles))
+        .or_else(|| (cs.height_pct.is_some() && content.height > 0.).then_some(content.height));
+    cs.row_gap += cs.gap_fractions[0].unwrap_or_default() * container_h.unwrap_or_default();
+    cs.column_gap += cs.gap_fractions[1].unwrap_or_default() * content.width;
     if let Some(area) = boxx.subgrid_rows.take() {
         let (mut heights, gap) = *area;
         let d = &boxx.dimensions;
@@ -106,8 +141,13 @@ pub(crate) fn layout_grid(
         if let Some(last) = heights.last_mut() {
             *last = (*last - d.padding.bottom - d.border.bottom - d.margin.bottom).max(0.);
         }
+        subgrid_gap(
+            &mut heights,
+            gap,
+            &mut cs.row_gap,
+            cs.gap_fractions[0].is_some(),
+        );
         cs.grid_template_rows = heights.into_iter().map(style::TrackSize::Px).collect();
-        cs.row_gap = gap;
     }
     if let Some(area) = boxx.subgrid_columns.take() {
         let (mut widths, gap) = *area;
@@ -120,10 +160,14 @@ pub(crate) fn layout_grid(
         if let Some(last) = widths.last_mut() {
             *last = (*last - d.padding.right - d.border.right - d.margin.right).max(0.);
         }
+        subgrid_gap(
+            &mut widths,
+            gap,
+            &mut cs.column_gap,
+            cs.gap_fractions[1].is_some(),
+        );
         cs.grid_template_columns = widths.into_iter().map(style::TrackSize::Px).collect();
-        cs.column_gap = gap;
     }
-    let mut content = boxx.dimensions.content;
 
     // In-flow item indices.
     let mut items: Vec<usize> = boxx
@@ -135,20 +179,23 @@ pub(crate) fn layout_grid(
         .collect();
 
     // Column tracks: default to a single auto track if unspecified.
-    let mut col_tracks = if cs.grid_template_columns.is_empty() {
-        vec![style::TrackSize::Auto]
-    } else {
-        expand_auto_repeat_tracks(&cs.grid_template_columns, content.width, cs.column_gap)
-    };
+    let mut col_tracks =
+        expand_auto_repeat_tracks(&cs.grid_template_columns, content.width, cs.column_gap);
     if let Some(areas) = &cs.grid_areas {
         col_tracks.resize(col_tracks.len().max(areas.columns), style::TrackSize::Auto);
     }
-    let col_start = if cs.grid_template_columns.is_empty() && cs.grid_areas.is_none() {
-        0
-    } else {
-        col_tracks.len()
-    };
-    let explicit_cols = col_tracks.len().max(1);
+    let before_cols = prepend_implicit_tracks(
+        &mut col_tracks,
+        &cs.grid_auto_columns,
+        items
+            .iter()
+            .filter_map(|&i| style_of(&boxx.children[i], styles)?.grid_column),
+    );
+    let col_start = col_tracks.len();
+    if col_tracks.is_empty() {
+        col_tracks.push(style::TrackSize::Auto);
+    }
+    let explicit_cols = col_tracks.len();
     let mut num_cols = explicit_cols;
 
     // Determine number of rows: explicit rows, else enough to fit all items row-major.
@@ -157,6 +204,13 @@ pub(crate) fn layout_grid(
     if let Some(areas) = &cs.grid_areas {
         explicit_rows.resize(explicit_rows.len().max(areas.rows), style::TrackSize::Auto);
     }
+    let before_rows = prepend_implicit_tracks(
+        &mut explicit_rows,
+        &cs.grid_auto_rows,
+        items
+            .iter()
+            .filter_map(|&i| style_of(&boxx.children[i], styles)?.grid_row),
+    );
     let num_rows = if !explicit_rows.is_empty() {
         explicit_rows.len()
     } else if cs.grid_flow_column {
@@ -221,9 +275,10 @@ pub(crate) fn layout_grid(
         let child = &mut boxx.children[i];
         let ccs = style_of(child, styles).cloned().unwrap_or_default();
         // Explicit placement?
-        let (col, col_span) = placement_to_cell(ccs.grid_column, explicit_cols);
+        let (col, col_span) =
+            placement_to_cell(shift_positive(ccs.grid_column, before_cols), explicit_cols);
         let (row_opt, row_span) = match ccs.grid_row {
-            Some(p) => placement_to_cell(Some(p), num_rows.max(1)),
+            Some(p) => placement_to_cell(shift_positive(Some(p), before_rows), num_rows.max(1)),
             None => (None, 1),
         };
 
@@ -417,6 +472,8 @@ pub(crate) fn layout_grid(
         if !matches!(
             track,
             Auto | AutoCapped(_)
+                | FitContent(_)
+                | Fr(_)
                 | MinContent
                 | MaxContent
                 | MinAuto(_)
@@ -459,11 +516,25 @@ pub(crate) fn layout_grid(
             }
             _ => 0.,
         };
-        let min = min.max(floor);
+        let min = if matches!(track, Fr(_) | FitContent(_))
+            && style_of(child, styles).is_some_and(|s| {
+                s.min_width.is_some()
+                    || s.overflow_scrollport
+                    || (s.width_pct.is_some() && matches!(child.content, BoxContent::Image(_)))
+            }) {
+            floor
+        } else {
+            min.max(floor)
+        };
         minima[p.col] = minima[p.col].max(min + edges);
         if matches!(
             track,
-            MaxContent | MaxContentFr(_) | MaxIntrinsic(_) | MaxContentCapped(_) | MinAuto(_)
+            MaxContent
+                | MaxContentFr(_)
+                | MaxIntrinsic(_)
+                | MaxContentCapped(_)
+                | MinAuto(_)
+                | FitContent(_)
         ) || track == Auto && (!stretch || sized_auto)
         {
             let max = if definite {
@@ -485,6 +556,7 @@ pub(crate) fn layout_grid(
             style::TrackSize::Auto if !stretch || sized_auto => {
                 style::TrackSize::FixedRange(minima[i], maxima[i].max(minima[i]))
             }
+            style::TrackSize::Fr(f) => style::TrackSize::MinFr(minima[i], f),
             other => measured_track(other, minima[i], maxima[i]),
         };
     }
@@ -555,6 +627,14 @@ pub(crate) fn layout_grid(
                         || s.align_self_css == "auto" && cs.align_items_css == "normal")
             }) {
                 return style::AlignSelf::FlexStart;
+            }
+            if cs.writing_mode != style::WritingMode::HorizontalTb {
+                return match item.map(|s| inline_alignment(s, &cs)).unwrap_or("normal") {
+                    "center" => style::AlignSelf::Center,
+                    "end" | "self-end" | "flex-end" => style::AlignSelf::FlexEnd,
+                    "start" | "self-start" | "flex-start" => style::AlignSelf::FlexStart,
+                    _ => style::AlignSelf::Stretch,
+                };
             }
             match item.map(|s| s.align_self).unwrap_or(style::AlignSelf::Auto) {
                 style::AlignSelf::Auto => crate::flex::align_items_to_self(cs.align_items),
@@ -703,9 +783,6 @@ pub(crate) fn layout_grid(
 
     // Row heights: resolve. For auto rows, use an equal share of explicit container height if
     // set, else the tallest measured item (margin-box) in that row.
-    let container_h = assigned_height
-        .or_else(|| explicit_height(boxx, styles))
-        .or_else(|| (cs.height_pct.is_some() && content.height > 0.).then_some(content.height));
     let placed_rows: Vec<_> = placed.iter().map(|p| (p.row, p.row_span, p.idx)).collect();
     let mut row_heights = resolve_row_heights(
         &row_tmpl,
@@ -808,9 +885,18 @@ pub(crate) fn layout_grid(
         let inline_off = if p.lane.is_some() || ccs.margin_auto[1] || ccs.margin_auto[3] {
             0.
         } else {
-            match inline_alignment(&ccs, &cs) {
+            let reverse_x = if cs.writing_mode == style::WritingMode::HorizontalTb {
+                cs.direction == style::Direction::Rtl
+            } else {
+                cs.writing_mode.block_reversed()
+            };
+            match horizontal_alignment(&ccs, &cs) {
                 "center" => (available - cw) * 0.5,
-                "end" | "self-end" | "flex-end" | "right" => available - cw,
+                "right" => available - cw,
+                "left" => 0.,
+                value if matches!(value, "end" | "self-end" | "flex-end") ^ reverse_x => {
+                    available - cw
+                }
                 _ => 0.,
             }
         };
@@ -852,8 +938,17 @@ pub(crate) fn layout_grid(
             child.used_margins = Some([margin.top, margin.right, margin.bottom, margin.left]);
             0.
         } else {
+            let reverse_y = cs.writing_mode != style::WritingMode::HorizontalTb
+                && cs.writing_mode.inline_reversed(cs.direction);
             match align {
-                style::AlignSelf::FlexEnd => free,
+                style::AlignSelf::FlexEnd => {
+                    if reverse_y {
+                        0.
+                    } else {
+                        free
+                    }
+                }
+                style::AlignSelf::FlexStart | style::AlignSelf::Stretch if reverse_y => free,
                 style::AlignSelf::Center => free / 2.,
                 style::AlignSelf::Baseline => first_bl[p.idx]
                     .filter(|_| row_ascent[r] > f32::MIN)
@@ -999,6 +1094,7 @@ fn track_offsets(tracks: &[style::TrackSize], sizes: &[f32], gap: f32) -> Vec<f3
 fn measured_track(track: style::TrackSize, min: f32, max: f32) -> style::TrackSize {
     use style::TrackSize::*;
     match track {
+        FitContent(limit) => FixedRange(min, max.min(limit).max(min)),
         MinContent => Px(min),
         MaxContent => Px(max),
         MinIntrinsic(floor) => FixedRange(floor, min.max(floor)),
@@ -1025,7 +1121,8 @@ pub fn resolve_unmeasured_grid_tracks(
         }
         if matches!(
             t,
-            style::TrackSize::MinContent
+            style::TrackSize::FitContent(_)
+                | style::TrackSize::MinContent
                 | style::TrackSize::MaxContent
                 | style::TrackSize::MinIntrinsic(_)
                 | style::TrackSize::MaxIntrinsic(_)
@@ -1084,7 +1181,8 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
                 fixed += base;
                 caps.push(*limit - base);
             }
-            style::TrackSize::MinContent
+            style::TrackSize::FitContent(_)
+            | style::TrackSize::MinContent
             | style::TrackSize::MaxContent
             | style::TrackSize::MinAuto(_)
             | style::TrackSize::MinIntrinsic(_)
@@ -1143,7 +1241,8 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
             }
             style::TrackSize::Capped(limit) => share.min(*limit),
             style::TrackSize::FixedRange(min, max) => (min + share).min(*max),
-            style::TrackSize::MinContent
+            style::TrackSize::FitContent(_)
+            | style::TrackSize::MinContent
             | style::TrackSize::MaxContent
             | style::TrackSize::MinAuto(_)
             | style::TrackSize::MinIntrinsic(_)
@@ -1299,6 +1398,7 @@ pub(crate) fn resolve_row_heights(
                 | style::TrackSize::AutoCapped(limit)
                 | style::TrackSize::FixedRange(_, limit) => *limit,
                 style::TrackSize::Auto
+                | style::TrackSize::FitContent(_)
                 | style::TrackSize::MinContent
                 | style::TrackSize::MaxContent
                 | style::TrackSize::MinAuto(_)
@@ -1315,8 +1415,65 @@ pub(crate) fn resolve_row_heights(
     }
 }
 
-// Negative line numbers count back from the last explicit grid line.
-// Resolve both ends before doing span arithmetic.
+// Negative lines count from the explicit end. Extend the grid before
+// line one and translate only positive references into the enlarged grid.
+fn prepend_implicit_tracks(
+    tracks: &mut Vec<style::TrackSize>,
+    pattern: &[style::TrackSize],
+    placements: impl Iterator<Item = style::GridPlacement>,
+) -> usize {
+    let first = placements
+        .flat_map(|p| {
+            [
+                p.start,
+                match p.end {
+                    style::GridEnd::Line(line) => Some(line),
+                    _ => None,
+                },
+            ]
+        })
+        .flatten()
+        .filter(|line| *line < 0)
+        .min()
+        .unwrap_or(0);
+    let count = (first.unsigned_abs() as usize)
+        .saturating_sub(tracks.len() + 1)
+        .min(style::MAX_GRID_TRACKS.saturating_sub(tracks.len()));
+    if count > 0 {
+        tracks.splice(
+            ..0,
+            (0..count).rev().map(|i| {
+                if pattern.is_empty() {
+                    style::TrackSize::Auto
+                } else {
+                    pattern[pattern.len() - 1 - i % pattern.len()]
+                }
+            }),
+        );
+    }
+    count
+}
+
+fn shift_positive(
+    mut placement: Option<style::GridPlacement>,
+    count: usize,
+) -> Option<style::GridPlacement> {
+    if let Some(p) = &mut placement {
+        let shift = |line: &mut i32| {
+            if *line > 0 {
+                *line = line.saturating_add(count as i32);
+            }
+        };
+        if let Some(line) = &mut p.start {
+            shift(line);
+        }
+        if let style::GridEnd::Line(line) = &mut p.end {
+            shift(line);
+        }
+    }
+    placement
+}
+
 fn resolve_lines(mut placement: style::GridPlacement, tracks: usize) -> style::GridPlacement {
     let resolve = |line: i32| {
         if line < 0 {

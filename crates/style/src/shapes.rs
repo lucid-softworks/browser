@@ -183,3 +183,54 @@ pub fn shape_outside(value: &str, style: Option<&ComputedStyle>) -> Option<Strin
     }
     Some(format!("{name}({})", parts.join(" ")))
 }
+
+/// CSS path strings are case-sensitive (relative versus absolute commands).
+pub(crate) fn clip_shape(value: &str, style: &ComputedStyle) -> Option<String> {
+    let (name, body) = value.trim().strip_suffix(')')?.split_once('(')?;
+    let style = Some(style);
+    let mut parts = body.trim().splitn(2, ',');
+    let rule = match parts.next()?.trim() {
+        r @ ("evenodd" | "nonzero") => Some(r),
+        _ => None,
+    };
+    let data = if rule.is_some() {
+        parts.next()?.trim()
+    } else {
+        body.trim()
+    };
+    let prefix = rule.map_or(String::new(), |r| format!("{r}, "));
+    match name.to_ascii_lowercase().as_str() {
+        "path" => {
+            let quote = data.chars().next()?;
+            if !matches!(quote, '\'' | '"') {
+                return None;
+            }
+            let path = data.strip_prefix(quote)?.strip_suffix(quote)?;
+            if !path.trim_start().starts_with(['m', 'M']) || path.contains(quote) {
+                return None;
+            }
+            Some(format!("path({prefix}{data})"))
+        }
+        "polygon" => {
+            let points = data
+                .split(',')
+                .map(|pair| {
+                    let mut p = pair.split_ascii_whitespace();
+                    let x = length(p.next()?, style)?;
+                    let y = length(p.next()?, style)?;
+                    p.next().is_none().then(|| format!("{x} {y}"))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some(format!("polygon({prefix}{})", points.join(", ")))
+        }
+        "xywh" => {
+            let values = body
+                .split_ascii_whitespace()
+                .map(|v| length(v, style))
+                .collect::<Option<Vec<_>>>()?;
+            (values.len() == 4 && !values[2..].iter().any(|v| v.starts_with('-')))
+                .then(|| format!("xywh({})", values.join(" ")))
+        }
+        _ => shape_outside(value, style),
+    }
+}

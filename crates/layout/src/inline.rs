@@ -75,7 +75,11 @@ pub(crate) fn layout_inline_children(
     // whole group before placing its first run, but paint each run separately.
     if spans.wrapping {
         let mut start = 0;
-        for group in items.chunk_by(joins_inline_word) {
+        let mut boundary = 0;
+        for group in items.chunk_by(|a, b| {
+            boundary += 1;
+            !spans.soft_breaks.contains(&boundary) && joins_inline_word(a, b)
+        }) {
             let end = start + group.len();
             if group.len() > 1 {
                 let width = group.iter().map(|item| item.metrics(measurer).0).sum();
@@ -352,7 +356,14 @@ pub(crate) fn layout_inline_children(
         max_fs = max_fs.max(fs);
         line_h = line_h.max(h);
         if matches!(item, InlineItem::Word { .. }) {
-            line_h = line_h.max(text_strut);
+            let strut = if lines.is_empty() {
+                style_of(boxx, styles)
+                    .and_then(|s| s.first_line_height)
+                    .unwrap_or(text_strut)
+            } else {
+                text_strut
+            };
+            line_h = line_h.max(strut);
         }
         cur.push((item, cursor_x + offset));
         cursor_x += w;
@@ -425,7 +436,7 @@ pub(crate) fn layout_inline_children(
         {
             boxx.dimensions.content.width = block_size;
         }
-        let rl = writing_mode == style::WritingMode::VerticalRl;
+        let rl = writing_mode.block_reversed();
         let mut block_cursor = 0.0f32; // distance from the block-start edge
         for line in &lines {
             let lh = line_h(line);
@@ -456,7 +467,7 @@ pub(crate) fn layout_inline_children(
             let mut tb = LayoutBox::new(BoxContent::Text(text), style, node);
             tb.dimensions.content = Rect {
                 x: line_x,
-                y: if direction == style::Direction::Rtl && content.height > 0. {
+                y: if writing_mode.inline_reversed(direction) && content.height > 0. {
                     content.y + content.height - line.width
                 } else {
                     content.y
@@ -1049,6 +1060,7 @@ pub(crate) enum TextAlignLocal {
 
 #[derive(Default)]
 struct InlineSpans {
+    soft_breaks: std::collections::HashSet<usize>,
     has_nowrap: bool,
     pointer_parent: Option<dom::NodeId>,
     pointer_targets: HashMap<dom::NodeId, dom::NodeId>,
@@ -1314,8 +1326,13 @@ fn collect_inline_items(
                         // words. Ideographic text has no spaces and would otherwise be one
                         // unbreakable run. Only the first piece inherits the preceding space;
                         // an ideographic break inserts nothing between the pieces.
-                        for (i, seg) in crate::linebreak::segments(word, paint.word_break)
-                            .into_iter()
+                        if word.starts_with('\u{200b}') {
+                            spans.soft_breaks.insert(out.len());
+                        }
+                        for (i, seg) in word
+                            .split('\u{200b}')
+                            .filter(|s| !s.is_empty())
+                            .flat_map(|part| crate::linebreak::segments(part, paint.word_break))
                             .enumerate()
                         {
                             out.push(InlineItem::Word {
@@ -1328,6 +1345,9 @@ fn collect_inline_items(
                                 trailing: 0.,
                             });
                         }
+                    }
+                    if text.ends_with('\u{200b}') {
+                        spans.soft_breaks.insert(out.len());
                     }
                     if text.ends_with(is_breaking_space) {
                         if let Some(InlineItem::Word { ends_space, .. }) = out[start..].last_mut() {
