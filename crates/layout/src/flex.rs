@@ -1472,7 +1472,31 @@ pub(crate) fn flex_item_baseline(
             let line = &lines[li];
             // Within the line, the main-start (main-end) item — `*-reverse` lays items against source
             // order, so flip there, exactly as the single-line baseline did.
-            if last ^ main_rev {
+            // A row flex container exports the shared baseline of the
+            // participating items on the selected line when one exists.
+            let participant = line.iter().copied().find(|child| {
+                is_row
+                    && style_of(child, styles).is_some_and(|s| {
+                        let align = if s.align_self == style::AlignSelf::Auto {
+                            bcs.map_or(style::AlignSelf::Auto, |parent| {
+                                align_items_to_self(parent.align_items)
+                            })
+                        } else {
+                            s.align_self
+                        };
+                        !s.margin_auto[0]
+                            && !s.margin_auto[2]
+                            && align
+                                == if last {
+                                    style::AlignSelf::LastBaseline
+                                } else {
+                                    style::AlignSelf::Baseline
+                                }
+                    })
+            });
+            if participant.is_some() {
+                participant
+            } else if last ^ main_rev {
                 line.last().copied()
             } else {
                 line.first().copied()
@@ -1485,14 +1509,6 @@ pub(crate) fn flex_item_baseline(
         match next {
             // A childless box is the leaf (atomic / empty), whose synthesized baseline is its bottom
             // margin edge.
-            Some(c)
-                if bcs.is_some_and(|s| s.column_count.is_some() || s.column_width.is_some())
-                    && c.children.is_empty()
-                    && matches!(c.content, BoxContent::Block) =>
-            {
-                let border = c.dimensions.border_box();
-                border.y + border.height
-            }
             Some(c) => leaf_baseline_abs(c, last, styles, line_baseline),
             None => b.dimensions.margin_box().y + b.dimensions.margin_box().height,
         }
@@ -1521,6 +1537,52 @@ pub(crate) fn flex_item_baseline(
             return b - top;
         }
     }
+    // A stacking-axis baseline is exported to the parent even though
+    // lane items do not form a shared baseline alignment group.
+    if let Some(offset) = item
+        .grid_geometry
+        .as_ref()
+        .and_then(|g| g.lane_baselines[usize::from(last)])
+    {
+        return item.dimensions.content.y + offset - top;
+    }
+    // Each column contributes its first or last baseline. Select the
+    // highest first baseline or the lowest last baseline across columns.
+    if style_of(item, styles)
+        .is_some_and(|cs| cs.column_count.is_some() || cs.column_width.is_some())
+    {
+        let mut visited = std::collections::HashSet::new();
+        let mut extreme: Option<f32> = None;
+        for index in 0..item.children.len() {
+            let child = &item.children[if last {
+                item.children.len() - 1 - index
+            } else {
+                index
+            }];
+            if is_out_of_flow(child, styles)
+                || !visited.insert(child.dimensions.margin_box().x.to_bits())
+            {
+                continue;
+            }
+            let baseline =
+                if child.children.is_empty() && matches!(child.content, BoxContent::Block) {
+                    let border = child.dimensions.border_box();
+                    border.y + border.height
+                } else {
+                    leaf_baseline_abs(child, last, styles, line_baseline)
+                };
+            extreme = Some(extreme.map_or(baseline, |old| {
+                if last {
+                    old.max(baseline)
+                } else {
+                    old.min(baseline)
+                }
+            }));
+        }
+        if let Some(baseline) = extreme {
+            return baseline - top;
+        }
+    }
     // A grid's baseline is its first (or last) grid row's shared baseline: among the items in that row
     // that participate in baseline alignment, the deepest first-line baseline.
     if matches!(
@@ -1536,13 +1598,6 @@ pub(crate) fn flex_item_baseline(
     if last {
         if let Some(n) = style_of(item, styles).and_then(|cs| cs.line_clamp) {
             if let Some(b) = nth_line_baseline(item, n, styles) {
-                return b - top;
-            }
-        }
-        // A multi-column box's last baseline is its lowest line across all columns (the bottom of the
-        // tallest column), not its source-last child — `nth_line_baseline` with a huge N returns that.
-        if style_of(item, styles).is_some_and(|cs| cs.column_count.is_some()) {
-            if let Some(b) = nth_line_baseline(item, u32::MAX, styles) {
                 return b - top;
             }
         }
@@ -1578,13 +1633,6 @@ pub(crate) fn grid_baseline(
     last: bool,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<f32> {
-    if let Some(offset) = item
-        .grid_geometry
-        .as_ref()
-        .and_then(|g| g.lane_baselines[usize::from(last)])
-    {
-        return Some(item.dimensions.content.y + offset);
-    }
     let parent_align = style_of(item, styles)
         .map(|cs| cs.align_items)
         .unwrap_or(style::AlignItems::Stretch);
