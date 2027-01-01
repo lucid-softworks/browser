@@ -523,7 +523,9 @@ pub(crate) fn build_children(
 ) -> Vec<LayoutBox> {
     let styles = bx.styles;
     // First, produce a flat list of child boxes (each tagged block vs inline).
-    let mut flat: Vec<LayoutBox> = Vec::new();
+    // A single text or element child is common in prose. Avoid the default
+    // growth allocation of several large boxes for these short lists.
+    let mut flat = Vec::with_capacity(usize::from(doc.get(parent_id).children.len() == 1));
     // Include generated siblings before deciding which inline runs need wrappers.
     let parent_style = styles.get(&parent_id);
     if let Some(cs) = parent_style {
