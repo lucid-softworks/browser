@@ -3776,6 +3776,48 @@ mod tests {
     }
 
     #[test]
+    fn responsive_iframes_use_the_authored_ratio_after_percentage_sizing() {
+        for display in ["inline", "block"] {
+            for (css, expected) in [
+                ("width:100%;aspect-ratio:var(--video)", (640., 360.)),
+                ("width:100%;aspect-ratio:auto 16/9", (640., 360.)),
+                ("width:100%;max-width:320px;aspect-ratio:16/9", (320., 180.)),
+                ("width:100%;height:210px;aspect-ratio:16/9", (640., 210.)),
+                ("width:100%", (640., 150.)),
+                ("height:50%;aspect-ratio:16/9", (320., 180.)),
+                (
+                    "width:100%;box-sizing:border-box;border:4px solid;aspect-ratio:16/9",
+                    (632., 352.),
+                ),
+            ] {
+                let mut doc = dom::Document::new();
+                let host = doc.append_element(doc.root(), "div");
+                set_attr(
+                    &mut doc,
+                    host,
+                    "style",
+                    "width:640px;height:360px;--video:16 / 9",
+                );
+                let frame = doc.append_element(host, "iframe");
+                set_attr(
+                    &mut doc,
+                    frame,
+                    "style",
+                    &format!("display:{display};border:0;{css}"),
+                );
+                let styles = style::cascade(&doc, &[]);
+                let tree =
+                    layout_document(&doc, &styles, 1280., 800., &Stub, &HashMap::new(), None);
+                let rect = find_box(&tree, &|b| b.node == Some(frame))
+                    .unwrap()
+                    .dimensions
+                    .content;
+                assert_eq!((rect.width, rect.height), expected, "{display} {css}");
+            }
+        }
+    }
+
+    #[test]
     fn responsive_frame_constrains_its_viewport_without_scaling_the_height() {
         for display in ["inline", "block"] {
             let mut doc = dom::Document::new();

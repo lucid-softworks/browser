@@ -1588,19 +1588,42 @@ pub(crate) fn resolve_replaced_percentages(
     // An embedded document has an independent viewport. Data visualizations
     // often use width=0 with min-width:100% so the frame can shrink to its
     // container. Resolve that minimum before starting the child realm.
+    let definite_height = cs.height_pct.is_some() && containing.height > 0.;
     if boxx.style.is_iframe {
+        // An iframe's 300 × 150 fallback is not an intrinsic ratio. Only
+        // transfer a resolved percentage through an authored ratio.
+        let horizontal = cs.padding.left + cs.padding.right + cs.border.left + cs.border.right;
+        let vertical = cs.padding.top + cs.padding.bottom + cs.border.top + cs.border.bottom;
+        if definite_height && cs.width.is_none() && cs.width_pct.is_none() {
+            if let Some(ratio) = cs.aspect_ratio.filter(|ratio| *ratio > 0.) {
+                let rect = &mut boxx.dimensions.content;
+                rect.width = if border_box && !cs.aspect_ratio_auto {
+                    ((rect.height + vertical) * ratio - horizontal).max(0.)
+                } else {
+                    rect.height * ratio
+                };
+            }
+        }
         boxx.dimensions.content.width = clamp_width(
             boxx,
             boxx.dimensions.content.width,
             containing.width,
             styles,
         );
+        if cs.width_pct.is_some() && cs.height.is_none() && !definite_height {
+            if let Some(height) =
+                ratio_content_height(cs, boxx.dimensions.content.width, horizontal, vertical)
+            {
+                boxx.dimensions.content.height =
+                    clamp_height(boxx, height, containing.height, styles);
+            }
+        }
+        return;
     }
     // Transfer a resolved dimension through the intrinsic ratio only when
     // the other dimension is auto (including an indefinite percentage).
     if let Some(ratio) = boxx.style.auto_image_ratio {
         let rect = &mut boxx.dimensions.content;
-        let definite_height = cs.height_pct.is_some() && containing.height > 0.;
         if cs.width_pct.is_some() && cs.height.is_none() && !definite_height {
             rect.height = rect.width / ratio;
         } else if cs.width_pct.is_none() && cs.width.is_none() && definite_height {
