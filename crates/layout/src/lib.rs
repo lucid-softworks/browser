@@ -2271,6 +2271,52 @@ mod tests {
     }
 
     #[test]
+    fn nested_middle_inline_keeps_the_inner_line_baseline() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, parent, "style", "font-size:18px");
+        let wrapper = doc.append_element(parent, "span");
+        set_attr(&mut doc, wrapper, "style", "display:inline-block");
+        let inner = doc.append_element(wrapper, "i");
+        let outer = doc.append_element(parent, "i");
+        for (id, height) in [(inner, 36), (outer, 46)] {
+            set_attr(
+                &mut doc,
+                id,
+                "style",
+                &format!("display:inline-block;vertical-align:middle;width:36px;height:{height}px"),
+            );
+        }
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, inner).y - rect_of(&tree, outer).y, 5.);
+        assert_eq!(rect_of(&tree, parent).height, 46.);
+    }
+
+    #[test]
+    fn text_edges_exclude_parent_line_leading() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, parent, "style", "font-size:20px;line-height:40px");
+        doc.append_child(parent, dom::NodeData::Text("abc".into()));
+        let [top, bottom] = ["text-top", "text-bottom"].map(|align| {
+            let id = doc.append_element(parent, "span");
+            set_attr(
+                &mut doc,
+                id,
+                "style",
+                &format!("display:inline-block;vertical-align:{align};width:10px;height:10px"),
+            );
+            id
+        });
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let y = rect_of(&tree, parent).y;
+        assert_eq!(rect_of(&tree, top).y - y, 10.);
+        assert_eq!(rect_of(&tree, bottom).y - y, 20.);
+    }
+
+    #[test]
     fn raised_inline_blocks_share_a_baseline_and_expand_the_line() {
         let mut doc = dom::Document::new();
         let parent = doc.append_element(doc.root(), "div");

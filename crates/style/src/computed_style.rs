@@ -770,6 +770,8 @@ impl ComputedStyle {
                 VerticalAlign::Raise(v) => return px(v),
                 VerticalAlign::Sub => "sub",
                 VerticalAlign::Super => "super",
+                VerticalAlign::TextTop => "text-top",
+                VerticalAlign::TextBottom => "text-bottom",
                 VerticalAlign::Top => "top",
                 VerticalAlign::Middle => "middle",
                 VerticalAlign::Bottom => "bottom",

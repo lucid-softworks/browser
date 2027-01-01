@@ -2724,6 +2724,8 @@ pub(crate) fn apply_declaration(
             }
         }
         "vertical-align" => match val.trim().to_ascii_lowercase().as_str() {
+            "text-top" => style.vertical_align = VerticalAlign::TextTop,
+            "text-bottom" => style.vertical_align = VerticalAlign::TextBottom,
             "top" => style.vertical_align = VerticalAlign::Top,
             "middle" => style.vertical_align = VerticalAlign::Middle,
             "bottom" => style.vertical_align = VerticalAlign::Bottom,

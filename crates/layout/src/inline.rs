@@ -29,6 +29,7 @@ pub(crate) fn layout_inline_children(
 ) -> f32 {
     let content = boxx.dimensions.content;
     boxx.last_line_end = None;
+    boxx.middle_baseline = None;
     // Vertical writing modes (geometry only): the inline axis runs top-to-bottom and the block axis
     // (line stacking) runs horizontally — so the inline/block extents map to the physical height/width
     // *swapped* from horizontal text. We reuse the same line breaking, then map the result to physical
@@ -675,7 +676,12 @@ pub(crate) fn layout_inline_children(
         }
         flush(&mut run, &mut new_children);
         let placed = &mut new_children[first_child..];
-        let lh = align_inline_blocks(placed, lh, boxx, styles);
+        let middle_baseline = (half_middle > 0.).then(|| {
+            let s = &boxx.style;
+            middle + measurer.x_height(s.font_size, s.font_weight, s.font_family.as_deref()) * 0.5
+        });
+        boxx.middle_baseline = middle_baseline.map(|baseline| y - content.y + baseline);
+        let lh = align_inline_blocks(placed, lh, boxx, styles, measurer, middle_baseline);
         // A named anchor next to a tall image sits on the text baseline.
         // A line containing only an empty anchor must not push later content down.
         let only_anchors = !placed.is_empty() && placed.iter().all(|b| b.empty_anchor);
@@ -749,6 +755,8 @@ fn align_inline_blocks(
     height: f32,
     parent: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+    middle_baseline: Option<f32>,
 ) -> f32 {
     let inline_block = |b: &LayoutBox| {
         matches!(b.content, BoxContent::Block | BoxContent::Inline)
@@ -762,8 +770,12 @@ fn align_inline_blocks(
         .iter()
         .any(|b| matches!(b.content, BoxContent::Text(_)) && b.style.font_size > 0.);
     if !line.iter().any(|b| {
-        matches!(b.style.vertical_align, style::VerticalAlign::Raise(_))
-            || (inline_block(b) && !b.children.is_empty())
+        matches!(
+            b.style.vertical_align,
+            style::VerticalAlign::Raise(_)
+                | style::VerticalAlign::TextTop
+                | style::VerticalAlign::TextBottom
+        ) || (inline_block(b) && (!b.children.is_empty() || mixed))
             || (matches!(b.content, BoxContent::Image(_))
                 && (mixed
                     || (!parent.style.quirks_body
@@ -774,24 +786,47 @@ fn align_inline_blocks(
         return height;
     }
     // Baseline-aligned atomic boxes share the line with the parent font strut.
-    let mut ascent = crate::flex::text_baseline(parent);
-    let mut descent = parent.style.line_height.unwrap_or(parent.style.font_size) - ascent;
+    // text-top and text-bottom refer to the parent font box, excluding line leading.
+    let s = &parent.style;
+    let fs = s.font_size;
+    let family = s.font_family.as_deref();
+    let strut = s
+        .line_height
+        .unwrap_or_else(|| measurer.line_height(fs, family));
+    let (above, below) = measurer
+        .text_metrics("", fs, s.font_weight, family)
+        .filter(|m| m.ascent > 0.)
+        .map(|m| (m.ascent.round(), m.descent.round()))
+        .unwrap_or((fs * 0.8, fs * 0.2));
+    let baseline = above + ((strut - above - below) * 0.5).floor();
+    let mut ascent = middle_baseline.unwrap_or(baseline);
+    let mut descent = strut - baseline;
     let mut aligned = Vec::new();
     for b in line {
-        let raise = match b.style.vertical_align {
-            style::VerticalAlign::Baseline => 0.,
-            style::VerticalAlign::Raise(px) => px,
+        let mb = b.dimensions.margin_box();
+        let own_baseline = || {
+            if inline_block(b) && !b.style.clips_overflow {
+                b.middle_baseline
+                    .map(|v| v + b.dimensions.content.y - mb.y)
+                    .or_else(|| nth_line_baseline(b, u32::MAX, styles).map(|y| y - mb.y))
+                    .unwrap_or(mb.height)
+            } else if matches!(b.content, BoxContent::Text(_)) {
+                if b.style.font_size == fs && b.style.line_height == s.line_height {
+                    baseline
+                } else {
+                    crate::flex::text_baseline(b)
+                }
+            } else {
+                mb.height
+            }
+        };
+        let baseline = match b.style.vertical_align {
+            style::VerticalAlign::TextTop => above,
+            style::VerticalAlign::TextBottom => mb.height - below,
+            style::VerticalAlign::Baseline => own_baseline(),
+            style::VerticalAlign::Raise(px) => own_baseline() + px,
             _ => continue,
         };
-        let mb = b.dimensions.margin_box();
-        let baseline = if inline_block(b) && !b.style.clips_overflow {
-            nth_line_baseline(b, u32::MAX, styles).map_or(mb.height, |y| y - mb.y)
-        } else if matches!(b.content, BoxContent::Text(_)) {
-            crate::flex::text_baseline(b)
-        } else {
-            mb.height
-        };
-        let baseline = baseline + raise;
         ascent = ascent.max(baseline);
         let h = if matches!(b.content, BoxContent::Text(_)) {
             let text_height = b.style.line_height.unwrap_or(b.style.font_size);

@@ -841,6 +841,8 @@ pub enum VerticalAlign {
     Raise(f32),
     Sub,
     Super,
+    TextTop,
+    TextBottom,
     Top,
     Middle,
     Bottom,
