@@ -8,13 +8,21 @@ pub(crate) struct FontMeasurer<'a> {
     pub(crate) faces: &'a std::collections::HashMap<String, SystemFont>,
 }
 
-impl layout::TextMeasurer for FontMeasurer<'_> {
-    fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
+impl FontMeasurer<'_> {
+    fn measure_width(
+        &self,
+        text: &str,
+        px: f32,
+        weight: f32,
+        family: Option<&str>,
+        kerning: bool,
+    ) -> f32 {
         let font = Fonts {
             system: self.font,
             faces: self.faces,
         }
-        .pick(family, weight);
+        .pick(family, weight)
+        .with_kerning(kerning);
         // Synthetic bold overpaints the same run at an offset. It changes ink
         // bounds, not advances. Real weight axes are handled by the font.
         let mut total = 0.;
@@ -39,6 +47,31 @@ impl layout::TextMeasurer for FontMeasurer<'_> {
                 });
         });
         total
+    }
+}
+
+impl layout::TextMeasurer for FontMeasurer<'_> {
+    fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
+        self.measure_width(text, px, weight, family, true)
+    }
+
+    fn unkerned_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
+        self.measure_width(text, px, weight, family, false)
+    }
+
+    fn normal_font_extents(
+        &self,
+        text: &str,
+        px: f32,
+        weight: f32,
+        family: &str,
+    ) -> Option<(f32, f32)> {
+        Fonts {
+            system: self.font,
+            faces: self.faces,
+        }
+        .pick(Some(family), weight)
+        .normal_extents(text, px)
     }
 
     fn em_baseline(&self, px: f32, family: Option<&str>) -> f32 {
@@ -178,6 +211,29 @@ impl layout::TextMeasurer for PageMeasurer {
             }
             .text_width(text, px, weight, family)
         })
+    }
+
+    fn unkerned_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
+        FontMeasurer {
+            font: &self.font,
+            faces: &self.faces,
+        }
+        .unkerned_width(text, px, weight, family)
+    }
+
+    fn normal_font_extents(
+        &self,
+        text: &str,
+        px: f32,
+        weight: f32,
+        family: &str,
+    ) -> Option<(f32, f32)> {
+        Fonts {
+            system: &self.font,
+            faces: &self.faces,
+        }
+        .pick(Some(family), weight)
+        .normal_extents(text, px)
     }
 
     fn em_baseline(&self, px: f32, family: Option<&str>) -> f32 {

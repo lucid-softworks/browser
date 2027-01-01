@@ -3140,7 +3140,7 @@ pub(crate) fn draw_run_with_fill(
         }
         // Split only at spaced separators so shaping within words stays intact.
         let mut draw_part = |text: &str, start: f32| {
-            let end = draw_text_spaced(
+            draw_text_spaced(
                 fb,
                 font,
                 text,
@@ -3148,25 +3148,11 @@ pub(crate) fn draw_run_with_fill(
                 baseline_y,
                 px,
                 color,
+                bold,
                 italic,
                 letter_spacing,
                 fill,
-            );
-            if bold {
-                draw_text_spaced(
-                    fb,
-                    font,
-                    text,
-                    start + 1.,
-                    baseline_y,
-                    px,
-                    color,
-                    italic,
-                    letter_spacing,
-                    fill,
-                );
-            }
-            end
+            )
         };
         if word_spacing == 0. {
             pen = draw_part(text, pen);

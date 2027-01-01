@@ -495,6 +495,8 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         image_filters: None,
         image_fit: None,
         is_iframe: false,
+        is_canvas: false,
+        normal_text_height: None,
         is_svg: false,
         svg_ratio_only: false,
         independent_image_axes: false,
@@ -541,6 +543,10 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             .extra_properties
             .get("text-overflow")
             .is_some_and(|v| v == "ellipsis"),
+        kerning: !cs
+            .extra_properties
+            .get("font-kerning")
+            .is_some_and(|value| value == "none"),
         letter_spacing: cs.letter_spacing,
         word_spacing: cs.word_spacing,
         line_height: cs.line_height,
@@ -949,6 +955,12 @@ pub(crate) fn build_children(
                         (s.left.is_some() || s.right.is_some())
                             && (s.top.is_some() || s.bottom.is_some())
                     });
+                // With both axes positioned the inline needs no static
+                // cursor. It cannot break the line between two siblings.
+                if positioned && flat.peek().is_some_and(|next| !is_block_level(next)) {
+                    pending.push(b);
+                    continue;
+                }
                 let joins = match (run.last(), flat.peek()) {
                     (Some(left), Some(right)) => continues_text_run(left, right),
                     _ => false,
@@ -957,7 +969,12 @@ pub(crate) fn build_children(
                     || side != style::Float::None && clear_of(&b, styles) == style::Clear::None)
                     && (nowrap || joins)
                 {
-                    if side == style::Float::Left || run.iter().all(|item| {
+                    // A float embedded in an unbreakable inline travels
+                    // with that run when the whole run wraps. Place it
+                    // against the resulting line, after the break decision.
+                    let unbreakable_inline =
+                        nowrap && parent_style.is_some_and(|s| s.display == style::Display::Inline);
+                    if (side == style::Float::Left && !unbreakable_inline) || run.iter().all(|item| {
                         matches!(&item.content, BoxContent::Text(text) if text.bytes().all(|c| c.is_ascii_whitespace()))
                     }) {
                         out.push(b);
@@ -967,29 +984,23 @@ pub(crate) fn build_children(
                     continue;
                 }
             }
-            // A right float whose margin box takes no horizontal space
+            // A float whose margin box takes no horizontal space
             // does not break the adjacent inline run into separate lines.
             // Place it beside the run so both sides share a line box.
             let zero_width_float = !run.is_empty()
                 && style_of(&b, styles).is_some_and(|s| {
-                    s.float == style::Float::Right
+                    s.float != style::Float::None
                         && s.clear == style::Clear::None
                         && s.margin.left + s.margin.right <= 0.
-                        && (s.width.is_some_and(|w| {
-                            w + s.padding.left
-                                + s.padding.right
-                                + s.border.left
-                                + s.border.right
-                                + s.margin.left
-                                + s.margin.right
-                                <= 0.
-                        }) || (s.width.is_none()
-                            && s.width_pct.is_none()
-                            && s.margin.left + s.margin.right < 0.
-                            && intrinsic_width(&b, styles, bx.measurer)
-                                + s.margin.left
-                                + s.margin.right
-                                <= 0.))
+                        && s.width_pct.is_none()
+                        && (s.width.is_some()
+                            || s.margin.left + s.margin.right < 0.
+                            || (b.children.is_empty() && matches!(b.content, BoxContent::Block)))
+                        && intrinsic_width(&b, styles, bx.measurer)
+                            .max(crate::intrinsic::definite_min_border_width(&b, styles))
+                            + s.margin.left
+                            + s.margin.right
+                            <= 0.
                 });
             if !run.is_empty() && !zero_width_float {
                 out.push(wrap_run(std::mem::take(&mut run)));
@@ -1271,6 +1282,7 @@ pub(crate) fn build_replaced_or_control(
             });
         }
         bx.style.is_svg = is_svg;
+        bx.style.is_canvas = is_canvas;
         if is_svg {
             bx.style.auto_image_ratio = svg_ratio;
             bx.style.svg_ratio_only = svg_ratio.is_some()
@@ -1556,6 +1568,11 @@ pub(crate) fn build_pseudo_box(
     if cs.is_list_item() {
         push_li_marker(doc, originating, cs, styles, &mut bx.children, None);
     }
+    // A generated block paints its own background and compositing
+    // effects. Its anonymous text runs inherit only the text styling.
+    if matches!(bx.content, BoxContent::Block) {
+        clear_box_effects(&mut ps);
+    }
     let push_text = |text: &str, children: &mut Vec<LayoutBox>| {
         if cs.white_space.preserves_newlines() {
             push_preserved_lines(originating, text, &ps, cs.text_transform, children);
@@ -1736,6 +1753,17 @@ pub(crate) fn build_box(
                 let mut previous = out.last_mut();
                 while let Some(b) = previous {
                     match &mut b.content {
+                        // A separator following the closing border is
+                        // outside that decoration, even if it later
+                        // collapses with a space inside the inline.
+                        BoxContent::Inline if b.dimensions.border != Edges::default() => {
+                            out.push(LayoutBox::new(
+                                BoxContent::Text(" ".into()),
+                                nearest_element_style(doc, id, styles),
+                                Some(id),
+                            ));
+                            break;
+                        }
                         BoxContent::Inline => {
                             // Empty ::after content (e.g. no-close-quote)
                             // must not eat the following separator.
@@ -1885,15 +1913,7 @@ pub(crate) fn build_box(
                         // The closed control paints only one label, but its intrinsic
                         // width must accommodate every option, including optgroups.
                         let measure = |text: &str| {
-                            crate::inline::run_width(
-                                bx_ctx.measurer,
-                                text,
-                                cs.font_size,
-                                cs.font_weight,
-                                cs.letter_spacing,
-                                cs.word_spacing,
-                                cs.font_family.as_deref(),
-                            )
+                            crate::inline::run_width(bx_ctx.measurer, text, &produced.style)
                         };
                         let widest = doc
                             .select_options(id)
@@ -2113,8 +2133,10 @@ pub(crate) fn build_box(
             }
             apply_ch_lengths(&mut bx, cs, bx_ctx.measurer);
             if block_in_inline
-                // Group effects must composite the intervening block too.
+                // A stacking context groups the intervening block with
+                // its inline, including its stack level relative to siblings.
                 && !crate::geometry::effect_context(cs)
+                && (cs.position == style::Position::Static || cs.z_index.is_none())
                 && cs.writing_mode == style::WritingMode::HorizontalTb
                 && matches!(cs.position, style::Position::Static | style::Position::Relative)
                 && cs.float == style::Float::None
@@ -2131,9 +2153,17 @@ pub(crate) fn build_box(
                                 | style::Display::TableCaption
                         )
                     })
-                && children.iter().all(|child| !is_out_of_flow(child, styles))
+                // A relative inline must retain its padding box when an
+                // absolute descendant uses it as a containing block.
+                && (cs.position != style::Position::Relative
+                    || !establishes_absolute_containing_block(&children, styles))
+                && (cs.position == style::Position::Static
+                    || children.iter().all(|child| !is_out_of_flow(child, styles)))
+                // An in-flow block splits the inline even when a float
+                // occurs in another continuation. The surrounding block
+                // must place that float against its own available width.
                 && (cs.position == style::Position::Relative
-                    || children.iter().all(|child| float_of(child, styles) == style::Float::None))
+                    || children.iter().any(|child| matches!(child.content, BoxContent::Block) && !is_out_of_flow(child, styles) && float_of(child, styles) == style::Float::None))
             {
                 split_inline(bx, children, cs.direction, out);
                 return;
@@ -2237,6 +2267,21 @@ pub(crate) fn build_box(
             // (shouldn't normally appear mid-tree) would have its children walked elsewhere.
         }
     }
+}
+
+fn establishes_absolute_containing_block(
+    children: &[LayoutBox],
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> bool {
+    let mut pending: Vec<_> = children.iter().collect();
+    while let Some(child) = pending.pop() {
+        match position_of(child, styles) {
+            style::Position::Absolute => return true,
+            style::Position::Static => pending.extend(&child.children),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// CSS 2.1 §9.2.1.1: the containing block groups each continuation with
@@ -2642,6 +2687,7 @@ mod generated_box_tests {
             display_detail: Some("list-item"),
             list_style_type: style::ListStyleType::Square,
             extra_properties: HashMap::from([("list-style-position".into(), "inside".into())]),
+            background_color: Some((0, 128, 0)),
             white_space: style::WhiteSpace::Pre,
             content: Some("one\ntwo".into()),
             ..Default::default()
@@ -2663,6 +2709,8 @@ mod generated_box_tests {
         assert!(matches!(before.content, BoxContent::Block));
         assert!(matches!(&before.children[0].content,BoxContent::Text(t) if t=="▪ "));
         assert!(matches!(&before.children[1].content,BoxContent::Text(t) if t=="one"));
+        assert_eq!(before.style.background_color, Some((0, 128, 0)));
+        assert_eq!(before.children[1].style.background_color, None);
         assert!(matches!(&before.children[2].content, BoxContent::LineBreak));
         assert!(matches!(&before.children[3].content,BoxContent::Text(t) if t=="two"));
         let after = build_pseudo_box(

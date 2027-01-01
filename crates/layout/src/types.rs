@@ -81,6 +81,7 @@ pub struct PaintStyle {
     pub text_shadows: Option<std::sync::Arc<[style::BoxShadow]>>,
     pub font_size: f32,
     pub font_weight: f32,
+    pub kerning: bool,
     pub italic: bool,
     pub background_color: Option<(u8, u8, u8)>,
     /// Background alpha is independent of the opacity of the whole element.
@@ -108,6 +109,9 @@ pub struct PaintStyle {
     pub image_fit: Option<ImageFit>,
     /// Iframes have an independent viewport, without an intrinsic aspect ratio.
     pub is_iframe: bool,
+    pub is_canvas: bool,
+    /// Height of the font content area before line-height adds leading.
+    pub normal_text_height: Option<f32>,
     pub is_svg: bool,
     /// A scalable SVG or embedded SVG document with neither natural dimension.
     pub svg_ratio_only: bool,
@@ -248,6 +252,8 @@ impl Default for PaintStyle {
             image_filters: None,
             image_fit: None,
             is_iframe: false,
+            is_canvas: false,
+            normal_text_height: None,
             is_svg: false,
             svg_ratio_only: false,
             independent_image_axes: false,
@@ -268,6 +274,7 @@ impl Default for PaintStyle {
             display_block: false,
             clips_overflow: false,
             text_ellipsis: false,
+            kerning: true,
             letter_spacing: 0.0,
             word_spacing: 0.0,
             line_height: None,
@@ -537,9 +544,25 @@ pub trait TextMeasurer {
     /// computed `font-family` list (e.g. `"Ahem"`, `"Arial, sans-serif"`); the measurer selects the
     /// first matching loaded face, falling back to the system font when `None` / unmatched.
     fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32;
+    /// The same advance with pair kerning disabled. Measurers without
+    /// pair adjustment already have the correct width.
+    fn unkerned_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
+        self.text_width(text, px, weight, family)
+    }
     /// Distance from baseline to the top of x, or CSS's half-em fallback.
     fn x_height(&self, px: f32, _weight: f32, _family: Option<&str>) -> f32 {
         px * 0.5
+    }
+    /// Ascent and descent of the faces used in a normal-height text run.
+    /// An empty run measures only the primary font (the line's strut).
+    fn normal_font_extents(
+        &self,
+        _text: &str,
+        _px: f32,
+        _weight: f32,
+        _family: &str,
+    ) -> Option<(f32, f32)> {
+        None
     }
     /// Descent below the alphabetic baseline for line-height: normal.
     fn normal_descent(&self, px: f32, _family: Option<&str>) -> f32 {

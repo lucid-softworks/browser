@@ -299,10 +299,8 @@ pub(crate) fn collapse_block_edges(
     {
         for child in parent.children.iter_mut().rev().filter(in_flow) {
             if !adjoining(&child) {
-                if !has_float && clear_of(child, styles) != style::Clear::None && through(child) {
-                    fold(&mut d.margin.bottom, &mut child.dimensions.margin.top);
-                    fold(&mut d.margin.bottom, &mut child.dimensions.margin.bottom);
-                }
+                // Clearance can also be caused by an inherited float.
+                // Leave these margins intact until the float band is known.
                 return;
             }
             // An empty leaf's own margins join the preceding sibling's
@@ -456,7 +454,7 @@ fn layout_block_beside_floats(
         let fraction = cs.height_pct?;
         if containing.height > 0. {
             Some((fraction * containing.height + cs.height_pct_offset).max(0.))
-        } else if cs.display == style::Display::Table {
+        } else if cs.display == style::Display::Table || cs.float != style::Float::None {
             ctx.quirks_table_basis
                 .map(|basis| (fraction * basis + cs.height_pct_offset).max(0.))
         } else {
@@ -569,7 +567,7 @@ fn layout_block_beside_floats(
     // this box's padding box for children.
     let mut child_ctx = ctx.for_children(boxx, styles);
     if boxx.style.quirks_body {
-        // Quirks tables can use the viewport minus the body's own vertical
+        // Quirks tables and floats can use the viewport minus the body's own vertical
         // edges. Do not make the auto body definite for other descendants.
         child_ctx.quirks_table_basis =
             Some(definite_content_h.unwrap_or_else(|| {
@@ -802,6 +800,72 @@ impl CollapsingMargin {
     }
 }
 
+/// A clear declaration separates adjoining margins only when the
+/// hypothetical border edge would actually intersect a relevant float.
+/// Check the entire leading chain before moving any margin out of it.
+fn collapse_unneeded_clear(
+    child: &mut LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    floats: &FloatCtx,
+    anchor: f32,
+    previous: &CollapsingMargin,
+) {
+    let mut current = &*child;
+    let mut positive = current.dimensions.margin.top;
+    let mut negative = current.collapsed_top_negative;
+    let mut depth = 0;
+    let mut required = anchor;
+    let mut has_clear = false;
+    while current.dimensions.border.top == 0.
+        && current.dimensions.padding.top == 0.
+        && !current.style.clips_overflow
+        && style_of(current, styles).is_some_and(|cs| {
+            cs.display == style::Display::Block
+                && cs.display_detail != Some("flow-root")
+                && !cs.contain_height
+                && !cs.contain_width
+        })
+    {
+        let Some(next) = current.children.first() else {
+            break;
+        };
+        if !matches!(next.content, BoxContent::Block)
+            || is_out_of_flow(next, styles)
+            || float_of(next, styles) != style::Float::None
+            || child_is_inline_level(next, styles)
+        {
+            break;
+        }
+        let clear = clear_of(next, styles);
+        if clear != style::Clear::None {
+            has_clear = true;
+            required = required.max(floats.clear_to(clear, anchor));
+        }
+        let margin = next.dimensions.margin.top;
+        positive = positive.max(margin);
+        negative = negative.min(margin).min(next.collapsed_top_negative);
+        current = next;
+        depth += 1;
+    }
+    if !has_clear
+        || positive <= 0.
+        || anchor
+            + previous.largest_positive.max(positive)
+            + previous.smallest_negative.min(negative)
+            < required
+    {
+        return;
+    }
+    child.dimensions.margin.top = positive;
+    child.collapsed_top_negative = negative;
+    let mut current = child;
+    for _ in 0..depth {
+        current = &mut current.children[0];
+        current.dimensions.margin.top = 0.;
+        current.collapsed_top_negative = 0.;
+    }
+}
+
 fn margin_collapses_through(boxx: &LayoutBox) -> bool {
     let d = boxx.dimensions;
     // A scroll container establishes an independent formatting context even when empty.
@@ -900,6 +964,38 @@ pub(crate) fn layout_block_children(
     layout_block_children_with_floats(boxx, ctx, styles, measurer, None)
 }
 
+fn continuation_after_float(
+    previous: &[LayoutBox],
+    next: &LayoutBox,
+    trailing_space: bool,
+    floats: &FloatCtx,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> Option<(f32, f32)> {
+    let last = previous.last()?;
+    let first = next.children.first()?;
+    if !previous.iter().chain(&next.children).all(|b| {
+        matches!(b.content, BoxContent::Text(_))
+            && b.style.white_space == style::WhiteSpace::Normal
+            && b.style.font_size == first.style.font_size
+            && b.style.line_height == first.style.line_height
+    }) {
+        return None;
+    }
+    let source = if trailing_space {
+        Some(&last.style)
+    } else if matches!(&first.content, BoxContent::Text(text) if text.starts_with(' ')) {
+        Some(&first.style)
+    } else {
+        None
+    };
+    let space = source.map_or(0., |s| crate::inline::run_width(measurer, " ", s));
+    let rect = last.dimensions.content;
+    let (left, right) = floats.band(rect.y, rect.height);
+    let x = rect.x + rect.width + space;
+    (x + intrinsic_width(next, styles, measurer) <= right).then_some((rect.y, x - left))
+}
+
 fn layout_block_children_with_floats(
     boxx: &mut LayoutBox,
     ctx: Ctx,
@@ -954,6 +1050,9 @@ fn layout_block_children_with_floats(
     let mut cursor_y = collapse_anchor;
     let mut sibling_y = cursor_y;
     let mut preceding_inline = None;
+    let mut trailing_space = false;
+    let mut float_on_line = false;
+    let mut trailing_uncleared = false;
     let mut last_line: &mut [LayoutBox] = &mut [];
     // Floats placed by this container (its own block formatting context). Empty for the common
     // float-free page, in which case every helper below is a cheap no-op and the flow is unchanged.
@@ -1018,6 +1117,7 @@ fn layout_block_children_with_floats(
                 }
                 true
             });
+            float_on_line = preceding_inline.is_some();
             // A float doesn't advance normal flow. Preserve clearance
             // for subsequent siblings without charging a folded margin twice.
             if start_y > sibling_y {
@@ -1029,6 +1129,9 @@ fn layout_block_children_with_floats(
 
         let collapsible =
             matches!(child.content, BoxContent::Block) && !child_is_inline_level(child, styles);
+        if collapsible && !floats.is_empty() && !child.children.is_empty() {
+            collapse_unneeded_clear(child, styles, &floats, collapse_anchor, &pending_margin);
+        }
         let child_top_margin = child.dimensions.margin.top;
         if collapsible {
             // The child still applies its own margin during positioning. Omit
@@ -1041,6 +1144,7 @@ fn layout_block_children_with_floats(
         } else {
             cursor_y = collapse_anchor + pending_margin.value();
         }
+        let mut clearance = false;
         if !floats.is_empty() && clear != style::Clear::None {
             // Clearance positions the border edge, after adjoining margins
             // have determined its hypothetical position.
@@ -1051,9 +1155,30 @@ fn layout_block_children_with_floats(
             // clearance may be negative for a large positive margin.
             let adjoining =
                 at_start && outer.is_some() && floats.adjoining_clearance(clear, collapse_anchor);
-            let cleared =
-                floats.clear_to(clear, if adjoining { collapse_anchor } else { border_y });
-            if adjoining || cleared > border_y {
+            // A preceding empty sibling may have already moved the
+            // parent down by its folded margin. Measure the hypothetical
+            // position with that margin and the new one adjoining, so
+            // their overlap is not counted twice.
+            let shared = if at_start && outer.is_some() {
+                boxx.dimensions
+                    .margin
+                    .top
+                    .max(0.)
+                    .min(child_top_margin.max(0.))
+            } else {
+                0.
+            };
+            let hypothetical = border_y - shared;
+            let cleared = floats.clear_to(
+                clear,
+                if adjoining {
+                    collapse_anchor
+                } else {
+                    hypothetical
+                },
+            );
+            if adjoining || cleared > hypothetical {
+                clearance = true;
                 // Clearance separates the preceding margins. The cleared
                 // block's own margins can still collapse through an empty
                 // box and adjoin the margins of subsequent siblings.
@@ -1135,7 +1260,7 @@ fn layout_block_children_with_floats(
                     // An auto-height formatting context may cross a second
                     // float. Measure at the tentative width before committing
                     // the child tree, whose inline layout consumes its input.
-                    if independent
+                    if (independent || table || flex_or_grid)
                         && explicit_height(child, styles).is_none()
                         && floats.starts_below(containing.y + child_top_margin)
                     {
@@ -1205,12 +1330,34 @@ fn layout_block_children_with_floats(
             BoxContent::Anonymous => {
                 // Anonymous blocks inherit the establishing block's text-align; the first one also
                 // carries the block's `text-indent` (consumed so siblings aren't re-indented).
-                let indent = if indent_unused {
+                let mut indent = if indent_unused {
                     indent_unused = false;
                     parent_indent
                 } else {
                     0.0
                 };
+                let mut containing = containing;
+                // Anonymous runs on either side of a float are still one
+                // inline formatting context. Continue the text at the end
+                // of the preceding line when the float and run both fit.
+                if float_on_line && parent_align == TextAlignLocal::Left && !rtl {
+                    if let Some((top, advance)) = continuation_after_float(
+                        last_line,
+                        child,
+                        trailing_space,
+                        &floats,
+                        styles,
+                        measurer,
+                    ) {
+                        cursor_y = top;
+                        containing.y = top;
+                        indent = advance;
+                    }
+                }
+                trailing_space = child
+                    .children
+                    .last()
+                    .is_some_and(|b| matches!(&b.content, BoxContent::Text(t) if t.ends_with(' ')));
                 layout_anonymous(
                     child,
                     containing,
@@ -1255,6 +1402,10 @@ fn layout_block_children_with_floats(
                 shift_relative_subtree(child, dx, 0., styles);
             }
         }
+        trailing_uncleared = clear != style::Clear::None
+            && !clearance
+            && collapsible
+            && margin_collapses_through(child);
         if collapsible && margin_collapses_through(child) {
             pending_margin.add(child.dimensions.margin.bottom);
             // A negative margin inside a collapsing empty chain adjoins
@@ -1289,6 +1440,7 @@ fn layout_block_children_with_floats(
             cursor_y = collapse_anchor;
         }
         sibling_y = cursor_y + collapsed_bottom(child);
+        float_on_line = false;
         // Retain the fragments on the final line for a subsequent float.
         last_line = &mut [];
         preceding_inline = if child.ends_with_break {
@@ -1335,6 +1487,32 @@ fn layout_block_children_with_floats(
                 && !s.contain_height
                 && !s.contain_width
         });
+    // Empty children whose clear declarations needed no clearance
+    // still collapse through this box. Their margins are passed on to
+    // the parent below, and cannot also increase this box's height.
+    if boxx.children_collapse_through
+        && outer.is_some()
+        && boxx.dimensions.padding.bottom == 0.
+        && boxx.dimensions.border.bottom == 0.
+        && !definite_cb_height
+    {
+        cursor_y = content.y;
+    }
+    // The bottom-up pass cannot tell whether an inherited float
+    // will require clearance. Fold a trailing empty block's positive
+    // margin now that we know its border edge was unobstructed.
+    if trailing_uncleared
+        && !at_start
+        && outer.is_some()
+        && boxx.dimensions.padding.bottom == 0.
+        && boxx.dimensions.border.bottom == 0.
+        && !definite_cb_height
+        && pending_margin.smallest_negative == 0.
+        && style_of(boxx, styles).is_some_and(|s| s.min_height.is_none() && s.max_height.is_none())
+    {
+        boxx.dimensions.margin.bottom = boxx.dimensions.margin.bottom.max(pending_margin.value());
+        cursor_y = collapse_anchor;
+    }
     // Only a formatting context root grows to enclose its floats. In a
     // normal block, later siblings wrap around any protruding floats even
     // when the block also contains in-flow children.
@@ -1730,7 +1908,7 @@ fn inline_containing_block(
     area
 }
 
-fn reanchor_nested_absolutes(
+pub(crate) fn reanchor_nested_absolutes(
     boxx: &mut LayoutBox,
     previous: Rect,
     deferred: bool,
@@ -1945,7 +2123,9 @@ fn layout_float_child(
         x: content.x,
         y: start_y,
         width: size_width,
-        height: 0.0,
+        // Shrink-to-fit changes the available width only. A percentage
+        // float height still resolves against its definite containing block.
+        height: content.height,
     };
     grow_stack(|| layout_block(child, size_rc, ctx, styles, measurer));
     let mb = child.dimensions.margin_box();
@@ -2298,6 +2478,14 @@ pub(crate) fn resolve_out_of_flow(
         && !is_grid_parent
         && style_of(boxx, styles)
             .is_some_and(|cs| cs.writing_mode == style::WritingMode::HorizontalTb);
+    // A split inline only has its inline-start edges on the first line.
+    // A hypothetical block after an otherwise empty decorated fragment
+    // still starts below the fragment's line (CSS 2.1 §9.4.2).
+    let inline_wrapper = block_flow && display_of(boxx, styles) == style::Display::Inline;
+    let d = boxx.dimensions;
+    let start_edge = d.border.left + d.padding.left + d.margin.left;
+    let decorated_start =
+        inline_wrapper && (d.margin.left != 0. || d.border.left != 0. || d.padding.left != 0.);
     for i in 0..boxx.children.len() {
         // A control's inline text and caret share its DOM node for hit testing.
         // Their positions were already resolved inside the control's line box.
@@ -2364,7 +2552,20 @@ pub(crate) fn resolve_out_of_flow(
                     {
                         // A first child still has a static position in its
                         // in-flow parent, even when a higher ancestor positions it.
-                        block_cursor.or(Some((parent_content.x, parent_content.y)))
+                        let mut origin =
+                            block_cursor.unwrap_or((parent_content.x, parent_content.y));
+                        if decorated_start && origin.1 == parent_content.y {
+                            origin.1 += boxx.style.line_height.unwrap_or_else(|| {
+                                measurer.line_height(
+                                    boxx.style.font_size,
+                                    boxx.style.font_family.as_deref(),
+                                )
+                            });
+                        }
+                        if inline_wrapper {
+                            origin.0 -= start_edge;
+                        }
+                        Some(origin)
                     } else {
                         // An inline-level popup can be the first child of a
                         // static wrapper below its positioned ancestor. Use
@@ -2386,9 +2587,12 @@ pub(crate) fn resolve_out_of_flow(
             _ => match &boxx.children[i].content {
                 BoxContent::Block if !child_is_inline_level(child, styles) => inline_cursor = None,
                 _ => {
-                    if let Some(end) =
+                    if let Some(mut end) =
                         inline_end_position(&boxx.children[i], styles, ctx.parent_flow)
                     {
+                        if inline_wrapper && boxx.children[i].ends_with_break {
+                            end.0 -= start_edge;
+                        }
                         inline_cursor = Some(end);
                     }
                 }

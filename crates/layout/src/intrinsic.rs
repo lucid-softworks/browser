@@ -10,15 +10,7 @@ impl LayoutBox {
     pub(crate) fn textarea_width(&self, measurer: &dyn TextMeasurer) -> Option<f32> {
         let (cols, _) = self.textarea_grid?;
         let s = &self.style;
-        let advance = run_width(
-            measurer,
-            "0",
-            s.font_size,
-            s.font_weight,
-            s.letter_spacing,
-            s.word_spacing,
-            s.font_family.as_deref(),
-        );
+        let advance = run_width(measurer, "0", s);
         Some(f32::from(cols) * advance.max(0.0))
     }
 
@@ -251,17 +243,7 @@ pub(crate) fn intrinsic_width_for(
     // and focus changes. Reserve a wide final glyph and the search clear button.
     if let Some((columns, search)) = boxx.input_size {
         let s = &boxx.style;
-        let advance = |text| {
-            run_width(
-                measurer,
-                text,
-                s.font_size,
-                s.font_weight,
-                s.letter_spacing,
-                s.word_spacing,
-                s.font_family.as_deref(),
-            )
-        };
+        let advance = |text| run_width(measurer, text, s);
         let digit = advance("0");
         return edges
             + f32::from(columns - 1) * digit
@@ -353,15 +335,7 @@ pub(crate) fn intrinsic_width_for(
                             continue;
                         }
                         let s = &item.style;
-                        run_width(
-                            measurer,
-                            text,
-                            s.font_size,
-                            s.font_weight,
-                            s.letter_spacing,
-                            s.word_spacing,
-                            s.font_family.as_deref(),
-                        )
+                        run_width(measurer, text, s)
                     }
                     _ => {
                         if let Some((width, _)) = crate::flex::flex_image_size(item, styles, height)
@@ -466,17 +440,7 @@ fn intrinsic_line_width(
     let mut separator: Option<&PaintStyle> = None;
     let mut has_item = false;
     let mut after_atomic = false;
-    let measure = |text: &str, s: &PaintStyle| {
-        run_width(
-            measurer,
-            text,
-            s.font_size,
-            s.font_weight,
-            s.letter_spacing,
-            s.word_spacing,
-            s.font_family.as_deref(),
-        )
-    };
+    let measure = |text: &str, s: &PaintStyle| run_width(measurer, text, s);
     // A child contributes its constrained border box to its parent's
     // preferred width. Percentage limits still have an indefinite basis.
     let contribution = |child: &LayoutBox| {
@@ -530,8 +494,11 @@ fn intrinsic_line_width(
                 max_inline += std::mem::take(&mut pending_indent);
                 // Hyphens and ideographs can provide a break within a
                 // source word or across a nested inline boundary.
-                let soft_break = wrap
-                    && previous.is_some_and(|(before, last)| {
+                let soft_break =
+                    wrap && !matches!(
+                        word.style.white_space,
+                        style::WhiteSpace::Pre | style::WhiteSpace::Nowrap
+                    ) && previous.is_some_and(|(before, last)| {
                         text.chars().next().is_some_and(|next| {
                             crate::linebreak::can_break_between(
                                 before,

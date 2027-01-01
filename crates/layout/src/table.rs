@@ -461,18 +461,7 @@ fn nested_table_floor(
             let s = &item.style;
             for word in text.split_whitespace() {
                 for segment in crate::linebreak::segments(word, s.word_break) {
-                    floor = floor.max(
-                        edges
-                            + run_width(
-                                measurer,
-                                segment,
-                                s.font_size,
-                                s.font_weight,
-                                s.letter_spacing,
-                                s.word_spacing,
-                                s.font_family.as_deref(),
-                            ),
-                    );
+                    floor = floor.max(edges + run_width(measurer, segment, s));
                 }
             }
             continue;
@@ -521,11 +510,7 @@ pub(crate) fn cell_min_content_width(
         run += run_width(
             measurer,
             &crate::bidi::measurement_text(&w.text, rtl_override),
-            w.style.font_size,
-            w.style.font_weight,
-            w.style.letter_spacing,
-            w.style.word_spacing,
-            w.style.font_family.as_deref(),
+            &w.style,
         );
         max_word = max_word.max(run);
     }
@@ -752,9 +737,10 @@ fn column_widths(
     // In a fully constrained row the requested widths compete for the
     // available space. They set preferred widths, while content still sets
     // the floor. Keep fixed cells reserved alongside auto-sized neighbors.
-    let constrained = cells
-        .iter()
-        .all(|cell| cell.colspan == 1 && explicit_width(&cell.boxx, styles).is_some());
+    let constrained = col_count > 1
+        && cells
+            .iter()
+            .all(|cell| cell.colspan == 1 && explicit_width(&cell.boxx, styles).is_some());
     let minimum = |cell: &LayoutBox| {
         let content = cell_min_content_width(cell, styles, measurer)
             .max(crate::intrinsic::definite_min_border_width(cell, styles));

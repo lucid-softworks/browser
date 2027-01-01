@@ -1528,6 +1528,59 @@ mod tests {
     }
 
     #[test]
+    fn underline_extends_across_a_surviving_space_before_an_atomic_inline() {
+        for (width, expected) in [(50., "lazy "), (40., "lazy")] {
+            let mut doc = dom::Document::new();
+            let root = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, root, "style", "font-size:10px");
+            let label = doc.append_element(root, "u");
+            doc.append_child(label, dom::NodeData::Text("lazy ".into()));
+            let atom = doc.append_element(root, "span");
+            set_attr(&mut doc, atom, "style", "display:inline-block;width:12px");
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, width, 100., &Stub, &HashMap::new(), None);
+            let runs = collect_text_box_list(&tree);
+            assert_eq!(tb_text(runs[0]), expected);
+            assert!(runs[0].style.underline);
+        }
+    }
+
+    #[test]
+    fn min_content_charges_inline_margins_to_the_first_and_last_word() {
+        for (side, expected) in [("left", 48.), ("right", 30.)] {
+            let mut doc = dom::Document::new();
+            let root = doc.append_element(doc.root(), "div");
+            let atom = doc.append_element(root, "span");
+            set_attr(
+                &mut doc,
+                atom,
+                "style",
+                "display:inline-block;width:min-content;font-size:10px",
+            );
+            let inner = doc.append_element(atom, "span");
+            set_attr(&mut doc, inner, "style", &format!("margin-{side}:-12px"));
+            if side == "left" {
+                let start = doc.append_element(inner, "u");
+                doc.append_child(start, dom::NodeData::Text("supercali-".into()));
+                doc.append_child(inner, dom::NodeData::Text("frag-i-lis-tic".into()));
+            } else {
+                doc.append_child(
+                    inner,
+                    dom::NodeData::Text("su-per-cal-i-frag-i-lis-tic-ex-pi-a-li-".into()),
+                );
+                let end = doc.append_element(inner, "u");
+                doc.append_child(end, dom::NodeData::Text("docious".into()));
+            }
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            assert!(
+                (rect_of(&tree, atom).width - expected).abs() < 0.001,
+                "{side}"
+            );
+        }
+    }
+
+    #[test]
     fn word_spacing_affects_collapsed_separators_and_line_breaks() {
         let mut doc = dom::Document::new();
         let body = doc.append_element(doc.root(), "body");
@@ -3013,6 +3066,201 @@ mod tests {
     }
 
     #[test]
+    fn middle_text_centers_on_the_parent_x_height() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, parent, "style", "font:40px/1 serif");
+        let span = doc.append_element(parent, "span");
+        set_attr(
+            &mut doc,
+            span,
+            "style",
+            "vertical-align:middle;font-size:20px",
+        );
+        let text = doc.append_child(span, dom::NodeData::Text("X".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, text).y, 12.);
+    }
+
+    #[test]
+    fn natural_and_explicit_inline_heights_share_the_same_content_baseline() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, parent, "style", "font-size:20px");
+        let [normal, explicit] = ["normal", "60px"].map(|height| {
+            let item = doc.append_element(parent, "div");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("display:inline-block;line-height:{height}"),
+            );
+            let span = doc.append_element(item, "span");
+            set_attr(&mut doc, span, "style", "background:blue");
+            doc.append_child(span, dom::NodeData::Text("AB".into()))
+        });
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        let normal_y = rect_of(&tree, normal).y;
+        let explicit_y = rect_of(&tree, explicit).y;
+        assert_eq!(
+            normal_y - explicit_y,
+            (60. - Stub.line_height(20., None)) * 0.5
+        );
+    }
+
+    #[test]
+    fn a_preserved_newline_provides_an_inline_block_baseline() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, parent, "style", "font:10px/1 serif");
+        let [a, b] = ["X", "\n"].map(|text| {
+            let item = doc.append_element(parent, "div");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                "display:inline-block;width:30px;height:80px;white-space:pre",
+            );
+            doc.append_child(item, dom::NodeData::Text(text.into()));
+            item
+        });
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, a).y, rect_of(&tree, b).y);
+        assert_eq!(rect_of(&tree, parent).height, 80.);
+    }
+
+    #[test]
+    fn negative_leading_can_put_the_baseline_below_the_line() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, parent, "style", "font:30px/10px serif");
+        for align in ["top", "baseline", "bottom"] {
+            let span = doc.append_element(parent, "span");
+            set_attr(&mut doc, span, "style", &format!("vertical-align:{align}"));
+            doc.append_child(span, dom::NodeData::Text("X".into()));
+        }
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, parent).height, 10.);
+    }
+
+    #[test]
+    fn inherited_font_kerning_reaches_measurement_and_paint() {
+        struct Pairs;
+        impl TextMeasurer for Pairs {
+            fn text_width(&self, text: &str, _: f32, _: f32, _: Option<&str>) -> f32 {
+                text.len() as f32 * 10. - text.matches("AV").count() as f32 * 2.
+            }
+            fn unkerned_width(&self, text: &str, _: f32, _: f32, _: Option<&str>) -> f32 {
+                text.len() as f32 * 10.
+            }
+            fn line_height(&self, _: f32, _: Option<&str>) -> f32 {
+                20.
+            }
+        }
+        for (setting, expected, width) in [
+            ("", "none", 20.),
+            ("font-kerning:invalid", "none", 20.),
+            ("font-kerning:initial", "auto", 18.),
+            ("font:16px serif", "auto", 18.),
+            ("font:inherit", "none", 20.),
+            ("font-kerning:normal", "normal", 18.),
+        ] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, parent, "style", "font-kerning:none");
+            let span = doc.append_element(parent, "span");
+            set_attr(&mut doc, span, "style", setting);
+            doc.append_child(span, dom::NodeData::Text("AV".into()));
+            let styles = style::cascade(&doc, &[]);
+            assert_eq!(styles[&span].get_property("font-kerning"), expected);
+            let tree = layout_document(&doc, &styles, 300., 200., &Pairs, &HashMap::new(), None);
+            let run = collect_text_box_list(&tree)[0];
+            assert_eq!(run.dimensions.content.width, width, "{setting}");
+            assert_eq!(run.style.kerning, expected != "none");
+        }
+    }
+
+    #[test]
+    fn normal_line_height_includes_the_used_fallback_descent() {
+        struct Faces;
+        impl TextMeasurer for Faces {
+            fn text_width(&self, text: &str, _: f32, _: f32, _: Option<&str>) -> f32 {
+                text.len() as f32 * 10.
+            }
+            fn line_height(&self, _: f32, _: Option<&str>) -> f32 {
+                20.
+            }
+            fn normal_font_extents(
+                &self,
+                text: &str,
+                _: f32,
+                _: f32,
+                family: &str,
+            ) -> Option<(f32, f32)> {
+                let fallback = family.contains(',') && text.contains('b');
+                Some((18., if fallback { 8. } else { 2. }))
+            }
+        }
+        for (height, text, expected) in [
+            ("normal", "aa", 20.),
+            ("normal", "ab", 26.),
+            ("20px", "ab", 20.),
+        ] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                parent,
+                "style",
+                &format!("font-family:high,low;font-size:20px;line-height:{height}"),
+            );
+            doc.append_child(parent, dom::NodeData::Text(text.into()));
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 200., &Faces, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, parent).height, expected, "{height} {text}");
+        }
+    }
+
+    #[test]
+    fn shorter_line_height_aligns_to_the_taller_parent_strut() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, parent, "style", "font:10px/12px serif");
+        let span = doc.append_element(parent, "span");
+        set_attr(&mut doc, span, "style", "line-height:10px");
+        doc.append_child(span, dom::NodeData::Text("x".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        let run = collect_text_box_list(&tree)[0];
+        assert_eq!(run.dimensions.content.y - rect_of(&tree, parent).y, 1.);
+        assert_eq!(rect_of(&tree, parent).height, 12.);
+    }
+
+    #[test]
+    fn anonymous_text_shares_the_baseline_inside_an_aligned_subtree() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let outer = doc.append_element(parent, "span");
+        set_attr(
+            &mut doc,
+            outer,
+            "style",
+            "vertical-align:top;font-size:10px",
+        );
+        let inner = doc.append_element(outer, "span");
+        set_attr(&mut doc, inner, "style", "font-size:30px");
+        let large = doc.append_child(inner, dom::NodeData::Text("A".into()));
+        let small = doc.append_child(outer, dom::NodeData::Text("x".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, small).y - rect_of(&tree, large).y, 16.);
+    }
+
+    #[test]
     fn mixed_size_inline_text_aligns_on_a_shared_baseline() {
         let mut doc = dom::Document::new();
         let parent = doc.append_element(doc.root(), "div");
@@ -3061,6 +3309,123 @@ mod tests {
         let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
         assert_eq!(rect_of(&tree, td).width, 0.);
         assert!(rect_of(&tree, float).width > 0.);
+    }
+
+    #[test]
+    fn large_clear_margin_collapses_through_an_unobstructed_parent() {
+        let mut doc = dom::Document::new();
+        let root = doc.append_element(doc.root(), "div");
+        let float = doc.append_element(root, "div");
+        set_attr(
+            &mut doc,
+            float,
+            "style",
+            "float:left;width:30px;height:60px",
+        );
+        let barrier = doc.append_element(root, "div");
+        set_attr(&mut doc, barrier, "style", "padding-top:1px");
+        let wrapper = doc.append_element(barrier, "div");
+        let clear = doc.append_element(wrapper, "div");
+        set_attr(
+            &mut doc,
+            clear,
+            "style",
+            "clear:left;margin-top:90px;height:10px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, wrapper).height, 10.);
+        assert_eq!(rect_of(&tree, wrapper).y, rect_of(&tree, float).y + 91.);
+    }
+
+    #[test]
+    fn static_block_position_accounts_for_empty_decorated_inline() {
+        for (decoration, delta) in [("", 0.), ("border-left:20px solid;margin-left:-20px", 40.)] {
+            let mut doc = dom::Document::new();
+            let root = doc.append_element(doc.root(), "div");
+            let span = doc.append_element(root, "span");
+            set_attr(
+                &mut doc,
+                span,
+                "style",
+                &format!("line-height:40px;{decoration}"),
+            );
+            let positioned = doc.append_element(span, "div");
+            set_attr(
+                &mut doc,
+                positioned,
+                "style",
+                "position:absolute;width:5px;height:5px",
+            );
+            doc.append_child(span, dom::NodeData::Text("X".into()));
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, positioned).y, rect_of(&tree, root).y + delta);
+        }
+    }
+
+    #[test]
+    fn auto_table_checks_float_exclusions_across_its_measured_height() {
+        let mut doc = dom::Document::new();
+        let root = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, root, "style", "width:250px");
+        for w in [50, 200] {
+            let float = doc.append_element(root, "div");
+            set_attr(
+                &mut doc,
+                float,
+                "style",
+                &format!("float:right;clear:right;width:{w}px;height:50px"),
+            );
+        }
+        let table = doc.append_element(root, "table");
+        set_attr(&mut doc, table, "style", "border-spacing:0");
+        let row = doc.append_element(table, "tr");
+        let cell = doc.append_element(row, "td");
+        set_attr(
+            &mut doc,
+            cell,
+            "style",
+            "width:100px;height:100px;padding:0",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, table).y, rect_of(&tree, root).y + 100.);
+    }
+
+    #[test]
+    fn quirks_float_percentage_uses_nearest_definite_ancestor() {
+        for quirks in [false, true] {
+            let mut doc = dom::Document::new();
+            doc.quirks_mode = quirks;
+            let html = doc.append_element(doc.root(), "html");
+            let body = doc.append_element(html, "body");
+            let sized = doc.append_element(body, "div");
+            set_attr(&mut doc, sized, "style", "height:120px");
+            let auto = doc.append_element(sized, "div");
+            let float = doc.append_element(auto, "div");
+            set_attr(&mut doc, float, "style", "float:left;width:20px;height:50%");
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, float).height, if quirks { 60. } else { 0. });
+        }
+    }
+
+    #[test]
+    fn unobstructed_empty_clear_does_not_enlarge_the_parent() {
+        let mut doc = dom::Document::new();
+        let root = doc.append_element(doc.root(), "div");
+        let parent = doc.append_element(root, "div");
+        let bar = doc.append_element(parent, "div");
+        set_attr(&mut doc, bar, "style", "height:12px");
+        let clear = doc.append_element(parent, "div");
+        set_attr(&mut doc, clear, "style", "clear:both;margin-top:40px");
+        let after = doc.append_element(root, "div");
+        set_attr(&mut doc, after, "style", "height:12px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, parent).height, 12.);
+        assert_eq!(rect_of(&tree, after).y - rect_of(&tree, parent).y, 52.);
     }
 
     #[test]
@@ -5009,6 +5374,45 @@ mod tests {
     }
 
     #[test]
+    fn relative_inline_positions_absolute_descendants_of_atomic_children() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            parent,
+            "style",
+            "font:10px/1 serif;position:relative",
+        );
+        doc.append_child(parent, dom::NodeData::Text("AB".into()));
+        let span = doc.append_element(parent, "span");
+        set_attr(
+            &mut doc,
+            span,
+            "style",
+            "position:relative;border:1px solid",
+        );
+        doc.append_child(span, dom::NodeData::Text("C".into()));
+        let item = doc.append_element(span, "span");
+        set_attr(
+            &mut doc,
+            item,
+            "style",
+            "display:inline-block;width:30px;height:5px",
+        );
+        let abs = doc.append_element(item, "div");
+        set_attr(
+            &mut doc,
+            abs,
+            "style",
+            "position:absolute;left:0;top:0;width:5px;height:5px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, abs).x, rect_of(&tree, span).x + 1.);
+        assert_eq!(rect_of(&tree, abs).y, rect_of(&tree, span).y + 1.);
+    }
+
+    #[test]
     fn positioned_image_does_not_split_text_from_an_atomic_inline() {
         let mut doc = dom::Document::new();
         let parent = doc.append_element(doc.root(), "div");
@@ -6000,6 +6404,34 @@ mod tests {
     }
 
     #[test]
+    fn positioned_inline_keeps_intervening_block_at_its_stack_level() {
+        let mut doc = dom::Document::new();
+        let root = doc.append_element(doc.root(), "div");
+        let sibling = doc.append_element(root, "div");
+        let span = doc.append_element(root, "span");
+        let block = doc.append_element(span, "div");
+        set_attr(
+            &mut doc,
+            sibling,
+            "style",
+            "width:30px;height:30px;position:relative;z-index:1",
+        );
+        set_attr(
+            &mut doc,
+            span,
+            "style",
+            "position:relative;top:-30px;z-index:2",
+        );
+        set_attr(&mut doc, block, "style", "width:30px;height:30px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(
+            HitRegions::from_layout(&tree, 1.).node_at(15., 15.),
+            Some(block)
+        );
+    }
+
+    #[test]
     fn opacity_groups_intervening_block_with_its_inline() {
         let mut doc = dom::Document::new();
         let root = doc.append_element(doc.root(), "div");
@@ -6011,6 +6443,25 @@ mod tests {
         let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
         let group = find_box(&tree, &|b| b.node == Some(span)).unwrap();
         assert!(find_box(group, &|b| b.node == Some(block)).is_some());
+    }
+
+    #[test]
+    fn zero_height_text_layers_follow_tree_order_across_wrappers() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, parent, "style", "line-height:0");
+        let first = doc.append_element(parent, "div");
+        doc.append_child(first, dom::NodeData::Text("first".into()));
+        let outer = doc.append_element(parent, "div");
+        let second = doc.append_element(outer, "div");
+        doc.append_child(second, dom::NodeData::Text("second".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        let layers = &find_box(&tree, &|b| b.node == Some(parent))
+            .unwrap()
+            .children;
+        assert_eq!(layers[0].node, Some(first));
+        assert_eq!(layers[1].node, Some(outer));
     }
 
     #[test]
@@ -7123,8 +7574,9 @@ mod tests {
             let d = fragment.dimensions;
             assert_eq!(d.border.left, if i == 0 { 2. } else { 0. });
             assert_eq!(d.border.right, if i == 2 { 2. } else { 0. });
-            assert_eq!(d.content.height, 16.);
-            assert_eq!(d.border_box().height, 22.);
+            let font_height = Stub.line_height(16., None);
+            assert_eq!(d.content.height, font_height);
+            assert_eq!(d.border_box().height, font_height + 6.);
         }
     }
 
@@ -7149,6 +7601,10 @@ mod tests {
             for (i, word) in words.iter().enumerate() {
                 let d = word.dimensions;
                 assert_eq!(d.content.height, 20.);
+                assert_eq!(
+                    word.style.normal_text_height,
+                    Some(Stub.line_height(word.style.font_size, None)),
+                );
                 assert_eq!(d.border_box().height, 30.);
                 assert_eq!(d.border.left, if i == 0 { 2. } else { 0. });
                 assert_eq!(d.padding.right, if i + 1 == lines { 5. } else { 0. });
@@ -7204,6 +7660,26 @@ mod tests {
     }
 
     #[test]
+    fn trailing_space_stays_inside_the_inline_border() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let span = doc.append_element(parent, "span");
+        set_attr(
+            &mut doc,
+            span,
+            "style",
+            "border:1px solid;padding-right:10px",
+        );
+        doc.append_child(span, dom::NodeData::Text("x ".into()));
+        doc.append_child(parent, dom::NodeData::Text(" y".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let runs = collect_text_box_list(&tree);
+        let border = runs[0].dimensions.border_box();
+        assert!((runs[1].dimensions.content.x - border.x - border.width).abs() < 0.001);
+    }
+
+    #[test]
     fn colored_leading_space_starts_inside_inline_margins() {
         let mut doc = dom::Document::new();
         let parent = doc.append_element(doc.root(), "div");
@@ -7220,6 +7696,23 @@ mod tests {
             let before = pair[0].dimensions.content;
             assert!((pair[1].dimensions.content.x - before.x - before.width - 15.).abs() < 0.001);
         }
+    }
+
+    #[test]
+    fn separator_after_a_bordered_inline_stays_outside_the_border() {
+        let mut doc = dom::Document::new();
+        let root = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, root, "style", "font-size:10px");
+        let span = doc.append_element(root, "span");
+        set_attr(&mut doc, span, "style", "border:2px solid");
+        let label = doc.append_child(span, dom::NodeData::Text("ab".into()));
+        doc.append_child(root, dom::NodeData::Text(" ".into()));
+        let next = doc.append_element(root, "span");
+        let text = doc.append_child(next, dom::NodeData::Text("cd".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 200., 100., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, label).width, 16.);
+        assert_eq!(rect_of(&tree, text).x, 22.);
     }
 
     #[test]
@@ -7448,6 +7941,27 @@ mod tests {
     }
 
     #[test]
+    fn nested_inline_border_survives_an_outer_background() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let outer = doc.append_element(parent, "span");
+        set_attr(&mut doc, outer, "style", "background:red;padding:8px 0");
+        let inner = doc.append_element(outer, "strong");
+        set_attr(
+            &mut doc,
+            inner,
+            "style",
+            "border:8px solid green;background:white",
+        );
+        doc.append_child(inner, dom::NodeData::Text("text".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        let text = collect_text_box_list(&tree)[0];
+        assert_eq!(text.style.border_color, (0, 128, 0));
+        assert_eq!(text.dimensions.border.top, 8.);
+    }
+
+    #[test]
     fn inline_border_survives_an_undecorated_nested_span() {
         let mut doc = dom::Document::new();
         let parent = doc.append_element(doc.root(), "div");
@@ -7482,6 +7996,61 @@ mod tests {
         assert_eq!(rect_of(&tree, parent).height, 100.);
         let hits = HitRegions::from_layout(&tree, 1.);
         assert_eq!(hits.node_at(50., 50.), Some(span));
+    }
+
+    #[test]
+    fn a_relative_inline_contains_absolute_descendants_inside_a_float() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let span = doc.append_element(parent, "span");
+        set_attr(
+            &mut doc,
+            span,
+            "style",
+            "position:relative;padding-left:100px",
+        );
+        let float = doc.append_element(span, "div");
+        set_attr(&mut doc, float, "style", "float:left");
+        let abs = doc.append_element(float, "div");
+        set_attr(
+            &mut doc,
+            abs,
+            "style",
+            "position:absolute;left:0;right:0;top:0;height:100px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        let rect = rect_of(&tree, abs);
+        assert_eq!((rect.x, rect.y, rect.width), (0., 0., 100.));
+    }
+
+    #[test]
+    fn split_relative_inline_contains_absolute_grandchildren() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let span = doc.append_element(parent, "span");
+        set_attr(&mut doc, span, "style", "position:relative");
+        let first = doc.append_element(span, "span");
+        let block = doc.append_element(span, "div");
+        let abs = doc.append_element(block, "div");
+        let last = doc.append_element(span, "span");
+        for item in [first, last] {
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                "display:inline-block;width:80px;height:10px",
+            );
+        }
+        set_attr(
+            &mut doc,
+            abs,
+            "style",
+            "position:absolute;width:100%;height:5px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, abs).width, 80.);
     }
 
     #[test]
@@ -7554,6 +8123,129 @@ mod tests {
         let hits = HitRegions::from_layout(&tree, 1.);
         assert_eq!(hits.node_at(20., 15.), Some(link));
         assert_eq!(hits.node_at(60., 15.), Some(block));
+    }
+
+    #[test]
+    fn negative_inline_margin_does_not_enlarge_a_positioned_descendants_scroll_area() {
+        for (left, expected) in [(10, 100.), (110, 120.)] {
+            let mut doc = dom::Document::new();
+            let root = doc.append_element(doc.root(), "div");
+            let inline = doc.append_element(root, "span");
+            set_attr(&mut doc, inline, "style", "margin-right:-10px");
+            doc.append_child(inline, dom::NodeData::Text("x".into()));
+            let abs = doc.append_element(inline, "span");
+            set_attr(
+                &mut doc,
+                abs,
+                "style",
+                &format!("position:absolute;left:{left}px;width:10px;height:10px"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 100., 100., &Stub, &HashMap::new(), None);
+            assert_eq!(document_scroll_width(&tree, &styles), expected);
+        }
+    }
+
+    #[test]
+    fn intervening_float_keeps_text_and_one_collapsed_separator_on_the_same_line() {
+        for (side, start) in [("left", 20.), ("right", 0.)] {
+            let mut doc = dom::Document::new();
+            let root = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, root, "style", "font:10px/10px monospace");
+            let first = doc.append_child(root, dom::NodeData::Text("ab ".into()));
+            let float = doc.append_element(root, "span");
+            set_attr(
+                &mut doc,
+                float,
+                "style",
+                &format!("float:{side};width:20px;height:10px"),
+            );
+            let next = doc.append_child(root, dom::NodeData::Text(" cd".into()));
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 100., 100., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, first).x, start, "{side}");
+            assert_eq!(rect_of(&tree, next).x, start + 18., "{side}");
+            assert_eq!(rect_of(&tree, next).y, rect_of(&tree, first).y);
+            assert_eq!(rect_of(&tree, root).height, 10.);
+        }
+    }
+
+    #[test]
+    fn empty_float_between_atomic_inlines_does_not_start_a_new_line() {
+        let mut doc = dom::Document::new();
+        let root = doc.append_element(doc.root(), "div");
+        let span = doc.append_element(root, "span");
+        let left = doc.append_element(span, "div");
+        let float = doc.append_element(span, "div");
+        let right = doc.append_element(span, "div");
+        set_attr(&mut doc, float, "style", "float:left");
+        for id in [left, right] {
+            set_attr(
+                &mut doc,
+                id,
+                "style",
+                "display:inline-block;vertical-align:top;width:50px;height:100px",
+            );
+        }
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 100., 300., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, right).x, 50.);
+        assert_eq!(rect_of(&tree, right).y, rect_of(&tree, left).y);
+    }
+
+    #[test]
+    fn following_float_does_not_prevent_margin_collapse_through_a_split_inline() {
+        let mut doc = dom::Document::new();
+        let root = doc.append_element(doc.root(), "div");
+        let preceding = doc.append_element(root, "div");
+        set_attr(&mut doc, preceding, "style", "height:10px");
+        let parent = doc.append_element(root, "div");
+        set_attr(&mut doc, parent, "style", "margin-top:-100px;height:200px");
+        let span = doc.append_element(parent, "span");
+        let child = doc.append_element(span, "div");
+        set_attr(&mut doc, child, "style", "margin-top:100px;height:100px");
+        let float = doc.append_element(span, "div");
+        set_attr(
+            &mut doc,
+            float,
+            "style",
+            "float:left;width:200px;height:100px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 200., 300., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, parent).y, 10.);
+        assert_eq!(rect_of(&tree, child).y, 10.);
+        assert_eq!(rect_of(&tree, float).y, 110.);
+    }
+
+    #[test]
+    fn float_in_a_split_inline_uses_the_outer_band() {
+        let mut doc = dom::Document::new();
+        let root = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            root,
+            "style",
+            "width:24px;font:10px/10px monospace",
+        );
+        doc.append_child(root, dom::NodeData::Text("xx xx ".into()));
+        let span = doc.append_element(root, "span");
+        set_attr(&mut doc, span, "style", "padding-right:96px");
+        let float = doc.append_element(span, "div");
+        set_attr(
+            &mut doc,
+            float,
+            "style",
+            "float:left;width:60px;height:10px",
+        );
+        let text = doc.append_child(span, dom::NodeData::Text("x".into()));
+        let block = doc.append_element(span, "div");
+        doc.append_child(block, dom::NodeData::Text("x".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 300., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, float).y, 20.);
+        assert_eq!(rect_of(&tree, text).y, 30.);
+        assert_eq!(rect_of(&tree, block).y, 40.);
     }
 
     #[test]
@@ -9733,6 +10425,36 @@ mod tests {
         let tree = layout_document_with_images(&doc, &styles, 800., 600., &Stub, images, None);
         let size = rect_of(&tree, object);
         assert_eq!((size.width, size.height), (140., 150.));
+    }
+
+    #[test]
+    fn percentage_float_height_uses_the_block_around_anonymous_lines() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let background = doc.append_element(parent, "div");
+        let float = doc.append_element(parent, "div");
+        doc.append_child(parent, dom::NodeData::Text("x".into()));
+        doc.append_element(parent, "div");
+        set_attr(&mut doc, parent, "style", "height:200px;position:relative");
+        set_attr(
+            &mut doc,
+            background,
+            "style",
+            "position:absolute;left:0;top:0;width:100px;height:100px;background:red",
+        );
+        set_attr(
+            &mut doc,
+            float,
+            "style",
+            "float:left;position:relative;width:100px;height:50%;background:green",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, float).height, 100.);
+        assert_eq!(
+            HitRegions::from_layout(&tree, 1.).node_at(50., 50.),
+            Some(float)
+        );
     }
 
     #[test]

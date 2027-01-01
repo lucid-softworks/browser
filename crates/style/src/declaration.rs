@@ -645,7 +645,12 @@ pub fn parse_font_shorthand(trimmed: &str) -> Option<FontShorthand> {
     })
 }
 
-const FONT_EXTRAS: [&str; 3] = ["font-style", "font-variant-caps", "font-stretch"];
+const FONT_EXTRAS: [&str; 4] = [
+    "font-style",
+    "font-variant-caps",
+    "font-stretch",
+    "font-kerning",
+];
 
 /// Apply the `font` shorthand, or a `<system-family-name>`.
 ///
@@ -733,6 +738,8 @@ fn apply_font_shorthand_with_size(
         style.font_family = Some(f.family);
         style.font_weight = parse_font_weight(&f.weight, parent.font_weight).unwrap_or(400.);
         style.italic = matches!(f.style.as_str(), "italic" | "oblique");
+        // Kerning is a reset-only subproperty of the font shorthand.
+        style.extra_properties.remove("font-kerning");
         for (key, value) in FONT_EXTRAS.into_iter().zip([f.style, f.caps, f.stretch]) {
             if value == "normal" {
                 style.extra_properties.remove(key);
@@ -4251,6 +4258,16 @@ pub(crate) fn apply_declaration(
             "math-auto" => style.text_transform = TextTransform::MathAuto,
             _ => {}
         },
+        "font-kerning" => {
+            let value = match val.trim().to_ascii_lowercase().as_str() {
+                "inherit" | "unset" => parent.get_property(prop),
+                "initial" | "auto" => "auto".into(),
+                "normal" => "normal".into(),
+                "none" => "none".into(),
+                _ => return,
+            };
+            style.extra_properties.insert(prop.into(), value);
+        }
         "letter-spacing" | "word-spacing" => {
             let (spacing, inherited) = if prop == "letter-spacing" {
                 (&mut style.letter_spacing, parent.letter_spacing)

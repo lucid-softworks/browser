@@ -650,9 +650,10 @@ pub(crate) fn paint_box_opacity(
             // Align the painted content area with the same baseline as the
             // glyphs. Line height changes the half-leading, not the extent
             // of an inline's background, padding or border.
+            let natural = b.style.normal_text_height.unwrap_or(b.style.font_size);
             let leading = b.style.line_height.map_or(0., |h| h - b.style.font_size);
             border.y += leading * 0.5;
-            border.height += b.style.font_size - b.dimensions.content.height;
+            border.height += natural - b.dimensions.content.height;
             // Use shared horizontal edges for adjacent inline backgrounds.
             if axis && xf.a == 1. && b.style.background_color.is_some() {
                 let (x, _) = xf.apply(border.x, border.y);
@@ -776,6 +777,12 @@ pub(crate) fn paint_box_opacity(
                     .as_ref()
                     .filter(|_| mask_cov.is_none())
                 {
+                    // The default background positioning area is the padding box.
+                    let border = if b.dimensions.border_box() == border {
+                        b.dimensions.padding_box()
+                    } else {
+                        border
+                    };
                     if let Some(([w, h], (x, y))) = ex.gradient_tile.filter(|_| axis) {
                         let width = resolve_bg_len(w, border.width).unwrap_or(border.width);
                         let height = resolve_bg_len(h, border.height).unwrap_or(border.height);
@@ -1069,7 +1076,9 @@ pub(crate) fn paint_box_opacity(
             // Draw the run in the same face layout measured it with: the first `font-family` that
             // names a loaded `@font-face`, else the system font. Drawing in the system font instead
             // would mis-render any web-font text (e.g. a fallback face whose 'F' glyph spells PASS).
-            let font = fonts.pick(b.style.font_family.as_deref(), b.style.font_weight);
+            let font = fonts
+                .pick(b.style.font_family.as_deref(), b.style.font_weight)
+                .with_kerning(b.style.kerning);
             let (dx, dy) = xf.apply(content.x, content.y);
             if dy < clip_bottom {
                 // Scale font size by the affine's average linear magnitude so scale() enlarges text.
@@ -1100,14 +1109,18 @@ pub(crate) fn paint_box_opacity(
                 let x = dx;
                 // Split the extra space above and below the em box. The line may
                 // also be shorter than the font, giving negative half-leading.
-                let half_leading = b
-                    .style
-                    .line_height
-                    .map_or(0., |lh| (lh - b.style.font_size) * 0.5);
-                let ascent = fonts
-                    .family_face(b.style.font_family.as_deref())
-                    .map_or(fs * 0.8, |face| face.em_baseline(fs));
-                let baseline = (dy + half_leading * scale + ascent).round();
+                let ascent = match b.style.line_height {
+                    Some(lh) => {
+                        let em = fonts
+                            .family_face(b.style.font_family.as_deref())
+                            .map_or(fs * 0.8, |face| face.em_baseline(fs));
+                        em + (lh - b.style.font_size) * 0.5 * scale
+                    }
+                    None => font
+                        .normal_extents(s, b.style.font_size)
+                        .map_or(fs * 0.8, |(above, _)| above * scale),
+                };
+                let baseline = (dy + ascent).round();
                 // Selection highlight: if this run (identified by its DFS index) has a selected
                 // character sub-range, fill a rect behind those glyphs BEFORE drawing the text so the
                 // glyphs stay legible on top. Advance widths use the SAME scaled font size +
@@ -1334,7 +1347,9 @@ pub(crate) fn paint_box_opacity(
                     a: ta,
                 };
                 let baseline = dy + fs * 0.8;
-                let font = fonts.pick(b.style.font_family.as_deref(), b.style.font_weight);
+                let font = fonts
+                    .pick(b.style.font_family.as_deref(), b.style.font_weight)
+                    .with_kerning(b.style.kerning);
                 draw_run(
                     fb,
                     &font,
@@ -1456,6 +1471,8 @@ pub(crate) fn paint_box_opacity(
                         }
                         fb.clip = saved;
                     }
+                    // An untouched canvas has a transparent bitmap.
+                    None if b.style.is_canvas => {}
                     None => {
                         let ph = Color {
                             r: 140,
@@ -3088,11 +3105,12 @@ pub(crate) fn draw_text_spaced(
     baseline_y: f32,
     px: f32,
     color: Color,
+    bold: bool,
     italic: bool,
     letter_spacing: f32,
     fill: Option<&dyn Fn(i32, i32) -> Color>,
 ) -> f32 {
-    let mut draw = |pen: f32, baseline_y: f32, g: &paint::GlyphBitmap| {
+    let mut paint_glyph = |pen: f32, baseline_y: f32, g: &paint::GlyphBitmap| {
         // Snap only the ink. Keep the accumulated advance fractional so
         // splitting a run at an inline boundary does not drift by a pixel.
         let pen = pen.round() as i32;
@@ -3135,6 +3153,15 @@ pub(crate) fn draw_text_spaced(
                     prev = coverage;
                 }
             }
+        }
+    };
+    // Embolden each glyph before moving to the next. Overlapping edges
+    // then composite in the same order regardless of text run boundaries,
+    // and synthetic bold needs only one shaping and rasterization pass.
+    let mut draw = |pen: f32, baseline: f32, glyph: &paint::GlyphBitmap| {
+        paint_glyph(pen, baseline, glyph);
+        if bold {
+            paint_glyph(pen + 1., baseline, glyph);
         }
     };
     if let Some(width) = font.shape_run(

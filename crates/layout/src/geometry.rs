@@ -62,15 +62,7 @@ pub fn position_control_caret(
                     let prefix = char_prefix(text, offset);
                     if prefix.len() < text.len() {
                         let style = &b.style;
-                        let advance = crate::run_width(
-                            measurer,
-                            prefix,
-                            style.font_size,
-                            style.font_weight,
-                            style.letter_spacing,
-                            style.word_spacing,
-                            style.font_family.as_deref(),
-                        );
+                        let advance = crate::run_width(measurer, prefix, style);
                         position = Some((b.dimensions.content.x + advance, b.dimensions.content.y));
                     } else {
                         offset -= text.encode_utf16().count();
@@ -418,6 +410,25 @@ fn order_subtree(
             || rect.y + rect.height > border.y + border.height
             || crate::is_out_of_flow(child, styles)
     });
+    // A zero-height text wrapper only needs to move above an actual
+    // float. Otherwise consecutive overflowing lines retain tree order,
+    // even when one is nested inside another transparent block.
+    let float_layer = |child: &LayoutBox, cs: &style::ComputedStyle| {
+        cs.float != style::Float::None
+            || (cs.display == Display::Block
+                && child.dimensions.border_box().height == 0.
+                && !child.style.clips_overflow
+                && child
+                    .children
+                    .iter()
+                    .any(|descendant| crate::float_of(descendant, styles) != style::Float::None))
+    };
+    let has_float = !item_parent
+        && boxx.children.len() > 1
+        && boxx
+            .children
+            .iter()
+            .any(|b| crate::style_of(b, styles).is_some_and(|cs| float_layer(b, cs)));
     boxx.children.sort_by_key(|child| {
         // Generated text keeps its originating element's ID for hit
         // testing. It paints with the other inline foregrounds even if
@@ -444,15 +455,7 @@ fn order_subtree(
             // above ordinary flow. Static non-items still ignore z-index.
             if effect_context(cs) {
                 (2, 0)
-            } else if !item_parent
-                && (cs.float != style::Float::None
-                    || (cs.display == Display::Block
-                        && child.dimensions.border_box().height == 0.
-                        && !child.style.clips_overflow
-                        && child.children.iter().any(|descendant| {
-                            crate::float_of(descendant, styles) != style::Float::None
-                        })))
-            {
+            } else if has_float && float_layer(child, cs) {
                 // A float can protrude from an otherwise empty wrapper.
                 // Keep it above following block backgrounds for hit testing.
                 (1, 1)
@@ -475,7 +478,7 @@ fn order_subtree(
                         | Display::InlineFlex
                         | Display::InlineGrid
                 ))
-                || (!item_parent
+                || (has_float
                     && child.dimensions.border_box().height == 0.
                     && !child.style.clips_overflow
                     && child.children.iter().any(|b| {
@@ -691,8 +694,21 @@ fn overflow_right(
         {
             continue;
         }
-        let rect = b.dimensions.border_box();
-        right = right.max(rect.x + rect.width);
+        // A block synthesized to hold an inline's positioned children,
+        // and its anonymous line containers, fill the available width.
+        // That width isn't the inline's painted extent. In particular a
+        // negative end margin can make it wider than the containing block.
+        // Its actual text and positioned descendants still contribute.
+        let synthetic_inline = match b.content {
+            crate::BoxContent::Block => style,
+            crate::BoxContent::Anonymous => b.line_style_parent.and_then(|id| styles.get(&id)),
+            _ => None,
+        }
+        .is_some_and(|s| s.display == style::Display::Inline && !s.display_block);
+        if !synthetic_inline {
+            let rect = b.dimensions.border_box();
+            right = right.max(rect.x + rect.width);
+        }
         if !b.style.clips_overflow
             && !style.is_some_and(|s| {
                 s.extra_properties

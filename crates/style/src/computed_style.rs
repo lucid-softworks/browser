@@ -741,6 +741,7 @@ impl ComputedStyle {
                 TextTransform::MathAuto => "math-auto",
             }
             .to_string(),
+            "font-kerning" => self.extra_properties.get("font-kerning").cloned().unwrap_or_else(|| "auto".into()),
             "letter-spacing" => {
                 if self.letter_spacing == 0.0 {
                     "normal".to_string()
@@ -1102,6 +1103,7 @@ impl ComputedStyle {
             "font-style",
             "text-align",
             "text-transform",
+            "font-kerning",
             "letter-spacing",
             "word-spacing",
             "text-indent",

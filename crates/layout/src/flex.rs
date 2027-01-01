@@ -1601,6 +1601,7 @@ pub(crate) fn text_baseline(b: &LayoutBox) -> f32 {
     let half_leading = b
         .style
         .line_height
+        .or(b.style.normal_text_height)
         .map_or(0., |height| (height - size) * 0.5);
     half_leading + size * 0.8
 }
@@ -1643,6 +1644,12 @@ pub(crate) fn nth_line_baseline(
             _ if inline_baseline && b.style.clips_overflow => {
                 let border = b.dimensions.border_box();
                 out.push((border.y, border.y + border.height));
+            }
+            // A preserved line break creates a real line even when it
+            // is the only item and generated no positioned text leaves.
+            _ if inline_baseline && b.ends_with_break && b.children.is_empty() => {
+                let y = b.dimensions.content.y;
+                out.push((y, y + text_baseline(b)));
             }
             // An empty block establishes no line box. The inline block
             // then uses its own bottom margin edge as the fallback.

@@ -8333,6 +8333,24 @@ mod tests {
     }
 
     #[test]
+    fn unpainted_canvas_is_transparent_over_padding_box_gradient() {
+        let e = load_rendered(
+            r#"<style>body {margin:0} div {border:4px solid black;width:24px;height:24px;
+            background-image:linear-gradient(red 12px,blue 12px)} canvas {display:block;width:24px;height:24px}</style>
+            <div><canvas></canvas></div>"#,
+            "blank_canvas_over_gradient.html",
+            64,
+            64,
+        );
+        for y in 4..28 {
+            assert_eq!(
+                px_at(&e, 8, y),
+                if y < 16 { (255, 0, 0) } else { (0, 0, 255) }
+            );
+        }
+    }
+
+    #[test]
     fn image_invert_filters_samples_without_mutating_shared_pixels() {
         let red = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
         let e = load_rendered(
@@ -14778,6 +14796,47 @@ mod tests {
         );
         assert!((m.text_width("AV", 24., 400., None) - expected).abs() < 0.01);
         assert!((end - expected - 2.).abs() < 0.01);
+    }
+
+    #[test]
+    fn bold_overlapping_glyphs_do_not_depend_on_run_boundaries() {
+        struct Overhang;
+        impl GlyphRasterizer for Overhang {
+            fn advance(&self, _: char, _: f32) -> f32 {
+                2.
+            }
+            fn rasterize(&self, _: char, _: f32) -> Option<paint::GlyphBitmap> {
+                Some(paint::GlyphBitmap {
+                    width: 3,
+                    height: 1,
+                    left: 0,
+                    top: 0,
+                    advance: 2.,
+                    coverage: vec![79, 115, 130],
+                })
+            }
+        }
+        let draw = |runs: &[&str]| {
+            let mut fb = Framebuffer::new(8, 1);
+            fb.clear(Color::WHITE);
+            let mut x = 0.;
+            for run in runs {
+                x = draw_run(
+                    &mut fb,
+                    &Overhang,
+                    run,
+                    x,
+                    0.,
+                    10.,
+                    Color::BLACK,
+                    true,
+                    false,
+                    0.,
+                );
+            }
+            fb.pixels
+        };
+        assert_eq!(draw(&["ab"]), draw(&["a", "b"]));
     }
 
     #[test]
