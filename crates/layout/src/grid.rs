@@ -1430,6 +1430,24 @@ pub(crate) fn abspos_grid_containing_block(
     })
 }
 
+/// Intrinsic grid and track measurements must use the same border-box floor.
+pub(crate) fn item_min_width(
+    child: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> f32 {
+    match style_of(child, styles).and_then(|s| s.min_width) {
+        Some(style::SizeConstraint::Px(_)) => {
+            let d = &child.dimensions;
+            clamp_width(child, 0., 0., styles)
+                + d.padding.left
+                + d.padding.right
+                + d.border.left
+                + d.border.right
+        }
+        _ => 0.,
+    }
+}
+
 #[cfg(test)]
 mod track_tests {
     use super::resolve_tracks;
@@ -1487,23 +1505,5 @@ mod track_tests {
             resolve_tracks(&tracks, 420., 10., &[0.; 3]),
             [300., 50., 50.]
         );
-    }
-}
-
-/// Intrinsic grid and track measurements must use the same border-box floor.
-pub(crate) fn item_min_width(
-    child: &LayoutBox,
-    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
-) -> f32 {
-    match style_of(child, styles).and_then(|s| s.min_width) {
-        Some(style::SizeConstraint::Px(_)) => {
-            let d = &child.dimensions;
-            clamp_width(child, 0., 0., styles)
-                + d.padding.left
-                + d.padding.right
-                + d.border.left
-                + d.border.right
-        }
-        _ => 0.,
     }
 }

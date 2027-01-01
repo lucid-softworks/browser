@@ -2776,11 +2776,13 @@ fn gradient_fade_keeps_fractional_alpha_and_device_phase_across_clips() {
         assert!(paint_fade(&mut fb, &grad, rect, Rect { x, w, ..rect }, 0.));
     }
     let row = &fb.pixels[4 * fb.stride as usize..][..32];
-    let levels: Vec<_> = row.chunks_exact(4).map(|p| p[0]).collect();
+    let levels: Vec<_> = row.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
     assert_eq!(levels, [84, 84, 84, 85, 84, 84, 84, 85]);
     assert!(fb
         .pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .all(|p| p[0] == p[1] && p[0] == p[2] && p[3] == 255));
 }
 

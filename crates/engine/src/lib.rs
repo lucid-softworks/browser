@@ -2074,11 +2074,12 @@ mod tests {
             60,
         );
         let frame = e.render();
-        let pixels = frame.pixels.chunks_exact(4);
+        let pixels = frame.pixels.as_chunks::<4>().0;
         assert!(pixels
-            .clone()
+            .iter()
             .any(|p| p[0] == 255 && p[1] < 220 && p[1] == p[2]));
         assert!(pixels
+            .iter()
             .enumerate()
             .all(|(i, p)| i % 100 < 40 || p[..3] == [255; 3]));
     }
@@ -7981,7 +7982,11 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
         );
         let frame = e.render();
         let row = frame.stride as usize * 20;
-        assert!(frame.pixels[..row].chunks_exact(4).any(|p| p[0] > 128));
+        assert!(frame.pixels[..row]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[0] > 128));
         assert!(frame.pixels[..row] == frame.pixels[row..2 * row]);
     }
 
