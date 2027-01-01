@@ -510,6 +510,8 @@ fn explicit_repeat_syntax_and_relative_lengths() {
     );
     assert!(serialize_grid_template_tracks("repeat(auto-fit, auto)", None).is_some());
     for invalid in [
+        "(1fr) auto",
+        "minmax((2px), 1fr)",
         "[auto] 1px",
         "1px [a] [b]",
         "auto repeat(auto-fit, auto)",

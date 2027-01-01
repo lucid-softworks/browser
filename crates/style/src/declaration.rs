@@ -1146,6 +1146,11 @@ pub fn serialize_grid_auto_tracks(value: &str, font_size: Option<f32>) -> Option
     }
     let breadth = |token: &str, flex: bool, intrinsic: bool| -> Option<String> {
         let t = token.trim();
+        // Parenthesized expressions are only valid inside a math
+        // function. A bare CSS block is not a track breadth.
+        if t.starts_with('(') {
+            return None;
+        }
         if intrinsic && matches!(t, "auto" | "min-content" | "max-content") {
             return Some(t.into());
         }
