@@ -454,6 +454,7 @@ fn layout_block_beside_floats(
     let establishes_cb = position_of(boxx, styles) != style::Position::Static
         || style_of(boxx, styles).is_some_and(crate::contains_paint);
     if establishes_cb {
+        child_ctx.positioned_grid = None;
         child_ctx.positioned = boxx.dimensions.padding_box();
         child_ctx.defer_stretch = definite_content_h.is_none();
     }
@@ -1446,6 +1447,10 @@ fn reanchor_nested_absolutes(
     measurer: &dyn TextMeasurer,
 ) {
     let new_height = ctx.positioned.height;
+    // Grid items were laid out with the final track geometry and height.
+    if boxx.grid_geometry.is_some() {
+        return;
+    }
     if !ctx.defer_stretch && (deferred || old_height != new_height) {
         // Direct children use the final padding box below. Descendants inside static
         // wrappers already resolved their vertical insets against the provisional height.
@@ -1977,11 +1982,26 @@ pub(crate) fn resolve_out_of_flow(
         match position_of(&boxx.children[i], styles) {
             position @ (style::Position::Absolute | style::Position::Fixed) => {
                 let fa = flex_align_for(&boxx.children[i]);
-                let grid_cb = (is_grid_parent && position == style::Position::Absolute)
-                    .then(|| {
-                        crate::grid::abspos_grid_containing_block(boxx, &boxx.children[i], styles)
+                let grid_cb = if position == style::Position::Absolute {
+                    let grid = if is_grid_parent
+                        && (position_of(boxx, styles) != style::Position::Static
+                            || style_of(boxx, styles).is_some_and(crate::sizing::captures_fixed))
+                    {
+                        boxx.grid_geometry.as_ref()
+                    } else {
+                        ctx.positioned_grid
+                    };
+                    grid.and_then(|geometry| {
+                        crate::grid::abspos_grid_containing_block(
+                            geometry,
+                            ctx.positioned,
+                            &boxx.children[i],
+                            styles,
+                        )
                     })
-                    .flatten();
+                } else {
+                    None
+                };
                 // Fixed boxes resolve explicit insets against the viewport,
                 // but auto inset pairs still use their normal-flow position.
                 let cb = if position == style::Position::Fixed {

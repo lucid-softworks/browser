@@ -127,6 +127,7 @@ impl Default for ComputedStyle {
             column_span_all: false,
             caption_side_bottom: false,
             grid_lanes: false,
+            fit_tolerance: Some(InsetValue::Auto),
             grid_template_columns: Vec::new(),
             grid_template_rows: Vec::new(),
             grid_auto_columns: Vec::new(),
@@ -933,6 +934,12 @@ impl ComputedStyle {
                 if row == column { row } else { format!("{row} {column}") }
             }
             // --- grid ---
+            "grid-lanes-direction" | "grid-lanes-pack" => "normal".into(),
+            "fit-tolerance" => match &self.fit_tolerance {
+                None => "infinite".into(),
+                Some(InsetValue::Auto) => "normal".into(),
+                Some(value) => value.serialize_specified(),
+            },
             "grid-auto-flow" => "row".into(),
             "grid-template-columns" => tracks_str(&self.grid_template_columns),
             "grid-template-rows" => tracks_str(&self.grid_template_rows),

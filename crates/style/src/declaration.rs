@@ -20,6 +20,33 @@ fn update_size_containment(style: &mut ComputedStyle) {
     style.contain_height = both || (inline && !horizontal);
 }
 
+/// Parse the axis followed by the two optional, unordered reversal flags.
+pub fn parse_grid_lanes_direction(value: &str) -> Option<String> {
+    let lower = value.to_ascii_lowercase();
+    let mut words = lower.split_ascii_whitespace();
+    let mut result = match words.next()? {
+        "normal" if words.next().is_none() => return Some("normal".into()),
+        axis @ ("row" | "column") => axis.to_owned(),
+        _ => return None,
+    };
+    let mut fill = false;
+    let mut track = false;
+    for word in words {
+        match word {
+            "fill-reverse" if !fill => fill = true,
+            "track-reverse" if !track => track = true,
+            _ => return None,
+        }
+    }
+    if fill {
+        result.push_str(" fill-reverse");
+    }
+    if track {
+        result.push_str(" track-reverse");
+    }
+    Some(result)
+}
+
 /// Canonicalize an `align-content` / `justify-content` value for CSSOM while retaining the
 /// layout-facing enum separately.
 fn parse_content_value(val: &str, justify: bool) -> Option<String> {
@@ -45,6 +72,8 @@ fn parse_content_value(val: &str, justify: bool) -> Option<String> {
             | "center"
             | "flex-start"
             | "flex-end"
+            | "flow-start"
+            | "flow-end"
     ) || (justify && matches!(canonical, "left" | "right"))
         || (!justify && matches!(canonical, "baseline" | "last baseline"))
     {
@@ -3569,6 +3598,46 @@ pub(crate) fn apply_declaration(
                 style.grid_areas = Some(areas.into());
             }
         }
+        "grid-lanes-direction" | "grid-lanes-pack" => {
+            let value = val.trim().to_ascii_lowercase();
+            let computed = match value.as_str() {
+                "inherit" => parent.get_property(prop),
+                "initial" | "unset" | "revert" | "revert-layer" => "normal".into(),
+                _ if prop == "grid-lanes-direction" => {
+                    let Some(direction) = parse_grid_lanes_direction(&value) else {
+                        return;
+                    };
+                    direction
+                }
+                "normal" | "dense" => value,
+                _ => return,
+            };
+            style.extra_properties.insert(prop.into(), computed);
+        }
+        "fit-tolerance" => {
+            let value = val.trim().to_ascii_lowercase();
+            style.fit_tolerance = match value.as_str() {
+                "normal" | "initial" | "unset" | "revert" | "revert-layer" => {
+                    Some(InsetValue::Auto)
+                }
+                "infinite" => None,
+                "inherit" => parent.fit_tolerance,
+                _ => {
+                    if value.parse::<f32>().is_ok_and(|n| n != 0.) {
+                        return;
+                    }
+                    let parsed = parse_inset_value(&value, style.font_size);
+                    Some(match parsed {
+                        InsetValue::Auto => return,
+                        InsetValue::Length(px) if value.starts_with("calc(") => {
+                            InsetValue::Length(px.max(0.))
+                        }
+                        InsetValue::Length(n) | InsetValue::Percent(n) if n < 0. => return,
+                        other => other,
+                    })
+                }
+            };
+        }
         "grid-auto-flow" => {
             let value = val.trim().to_ascii_lowercase();
             let fields = value.split_ascii_whitespace().collect::<Vec<_>>();
@@ -3922,11 +3991,27 @@ pub(crate) fn apply_declaration(
         "height" if val.eq_ignore_ascii_case("inherit") => {
             style.height_authored = true;
             style.height = parent.height;
+            if let Some(value) = parent.extra_properties.get("height") {
+                style
+                    .extra_properties
+                    .insert("height".into(), value.clone());
+            } else {
+                style.extra_properties.remove("height");
+            }
             style.height_pct = parent.height_pct;
             style.height_pct_offset = parent.height_pct_offset;
         }
         "height" => {
             style.height_authored = true;
+            let keyword = val.trim().to_ascii_lowercase();
+            if matches!(
+                keyword.as_str(),
+                "fit-content" | "max-content" | "min-content"
+            ) {
+                style.extra_properties.insert("height".into(), keyword);
+            } else {
+                style.extra_properties.remove("height");
+            }
             // Percentage heights depend on the containing block, not the viewport width.
             if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(val, style.font_size) {
                 style.height = None;

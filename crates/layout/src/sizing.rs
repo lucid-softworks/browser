@@ -17,6 +17,8 @@ pub(crate) struct Ctx<'a> {
     /// Line limit for an anonymous run split off by positioned siblings.
     pub(crate) parent_line_clamp: Option<u32>,
     pub(crate) positioned: Rect,
+    /// Grid lines remain available through intervening static wrappers.
+    pub(crate) positioned_grid: Option<&'a GridGeometry>,
     pub(crate) fixed: Rect,
     /// Stretch nested absolute boxes only after their containing block is sized.
     pub(crate) defer_stretch: bool,
@@ -52,6 +54,9 @@ impl Ctx<'_> {
         if let Some(cs) = style_of(parent, styles) {
             self.parent_flow = (cs.writing_mode, cs.direction);
             self.parent_line_clamp = cs.line_clamp;
+            if cs.position != style::Position::Static || captures_fixed(cs) {
+                self.positioned_grid = None;
+            }
             if captures_fixed(cs) {
                 self.fixed = parent.dimensions.padding_box();
                 self.positioned = self.fixed;

@@ -650,6 +650,8 @@ pub struct ComputedStyle {
     // --- Grid container properties ---
     /// The grid formatting context packs items along the untracked axis.
     pub grid_lanes: bool,
+    /// None means infinite. Auto is the initial one-em tie threshold.
+    pub fit_tolerance: Option<InsetValue>,
     pub grid_template_columns: Vec<TrackSize>,
     pub grid_areas: Option<Arc<GridAreas>>,
     pub grid_template_rows: Vec<TrackSize>,

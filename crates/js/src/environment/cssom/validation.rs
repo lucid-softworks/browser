@@ -58,7 +58,11 @@ fn align(name: &str, v: &str) -> bool {
     let justify = name.starts_with("justify");
     if matches!(v, "normal" | "stretch")
         || !content && v == "auto"
-        || content && one("space-between space-around space-evenly", v)
+        || content
+            && one(
+                "space-between space-around space-evenly flow-start flow-end",
+                v,
+            )
     {
         return true;
     }
@@ -267,6 +271,9 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
         "-webkit-line-clamp" => v == "none" || v.parse::<u32>().is_ok_and(|n| n > 0),
         "align-self" | "align-content" | "justify-self" | "justify-content" => align(name, v),
         "flex-basis" => one("auto content fit-content min-content max-content", v) || dimension(v),
+        "fit-tolerance" => matches!(v, "normal" | "infinite") || length(v, false, false),
+        "grid-lanes-direction" => style::parse_grid_lanes_direction(v).is_some(),
+        "grid-lanes-pack" => matches!(v, "normal" | "dense"),
         "place-content" => style::parse_place_content(v).is_some(),
         "flex" => shorthand::flex(v).is_some(),
         "box-shadow" => style::serialize_box_shadow(value).is_some(),

@@ -26,31 +26,64 @@ pub(crate) struct GridProbe {
     height: f32,
 }
 
-fn horizontal_alignment<'a>(
+/// Physical-axis alignment still uses the container's logical properties.
+/// Only self-start and self-end use the item's writing mode for direction.
+fn item_alignment<'a>(
     item: &'a style::ComputedStyle,
     parent: &'a style::ComputedStyle,
+    horizontal: bool,
 ) -> &'a str {
-    if parent.writing_mode == style::WritingMode::HorizontalTb {
-        return inline_alignment(item, parent);
-    }
-    let value = if item.align_self_css == "auto" {
+    if horizontal == (parent.writing_mode == style::WritingMode::HorizontalTb) {
+        if item.justify_self == "auto" {
+            &parent.justify_items
+        } else {
+            &item.justify_self
+        }
+    } else if item.align_self_css == "auto" {
         &parent.align_items_css
     } else {
         &item.align_self_css
-    };
-    value.split_whitespace().last().unwrap_or("normal")
+    }
 }
 
-fn inline_alignment<'a>(
-    item: &'a style::ComputedStyle,
-    parent: &'a style::ComputedStyle,
-) -> &'a str {
-    let value = if item.justify_self == "auto" {
-        &parent.justify_items
+fn reversed_axis(style: &style::ComputedStyle, horizontal: bool) -> bool {
+    if horizontal == (style.writing_mode == style::WritingMode::HorizontalTb) {
+        style.writing_mode.inline_reversed(style.direction)
     } else {
-        &item.justify_self
+        style.writing_mode.block_reversed()
+    }
+}
+
+fn alignment_offset(
+    item: &style::ComputedStyle,
+    parent: &style::ComputedStyle,
+    horizontal: bool,
+    free: f32,
+) -> f32 {
+    let alignment = item_alignment(item, parent, horizontal);
+    let position = alignment
+        .split_ascii_whitespace()
+        .next_back()
+        .unwrap_or("normal");
+    let reversed = reversed_axis(parent, horizontal);
+    let end = if free < 0. && alignment.starts_with("safe ") {
+        reversed
+    } else {
+        match position {
+            "center" => return free * 0.5,
+            "left" if horizontal => false,
+            "right" if horizontal => true,
+            "self-start" => reversed_axis(item, horizontal),
+            "self-end" => !reversed_axis(item, horizontal),
+            "end" | "flex-end" => !reversed,
+            _ => reversed,
+        }
     };
-    value.split_whitespace().last().unwrap_or("normal")
+    if end {
+        free
+    } else {
+        0.
+    }
 }
 
 /// Resolve a specified width or a non-stretching fit-content width into a content
@@ -79,7 +112,7 @@ fn grid_item_width(
     } else if cs.width_fit_content
         || auto_margin
         || !matches!(
-            horizontal_alignment(cs, parent),
+            item_alignment(cs, parent, true),
             "stretch" | "normal" | "legacy"
         )
     {
@@ -112,6 +145,110 @@ fn subgrid_gap(tracks: &mut [f32], parent: f32, own: &mut f32, specified: bool) 
     for line in 1..tracks.len() {
         tracks[line - 1] = (tracks[line - 1] + half).max(0.);
         tracks[line] = (tracks[line] + half).max(0.);
+    }
+}
+
+/// The first eligible span in cyclic flow order wins. Compare with the
+/// global minimum, since pairwise comparisons with tolerance are not transitive.
+fn select_lane(
+    ends: &[f32],
+    span: usize,
+    cursor: usize,
+    fixed: Option<usize>,
+    tolerance: f32,
+    reverse: bool,
+) -> (usize, f32) {
+    let offset = |start: usize| {
+        ends[start..start + span]
+            .iter()
+            .copied()
+            .fold(0f32, f32::max)
+    };
+    let last = ends.len() - span;
+    if let Some(start) = fixed {
+        let start = start.min(last);
+        return (start, offset(start));
+    }
+    let shortest = (0..=last).map(offset).fold(f32::INFINITY, f32::min);
+    let start = (cursor..=last)
+        .chain(0..cursor.min(last + 1))
+        .map(|i| if reverse { last - i } else { i })
+        .find(|&i| offset(i) <= shortest + tolerance)
+        .unwrap_or(0);
+    (start, offset(start))
+}
+
+/// Occupied intervals in the stacking direction, including the trailing gap.
+/// The running position alone cannot describe holes under spanning items.
+#[derive(Default)]
+struct LaneOccupancy {
+    intervals: Vec<Vec<std::ops::Range<f32>>>,
+}
+
+impl LaneOccupancy {
+    fn reserve(&mut self, tracks: std::ops::Range<usize>, interval: std::ops::Range<f32>) {
+        if self.intervals.len() < tracks.end {
+            self.intervals.resize_with(tracks.end, Vec::new);
+        }
+        for lane in &mut self.intervals[tracks] {
+            let i = lane.partition_point(|r| r.start <= interval.start);
+            lane.insert(i, interval.clone());
+        }
+    }
+
+    fn next_start(&self, tracks: std::ops::Range<usize>, offset: f32) -> Option<f32> {
+        tracks
+            .filter_map(|i| {
+                let lane = self.intervals.get(i)?;
+                let idx = lane.partition_point(|r| r.start <= offset);
+                lane.get(idx).map(|r| r.start)
+            })
+            .reduce(f32::min)
+    }
+
+    /// A dense move may use an earlier opening with the same track extent.
+    /// Preserve the ordinary placement when there is no strictly earlier fit.
+    fn opening(
+        &self,
+        tracks: std::ops::Range<usize>,
+        sizes: &[f32],
+        extent: f32,
+        limit: f32,
+        tolerance: f32,
+        reverse: bool,
+        fixed: bool,
+    ) -> Option<(usize, f32)> {
+        let span = tracks.len();
+        let size = sizes[tracks.clone()].iter().sum::<f32>();
+        let mut choices = Vec::new();
+        for i in 0..=sizes.len() - span {
+            let start = if reverse { sizes.len() - span - i } else { i };
+            if fixed && start != tracks.start {
+                continue;
+            }
+            if (sizes[start..start + span].iter().sum::<f32>() - size).abs() > 0.001 {
+                continue;
+            }
+            let mut at = 0f32;
+            while at < limit {
+                let next = (start..start + span)
+                    .filter_map(|i| {
+                        let lane = self.intervals.get(i)?;
+                        let idx = lane.partition_point(|r| r.end <= at);
+                        lane.get(idx)
+                            .filter(|r| r.start < at + extent)
+                            .map(|r| r.end)
+                    })
+                    .fold(at, f32::max);
+                if next == at {
+                    choices.push((start, at));
+                    break;
+                }
+                at = next;
+            }
+        }
+        let first = choices.iter().map(|&(_, y)| y).reduce(f32::min)?;
+        choices.into_iter().find(|&(_, y)| y <= first + tolerance)
     }
 }
 
@@ -218,13 +355,18 @@ pub(crate) fn layout_grid(
         .map_or("row", String::as_str);
     let column_flow = flow.starts_with("column") && !cs.grid_lanes;
     let dense = flow.ends_with("dense");
-    let num_rows = if column_flow {
-        explicit_rows.len().max(1)
-    } else if !explicit_rows.is_empty() {
-        explicit_rows.len()
-    } else {
-        items.len().div_ceil(num_cols).max(1)
-    };
+    let direction = cs
+        .extra_properties
+        .get("grid-lanes-direction")
+        .map_or("normal", String::as_str);
+    let row_lanes = cs.grid_lanes
+        && (direction.starts_with("row")
+            || (direction == "normal"
+                && !explicit_rows.is_empty()
+                && cs.grid_template_columns.is_empty()));
+    let track_reverse = cs.grid_lanes && direction.contains("track-reverse");
+    let fill_reverse = cs.grid_lanes && direction.contains("fill-reverse");
+    let num_rows = explicit_rows.len().max(1);
 
     // Row heights: resolve explicit row tracks; for auto/implicit rows use a content estimate.
     let row_template = if explicit_rows.is_empty() {
@@ -251,18 +393,44 @@ pub(crate) fn layout_grid(
     let mut placed: Vec<Placed> = Vec::new();
     let mut cursor_r = 0usize;
     let mut cursor_c = 0usize;
-    let mut occupied: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    // Store row intervals instead of allocating every cell in a large span.
+    let mut occupied: HashMap<usize, Vec<std::ops::Range<usize>>> = HashMap::new();
+    let mut locked_cursors = HashMap::new();
     // CSS placement phases: definite positions, row-locked, then remaining items.
     // Stable sorting preserves source order within each phase.
-    let row_lanes = cs.grid_lanes && !explicit_rows.is_empty();
+    let column_lanes = cs.grid_lanes && !row_lanes;
+    let tolerance = cs.fit_tolerance.map_or(f32::INFINITY, |value| {
+        let basis = if row_lanes {
+            content.width
+        } else {
+            container_h.unwrap_or_default()
+        };
+        value.resolve_px(basis).unwrap_or(cs.font_size).max(0.)
+    });
     let mut lane_ends = if row_lanes {
-        vec![0f32; num_rows]
+        vec![
+            0f32;
+            items
+                .iter()
+                .filter_map(|&i| {
+                    let placement = style_of(&boxx.children[i], styles)?.grid_row;
+                    let (start, span) =
+                        placement_to_cell(shift_positive(placement, before_rows), num_rows);
+                    Some(start.unwrap_or_default() + span)
+                })
+                .max()
+                .unwrap_or(0)
+                .max(num_rows)
+        ]
     } else {
         Vec::new()
     };
     items.sort_by_key(|&i| {
-        if row_lanes {
-            return (0, 0);
+        if cs.grid_lanes {
+            return (
+                0,
+                style_of(&boxx.children[i], styles).map_or(0, |s| s.order),
+            );
         }
         let Some(cs) = style_of(&boxx.children[i], styles) else {
             return (2, 0);
@@ -279,7 +447,20 @@ pub(crate) fn layout_grid(
         };
         (phase, cs.order)
     });
+    // Establish the implicit minor axis before auto-placement. A wide
+    // span late in source order also affects the wrapping of earlier items.
     let mut minor_count = if column_flow { num_rows } else { num_cols };
+    for &idx in &items {
+        let Some(item) = style_of(&boxx.children[idx], styles) else {
+            continue;
+        };
+        let (start, span) = if column_flow {
+            placement_to_cell(shift_positive(item.grid_row, before_rows), num_rows)
+        } else {
+            placement_to_cell(shift_positive(item.grid_column, before_cols), explicit_cols)
+        };
+        minor_count = minor_count.max(start.unwrap_or_default() + span);
+    }
     for &i in &items {
         let child = &mut boxx.children[i];
         let ccs = style_of(child, styles).cloned().unwrap_or_default();
@@ -292,35 +473,28 @@ pub(crate) fn layout_grid(
         };
 
         if row_lanes {
-            // A spanning item must clear all the lanes it occupies. Break
-            // ties in flow order, starting at the auto-placement cursor.
-            let offset = |r: usize| {
-                lane_ends[r..r + row_span]
-                    .iter()
-                    .copied()
-                    .fold(0f32, f32::max)
-            };
-            let row = row_opt
-                .map(|r| r.min(num_rows - row_span))
-                .unwrap_or_else(|| {
-                    (0..=num_rows - row_span)
-                        .min_by(|&a, &b| {
-                            offset(a)
-                                .total_cmp(&offset(b))
-                                .then_with(|| (a < cursor_r).cmp(&(b < cursor_r)))
-                        })
-                        .unwrap_or(0)
-                });
-            let x = offset(row);
+            let (row, x) = select_lane(
+                &lane_ends,
+                row_span,
+                cursor_r,
+                row_opt,
+                tolerance,
+                track_reverse,
+            );
             let d = &child.dimensions;
             let margins = d.margin.left + d.margin.right;
             let edges = d.padding.left + d.padding.right + d.border.left + d.border.right;
             let width = grid_item_width(child, &ccs, content.width, &cs, styles, measurer)
                 .unwrap_or_else(|| (intrinsic_width(child, styles, measurer) - edges).max(0.));
-            lane_ends[row..row + row_span].fill(x + width + edges + margins + cs.column_gap);
+            lane_ends[row..row + row_span]
+                .fill(x + (width + edges + margins + cs.column_gap).max(0.));
             // Definite placements occupy lanes but leave the auto cursor alone.
             if row_opt.is_none() {
-                cursor_r = (row + row_span) % num_rows;
+                cursor_r = if track_reverse {
+                    lane_ends.len() - row
+                } else {
+                    row + row_span
+                } % lane_ends.len();
             }
             placed.push(Placed {
                 idx: i,
@@ -329,6 +503,30 @@ pub(crate) fn layout_grid(
                 col_span: 1,
                 row_span,
                 lane: Some((x, width)),
+            });
+            continue;
+        }
+        if column_lanes {
+            // Use a provisional column for intrinsic sizing. The actual lane
+            // depends on preceding items' heights at their final track widths.
+            num_cols = num_cols.max(col.unwrap_or_default() + col_span);
+            let start = col.unwrap_or_else(|| {
+                if cursor_c + col_span <= num_cols {
+                    cursor_c
+                } else {
+                    0
+                }
+            });
+            if col.is_none() {
+                cursor_c = (start + col_span) % num_cols;
+            }
+            placed.push(Placed {
+                idx: i,
+                row: 0,
+                col: start,
+                col_span,
+                row_span: 1,
+                lane: None,
             });
             continue;
         }
@@ -345,16 +543,26 @@ pub(crate) fn layout_grid(
             cursor_c = 0;
         }
         let fits = |r: usize, c: usize| {
-            (0..major_span)
-                .all(|dr| (0..minor_span).all(|dc| !occupied.contains(&(r + dr, c + dc))))
+            (r..r + major_span).all(|row| {
+                occupied.get(&row).is_none_or(|ranges| {
+                    ranges
+                        .iter()
+                        .all(|used| used.end <= c || c + minor_span <= used.start)
+                })
+            })
         };
         let (r, c) = match (major, minor) {
             (Some(r), Some(c)) => (r, c),
             (Some(r), None) => {
-                let mut c = 0;
+                let mut c = if dense {
+                    0
+                } else {
+                    *locked_cursors.get(&r).unwrap_or(&0)
+                };
                 while !fits(r, c) {
                     c += 1;
                 }
+                locked_cursors.insert(r, c + minor_span);
                 (r, c)
             }
             (None, Some(c)) => {
@@ -380,10 +588,8 @@ pub(crate) fn layout_grid(
             }
         };
         minor_count = minor_count.max(c + minor_span);
-        for dr in 0..major_span {
-            for dc in 0..minor_span {
-                occupied.insert((r + dr, c + dc));
-            }
+        for row in r..r + major_span {
+            occupied.entry(row).or_default().push(c..c + minor_span);
         }
         if major.is_none() {
             cursor_r = r;
@@ -580,35 +786,29 @@ pub(crate) fn layout_grid(
         }
     }
     // Placement phase order must not change painting/source order.
-    placed.sort_by_key(|p| p.idx);
+    if !cs.grid_lanes {
+        placed.sort_by_key(|p| p.idx);
+    }
 
-    // Column x offsets (cumulative + gaps).
-    let mut col_x = track_offsets(&col_tracks, &col_widths, cs.column_gap);
-    let align_tracks = |offsets: &mut [f32], extent: f32, alignment: &str| {
-        let free = extent - offsets.last().copied().unwrap_or_default();
-        if free < 0. && alignment.starts_with("safe ") {
-            return;
-        }
-        let lead = match alignment.split_whitespace().next_back() {
-            Some("end" | "flex-end" | "right") => free,
-            Some("center") => free * 0.5,
-            _ => return,
-        };
-        for offset in offsets {
-            *offset += lead;
-        }
-    };
-
+    let natural_width =
+        col_widths.iter().sum::<f32>() + cs.column_gap * gap_count(&col_tracks) as f32;
     if cs.width_max_content && !row_lanes {
-        content.width = clamp_width(boxx, col_x[num_cols], content.width, styles);
+        content.width = clamp_width(boxx, natural_width, content.width, styles);
         boxx.dimensions.content.width = content.width;
     }
-
-    // Align the tracks as a group, independently of the justification of
-    // the grid items within their individual cells.
-    if !row_lanes {
-        align_tracks(&mut col_x, content.width, &cs.justify_content_css);
-    }
+    let rtl = cs.direction == style::Direction::Rtl;
+    let (lead, distributed) = if row_lanes {
+        (0., 0.)
+    } else {
+        track_distribution(
+            &col_tracks,
+            content.width - natural_width,
+            &cs.justify_content_css,
+            rtl,
+        )
+    };
+    cs.column_gap += distributed;
+    let col_x = track_offsets(&col_tracks, &col_widths, cs.column_gap, lead);
 
     // Regular grids resolve widths inside a column span. Lane widths were
     // already resolved against the container during packing.
@@ -642,7 +842,14 @@ pub(crate) fn layout_grid(
                 return style::AlignSelf::FlexStart;
             }
             if cs.writing_mode != style::WritingMode::HorizontalTb {
-                return match item.map(|s| inline_alignment(s, &cs)).unwrap_or("normal") {
+                return match item
+                    .and_then(|s| {
+                        item_alignment(s, &cs, false)
+                            .split_ascii_whitespace()
+                            .next_back()
+                    })
+                    .unwrap_or("normal")
+                {
                     "center" => style::AlignSelf::Center,
                     "end" | "self-end" | "flex-end" => style::AlignSelf::FlexEnd,
                     "start" | "self-start" | "flex-start" => style::AlignSelf::FlexStart,
@@ -667,7 +874,31 @@ pub(crate) fn layout_grid(
     let mut first_bl: Vec<Option<f32>> = vec![None; boxx.children.len()];
     let mut last_bl: Vec<Option<f32>> = vec![None; boxx.children.len()];
     let mut mbox_h: Vec<f32> = vec![0.0; boxx.children.len()];
-    for p in &placed {
+    let dense_lanes = cs
+        .extra_properties
+        .get("grid-lanes-pack")
+        .is_some_and(|v| v == "dense");
+    let mut occupied_lanes = LaneOccupancy::default();
+    let mut packed = vec![None; if column_lanes { boxx.children.len() } else { 0 }];
+    if column_lanes {
+        lane_ends.resize(num_cols, 0.);
+        cursor_c = 0;
+    }
+    for p in &mut placed {
+        let mut y = 0.;
+        let mut fixed = None;
+        if column_lanes {
+            let placement = style_of(&boxx.children[p.idx], styles).and_then(|s| s.grid_column);
+            fixed = placement_to_cell(shift_positive(placement, before_cols), explicit_cols).0;
+            (p.col, y) = select_lane(
+                &lane_ends,
+                p.col_span,
+                cursor_c,
+                fixed,
+                tolerance,
+                track_reverse,
+            );
+        }
         let w = cell_width(p);
         let item = &mut boxx.children[p.idx];
         if style_of(item, styles).is_some_and(|s| {
@@ -704,110 +935,170 @@ pub(crate) fn layout_grid(
             .filter(|probe| probe.constraints == constraints)
         {
             measured_h[p.idx] = probe.height;
-            continue;
-        }
-        // Keep the structural children intact for final placement, notably nested table rows.
-        let mut probe = boxx.children[p.idx].clone();
-        let child = &mut probe;
-        let m = child.dimensions.margin;
-        let b = child.dimensions.border;
-        let pad = child.dimensions.padding;
-        let edges_h = m.left + m.right + b.left + b.right + pad.left + pad.right;
-        let edges_v = m.top + m.bottom + b.top + b.bottom + pad.top + pad.bottom;
-        let ccs = style_of(child, styles).cloned().unwrap_or_default();
-        let cw = p
-            .lane
-            .map(|(_, width)| width)
-            .or_else(|| grid_item_width(child, &ccs, w, &cs, styles, measurer))
-            .unwrap_or_else(|| clamp_width(child, (w - edges_h).max(0.), w, styles));
-        child.dimensions.content.width = cw;
-        let laid = if matches!(child.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
-            // A percentage width was indefinite when the image was built.
-            // Transfer the resolved cell width before sizing the row, so the
-            // bitmap's unscaled height cannot push following content down.
-            if let Some(ratio) = child.style.auto_image_ratio.filter(|ratio| {
-                *ratio > 0.
-                    && ccs.width_pct.is_some()
-                    && ccs.height.is_none()
-                    && ccs.height_pct.is_none()
-            }) {
-                let height = if ccs.aspect_ratio_auto {
-                    cw / ratio
-                } else {
+        } else {
+            // Keep the structural children intact for final placement, notably nested table rows.
+            let mut probe = boxx.children[p.idx].clone();
+            let child = &mut probe;
+            let m = child.dimensions.margin;
+            let b = child.dimensions.border;
+            let pad = child.dimensions.padding;
+            let edges_h = m.left + m.right + b.left + b.right + pad.left + pad.right;
+            let edges_v = m.top + m.bottom + b.top + b.bottom + pad.top + pad.bottom;
+            let ccs = style_of(child, styles).cloned().unwrap_or_default();
+            let cw = p
+                .lane
+                .map(|(_, width)| width)
+                .or_else(|| grid_item_width(child, &ccs, w, &cs, styles, measurer))
+                .unwrap_or_else(|| clamp_width(child, (w - edges_h).max(0.), w, styles));
+            child.dimensions.content.width = cw;
+            let laid = if matches!(child.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
+                // A percentage width was indefinite when the image was built.
+                // Transfer the resolved cell width before sizing the row, so the
+                // bitmap's unscaled height cannot push following content down.
+                if let Some(ratio) = child.style.auto_image_ratio.filter(|ratio| {
+                    *ratio > 0.
+                        && ccs.width_pct.is_some()
+                        && ccs.height.is_none()
+                        && ccs.height_pct.is_none()
+                }) {
+                    let height = if ccs.aspect_ratio_auto {
+                        cw / ratio
+                    } else {
+                        ratio_content_height(
+                            &ccs,
+                            cw,
+                            edges_h - m.left - m.right,
+                            edges_v - m.top - m.bottom,
+                        )
+                        .unwrap_or(cw / ratio)
+                    };
+                    child.dimensions.content.height =
+                        clamp_height(child, height, content.height, styles);
+                }
+                child.dimensions.content.height
+            } else {
+                // The track has supplied a definite inline size even when the
+                // item has no explicit width. Reserve its preferred block size
+                // in the auto row before any descendants or images have loaded.
+                let preferred = if ccs.height.is_none() && ccs.height_pct.is_none() {
                     ratio_content_height(
                         &ccs,
                         cw,
                         edges_h - m.left - m.right,
                         edges_v - m.top - m.bottom,
                     )
-                    .unwrap_or(cw / ratio)
+                } else {
+                    None
                 };
-                child.dimensions.content.height =
-                    clamp_height(child, height, content.height, styles);
+                // Percentage-height descendants depend on this definite ratio size,
+                // even during the measurement pass before external images load.
+                if let Some(height) = preferred {
+                    child.dimensions.content.height = height;
+                }
+                let natural = layout_flex_item_contents(child, ctx, styles, measurer);
+                natural.max(preferred.unwrap_or_default())
+            };
+            measured_h[p.idx] = laid;
+            if let Some(id) = key {
+                ctx.grid_probes.borrow_mut().insert(
+                    id,
+                    GridProbe {
+                        constraints,
+                        height: laid,
+                    },
+                );
             }
-            child.dimensions.content.height
-        } else {
-            // The track has supplied a definite inline size even when the
-            // item has no explicit width. Reserve its preferred block size
-            // in the auto row before any descendants or images have loaded.
-            let preferred = if ccs.height.is_none() && ccs.height_pct.is_none() {
-                ratio_content_height(
-                    &ccs,
-                    cw,
-                    edges_h - m.left - m.right,
-                    edges_v - m.top - m.bottom,
+            // Only a baseline group needs to walk and sort the item's line fragments.
+            let mb_top = child.dimensions.margin_box().y;
+            match align {
+                style::AlignSelf::Baseline => {
+                    first_bl[p.idx] =
+                        crate::flex::nth_line_baseline(child, 1, styles).map(|x| x - mb_top);
+                }
+                style::AlignSelf::LastBaseline => {
+                    last_bl[p.idx] =
+                        crate::flex::nth_line_baseline(child, u32::MAX, styles).map(|x| x - mb_top);
+                    mbox_h[p.idx] = ccs.height.unwrap_or(laid) + edges_v;
+                }
+                _ => {}
+            }
+        }
+        if column_lanes {
+            let child = &boxx.children[p.idx];
+            let d = &child.dimensions;
+            let edges = d.border.top + d.border.bottom + d.padding.top + d.padding.bottom;
+            let basis = container_h.unwrap_or_default();
+            let height = style_of(child, styles)
+                .and_then(|s| {
+                    let px = s.height.or_else(|| {
+                        container_h
+                            .zip(s.height_pct)
+                            .map(|(h, pct)| h * pct + s.height_pct_offset)
+                    })?;
+                    Some(if s.box_sizing == style::BoxSizing::BorderBox {
+                        px - edges
+                    } else {
+                        px
+                    })
+                })
+                .unwrap_or(measured_h[p.idx]);
+            let h = clamp_height(child, height.max(0.), basis, styles)
+                + edges
+                + d.margin.top
+                + d.margin.bottom;
+            let advance = (h + cs.row_gap).max(0.);
+            let tracks = p.col..p.col + p.col_span;
+            let opening = if dense_lanes && y > 0. {
+                occupied_lanes.opening(
+                    tracks,
+                    &col_widths,
+                    advance,
+                    y,
+                    tolerance,
+                    track_reverse,
+                    fixed.is_some(),
                 )
             } else {
                 None
             };
-            // Percentage-height descendants depend on this definite ratio size,
-            // even during the measurement pass before external images load.
-            if let Some(height) = preferred {
-                child.dimensions.content.height = height;
+            if let Some((col, offset)) = opening {
+                p.col = col;
+                y = offset;
+            } else if fixed.is_none() {
+                cursor_c = (if track_reverse {
+                    num_cols - p.col
+                } else {
+                    p.col + p.col_span
+                }) % num_cols;
             }
-            let natural = layout_flex_item_contents(child, ctx, styles, measurer);
-            natural.max(preferred.unwrap_or_default())
-        };
-        measured_h[p.idx] = laid;
-        if let Some(id) = key {
-            ctx.grid_probes.borrow_mut().insert(
-                id,
-                GridProbe {
-                    constraints,
-                    height: laid,
-                },
-            );
-        }
-        // Only a baseline group needs to walk and sort the item's line fragments.
-        let mb_top = child.dimensions.margin_box().y;
-        match align {
-            style::AlignSelf::Baseline => {
-                first_bl[p.idx] =
-                    crate::flex::nth_line_baseline(child, 1, styles).map(|x| x - mb_top);
+            packed[p.idx] = Some((y, h));
+            for end in &mut lane_ends[p.col..p.col + p.col_span] {
+                *end = end.max(y + advance);
             }
-            style::AlignSelf::LastBaseline => {
-                last_bl[p.idx] =
-                    crate::flex::nth_line_baseline(child, u32::MAX, styles).map(|x| x - mb_top);
-                mbox_h[p.idx] = ccs.height.unwrap_or(laid) + edges_v;
-            }
-            _ => {}
+            occupied_lanes.reserve(p.col..p.col + p.col_span, y..y + advance);
         }
     }
 
     // Row heights: resolve. For auto rows, use an equal share of explicit container height if
     // set, else the tallest measured item (margin-box) in that row.
     let placed_rows: Vec<_> = placed.iter().map(|p| (p.row, p.row_span, p.idx)).collect();
-    let mut row_heights = resolve_row_heights(
-        &row_tmpl,
-        container_h,
-        cs.row_gap,
-        used_rows,
-        &placed_rows,
-        boxx,
-        styles,
-        measurer,
-        &measured_h,
-    );
+    let mut row_heights = if column_lanes {
+        let extent = (lane_ends.iter().copied().fold(0f32, f32::max) - cs.row_gap).max(0.);
+        row_tmpl = vec![style::TrackSize::Px(extent)];
+        vec![extent]
+    } else {
+        resolve_row_heights(
+            &row_tmpl,
+            container_h,
+            cs.row_gap,
+            used_rows,
+            &placed_rows,
+            boxx,
+            styles,
+            measurer,
+            &measured_h,
+        )
+    };
 
     // For an indefinite block size, percentages contribute as auto tracks to
     // the intrinsic grid height. Resolve them once against that content box
@@ -841,10 +1132,18 @@ pub(crate) fn layout_grid(
             }
         }
     }
-    let mut row_y = track_offsets(&row_tmpl, &row_heights, cs.row_gap);
-    if let Some(height) = container_h {
-        align_tracks(&mut row_y, height, &cs.align_content_css);
-    }
+    let natural_height = row_heights.iter().sum::<f32>() + cs.row_gap * gap_count(&row_tmpl) as f32;
+    // In a reversed stack, flow-relative alignment reverses with the
+    // packing order. Logical start/end still refer to the container.
+    let block_alignment = match cs.align_content_css.as_str() {
+        "normal" | "stretch" | "flex-start" | "flow-start" if column_lanes && fill_reverse => "end",
+        "flex-end" | "flow-end" if column_lanes && fill_reverse => "start",
+        value => value,
+    };
+    let (lead, distributed) =
+        track_distribution(&row_tmpl, total_h - natural_height, block_alignment, false);
+    cs.row_gap += distributed;
+    let row_y = track_offsets(&row_tmpl, &row_heights, cs.row_gap, lead);
 
     // Cross-axis (`align-items`/`align-self`) baseline references per row: the deepest first-line
     // ascent for `baseline` groups, and the deepest descent (margin box below the last baseline) for
@@ -868,11 +1167,57 @@ pub(crate) fn layout_grid(
         }
     }
 
+    let mut geometry = GridGeometry {
+        tracks: Default::default(),
+        column_lines: match cs.direction {
+            style::Direction::Ltr => col_x.iter().map(|x| content.x + *x).collect(),
+            style::Direction::Rtl => col_x
+                .iter()
+                .map(|x| content.x + content.width - *x)
+                .collect(),
+        },
+        row_lines: row_y.iter().map(|y| content.y + *y).collect(),
+        direction: cs.direction,
+    };
+
+    let ctx = if cs.position != style::Position::Static || crate::sizing::captures_fixed(&cs) {
+        let mut pad = boxx.dimensions.padding_box();
+        pad.height = total_h + boxx.dimensions.padding.top + boxx.dimensions.padding.bottom;
+        Ctx {
+            positioned_grid: Some(&geometry),
+            positioned: pad,
+            defer_stretch: false,
+            ..ctx
+        }
+    } else {
+        ctx
+    };
+
     for p in &placed {
         // Cell rect: from start column/row to span.
-        let cell_x = content.x + p.lane.map_or(col_x[p.col.min(num_cols)], |l| l.0);
-        let cell_y = content.y + row_y[p.row.min(used_rows)];
         let w = cell_width(p);
+        let cell_x = content.x
+            + if let Some((x, width)) = p.lane {
+                if rtl ^ fill_reverse {
+                    let d = &boxx.children[p.idx].dimensions;
+                    content.width
+                        - x
+                        - width
+                        - d.margin.left
+                        - d.margin.right
+                        - d.padding.left
+                        - d.padding.right
+                        - d.border.left
+                        - d.border.right
+                } else {
+                    x
+                }
+            } else if rtl {
+                content.width - col_x[p.col] - w
+            } else {
+                col_x[p.col]
+            };
+        let mut cell_y = content.y + row_y[p.row.min(used_rows)];
         let end_row = (p.row + p.row_span).min(used_rows);
         let mut h = 0.0;
         for (k, rh) in row_heights[p.row..end_row].iter().enumerate() {
@@ -882,6 +1227,28 @@ pub(crate) fn layout_grid(
             }
         }
 
+        if let Some((offset, height)) = packed.get(p.idx).copied().flatten() {
+            cell_y += if fill_reverse {
+                natural_height - offset - height
+            } else {
+                offset
+            };
+            h = height;
+            // A spanning successor may leave extra alignment space below
+            // this item. Normal alignment in the stacking axis is start.
+            if let Some(item) = style_of(&boxx.children[p.idx], styles) {
+                let alignment = item_alignment(item, &cs, false);
+                if !matches!(alignment, "normal" | "start" | "auto") {
+                    let end = occupied_lanes
+                        .next_start(p.col..p.col + p.col_span, offset)
+                        .map_or(natural_height, |next| next - cs.row_gap);
+                    h = height.max(end - offset);
+                    if fill_reverse {
+                        cell_y -= h - height;
+                    }
+                }
+            }
+        }
         let child = &mut boxx.children[p.idx];
         let ccs = style_of(child, styles).cloned().unwrap_or_default();
         let item_width = p
@@ -898,20 +1265,7 @@ pub(crate) fn layout_grid(
         let inline_off = if p.lane.is_some() || ccs.margin_auto[1] || ccs.margin_auto[3] {
             0.
         } else {
-            let reverse_x = if cs.writing_mode == style::WritingMode::HorizontalTb {
-                cs.direction == style::Direction::Rtl
-            } else {
-                cs.writing_mode.block_reversed()
-            };
-            match horizontal_alignment(&ccs, &cs) {
-                "center" => (available - cw) * 0.5,
-                "right" => available - cw,
-                "left" => 0.,
-                value if matches!(value, "end" | "self-end" | "flex-end") ^ reverse_x => {
-                    available - cw
-                }
-                _ => 0.,
-            }
+            alignment_offset(&ccs, &cs, true, w - edges_h - cw)
         };
         let r = p.row.min(used_rows);
         // Cross-axis size + offset (margin-box top within the cell) per `align-items`/`align-self`.
@@ -919,16 +1273,23 @@ pub(crate) fn layout_grid(
         let auto_top = ccs.margin_auto[0];
         let auto_bottom = ccs.margin_auto[2];
         let align = resolved_align[p.idx];
-        let definite = ccs
-            .height
-            .or_else(|| ccs.height_pct.map(|p| p * h + ccs.height_pct_offset));
+        let definite = ccs.height.or_else(|| {
+            ccs.height_pct.and_then(|p| {
+                let basis = if column_lanes { container_h? } else { h };
+                Some(p * basis + ccs.height_pct_offset)
+            })
+        });
+        let stretch_height = align == style::AlignSelf::Stretch
+            && !auto_top
+            && !auto_bottom
+            && !ccs.extra_properties.contains_key("height");
         let height = if let Some(px) = definite {
             if ccs.box_sizing == style::BoxSizing::BorderBox {
                 px - b.top - b.bottom - pad.top - pad.bottom
             } else {
                 px
             }
-        } else if align == style::AlignSelf::Stretch && !auto_top && !auto_bottom {
+        } else if stretch_height {
             h - edges_v
         } else {
             measured_h[p.idx]
@@ -951,18 +1312,23 @@ pub(crate) fn layout_grid(
             child.used_margins = Some([margin.top, margin.right, margin.bottom, margin.left]);
             0.
         } else {
-            let reverse_y = cs.writing_mode != style::WritingMode::HorizontalTb
-                && cs.writing_mode.inline_reversed(cs.direction);
             match align {
-                style::AlignSelf::FlexEnd => {
-                    if reverse_y {
-                        0.
+                style::AlignSelf::FlexStart
+                | style::AlignSelf::FlexEnd
+                | style::AlignSelf::Center
+                | style::AlignSelf::Stretch => {
+                    let value = item_alignment(&ccs, &cs, false);
+                    // Layout clients may construct a computed style directly from the enum.
+                    if value == "normal" && align != style::AlignSelf::Stretch {
+                        match align {
+                            style::AlignSelf::Center => (h - ch - edges_v) / 2.,
+                            style::AlignSelf::FlexEnd => h - ch - edges_v,
+                            _ => 0.,
+                        }
                     } else {
-                        free
+                        alignment_offset(&ccs, &cs, false, h - ch - edges_v)
                     }
                 }
-                style::AlignSelf::FlexStart | style::AlignSelf::Stretch if reverse_y => free,
-                style::AlignSelf::Center => free / 2.,
                 style::AlignSelf::Baseline => first_bl[p.idx]
                     .filter(|_| row_ascent[r] > f32::MIN)
                     .map_or(0.0, |o| row_ascent[r] - o),
@@ -988,8 +1354,7 @@ pub(crate) fn layout_grid(
             child.subgrid_rows = Some(Box::new((row_heights[p.row..end_row].to_vec(), cs.row_gap)));
         }
         // Only the final pass knows the stretched grid area.
-        let assigned =
-            definite.is_some() || (align == style::AlignSelf::Stretch && !auto_top && !auto_bottom);
+        let assigned = definite.is_some() || stretch_height;
         crate::flex::layout_item_contents_with_height(
             child,
             ctx,
@@ -999,18 +1364,8 @@ pub(crate) fn layout_grid(
         );
     }
 
-    boxx.grid_geometry = Some(GridGeometry {
-        tracks: [col_widths, row_heights],
-        column_lines: match cs.direction {
-            style::Direction::Ltr => col_x.iter().map(|x| content.x + *x).collect(),
-            style::Direction::Rtl => col_x
-                .iter()
-                .map(|x| content.x + content.width - *x)
-                .collect(),
-        },
-        row_lines: row_y.iter().map(|y| content.y + *y).collect(),
-        direction: cs.direction,
-    });
+    geometry.tracks = [col_widths, row_heights];
+    boxx.grid_geometry = Some(geometry);
 
     total_h
 }
@@ -1088,8 +1443,38 @@ fn gap_count(tracks: &[style::TrackSize]) -> usize {
         .saturating_sub(1)
 }
 
-fn track_offsets(tracks: &[style::TrackSize], sizes: &[f32], gap: f32) -> Vec<f32> {
-    let mut offsets = vec![0.; sizes.len() + 1];
+/// Return the leading inset and extra space per gutter. Distributed space
+/// belongs to the gutter, so a spanning item also covers that space.
+fn track_distribution(
+    tracks: &[style::TrackSize],
+    free: f32,
+    alignment: &str,
+    rtl: bool,
+) -> (f32, f32) {
+    if free < 0. && alignment.starts_with("safe ") {
+        return (0., 0.);
+    }
+    let gaps = gap_count(tracks) as f32;
+    match alignment.split_whitespace().next_back() {
+        Some("space-between") if gaps > 0. => (0., free.max(0.) / gaps),
+        Some("space-evenly") => {
+            let space = free.max(0.) / (gaps + 2.);
+            (space, space)
+        }
+        Some("space-around") => {
+            let space = free.max(0.) / (gaps + 1.);
+            (space * 0.5, space)
+        }
+        Some("center") => (free * 0.5, 0.),
+        Some("end" | "flex-end" | "flow-end") => (free, 0.),
+        Some("left") if rtl => (free, 0.),
+        Some("right") if !rtl => (free, 0.),
+        _ => (0., 0.),
+    }
+}
+
+fn track_offsets(tracks: &[style::TrackSize], sizes: &[f32], gap: f32, lead: f32) -> Vec<f32> {
+    let mut offsets = vec![lead; sizes.len() + 1];
     let mut visible = false;
     for (i, track) in tracks.iter().enumerate() {
         if *track != style::TrackSize::Collapsed {
@@ -1435,23 +1820,33 @@ fn prepend_implicit_tracks(
     pattern: &[style::TrackSize],
     placements: impl Iterator<Item = style::GridPlacement>,
 ) -> usize {
+    // A definite end without a start occupies the preceding track. A
+    // backward span can therefore create tracks before a positive line.
+    let absolute = |line: i32| {
+        if line < 0 {
+            tracks.len() as i64 + 2 + i64::from(line)
+        } else {
+            i64::from(line)
+        }
+    };
     let first = placements
-        .flat_map(|p| {
-            [
-                p.start,
-                match p.end {
-                    style::GridEnd::Line(line) => Some(line),
-                    _ => None,
-                },
-            ]
+        .filter_map(|p| {
+            let start = p.start.map(absolute);
+            match p.end {
+                style::GridEnd::Line(end) => {
+                    let end = absolute(end);
+                    Some(start.map_or_else(
+                        || end - i64::from(p.start_span.unwrap_or(1).max(1)),
+                        |s| s.min(end),
+                    ))
+                }
+                _ => start,
+            }
         })
-        .flatten()
-        .filter(|line| *line < 0)
         .min()
-        .unwrap_or(0);
-    let count = (first.unsigned_abs() as usize)
-        .saturating_sub(tracks.len() + 1)
-        .min(style::MAX_GRID_TRACKS.saturating_sub(tracks.len()));
+        .unwrap_or(1);
+    let count =
+        ((1 - first).max(0) as usize).min(style::MAX_GRID_TRACKS.saturating_sub(tracks.len()));
     if count > 0 {
         tracks.splice(
             ..0,
@@ -1502,47 +1897,29 @@ fn resolve_lines(mut placement: style::GridPlacement, tracks: usize) -> style::G
     placement
 }
 
-/// Convert a `GridPlacement` into a 0-based `(start_col, span)` within `num` tracks. Auto start
-/// returns `(None-like)` via the column being unknown — callers handle `None` separately, so here
-/// we encode auto-start as returning column 0 with the caller checking `start`. To keep the
-/// signature simple this returns `(Option<usize>, span)`.
+/// Convert numeric grid lines to an optional zero-based start and span.
+/// Spans may create implicit tracks beyond the explicit grid.
 pub(crate) fn placement_to_cell(
     p: Option<style::GridPlacement>,
     num: usize,
 ) -> (Option<usize>, usize) {
-    match p {
-        None => (None, 1),
-        Some(pl) => {
-            let pl = resolve_lines(pl, num);
-            let span = match pl.end {
-                style::GridEnd::Span(s) => (s.max(1)) as usize,
-                style::GridEnd::Line(e) => {
-                    if let Some(s) = pl.start {
-                        ((e - s).max(1)) as usize
-                    } else if let Some(span) = pl.start_span {
-                        span.max(1) as usize
-                    } else {
-                        1
-                    }
-                }
-                style::GridEnd::Auto => pl.start_span.unwrap_or(1).max(1) as usize,
-            };
-            let start = pl
-                .start
-                .or_else(|| match (pl.start_span, pl.end) {
-                    (Some(span), style::GridEnd::Line(e)) => Some((e - span).max(1)),
-                    _ => None,
-                })
-                .map(|s| {
-                    // 1-based line → 0-based track index.
-                    // A positive line beyond the explicit grid creates implicit
-                    // tracks. Bound pathological input without folding it into the
-                    // last explicit column or row.
-                    (s.clamp(1, 10_000) - 1) as usize
-                });
-            (start, span.min(num.max(1)))
+    let Some(pl) = p.map(|p| resolve_lines(p, num)) else {
+        return (None, 1);
+    };
+    let (start, span) = match (pl.start, pl.end) {
+        (Some(a), style::GridEnd::Line(b)) => (Some(a.min(b)), a.abs_diff(b).max(1) as usize),
+        (None, style::GridEnd::Line(end)) => {
+            let n = pl.start_span.unwrap_or(1).max(1);
+            (Some(end.saturating_sub(n)), n as usize)
         }
-    }
+        (start, style::GridEnd::Span(n)) => (start, pl.start_span.unwrap_or(n).max(1) as usize),
+        (start, style::GridEnd::Auto) => (start, pl.start_span.unwrap_or(1).max(1) as usize),
+    };
+    let start = start.map(|line| (line.max(1) as usize - 1).min(style::MAX_GRID_TRACKS - 1));
+    (
+        start,
+        span.min(style::MAX_GRID_TRACKS - start.unwrap_or_default()),
+    )
 }
 
 fn line_pos(lines: &[f32], line: i32) -> Option<f32> {
@@ -1602,13 +1979,12 @@ fn grid_axis_edges(
 }
 
 pub(crate) fn abspos_grid_containing_block(
-    parent: &LayoutBox,
+    geometry: &GridGeometry,
+    pad: Rect,
     child: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<Rect> {
-    let geometry = parent.grid_geometry.as_ref()?;
     let cs = style_of(child, styles)?;
-    let pad = parent.dimensions.padding_box();
     let (left, right) = grid_axis_edges(
         cs.grid_column,
         &geometry.column_lines,

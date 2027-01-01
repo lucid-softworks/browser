@@ -56,8 +56,8 @@ pub use colors::parse_rgba_ctx;
 pub use colors::system_color;
 pub use computed_style::*;
 pub use declaration::{
-    canvas_font, parse_font_shorthand, parse_place_content, selected_image_source, FontShorthand,
-    MAX_GRID_TRACKS,
+    canvas_font, parse_font_shorthand, parse_grid_lanes_direction, parse_place_content,
+    selected_image_source, FontShorthand, MAX_GRID_TRACKS,
 };
 pub use lengths::*;
 pub use parse_props::serialize_box_shadow;
@@ -4262,6 +4262,25 @@ mod tests {
         );
         assert_eq!(cs.get_property("flex-basis"), "min-content");
         assert_eq!(cs.get_property("flex-flow"), "column wrap-reverse");
+    }
+
+    #[test]
+    fn grid_lanes_properties_compute_without_implicit_inheritance() {
+        let sheet = css::parse("div { grid-lanes-direction:row track-reverse fill-reverse; grid-lanes-pack:dense; fit-tolerance:2em; font-size:15px }");
+        let doc = html::parse("<div><span></span></div>");
+        let map = cascade(&doc, &[sheet]);
+        let parent = &map[&elem(&doc, |e| e.tag == "div")];
+        let child = &map[&elem(&doc, |e| e.tag == "span")];
+        assert_eq!(
+            parent.get_property("grid-lanes-direction"),
+            "row fill-reverse track-reverse"
+        );
+        assert_eq!(parent.get_property("grid-lanes-pack"), "dense");
+        assert_eq!(parent.get_property("fit-tolerance"), "30px");
+        for name in ["grid-lanes-direction", "grid-lanes-pack", "fit-tolerance"] {
+            assert_eq!(child.get_property(name), "normal");
+        }
+        assert!(parse_grid_lanes_direction("row track-reverse track-reverse").is_none());
     }
 
     #[test]

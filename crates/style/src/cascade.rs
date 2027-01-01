@@ -2234,6 +2234,7 @@ pub(crate) fn compute_element_style<'a>(
         column_span_all: false,                          // not inherited
         caption_side_bottom: parent.caption_side_bottom, // inherited
         grid_lanes: false,
+        fit_tolerance: Some(InsetValue::Auto),
         grid_template_columns: Vec::new(),
         grid_template_rows: Vec::new(),
         grid_auto_columns: Vec::new(),
@@ -2303,7 +2304,10 @@ pub(crate) fn compute_element_style<'a>(
                 "filter"
                     | "grid-template-columns"
                     | "grid-template-rows"
+                    | "height"
                     | "grid-auto-flow"
+                    | "grid-lanes-direction"
+                    | "grid-lanes-pack"
                     | "background-origin"
                     | "scrollbar-width"
                     | "backdrop-filter"

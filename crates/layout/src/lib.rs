@@ -190,6 +190,7 @@ fn layout_flow(
         parent_flow: (style::WritingMode::HorizontalTb, style::Direction::Ltr),
         parent_line_clamp: None,
         positioned: viewport,
+        positioned_grid: None,
         fixed: viewport,
         defer_stretch: false,
         query_height: viewport.height,
@@ -7024,6 +7025,165 @@ mod tests {
     }
 
     #[test]
+    fn grid_lanes_dense_backfills_openings_before_aligning_neighbors() {
+        for (packing, y, first_y) in [("normal", 100., 20.), ("dense", 30., 0.)] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, grid, "style", &format!(
+                "display:grid-lanes;grid-template-columns:40px 40px;gap:10px;grid-lanes-pack:{packing};fit-tolerance:0"
+            ));
+            for rule in [
+                "height:20px;align-self:center",
+                "height:60px",
+                "height:20px;grid-column:span 2",
+                "height:10px",
+            ] {
+                let child = doc.append_element(grid, "div");
+                set_attr(&mut doc, child, "style", rule);
+            }
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 300., &Stub, &HashMap::new(), None);
+            let grid = find_box(&tree, &|b| b.node == Some(grid)).unwrap();
+            assert_eq!(grid.children[3].dimensions.content.y, y, "{packing}");
+            assert_eq!(grid.children[0].dimensions.content.y, first_y, "{packing}");
+        }
+    }
+
+    #[test]
+    fn grid_lane_columns_pack_after_measurement_and_clear_spans() {
+        for (tolerance, third_x, third_y) in
+            [("0", 60., 40.), ("normal", 0., 50.), ("10px", 0., 50.)]
+        {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, grid, "style", &format!(
+                "display:grid-lanes;font-size:16px;width:110px;grid-template-columns:50px 50px;gap:10px;fit-tolerance:{tolerance}"
+            ));
+            for rule in [
+                "height:40px",
+                "height:30px",
+                "height:20px",
+                "height:10px;grid-column:span 2",
+                "height:5px;margin-top:-50px;grid-column:1",
+                "height:10px;grid-column:1",
+            ] {
+                let child = doc.append_element(grid, "div");
+                set_attr(&mut doc, child, "style", rule);
+            }
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 300., &Stub, &HashMap::new(), None);
+            let grid = find_box(&tree, &|b| b.node == Some(grid)).unwrap();
+            let third = grid.children[2].dimensions.content;
+            assert_eq!((third.x, third.y), (third_x, third_y), "{tolerance}");
+            let span = grid.children[3].dimensions.content;
+            assert_eq!((span.x, span.y, span.width), (0., third_y + 30., 110.));
+            assert_eq!(grid.children[5].dimensions.content.y, span.y + 20.);
+            assert_eq!(grid.dimensions.content.height, span.y + 30.);
+        }
+    }
+
+    #[test]
+    fn grid_implicit_tracks_include_spans_and_end_only_placement() {
+        for (placement, expected_x, expected_width) in [
+            ("auto / 3", 40., 40.),
+            ("3 / 1", 0., 80.),
+            ("span 2 / 2", 0., 70.),
+            ("2 / span 3", 40., 100.),
+        ] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                grid,
+                "style",
+                "display:grid;grid-template-columns:40px 40px;grid-auto-columns:30px",
+            );
+            let item = doc.append_element(grid, "div");
+            set_attr(&mut doc, item, "style", &format!("grid-column:{placement}"));
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 300., &Stub, &HashMap::new(), None);
+            let rect = find_box(&tree, &|b| b.node == Some(item))
+                .unwrap()
+                .dimensions
+                .content;
+            assert_eq!(
+                (rect.x, rect.width),
+                (expected_x, expected_width),
+                "{placement}"
+            );
+        }
+    }
+
+    #[test]
+    fn grid_self_alignment_uses_item_axes_and_safe_overflow() {
+        for (rule, x, y) in [
+            ("direction:rtl;place-self:self-start", 10., 0.),
+            ("writing-mode:vertical-rl;place-self:self-end", 0., 10.),
+            (
+                "writing-mode:vertical-lr;direction:rtl;place-self:self-start",
+                0.,
+                10.,
+            ),
+            ("width:40px;height:40px;place-self:safe center", 0., 0.),
+            (
+                "width:40px;height:40px;place-self:unsafe center",
+                -10.,
+                -10.,
+            ),
+        ] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, grid, "style", "display:grid;grid:20px / 20px");
+            let item = doc.append_element(grid, "div");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("width:10px;height:10px;{rule}"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 300., &Stub, &HashMap::new(), None);
+            let rect = find_box(&tree, &|b| b.node == Some(item))
+                .unwrap()
+                .dimensions
+                .content;
+            assert_eq!((rect.x, rect.y), (x, y), "{rule}");
+        }
+    }
+
+    #[test]
+    fn grid_distributes_free_space_in_gutters_and_mirrors_rtl_columns() {
+        for (distribution, first, second) in [
+            ("space-between", 0., 180.),
+            ("space-around", 36., 144.),
+            ("space-evenly", 48., 132.),
+        ] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, grid, "style", &format!(
+                "display:grid;direction:rtl;width:200px;height:200px;gap:16px;grid-template-columns:20px 20px;grid-template-rows:20px 20px;place-content:{distribution}"
+            ));
+            for placement in ["1 / 1", "2 / 2", "1 / 1 / 3 / 3"] {
+                let child = doc.append_element(grid, "div");
+                set_attr(&mut doc, child, "style", &format!("grid-area:{placement}"));
+            }
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 300., &Stub, &HashMap::new(), None);
+            let grid = find_box(&tree, &|b| b.node == Some(grid)).unwrap();
+            let a = grid.children[0].dimensions.content;
+            let b = grid.children[1].dimensions.content;
+            let span = grid.children[2].dimensions.content;
+            assert_eq!((a.x, a.y), (second, first), "{distribution}");
+            assert_eq!((b.x, b.y), (first, second), "{distribution}");
+            assert_eq!((span.x, span.y), (first, first));
+            assert_eq!(
+                (span.width, span.height),
+                (200. - 2. * first, 200. - 2. * first)
+            );
+        }
+    }
+
+    #[test]
     fn grid_three_equal_fr_columns_split_width_in_thirds() {
         let mut doc = dom::Document::new();
         let root = doc.root();
@@ -7540,6 +7700,9 @@ mod tests {
     fn grid_stretches_only_auto_sizes_without_auto_margins() {
         for (rule, expected) in [
             ("place-self:stretch", (0., 0., 100., 80.)),
+            ("height:min-content", (0., 0., 100., 20.)),
+            ("height:max-content", (0., 0., 100., 20.)),
+            ("height:fit-content", (0., 0., 100., 20.)),
             ("place-self:start stretch", (0., 0., 100., 20.)),
             ("place-self:stretch start", (0., 0., 36., 80.)),
             ("place-self:start", (0., 0., 36., 20.)),
@@ -7857,6 +8020,33 @@ mod tests {
             "height={} want 250",
             c.height
         );
+    }
+
+    #[test]
+    fn abspos_grid_descendant_uses_lines_through_static_wrappers() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;position:relative;grid:30px 50px / 40px 60px;padding:5px",
+        );
+        let wrapper = doc.append_element(grid, "div");
+        let item = doc.append_element(wrapper, "div");
+        set_attr(
+            &mut doc,
+            item,
+            "style",
+            "position:absolute;grid-area:2 / 2 / 3 / 3;top:0;bottom:0;left:0;right:0",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 300., &Stub, &HashMap::new(), None);
+        let r = find_box(&tree, &|b| b.node == Some(item))
+            .unwrap()
+            .dimensions
+            .content;
+        assert_eq!((r.x, r.y, r.width, r.height), (45., 35., 60., 50.));
     }
 
     #[test]
