@@ -676,10 +676,10 @@ pub(crate) fn intrinsic_columns(
     use style::TrackSize::*;
     // Definite item positions can establish implicit columns before
     // fit-content sizing. Include the gutters between those columns.
-    let implicit;
+    let mut implicit;
+    let explicit = cs.grid_template_columns.len();
     let tracks = if cs.width_fit_content
         && !cs.grid_lanes
-        && cs.grid_template_columns.is_empty()
         && cs.grid_auto_columns.iter().all(|t| matches!(t, Auto))
         && !shares_grid_axis(cs, true)
     {
@@ -689,16 +689,18 @@ pub(crate) fn intrinsic_columns(
             .filter(|c| !is_out_of_flow(c, styles))
             .map(|item| {
                 let (start, span) =
-                    placement_to_cell(style_of(item, styles).and_then(|s| s.grid_column), 0);
+                    placement_to_cell(style_of(item, styles).and_then(|s| s.grid_column), explicit);
                 start.unwrap_or(0) + span
             })
             .max()
             .unwrap_or(0);
-        if !(2..=style::MAX_GRID_TRACKS).contains(&count) {
-            return None;
+        if count > explicit && (2..=style::MAX_GRID_TRACKS).contains(&count) {
+            implicit = cs.grid_template_columns.clone();
+            implicit.resize(count, Auto);
+            &implicit
+        } else {
+            &cs.grid_template_columns
         }
-        implicit = vec![Auto; count];
-        &implicit
     } else {
         &cs.grid_template_columns
     };
@@ -721,9 +723,10 @@ pub(crate) fn intrinsic_columns(
         );
     }
     if count == 0
-        || cs.grid_patterns[0]
-            .as_ref()
-            .is_some_and(|p| p.repeat.is_some())
+        || count == explicit
+            && cs.grid_patterns[0]
+                .as_ref()
+                .is_some_and(|p| p.repeat.is_some())
         || cs.grid_areas.is_some()
         || cs.writing_mode != style::WritingMode::HorizontalTb
         || !tracks.iter().all(|t| {

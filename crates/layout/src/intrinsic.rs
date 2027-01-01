@@ -277,6 +277,20 @@ pub(crate) fn intrinsic_width_for(
             (&cs.grid_template_rows, cs.row_gap)
         };
         if !tracks.is_empty() {
+            // The fixed list alone can omit implicit columns created by
+            // items placed beyond an intrinsic auto-repeat.
+            if cs.width_fit_content
+                && cs.writing_mode == style::WritingMode::HorizontalTb
+                && cs.grid_patterns[0]
+                    .as_ref()
+                    .is_some_and(|p| p.repeat.is_some())
+            {
+                if let Some(width) =
+                    crate::grid::intrinsic_columns(boxx, cs, styles, measurer, minimum)
+                {
+                    return edges + width;
+                }
+            }
             if let Some(width) = tracks
                 .iter()
                 .map(|t| match &crate::grid::font_track(*t, cs, measurer) {
