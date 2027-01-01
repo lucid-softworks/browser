@@ -27,6 +27,11 @@ pub fn display_value(input: &str) -> Option<&'static str> {
         "inline-grid-lanes",
     ];
     let value = input.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "-webkit-flex" => return Some("flex"),
+        "-webkit-inline-flex" => return Some("inline-flex"),
+        _ => {}
+    }
     if let Some(keyword) = SINGLE.iter().find(|&&s| s == value) {
         return Some(keyword);
     }

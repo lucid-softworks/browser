@@ -143,6 +143,7 @@ pub(crate) fn layout_inline_children(
     let mut cleared_bottom = content.y;
     // Greedy line breaking. Each line is a list of (item, x-offset-within-line).
     struct PlacedLine {
+        last_break: (usize, f32, f32, f32),
         empty_strut: LineStrut,
         soft_wrap: bool,
         top: f32,
@@ -168,13 +169,16 @@ pub(crate) fn layout_inline_children(
 
     // Let the last line use its full width until we know content is hidden.
     // Remember the last legal break that also leaves room for the ellipsis.
-    let limit = if matches!(boxx.content, BoxContent::Anonymous) {
-        ctx.parent_line_clamp
-    } else {
-        style_of(boxx, styles).and_then(|cs| cs.line_clamp)
-    }
-    .filter(|&n| n > 0)
-    .map_or(usize::MAX, |n| n as usize);
+    let clamp_style = ctx
+        .clamp
+        .and_then(|clamp| styles.get(&clamp.owner))
+        .or_else(|| style_of(boxx, styles));
+    let mut limit = ctx
+        .clamp
+        .map(|clamp| clamp.remaining)
+        .or_else(|| clamp_style.and_then(|cs| cs.line_clamp))
+        .map_or(usize::MAX, |n| n as usize);
+    let clamp_end = ctx.clamp.and_then(|clamp| clamp.end);
     let wrap_width = if !vertical
         && text_indent == 0.
         && limit == usize::MAX
@@ -189,11 +193,14 @@ pub(crate) fn layout_inline_children(
     } else {
         avail
     };
-    let ellipsis_width = if limit == usize::MAX {
+    let marker = clamp_style
+        .filter(|_| limit != usize::MAX || clamp_end.is_some())
+        .map(style::ComputedStyle::clamp_marker)
+        .unwrap_or_default();
+    let ellipsis_width = if marker.is_empty() {
         0.
     } else {
-        let s = &boxx.style;
-        run_width(measurer, "…", s)
+        run_width(measurer, &marker, &boxx.style)
     };
     let mut group_end = 0;
     let mut last_break = (0, 0., 0., 0.);
@@ -227,6 +234,7 @@ pub(crate) fn layout_inline_children(
             };
             let fs = if max_fs > 0.0 { max_fs } else { *font_size };
             lines.push(PlacedLine {
+                last_break: std::mem::take(&mut last_break),
                 empty_strut: std::mem::take(&mut empty_strut),
                 soft_wrap: false,
                 top: line_top,
@@ -371,7 +379,10 @@ pub(crate) fn layout_inline_children(
         } else {
             can_wrap && !continuation
         };
-        if lines.len() + 1 == limit && can_wrap && cursor_x + ellipsis_width <= line_avail {
+        if (clamp_end.is_some() || lines.len() + 1 == limit)
+            && can_wrap
+            && cursor_x + ellipsis_width <= line_avail
+        {
             last_break = (cur.len(), cursor_x, line_h, max_fs);
         }
         // Prefer a real break before an oversized word to splitting it
@@ -388,6 +399,7 @@ pub(crate) fn layout_inline_children(
         let overflow = cursor_x + space_w + group.map_or(w, |&(width, _)| width) - line_avail;
         if can_wrap && !cur.is_empty() && (move_word || overflow > f32::EPSILON * line_avail) {
             lines.push(PlacedLine {
+                last_break: std::mem::take(&mut last_break),
                 empty_strut: std::mem::take(&mut empty_strut),
                 soft_wrap: true,
                 top: line_top,
@@ -491,6 +503,7 @@ pub(crate) fn layout_inline_children(
     }
     if !cur.is_empty() {
         lines.push(PlacedLine {
+            last_break: std::mem::take(&mut last_break),
             empty_strut,
             soft_wrap: false,
             top: line_top,
@@ -501,68 +514,87 @@ pub(crate) fn layout_inline_children(
         });
     }
 
-    if lines.len() > limit {
-        lines.truncate(limit);
-        let line = &mut lines[limit - 1];
-        let indent = if limit == 1 { text_indent } else { 0. };
-        let available = band(line.top, line.height).1 - indent - ellipsis_width;
-        if line.width > available {
-            let (mut count, mut width, mut height, mut max_font_size) = last_break;
-            // The clamp marker can cut through a word even when normal
-            // wrapping cannot. Keep the original space and inline offset
-            // only when at least one complete grapheme still fits.
-            if let Some((
-                InlineItem::Word {
-                    text,
-                    style,
-                    trailing,
-                    ..
-                },
-                x,
-            )) = line.items.get_mut(count)
-            {
-                let ends: Vec<_> = crate::grapheme_indices(text)
-                    .map(|(start, cluster)| start + cluster.len())
-                    .collect();
-                let measure = |end| run_width(measurer, &text[..end], style);
-                let fits = ends.partition_point(|&end| *x + measure(end) <= available);
-                if fits > 0 {
-                    let end = ends[fits - 1];
-                    width = *x + measure(end);
-                    text.truncate(end);
-                    *trailing = 0.;
-                    count += 1;
-                    height = height
-                        .max(style.line_height.unwrap_or_else(|| {
-                            measurer.line_height(style.font_size, style.font_family.as_deref())
-                        }))
-                        .max(text_strut);
-                    max_font_size = max_font_size.max(style.font_size);
-                }
-            }
-            line.items.truncate(count);
-            line.width = width;
-            line.height = height;
-            line.max_font_size = max_font_size;
+    if let Some(end) = clamp_end {
+        let fitting = lines
+            .iter()
+            .take_while(|line| line.top + line.height <= end)
+            .count();
+        // Reaching the end of this run does not imply the next sibling
+        // overflows. Only shorten the line budget when a line failed to fit.
+        if fitting < lines.len() {
+            limit = limit.min(fitting);
         }
-        // The ellipsis belongs to the root inline, even if the final visible
-        // word belongs to a differently styled span.
-        let mut style = boxx.style.clone();
-        clear_box_effects(&mut style);
-        let ellipsis = InlineItem::Word {
-            text: "…".into(),
-            style: Rc::new(style),
-            node: None,
-            leads_space: false,
-            ends_space: false,
-            leading: 0.,
-            trailing: 0.,
-        };
-        let (_, fs, h, _) = ellipsis.metrics(measurer);
-        line.items.push((ellipsis, line.width));
-        line.width += ellipsis_width;
-        line.height = line.height.max(h);
-        line.max_font_size = line.max_font_size.max(fs);
+    }
+    boxx.was_clamped =
+        lines.len() > limit || (lines.len() == limit && ctx.clamp.is_some_and(|c| c.more));
+    boxx.clamp_lines = lines.len().min(limit) as u32;
+    if boxx.was_clamped {
+        lines.truncate(limit);
+        if limit == 0 {
+            return 0.;
+        }
+        if !marker.is_empty() {
+            let line = &mut lines[limit - 1];
+            let indent = if limit == 1 { text_indent } else { 0. };
+            let available = band(line.top, line.height).1 - indent - ellipsis_width;
+            if line.width > available {
+                let (mut count, mut width, mut height, mut max_font_size) = line.last_break;
+                // The clamp marker can cut through a word even when normal
+                // wrapping cannot. Keep the original space and inline offset
+                // only when at least one complete grapheme still fits.
+                if let Some((
+                    InlineItem::Word {
+                        text,
+                        style,
+                        trailing,
+                        ..
+                    },
+                    x,
+                )) = line.items.get_mut(count)
+                {
+                    let ends: Vec<_> = crate::grapheme_indices(text)
+                        .map(|(start, cluster)| start + cluster.len())
+                        .collect();
+                    let measure = |end| run_width(measurer, &text[..end], style);
+                    let fits = ends.partition_point(|&end| *x + measure(end) <= available);
+                    if fits > 0 {
+                        let end = ends[fits - 1];
+                        width = *x + measure(end);
+                        text.truncate(end);
+                        *trailing = 0.;
+                        count += 1;
+                        height = height
+                            .max(style.line_height.unwrap_or_else(|| {
+                                measurer.line_height(style.font_size, style.font_family.as_deref())
+                            }))
+                            .max(text_strut);
+                        max_font_size = max_font_size.max(style.font_size);
+                    }
+                }
+                line.items.truncate(count);
+                line.width = width;
+                line.height = height;
+                line.max_font_size = max_font_size;
+            }
+            // The ellipsis belongs to the root inline, even if the final visible
+            // word belongs to a differently styled span.
+            let mut style = boxx.style.clone();
+            clear_box_effects(&mut style);
+            let ellipsis = InlineItem::Word {
+                text: marker,
+                style: Rc::new(style),
+                node: None,
+                leads_space: false,
+                ends_space: false,
+                leading: 0.,
+                trailing: 0.,
+            };
+            let (_, fs, h, _) = ellipsis.metrics(measurer);
+            line.items.push((ellipsis, line.width));
+            line.width += ellipsis_width;
+            line.height = line.height.max(h);
+            line.max_font_size = line.max_font_size.max(fs);
+        }
     }
 
     // Wait until wrapping has selected the first formatted line. The same
@@ -579,7 +611,13 @@ pub(crate) fn layout_inline_children(
             .and_then(|s| s.first_line_background)
             .or(boxx.first_line_background);
         for (item, _) in &mut line.items {
-            if let InlineItem::Word { style, .. } = item {
+            // The block ellipsis is outside the ::first-line pseudo.
+            if let InlineItem::Word {
+                style,
+                node: Some(_),
+                ..
+            } = item
+            {
                 if style.vertical_align == style::VerticalAlign::Baseline
                     && align != style::VerticalAlign::Baseline
                 {

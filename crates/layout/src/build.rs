@@ -422,6 +422,32 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         percent[0] += u;
         percent[3] += v;
     }
+    // Scroll containers may shrink their clip, but cannot expose content
+    // outside the scrollport. A border-box origin is ignored in that case.
+    let overflow_clip_margin = cs
+        .extra_properties
+        .get("overflow-clip-margin")
+        .and_then(|value| {
+            use crate::types::OverflowClipMargin;
+            let amount = value
+                .split_ascii_whitespace()
+                .last()?
+                .strip_suffix("px")
+                .and_then(|n| n.parse::<f32>().ok())
+                .unwrap_or(0.);
+            let amount = if cs.overflow_scrollport {
+                amount.min(0.)
+            } else {
+                amount
+            };
+            if value.starts_with("content-box") {
+                Some(OverflowClipMargin::Content(amount))
+            } else if value.starts_with("border-box") {
+                (!cs.overflow_scrollport).then_some(OverflowClipMargin::Border(amount))
+            } else {
+                Some(OverflowClipMargin::Padding(amount))
+            }
+        });
     let drop_shadow = cs.opaque_drop_shadow();
     let clip_path = cs
         .extra_properties
@@ -556,6 +582,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         // Only allocate the extras box when the element actually has a gradient/shadow/transform/
         // border-radius (all rare). border-radius lives here to keep the common PaintStyle small.
         extras: if clip_path.is_some()
+            || overflow_clip_margin.is_some()
             || corner_radii.is_some()
             || cs.clip_rect.is_some()
             || (cs.overflow_scrollport
@@ -578,6 +605,14 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             || cs.extra_properties.contains_key("object-position")
         {
             Some(Box::new(PaintExtras {
+                overflow_clip_margin,
+                color_clip: cs.extra_properties.get("background-clip").and_then(|v| {
+                    match v.rsplit(',').next()?.trim() {
+                        "content-box" => Some(BackgroundBox::Content),
+                        "padding-box" => Some(BackgroundBox::Padding),
+                        _ => None,
+                    }
+                }),
                 table_captions: None,
                 is_caption: false,
                 table_cell_clips: None,
@@ -670,6 +705,54 @@ impl BuildCtx<'_> {
     }
 }
 
+fn scroll_marker_group(
+    doc: &dom::Document,
+    id: dom::NodeId,
+    scroller: &style::ComputedStyle,
+    bx: &BuildCtx<'_>,
+) -> Option<LayoutBox> {
+    let cs = scroller.marker_group.as_deref()?;
+    let mut group = build_pseudo_box(
+        doc,
+        bx.styles,
+        id,
+        cs,
+        BoxOrigin::ScrollMarkerGroup(id),
+        bx.generated_sizes,
+    )?;
+    apply_ch_lengths(&mut group, cs, bx.measurer);
+    // Collect in tree order. A nested group owns its own descendants.
+    let mut pending: Vec<_> = doc.get(id).children.iter().rev().copied().collect();
+    while let Some(child) = pending.pop() {
+        let Some(s) = bx.styles.get(&child).filter(|s| !s.display_none) else {
+            continue;
+        };
+        let current = group.children.is_empty();
+        let marker = if current {
+            s.current_marker.as_deref().or(s.scroll_marker.as_deref())
+        } else {
+            s.scroll_marker.as_deref()
+        };
+        if let Some(marker) = marker {
+            if let Some(mut b) = build_pseudo_box(
+                doc,
+                bx.styles,
+                child,
+                marker,
+                BoxOrigin::ScrollMarker(child, current),
+                bx.generated_sizes,
+            ) {
+                apply_ch_lengths(&mut b, marker, bx.measurer);
+                group.children.push(b);
+            }
+        }
+        if s.marker_group.is_none() || !s.overflow_scrollport {
+            pending.extend(doc.get(child).children.iter().rev().copied());
+        }
+    }
+    Some(group)
+}
+
 /// Build the child boxes for `parent_id`'s children, wrapping runs of inline children in
 /// anonymous blocks when the parent also contains block children.
 pub(crate) fn build_children(
@@ -745,7 +828,26 @@ pub(crate) fn build_children(
             }
             continue;
         }
+        let start = flat.len();
         build_box(doc, child, layout_parent, bx, &mut flat);
+        if flat.len() > start {
+            if let Some(scroller) = styles
+                .get(&child)
+                .filter(|s| s.marker_group.is_some() && s.overflow_scrollport)
+            {
+                if let Some(group) = scroll_marker_group(doc, child, scroller, bx) {
+                    if scroller
+                        .extra_properties
+                        .get("scroll-marker-group")
+                        .is_some_and(|v| v.starts_with("before"))
+                    {
+                        flat.insert(start, group);
+                    } else {
+                        flat.push(group);
+                    }
+                }
+            }
+        }
     }
 
     if let Some(after) = parent_style.and_then(|s| s.after.as_deref()) {

@@ -7,6 +7,8 @@ use std::sync::Arc;
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueryContainer {
     pub names: String,
+    pub anchored: bool,
+    pub fallback: Option<Arc<str>>,
     pub size: (Option<f32>, Option<f32>),
     pub font_size: f32,
     pub variables: Arc<HashMap<String, String>>,
@@ -403,6 +405,8 @@ pub struct ComputedStyle {
     pub extra_properties: HashMap<String, String>,
     /// Candidate styles for named position fallbacks, evaluated only on overflow.
     pub position_tries: Option<Arc<[ComputedStyle]>>,
+    /// Named fallback for an anchored container with definite geometry.
+    pub anchored_fallback: Option<Arc<str>>,
     /// `direction` / `writing-mode` (both inherited); used for the CSSOM resolved value of insets.
     pub direction: Direction,
     pub writing_mode: WritingMode,
@@ -773,6 +777,10 @@ pub struct ComputedStyle {
     /// Computed style of the `::before` pseudo-element, set only when a matching `::before` rule
     /// supplied a `content`. Boxed to keep `ComputedStyle` small. Inherits from this element.
     pub before: Option<Box<ComputedStyle>>,
+    /// Generated boxes for a scroll container and its marked descendants.
+    pub marker_group: Option<Box<ComputedStyle>>,
+    pub scroll_marker: Option<Box<ComputedStyle>>,
+    pub current_marker: Option<Box<ComputedStyle>>,
     /// Computed style of the `::after` pseudo-element (see [`before`](Self::before)).
     pub after: Option<Box<ComputedStyle>>,
 

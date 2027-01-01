@@ -264,7 +264,10 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
         "-webkit-box-orient" => {
             matches!(v, "horizontal" | "vertical" | "inline-axis" | "block-axis")
         }
-        "-webkit-line-clamp" => v == "none" || v.parse::<u32>().is_ok_and(|n| n > 0),
+        "line-clamp" | "-webkit-line-clamp" => style::line_clamp::expand(name, value).is_some(),
+        "max-lines" | "continue" | "block-ellipsis" => {
+            style::line_clamp::longhand(name, value).is_some()
+        }
         "align-self" | "align-content" | "justify-self" | "justify-content" => align(name, v),
         "flex-basis" => one("auto content fit-content min-content max-content", v) || dimension(v),
         "place-content" => style::parse_place_content(v).is_some(),
@@ -295,6 +298,18 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
         ),
         "hyphens" => one("none manual auto", v),
         "line-break" => one("auto loose normal strict anywhere", v),
+        "overflow" | "overflow-inline" | "overflow-block" | "overflow-x" | "overflow-y" => {
+            let mut words = v.split_ascii_whitespace();
+            let allowed = |word| one("visible hidden scroll auto clip", word);
+            words.next().is_some_and(allowed)
+                && words
+                    .next()
+                    .is_none_or(|w| name == "overflow" && allowed(w))
+                && words.next().is_none()
+        }
+        _ if style::overflow::initial(name).is_some() => {
+            style::overflow::value(name, value, None).is_some()
+        }
         "overflow-wrap" | "word-wrap" => one("normal break-word anywhere", v),
         "text-align" | "text-align-all" | "text-align-last" => {
             one("start end left right center justify match-parent", v)

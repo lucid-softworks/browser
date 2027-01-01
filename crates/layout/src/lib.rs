@@ -201,7 +201,7 @@ fn layout_flow(
         flex_probes: &Default::default(),
         measuring_flex: false,
         parent_flow: (style::WritingMode::HorizontalTb, style::Direction::Ltr),
-        parent_line_clamp: None,
+        clamp: None,
         positioned: viewport,
         positioned_rtl: root_rtl,
         fixed_rtl: root_rtl,
@@ -6329,6 +6329,64 @@ mod tests {
             (ay - (by + 10.0)).abs() < 0.5,
             "a.y={ay} b.y={by} (expected a = b + 10)"
         );
+    }
+
+    #[test]
+    fn line_clamp_shares_the_limit_with_normal_block_descendants() {
+        for (properties, expected, height) in [
+            ("line-clamp: 2", "AB…", 24.),
+            ("line-clamp: auto; max-height: 2.5lh", "AB…", 24.),
+            ("line-clamp: 2 no-ellipsis", "AB", 24.),
+            ("line-clamp: auto; max-height: 0px", "", 0.),
+            ("line-clamp: 3", "ABC", 36.),
+            ("-webkit-line-clamp: 1", "ABC", 36.),
+        ] {
+            let mut doc = dom::Document::new();
+            let outer = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                outer,
+                "style",
+                &format!("{properties};font:10px/12px serif;white-space:pre"),
+            );
+            doc.append_child(outer, dom::NodeData::Text("A".into()));
+            let child = doc.append_element(outer, "div");
+            doc.append_child(child, dom::NodeData::Text("B\nC".into()));
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 200., 100., &Stub, &HashMap::new(), None);
+            let text: String = collect_text_box_list(&root)
+                .iter()
+                .filter_map(|b| match &b.content {
+                    BoxContent::Text(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(text, expected, "{properties}");
+            assert_eq!(rect_of(&root, outer).height, height, "{properties}");
+        }
+    }
+
+    #[test]
+    fn clip_edges_use_the_visual_box_and_scrollport_limits() {
+        for (overflow, margin, width) in [
+            ("clip", "border-box 3px", 130.),
+            ("clip", "content-box -5px", 90.),
+            ("hidden", "border-box -100px", 120.),
+            ("hidden", "8px", 120.),
+            ("hidden", "-5px", 110.),
+        ] {
+            let mut doc = dom::Document::new();
+            let block = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc,block,"style",&format!("width:100px;height:100px;border:2px solid;padding:10px;overflow:{overflow};overflow-clip-margin:{margin}"));
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 200., 200., &Stub, &HashMap::new(), None);
+            let b = find_box(&root, &|b| b.node == Some(block)).unwrap();
+            assert_eq!(
+                b.overflow_clip_geometry().0.width,
+                width,
+                "{overflow} {margin}"
+            );
+        }
     }
 
     #[test]

@@ -663,12 +663,13 @@ fn collect_foregrounds(
     }
     // Reapply the scrollport clip around this phase's descendants. The
     // anonymous fragment has no DOM box of its own and scrolls with its owner.
-    if block.style.clips_overflow && foreground.len() > first {
+    if block.style.has_overflow_clip() && foreground.len() > first {
         let mut extras = crate::PaintExtras {
             scroll_owner: block.node,
             ..Default::default()
         };
         if let Some(source) = block.style.extras.as_ref() {
+            extras.overflow_clip_margin = source.overflow_clip_margin;
             extras.border_radius = source.border_radius;
             extras.border_radius_pct = source.border_radius_pct;
             extras.corner_radii.clone_from(&source.corner_radii);
@@ -676,13 +677,26 @@ fn collect_foregrounds(
         let mut clip = LayoutBox::new(
             crate::BoxContent::Anonymous,
             crate::PaintStyle {
-                clips_overflow: true,
+                clips_overflow: block.style.clips_overflow,
+                clip_axes: block.style.clip_axes,
+                // Preserve the border geometry for clipping without repainting it.
+                border_colors: Some(
+                    [style::Rgba {
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                        a: 0,
+                    }; 4],
+                ),
                 extras: Some(Box::new(extras)),
                 ..Default::default()
             },
             None,
         );
-        clip.dimensions.content = block.dimensions.padding_box();
+        // Keep the full box model so visual-box offsets and corner insets
+        // on the foreground fragment match the original clip.
+        clip.dimensions = block.dimensions;
+        clip.dimensions.margin = crate::Edges::default();
         clip.children = foreground.split_off(first);
         foreground.push(clip);
     }

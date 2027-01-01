@@ -1,0 +1,177 @@
+//! Shared specified and computed CSS Overflow values.
+use crate::{math::Metrics, parse_props::tokenize_paren_aware};
+
+pub(crate) fn quoted_marker(value: &str) -> Option<String> {
+    let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let inner = value.strip_prefix(quote)?.strip_suffix(quote)?;
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            chars.next()?;
+        } else if c == quote || matches!(c, '\n' | '\r' | '\x0c') {
+            return None;
+        }
+    }
+    let text = css::decode_family_string(&inner.chars().collect::<Vec<_>>())?;
+    Some(crate::serialize::serialize_css_string(&text))
+}
+
+pub fn initial(name: &str) -> Option<&'static str> {
+    match name {
+        "scroll-axis-lock" | "scrollbar-gutter" => Some("auto"),
+        "scroll-marker-group" | "scroll-target-group" => Some("none"),
+        "text-overflow" => Some("clip"),
+        "overflow-clip-margin" => Some("0px"),
+        _ => None,
+    }
+}
+
+pub fn value(name: &str, input: &str, font_size: Option<f32>) -> Option<String> {
+    initial(name)?;
+    let input = input.trim();
+    if name == "text-overflow" {
+        let parts = css::split_top_level(input, ' ');
+        let mut tokens = Vec::new();
+        for word in parts.iter().filter(|s| !s.is_empty()) {
+            tokens.push(match word.to_ascii_lowercase().as_str() {
+                "clip" | "ellipsis" => word.to_ascii_lowercase(),
+                _ => quoted_marker(word)?,
+            });
+        }
+        return (1..=2).contains(&tokens.len()).then(|| tokens.join(" "));
+    }
+    let lower = input.to_ascii_lowercase();
+    let parts = lower.split_ascii_whitespace().collect::<Vec<_>>();
+    match (name, parts.as_slice()) {
+        ("scroll-axis-lock" | "scroll-target-group", ["auto" | "none"])
+        | ("scrollbar-gutter", ["auto" | "stable"])
+        | ("scroll-marker-group", ["none"]) => Some(lower),
+        ("scrollbar-gutter", ["stable", "both-edges"] | ["both-edges", "stable"]) => {
+            Some("stable both-edges".into())
+        }
+        ("scroll-marker-group", [pos @ ("before" | "after")]) if font_size.is_some() => {
+            Some(format!("{pos} links"))
+        }
+        ("scroll-marker-group", ["before" | "after"] | ["before" | "after", "links" | "tabs"]) => {
+            Some(parts.join(" "))
+        }
+        ("overflow-clip-margin", _) => clip_margin(&lower, font_size),
+        _ => None,
+    }
+}
+
+fn clip_margin(input: &str, font_size: Option<f32>) -> Option<String> {
+    let mut edge = None;
+    let mut length = None;
+    for part in tokenize_paren_aware(input) {
+        match part.as_str() {
+            "content-box" | "border-box" | "padding-box" if edge.is_none() => edge = Some(part),
+            v if length.is_none() && !v.contains('%') => {
+                let px = if v.parse::<f32>() == Ok(0.) {
+                    0.
+                } else {
+                    Metrics::current(font_size.unwrap_or(16.)).length(v, None)?
+                };
+                length = Some(if font_size.is_some() || v.parse::<f32>() == Ok(0.) {
+                    format!("{px}px")
+                } else if v.starts_with("calc(")
+                    && v.split(|c: char| !c.is_ascii_alphabetic())
+                        .all(|unit| matches!(unit, "" | "calc" | "px"))
+                {
+                    format!("calc({px}px)")
+                } else {
+                    v.to_owned()
+                });
+            }
+            _ => return None,
+        }
+    }
+    if edge.is_none() && length.is_none() {
+        return None;
+    }
+    let length = length.as_deref().unwrap_or("0px");
+    Some(match (edge.as_deref().unwrap_or("padding-box"), length) {
+        ("padding-box", _) => length.to_owned(),
+        (edge, "0px") => edge.to_owned(),
+        (edge, _) => format!("{edge} {length}"),
+    })
+}
+
+#[test]
+fn overflow_values() {
+    assert_eq!(
+        value("scroll-marker-group", "before", Some(16.)).as_deref(),
+        Some("before links")
+    );
+    assert!(value("scroll-marker-group", "tabs after", None).is_none());
+    assert_eq!(
+        value("overflow-clip-margin", "-3px content-box", None).as_deref(),
+        Some("content-box -3px")
+    );
+    assert!(value("overflow-clip-margin", "calc(2px + 1%)", None).is_none());
+    assert_eq!(
+        value("text-overflow", "'More Text'", None).as_deref(),
+        Some("\"More Text\"")
+    );
+}
+
+pub(crate) fn physical_axis(name: &str, mode: crate::WritingMode) -> &str {
+    match (name, mode == crate::WritingMode::HorizontalTb) {
+        ("overflow-inline", true) | ("overflow-block", false) => "overflow-x",
+        ("overflow-block", true) | ("overflow-inline", false) => "overflow-y",
+        _ => name,
+    }
+}
+
+pub fn scroll_button(argument: &str) -> Option<String> {
+    let value = argument.trim().to_ascii_lowercase();
+    matches!(
+        value.as_str(),
+        "*" | "up"
+            | "down"
+            | "left"
+            | "right"
+            | "inline-start"
+            | "inline-end"
+            | "block-start"
+            | "block-end"
+    )
+    .then(|| format!("scroll-button({value})"))
+}
+
+pub(crate) fn same_pseudo(style: &crate::ComputedStyle, selector: &str, requested: &str) -> bool {
+    if selector == requested {
+        return true;
+    }
+    if ![selector, requested]
+        .iter()
+        .all(|key| key.starts_with("scroll-button(") && key.ends_with(')'))
+    {
+        return false;
+    }
+    let (block, inline) = style.writing_mode.start_edges(style.direction);
+    let physical = |key: &str| {
+        use crate::EdgeSide::*;
+        match key {
+            "scroll-button(up)" => Top,
+            "scroll-button(down)" => Bottom,
+            "scroll-button(left)" => Left,
+            "scroll-button(right)" => Right,
+            "scroll-button(inline-start)" => inline,
+            "scroll-button(block-start)" => block,
+            _ => match if key == "scroll-button(inline-end)" {
+                inline
+            } else {
+                block
+            } {
+                Top => Bottom,
+                Bottom => Top,
+                Right => Left,
+                Left => Right,
+                All => All,
+            },
+        }
+    };
+    selector == "scroll-button(*)"
+        || (requested != "scroll-button(*)" && physical(selector) == physical(requested))
+}

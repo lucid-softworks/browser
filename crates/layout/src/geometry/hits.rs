@@ -279,10 +279,9 @@ impl HitRegions {
             }
             let axes = b.style.overflow_clip_axes();
             if axes[0] != axes[1] {
-                clip = push(clip, Shape::Axis(b.dimensions.padding_box(), axes[0]));
+                clip = push(clip, Shape::Axis(b.overflow_clip_geometry().0, axes[0]));
             } else if axes[0] {
-                let padding = b.dimensions.padding_box();
-                let edge = b.dimensions.border;
+                let (padding, edge) = b.overflow_clip_geometry();
                 let sides = [
                     (edge.left, edge.top),
                     (edge.right, edge.top),

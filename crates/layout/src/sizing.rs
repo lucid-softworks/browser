@@ -1,6 +1,16 @@
 use crate::*;
 use std::collections::HashMap;
 
+/// Lines are counted across normal-flow descendants in the same block
+/// formatting context. Independent formatting contexts have their own count.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LineClamp {
+    pub owner: dom::NodeId,
+    pub remaining: u32,
+    pub end: Option<f32>,
+    pub more: bool,
+}
+
 /// Positioning context threaded through layout:
 /// - `positioned`: the padding box of the nearest positioned ancestor (the containing block for
 ///   `position: absolute` descendants). Starts as the viewport (the initial containing block).
@@ -14,8 +24,7 @@ pub(crate) struct Ctx<'a> {
     pub(crate) measuring_flex: bool,
     /// Logical axes for anonymous line boxes and out-of-flow static positions.
     pub(crate) parent_flow: (style::WritingMode, style::Direction),
-    /// Line limit for an anonymous run split off by positioned siblings.
-    pub(crate) parent_line_clamp: Option<u32>,
+    pub(crate) clamp: Option<LineClamp>,
     pub(crate) positioned: Rect,
     pub(crate) positioned_rtl: bool,
     pub(crate) fixed_rtl: bool,
@@ -56,7 +65,7 @@ impl Ctx<'_> {
             if cs.position != style::Position::Static || captures_fixed(cs) {
                 self.positioned_rtl = cs.direction == style::Direction::Rtl;
             }
-            self.parent_line_clamp = cs.line_clamp;
+            self.clamp = None;
             if captures_fixed(cs) {
                 self.fixed_rtl = self.positioned_rtl;
                 self.fixed = parent.dimensions.padding_box();
@@ -134,6 +143,15 @@ pub(crate) fn style_of<'a>(
             | GeneratedPseudo::BeforeImage(..)
             | GeneratedPseudo::AfterImage(..),
         ) => None,
+        Some(GeneratedPseudo::ScrollMarkerGroup(id)) => styles.get(&id)?.marker_group.as_deref(),
+        Some(GeneratedPseudo::ScrollMarker(id, current)) => {
+            let s = styles.get(&id)?;
+            if current {
+                s.current_marker.as_deref().or(s.scroll_marker.as_deref())
+            } else {
+                s.scroll_marker.as_deref()
+            }
+        }
         Some(GeneratedPseudo::Element(id)) => styles.get(&id),
         Some(GeneratedPseudo::Before(id)) => styles.get(&id)?.before.as_deref(),
         Some(GeneratedPseudo::After(id)) => styles.get(&id)?.after.as_deref(),

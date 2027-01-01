@@ -805,6 +805,13 @@ pub(crate) fn paint_box_opacity(
                 // Filling the originating box again would cover that image.
                 let on_canvas = canvas_bg_node.is_some() && b.node == canvas_bg_node;
                 if !is_backplate && !on_canvas {
+                    let clip = match extras.and_then(|e| e.color_clip) {
+                        Some(layout::BackgroundBox::Content) => b.dimensions.content,
+                        Some(layout::BackgroundBox::Padding) => b.dimensions.padding_box(),
+                        _ => border,
+                    };
+                    let radius = (radius - (clip.x - border.x).max(clip.y - border.y)).max(0.);
+                    let border = clip;
                     fill_box(
                         fb,
                         xf,
@@ -1680,7 +1687,7 @@ pub(crate) fn paint_box_opacity(
     let mut corners = false;
     let swaps_axes = xf.a.abs() < 1e-4 && xf.d.abs() < 1e-4;
     if b.style.has_overflow_clip() && (axis || swaps_axes) {
-        let mut pb = b.dimensions.padding_box();
+        let (mut pb, clip_insets) = b.overflow_clip_geometry();
         if let Some((top, bottom)) = extras.and_then(|e| e.table_captions) {
             pb.y += top;
             pb.height = (pb.height - top - bottom).max(0.);
@@ -1704,7 +1711,7 @@ pub(crate) fn paint_box_opacity(
             .and_then(|e| e.corner_radii)
             .filter(|_| axis && round_clip)
         {
-            let e = b.dimensions.border;
+            let e = clip_insets;
             let edges = [
                 e.left.max(e.top),
                 e.right.max(e.top),
@@ -1716,7 +1723,7 @@ pub(crate) fn paint_box_opacity(
                 std::array::from_fn(|i| (radii[i] - edges[i]).max(0.) * xf.a.abs()),
             );
         } else if radius > 0. && round_clip {
-            let edges = b.dimensions.border;
+            let edges = clip_insets;
             let inset = edges.top.max(edges.bottom).max(edges.left).max(edges.right);
             let scale = if axis { xf.a.abs() } else { xf.c.abs() };
             corners = fb.push_corners(r, (radius - inset) * scale);

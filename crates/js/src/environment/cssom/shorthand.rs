@@ -200,6 +200,9 @@ pub(super) fn expand(name: &str, v: &str) -> Option<Vec<String>> {
     }
     let s = lower.as_str();
     let parts = match name {
+        "line-clamp" | "-webkit-line-clamp" => {
+            return style::line_clamp::expand(name, v).map(Vec::from)
+        }
         "place-content" => return style::parse_place_content(v).map(Vec::from),
         "background" => return background::expand(v),
         "mask" => return mask::expand(v),
@@ -352,6 +355,7 @@ pub(super) fn serialize(name: &str, v: &[&str]) -> String {
         };
     }
     match name {
+        "line-clamp" | "-webkit-line-clamp" => style::line_clamp::serialize(name, v),
         "background" => background::serialize(v),
         "mask" => mask::serialize(v),
         "border-radius" => {

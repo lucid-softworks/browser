@@ -260,6 +260,22 @@ impl Namespaces {
                     {
                         return None;
                     }
+                    if double && name == "scroll-button" && functional && depth == 0 {
+                        out.push_str("::");
+                        out.push_str(&style::overflow::scroll_button(arg)?);
+                        continue;
+                    }
+                    if double
+                        && !functional
+                        && matches!(
+                            name.as_str(),
+                            "scroll-marker" | "scroll-marker-group" | "column"
+                        )
+                    {
+                        out.push_str("::");
+                        out.push_str(&name);
+                        continue;
+                    }
                     if name.starts_with("view-transition") {
                         if !double || depth != 0 {
                             return None;

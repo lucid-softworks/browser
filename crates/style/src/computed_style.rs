@@ -5,6 +5,7 @@ impl Default for ComputedStyle {
         ComputedStyle {
             extra_properties: Default::default(),
             position_tries: None,
+            anchored_fallback: None,
             // Initial text color: black on a light canvas, or a light grey when the root opted into
             // a dark `color-scheme` (resolved before the cascade — see `root_used_scheme_dark`). The
             // root inherits this, so every box gets themed default text unless author CSS overrides.
@@ -186,6 +187,9 @@ impl Default for ComputedStyle {
             first_letter: None,
             modal_backdrop: None,
             before: None,
+            marker_group: None,
+            scroll_marker: None,
+            current_marker: None,
             after: None,
             color_scheme: ColorScheme::Normal,
             custom_props: empty_vars(),
@@ -443,7 +447,8 @@ impl ComputedStyle {
         }
         // Normalize: lowercase + trim (callers pass kebab-case, but be defensive).
         let name = trimmed.to_ascii_lowercase();
-        if matches!(name.as_str(), "overflow" | "overflow-x" | "overflow-y") {
+        let axis = crate::overflow::physical_axis(&name, self.writing_mode);
+        if matches!(axis, "overflow" | "overflow-x" | "overflow-y") {
             let x = self
                 .extra_properties
                 .get("overflow-x")
@@ -459,7 +464,7 @@ impl ComputedStyle {
                 _ => value,
             };
             let (x, y) = (resolve(x, y), resolve(y, x));
-            return match name.as_str() {
+            return match axis {
                 "overflow-x" => x.to_string(),
                 "overflow-y" => y.to_string(),
                 _ if x == y => x.to_string(),
@@ -512,7 +517,20 @@ impl ComputedStyle {
         if let Some(value) = self.extra_properties.get(&name) {
             return value.clone();
         }
+        if matches!(name.as_str(), "line-clamp" | "-webkit-line-clamp") {
+            let values = crate::line_clamp::LONGHANDS
+                .iter()
+                .map(|key| self.get_property(key))
+                .collect::<Vec<_>>();
+            return crate::line_clamp::serialize(
+                &name,
+                &values.iter().map(String::as_str).collect::<Vec<_>>(),
+            );
+        }
         let extra_initial = match name.as_str() {
+            "max-lines" => Some("auto"),
+            "block-ellipsis" => Some("no-ellipsis"),
+            "continue" => Some("normal"),
             "cursor" => Some("auto"),
             "math-depth" => Some("0"),
             "math-style" => Some("normal"),
@@ -550,7 +568,7 @@ impl ComputedStyle {
             | "border-bottom-right-radius" => Some("0px"),
             "object-fit" => Some("fill"),
             "object-position" => Some("50% 50%"),
-            "text-overflow" => Some("clip"),
+            name if crate::overflow::initial(name).is_some() => crate::overflow::initial(name),
             "text-indent" | "word-spacing" => Some("0px"),
             "text-wrap" | "text-wrap-mode" => Some("wrap"),
             "contain-intrinsic-width"
@@ -1137,6 +1155,14 @@ impl ComputedStyle {
             "transition-duration",
             "transition-behavior",
             "scroll-snap-type",
+            "scroll-axis-lock",
+            "scroll-marker-group",
+            "scroll-target-group",
+            "scrollbar-gutter",
+            "overflow-clip-margin",
+            "block-ellipsis",
+            "continue",
+            "max-lines",
             "border-top-left-radius",
             "border-top-right-radius",
             "border-bottom-left-radius",

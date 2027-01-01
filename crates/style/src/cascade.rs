@@ -2076,6 +2076,7 @@ pub(crate) fn compute_element_style<'a>(
         clip_rect: None,
         extra_properties: parent.extra_properties.clone(),
         position_tries: None,
+        anchored_fallback: None,
         custom_props: empty_vars(),
         direction: parent.direction,       // inherited
         writing_mode: parent.writing_mode, // inherited
@@ -2161,6 +2162,11 @@ pub(crate) fn compute_element_style<'a>(
                 .is_some_and(|v| v != "normal")
         {
             Some(Arc::new(QueryContainer {
+                anchored: parent
+                    .extra_properties
+                    .get("container-type")
+                    .is_some_and(|s| s == "anchored"),
+                fallback: parent.anchored_fallback.clone(),
                 names: parent
                     .extra_properties
                     .get("container-name")
@@ -2308,6 +2314,9 @@ pub(crate) fn compute_element_style<'a>(
         first_letter: None,
         modal_backdrop: None,
         before: None,
+        marker_group: None,
+        scroll_marker: None,
+        current_marker: None,
         after: None,
         // `color-scheme` inherits (initial `Normal`).
         color_scheme: parent.color_scheme,
@@ -2319,6 +2328,8 @@ pub(crate) fn compute_element_style<'a>(
             && !matches!(
                 name.as_str(),
                 "filter"
+                    | "continue"
+                    | "max-lines"
                     | "table-layout"
                     | "counter-reset"
                     | "counter-increment"
@@ -2355,6 +2366,11 @@ pub(crate) fn compute_element_style<'a>(
                     | "border-bottom-left-radius"
                     | "border-bottom-right-radius"
                     | "object-position"
+                    | "scroll-axis-lock"
+                    | "scroll-marker-group"
+                    | "scroll-target-group"
+                    | "overflow-clip-margin"
+                    | "scrollbar-gutter"
                     | "text-overflow"
                     | "text-decoration-line"
                     | "unicode-bidi"
@@ -2450,6 +2466,9 @@ pub(crate) fn compute_element_style<'a>(
         Vec::new();
     let mut after_matches: Vec<(u8, u32, usize, &'a [(String, String)], Option<&'a str>)> =
         Vec::new();
+    let mut group_matches = Vec::new();
+    let mut marker_matches = Vec::new();
+    let mut current_matches = Vec::new();
     let mut backdrop_matches = Vec::new();
     let mut placeholder_matches = Vec::new();
     let mut first_line_matches = Vec::new();
@@ -2473,6 +2492,13 @@ pub(crate) fn compute_element_style<'a>(
             index.rules[entry.order].base_url.as_deref(),
         );
         match &entry.compiled.pseudo_element {
+            Some(PseudoElement::Other(key)) if key == "scroll-marker-group" => {
+                group_matches.push(rule)
+            }
+            Some(PseudoElement::Other(key)) if key == "scroll-marker" => marker_matches.push(rule),
+            Some(PseudoElement::Other(key)) if key == "scroll-marker:target-current" => {
+                current_matches.push(rule)
+            }
             Some(PseudoElement::Before) => before_matches.push(rule),
             Some(PseudoElement::Other(key)) if key == "backdrop" => backdrop_matches.push(rule),
             Some(PseudoElement::After) => after_matches.push(rule),
@@ -3029,6 +3055,8 @@ pub(crate) fn compute_element_style<'a>(
     // declarations for replay, in cascade order, with their original URL bases.
     let mut important_decls = Vec::new();
     let mut scroll_padding = Vec::new();
+    // A size in lh depends on the final line height, including a later font shorthand.
+    let mut line_relative_sizes = Vec::new();
     let mut apply = |style: &mut ComputedStyle,
                      prop: &str,
                      val: &str,
@@ -3082,6 +3110,21 @@ pub(crate) fn compute_element_style<'a>(
             && resolved.trim().parse::<f32>().is_ok_and(|v| v != 0.)
         {
             return;
+        }
+        if matches!(
+            prop,
+            "height" | "width" | "min-height" | "max-height" | "min-width" | "max-width"
+        ) {
+            line_relative_sizes.retain(|(key, _): &(String, f32)| key != prop);
+            if let Some(n) = resolved
+                .trim()
+                .strip_suffix("lh")
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.)
+            {
+                line_relative_sizes.push((prop.to_owned(), n));
+                return;
+            }
         }
         if prop.starts_with("scroll-padding") || prop.starts_with("scroll-margin") {
             // Logical edges need the final writing mode and direction.
@@ -3153,6 +3196,19 @@ pub(crate) fn compute_element_style<'a>(
             apply(&mut style, prop, value, None, false);
         }
     }
+    for (prop, n) in line_relative_sizes {
+        let px = n * style.line_height.unwrap_or(style.font_size * 1.2);
+        let color = style.color;
+        apply_declaration(
+            &mut style,
+            &prop,
+            &format!("{px}px"),
+            parent,
+            color,
+            inherited_color,
+            None,
+        );
+    }
     resolve_percentage_spacing(&mut style);
     resolve_border_colors(&mut style);
     for (name, value) in scroll_padding {
@@ -3161,6 +3217,14 @@ pub(crate) fn compute_element_style<'a>(
 
     if let Some(names) = style.extra_properties.get("position-try-fallbacks") {
         let mut candidates = Vec::new();
+        let mut fallback = None;
+        let evaluate = style
+            .extra_properties
+            .get("container-type")
+            .is_some_and(|s| s == "anchored")
+            && style.position == Position::Absolute
+            && parent.position != Position::Static
+            && crate::queries::definite_fit(&style, parent) == Some(false);
         for rule in names
             .split(',')
             .filter_map(|name| index.position_tries.get(name.trim()))
@@ -3181,8 +3245,15 @@ pub(crate) fn compute_element_style<'a>(
                     );
                 }
             }
+            if evaluate
+                && fallback.is_none()
+                && crate::queries::definite_fit(&candidate, parent) == Some(true)
+            {
+                fallback = Some(Arc::from(rule.name.as_str()));
+            }
             candidates.push(candidate);
         }
+        style.anchored_fallback = fallback;
         if !candidates.is_empty() {
             style.position_tries = Some(candidates.into());
         }
@@ -3264,19 +3335,33 @@ pub(crate) fn compute_element_style<'a>(
             style.display = Display::None;
         }
     }
+    // Legacy clamping only applies to a vertically oriented legacy box.
+    let legacy_box = matches!(
+        style.display_detail,
+        Some("-webkit-box" | "-webkit-inline-box")
+    ) && style
+        .extra_properties
+        .get("-webkit-box-orient")
+        .is_some_and(|v| v == "vertical");
+    if let Some(mode) = style.extra_properties.get("continue") {
+        if matches!(mode.as_str(), "collapse" | "discard")
+            || (mode == "-webkit-legacy" && legacy_box)
+        {
+            style.line_clamp = style
+                .extra_properties
+                .get("max-lines")
+                .and_then(|v| v.split_ascii_whitespace().next()?.parse().ok());
+        }
+    }
     // Vertical legacy boxes with line clamping use a single inline formatting
     // context. An anonymous flex item would lose the parent's line limit.
-    if style.line_clamp.is_some()
-        && style
-            .extra_properties
-            .get("-webkit-box-orient")
-            .is_some_and(|v| v == "vertical")
-    {
-        match style.display_detail {
-            Some("-webkit-box") => style.display = Display::Block,
-            Some("-webkit-inline-box") => style.display = Display::InlineBlock,
-            _ => {}
-        }
+    if legacy_box && (style.line_clamp.is_some() || style.auto_line_clamp()) {
+        let display = if style.display_detail == Some("-webkit-box") {
+            "flow-root"
+        } else {
+            "inline-block"
+        };
+        style.set_display(display, parent);
     }
     style.static_position_block = matches!(
         style.display,
@@ -3336,6 +3421,19 @@ pub(crate) fn compute_element_style<'a>(
                 }
             }
         }
+    }
+    if style
+        .extra_properties
+        .get("scroll-marker-group")
+        .is_some_and(|v| v != "none")
+    {
+        style.marker_group = cascade_pseudo(&style, None, &group_matches, &vars)
+            .or_else(|| Some(Box::new(initial_pseudo_style(&style))));
+    }
+    style.scroll_marker = cascade_pseudo(&style, Some(el), &marker_matches, &vars);
+    if !current_matches.is_empty() {
+        current_matches.extend(marker_matches);
+        style.current_marker = cascade_pseudo(&style, Some(el), &current_matches, &vars);
     }
     style.before = cascade_pseudo(&style, Some(el), &before_matches, &vars);
     style.after = cascade_pseudo(&style, Some(el), &after_matches, &vars);
@@ -3439,6 +3537,10 @@ fn resolve_percentage_spacing(style: &mut ComputedStyle) {
 /// custom properties, but must not repaint the originating background.
 fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     let mut ps = element_style.clone();
+    ps.marker_group = None;
+    ps.scroll_marker = None;
+    ps.current_marker = None;
+    ps.extra_properties.remove("scroll-marker-group");
     ps.background_color = None;
     ps.background_alpha = 255;
     ps.bg_is_currentcolor = false;
@@ -3656,7 +3758,8 @@ pub fn compute_pseudo_style(
     // equals the requested key. Mirror `cascade_node`'s bucketed lookup.
     let mut matches: Vec<(u8, u32, usize, &[(String, String)], Option<&str>)> = Vec::new();
     for entry in candidate_entries(&index, &el) {
-        if !matches!(&entry.compiled.pseudo_element, Some(pe) if pe.key() == pseudo_key) {
+        if !matches!(&entry.compiled.pseudo_element, Some(pe) if crate::overflow::same_pseudo(element_style,&pe.key(),pseudo_key))
+        {
             continue;
         }
         if !index.matches(doc, node_id, entry) {

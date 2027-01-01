@@ -959,6 +959,31 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
                             after_pe = n;
                             Some(PseudoElement::Other(key))
                         }
+                        "scroll-button" | "scroll-marker" if double_colon => {
+                            let mut key = pseudo_element_key(&pe_name_l, pe_arg.as_deref())?;
+                            let state = chars[after_pe..]
+                                .iter()
+                                .collect::<String>()
+                                .to_ascii_lowercase();
+                            if !state.is_empty() {
+                                let valid = match state.as_str() {
+                                    ":focus" | ":active" | ":hover" | ":focus-visible"
+                                    | ":focus-within" => true,
+                                    ":enabled" | ":disabled" => pe_name_l == "scroll-button",
+                                    ":target-before" | ":target-after" | ":target-current" => {
+                                        pe_name_l == "scroll-marker"
+                                    }
+                                    _ => false,
+                                };
+                                if !valid {
+                                    return None;
+                                }
+                                spec.b += 1;
+                                key.push_str(&state);
+                                after_pe = n;
+                            }
+                            Some(PseudoElement::Other(key))
+                        }
                         "slotted" if double_colon => {
                             let arg = pe_arg.as_deref()?.trim();
                             let tail: String = chars[after_pe..].iter().collect();
@@ -1133,6 +1158,9 @@ pub(crate) fn pseudo_element_key(name: &str, arg: Option<&str>) -> Option<String
     let plain: &[&str] = &[
         "first-line",
         "first-letter",
+        "scroll-marker",
+        "scroll-marker-group",
+        "column",
         "marker",
         "placeholder",
         "selection",
@@ -1147,6 +1175,7 @@ pub(crate) fn pseudo_element_key(name: &str, arg: Option<&str>) -> Option<String
     ];
 
     match arg {
+        Some(raw) if name == "scroll-button" => crate::overflow::scroll_button(raw),
         Some(raw) => {
             if !functional.contains(&name) {
                 return None; // a non-functional pseudo got an argument → invalid
@@ -3029,7 +3058,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          h5 { font-size: 0.83em; font-weight: bold; display: block; margin: 1.67em 0 }
          h6 { font-size: 0.67em; font-weight: bold; display: block; margin: 2.33em 0 }
          p { display: block; margin: 1em 0 }
-         img, canvas, video { overflow: clip }
+         img, canvas, video, iframe, embed, object, audio { overflow: clip; overflow-clip-margin: content-box }
          svg { forced-color-adjust: none }
          div { display: block }
          section { display: block }

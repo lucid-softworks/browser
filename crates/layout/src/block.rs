@@ -423,6 +423,7 @@ pub(crate) fn layout_block(
         measurer,
         None,
         BlockBasis {
+            shares_flow: false,
             width: containing.width,
             definite_height: containing.height > 0.,
             fit_button: false,
@@ -434,6 +435,7 @@ pub(crate) fn layout_block(
 // block used to resolve percentage sizes.
 #[derive(Clone, Copy)]
 struct BlockBasis {
+    shares_flow: bool,
     width: f32,
     definite_height: bool,
     // Only normal block flow sizes the control here. Flex and grid
@@ -595,6 +597,38 @@ fn layout_block_beside_floats(
     // block for its absolutely-positioned descendants. Update the context's `positioned` rect to
     // this box's padding box for children.
     let mut child_ctx = ctx.for_children(boxx, styles);
+    boxx.clamp_lines = 0;
+    boxx.was_clamped = false;
+    if basis.shares_flow {
+        child_ctx.clamp = ctx.clamp.map(|mut clamp| {
+            if let Some(end) = &mut clamp.end {
+                *end -= padding.bottom + border.bottom + margin.bottom;
+            }
+            clamp
+        });
+    }
+    if let Some((owner, cs)) = boxx
+        .node
+        .zip(style_of(boxx, styles))
+        .filter(|(_, cs)| cs.line_clamp.is_some() || cs.auto_line_clamp())
+    {
+        let mut end = None;
+        if cs.auto_line_clamp() {
+            let limit = clamp_height(
+                boxx,
+                definite_content_h.unwrap_or(f32::INFINITY),
+                containing.height,
+                styles,
+            );
+            end = limit.is_finite().then_some(y + limit);
+        }
+        child_ctx.clamp = Some(crate::sizing::LineClamp {
+            owner,
+            remaining: cs.line_clamp.unwrap_or(u32::MAX),
+            end,
+            more: false,
+        });
+    }
     if boxx.style.quirks_body {
         // Quirks tables and floats can use the viewport minus the body's own vertical
         // edges. Do not make the auto body definite for other descendants.
@@ -1104,12 +1138,28 @@ fn layout_block_children_with_floats(
     if let Some(outer) = outer.as_deref() {
         floats.inherit_floats(outer);
     }
-    for child in &mut boxx.children {
+    let last_flow = ctx.clamp.and_then(|_| {
+        boxx.children
+            .iter()
+            .rposition(|child| !is_out_of_flow(child, styles) && !child.style.is_legend)
+    });
+    let mut first_hidden = None;
+    for (index, child) in boxx.children.iter_mut().enumerate() {
         if is_out_of_flow(child, styles) {
             continue; // resolved separately; takes no space in flow
         }
         if child.style.is_legend {
             continue; // already laid out in the block-start border above
+        }
+        let mut ctx = ctx;
+        if let Some(clamp) = &mut ctx.clamp {
+            clamp.remaining = clamp.remaining.saturating_sub(boxx.clamp_lines);
+            if boxx.was_clamped || clamp.remaining == 0 {
+                first_hidden = Some(index);
+                boxx.was_clamped = true;
+                break;
+            }
+            clamp.more |= last_flow.is_some_and(|last| last > index);
         }
 
         if let Some(cs) = style_of(child, styles) {
@@ -1265,6 +1315,7 @@ fn layout_block_children_with_floats(
             resolve_padding(child, cs, content.width);
         }
         let mut alignment_width = containing.width;
+        let mut shares_flow = matches!(child.content, BoxContent::Anonymous);
         match &child.content {
             BoxContent::Block => {
                 let display = display_of(child, styles);
@@ -1278,7 +1329,13 @@ fn layout_block_children_with_floats(
                             || s.contain_width
                             || s.contain_height
                     });
+                shares_flow = block
+                    && !independent
+                    && !child.anonymous_table
+                    && !style_of(child, styles)
+                        .is_some_and(|cs| cs.line_clamp.is_some() || cs.auto_line_clamp());
                 let basis = BlockBasis {
+                    shares_flow,
                     width: containing.width,
                     definite_height: definite_cb_height,
                     fit_button: child.style.is_button && (block || flex_or_grid),
@@ -1432,6 +1489,14 @@ fn layout_block_children_with_floats(
                 );
             }
         }
+        if ctx.clamp.is_some() && shares_flow {
+            boxx.clamp_lines = boxx.clamp_lines.saturating_add(child.clamp_lines);
+            boxx.was_clamped |= child.was_clamped;
+            if child.was_clamped && child.clamp_lines == 0 {
+                first_hidden = Some(index);
+                break;
+            }
+        }
         offset_split(child);
         // A run of empty inline boxes produces no line box. Leave its
         // position after the preceding margin without breaking adjacency.
@@ -1536,6 +1601,15 @@ fn layout_block_children_with_floats(
     }
     // at_start stays true across a chain of empty, adjoining blocks. Record
     // that result for the parent instead of walking the subtree again.
+    if let Some(first) = first_hidden {
+        // Out-of-flow siblings whose containing block survives the clamp are
+        // still positioned in the normal positioned-descendant pass.
+        let mut index = 0;
+        boxx.children.retain(|child| {
+            index += 1;
+            index <= first || is_out_of_flow(child, styles)
+        });
+    }
     boxx.children_collapse_through = at_start
         && style_of(boxx, styles).is_some_and(|s| {
             s.display == style::Display::Block
@@ -1729,6 +1803,14 @@ pub(crate) fn layout_multicol(
             .any(|child| float_of(child, styles) != style::Float::None)
     {
         return layout_block_children(boxx, ctx, styles, measurer);
+    }
+    // In the continuous layout pass the last allowed fragment ends
+    // after all the available columns, not at the first column break.
+    let mut ctx = ctx;
+    if let Some(clamp) = &mut ctx.clamp {
+        if let Some(end) = &mut clamp.end {
+            *end += n.saturating_sub(1) as f32 * content.height;
+        }
     }
     let gap = cs.column_gap;
     let col_width = ((content.width - gap * n.saturating_sub(1) as f32) / n as f32).max(0.0);

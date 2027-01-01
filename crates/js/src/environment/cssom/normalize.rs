@@ -137,6 +137,12 @@ pub(super) fn font_size_adjust(value: &str) -> Option<String> {
 }
 
 pub(super) fn value(name: &str, v: &str) -> String {
+    if let Some(value) = style::overflow::value(name, v, None) {
+        return value;
+    }
+    if let Some(value) = style::line_clamp::longhand(name, v) {
+        return value;
+    }
     if v.to_ascii_lowercase().starts_with("calc-size(") && !substitutions(v) {
         return size::serialize(name, &v.to_ascii_lowercase()).unwrap_or_default();
     }

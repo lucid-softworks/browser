@@ -1320,6 +1320,9 @@ pub(crate) fn layout_flex_with_height(
             };
             if !ctx.measuring_flex {
                 layout_item_contents_with_height(child, ctx, styles, measurer, final_height);
+                // Offsets move the finished item without changing the flex
+                // line's main advances or the alignment of its siblings.
+                apply_relative_offset(child, content, &ctx, styles, definite_height.is_some());
             }
 
             if main_horizontal {

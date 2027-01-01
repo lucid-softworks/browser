@@ -308,9 +308,9 @@ pub(crate) fn deepest_box_at(b: &layout::LayoutBox, x: f32, y: f32) -> Option<&l
         }
     }
     let target = b.pointer_node().map(|_| b);
-    // A clipping box prevents descendants outside its padding box from receiving pointer input.
+    // Pointer input follows the same visual clip edge as the painter.
     if b.style.has_overflow_clip() {
-        let r = b.dimensions.padding_box();
+        let r = b.overflow_clip_geometry().0;
         let [clip_x, clip_y] = b.style.overflow_clip_axes();
         if (clip_x && (x < r.x || x >= r.x + r.width))
             || (clip_y && (y < r.y || y >= r.y + r.height))

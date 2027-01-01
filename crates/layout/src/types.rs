@@ -183,10 +183,20 @@ pub enum BackgroundBox {
     Content,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OverflowClipMargin {
+    Content(f32),
+    Padding(f32),
+    Border(f32),
+}
+
 /// Gradient / box-shadow / transform paint data, kept behind an `Option<Box<…>>` on [`PaintStyle`]
 /// so unstyled boxes (the overwhelming majority) carry only a null pointer and never allocate.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PaintExtras {
+    pub overflow_clip_margin: Option<OverflowClipMargin>,
+    /// The last background layer supplies the clip for the solid color.
+    pub color_clip: Option<BackgroundBox>,
     /// Caption extents at the top and bottom of a table wrapper. The grid
     /// paints its own border and background inside these extents.
     pub table_captions: Option<(f32, f32)>,
@@ -412,6 +422,10 @@ pub struct LayoutBox {
     /// End of the final horizontal line, relative to the content box.
     /// Positioned siblings need the line origin before vertical alignment.
     pub(crate) last_line_end: Option<(f32, f32)>,
+    /// Line boxes contributed to a surrounding clamp scope, excluding
+    /// nested formatting contexts, and whether content was discarded.
+    pub(crate) clamp_lines: u32,
+    pub(crate) was_clamped: bool,
     /// Baseline of the last middle-aligned line relative to the content top.
     /// Its children may all be atomic, leaving no text leaf to measure.
     pub(crate) middle_baseline: Option<f32>,
@@ -480,11 +494,46 @@ pub enum BoxOrigin {
     Before(dom::NodeId),
     After(dom::NodeId),
     Marker(dom::NodeId),
+    ScrollMarkerGroup(dom::NodeId),
+    ScrollMarker(dom::NodeId, bool),
     BeforeImage(dom::NodeId, usize),
     AfterImage(dom::NodeId, usize),
 }
 
 impl LayoutBox {
+    /// Clip descendants against the specified visual box. The second result is
+    /// the inset from the border edge, used to adjust each corner radius.
+    pub fn overflow_clip_geometry(&self) -> (Rect, Edges) {
+        let d = &self.dimensions;
+        let Some(margin) = self
+            .style
+            .extras
+            .as_deref()
+            .and_then(|e| e.overflow_clip_margin)
+        else {
+            return (d.padding_box(), d.border);
+        };
+        let (base, offset) = match margin {
+            OverflowClipMargin::Content(px) => (d.content, px),
+            OverflowClipMargin::Padding(px) => (d.padding_box(), px),
+            OverflowClipMargin::Border(px) => (d.border_box(), px),
+        };
+        let clip = Rect {
+            x: base.x - offset,
+            y: base.y - offset,
+            width: (base.width + 2. * offset).max(0.),
+            height: (base.height + 2. * offset).max(0.),
+        };
+        let border = d.border_box();
+        let inset = Edges {
+            left: clip.x - border.x,
+            top: clip.y - border.y,
+            right: border.x + border.width - clip.x - clip.width,
+            bottom: border.y + border.height - clip.y - clip.height,
+        };
+        (clip, inset)
+    }
+
     /// Text inside a pointer-transparent span can still hit the enclosing
     /// inline. Split block margins are handled separately by HitRegions.
     pub fn pointer_node(&self) -> Option<dom::NodeId> {
@@ -537,6 +586,8 @@ impl LayoutBox {
             trailing_space: false,
             ends_with_break: false,
             last_line_end: None,
+            clamp_lines: 0,
+            was_clamped: false,
             middle_baseline: None,
             inline_font_box: None,
             sticky_travel: 0.,
