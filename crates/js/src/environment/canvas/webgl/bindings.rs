@@ -1,12 +1,13 @@
 use super::*;
 macro_rules! constants {
     ($($k:ident=$v:expr),* $(,)?) => {
-        $(const $k:i32=$v;)*
+        $(pub(super) const $k:i32=$v;)*
         pub(super) const CONSTANTS:&[(&str,i32)]=&[$((stringify!($k),$k)),*];
     }
 }
 constants!(
     NO_ERROR = 0,
+    CONTEXT_LOST_WEBGL = 0x9242,
     INVALID_ENUM = super::INVALID_ENUM,
     INVALID_OPERATION = super::INVALID_OPERATION,
     INVALID_VALUE = super::INVALID_VALUE,
@@ -52,6 +53,7 @@ pub(super) const METHODS: &[(&str, usize)] = &[
     ("getParameter", 1),
     ("getContextAttributes", 0),
     ("getError", 0),
+    ("isContextLost", 0),
     ("clearColor", 4),
     ("clearDepth", 1),
     ("clear", 1),
@@ -94,6 +96,7 @@ impl Gl {
                 Value::str("WebGL GLSL ES 1.0 (Browser experimental subset)")
             }
             VENDOR => Value::str("Lucid Softworks"),
+            RENDERER if self.surface.gpu.is_some() => Value::str("Browser GPU rasterizer"),
             RENDERER => Value::str("Browser CPU rasterizer"),
             MAX_VERTEX_ATTRIBS => Num(MAX_ATTRIBUTES as f64),
             RED_BITS | GREEN_BITS | BLUE_BITS | ALPHA_BITS => Num(8.),
@@ -125,6 +128,7 @@ impl Gl {
             "getSupportedExtensions" => {
                 return Ok(ctx.make_array(vec![Value::str("OES_element_index_uint")]))
             }
+            "isContextLost" => return Ok(Bool(false)),
             "getError" => return Ok(Num(std::mem::take(&mut self.error).into())),
             "getParameter" => {
                 let key = number(ctx, a)?;
@@ -198,6 +202,10 @@ impl Gl {
                     return self.fail(INVALID_OPERATION);
                 }
                 let mut out = vec![0; len as usize];
+                if !self.surface.sync() {
+                    self.lose();
+                    return Ok(Undefined);
+                }
                 self.surface.read([x, y, w, h], &mut out);
                 if !ctx.typed_array_set_bytes(dest, &out) {
                     return self.fail(INVALID_OPERATION);
