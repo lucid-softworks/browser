@@ -76,6 +76,8 @@ pub struct Favicon {
 /// A decoded raster image ready to blit: straight-alpha RGBA8 pixels plus dimensions.
 #[derive(Clone)]
 struct DecodedImage {
+    /// Lazily filtered half-size raster, shared across paints.
+    half: std::sync::OnceLock<std::sync::Arc<DecodedImage>>,
     /// Intrinsic geometry when the sample dimensions cannot describe the SVG.
     vector_size: Option<layout::VectorSize>,
     /// Standalone SVG artwork can be redrawn for layout or WebGL without refetching.
@@ -86,6 +88,13 @@ struct DecodedImage {
     h: u32,
 }
 
+struct BoxBackground {
+    bitmap: DecodedImage,
+    border: layout::Edges,
+    layers: Vec<style::BgImage>,
+    source: Option<std::sync::Weak<DecodedImage>>,
+}
+
 struct CanvasBackground {
     node: dom::NodeId,
     bitmap: DecodedImage,
@@ -93,7 +102,7 @@ struct CanvasBackground {
     repeat_y: bool,
 }
 
-type GeneratedImages = HashMap<layout::BoxOrigin, std::sync::Arc<DecodedImage>>;
+type GeneratedImages = HashMap<layout::BoxOrigin, (String, std::sync::Arc<DecodedImage>)>;
 type PageImages = HashMap<dom::NodeId, std::sync::Arc<DecodedImage>>;
 
 fn vector_image_sizes(images: &PageImages) -> HashMap<dom::NodeId, layout::VectorSize> {
@@ -143,8 +152,10 @@ enum LoadState {
 /// Cached cascade+layout result, reused across renders when only the scroll offset changes.
 /// Invalidated on navigation (`load_url`) and when the device viewport size changes.
 struct LayoutCache {
-    /// CSS content overrides only the painted pixels, never currentSrc or canvas reads.
-    content_images: PageImages,
+    /// Active UTF-16 selection end used to place the focused control's caret.
+    caret_offset: Option<usize>,
+    auto_boxes: Vec<visibility::AutoBox>,
+    /// CSS content supplies replacement pixels without mutating currentSrc or canvas data.
     generated_images: GeneratedImages,
     /// Keep the original snapshot until the next layout opportunity, even
     /// when several observer callbacks supply edits in the same turn.
@@ -174,6 +185,7 @@ struct LayoutCache {
     viewport_x_hidden: bool,
     content_h: f32,
     viewport_scroll_hidden: bool,
+    scrollbar_hidden: bool,
     /// The cascade's computed styles (kept so SVG rasterization can read inline `<svg>` shapes'
     /// CSS `fill`/`stroke` and forced-colors state, which aren't carried on the layout tree).
     styles: std::collections::HashMap<dom::NodeId, style::ComputedStyle>,
@@ -253,6 +265,7 @@ pub struct Engine {
     script_fonts: font::script::ScriptFonts,
     active_fonts: Option<HashMap<String, SystemFont>>,
     scroll_x: f32,
+    scrollbars: lifecycle::OverlayScrollbars,
     /// Vertical scroll offset of the page content, in device pixels (0 = top). Clamped to
     /// the laid-out document height during `render`.
     scroll_y: f32,
@@ -267,6 +280,7 @@ pub struct Engine {
     forced_colors: bool,
     /// Cached layout tree so scrolling only re-paints (no re-cascade / re-layout).
     layout_cache: Option<LayoutCache>,
+    skipped_content: HashMap<dom::NodeId, (f32, f32)>,
     /// Element scroll offsets already applied to the cached layout tree, in device pixels.
     /// The JS session owns the CSSOM values; before paint we translate each scroll container's
     /// descendants by the delta from this map.
@@ -287,10 +301,11 @@ pub struct Engine {
     /// The node currently under the pointer (most recent `dispatch_move` hit). Used so hover events
     /// (mouseover/out, mouseenter/leave) fire only on transitions. Cleared on navigation.
     hovered_node: Option<dom::NodeId>,
-    /// IntersectionObserver change-tracking: last `isIntersecting` flag per (observerId, nodeId).
-    /// An IO callback fires only on the initial observation and whenever this flips. Cleared on
-    /// navigation.
-    prev_intersecting: HashMap<(u64, usize), bool>,
+    /// Last pointer location in viewport pixels and the scroll offset used for its hit test.
+    pointer_position: Option<(f32, f32)>,
+    pointer_scroll: (f32, f32),
+    /// Observations fire on first delivery, intersection changes and ratio threshold crossings.
+    prev_intersecting: HashMap<(u64, usize), (bool, usize)>,
     /// ResizeObserver change-tracking: last reported (width, height) per (observerId, nodeId). A RO
     /// callback fires on the initial observation and whenever the size changes. Cleared on navigation.
     prev_size: HashMap<(u64, usize), (f32, f32)>,
@@ -332,7 +347,7 @@ pub struct Engine {
     fixed_bg_scroll: Option<f32>,
     transparent_canvas: bool,
     gpu_paint: bool,
-    bg_bitmaps: HashMap<layout::BoxOrigin, DecodedImage>,
+    bg_bitmaps: HashMap<layout::BoxOrigin, BoxBackground>,
     /// The root/body `background-image` propagated to the viewport (CSS background propagation),
     /// composed at the full viewport size. Painted on the canvas after the background color; the
     /// originating box does not paint it. `None` when no root/body background image is set.
@@ -376,6 +391,7 @@ mod resources;
 mod scripting;
 mod text_helpers;
 mod traversal;
+mod visibility;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use js::ScriptAllocator;
@@ -1656,6 +1672,55 @@ mod tests {
     }
 
     #[test]
+    fn location_redirect_during_load_replaces_the_intermediate_entry() {
+        let mut e = load_rendered(
+            "<script>location.href = 'https://example.org/results'</script>",
+            "browser_location_redirect.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.take_navigation_request(),
+            Some(("https://example.org/results".into(), true))
+        );
+        e.console_eval("location.assign('https://example.org/next')");
+        assert_eq!(
+            e.take_navigation_request(),
+            Some(("https://example.org/next".into(), false))
+        );
+    }
+
+    #[test]
+    fn load_handler_redirects_replace_history_until_the_next_task() {
+        for (index, (code, replace)) in [
+            ("onload = () => location.assign('/end')", true),
+            ("onpageshow = () => location.href = '/end'", true),
+            (
+                "onload = () => queueMicrotask(() => location.href = '/end')",
+                true,
+            ),
+            (
+                "onload = () => setTimeout(() => location.href = '/end', 0)",
+                false,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut e = load_rendered(
+                &format!("<script>window.addEventListener('load', () => window.phase = document.readyState); {code}</script>"),
+                &format!("browser_load_navigation_{index}.html"),
+                320, 200,
+            );
+            e.tick();
+            assert_eq!(e.console_eval("window.phase"), "complete", "{code}");
+            let (url, actual) = e.take_navigation_request().expect(code);
+            assert!(url.ends_with("/end"), "{url}");
+            assert_eq!(actual, replace, "{code}");
+        }
+    }
+
+    #[test]
     fn location_reload_requests_current_url_without_appending_history() {
         let mut e = load_rendered(
             "<body><script>window.ready = true</script></body>",
@@ -2005,6 +2070,80 @@ mod tests {
                 "color(xyz-d65 0.5 0 0) color(xyz-d65 0.5 0 0)"
             ]
         );
+    }
+
+    #[test]
+    fn blurred_text_shadow_spreads_glyph_coverage_and_respects_clipping() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0;background:white;color:white}
+            div{width:40px;overflow:hidden;font:32px/50px sans-serif;text-shadow:16px 0 6px red}
+            </style><div>M</div>"#,
+            "blurred_text_shadow.html",
+            100,
+            60,
+        );
+        let frame = e.render();
+        let pixels = frame.pixels.as_chunks::<4>().0;
+        assert!(pixels
+            .iter()
+            .any(|p| p[0] == 255 && p[1] < 220 && p[1] == p[2]));
+        assert!(pixels
+            .iter()
+            .enumerate()
+            .all(|(i, p)| i % 100 < 40 || p[..3] == [255; 3]));
+    }
+
+    #[test]
+    fn fixed_gradient_composites_over_scrolling_background() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0;background:#7289fc;height:2000px}
+            section{position:fixed;inset:0;overflow:hidden}
+            article{height:256px;background:linear-gradient(transparent,rgba(0,0,0,.6))}
+            </style><section><article></article></section>"#,
+            "fixed-gradient.html",
+            100,
+            300,
+        );
+        let fb = e.render();
+        // Each row of the transparent surface has one 8-bit alpha value.
+        // Check a full dither period, including rows near stop boundaries.
+        for (y, rgb) in [
+            (4, [112, 135, 249]),
+            (7, [112, 134, 248]),
+            (10, [111, 133, 246]),
+            (70, [95, 114, 210]),
+            (129, [79, 95, 176]),
+            (255, [45, 55, 101]),
+            (270, [114, 137, 252]),
+        ] {
+            for x in 0..8 {
+                let i = y * fb.stride as usize + 4 * x;
+                assert_eq!(&fb.pixels[i..i + 3], &rgb, "at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn gradient_layers_keep_their_individual_painting_areas() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}
+            div{width:40px;height:40px;padding:5px;border:5px solid transparent;
+                background:linear-gradient(red,red) content-box,
+                           linear-gradient(blue,blue) padding-box padding-box,
+                           linear-gradient(green,green) border-box}</style><div></div>"#,
+            "gradient-layer-boxes.html",
+            100,
+            80,
+        );
+        let fb = e.render();
+        let pixel = |x: usize| &fb.pixels[30 * fb.stride as usize + 4 * x..][..3];
+        assert_eq!(pixel(2), &[0, 128, 0]);
+        assert_eq!(pixel(7), &[0, 0, 255]);
+        assert_eq!(pixel(12), &[255, 0, 0]);
+        e.console_eval("document.querySelector('div').style.backgroundClip='border-box'");
+        let fb = e.render();
+        assert_eq!(&fb.pixels[30 * fb.stride as usize + 8..][..3], &[255, 0, 0]);
     }
 
     #[test]
@@ -3157,6 +3296,33 @@ mod tests {
     }
 
     #[test]
+    fn stationary_pointer_changes_hover_after_scrolling_without_a_mousemove() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}div{height:200px}div:hover{background:lime}</style>
+            <div id=a></div><div id=b></div><script>
+            window.events=[];
+            for(const name of ['mouseenter','mouseleave','mousemove'])
+              for(const item of document.querySelectorAll('div'))
+                item.addEventListener(name,()=>events.push(item.id+name));
+            </script>"#,
+            "scroll_hover.html",
+            300,
+            200,
+        );
+        e.dispatch_move(10., 20.);
+        e.render();
+        e.scroll_at(10., 20., 200.);
+        e.render();
+        assert_eq!(px_at(&e, 10, 20), (0, 255, 0));
+        assert_eq!(
+            e.console_eval("events.join()"),
+            "amouseenter,amousemove,amouseleave,bmouseenter"
+        );
+        e.render();
+        assert_eq!(e.console_eval("events.length"), "4");
+    }
+
+    #[test]
     fn horizontal_viewport_scroll_moves_links_and_preserves_fixed_controls() {
         let mut e = load_rendered(
             r#"<!doctype html><body style="margin:0;height:600px">
@@ -3169,7 +3335,7 @@ mod tests {
         e.console_eval("window.scrollTo(900,100)");
         e.apply_pending_scroll();
         e.render();
-        assert_eq!(e.console_eval("[scrollX,pageXOffset,scrollY,document.body.scrollWidth,product.getBoundingClientRect().left,document.elementFromPoint(210,60).id,document.elementFromPoint(10,10).id].join()"),"400,400,100,700,200,product,pin");
+        assert_eq!(e.console_eval("[scrollX,pageXOffset,scrollY,document.documentElement.scrollWidth,document.body.scrollWidth,product.getBoundingClientRect().left,document.elementFromPoint(210,60).id,document.elementFromPoint(10,10).id].join()"),"400,400,100,700,300,200,product,pin");
         e.console_eval("scrollBy({left:-100})");
         e.apply_pending_scroll();
         e.render();
@@ -3188,6 +3354,39 @@ mod tests {
             e.take_navigation_request().unwrap().0,
             "https://example.org/"
         );
+    }
+
+    #[test]
+    fn scroll_extents_follow_descendant_edits_between_offset_reads() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}section{width:90px;height:40px;overflow:auto;border:3px solid}</style>
+            <section><div style="width:125px;height:60px"></div></section>"#,
+            "browser_scroll_extents_after_edit.html",
+            320,
+            200,
+        );
+        let read="(()=>{let s=document.querySelector('section');return [s.offsetWidth,s.clientWidth,s.scrollWidth,s.scrollHeight,s.offsetTop,s.scrollWidth].join()})()";
+        assert_eq!(e.console_eval(read), "96,90,125,60,0,125");
+        e.console_eval("document.querySelector('div').style.cssText='width:220px;height:75px'");
+        assert_eq!(e.console_eval(read), "96,90,220,75,0,220");
+        e.console_eval("document.querySelector('div').remove()");
+        assert_eq!(e.console_eval(read), "96,90,90,40,0,90");
+    }
+
+    #[test]
+    fn body_scroll_area_excludes_overflow_positioned_outside_it() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0;height:600px">
+            <section><div style="position:absolute;left:600px;top:650px;width:100px;height:50px"></div></section>
+            <div style="position:fixed;left:900px;top:900px;width:80px;height:80px"></div>"#,
+            "body_scroll_area.html",
+            300,
+            200,
+        );
+        let metrics = "[document.body.scrollWidth,document.body.scrollHeight,document.documentElement.scrollWidth,document.documentElement.scrollHeight].join()";
+        assert_eq!(e.console_eval(metrics), "300,600,700,700");
+        e.console_eval("document.body.style.position='relative'");
+        assert_eq!(e.console_eval(metrics), "700,700,700,700");
     }
 
     #[test]
@@ -3276,6 +3475,54 @@ mod tests {
             e.render();
             assert_eq!(e.console_eval("scrollY"), "0");
         }
+    }
+
+    #[test]
+    fn wheel_dispatches_both_axes_before_default_scroll() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0;height:5000px}div{height:500px}</style><div id="target"></div><script>
+window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefault();seen.push([e.type,e.constructor.name,e.clientX,e.clientY,e.deltaX,e.deltaY,e.deltaMode,e.cancelable,e.defaultPrevented,e.isTrusted,e.target.id].join('|'))},{passive:false});
+</script>"#,
+            "wheel-default.html",
+            300,
+            200,
+        );
+        e.set_viewport(300, 200, 2.);
+        e.render();
+        e.wheel_at(40., 60., 14., 320.);
+        e.render();
+        assert_eq!(
+            e.console_eval("seen[0]"),
+            "wheel|WheelEvent|20|30|7|160|0|true|true|true|target"
+        );
+        assert_eq!(e.scroll_y, 0.);
+        e.wheel_at(40., 60., 14., 320.);
+        e.render();
+        assert_eq!(
+            e.console_eval("seen[1]"),
+            "wheel|WheelEvent|20|30|7|160|0|true|false|true|target"
+        );
+        assert_eq!(e.scroll_y, 320.);
+    }
+
+    #[test]
+    fn wheel_geometry_retargets_before_the_next_paint() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}div{height:200px}</style>
+            <div id="first"></div><div id="second"></div><script>
+            window.seen=[]; document.addEventListener("wheel",e=>seen.push(e.target.id+"@"+scrollY));
+            </script>"#,
+            "wheel-geometry.html",
+            300,
+            200,
+        );
+        e.wheel_at(40., 50., 0., 500.);
+        e.prepare_wheel_input();
+        assert!(e.framebuffer().is_none());
+        e.wheel_at(40., 50., 0., -100.);
+        e.prepare_wheel_input();
+        assert_eq!(e.console_eval("seen.join()"), "first@0,second@200");
+        assert_eq!(e.console_eval("scrollY"), "100");
     }
 
     #[test]
@@ -3933,6 +4180,82 @@ mod tests {
                 "3 1 1 1 invalid",
                 "1 1"
             ]
+        );
+    }
+
+    #[test]
+    fn auto_inline_block_counts_border_box_padding_once_and_respects_resets() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            div,span { display:inline-block }
+            input { width:120px; padding:0 10px; box-sizing:border-box }
+            span { width:24px; padding:0 4px 0 10% }
+            #a { padding:initial } #b { padding-inline:unset }
+            </style><div><input><span id="a"></span><span id="b"></span></div>"#,
+            "browser_intrinsic_form_width.html",
+            400,
+            200,
+        );
+        assert_eq!(e.console_eval("Array.from(document.querySelectorAll('div,input,span')).map(e=>e.offsetWidth).join()"), "168,120,24,24");
+    }
+
+    #[test]
+    fn constructed_sheet_retains_line_clamp_declarations() {
+        let mut e = load_rendered(
+            r#"<!doctype html><div></div><script>
+            const root=document.querySelector('div').attachShadow({mode:'open'});
+            root.innerHTML='<a>Lots of text to wrap onto several lines and overflow a small box</a>';
+            const sheet=new CSSStyleSheet();
+            sheet.replaceSync('a{display:-webkit-box;width:90px;line-height:24px;overflow:hidden;-webkit-box-orient:vertical;-webkit-line-clamp:var(--lines,2)}');
+            root.adoptedStyleSheets=[sheet];
+            </script>"#,
+            "browser_constructed_clamp.html",
+            400,
+            240,
+        );
+        assert_eq!(e.console_eval("root.querySelector('a').offsetHeight"), "48");
+    }
+
+    #[test]
+    fn clamped_headline_with_positioned_pseudo_keeps_line_limit() {
+        let mut e = load_rendered_with_inter(
+            r#"<!doctype html><style>
+            div { width:200px; display:flex; flex-direction:column }
+            a { display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical;
+                overflow:hidden; font:20px/26px sans-serif }
+            a::after { content:""; position:absolute; inset:0 }
+            </style><div><a>This headline has so many words it should be clipped after three
+            lines and the rest is hidden from sight entirely</a></div>"#,
+            "browser_clamped_headline.html",
+            400,
+            250,
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('a').offsetHeight"),
+            "78"
+        );
+    }
+
+    #[test]
+    fn absolute_svg_in_split_inline_uses_positioned_card() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body { margin: 0 }
+            section { display: inline-block; position: relative; width: 186px; height: 136px }
+            svg { position: absolute; right: 5px; bottom: 5px; width: 24px; height: 24px }
+            </style><section><span><h2>Title</h2><a href="/article"><svg viewBox="0 0 24 24">
+            <rect width="24" height="24"/></svg></a></span></section>"#,
+            "browser_split_inline_badge.html",
+            400,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("var r=document.querySelector('svg').getBoundingClientRect(); [r.x,r.y,r.width,r.height].join()"),
+            "157,107,24,24"
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(169,119).closest('a').getAttribute('href')"),
+            "/article"
         );
     }
 
@@ -5641,6 +5964,48 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_selection_extends_from_anchor_and_deletes_words() {
+        let mut e = load_rendered(
+            r#"<body><textarea id="q">rust lang</textarea><script>
+            document.addEventListener('input', e => window.kind = e.inputType);
+            </script>"#,
+            "query-keyboard-selection.html",
+            400,
+            200,
+        );
+        e.console_eval("q.focus(); q.setSelectionRange(9,9)");
+        let press = |e: &mut Engine, key: &str, shift, ctrl| {
+            e.dispatch_key_input(
+                key,
+                key,
+                KeyInput {
+                    shift,
+                    ctrl,
+                    ..Default::default()
+                },
+            );
+            e.console_eval("[q.selectionStart,q.selectionEnd,q.selectionDirection].join()")
+        };
+        assert_eq!(press(&mut e, "ArrowLeft", true, false), "8,9,backward");
+        assert_eq!(press(&mut e, "ArrowLeft", true, false), "7,9,backward");
+        assert_eq!(press(&mut e, "ArrowRight", false, false), "9,9,forward");
+        assert_eq!(press(&mut e, "ArrowLeft", false, true), "5,5,forward");
+        assert_eq!(press(&mut e, "Home", true, false), "0,5,backward");
+        assert_eq!(press(&mut e, "End", true, false), "5,9,forward");
+        assert_eq!(press(&mut e, "a", false, true), "0,9,forward");
+        press(&mut e, "ArrowRight", false, false);
+        assert_eq!(press(&mut e, "Backspace", false, true), "5,5,forward");
+        assert_eq!(
+            e.console_eval("[q.value,kind].join()"),
+            "rust ,deleteWordBackward"
+        );
+        e.console_eval("q.value='a👩‍💻b'; q.setSelectionRange(1,1)");
+        assert_eq!(press(&mut e, "ArrowRight", true, false), "1,6,forward");
+        press(&mut e, "Delete", false, false);
+        assert_eq!(e.console_eval("q.value"), "ab");
+    }
+
+    #[test]
     fn text_edits_follow_the_caret_and_replace_selected_ranges() {
         let mut e = load_rendered(
             r#"<body><input id="query" type="search"><textarea id="area"></textarea>
@@ -5839,6 +6204,109 @@ mod tests {
             e.console_eval("document.querySelector('nav button').closest('nav').textContent");
         for item in ["Features", "Agents", "Sandboxes", "Templates"] {
             assert!(menu.contains(item), "{menu}");
+        }
+    }
+
+    #[test]
+    fn pointer_focus_transfers_without_keyboard_ring_until_keydown() {
+        let mut e = load_rendered(
+            r#"<style>body{margin:0;background:white}
+            button{display:block;width:60px;height:30px;background:blue;border:0}
+            button:focus-visible{background:red}</style>
+            <button onclick="document.querySelector('#tile').focus()">Open</button>
+            <button id="tile"></button><input>"#,
+            "pointer-focus-visible.html",
+            200,
+            100,
+        );
+        e.dispatch_mouse("mousedown", 10., 10.);
+        e.dispatch_mouse("mouseup", 10., 10.);
+        e.dispatch_click(10., 10.);
+        e.render();
+        assert_eq!(e.console_eval("document.activeElement.id"), "tile");
+        assert_eq!(
+            e.console_eval("document.activeElement.matches(':focus-visible')"),
+            "false"
+        );
+        assert_eq!(px_at(&e, 30, 45), (0, 0, 255));
+        e.dispatch_key("ArrowRight", "ArrowRight");
+        e.render();
+        assert_eq!(
+            e.console_eval("document.activeElement.matches(':focus-visible')"),
+            "true"
+        );
+        assert_eq!(px_at(&e, 30, 45), (255, 0, 0));
+        e.dispatch_mouse("mousedown", 10., 10.);
+        assert_eq!(e.console_eval("document.querySelector('input').focus(); document.activeElement.matches(':focus-visible')"), "true");
+    }
+
+    #[test]
+    fn outline_offset_reserves_a_gap_without_changing_geometry() {
+        let mut e = load_rendered(
+            r#"<style>body{margin:10px;background:white}div{width:30px;height:20px;background:blue;outline:2px solid red;outline-offset:2px}</style><div></div>"#,
+            "outline-gap.html",
+            64,
+            48,
+        );
+        assert_eq!(px_at(&e, 6, 18), (255, 0, 0));
+        assert_eq!(px_at(&e, 8, 18), (255, 255, 255));
+        assert_eq!(px_at(&e, 10, 18), (0, 0, 255));
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('div')).outlineOffset"),
+            "2px"
+        );
+    }
+
+    #[test]
+    fn pressing_link_contents_focuses_the_anchor_before_mouseup() {
+        for (attrs, expected) in [
+            ("href='#'", "focus,mouseup:menu,click:menu"),
+            (
+                "href='#' onmousedown='event.preventDefault()'",
+                "mouseup:,click:",
+            ),
+            ("", "mouseup:,click:"),
+        ] {
+            let html = format!(
+                r#"<style>body{{margin:0}}a,span{{display:block;width:90px;height:40px}}</style>
+                <a id="menu" {attrs}><span>Open</span></a><script>
+                let log = [];
+                const link = document.querySelector('a');
+                link.onfocus = () => log.push('focus');
+                link.onmouseup = () => log.push('mouseup:' + document.activeElement.id);
+                link.onclick = e => {{ e.preventDefault(); log.push('click:' + document.activeElement.id) }};
+                </script>"#
+            );
+            let mut e = load_rendered(&html, "anchor-press-focus.html", 240, 140);
+            e.dispatch_mouse("mousedown", 20., 20.);
+            e.dispatch_mouse("mouseup", 20., 20.);
+            e.dispatch_click(20., 20.);
+            assert_eq!(e.console_eval("log.join(',')"), expected);
+        }
+    }
+
+    #[test]
+    fn mouse_focus_finds_a_tabindexed_ancestor_of_an_icon() {
+        for (attrs, expected) in [
+            ("tabindex=0", "tool"),
+            ("tabindex=-1", "tool"),
+            ("tabindex=' +1extra'", "tool"),
+            ("tabindex=invalid", ""),
+            ("tabindex=99999999999999", ""),
+            ("tabindex=0 inert", ""),
+            ("tabindex=0 onmousedown='event.preventDefault()'", ""),
+        ] {
+            let html = format!(
+                r#"<!doctype html><style>body{{margin:0}}</style>
+                <div id=tool role=button {attrs}><svg width="40" height="40"><rect width="40" height="40"/></svg></div>"#
+            );
+            let mut e = load_rendered(&html, "tabindex-focus.html", 200, 100);
+            e.dispatch_mouse("mousedown", 10., 10.);
+            assert_eq!(
+                e.console_eval("document.activeElement.id"),
+                expected,
+                "{attrs}"
+            );
         }
     }
 
@@ -6237,6 +6705,42 @@ mod tests {
             ),
             "true"
         );
+    }
+
+    #[test]
+    fn complementary_corner_radii_keep_the_join_square_and_clip_children() {
+        let mut e = load_rendered(
+            r#"<style>body{margin:0;background:black}header,main{width:80px;height:40px;background:white}header{border-radius:18px 18px 0 0}main{border-radius:0 0 18px 18px;overflow:hidden}aside{height:40px;background:red}</style><header></header><main><aside></aside></main>"#,
+            "corners.html",
+            100,
+            100,
+        );
+        for x in [0, 79] {
+            assert_eq!(px_at(&e, x, 0), (0, 0, 0));
+            assert_eq!(px_at(&e, x, 39), (255, 255, 255));
+            assert_eq!(px_at(&e, x, 40), (255, 0, 0));
+            assert_eq!(px_at(&e, x, 79), (0, 0, 0));
+        }
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('main')).borderRadius"),
+            "0px 0px 18px 18px"
+        );
+    }
+
+    #[test]
+    fn backdrop_color_filters_apply_after_blur_on_generated_boxes() {
+        let e = load_rendered(
+            r#"<style>body{margin:0;background:white}div{width:40px;height:60px;background:red}
+            header::after{content:"";position:fixed;left:10px;top:10px;width:60px;height:40px;backdrop-filter:blur(4px) saturate(0)}</style>
+            <div></div><header></header>"#,
+            "backdrop-colors.html",
+            80,
+            60,
+        );
+        assert_eq!(px_at(&e, 20, 5), (255, 0, 0));
+        let (r, g, b) = px_at(&e, 39, 30);
+        assert_eq!((r, g), (g, b));
+        assert!(r > 55 && r < px_at(&e, 40, 30).0 && px_at(&e, 40, 30).0 < 255);
     }
 
     #[test]
@@ -6667,6 +7171,94 @@ mod tests {
         assert_eq!(rect("home").y, 110.);
         assert_eq!(rect("menu").height, 140.);
         assert!(rect("docs").x >= rect("home").x + rect("home").width - 0.01);
+    }
+
+    #[test]
+    fn clip_overflow_limits_paint_and_hit_testing_on_only_the_specified_axis() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0}main{position:relative;width:40px;height:30px;overflow:visible clip}
+            #wide{position:relative;width:90px;height:70px;background:lime}
+            </style><main><div id="wide"></div></main>"#,
+            "browser_overflow_clip.html",
+            120,
+            100,
+        );
+        assert_eq!(px_at(&e, 65, 15), (0, 255, 0));
+        assert_eq!(px_at(&e, 15, 45), (255, 255, 255));
+        assert_eq!(e.console_eval("[document.elementFromPoint(65,15)===wide,document.elementFromPoint(15,45)===wide].join()"), "true,false");
+    }
+
+    #[test]
+    fn nested_flex_label_exports_the_same_font_baseline_as_the_inline_parent() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0;font:14px/50px sans-serif}
+            a{display:inline-block;vertical-align:top}section{display:inline-block}
+            div{display:flex;align-items:center;height:50px}span{line-height:22px}
+            </style><a><section id="badge"><div><span>3</span></div></section></a>"#,
+            "browser_nested_label_baseline.html",
+            200,
+            100,
+        );
+        assert_eq!(e.console_eval("badge.getBoundingClientRect().y"), "0");
+    }
+
+    #[test]
+    fn generated_block_underline_starts_below_the_last_inline_line() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0;font:14px sans-serif}form{display:inline-block}
+            section{display:inline-block;border:1px solid;height:46px;font-size:18px}
+            b{display:inline-block;vertical-align:middle;width:60px;height:46px}
+            nav{line-height:30px}a{position:relative;display:inline-block;vertical-align:top;padding:3px 0}
+            span{display:inline-block;width:40px}
+            a:after{content:"";position:absolute;display:block;width:100%;height:3px;background:blue;margin:3px auto 0}
+            </style><form><section><b></b><div></div></section></form><nav id="tabs"><a><span>All</span></a></nav>"#,
+            "browser_static_underline.html",
+            120,
+            110,
+        );
+        assert_eq!(e.console_eval("tabs.getBoundingClientRect().y"), "48");
+        assert_eq!(px_at(&e, 2, 85), (0, 0, 255));
+        assert_eq!(px_at(&e, 42, 85), (255, 255, 255));
+    }
+
+    #[test]
+    fn slotted_content_extends_only_the_inner_scrollport() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>#host > :only-child { margin-inline-end:16px }</style><div id="host" style="width:160px">
+            <template shadowrootmode="open"><div id="port" style="overflow:hidden">
+              <slot name="cards"><div style="width:700px"></div></slot>
+            </div></template>
+            <div slot="cards" style="width:420px;height:20px"></div></div>"#,
+            "browser_slot_scroll_width.html",
+            800,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                "[host.scrollWidth,host.shadowRoot.querySelector('#port').scrollWidth].join()"
+            ),
+            "160,436"
+        );
+    }
+
+    #[test]
+    fn expanding_a_panel_can_unset_its_control_margin() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            section{display:flow-root}div{margin-block-start:16px;height:38px}
+            section[data-expanded=true] div{margin-block-start:unset}
+            </style><section id="panel"><div></div></section>"#,
+            "browser_expansion_margin.html",
+            200,
+            150,
+        );
+        assert_eq!(e.console_eval("panel.offsetHeight"), "54");
+        assert_eq!(
+            e.console_eval("panel.setAttribute('data-expanded','true');panel.offsetHeight"),
+            "38"
+        );
     }
 
     #[test]
@@ -7257,9 +7849,21 @@ mod tests {
     /// Load `html`, size the viewport, render, and return the engine (with a built layout cache).
     #[cfg(test)]
     fn load_rendered(html: &str, name: &str, w: u32, h: u32) -> Engine {
+        load_rendered_in(Engine::new(), html, name, w, h)
+    }
+
+    // Exact line-box and baseline assertions need identical ascent and descent on every OS.
+    fn load_rendered_with_inter(html: &str, name: &str, w: u32, h: u32) -> Engine {
+        let font = SystemFont::from_bytes(
+            include_bytes!("../../desktop/assets/Inter-Regular.ttf").to_vec(),
+        )
+        .unwrap();
+        load_rendered_in(Engine::with_font(Some(font)), html, name, w, h)
+    }
+
+    fn load_rendered_in(mut e: Engine, html: &str, name: &str, w: u32, h: u32) -> Engine {
         let path = std::env::temp_dir().join(name);
         std::fs::write(&path, html).unwrap();
-        let mut e = Engine::new();
         e.set_viewport(w, h, 1.0);
         assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
         let _ = e.render();
@@ -7332,6 +7936,277 @@ mod tests {
             e.console_eval("document.getElementById('nav').offsetWidth"),
             "80"
         );
+    }
+
+    #[test]
+    fn host_defaults_yield_to_outer_styles_and_reverse_for_important() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+        x-tile{display:block;width:268px;height:80px!important;--ink:blue}
+        </style><x-tile style="height:110px!important">Sample</x-tile><script>
+        const host=document.querySelector('x-tile'),root=host.attachShadow({mode:'open'});
+        root.innerHTML='<slot></slot>';
+        const sheet=new CSSStyleSheet();
+        sheet.replaceSync(':host{display:block;width:auto;height:136px!important;--ink:red;color:var(--ink)}');
+        root.adoptedStyleSheets=[sheet];
+        </script>"#,
+            "host-defaults.html",
+            500,
+            300,
+        );
+        assert_eq!(
+            e.console_eval(
+                "[host.offsetWidth,host.offsetHeight,getComputedStyle(host).color].join('/')"
+            ),
+            "268/136/rgb(0, 0, 255)"
+        );
+    }
+
+    #[test]
+    fn light_children_inherit_from_their_assigned_slot() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>x-card::part(control){color:white;--size:57px}x-card > span{display:block;width:var(--size,11px)}</style>
+        <x-card style="color:black"><span>Today</span></x-card><script>
+        const card=document.querySelector('x-card'),day=card.querySelector('span');
+        card.attachShadow({mode:'open'}).innerHTML='<div part="control"><slot></slot></div><slot name="other"></slot>';
+        </script>"#,
+            "slot-inheritance.html",
+            400,
+            300,
+        );
+        assert_eq!(
+            e.console_eval("[getComputedStyle(day).color,day.offsetWidth].join('/')"),
+            "rgb(255, 255, 255)/57"
+        );
+        assert_eq!(e.console_eval("day.setAttribute('slot','other');[getComputedStyle(day).color,day.offsetWidth].join('/')"),"rgb(0, 0, 0)/11");
+    }
+
+    #[test]
+    fn shadow_parts_match_the_host_in_the_enclosing_tree() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>x-card::part(Panel){width:210px!important}</style><section></section><script>
+            const root=document.querySelector('section').attachShadow({mode:'open'});
+            root.innerHTML='<x-card style="--size:92px"></x-card>';
+            const card=root.querySelector('x-card');
+            const inner=card.attachShadow({mode:'open'});
+            inner.innerHTML='<div part="body Panel" style="width:33px;height:40px!important"></div><div part="panel" style="width:30px"></div>';
+            const sheet=new CSSStyleSheet();
+            sheet.replaceSync('x-card::part(Panel){width:var(--size);height:85px!important}');
+            root.adoptedStyleSheets=[sheet];
+            </script>"#,
+            "shadow_part.html",
+            400,
+            400,
+        );
+        assert_eq!(e.console_eval("Array.from(inner.querySelectorAll('div'), x=>[x.offsetWidth,x.offsetHeight].join('/')).join('|')"), "92/40|30/0");
+    }
+
+    #[test]
+    fn offset_metrics_are_integer_css_pixels_but_rects_keep_fractions() {
+        let mut e = load_rendered(
+            r#"<!doctype html><div style="position:absolute;top:1.25px;left:2.75px;width:30.75px;height:20.25px"></div>"#,
+            "fractional_offsets.html",
+            200,
+            100,
+        );
+        assert_eq!(e.console_eval("var item=document.querySelector('div');[item.offsetTop,item.offsetLeft,item.offsetWidth,item.offsetHeight,item.getBoundingClientRect().width].join('|')"),"1|3|31|20|30.75");
+    }
+
+    #[test]
+    fn slotted_rules_match_the_receiver_and_the_assigned_element() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>.icon{width:28px;height:12px}</style>
+        <x-strip><template shadowrootmode="open">
+          <style>slot[name=art]::slotted(.icon){width:80px;height:28px!important;display:flex}
+                 ::slotted([slot=other]){display:grid}
+                 slot[name=other]::slotted(.icon){width:70px!important}</style>
+          <slot name=art></slot><slot name=other></slot>
+        </template><a slot=art class=icon></a><a slot=other></a></x-strip>
+        <a class=icon></a>"#,
+            "slotted_geometry.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval("var a=document.querySelectorAll('a');[a[0].offsetWidth,a[0].offsetHeight,...Array.from(a,e=>getComputedStyle(e).display)].join('|')"),"28|28|flex|grid|inline");
+    }
+
+    #[test]
+    fn point_queries_retarget_nested_shadow_hits_but_preserve_light_children() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}x-outer{display:block}</style>
+            <x-outer id=outer><template shadowrootmode=open>
+              <x-inner style="display:block" id=inner><template shadowrootmode=open>
+                <div style="height:50px" id=leaf></div>
+              </template></x-inner><slot></slot>
+            </template><div style="height:50px" id=light></div></x-outer>"#,
+            "nested_point_queries.html",
+            300,
+            200,
+        );
+        assert_eq!(e.console_eval(r#"(() => {
+            const a = document.querySelector('x-outer').shadowRoot;
+            const b = a.querySelector('x-inner').shadowRoot;
+            return [document,a,b].map(root => [
+                root.elementFromPoint(10,20).id,
+                root.elementsFromPoint(10,20).map(e => e.id || e.tagName).join(),
+                root.elementFromPoint(10,70).id
+            ].join(':')).join('|');
+        })()"#), "outer:outer,BODY,HTML:light|inner:inner,outer,BODY,HTML:light|leaf:leaf,inner,outer,BODY,HTML:light");
+    }
+
+    #[test]
+    fn anonymous_grid_text_aligns_like_a_block_item() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0; color:white }
+                div { display:grid; align-items:center; padding:2px 6px;
+                      font:600 10px/16px Arial; background:black }
+                span { display:block }
+            </style><div> 15:01</div><div><span>15:01</span></div>"#,
+            "grid_anonymous_text.html",
+            100,
+            60,
+        );
+        let frame = e.render();
+        let row = frame.stride as usize * 20;
+        assert!(frame.pixels[..row]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[0] > 128));
+        assert!(frame.pixels[..row] == frame.pixels[row..2 * row]);
+    }
+
+    #[test]
+    fn slotted_rules_outrank_host_defaults_and_reverse_for_important() {
+        let mut e = load_rendered(
+            r#"<!doctype html><x-strip><template shadowrootmode="open">
+            <style>::slotted(*) { color:green; background:green!important }</style>
+            <slot></slot></template>
+            <x-button id=action><template shadowrootmode="open">
+            <style>:host(#action) { color:red; background:red!important }</style>
+            <slot></slot></template>More</x-button></x-strip>"#,
+            "slotted_host_order.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval("var s=getComputedStyle(document.querySelector('x-button')); [s.color,s.backgroundColor].join('|')"),"rgb(0, 128, 0)|rgb(255, 0, 0)");
+    }
+
+    #[test]
+    fn exported_parts_follow_names_aliases_and_encapsulation_order() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            x-outer::part(label){width:130px;height:70px!important}
+            x-outer::part(control){padding-left:5px}
+            x-outer::part(secret){display:none}
+            </style><x-outer><template shadowrootmode="open">
+              <style>x-inner::part(inner){width:80px;height:30px!important}</style>
+              <x-inner exportparts="inner: label, control, invalid:foo:bar">
+                <template shadowrootmode="open"><div part="inner secret control"></div></template>
+              </x-inner>
+            </template></x-outer>"#,
+            "exported_shadow_part.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval("var part=document.querySelector('x-outer').shadowRoot.querySelector('x-inner').shadowRoot.querySelector('div'); [part.offsetWidth,part.offsetHeight].join('|')"),"135|30");
+    }
+
+    #[test]
+    fn ordinary_shadow_sheets_only_match_their_own_host() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>:host{height:80px}</style>
+            <x-host class="outer"><template shadowrootmode="open">
+              <style>:host{display:flex;width:300px;color:blue}
+                :host(.outer){flex-wrap:wrap}
+                :host > x-host{width:100px}
+                :host span{color:red}</style>
+              <x-host flags="row"><template shadowrootmode="open">
+                <style>:host{display:flex;width:200px}
+                  :host([flags="row"]) > span{height:27px}
+                  :host(.outer){display:none}</style>
+                <span>test</span>
+              </template></x-host>
+            </template></x-host>"#,
+            "ordinary_shadow_host.html",
+            400,
+            300,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const outer=document.querySelector('x-host');
+            const inner=outer.shadowRoot.querySelector('x-host');
+            const child=inner.shadowRoot.querySelector('span');
+            return [getComputedStyle(outer).flexWrap,outer.offsetHeight,
+                getComputedStyle(inner).display,inner.offsetWidth,child.offsetHeight,
+                getComputedStyle(child).color,document.querySelector(':host')===null].join('|')
+        })()"#
+            ),
+            "wrap|27|flex|100|27|rgb(0, 0, 255)|true"
+        );
+    }
+
+    #[test]
+    fn host_child_selectors_skip_the_shadow_fragment() {
+        let mut e = load_rendered(
+            r#"<!doctype html><section></section><script>
+            const root = document.querySelector('section').attachShadow({mode:'open'});
+            root.innerHTML='<article>Direct</article><div><article>Nested</article></div>';
+            const sheet = new CSSStyleSheet();
+            sheet.replaceSync(':host > article {width:90px} :host > div > article {width:70px;margin-bottom:12px} div article {padding-left:4px}');
+            root.adoptedStyleSheets=[sheet];
+            </script>"#,
+            "host_child_selectors.html",
+            400,
+            400,
+        );
+        assert_eq!(e.console_eval("Array.from(root.querySelectorAll('article'), x => [x.offsetWidth,getComputedStyle(x).marginBottom].join('/')).join('|')"), "90/0px|74/12px");
+    }
+
+    #[test]
+    fn shadow_root_children_inherit_host_dimensions() {
+        let mut e = load_rendered(
+            r#"<!doctype html><div style="width:300px;height:304px"></div><script>
+            const host = document.querySelector("div");
+            const root = host.attachShadow({mode:"open"});
+            root.innerHTML = "<article>Title</article>";
+            const sheet = new CSSStyleSheet();
+            sheet.replaceSync("article{width:inherit;height:inherit;box-sizing:border-box;padding-bottom:10px}");
+            root.adoptedStyleSheets = [sheet];
+            </script>"#,
+            "shadow_inherited_dimensions.html",
+            400,
+            400,
+        );
+        assert_eq!(e.console_eval("var item=root.querySelector('article'); [item.offsetWidth,item.offsetHeight].join('|')"), "300|304");
+        assert_eq!(
+            e.console_eval("host.style.height='240px';item.offsetHeight"),
+            "240"
+        );
+    }
+
+    #[test]
+    fn adopted_styles_keep_their_scope_beside_an_unrelated_shadow_style() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>.item{color:red}</style>
+            <div id="host"></div><div id="other"></div><script>
+            const hostEl=document.getElementById("host");
+            const root=hostEl.attachShadow({mode:"open"});
+            root.innerHTML='<div class="item">item</div>';
+            const sheet=new CSSStyleSheet();
+            sheet.replaceSync(":host{width:90px}.item{display:flex;width:74px;color:green}");
+            root.adoptedStyleSheets=[sheet];
+            const otherRoot=document.getElementById("other").attachShadow({mode:"open"});
+            otherRoot.innerHTML='<style>.item{color:blue}</style><p class="item">Other</p>';
+            </script>"#,
+            "browser_mixed_shadow_sheets.html",
+            400,
+            200,
+        );
+        assert_eq!(e.console_eval("var item=root.querySelector('.item'); [hostEl.offsetWidth,item.offsetWidth,getComputedStyle(item).display,getComputedStyle(item).color,getComputedStyle(otherRoot.querySelector('p')).color].join('|')"),
+            "90|74|flex|rgb(0, 128, 0)|rgb(0, 0, 255)");
     }
 
     #[test]
@@ -8183,6 +9058,95 @@ mod tests {
     }
 
     #[test]
+    fn animation_events_bubble_once_and_allow_overlay_cleanup() {
+        let mut e = load_rendered(
+            r#"<style>@keyframes fade {from{opacity:1}to{opacity:0}}
+            .done{animation:fade 1s -2s both}.pending{animation:fade 60s 60s}</style>
+            <div></div><script>
+            window.seen = [];
+            for (const kind of ['animationstart','animationend','animationcancel']) {
+                document.addEventListener(kind, ev => {
+                    seen.push([ev.type,ev.animationName,ev.elapsedTime,ev.isTrusted,ev instanceof AnimationEvent].join('/'));
+                    if (ev.type === 'animationend') ev.target.remove();
+                });
+            }
+            </script>"#,
+            "animation_lifecycle.html",
+            80,
+            40,
+        );
+        e.console_eval(
+            "const overlay = document.querySelector('div'); overlay.className = 'pending'",
+        );
+        e.tick();
+        e.console_eval("overlay.className = ''");
+        e.tick();
+        e.console_eval("overlay.className = 'done'");
+        e.tick();
+        e.tick();
+        assert_eq!(e.console_eval("seen.join(',')"), "animationcancel/fade/0/true/true,animationstart/fade/1/true/true,animationend/fade/1/true/true");
+        assert_eq!(
+            e.console_eval("document.querySelectorAll('div').length"),
+            "0"
+        );
+    }
+
+    #[test]
+    fn positioned_tooltip_does_not_enlarge_its_originating_control() {
+        let mut e = load_rendered(
+            r#"<style>body{margin:0}a{display:inline-block;position:relative;width:40px;height:40px}
+            a:after{content:attr(aria-label);position:absolute;white-space:nowrap;right:0;top:50px;background:blue;color:white}
+            </style><a aria-label="Expand image"></a>"#,
+            "positioned_tooltip_rect.html",
+            160,
+            100,
+        );
+        assert_eq!(
+            e.console_eval("const rect = document.querySelector('a').getBoundingClientRect(); [rect.x,rect.y,rect.width,rect.height].join(',')"),
+            "0,0,40,40"
+        );
+    }
+
+    #[test]
+    fn computed_opacity_tracks_a_filled_fade_until_its_removal() {
+        let mut e = load_rendered(
+            r#"<style>@keyframes fade { from{opacity:1} to{opacity:0} }
+            .cover{animation:fade 0s both}</style><div class="cover">cover</div>"#,
+            "filled_animation_style.html",
+            80,
+            40,
+        );
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('div')).opacity"),
+            "0"
+        );
+        assert_eq!(e.console_eval("const cover = document.querySelector('div'); cover.className = ''; getComputedStyle(cover).opacity"), "1");
+    }
+
+    #[test]
+    fn css_content_replaces_inline_children_and_supplies_intrinsic_size() {
+        let mut e = load_rendered(
+            r#"<style>body{margin:0;background:white;line-height:0}
+            .icon{content:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='14'%3E%3Crect width='20' height='14' fill='blue'/%3E%3C/svg%3E")}
+            b{display:inline-block;width:8px;height:14px;background:red}
+            </style><span class="icon"><b></b></span><b></b>"#,
+            "inline_content_image.html",
+            64,
+            64,
+        );
+        assert_eq!(px_at(&e, 5, 5), (0, 0, 255));
+        assert_eq!(px_at(&e, 22, 5), (255, 0, 0));
+        assert_eq!(
+            e.console_eval("const icon = document.querySelector('span'); icon.style.marginLeft = '3px'; icon.getBoundingClientRect().width"),
+            "20"
+        );
+        e.console_eval("document.querySelector('span').className=''");
+        e.render();
+        assert_eq!(px_at(&e, 5, 5), (255, 0, 0));
+        assert_eq!(px_at(&e, 22, 5), (255, 255, 255));
+    }
+
+    #[test]
     fn css_content_replaces_img_and_reverts_without_changing_src() {
         let mut e = load_rendered(
             r#"<style>body{margin:0} img{display:block}
@@ -8348,6 +9312,57 @@ mod tests {
                 if y < 16 { (255, 0, 0) } else { (0, 0, 255) }
             );
         }
+    }
+
+    #[test]
+    fn paint_containment_anchors_and_clips_descendants() {
+        let e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}
+            section{width:100px;height:80px;margin:30px;contain:content;border-radius:15px}
+            article{width:140px;height:100px;background:lime}
+            aside{position:absolute;bottom:0;right:0;width:16px;height:16px;background:blue}
+            </style><section><article></article><aside></aside></section>"#,
+            "paint_containment.html",
+            200,
+            160,
+        );
+        assert_eq!(px_at(&e, 30, 30), (255, 255, 255));
+        assert_eq!(px_at(&e, 50, 50), (0, 255, 0));
+        assert_eq!(px_at(&e, 114, 94), (0, 0, 255));
+        assert_eq!(px_at(&e, 132, 80), (255, 255, 255));
+        assert_eq!(px_at(&e, 198, 158), (255, 255, 255));
+    }
+
+    #[test]
+    fn clipped_image_samples_keep_the_full_destination_origin() {
+        let e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}div{width:2px;overflow:hidden}
+            img{display:block;width:4px;height:2px;margin-left:-1px}</style>
+            <div><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR4AWP4z8Dwn4Hh/38AD/kD/dtv74kAAAAASUVORK5CYII="></div>"#,
+            "filtered_clipped_image.html",
+            40,
+            40,
+        );
+        assert_eq!(px_at(&e, 0, 0), (191, 0, 63));
+        assert_eq!(px_at(&e, 1, 0), (63, 0, 191));
+        assert_eq!(px_at(&e, 2, 0), (255, 255, 255));
+    }
+
+    #[test]
+    fn generated_images_use_separate_intrinsic_sizes_and_pixels() {
+        let e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}
+            div::before,div::after{display:inline-block;vertical-align:top}
+            div::before{content:url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='12'%20height='8'%3E%3Crect%20width='12'%20height='8'%20fill='red'/%3E%3C/svg%3E")}
+            div::after{content:url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='6'%20height='8'%3E%3Crect%20width='6'%20height='8'%20fill='blue'/%3E%3C/svg%3E")}
+            </style><div></div>"#,
+            "generated_image_sizes.html",
+            80,
+            40,
+        );
+        assert_eq!(px_at(&e, 11, 4), (255, 0, 0));
+        assert_eq!(px_at(&e, 12, 4), (0, 0, 255));
+        assert_eq!(px_at(&e, 18, 4), (255, 255, 255));
     }
 
     #[test]
@@ -8952,19 +9967,20 @@ mod tests {
 
     #[test]
     fn absolute_content_after_fixed_backdrop_paints_in_tree_order() {
-        for (name, wrapper, visible) in [
-            ("flex", "display:flex", true),
-            ("nested", "display:block", true),
-            ("context", "position:relative;z-index:-1", false),
+        for (name, parent, wrapper, visible) in [
+            ("flex", "relative", "display:flex", true),
+            ("nested", "relative", "display:block", true),
+            ("viewport", "static", "display:block", true),
+            ("context", "relative", "position:relative;z-index:-1", false),
         ] {
             let html = format!(
                 r#"<!doctype html><style>
                 body {{margin:0}}
-                main {{position:relative}}
+                main {{position:{parent}}}
                 aside {{position:fixed;inset:0;background:red}}
                 section {{{wrapper}}}
                 a {{position:absolute;top:10px;left:10px;width:100px;height:70px;background:lime}}
-            </style><main><aside></aside><section><div><a id="feed" href="/feed"></a></div></section></main>
+            </style><main><div><aside></aside></div><section><div><a id="feed" href="/feed"></a></div></section></main>
             <script>void 0</script>"#
             );
             let mut e = load_rendered(&html, &format!("absolute_backdrop_{name}.html"), 150, 110);
@@ -9349,6 +10365,94 @@ mod tests {
             400,
         );
         assert_eq!(e.console_eval("[first,second].map(n=>{let r=n.getBoundingClientRect();return [r.width,r.height].join()}).join('|')"),"18,18|20,20");
+    }
+
+    #[test]
+    fn labels_share_the_inline_line_box_by_default() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}label{margin:0 4px}</style>
+            <div>Link<label>•</label>More</div>"#,
+            "browser_inline_label.html",
+            320,
+            120,
+        );
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('label')).display"),
+            "inline"
+        );
+    }
+
+    #[test]
+    fn place_content_centers_a_narrow_flex_child_and_accepts_two_qualified_axes() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}div{display:flex;width:24px;place-content:center}
+            i{width:17px;height:24px}</style><div><i></i></div>"#,
+            "browser_place_content.html",
+            120,
+            80,
+        );
+        let read="(()=>{let e=document.querySelector('div'),s=getComputedStyle(e);return [s.placeContent,s.alignContent,s.justifyContent,e.firstChild.getBoundingClientRect().x].join('|')})()";
+        assert_eq!(e.console_eval(read), "center|center|center|3.5");
+        e.console_eval("document.querySelector('div').style.placeContent='safe center unsafe end'");
+        assert_eq!(
+            e.console_eval(read),
+            "safe center unsafe end|safe center|unsafe end|7"
+        );
+        e.console_eval("document.querySelector('div').style.placeContent='center invalid'");
+        assert_eq!(
+            e.console_eval(read),
+            "safe center unsafe end|safe center|unsafe end|7"
+        );
+        e.console_eval("document.querySelector('div').style.placeContent='baseline'");
+        assert_eq!(e.console_eval(read), "baseline start|baseline|start|0");
+    }
+
+    #[test]
+    fn svg_cascaded_paints_retain_alpha_over_presentation_attributes() {
+        let mut e = load_rendered(
+            r##"<!DOCTYPE html><style>body{margin:0}svg{display:block}
+                path{fill:rgba(0,0,0,.6)}
+                line{stroke:rgba(0,0,255,.6)}
+                stop{stop-color:rgba(255,0,0,.6)}</style>
+            <svg width="180" height="40">
+                <defs><linearGradient id="g"><stop offset="0"/><stop offset="1"/></linearGradient></defs>
+                <path fill="#123BB6" d="M0 0H40V40H0Z"/>
+                <line x1="50" x2="90" y1="20" y2="20" stroke-width="40"/>
+                <rect x="100" width="40" height="40" fill="url(#g)"/>
+                <path transform="translate(140)" opacity=".5" d="M0 0H40V40H0Z"/>
+            </svg>"##,
+            "browser_svg_paint_alpha.html",
+            200,
+            60,
+        );
+        assert_eq!(px_at(&e, 20, 20), (102, 102, 102));
+        assert_eq!(px_at(&e, 70, 20), (102, 102, 255));
+        assert_eq!(px_at(&e, 120, 20), (255, 102, 102));
+        let (r, g, b) = px_at(&e, 160, 20);
+        assert!(matches!(r, 178 | 179) && r == g && g == b);
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('path')).fill"),
+            "rgba(0, 0, 0, 0.6)"
+        );
+    }
+
+    #[test]
+    fn visible_use_paints_a_symbol_from_a_hidden_definition_sheet() {
+        let mut e = load_rendered(
+            r##"<!doctype html><style>body{margin:0}svg{display:block}.def{display:none}#shape path{fill:blue}</style>
+            <svg class="def" width="0" height="0"><symbol id="shape">
+            <path d="M0 0H20V20H0Z"/><rect x="20" width="20" height="20" fill="red" style="display:none"/>
+            </symbol></svg><svg width="40" height="20"><use href="#shape"/></svg>"##,
+            "browser_svg_hidden_definition.html",
+            80,
+            50,
+        );
+        assert_eq!(px_at(&e, 10, 10), (0, 0, 255));
+        assert_eq!(px_at(&e, 30, 10), (255, 255, 255));
+        assert_eq!(
+            e.console_eval("document.querySelector('.def').getClientRects().length"),
+            "0"
+        );
     }
 
     #[test]
@@ -10536,6 +11640,148 @@ mod tests {
     }
 
     #[test]
+    fn computed_gaps_and_inline_replaced_sizes_preserve_cssom_distinctions() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>section{width:200px;height:100px}img,span,canvas{width:50%;height:80%}article{gap:normal 0px}div{gap:inherit}footer{gap:0}</style><section><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24'/%3E"><span>text</span><canvas style="box-sizing:border-box;border:2px solid"></canvas></section><article><div></div></article><footer></footer>"#,
+            "inline-image-cssom.html",
+            800,
+            600,
+        );
+        assert_eq!(
+            e.console_eval("Array.from(document.querySelectorAll('img,span,canvas'), e=>{let s=getComputedStyle(e);return [s.width,s.height,s.overflow].join('/')}).join(',')"),
+            "100px/80px/clip,50%/80%/visible,100px/80px/clip"
+        );
+        assert_eq!(
+            e.console_eval("Array.from(document.querySelectorAll('section,article,div,footer'), e=>getComputedStyle(e).gap).join(',')"),
+            "normal,normal 0px,normal 0px,0px"
+        );
+    }
+
+    #[test]
+    fn scrolling_past_auto_content_anchors_once_across_reflows() {
+        let mut e = load_rendered_with_inter(
+            r#"<!doctype html><style>
+            body { margin:0;height:2400px }
+            section { display:flex }
+            article { padding-bottom:10px;overflow:hidden;font:16px/22px sans-serif }
+            main { height:100%;display:inline-flex;align-items:center }
+            div { width:200px;height:246px;contain:content }
+            aside { content-visibility:auto;display:flex;width:240px;height:100%;
+                    flex-direction:column;justify-content:center }
+            </style><section><article><main><div></div><aside>more</aside></main></article></section><p>next</p>"#,
+            "scroll-auto-visibility.html",
+            800,
+            600,
+        );
+        let height = "document.querySelector('main').getBoundingClientRect().height";
+        assert_eq!(e.console_eval(height), "251");
+        e.scroll_by(260.);
+        e.render();
+        assert_eq!(e.console_eval(height), "251");
+        e.scroll_by(20.);
+        e.render();
+        assert_eq!(e.console_eval(height), "253.5");
+        assert_eq!(e.scroll_y, 283.);
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('aside')).contentVisibility"),
+            "auto"
+        );
+        e.layout_cache = None;
+        e.render();
+        assert_eq!(e.scroll_y, 283.);
+        e.scroll_by(-283.);
+        e.render();
+        assert_eq!(e.console_eval(height), "251");
+        assert_eq!(e.scroll_y, 0.);
+    }
+
+    #[test]
+    fn skipped_flex_items_supply_intrinsic_height_until_percentages_resolve() {
+        let mut e = load_rendered_with_inter(
+            r#"<!doctype html><style>
+            body { margin:0 }
+            section { display:flex }
+            article { padding-bottom:10px;overflow:hidden;font:16px/22px sans-serif }
+            main { height:100%;display:inline-flex;align-items:center }
+            div { width:200px;height:246px;contain:content }
+            aside { content-visibility:hidden;contain-intrinsic-size:240px 251px;
+                    display:flex;width:240px;height:100%;flex-direction:column }
+            </style><section><article><main><div></div><aside>more</aside></main></article></section>"#,
+            "skipped-flex-height.html",
+            800,
+            600,
+        );
+        assert_eq!(
+            e.console_eval("Array.from(document.querySelectorAll('section,main,div,aside'), el => el.getBoundingClientRect().height).join(',')"),
+            "263.5,253.5,246,253.5"
+        );
+    }
+
+    #[test]
+    fn auto_grid_columns_use_scrollable_items_minimum_contributions() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>section{display:grid;width:130px}div{white-space:nowrap;overflow:hidden;padding:0 16px}p{width:220px;margin:0}</style>
+<section><div><p></p></div></section>
+<section><div style="overflow:visible;min-width:0"><p></p></div></section>
+<section><div style="min-width:150px"><p></p></div></section>
+<section><div style="overflow:clip"><p></p></div></section>
+<section style="grid-template-columns:min-content"><div><p></p></div></section>
+<section style="width:10px"><div><p></p></div></section>
+<section style="justify-content:start;width:160px"><div><p></p></div></section>"#,
+            "grid-minimum-contributions.html",
+            360,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                "Array.from(document.querySelectorAll('div'), el => el.offsetWidth).join(',')"
+            ),
+            "130,130,182,252,252,32,160"
+        );
+    }
+
+    #[test]
+    fn fractional_grid_rows_share_the_constrained_content_box() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            section { display:grid;grid-template-rows:1fr 66px;width:170px;height:216px;
+                      box-sizing:border-box;border:1px solid }
+            div { height:100%;overflow:hidden }
+            </style>
+            <section><div></div><footer></footer></section>
+            <section style="padding:8px"><div></div><footer></footer></section>
+            <section style="height:316px;max-height:216px"><div></div><footer></footer></section>
+            <section style="position:absolute;top:0;height:100px;min-height:216px"><div></div><footer></footer></section>"#,
+            "grid-constrained-content.html",
+            360,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                "Array.from(document.querySelectorAll('div'), el => el.offsetHeight).join(',')"
+            ),
+            "148,132,148,148"
+        );
+    }
+
+    #[test]
+    fn reduced_svg_image_resolves_fractional_edges_at_device_size() {
+        let mut e = load_rendered(
+            r#"<img width="40" height="30" src="data:image/svg+xml,%3Csvg%20width='64'%20height='48'%20viewBox='0%200%2064%2048'%3E%3Crect%20width='4'%20height='48'/%3E%3C/svg%3E">"#,
+            "browser-reduced-svg-image.html",
+            100,
+            80,
+        );
+        let bitmap = e.svg_bitmaps.values().next().unwrap();
+        assert_eq!((bitmap.w, bitmap.h), (40, 30));
+        assert_eq!(bitmap.rgba[2 * 4 + 3], 128);
+        assert_eq!(
+            e.console_eval("document.querySelector('img').naturalWidth"),
+            "64"
+        );
+    }
+
+    #[test]
     fn enlarged_svg_image_resolves_subpixel_detail_without_changing_natural_size() {
         let mut e = load_rendered(
             r#"<img width="100" height="50" src="data:image/svg+xml,%3Csvg%20width='10'%20height='5'%20viewBox='0%200%2010%205'%3E%3Crect%20x='2.2'%20width='0.2'%20height='5'/%3E%3C/svg%3E">"#,
@@ -10909,6 +12155,41 @@ mod tests {
     }
 
     #[test]
+    fn corner_gradients_resolve_against_the_painted_aspect_ratio() {
+        let e = load_rendered(
+            r#"<style>body{margin:0}div{width:160px;height:40px}
+            .corner{background:linear-gradient(to right bottom,black 50%,white 50%)}
+            .angle{background:linear-gradient(135deg,black 50%,white 50%)}
+            .left{background:linear-gradient(to bottom left,black 50%,white 50%)}</style>
+            <div class="corner"></div><div class="angle"></div><div class="left"></div>"#,
+            "linear-gradient-corners.html",
+            160,
+            120,
+        );
+        assert_eq!(px_at(&e, 104, 8), (0, 0, 0));
+        assert_eq!(px_at(&e, 104, 48), (255, 255, 255));
+        assert_eq!(px_at(&e, 91, 48), (255, 255, 255));
+        assert_eq!(px_at(&e, 55, 88), (0, 0, 0));
+        assert_eq!(px_at(&e, 55, 112), (255, 255, 255));
+    }
+
+    #[test]
+    fn fractional_image_widths_snap_both_fitted_edges() {
+        let e = load_rendered(
+            r#"<style>body{background:white;margin:0}
+            img{position:absolute;top:0;left:15.5px;width:12.5px;height:12.5px;object-fit:cover}
+            </style><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8'%3E%3Crect width='8' height='8' fill='blue'/%3E%3C/svg%3E">"#,
+            "fractional-image-width.html",
+            60,
+            40,
+        );
+        assert_eq!(px_at(&e, 15, 6), (255, 255, 255));
+        assert_eq!(px_at(&e, 16, 6), (0, 0, 255));
+        assert_eq!(px_at(&e, 27, 6), (0, 0, 255));
+        assert_eq!(px_at(&e, 28, 6), (255, 255, 255));
+    }
+
+    #[test]
     fn positioned_image_cover_crops_to_percentage_box() {
         let img = image::RgbaImage::from_fn(2, 4, |_, y| {
             if y == 0 || y == 3 {
@@ -11161,6 +12442,81 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(e.tick());
         assert!(e.layout_cache.as_ref().unwrap().styles.capacity() >= 1024);
+    }
+
+    #[test]
+    fn unchanged_background_reuses_pixels_and_repositions_on_style_changes() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0"><div id="tile" style="width:100px;height:40px;
+            background:url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC) no-repeat"></div>"#,
+            "reuse_background.html",
+            320,
+            180,
+        );
+        fn bitmap(e: &Engine) -> &DecodedImage {
+            &e.bg_bitmaps.values().next().unwrap().bitmap
+        }
+        let pixels = bitmap(&e).rgba.as_ptr();
+        assert_eq!(&bitmap(&e).rgba[..4], &[255, 0, 0, 255]);
+        e.console_eval("document.body.setAttribute('data-count', '1')");
+        e.render();
+        assert_eq!(bitmap(&e).rgba.as_ptr(), pixels);
+        e.console_eval("tile.style.backgroundPosition = '10px 0px'");
+        e.render();
+        assert_eq!(bitmap(&e).rgba[3], 0);
+        assert_eq!(&bitmap(&e).rgba[40..44], &[255, 0, 0, 255]);
+        e.console_eval("tile.style.width = '120px'");
+        e.prepare_wheel_input();
+        e.render();
+        assert_eq!(bitmap(&e).w, 120);
+    }
+
+    #[test]
+    fn textarea_caret_spans_the_font_box_with_symmetric_leading() {
+        let mut e = load_rendered(
+            r#"<span style="font:16px/24px sans-serif">X</span><textarea autofocus style="position:absolute;top:24px;left:40px;margin:0;border:0;padding:0;font:16px/24px sans-serif"></textarea>"#,
+            "textarea_caret.html",
+            320,
+            180,
+        );
+        let height: f32 = e
+            .console_eval("document.querySelector('span').getBoundingClientRect().height")
+            .parse()
+            .unwrap();
+        e.render();
+        let mut boxes = vec![&e.layout_cache.as_ref().unwrap().root];
+        while let Some(b) = boxes.pop() {
+            if matches!(b.content, layout::BoxContent::Caret) {
+                let rect = b.dimensions.content;
+                assert_eq!(
+                    (rect.x, rect.y.round(), rect.width, rect.height),
+                    (40., (36. - height * 0.5).round(), 1., height)
+                );
+                return;
+            }
+            boxes.extend(&b.children);
+        }
+        panic!("missing caret in focused textarea");
+    }
+
+    #[test]
+    fn read_only_script_keeps_focused_geometry_until_the_caret_moves() {
+        let mut e = load_rendered(
+            r#"<body><input id="field" type="search" value="abc"><script>field.focus();field.setSelectionRange(0,0)</script></body>"#,
+            "focused_geometry_read.html",
+            320,
+            180,
+        );
+        assert_eq!(e.layout_cache.as_ref().unwrap().caret_offset, Some(0));
+        assert_eq!(e.console_eval("field.value"), "abc");
+        assert!(e.layout_cache.is_some());
+        e.console_eval("field.setSelectionRange(1,2,'backward')");
+        assert!(e.layout_cache.is_none());
+        e.render();
+        assert_eq!(e.layout_cache.as_ref().unwrap().caret_offset, Some(1));
+        e.console_eval("field.style.width='245px'");
+        e.render();
+        assert_eq!(e.console_eval("getComputedStyle(field).width"), "245px");
     }
 
     #[test]
@@ -13227,6 +14583,32 @@ mod tests {
     }
 
     #[test]
+    fn automatic_underline_crosses_collapsed_spaces_and_skips_descenders() {
+        if SystemFont::load().is_none() {
+            return;
+        }
+        let rows = |skip: &str| {
+            let e=load_rendered(&format!("<body style='margin:0;background:white'><div style='color:black;font:20px/40px sans-serif;font-size:20px;text-decoration:underline red;text-decoration-skip-ink:{skip}'><span>egg</span> page</div>"), "browser_underline_skip_ink.html",180,60);
+            (0..60)
+                .map(|y| {
+                    (0..180)
+                        .filter(|&x| px_at(&e, x, y) == (255, 0, 0))
+                        .collect::<Vec<_>>()
+                })
+                .filter(|xs| !xs.is_empty())
+                .collect::<Vec<_>>()
+        };
+        let solid = rows("none");
+        assert_eq!(solid.len(), 2);
+        assert!(solid[0].windows(2).all(|pair| pair[0] + 1 == pair[1]));
+        let skipped = rows("auto");
+        assert_eq!(skipped.len(), 2);
+        assert!(skipped[0].len() < solid[0].len());
+        assert_eq!(skipped[0].first(), solid[0].first());
+        assert_eq!(skipped[0].last(), solid[0].last());
+    }
+
+    #[test]
     fn authored_underline_geometry_and_color() {
         if SystemFont::load().is_none() {
             return;
@@ -13512,6 +14894,32 @@ mod tests {
     }
 
     #[test]
+    fn overlay_scrollbars_fade_and_reappear_without_changing_layout() {
+        let mut e = load_rendered(
+            "<!doctype html><style>body{margin:0;height:1600px;background:white}</style><body></body>",
+            "overlay_scrollbars.html", 300, 800,
+        );
+        assert_eq!(
+            e.console_eval("document.documentElement.clientWidth"),
+            "300"
+        );
+        assert_eq!(px_at(&e, 295, 100), (141, 141, 141));
+        assert_eq!(px_at(&e, 292, 100), (255, 255, 255));
+        e.scrollbars.last_activity = Some(Instant::now() - std::time::Duration::from_secs(1));
+        assert!(e.tick());
+        e.render();
+        assert_eq!(px_at(&e, 295, 100), (255, 255, 255));
+        e.scroll_by(150.);
+        e.render();
+        assert_eq!(px_at(&e, 295, 100), (141, 141, 141));
+        e.console_eval("document.documentElement.style.scrollbarWidth='none'");
+        e.scroll_by(20.);
+        e.render();
+        assert_eq!(px_at(&e, 295, 150), (255, 255, 255));
+        assert_eq!(e.console_eval("scrollY"), "170");
+    }
+
+    #[test]
     fn hidden_viewport_suppresses_wheel_and_scrollbar_but_allows_script_scroll() {
         for (name, rule) in [
             ("root", "html{overflow-y:hidden}"),
@@ -13603,7 +15011,14 @@ mod tests {
             300,
             200,
         );
-        assert_eq!(e.console_eval("document.querySelector('svg').getBoundingClientRect().top-document.querySelector('div').getBoundingClientRect().top"),"5");
+        // The bottom edge follows the measured font baseline. For example,
+        // DejaVu Sans at 20px has a 19px ascent and 5px descent.
+        let baseline = SystemFont::load()
+            .and_then(|font| font.line_extents(20.))
+            .map_or(21., |(a, d)| {
+                a.round() + ((30. - a.round() - d.round()) / 2.).floor()
+            });
+        assert_eq!(e.console_eval("document.querySelector('svg').getBoundingClientRect().top-document.querySelector('div').getBoundingClientRect().top"),(baseline-16.).to_string());
     }
 
     #[test]
@@ -14706,6 +16121,20 @@ mod tests {
     }
 
     #[test]
+    fn inline_client_rects_exclude_leading_and_keep_tight_lines_separate() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0;font-size:16px}div{line-height:40px}p{margin:0;line-height:8px;width:3em}</style>
+            <div><span>wide</span></div><p><span>tight lines</span></p>"#,
+            "browser_inline_fragment_leading.html",
+            320,
+            120,
+        );
+        assert_eq!(e.console_eval(r#"(()=>{let [a,b]=document.querySelectorAll('span'),r=a.getBoundingClientRect(),parts=b.getClientRects();
+        return r.height<40 && r.top===Math.floor((40-r.height)/2) && parts.length===2 &&
+            parts[0].height===r.height && parts[1].top-parts[0].top===8})()"#),"true");
+    }
+
+    #[test]
     fn normal_line_height_uses_font_metrics() {
         use layout::TextMeasurer;
         let font = SystemFont::from_bytes(
@@ -14718,7 +16147,7 @@ mod tests {
             font: &system,
             faces: &faces,
         };
-        assert_eq!(m.line_height(16., Some("Inter")), 19.);
+        assert_eq!(m.line_height(16., Some("Inter")), 20.);
         for px in [16., 32.] {
             assert_eq!(
                 m.line_height(px, Some("missing, 'Inter'")),
@@ -15508,6 +16937,31 @@ mod tests {
             "40,30"
         );
     }
+    #[test]
+    fn intersection_observer_reports_margin_and_threshold_crossings() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0;height:500px}
+              #watch{position:absolute;top:125px;width:50px;height:50px}</style>
+              <div id=watch></div><script>
+              window.changes=[];
+              let io=new IntersectionObserver(([e])=>changes.push([
+                io.rootMargin,e.isIntersecting,e.intersectionRatio,e.rootBounds.bottom,e.intersectionRect.height
+              ].join('/')),{rootMargin:'0px 0px 50px',threshold:[0,.75]});
+              io.observe(document.getElementById('watch'))</script>"#,
+            "observer_margin.html",
+            300,
+            100,
+        );
+        e.tick();
+        e.scroll_by(25.);
+        e.render();
+        e.tick();
+        assert_eq!(
+            e.console_eval("changes.join('|')"),
+            "0px 0px 50px 0px/true/0.5/150/25|0px 0px 50px 0px/true/1/150/50"
+        );
+    }
+
     #[test]
     fn intersection_observer_counts_zero_area_and_touching_edges() {
         let path = std::env::temp_dir().join("browser_io_sentinels.html");

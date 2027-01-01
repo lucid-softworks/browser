@@ -225,16 +225,23 @@ pub(crate) fn intrinsic_width_for(
     if matches!(boxx.content, BoxContent::Widget(_)) {
         return boxx.dimensions.border_box().width;
     }
-    if let Some(w) = explicit_width(boxx, styles).or_else(|| boxx.textarea_width(measurer)) {
-        let p = boxx.dimensions.padding;
-        let b = boxx.dimensions.border;
-        return w + p.left + p.right + b.left + b.right;
-    }
     // Sum of own horizontal padding/border, plus the max child requirement.
     let p = boxx.dimensions.padding;
     let b = boxx.dimensions.border;
     let edges = p.left + p.right + b.left + b.right;
 
+    if let Some(w) = explicit_width(boxx, styles) {
+        return if style_of(boxx, styles)
+            .is_some_and(|cs| cs.box_sizing == style::BoxSizing::BorderBox)
+        {
+            w.max(edges)
+        } else {
+            w + edges
+        };
+    }
+    if let Some(w) = boxx.textarea_width(measurer) {
+        return w + edges;
+    }
     if let Some(width) = boxx.select_width {
         return edges + width;
     }
@@ -261,13 +268,17 @@ pub(crate) fn intrinsic_width_for(
         return edges + vertical_block_size(boxx, measurer);
     }
 
-    // A row-major grid with auto columns contributes the widest item
+    // An auto-sized grid contributes the widest item
     // in each column, not just the largest child across the whole grid.
     if let Some(cs) = style_of(boxx, styles).filter(|cs| {
         matches!(
             cs.display,
             style::Display::Grid | style::Display::InlineGrid
-        ) && cs.grid_template_columns.len() > 1
+        ) && (cs.grid_template_columns.len() > 1
+            || cs
+                .extra_properties
+                .get("grid-auto-flow")
+                .is_some_and(|v| v.starts_with("column")))
             && cs
                 .grid_template_columns
                 .iter()
@@ -288,7 +299,20 @@ pub(crate) fn intrinsic_width_for(
                 .is_some_and(|s| s.grid_column.is_none() && s.grid_row.is_none())
         }) {
             items.sort_by_key(|item| style_of(item, styles).map_or(0, |s| s.order));
-            let count = cs.grid_template_columns.len();
+            let column_flow = cs
+                .extra_properties
+                .get("grid-auto-flow")
+                .is_some_and(|v| v.starts_with("column"));
+            let rows = cs.grid_template_rows.len().max(1);
+            let count = if column_flow {
+                items
+                    .len()
+                    .div_ceil(rows)
+                    .max(1)
+                    .max(cs.grid_template_columns.len())
+            } else {
+                cs.grid_template_columns.len()
+            };
             let mut widths = vec![0f32; count];
             for (i, item) in items.into_iter().enumerate() {
                 let m = item.dimensions.margin;
@@ -297,7 +321,9 @@ pub(crate) fn intrinsic_width_for(
                 } else {
                     intrinsic_width(item, styles, measurer)
                 };
-                widths[i % count] = widths[i % count].max(size + m.left + m.right);
+                let size = size.max(crate::grid::item_min_width(item, styles));
+                let col = if column_flow { i / rows } else { i % count };
+                widths[col] = widths[col].max(size + m.left + m.right);
             }
             return edges + widths.iter().sum::<f32>() + cs.column_gap * (count - 1) as f32;
         }

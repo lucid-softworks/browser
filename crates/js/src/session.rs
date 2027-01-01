@@ -70,6 +70,8 @@ pub struct LayoutSnapshot {
     /// `img.naturalWidth`/`naturalHeight`.
     pub naturals: Vec<(usize, f32, f32)>,
     pub vector_sizes: HashMap<dom::NodeId, layout::VectorSize>,
+    pub generated_sizes: HashMap<layout::BoxOrigin, (f32, f32)>,
+    pub animation_samples: HashMap<style::AnimationTarget, style::AnimationSample>,
     /// `(node_id, top, right, bottom, left)` per positioned box: the CSSOM *used* inset values
     /// in CSS px. Backs `getComputedStyle(el).top` etc. when the element has a box.
     pub insets: Vec<(usize, f32, f32, f32, f32)>,
@@ -99,6 +101,7 @@ impl LayoutSnapshot {
         *state.hit_regions.borrow_mut() = self.hit_regions;
         *state.applied_scroll.borrow_mut() = self.applied_scroll;
         {
+            state.scroll_extents.borrow_mut().clear();
             let mut map = state.layout_rects.borrow_mut();
             map.clear();
             for (id, x, y, w, h) in self.rects {
@@ -121,6 +124,8 @@ impl LayoutSnapshot {
         }
         {
             *state.vector_sizes.borrow_mut() = self.vector_sizes;
+            *state.generated_sizes.borrow_mut() = self.generated_sizes;
+            *state.animation_samples.borrow_mut() = self.animation_samples;
             let mut nat = state.image_natural.borrow_mut();
             nat.clear();
             for (id, w, h) in self.naturals {
@@ -176,6 +181,7 @@ pub(crate) enum SessionCmd {
         x: f64,
         y: f64,
         modifiers: KeyInput,
+        wheel: Option<(f64, f64)>,
         reply: std::sync::mpsc::Sender<(dom::Document, Vec<String>, bool)>,
     },
     /// Deliver a key press to a node (keydown → value mutation + input → keyup), drain the loop,
@@ -668,8 +674,38 @@ impl Session {
         (client_x, client_y): (f64, f64),
         modifiers: KeyInput,
     ) -> (dom::Document, Vec<String>, bool) {
+        self.dispatch_pointer(frame, node_id, kind, (client_x, client_y), modifiers, None)
+    }
+
+    pub fn dispatch_wheel(
+        &self,
+        frame: Option<u64>,
+        node_id: usize,
+        position: (f64, f64),
+        delta: (f64, f64),
+    ) -> (dom::Document, Vec<String>, bool) {
+        self.dispatch_pointer(
+            frame,
+            node_id,
+            "wheel",
+            position,
+            KeyInput::default(),
+            Some(delta),
+        )
+    }
+
+    fn dispatch_pointer(
+        &self,
+        frame: Option<u64>,
+        node_id: usize,
+        kind: &str,
+        (client_x, client_y): (f64, f64),
+        modifiers: KeyInput,
+        wheel: Option<(f64, f64)>,
+    ) -> (dom::Document, Vec<String>, bool) {
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         let cmd = SessionCmd::Dispatch {
+            wheel,
             modifiers,
             frame,
             node_id,
@@ -832,6 +868,23 @@ impl Session {
     ) -> (dom::Document, Vec<String>) {
         let (_, doc, console) = self.run(operation);
         (doc, console)
+    }
+
+    pub fn animation_events(
+        &self,
+        changes: Vec<style::AnimationEvent>,
+    ) -> (dom::Document, Vec<String>) {
+        self.interact(move |ctx| {
+            for change in changes {
+                let Some(id) = crate::wrappers::node_id(ctx, &Value::Num(change.target.0 as f64))
+                else {
+                    continue;
+                };
+                let target = crate::creation::document::wrap(ctx, id)?;
+                crate::events::dispatch::animation(ctx, &target, &change)?;
+            }
+            Ok(Value::Undefined)
+        })
     }
 
     /// Deliver the navigation loader's results in one turn. An earlier handler
@@ -1353,6 +1406,7 @@ pub(crate) fn session_thread_main(
         crate::host_context::sync_interaction_state();
         match cmd {
             SessionCmd::Dispatch {
+                wheel,
                 modifiers,
                 frame,
                 node_id,
@@ -1365,6 +1419,13 @@ pub(crate) fn session_thread_main(
                 let dispatch = move |scope: &mut Ctx| {
                     let mut allowed = false;
                     let result = run_operation(scope, |ctx| {
+                        if let Some(delta) = wheel {
+                            let target = call(ctx, "__nodeFor", &[Num(node_id as f64)])?;
+                            let result =
+                                crate::events::dispatch::wheel(ctx, &target, (x, y), delta)?;
+                            allowed = matches!(result, Value::Bool(true));
+                            return Ok(result);
+                        }
                         host_state(ctx).pip_activation.set(kind == "click");
                         let props = object(
                             ctx,
@@ -1404,7 +1465,11 @@ pub(crate) fn session_thread_main(
                     dispatch(scope)
                 };
                 let mut results = vec![output];
-                drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx));
+                // Wheel default scrolling follows dispatch and its microtasks.
+                // Timers and animation callbacks see the updated scroll offset.
+                if wheel.is_none() {
+                    drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx));
+                }
                 let console = results.into_iter().flat_map(|r| r.console).collect();
                 let _ = reply.send((shared.borrow().clone(), console, allowed));
             }
@@ -1569,6 +1634,7 @@ pub(crate) fn session_thread_main(
                 let state = host_state(engine.ctx());
                 *state.inline_fragments.borrow_mut() = geometry.fragments;
                 *state.hit_regions.borrow_mut() = hit_regions;
+                state.scroll_extents.borrow_mut().clear();
                 let mut rects = state.layout_rects.borrow_mut();
                 rects.clear();
                 rects.extend(

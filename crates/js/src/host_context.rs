@@ -62,6 +62,7 @@ struct HostData {
     navigation: Option<(String, bool, Option<String>)>,
     blank_link: Option<String>,
     new_tab: Option<String>,
+    pointer_focus: bool,
     interaction: (Option<usize>, Option<usize>),
     revision: u64,
     font: Option<Arc<fontdue::Font>>,
@@ -96,6 +97,7 @@ impl Default for HostContext {
             new_tab: None,
             history_position: (0, 1),
             history_changes: None,
+            pointer_focus: false,
             interaction: (None, None),
             revision: 0,
             font: None,
@@ -217,6 +219,22 @@ impl HostContext {
             data.page_measurer = parent.page_measurer.clone();
         }
         child
+    }
+
+    /// Remember the last input modality across script-driven focus transfers.
+    pub fn set_pointer_focus(&self, pointer: bool) {
+        let mut data = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if data.pointer_focus != pointer {
+            data.pointer_focus = pointer;
+            data.revision += 1;
+        }
+    }
+
+    pub fn pointer_focus(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pointer_focus
     }
 
     /// Current focus shared with this document's script worker.
@@ -537,14 +555,14 @@ pub(crate) fn set_script_focus(id: Option<usize>) {
     let hover = with_data(|d| d.interaction.0);
     set_interaction_state(hover, id);
     // Selector queries can run before the next layout synchronizes styles.
-    style::set_interaction_state(hover, id);
+    sync_interaction_state();
 }
 
 /// Pointer input can change focus on the engine thread between commands.
 /// Selector matching on the runtime thread need not trigger a style pass.
 pub(crate) fn sync_interaction_state() {
-    let (hover, focus) = with_data(|d| d.interaction);
-    style::set_interaction_state(hover, focus);
+    let ((hover, focus), pointer) = with_data(|d| (d.interaction, d.pointer_focus));
+    style::set_interaction_modality(hover, focus, pointer);
 }
 
 pub(crate) fn focused_node() -> Option<usize> {
@@ -593,7 +611,7 @@ pub(crate) fn sync_style_context(state: &crate::HostState) {
                 d.reduced_motion,
                 d.contrast,
                 d.forced_colors,
-                d.interaction,
+                (d.interaction, d.pointer_focus),
                 d.revision,
             )
         });
@@ -614,7 +632,8 @@ pub(crate) fn sync_style_context(state: &crate::HostState) {
     style::set_prefers_reduced_motion(reduced_motion);
     style::set_prefers_contrast(contrast);
     style::set_forced_colors(forced_colors);
-    style::set_interaction_state(interaction.0, interaction.1);
+    let ((hover, focus), pointer) = interaction;
+    style::set_interaction_modality(hover, focus, pointer);
     style::set_supports_declaration(crate::environment::cssom::supports_declaration);
     style::set_document_base_url(Some(&state.page_url.borrow()));
     let resized =

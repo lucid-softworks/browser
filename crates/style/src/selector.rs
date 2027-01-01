@@ -194,24 +194,30 @@ pub(crate) fn valid_pseudos(selector: &ComplexSelector) -> bool {
 impl ClassDependencies {
     pub(crate) fn record(&mut self, selector: &ComplexSelector) {
         for (_, compound) in &selector.parts {
-            self.names.extend(compound.classes.iter().cloned());
-            self.attributes.extend(
-                compound
-                    .attrs
-                    .iter()
-                    .filter(|a| a.name.eq_ignore_ascii_case("class"))
-                    .cloned(),
-            );
-            for pseudo in &compound.pseudos {
-                if let Pseudo::Has(list)
-                | Pseudo::Not(list)
-                | Pseudo::Is(list)
-                | Pseudo::FilteredNth(_, _, list)
-                | Pseudo::Where(list) = pseudo
-                {
-                    for nested in list {
-                        self.record(nested);
-                    }
+            self.record_compound(compound);
+        }
+    }
+
+    fn record_compound(&mut self, compound: &Compound) {
+        self.names.extend(compound.classes.iter().cloned());
+        self.attributes.extend(
+            compound
+                .attrs
+                .iter()
+                .filter(|a| a.name.eq_ignore_ascii_case("class"))
+                .cloned(),
+        );
+        for pseudo in &compound.pseudos {
+            if let Pseudo::Host(Some(filter)) = pseudo {
+                self.record_compound(filter);
+            } else if let Pseudo::Has(list)
+            | Pseudo::Not(list)
+            | Pseudo::Is(list)
+            | Pseudo::FilteredNth(_, _, list)
+            | Pseudo::Where(list) = pseudo
+            {
+                for nested in list {
+                    self.record(nested);
                 }
             }
         }
@@ -290,8 +296,7 @@ pub(crate) enum Pseudo {
     Required,
     Optional,
     Link, // <a href> (also :any-link)
-    /// `:visited` — a link to a page in history. We treat a link to the current page (empty or
-    /// pure-fragment href) as visited (history has no other entries in our model).
+    /// `:visited` matches only in the paint-only link color cascade.
     Visited,
     // State (interaction)
     Hover,
@@ -309,6 +314,8 @@ pub(crate) enum Pseudo {
     Not(Vec<ComplexSelector>),
     Is(Vec<ComplexSelector>),
     Where(Vec<ComplexSelector>),
+    /// A shadow stylesheet’s own host, optionally filtered by a compound selector.
+    Host(Option<Box<Compound>>),
     /// Recognized-but-never-matches (`:default`, `:placeholder-shown`,
     /// etc.) — best-effort: parses cleanly so the rest of the selector still works, but the
     /// element never matches it.
@@ -476,7 +483,21 @@ pub(crate) struct Compiled {
     pub(crate) pseudo_element: Option<PseudoElement>,
 }
 
+impl Compound {
+    fn targets_host(&self) -> bool {
+        self.attrs
+            .first()
+            .is_some_and(|a| a.name == "data-wpt-shadow-host")
+            || self.pseudos.iter().any(|p| matches!(p, Pseudo::Host(_)))
+    }
+}
+
 impl Compiled {
+    pub(crate) fn targets_adopting_host(&self) -> bool {
+        let parts = &self.selector.parts;
+        parts.len() == 1 && parts[0].1.targets_host()
+    }
+
     // Constructed sheets are mirrored with a host prefix. The prefix
     // must match the immediate shadow host, not an outer component.
     pub(crate) fn in_adopted_scope(&self, doc: &dom::Document, id: dom::NodeId) -> bool {
@@ -1101,6 +1122,7 @@ pub(crate) fn pseudo_element_key(name: &str, arg: Option<&str>) -> Option<String
     //   ::highlight(<ident>), ::view-transition-*(<ident>|*), ::picker(<ident>)
     let functional: &[&str] = &[
         "highlight",
+        "part",
         "view-transition-group",
         "view-transition-image-pair",
         "view-transition-old",
@@ -1136,6 +1158,9 @@ pub(crate) fn pseudo_element_key(name: &str, arg: Option<&str>) -> Option<String
             // `::picker(...)` only accepts the literal `select` keyword as its argument.
             if name == "picker" && !ident.eq_ignore_ascii_case("select") {
                 return None;
+            }
+            if name == "part" {
+                return Some(format!("part({ident})"));
             }
             Some(format!("{name}({})", ident.to_lowercase()))
         }
@@ -1493,6 +1518,18 @@ pub(crate) fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<(Pseudo, Spe
         // Best-effort never-match (parse cleanly, never match).
         "target" => Pseudo::Target(None),
         "scope" => Pseudo::Scope(None),
+        "host" => {
+            if let Some(arg) = arg {
+                let (inner, specificity, pseudo) = parse_compound(arg.trim())?;
+                if arg.trim().is_empty() || pseudo.is_some() {
+                    return None;
+                }
+                let mut spec = class_spec;
+                spec.add(specificity);
+                return Some((Pseudo::Host(Some(Box::new(inner))), spec));
+            }
+            Pseudo::Host(None)
+        }
         "dir" => Pseudo::Dir(match arg?.trim().to_ascii_lowercase().as_str() {
             "rtl" => true,
             "ltr" => false,
@@ -1500,7 +1537,7 @@ pub(crate) fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<(Pseudo, Spe
         }),
         "default" | "placeholder-shown" | "read-only" | "read-write" | "in-range"
         | "out-of-range" | "valid" | "invalid" => Pseudo::ControlState(name.into()),
-        "defined" | "host" | "host-context" | "autofill" => Pseudo::NeverMatch,
+        "defined" | "host-context" | "autofill" => Pseudo::NeverMatch,
         "lang" => {
             let a = arg?.trim().trim_matches(|c| c == '"' || c == '\'').trim();
             if a.is_empty() {
@@ -2254,14 +2291,26 @@ pub(crate) fn match_selector(
     sel: &ComplexSelector,
     cache: Option<&HasCache>,
 ) -> bool {
+    match_scoped_selector(doc, id, sel, cache, None)
+}
+
+/// Only the shadow tree owning the stylesheet can expose its host. DOM
+/// selector queries and document styles have no such matching context.
+pub(crate) fn match_scoped_selector(
+    doc: &dom::Document,
+    id: dom::NodeId,
+    sel: &ComplexSelector,
+    cache: Option<&HasCache>,
+    host: Option<dom::NodeId>,
+) -> bool {
     // Subject (parts[0]) must match `id`; then recurse leftward.
     if el_of(doc, id).is_none() {
         return false;
     }
-    if !compound_matches(doc, id, &sel.parts[0].1, cache) {
+    if !scoped_compound_matches(doc, id, &sel.parts[0].1, cache, host) {
         return false;
     }
-    match_from(doc, id, &sel.parts, 1, cache)
+    match_from(doc, id, &sel.parts, 1, cache, host)
 }
 
 /// Match the remaining parts `sel[idx..]` against the tree, given that `sel[idx-1]` matched at
@@ -2272,39 +2321,58 @@ fn match_from(
     parts: &[(Combinator, Compound)],
     idx: usize,
     cache: Option<&HasCache>,
+    host: Option<dom::NodeId>,
 ) -> bool {
     if idx >= parts.len() {
         return true;
     }
     let (comb, compound) = &parts[idx];
+    // A shadow fragment has no element type. Only a scoped host selector
+    // may cross it, and :scope can still explicitly name the fragment.
+    let ancestor = |child| {
+        let parent = parent_of(doc, child)?;
+        if !doc.get(parent).is_shadow_root
+            || compound
+                .pseudos
+                .iter()
+                .any(|p| matches!(p, Pseudo::Scope(Some(id)) if *id == parent))
+        {
+            return Some(parent);
+        }
+        if idx + 1 == parts.len() && compound.targets_host() {
+            return parent_of(doc, parent);
+        }
+        None
+    };
     match comb {
         Combinator::Subject => true, // shouldn't happen past index 0
         Combinator::Child => {
-            if let Some(p) = parent_of(doc, node) {
-                if el_of(doc, p).is_some() && compound_matches(doc, p, compound, cache) {
-                    return match_from(doc, p, parts, idx + 1, cache);
+            if let Some(p) = ancestor(node) {
+                if el_of(doc, p).is_some() && scoped_compound_matches(doc, p, compound, cache, host)
+                {
+                    return match_from(doc, p, parts, idx + 1, cache, host);
                 }
             }
             false
         }
         Combinator::Descendant => {
             // Try each ancestor; backtrack.
-            let mut cur = parent_of(doc, node);
+            let mut cur = ancestor(node);
             while let Some(a) = cur {
                 if el_of(doc, a).is_some()
-                    && compound_matches(doc, a, compound, cache)
-                    && match_from(doc, a, parts, idx + 1, cache)
+                    && scoped_compound_matches(doc, a, compound, cache, host)
+                    && match_from(doc, a, parts, idx + 1, cache, host)
                 {
                     return true;
                 }
-                cur = parent_of(doc, a);
+                cur = ancestor(a);
             }
             false
         }
         Combinator::NextSibling => {
             if let Some(s) = prev_element_sibling(doc, node) {
-                if compound_matches(doc, s, compound, cache) {
-                    return match_from(doc, s, parts, idx + 1, cache);
+                if scoped_compound_matches(doc, s, compound, cache, host) {
+                    return match_from(doc, s, parts, idx + 1, cache, host);
                 }
             }
             false
@@ -2315,8 +2383,8 @@ fn match_from(
             };
             let children = &doc.get(parent).children;
             let matches = |&s: &dom::NodeId| {
-                compound_matches(doc, s, compound, cache)
-                    && match_from(doc, s, parts, idx + 1, cache)
+                scoped_compound_matches(doc, s, compound, cache, host)
+                    && match_from(doc, s, parts, idx + 1, cache, host)
             };
             let Some(cache) = cache.filter(|_| children.len() >= 16) else {
                 return children
@@ -2372,6 +2440,16 @@ fn compound_matches(
     c: &Compound,
     cache: Option<&HasCache>,
 ) -> bool {
+    scoped_compound_matches(doc, id, c, cache, None)
+}
+
+fn scoped_compound_matches(
+    doc: &dom::Document,
+    id: dom::NodeId,
+    c: &Compound,
+    cache: Option<&HasCache>,
+    host: Option<dom::NodeId>,
+) -> bool {
     let Some(el) = el_of(doc, id) else {
         return false;
     };
@@ -2403,7 +2481,15 @@ fn compound_matches(
         }
     }
     for p in &c.pseudos {
-        if !pseudo_matches(doc, id, el, p, cache) {
+        if let Pseudo::Host(filter) = p {
+            if Some(id) != host
+                || filter
+                    .as_ref()
+                    .is_some_and(|arg| !compound_matches(doc, id, arg, cache))
+            {
+                return false;
+            }
+        } else if !pseudo_matches(doc, id, el, p, cache) {
             return false;
         }
     }
@@ -2697,17 +2783,9 @@ fn pseudo_matches(
         Pseudo::Required => is_form_control(&el.tag) && has_attr(el, "required"),
         Pseudo::Optional => is_form_control(&el.tag) && !has_attr(el, "required"),
         Pseudo::Link => el.tag.eq_ignore_ascii_case("a") && has_attr(el, "href"),
-        // A link to the current page (empty / pure-fragment href) is in history → visited.
-        Pseudo::Visited => {
-            if crate::cascade::PAINT_VISITED.get() == Some(id) {
-                return true;
-            }
-            el.tag.eq_ignore_ascii_case("a")
-                && el.attrs.get("href").is_some_and(|h| {
-                    let h = h.trim();
-                    h.is_empty() || h.starts_with('#')
-                })
-        }
+        // Even same-document links must use the unvisited style for layout
+        // and script-visible computed values.
+        Pseudo::Visited => crate::cascade::PAINT_VISITED.get() == Some(id),
         Pseudo::Hover => {
             let h = interaction_hovered();
             h == Some(id.0)
@@ -2721,7 +2799,11 @@ fn pseudo_matches(
                 || h.map(|hn| is_ancestor(doc, id, dom::NodeId(hn)))
                     .unwrap_or(false)
         }
-        Pseudo::Focus | Pseudo::FocusVisible => interaction_focused() == Some(id.0),
+        Pseudo::Focus => interaction_focused() == Some(id.0),
+        Pseudo::FocusVisible => {
+            interaction_focused() == Some(id.0)
+                && (!POINTER_FOCUS.get() || dom::is_editable_text_field(doc, id))
+        }
         Pseudo::Modal => doc.modal_dialogs.contains(&id),
         Pseudo::PopoverOpen => doc.open_popovers.contains(&id),
         Pseudo::FocusWithin => {
@@ -2745,7 +2827,7 @@ fn pseudo_matches(
             list.iter().any(|s| match_selector(doc, id, s, cache))
         }
         Pseudo::Target(node) => node.or(doc.fragment_target()) == Some(id),
-        Pseudo::NeverMatch | Pseudo::Unknown => false,
+        Pseudo::Host(_) | Pseudo::NeverMatch | Pseudo::Unknown => false,
     }
 }
 
@@ -2838,7 +2920,12 @@ fn sibling_position(
 ) -> Option<(usize, usize)> {
     let parent = parent_of(doc, id)?;
     let kids = &doc.get(parent).children;
-    let elements = kids.iter().copied().filter(|&c| el_of(doc, c).is_some());
+    // The internal shadow root is stored alongside light children,
+    // but is a document fragment, never an element sibling.
+    let elements = kids
+        .iter()
+        .copied()
+        .filter(|&c| el_of(doc, c).is_some() && !doc.get(c).is_shadow_root);
     // Wide tables can test :nth-child for every row. Index the parent once
     // per immutable selector pass. Short lists are cheaper to scan directly.
     if let Some(cache) = cache.filter(|_| kids.len() > 16) {
@@ -2898,7 +2985,7 @@ pub(crate) fn type_index(
 /// `:empty` — no element children and no nonempty text.
 pub(crate) fn is_empty_element(doc: &dom::Document, id: dom::NodeId) -> bool {
     for &c in &doc.get(id).children {
-        if c.0 >= doc.len() {
+        if c.0 >= doc.len() || doc.get(c).is_shadow_root {
             continue;
         }
         match &doc.get(c).data {
@@ -2942,6 +3029,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          h5 { font-size: 0.83em; font-weight: bold; display: block; margin: 1.67em 0 }
          h6 { font-size: 0.67em; font-weight: bold; display: block; margin: 2.33em 0 }
          p { display: block; margin: 1em 0 }
+         img, canvas, video { overflow: clip }
          svg { forced-color-adjust: none }
          div { display: block }
          section { display: block }
@@ -3022,7 +3110,6 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          input::placeholder, textarea::placeholder { color: #757575 }
          input[type=submit], input[type=reset], input[type=button], button { background-color: #efefef; padding: 2px 8px }
          input[type=file] { background-color: #efefef; padding: 1px 2px }
-         input[type=checkbox], input[type=radio], input[type=range], input[type=color], progress, meter { border: 0; padding: 0; background-color: transparent }
-         label { display: inline-block }";
+         input[type=checkbox], input[type=radio], input[type=range], input[type=color], progress, meter { border: 0; padding: 0; background-color: transparent }";
     css::parse(&sheet.replace("{TEXT}", &text))
 }

@@ -191,8 +191,8 @@ fn measure(
         .as_deref()
         .map_or(&measurer as &dyn layout::TextMeasurer, |m| m);
     let images = layout::ImageMetrics {
+        generated: &state.generated_sizes.borrow(),
         sizes: &intrinsics,
-        generated: &Default::default(),
         vector_sizes: &state.vector_sizes.borrow(),
     };
     if let Some(block) = branch {
@@ -360,6 +360,7 @@ pub(crate) fn ensure_layout_fresh(state: &HostState) {
             layout::offset_sticky_boxes(&mut root, &mut sticky, styles, scroll);
         }
         *state.hit_regions.borrow_mut() = layout::HitRegions::from_layout(&root, 1.0);
+        state.scroll_extents.borrow_mut().clear();
         let mut rects = state.layout_rects.borrow_mut();
         // Synchronous layout produces unscrolled geometry.
         state.applied_scroll.borrow_mut().clear();

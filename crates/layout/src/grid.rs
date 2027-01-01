@@ -2,7 +2,7 @@ use crate::*;
 use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------------------------
-// Grid layout (basic explicit-track, row-major placement)
+// Grid layout (explicit tracks and auto-placement)
 // ---------------------------------------------------------------------------------------------
 
 // Ancestor grids can measure the same item repeatedly. Only share the
@@ -76,7 +76,8 @@ fn grid_item_width(
         intrinsic_width(child, styles, measurer) - edges
     } else if cs.width_min_content {
         crate::table::cell_min_content_width(child, styles, measurer) - edges
-    } else if auto_margin
+    } else if cs.width_fit_content
+        || auto_margin
         || !matches!(
             horizontal_alignment(cs, parent),
             "stretch" | "normal" | "legacy"
@@ -211,10 +212,16 @@ pub(crate) fn layout_grid(
             .iter()
             .filter_map(|&i| style_of(&boxx.children[i], styles)?.grid_row),
     );
-    let num_rows = if !explicit_rows.is_empty() {
+    let flow = cs
+        .extra_properties
+        .get("grid-auto-flow")
+        .map_or("row", String::as_str);
+    let column_flow = flow.starts_with("column") && !cs.grid_lanes;
+    let dense = flow.ends_with("dense");
+    let num_rows = if column_flow {
+        explicit_rows.len().max(1)
+    } else if !explicit_rows.is_empty() {
         explicit_rows.len()
-    } else if cs.grid_flow_column {
-        1
     } else {
         items.len().div_ceil(num_cols).max(1)
     };
@@ -262,15 +269,17 @@ pub(crate) fn layout_grid(
         };
         let row = placement_to_cell(cs.grid_row, num_rows).0.is_some();
         let col = placement_to_cell(cs.grid_column, explicit_cols).0.is_some();
+        let locked = if column_flow { col } else { row };
         let phase = if row && col {
             0
-        } else if row {
+        } else if locked {
             1
         } else {
             2
         };
         (phase, cs.order)
     });
+    let mut minor_count = if column_flow { num_rows } else { num_cols };
     for &i in &items {
         let child = &mut boxx.children[i];
         let ccs = style_of(child, styles).cloned().unwrap_or_default();
@@ -323,10 +332,23 @@ pub(crate) fn layout_grid(
             });
             continue;
         }
-        let fits = |r: usize, c: usize| {
-            (0..row_span).all(|dr| (0..col_span).all(|dc| !occupied.contains(&(r + dr, c + dc))))
+        // Run the same placement algorithm in flow coordinates. Column
+        // flow fills rows first and creates implicit columns as it wraps.
+        let (major, minor, major_span, minor_span) = if column_flow {
+            (col, row_opt, col_span, row_span)
+        } else {
+            (row_opt, col, row_span, col_span)
         };
-        let (final_r, final_c) = match (row_opt, col) {
+        minor_count = minor_count.max(minor.unwrap_or(0) + minor_span);
+        if dense {
+            cursor_r = 0;
+            cursor_c = 0;
+        }
+        let fits = |r: usize, c: usize| {
+            (0..major_span)
+                .all(|dr| (0..minor_span).all(|dc| !occupied.contains(&(r + dr, c + dc))))
+        };
+        let (r, c) = match (major, minor) {
             (Some(r), Some(c)) => (r, c),
             (Some(r), None) => {
                 let mut c = 0;
@@ -342,25 +364,10 @@ pub(crate) fn layout_grid(
                 }
                 (r, c)
             }
-            (None, None) if cs.grid_flow_column => {
+            (None, None) => {
                 let (mut r, mut c) = (cursor_r, cursor_c);
                 loop {
-                    if r + row_span > num_rows.max(row_span) {
-                        c += 1;
-                        r = 0;
-                    }
-                    if fits(r, c) {
-                        break;
-                    }
-                    r += 1;
-                }
-                (r, c)
-            }
-            (None, None) => {
-                let mut r = cursor_r;
-                let mut c = cursor_c;
-                loop {
-                    if c + col_span > num_cols {
+                    if c + minor_span > minor_count {
                         r += 1;
                         c = 0;
                     }
@@ -372,25 +379,22 @@ pub(crate) fn layout_grid(
                 (r, c)
             }
         };
-        num_cols = num_cols.max(final_c + col_span);
-
-        for dr in 0..row_span {
-            for dc in 0..col_span {
-                occupied.insert((final_r + dr, final_c + dc));
+        minor_count = minor_count.max(c + minor_span);
+        for dr in 0..major_span {
+            for dc in 0..minor_span {
+                occupied.insert((r + dr, c + dc));
             }
         }
-        // Advance auto cursor past this item.
-        if cs.grid_flow_column && col.is_none() {
-            cursor_c = final_c;
-            cursor_r = final_r + row_span;
-        } else if row_opt.is_none() {
-            cursor_r = final_r;
-            cursor_c = final_c + col_span;
-            if cursor_c >= num_cols {
+        if major.is_none() {
+            cursor_r = r;
+            cursor_c = c + minor_span;
+            if cursor_c >= minor_count {
                 cursor_c = 0;
                 cursor_r += 1;
             }
         }
+        let (final_r, final_c) = if column_flow { (c, r) } else { (r, c) };
+        num_cols = num_cols.max(final_c + col_span);
         placed.push(Placed {
             idx: i,
             row: final_r,
@@ -505,16 +509,20 @@ pub(crate) fn layout_grid(
         };
         // A definite minimum can exceed the intrinsic width of the icon
         // inside a control. Reserve its border box before sharing free space.
-        let floor = match style_of(child, styles).and_then(|s| s.min_width) {
-            Some(style::SizeConstraint::Px(_)) => {
-                let d = &child.dimensions;
-                clamp_width(child, 0., 0., styles)
-                    + d.padding.left
-                    + d.padding.right
-                    + d.border.left
-                    + d.border.right
-            }
-            _ => 0.,
+        let floor = item_min_width(child, styles);
+        // An auto track takes the item's minimum contribution. A
+        // scrollable item has no automatic content minimum, and an
+        // explicit min-width replaces it. Keep the full intrinsic width
+        // for min-content tracks and for growth toward max-content.
+        let minimum = if matches!(track, Auto | AutoCapped(_))
+            && !definite
+            && style_of(child, styles).is_some_and(|s| {
+                s.overflow_scrollport || matches!(s.min_width, Some(style::SizeConstraint::Px(_)))
+            }) {
+            let d = &child.dimensions;
+            floor.max(d.padding.left + d.padding.right + d.border.left + d.border.right)
+        } else {
+            min.max(floor)
         };
         let min = if matches!(track, Fr(_) | FitContent(_))
             && style_of(child, styles).is_some_and(|s| {
@@ -524,7 +532,7 @@ pub(crate) fn layout_grid(
             }) {
             floor
         } else {
-            min.max(floor)
+            minimum
         };
         minima[p.col] = minima[p.col].max(min + edges);
         if matches!(
@@ -590,11 +598,16 @@ pub(crate) fn layout_grid(
             *offset += lead;
         }
     };
-    align_tracks(&mut col_x, content.width, &cs.justify_content_css);
 
     if cs.width_max_content && !row_lanes {
         content.width = clamp_width(boxx, col_x[num_cols], content.width, styles);
         boxx.dimensions.content.width = content.width;
+    }
+
+    // Align the tracks as a group, independently of the justification of
+    // the grid items within their individual cells.
+    if !row_lanes {
+        align_tracks(&mut col_x, content.width, &cs.justify_content_css);
     }
 
     // Regular grids resolve widths inside a column span. Lane widths were
@@ -1556,6 +1569,11 @@ fn grid_axis_edges(
         })
         .and_then(|line| line_pos(lines, line));
     let end_line = match pl.end {
+        // Coincident explicit grid lines describe one occupied track. A
+        // missing end instead extends to the containing padding edge.
+        style::GridEnd::Line(line) if pl.start == Some(line) => {
+            line_pos(lines, line.saturating_add(1))
+        }
         style::GridEnd::Line(line) => line_pos(lines, line),
         style::GridEnd::Span(span) => pl
             .start
@@ -1611,6 +1629,24 @@ pub(crate) fn abspos_grid_containing_block(
         width: (right - left).max(0.0),
         height: (bottom - top).max(0.0),
     })
+}
+
+/// Intrinsic grid and track measurements must use the same border-box floor.
+pub(crate) fn item_min_width(
+    child: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> f32 {
+    match style_of(child, styles).and_then(|s| s.min_width) {
+        Some(style::SizeConstraint::Px(_)) => {
+            let d = &child.dimensions;
+            clamp_width(child, 0., 0., styles)
+                + d.padding.left
+                + d.padding.right
+                + d.border.left
+                + d.border.right
+        }
+        _ => 0.,
+    }
 }
 
 #[cfg(test)]

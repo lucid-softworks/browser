@@ -75,6 +75,7 @@ pub enum RelativePseudo {
 /// painter never has to re-consult the style map.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaintStyle {
+    pub fixed: bool,
     pub color: (u8, u8, u8),
     pub color_alpha: u8,
     pub text_fill: Option<style::Rgba>,
@@ -124,6 +125,9 @@ pub struct PaintStyle {
     pub relative_pseudo: Option<RelativePseudo>,
     pub underline: bool,
     pub underline_style: style::UnderlineStyle,
+    pub skip_ink: bool,
+    /// Collapsed space before a separately painted run on the same decorated line.
+    pub underline_leading: f32,
     /// Draw a strike-through line over text runs (`text-decoration: line-through`).
     pub line_through: bool,
     /// Draw an overline above text runs (`text-decoration: overline`).
@@ -156,6 +160,8 @@ pub struct PaintStyle {
     /// `overflow` is not `visible` (hidden/clip/scroll/auto): the painter clips this box's
     /// descendants to its padding box. Drives CSS `overflow` clipping (and hides `sr-only` content).
     pub clips_overflow: bool,
+    /// Non-scrollable overflow:clip can apply to just one physical axis.
+    pub clip_axes: [bool; 2],
     pub text_ellipsis: bool,
     /// Extra px advance added per character (`letter-spacing`). Painter uses it to space glyphs.
     pub letter_spacing: f32,
@@ -168,6 +174,13 @@ pub struct PaintStyle {
     /// Rarely-used paint features (gradients / shadows / transforms / border-radius), boxed so the
     /// common box stays small (one pointer) and allocates nothing — `None` = none of them set.
     pub extras: Option<Box<PaintExtras>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BackgroundBox {
+    Border,
+    Padding,
+    Content,
 }
 
 /// Gradient / box-shadow / transform paint data, kept behind an `Option<Box<…>>` on [`PaintStyle`]
@@ -188,7 +201,7 @@ pub struct PaintExtras {
     /// Scroll owner for a separate, clipped foreground paint fragment.
     pub scroll_owner: Option<dom::NodeId>,
     pub clip_path: Option<Box<str>>,
-    pub corner_radii: Option<Box<[String; 4]>>,
+    pub hit_corner_radii: Option<Box<[String; 4]>>,
     pub backface_hidden: bool,
     pub modal_backdrop: Option<style::Rgba>,
     pub clip_rect: Option<[Option<f32>; 4]>,
@@ -196,28 +209,33 @@ pub struct PaintExtras {
     pub object_position: Option<(style::BgLen, style::BgLen)>,
     /// Explicit tile geometry for a non-repeating gradient.
     pub gradient_tile: Option<([style::BgLen; 2], (style::BgLen, style::BgLen))>,
+    /// Positioning and clipping boxes in CSS image order, when specified.
+    pub gradient_boxes: Vec<(BackgroundBox, BackgroundBox)>,
     /// Restrict the background paint to glyph coverage.
     pub clip_to_text: bool,
     /// A `background-image` gradient (linear/radial), if any. Painted as the box's background.
     pub background_gradient: Option<style::Gradient>,
     /// `box-shadow` layers, painted back-to-front. Empty = none.
     pub box_shadows: Vec<style::BoxShadow>,
-    pub outline: Option<(f32, style::Rgba)>,
+    pub outline: Option<(f32, style::Rgba, f32)>,
     /// Composed 2D affine `transform` `[a b c d e f]` (local space, pre-origin). `None` = identity.
     pub transform: Option<[f32; 6]>,
     /// Contributions of border-box width and height to (dx, dy), in column-major order.
     pub transform_percent: [f32; 4],
-    /// `transform-origin` as fractions of the box's own size (x, y); default (0.5, 0.5).
-    pub transform_origin: (f32, f32),
+    pub transform_origin: style::TransformOrigin,
     /// Uniform corner radius (px) for the background/border (0 = square). Lives here (rather than on
     /// the hot `PaintStyle`) to keep the per-box paint style small for deeply nested layouts.
     pub border_radius: f32,
     /// Uniform radius percentage, resolved against the smaller border-box dimension at paint.
     pub border_radius_pct: Option<f32>,
+    /// Nonuniform circular radii, clockwise from top left, in pixels.
+    pub corner_radii: Option<[f32; 4]>,
     /// A `mask-image` source (the icon technique), if any. When set, the painter composites the
     /// box's background through the mask's opaque (alpha) pixels. `None` = unmasked.
     pub mask_image: Option<style::MaskImage>,
     pub backdrop_blur: f32,
+    /// Ordered color operations applied after blurring the backdrop.
+    pub backdrop_colors: Box<[style::ColorMatrix]>,
     /// Ordered color operations applied to the rendered subtree.
     pub group_filters: Option<Box<[style::ColorMatrix]>>,
     pub mask_gradient: Option<Box<style::Gradient>>,
@@ -229,6 +247,7 @@ pub struct PaintExtras {
 impl Default for PaintStyle {
     fn default() -> Self {
         PaintStyle {
+            fixed: false,
             color: (0, 0, 0),
             color_alpha: 255,
             text_fill: None,
@@ -261,6 +280,8 @@ impl Default for PaintStyle {
             relative_pseudo: None,
             underline: false,
             underline_style: Default::default(),
+            skip_ink: true,
+            underline_leading: 0.,
             line_through: false,
             overline: false,
             vertical_align: style::VerticalAlign::Baseline,
@@ -273,6 +294,7 @@ impl Default for PaintStyle {
             visited_link: false,
             display_block: false,
             clips_overflow: false,
+            clip_axes: [false; 2],
             text_ellipsis: false,
             kerning: true,
             letter_spacing: 0.0,
@@ -285,6 +307,18 @@ impl Default for PaintStyle {
 }
 
 impl PaintStyle {
+    pub fn overflow_clip_axes(&self) -> [bool; 2] {
+        if self.clips_overflow {
+            [true; 2]
+        } else {
+            self.clip_axes
+        }
+    }
+
+    pub fn has_overflow_clip(&self) -> bool {
+        self.clips_overflow || self.clip_axes != [false; 2]
+    }
+
     /// Test this box only. A descendant can override either inherited property.
     pub fn accepts_pointer_events(&self) -> bool {
         self.visible && !self.pointer_events_none
@@ -315,7 +349,7 @@ pub enum BoxContent {
     /// run is treated atomically by line layout.
     Text(String),
     /// A list-item marker (the bullet / number string for an `<li>`). Positioned by layout in the
-    /// list's left padding (to the left of the li content) and painted as text. `Box<str>` (16B,
+    /// list's left padding (to the left of the li content) and painted as a shape or text. `Box<str>` (16B,
     /// not 24B) so this extra variant doesn't widen `BoxContent` past its niche-packed 24 bytes.
     Marker(Box<str>),
     /// A forced line break (`<br>`, or a preserved `\n` under `white-space: pre`). Carries no
@@ -375,6 +409,15 @@ pub struct LayoutBox {
     pub(crate) trailing_space: bool,
     /// The next hypothetical inline begins on a new line.
     pub(crate) ends_with_break: bool,
+    /// End of the final horizontal line, relative to the content box.
+    /// Positioned siblings need the line origin before vertical alignment.
+    pub(crate) last_line_end: Option<(f32, f32)>,
+    /// Baseline of the last middle-aligned line relative to the content top.
+    /// Its children may all be atomic, leaving no text leaf to measure.
+    pub(crate) middle_baseline: Option<f32>,
+    /// Offset and height of a text fragment inside its line, excluding leading.
+    /// Inline ancestor client rects follow the font, even on tight lines.
+    pub inline_font_box: Option<(f32, f32)>,
     /// CSS pixels available below a sticky box in its original containing block.
     pub(crate) sticky_travel: f32,
     /// The eligible inline behind pointer-transparent text, or the
@@ -391,6 +434,8 @@ pub struct LayoutBox {
     pub(crate) anonymous_table: bool,
     /// Block layout found no in-flow content separating the vertical margins.
     pub(crate) children_collapse_through: bool,
+    /// Whether a margin can escape through trailing empty boxes.
+    pub(crate) collapse_trailing_margin: bool,
     /// Percentage block margins were resolved before adjoining edges folded.
     pub(crate) block_margins_resolved: bool,
     /// Keep the negative part separate until preceding sibling margins join.
@@ -491,6 +536,9 @@ impl LayoutBox {
             first_line_background: None,
             trailing_space: false,
             ends_with_break: false,
+            last_line_end: None,
+            middle_baseline: None,
+            inline_font_box: None,
             sticky_travel: 0.,
             split_inline_parent: None,
             line_style_parent: None,
@@ -500,6 +548,7 @@ impl LayoutBox {
             children_collapse_through: false,
             block_margins_resolved: false,
             collapsed_top_negative: 0.,
+            collapse_trailing_margin: false,
             pending_bottom_collapse: None,
             select_width: None,
             input_size: None,
@@ -568,9 +617,16 @@ pub trait TextMeasurer {
     fn normal_descent(&self, px: f32, _family: Option<&str>) -> f32 {
         px * 0.2
     }
-    /// The alphabetic baseline in an em-sized line, before half-leading.
-    fn em_baseline(&self, px: f32, _family: Option<&str>) -> f32 {
-        px * 0.8
+    /// Alphabetic baseline including the leading of an explicit line height.
+    fn line_baseline(&self, px: f32, _family: Option<&str>, height: Option<f32>) -> f32 {
+        px * 0.8 + (height.unwrap_or(px) - px) * 0.5
+    }
+    /// Pixel-aligned ascent and descent, independent of CSS leading.
+    fn font_extents(&self, _px: f32, _family: Option<&str>) -> Option<(f32, f32)> {
+        None
+    }
+    fn font_box_height(&self, px: f32, family: Option<&str>) -> Option<f32> {
+        self.font_extents(px, family).map(|(a, d)| a + d)
     }
     /// The line height (px) for text rendered at `px` size in `family` (see [`Self::text_width`]).
     fn line_height(&self, px: f32, family: Option<&str>) -> f32;

@@ -335,10 +335,19 @@ pub(crate) fn install_module_loader(
     page_url: &str,
     doc: &dom::Document,
 ) -> Rc<ModuleRegistry> {
+    let read_blob = crate::worker::module_blob_reader(engine.ctx());
+    let origin = wurl::Url::parse(page_url)
+        .map(|u| u.origin())
+        .unwrap_or_default();
+    let blob_origin = origin.clone();
+    let fetcher = Rc::new(move |url: &str| {
+        if url.starts_with("blob:") {
+            return read_blob(&blob_origin, url).map(|source| (source, "text/javascript".into()));
+        }
+        fetcher(url)
+    });
     let registry = Rc::new(ModuleRegistry {
-        origin: wurl::Url::parse(page_url)
-            .map(|u| u.origin())
-            .unwrap_or_default(),
+        origin,
         preloads: modules.preload.map(|fetch| Preloads {
             fetch,
             static_dependencies: modules.static_dependencies,

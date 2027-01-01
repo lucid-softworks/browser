@@ -197,7 +197,7 @@ fn run_dynamic(
     args: &[Value],
     request: Option<&(String, String)>,
 ) -> Result<Value, Value> {
-    let [id, el, url, inline, module] = args else {
+    let [id, el, url, prepared, module] = args else {
         return Ok(Value::Undefined);
     };
     let Some(id) = wrappers::node_id(ctx, id) else {
@@ -211,7 +211,9 @@ fn run_dynamic(
     }
     let external = matches!(url, Value::Str(_));
     let global = ctx.global_this();
-    let source = if let Some((dest, referrer)) = request {
+    let source = if !matches!(prepared, Value::Undefined) {
+        prepared.clone()
+    } else if let Some((dest, referrer)) = request {
         let mut headers = String::from(r#"{"Referer":"#);
         crate::primitives::json_escape_into(referrer, &mut headers);
         headers.push('}');
@@ -223,11 +225,9 @@ fn run_dynamic(
             }) => js_str(ctx, &String::from_utf8_lossy(&body)),
             _ => Value::Null,
         }
-    } else if external {
+    } else {
         let fetch = host_get(ctx, "__fetch");
         ctx.invoke(fetch, Value::Undefined, std::slice::from_ref(url))?
-    } else {
-        inline.clone()
     };
     let mut failed = matches!(source, Value::Null | Value::Undefined);
     if !failed && matches!(module, Value::Bool(true)) {
@@ -254,10 +254,12 @@ fn run_dynamic(
                 .push(format!("module {key}: {message}"));
         }
     } else if !failed {
-        let eval = ctx.member_get(&global, "eval")?;
+        // Classic scripts share the realm's global declarations, even with
+        // a strict directive. Indirect eval would isolate those bindings.
+        let body = source.to_rust_string_lossy(ctx);
         let scripts = scripts(ctx);
         let old = scripts.current.replace(position(ctx, id));
-        let result = ctx.invoke(eval, Value::Undefined, &[source]);
+        let result = eval_value(ctx, &body);
         scripts.current.set(old);
         if let Err(error) = result {
             let message = error.to_rust_string_lossy(ctx);
@@ -312,22 +314,30 @@ fn inserted(ctx: &mut Ctx, ids: Vec<NodeId>) -> Result<(), Value> {
         } else {
             Value::Null
         };
-        let request = if matches!(url, Value::Str(_)) {
-            let dest = url.to_rust_string_lossy(ctx);
-            element_referrer(&state.doc.borrow(), id, &state.page_url.borrow(), &dest)
-                .map(|origin| (dest, origin))
-        } else {
-            None
+        // Only network requests defer fetching (undefined). Capture object
+        // URLs before a possible revoke, including lookup failures (null).
+        let (request, source) = match &url {
+            Value::Str(dest) if dest.starts_with("blob:") => {
+                let source = match worker::object_url_data(ctx, dest).as_deref() {
+                    Some(worker::ObjectUrlData::Script {
+                        source,
+                        javascript_mime,
+                    }) if !module || *javascript_mime => js_str(ctx, source),
+                    _ => Value::Null,
+                };
+                (None, source)
+            }
+            Value::Str(dest) => {
+                let request =
+                    element_referrer(&state.doc.borrow(), id, &state.page_url.borrow(), dest)
+                        .map(|origin| (dest.to_string(), origin));
+                (request, Value::Undefined)
+            }
+            _ => (None, js_str(ctx, &inline)),
         };
         let asynchronous =
             module || (matches!(url, Value::Str(_)) && !scripts.written.borrow().contains(&id));
-        let args = [
-            number(id),
-            el,
-            url,
-            js_str(ctx, &inline),
-            Value::Bool(module),
-        ];
+        let args = [number(id), el, url, source, Value::Bool(module)];
         if asynchronous {
             scripts
                 .queued_documents

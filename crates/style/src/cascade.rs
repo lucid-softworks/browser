@@ -261,9 +261,6 @@ pub fn restyle_edits(
         return Some(reflow);
     }
     let index = prepare_document(doc, sheets);
-    if !index.boundary_rules.is_empty() {
-        return None;
-    }
     let nonlocal = index.nonlocal.get_or_init(|| {
         let mut tests = NonlocalSelectors::default();
         for entry in index
@@ -272,10 +269,15 @@ pub fn restyle_edits(
             .chain(index.by_id.values())
             .chain(index.by_type.values())
             .chain(index.by_attr.values())
+            .chain(index.by_part.values())
             .flatten()
             .chain(&index.universal)
         {
             tests.record(&entry.compiled.selector, false);
+        }
+        for (entry, argument) in &index.slotted {
+            tests.record(&entry.compiled.selector, false);
+            tests.record(argument, false);
         }
         tests
     });
@@ -284,7 +286,12 @@ pub fn restyle_edits(
     }
     let mut updated = HashMap::new();
     for &id in &roots {
-        let parent_id = doc.get(id).parent?;
+        // A changed slot or its ancestors may affect light-DOM children
+        // outside the dirty subtree. Recompute those together.
+        if doc.containing_shadow_root(id).is_some() {
+            return None;
+        }
+        let parent_id = inheritance_parent(doc, id)?;
         let parent = styles.get(&parent_id)?;
         let mut cur = Some(parent_id);
         let mut hidden = false;
@@ -437,6 +444,32 @@ pub fn cascade_branch(
     cascade_path(doc, sheets, id, true, None)
 }
 
+// Inheritance follows the flattened tree. Selector matching continues to
+// use DOM parents, so a slot does not become a selector ancestor.
+fn inheritance_parent(doc: &dom::Document, id: dom::NodeId) -> Option<dom::NodeId> {
+    let parent = doc.get(id).parent?;
+    if !doc.get(id).is_shadow_root {
+        if let Some(root) = shadow_child(doc, parent) {
+            let mut slots = HashMap::new();
+            doc.assign_slots(root, &mut slots);
+            for (slot, children) in slots {
+                if children.contains(&id) {
+                    return Some(slot);
+                }
+            }
+        }
+    }
+    Some(parent)
+}
+
+fn shadow_child(doc: &dom::Document, id: dom::NodeId) -> Option<dom::NodeId> {
+    doc.get(id)
+        .children
+        .iter()
+        .copied()
+        .find(|n| n.0 < doc.len() && doc.get(*n).is_shadow_root)
+}
+
 fn cascade_path(
     doc: &dom::Document,
     sheets: &[css::Stylesheet],
@@ -457,7 +490,7 @@ fn cascade_path(
             return None;
         }
         path.push(current);
-        current = doc.get(current).parent?;
+        current = inheritance_parent(doc, current)?;
     }
     let index = prepare_document(doc, sheets);
     if let Some(classes) = classes {
@@ -470,6 +503,10 @@ fn cascade_path(
     let mut hidden = false;
     let mut ancestors = PathFilter::default();
     for node in path.into_iter().rev() {
+        // The fragment backing a shadow root has no computed style of its own.
+        if doc.get(node).is_shadow_root {
+            continue;
+        }
         if descendants && node == id {
             cascade_node(
                 doc, node, ancestors, &parent, &vars, hidden, &index, &mut out,
@@ -540,6 +577,7 @@ fn force_style_colors(
     }
     s.box_shadows.clear();
     s.outline = None;
+    s.outline_offset = 0.;
     s.text_shadows = None;
     // Forced colors resolves `color-scheme` to `light dark` (the UA controls the actual colors).
     s.color_scheme = ColorScheme::LightDark;
@@ -882,7 +920,9 @@ pub(crate) struct Entry {
 pub(crate) struct SelectorIndex<'a> {
     // Keep live scope separate from reusable selector buckets.
     scopes: Vec<Option<usize>>,
-    boundary_rules: Vec<(usize, &'a str)>,
+    scope_runs: HashMap<Option<usize>, Vec<std::ops::Range<usize>>>,
+    slot_rules: HashMap<dom::NodeId, Vec<usize>>,
+    assignments: std::cell::OnceCell<HashMap<dom::NodeId, dom::NodeId>>,
     layers: HashMap<&'a str, usize>,
     functions: HashMap<&'a str, &'a css::CustomFunction>,
     has_cache: HasCache,
@@ -904,13 +944,14 @@ impl std::ops::Deref for SelectorIndex<'_> {
 // :has match cache local to this document traversal.
 #[derive(Default)]
 pub(crate) struct SelectorBuckets {
-    boundary_selectors: Vec<Arc<Compiled>>,
     nonlocal: OnceLock<NonlocalSelectors>,
     classes: OnceLock<Arc<ClassDependencies>>,
     pub(crate) by_id: HashMap<String, Vec<Entry>>,
     pub(crate) by_class: HashMap<String, Vec<Entry>>,
     pub(crate) by_type: HashMap<String, Vec<Entry>>,
     by_attr: HashMap<String, Vec<Entry>>,
+    by_part: HashMap<String, Vec<Entry>>,
+    slotted: Vec<(Entry, ComplexSelector)>,
     pub(crate) universal: Vec<Entry>,
 }
 
@@ -951,13 +992,15 @@ impl SelectorBuckets {
                     .chain(self.by_id.values())
                     .chain(self.by_type.values())
                     .chain(self.by_attr.values())
+                    .chain(self.by_part.values())
                     .flatten()
                     .chain(&self.universal)
                 {
                     deps.record(&entry.compiled.selector);
                 }
-                for compiled in &self.boundary_selectors {
-                    deps.record(&compiled.selector);
+                for (entry, argument) in &self.slotted {
+                    deps.record(&entry.compiled.selector);
+                    deps.record(argument);
                 }
                 Arc::new(deps)
             })
@@ -1166,6 +1209,42 @@ mod selector_cache_tests {
     }
 
     #[test]
+    fn large_selector_buckets_follow_live_shadow_scopes_and_host_rules() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        let outside = doc.append_element(body, "div");
+        let mut sheets = vec![css::parse("div{width:300px}")];
+        let mut cards = Vec::new();
+        for i in 1..=40 {
+            let host = doc.append_element(body, "x-card");
+            let root = doc.append_element(host, "shadow-root");
+            doc.get_mut(root).is_shadow_root = true;
+            let child = doc.append_element(root, "div");
+            let mut sheet = css::parse(&format!(":host{{height:{i}px}}div{{width:{i}px}}"));
+            sheet.shadow_root = Some(root.0);
+            sheets.push(sheet);
+            cards.push((host, child));
+        }
+        for reverse in [false, true] {
+            if reverse {
+                // Same syntax and declarations, different adopting roots.
+                let mut roots: Vec<_> = sheets[1..].iter().map(|s| s.shadow_root).collect();
+                for sheet in &mut sheets[1..] {
+                    sheet.shadow_root = roots.pop().unwrap();
+                }
+            }
+            let map = cascade(&doc, &sheets);
+            assert_eq!(map[&outside].width, Some(300.));
+            for (i, &(host, child)) in cards.iter().enumerate() {
+                let value = if reverse { 40 - i } else { i + 1 };
+                assert_eq!(map[&host].height, Some(value as f32));
+                assert_eq!(map[&child].width, Some(value as f32));
+                assert_eq!(map[&child].display, Display::Block);
+            }
+        }
+    }
+
+    #[test]
     fn cached_buckets_use_live_declarations_and_preserve_grouping_and_origin() {
         let ua = css::Stylesheet::default();
         let first = [css::parse(".a, .b { width: 1px } .c { width: 2px }")];
@@ -1280,87 +1359,18 @@ fn scope_root(
     None
 }
 
-fn boundary_match(
-    doc: &dom::Document,
-    id: dom::NodeId,
-    el: &dom::ElementData,
-    scope: Option<dom::NodeId>,
-    selector: &str,
-) -> Option<(bool, u32)> {
-    let matches = |node, text: &str| {
-        if text.is_empty() {
-            return Some(0);
-        }
-        let compiled = compile_selector(text)?;
-        match_selector(doc, node, &compiled.selector, None).then_some(compiled.specificity)
-    };
-    let host = |root: dom::NodeId| {
-        (root.0 < doc.len() && doc.get(root).is_shadow_root)
-            .then(|| doc.get(root).parent)
-            .flatten()
-    };
-    if let Some(rest) = selector
-        .strip_prefix(":host")
-        .filter(|_| !selector.contains("::slotted("))
-    {
-        if host(scope?)? != id {
-            return None;
-        }
-        let inner = if rest.is_empty() {
-            ""
-        } else {
-            rest.strip_prefix('(')?.strip_suffix(')')?
-        };
-        return Some((false, 100 + matches(id, inner)?));
-    }
-    if let Some((prefix, names)) = selector.split_once("::part(") {
-        let parts = el.attrs.get("part")?;
-        let component = host(doc.containing_shadow_root(id)?)?;
-        if doc.containing_shadow_root(component) != scope
-            || !names
-                .strip_suffix(')')?
-                .split_whitespace()
-                .all(|n| parts.split_whitespace().any(|p| p == n))
-        {
-            return None;
-        }
-        return Some((true, 1 + matches(component, prefix)?));
-    }
-    let (prefix, arg) = selector.split_once("::slotted(")?;
-    let parent = doc.get(id).parent?;
-    let root = scope.or_else(|| {
-        doc.get(parent)
-            .children
-            .iter()
-            .copied()
-            .find(|&n| doc.get(n).is_shadow_root)
-    })?;
-    if doc.get(id).parent? != host(root)? {
-        return None;
-    }
-    let name = el.attrs.get("slot").map_or("", String::as_str);
-    let slot = query_descendants(doc, root, "slot", None)?
-        .into_iter()
-        .find(|&node| {
-            el_of(doc, node).is_some_and(|s| s.attrs.get("name").map_or("", String::as_str) == name)
-        })?;
-    Some((
-        false,
-        1 + if scope.is_none() {
-            matches(parent, prefix.trim())?
-        } else if prefix.starts_with(":host") {
-            boundary_match(doc, parent, el_of(doc, parent)?, scope, prefix.trim())?.1
-        } else {
-            matches(slot, prefix.trim())?
-        } + matches(id, arg.strip_suffix(')')?)?,
-    ))
-}
-
 impl<'a> SelectorIndex<'a> {
     pub(crate) fn matches(&self, doc: &dom::Document, id: dom::NodeId, entry: &Entry) -> bool {
         if entry.origin != 0
             && !self.scopes.is_empty()
             && self.scopes[entry.order] != doc.containing_shadow_root(id).map(|n| n.0)
+            // A constructed :host rule targets the element just outside
+            // its own tree. Other selectors remain confined to that tree.
+            && !self.scopes[entry.order].is_some_and(|root| {
+                entry.compiled.targets_adopting_host()
+                    && root < doc.len()
+                    && doc.get(dom::NodeId(root)).parent == Some(id)
+            })
         {
             return false;
         }
@@ -1372,8 +1382,21 @@ impl<'a> SelectorIndex<'a> {
             return crate::selector::prepare_query(&mut selector, None, Some(root))
                 && match_selector(doc, id, &selector, Some(&self.has_cache));
         }
+        let host = self
+            .scopes
+            .get(entry.order)
+            .copied()
+            .flatten()
+            .filter(|&root| root < doc.len())
+            .and_then(|root| doc.get(dom::NodeId(root)).parent);
         entry.compiled.in_adopted_scope(doc, id)
-            && match_selector(doc, id, &entry.compiled.selector, Some(&self.has_cache))
+            && match_scoped_selector(
+                doc,
+                id,
+                &entry.compiled.selector,
+                Some(&self.has_cache),
+                host,
+            )
     }
 
     pub(crate) fn build(
@@ -1388,7 +1411,6 @@ impl<'a> SelectorIndex<'a> {
             ua.rules.len() + author.iter().map(|s| s.rules.len()).sum::<usize>(),
         );
         let mut scopes = Vec::new();
-        let mut boundary_rules = Vec::new();
         let mut layers = HashMap::new();
         let mut functions = HashMap::new();
         let scoped = author.iter().any(|s| s.shadow_root.is_some());
@@ -1434,18 +1456,6 @@ impl<'a> SelectorIndex<'a> {
                     scopes.push(sheet.shadow_root);
                 }
                 let active = enabled && rule.media.as_deref().is_none_or(&mut matches_media);
-                if active && i != 0 {
-                    for selector in &rule.selectors {
-                        if (sheet.shadow_root.is_some() && selector.starts_with(":host"))
-                            || selector.contains("::part(")
-                            || ((sheet.shadow_root.is_some()
-                                || selector.starts_with("[data-wpt-shadow-host="))
-                                && selector.contains("::slotted("))
-                        {
-                            boundary_rules.push((rules.len() - 1, selector.as_str()));
-                        }
-                    }
-                }
                 counts.push(if active { rule.selectors.len() } else { 0 });
             }
         }
@@ -1523,11 +1533,36 @@ impl<'a> SelectorIndex<'a> {
             built
         };
         LAST_SELECTORS.set(cache);
+        // Keep live roots out of the reusable selector cache. Large feeds
+        // often repeat the same selector in hundreds of independent trees.
+        let mut slot_rules = HashMap::<_, Vec<usize>>::new();
+        for (i, (entry, _)) in buckets.slotted.iter().enumerate() {
+            if let Some(Some(root)) = scopes.get(entry.order) {
+                slot_rules.entry(dom::NodeId(*root)).or_default().push(i);
+            }
+        }
+        // Buckets are sorted by global rule order. A sheet adopted by
+        // hundreds of components can contribute hundreds of copies of
+        // the same selector. Index contiguous runs in the *live* sheets,
+        // since the cached selector syntax knows nothing about the DOM.
+        let mut scope_runs = HashMap::<_, Vec<std::ops::Range<usize>>>::new();
+        if scoped {
+            let mut start = ua.rules.len();
+            for run in scopes[start..].chunk_by(|a, b| a == b) {
+                scope_runs
+                    .entry(run[0])
+                    .or_default()
+                    .push(start..start + run.len());
+                start += run.len();
+            }
+        }
         SelectorIndex {
-            boundary_rules,
             layers,
             functions,
             scopes,
+            scope_runs,
+            slot_rules,
+            assignments: Default::default(),
             has_cache: HasCache::default(),
             position_tries,
             keyframes,
@@ -1539,17 +1574,6 @@ impl<'a> SelectorIndex<'a> {
 
 impl SelectorBuckets {
     fn add_rule(&mut self, rule: &css::Rule, origin: u8, order: usize, cache: &mut SelectorCache) {
-        for selector in &rule.selectors {
-            for marker in [":host(", "::slotted("] {
-                if let Some(compiled) = selector
-                    .split_once(marker)
-                    .and_then(|(_, tail)| tail.split_once(')'))
-                    .and_then(|(inner, _)| compile_selector(inner))
-                {
-                    self.boundary_selectors.push(compiled.into());
-                }
-            }
-        }
         let selectors: Vec<_> = rule
             .selectors
             .iter()
@@ -1565,6 +1589,38 @@ impl SelectorBuckets {
             return;
         }
         for compiled in selectors {
+            // The selector subject names the host, but declarations apply
+            // to the element exposing this name in its shadow tree.
+            if let Some(PseudoElement::Other(key)) = &compiled.pseudo_element {
+                if let Some(argument) = key
+                    .strip_prefix("slotted(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .and_then(parse_complex)
+                {
+                    self.slotted.push((
+                        Entry {
+                            origin,
+                            order,
+                            required: compiled.required,
+                            compiled,
+                        },
+                        argument,
+                    ));
+                    continue;
+                }
+                if let Some(name) = key.strip_prefix("part(").and_then(|s| s.strip_suffix(')')) {
+                    self.by_part
+                        .entry(name.to_owned())
+                        .or_default()
+                        .push(Entry {
+                            origin,
+                            order,
+                            required: compiled.required,
+                            compiled,
+                        });
+                    continue;
+                }
+            }
             // Bucket under the rightmost (subject) compound's most-selective simple part.
             match compiled.bucket_key().clone() {
                 BucketKey::Id(id) => self.by_id.entry(id).or_default(),
@@ -1833,6 +1889,7 @@ thread_local! {
         const { std::cell::Cell::new(usize::MAX) };
 }
 thread_local! {
+    pub(crate) static POINTER_FOCUS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static FOCUSED_NODE: std::cell::Cell<usize> =
         const { std::cell::Cell::new(usize::MAX) };
 }
@@ -1841,6 +1898,11 @@ thread_local! {
 /// or `None` for neither. Call before [`cascade`] whenever interaction state changes so
 /// `:hover`/`:focus`/… re-evaluate. Mirrors [`set_viewport_metrics`].
 pub fn set_interaction_state(hovered: Option<usize>, focused: Option<usize>) {
+    set_interaction_modality(hovered, focused, false);
+}
+
+pub fn set_interaction_modality(hovered: Option<usize>, focused: Option<usize>, pointer: bool) {
+    POINTER_FOCUS.set(pointer);
     HOVERED_NODE.set(hovered.unwrap_or(usize::MAX));
     FOCUSED_NODE.set(focused.unwrap_or(usize::MAX));
 }
@@ -1919,7 +1981,9 @@ pub(crate) fn cascade_node(
     // Borrow the inherited style through non-elements and move each resolved
     // style into the map only after its children have finished borrowing it.
     let resolved = match &node.data {
-        dom::NodeData::Element(el) => Some(compute_element_style(
+        // Direct children of a shadow root inherit from the host, just as
+        // they participate in its formatting context during layout.
+        dom::NodeData::Element(el) if !node.is_shadow_root => Some(compute_element_style(
             doc,
             id,
             el,
@@ -1935,37 +1999,56 @@ pub(crate) fn cascade_node(
         .as_ref()
         .map_or((parent, parent_vars), |(s, v)| (s, v));
     let hidden = parent_hidden || computed.display_none;
-    // Resolve the shadow tree before its assigned children. Slot styles are
-    // the inheritance parent even though selectors use the light DOM ancestry.
-    let shadow = node
-        .children
-        .iter()
-        .copied()
-        .find(|n| n.0 < doc.len() && doc.get(*n).is_shadow_root);
-    let slots = shadow.and_then(|root| {
+    if let Some(root) = shadow_child(doc, id) {
+        // Resolve the receiving slots first, including any slots forwarded
+        // through another host. Borrow each computed style outside the map
+        // while inserting its assigned children's styles.
         cascade_node(doc, root, ancestors, computed, vars, hidden, index, out);
-        query_descendants(doc, root, "slot", None)
-    });
-    for &child in &node.children {
-        if child.0 < doc.len() && Some(child) != shadow {
-            let inherited = slots.as_ref().and_then(|slots| {
-                let name = el_of(doc, child)
-                    .and_then(|e| e.attrs.get("slot"))
-                    .map_or("", String::as_str);
-                let slot = slots.iter().find(|&&s| {
-                    el_of(doc, s)
-                        .is_some_and(|e| e.attrs.get("name").map_or("", String::as_str) == name)
-                })?;
-                out.get(slot).cloned()
-            });
-            let (computed, vars) = inherited
-                .as_ref()
-                .map_or((computed, vars), |s| (s, &s.custom_props));
-            cascade_node(doc, child, ancestors, computed, vars, hidden, index, out);
+        cascade_assigned(doc, root, ancestors, hidden, index, out);
+        for &child in &node.children {
+            if child.0 < doc.len() && child != root && !out.contains_key(&child) {
+                cascade_node(doc, child, ancestors, computed, vars, hidden, index, out);
+            }
+        }
+    } else {
+        for &child in &node.children {
+            if child.0 < doc.len() {
+                cascade_node(doc, child, ancestors, computed, vars, hidden, index, out);
+            }
         }
     }
     if let Some((style, _)) = resolved {
         out.insert(id, style);
+    }
+}
+
+// Keep the temporarily owned slot style out of ordinary recursion frames.
+fn cascade_assigned(
+    doc: &dom::Document,
+    root: dom::NodeId,
+    ancestors: PathFilter,
+    hidden: bool,
+    index: &SelectorIndex,
+    out: &mut HashMap<dom::NodeId, ComputedStyle>,
+) {
+    let mut slots = HashMap::new();
+    doc.assign_slots(root, &mut slots);
+    for (slot, children) in slots {
+        if let Some(style) = out.remove(&slot) {
+            for child in children {
+                cascade_node(
+                    doc,
+                    child,
+                    ancestors,
+                    &style,
+                    &style.custom_props,
+                    hidden || style.display_none,
+                    index,
+                    out,
+                );
+            }
+            out.insert(slot, style);
+        }
     }
 }
 
@@ -2065,6 +2148,7 @@ pub(crate) fn compute_element_style<'a>(
         height: None,
         width_authored: false,
         width_min_content: false,
+        width_fit_content: false,
         width_max_content: false,
         height_authored: false,
         contain_intrinsic_width: None,
@@ -2148,6 +2232,8 @@ pub(crate) fn compute_element_style<'a>(
         align_self_css: "auto".to_string(),
         justify_self: "auto".to_string(),
         order: 0,
+        row_gap_normal: true,
+        column_gap_normal: true,
         row_gap: 0.0,
         column_gap: 0.0,
         gap_fractions: [None; 2],
@@ -2162,7 +2248,6 @@ pub(crate) fn compute_element_style<'a>(
         grid_template_rows: Vec::new(),
         grid_auto_columns: Vec::new(),
         grid_auto_rows: Vec::new(),
-        grid_flow_column: false,
         grid_areas: None,
         grid_column: None,
         grid_row: None,
@@ -2178,8 +2263,12 @@ pub(crate) fn compute_element_style<'a>(
         word_break: parent.word_break,
         visibility: parent.visibility,
         list_style_type: parent.list_style_type,
-        underline: parent.underline,
-        underline_style: propagated_underline(parent),
+        underline: false,
+        propagated_underline: None,
+        underline_style: UnderlineStyle {
+            offset: parent.underline_style.offset,
+            ..Default::default()
+        },
         line_through: parent.line_through,
         overline: parent.overline,
         // `vertical-align` is not inherited; each box starts at the baseline.
@@ -2188,6 +2277,7 @@ pub(crate) fn compute_element_style<'a>(
         opacity: 1.0,
         border_radius: 0.0,
         border_radius_pct: None,
+        corner_radii: None,
         background_gradient: None,
         background_image_url: None,
         background_size: BgSize::Auto,
@@ -2198,11 +2288,12 @@ pub(crate) fn compute_element_style<'a>(
         outline_width: 3.,
         outline_color: None,
         outline_style: "none",
+        outline_offset: 0.,
         text_shadows: parent.text_shadows.clone(),
         transform: None,
         transform_percent: [0.; 4],
         translate: None,
-        transform_origin: (0.5, 0.5),
+        transform_origin: TransformOrigin::default(),
         // `mask-image` is not inherited; each box starts unmasked.
         mask_image: None,
         mask_gradient: None,
@@ -2233,6 +2324,9 @@ pub(crate) fn compute_element_style<'a>(
                     | "counter-increment"
                     | "grid-template-columns"
                     | "grid-template-rows"
+                    | "grid-auto-flow"
+                    | "background-origin"
+                    | "scrollbar-width"
                     | "backdrop-filter"
                     | "background-clip"
                     | "background-image"
@@ -2327,16 +2421,12 @@ pub(crate) fn compute_element_style<'a>(
             }
         }
     }
-    if parent_hidden {
-        style.display_none = true;
-        style.display = Display::None;
-    }
-
     // Collect (specificity, source_order, declarations) from every matching rule across all
     // origins. We process origins lowest-precedence-first and rely on a stable sort that puts
     // later, higher-specificity entries last so they win when applied in order.
+    #[derive(Clone, Copy)]
     struct MatchEntry<'a> {
-        origin: u8, // 0 UA, 1 hints, 2 inner tree, 3 author, 4 outer tree, 5 inline
+        origin: u8, // 0 = UA, 1 = hints, 2 = :host, 3 = ::slotted, 4 = author, 5 = inline, 6+ = ::part
         specificity: u32,
         order: usize,
         decls: &'a [(String, String)],
@@ -2402,7 +2492,13 @@ pub(crate) fn compute_element_style<'a>(
                     .entry(entry.order)
                     .and_modify(|(_, spec, _, _)| *spec = (*spec).max(entry.compiled.specificity))
                     .or_insert((
-                        entry.origin,
+                        if entry.origin == 0 {
+                            0
+                        } else if entry.compiled.targets_adopting_host() {
+                            2
+                        } else {
+                            4
+                        },
                         entry.compiled.specificity,
                         index.rules[entry.order].declarations.as_slice(),
                         index.rules[entry.order].base_url.as_deref(),
@@ -2411,18 +2507,38 @@ pub(crate) fn compute_element_style<'a>(
         }
     };
 
+    let mut ranges = None;
+    let mut visit = |bucket: &[Entry]| {
+        if index.scope_runs.is_empty() || bucket.len() < 32 {
+            bucket.iter().for_each(&mut consider);
+            return;
+        }
+        let (local, hosted) = ranges.get_or_insert_with(|| {
+            let root = doc.containing_shadow_root(node_id).map(|id| id.0);
+            let local = index.scope_runs.get(&root);
+            let hosted =
+                shadow_child(doc, node_id).and_then(|id| index.scope_runs.get(&Some(id.0)));
+            (local, hosted)
+        });
+        // UA rules cross shadow boundaries. Only local rules and rules
+        // targeting this element as :host can otherwise match. The normal
+        // matcher still checks every selector in those ranges.
+        let ua_end = bucket.partition_point(|e| e.origin == 0);
+        bucket[..ua_end].iter().for_each(&mut consider);
+        for run in [*local, *hosted].into_iter().flatten().flatten() {
+            let start = bucket.partition_point(|e| e.order < run.start);
+            let end = bucket.partition_point(|e| e.order < run.end);
+            bucket[start..end].iter().for_each(&mut consider);
+        }
+    };
     if let Some(id) = el.id() {
         if let Some(bucket) = index.by_id.get(id) {
-            for e in bucket {
-                consider(e);
-            }
+            visit(bucket);
         }
     }
     for class in el.classes() {
         if let Some(bucket) = index.by_class.get(class) {
-            for e in bucket {
-                consider(e);
-            }
+            visit(bucket);
         }
     }
     let tag_lower;
@@ -2437,44 +2553,120 @@ pub(crate) fn compute_element_style<'a>(
         &tag_lower
     };
     if let Some(bucket) = index.by_type.get(tag) {
-        for e in bucket {
-            consider(e);
-        }
+        visit(bucket);
     }
+    visit(&index.universal);
     for e in index.attribute_entries(el) {
         consider(e);
     }
-    for e in &index.universal {
-        consider(e);
+
+    // The selector before ::slotted() matches the receiving slot in the
+    // shadow tree. Its argument matches the distributed light-DOM element.
+    // Assigned slots can themselves be forwarded into another shadow tree.
+    if !index.slot_rules.is_empty() {
+        let assignments = index.assignments.get_or_init(|| {
+            let mut slots = HashMap::new();
+            for root in (0..doc.len())
+                .map(dom::NodeId)
+                .filter(|&id| doc.get(id).is_shadow_root)
+            {
+                doc.assign_slots(root, &mut slots);
+            }
+            slots
+                .into_iter()
+                .flat_map(|(slot, children)| children.into_iter().map(move |child| (child, slot)))
+                .collect()
+        });
+        let mut current = node_id;
+        while let Some(&slot) = assignments.get(&current) {
+            let rules = doc
+                .containing_shadow_root(slot)
+                .and_then(|root| index.slot_rules.get(&root));
+            for &i in rules.into_iter().flatten() {
+                let (entry, argument) = &index.slotted[i];
+                if index.matches(doc, slot, entry)
+                    && match_selector(doc, node_id, argument, Some(&index.has_cache))
+                {
+                    best_by_order
+                        .entry(entry.order)
+                        .and_modify(|(_, spec, _, _)| {
+                            *spec = (*spec).max(entry.compiled.specificity)
+                        })
+                        .or_insert((
+                            3,
+                            entry.compiled.specificity,
+                            index.rules[entry.order].declarations.as_slice(),
+                            index.rules[entry.order].base_url.as_deref(),
+                        ));
+                }
+            }
+            current = slot;
+        }
+    }
+    // At each shadow boundary only explicitly forwarded names remain
+    // visible. An alias can expose one inner part under several outer names.
+    if let Some(parts) = el.attrs.get("part").filter(|_| !index.by_part.is_empty()) {
+        let mut names: std::collections::HashSet<_> = parts.split_ascii_whitespace().collect();
+        let mut current = node_id;
+        let mut level = 6u8;
+        while let Some(host) = doc
+            .containing_shadow_root(current)
+            .and_then(|r| doc.get(r).parent)
+        {
+            for entry in names
+                .iter()
+                .filter_map(|name| index.by_part.get(*name))
+                .flatten()
+            {
+                if index.matches(doc, host, entry) {
+                    best_by_order
+                        .entry(entry.order)
+                        .and_modify(|(_, spec, _, _)| {
+                            *spec = (*spec).max(entry.compiled.specificity)
+                        })
+                        .or_insert((
+                            if entry.origin == 0 { 0 } else { level },
+                            entry.compiled.specificity,
+                            index.rules[entry.order].declarations.as_slice(),
+                            index.rules[entry.order].base_url.as_deref(),
+                        ));
+                }
+            }
+            let dom::NodeData::Element(element) = &doc.get(host).data else {
+                break;
+            };
+            let Some(export) = element.attrs.get("exportparts") else {
+                break;
+            };
+            names = export
+                .split(',')
+                .filter_map(|pair| {
+                    let (inner, outer) = pair.split_once(':').unwrap_or((pair, pair));
+                    let outer = outer.trim();
+                    (names.contains(inner.trim())
+                        && !outer.is_empty()
+                        && !outer.contains(':')
+                        && !outer.contains(char::is_whitespace))
+                    .then_some(outer)
+                })
+                .collect();
+            if names.is_empty() {
+                break;
+            }
+            current = host;
+            level = level.saturating_add(1);
+        }
     }
 
-    // Reserve a level on either side of author declarations for styles
-    // from nested and enclosing trees. Important rules reverse their order.
+    // Level 1 sits between UA and author rules regardless of specificity.
+    // Outer author rules on exposed parts outrank inner inline styles.
     for (order, (origin, specificity, decls, base)) in best_by_order {
-        let level = if origin == 0 { 0 } else { 3 };
         matches.push(MatchEntry {
-            origin: level,
+            origin,
             specificity,
             order,
             decls,
             base,
-        });
-    }
-
-    // Cross-boundary selectors target a different element from the one
-    // indexed by the rightmost compound (the host, part or assigned node).
-    for &(order, selector) in &index.boundary_rules {
-        let scope = index.scopes.get(order).copied().flatten().map(dom::NodeId);
-        let Some((outer, specificity)) = boundary_match(doc, node_id, el, scope, selector) else {
-            continue;
-        };
-        let rule = index.rules[order];
-        matches.push(MatchEntry {
-            origin: if outer { 4 } else { 2 },
-            specificity,
-            order,
-            decls: &rule.declarations,
-            base: rule.base_url.as_deref(),
         });
     }
 
@@ -2492,7 +2684,7 @@ pub(crate) fn compute_element_style<'a>(
         });
     }
 
-    // Inline style overrides normal declarations in the same tree.
+    // Inline style wins over rules within the same tree scope.
     let inline_decls: Vec<(String, String)> = el
         .attrs
         .get("style")
@@ -2558,6 +2750,23 @@ pub(crate) fn compute_element_style<'a>(
             .then(a.order.cmp(&b.order))
     });
 
+    // Encapsulation order reverses for important declarations. Keep
+    // specificity and source order intact within each tree scope.
+    let important_order = |level: u8| match level {
+        6.. => (2, u8::MAX - level), // Outermost exposed parts first.
+        3 => (6, 0),                 // Receiving slot
+        2 => (7, 0),                 // Inner :host
+        _ => (level, 0),
+    };
+    let important_matches = matches
+        .iter()
+        .any(|m| matches!(m.origin, 2 | 3 | 6..))
+        .then(|| {
+            let mut reversed = matches.clone();
+            reversed.sort_by_key(|m| important_order(m.origin));
+            reversed
+        });
+
     // A winning revert-layer discards preceding values of that property
     // only in its own layer. Later declarations can still override it.
     let mut reverted = HashMap::new();
@@ -2583,7 +2792,7 @@ pub(crate) fn compute_element_style<'a>(
     // map only when a declaration or a reset actually changes an entry.
     let mut vars = Arc::clone(parent_vars);
     let has_registered = REGISTERED_PROPERTIES.with(|c| !c.borrow().is_empty());
-    let mut has_conditionals = false;
+    let mut needs_substitution = false;
     let mut declared_here = std::collections::HashSet::new();
     for m in &matches {
         for (position, (prop, val)) in m.decls.iter().enumerate() {
@@ -2599,7 +2808,7 @@ pub(crate) fn compute_element_style<'a>(
                 {
                     continue;
                 }
-                has_conditionals |= val.contains("if(") || val.contains("var(");
+                needs_substitution |= val.contains("if(") || val.contains("var(");
                 if has_registered {
                     declared_here.insert(prop.as_str());
                 }
@@ -2649,7 +2858,12 @@ pub(crate) fn compute_element_style<'a>(
     // (insets, line-height, edges…) compute against *this element's* font size regardless of
     // declaration order. Likewise light-dark() needs the final color-scheme.
     for important_pass in [false, true] {
-        for m in &matches {
+        let rules = if important_pass {
+            important_matches.as_ref().unwrap_or(&matches)
+        } else {
+            &matches
+        };
+        for m in rules {
             for (prop, val) in m.decls {
                 if prop.eq_ignore_ascii_case("color-scheme")
                     || prop.eq_ignore_ascii_case("font-family")
@@ -2725,9 +2939,9 @@ pub(crate) fn compute_element_style<'a>(
     if let Some(ratio) = style.line_height_ratio {
         style.line_height = Some(ratio * style.font_size);
     }
-    // Resolve conditional custom properties against the same cascade snapshot.
-    // Children inherit the selected value, not the condition in the parent.
-    if has_conditionals {
+    // Compute substitutions against a single cascade snapshot. Inherited
+    // values retain the references and fallbacks selected on the parent.
+    if needs_substitution {
         let env = Environment::element(&vars, parent_vars, el, style.font_size);
         let changes: Vec<_> = vars
             .iter()
@@ -2905,13 +3119,8 @@ pub(crate) fn compute_element_style<'a>(
                 continue;
             }
             if important {
-                let precedence = match m.origin {
-                    2 => 6,
-                    4 => 1,
-                    other => other,
-                };
                 important_decls.push((
-                    (precedence, std::cmp::Reverse(layer(m.order))),
+                    (important_order(m.origin), std::cmp::Reverse(layer(m.order))),
                     prop,
                     val,
                     m.base,
@@ -3094,16 +3303,23 @@ pub(crate) fn compute_element_style<'a>(
             .attrs
             .get("type")
             .is_some_and(|ty| ty.eq_ignore_ascii_case("hidden"));
-    if parent_hidden || hidden_input {
+    if hidden_input {
         style.display = Display::None;
     }
 
     // Keep the legacy derived flags in sync for existing readers (engine / layout fallbacks).
-    style.display_none = style.display == Display::None;
+    // A hidden ancestor suppresses layout without changing the
+    // descendant's own computed display. An SVG <use> can instantiate
+    // a symbol from a hidden definitions tree in a visible context.
+    style.display_none = parent_hidden || style.display == Display::None;
     style.display_block = matches!(
         style.display,
         Display::Block | Display::Flex | Display::Grid | Display::None
     );
+
+    // Decorations cross an inline descendant even when it specifies 'none'.
+    // Out-of-flow and atomic inline boxes start a separate decoration context.
+    style.propagated_underline = propagated_underline(&style, parent);
 
     // Resolve pseudo styles after computing their inherited values.
     if matches!(el.tag.as_str(), "input" | "textarea") && el.attrs.contains_key("placeholder") {
@@ -3175,12 +3391,17 @@ pub(crate) fn compute_element_style<'a>(
 
 /// Decoration color belongs to the box that establishes the underline.
 /// Descendants may change their own text color without changing that line.
-fn propagated_underline(parent: &ComputedStyle) -> UnderlineStyle {
+fn propagated_underline(style: &ComputedStyle, parent: &ComputedStyle) -> Option<UnderlineStyle> {
+    if matches!(
+        style.display,
+        Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
+    ) || matches!(style.position, Position::Absolute | Position::Fixed)
+        || style.float != Float::None
+    {
+        return None;
+    }
     if !parent.underline {
-        return UnderlineStyle {
-            offset: parent.underline_style.offset,
-            ..Default::default()
-        };
+        return parent.propagated_underline;
     }
     let mut line = parent.underline_style;
     line.propagated = true;
@@ -3191,7 +3412,7 @@ fn propagated_underline(parent: &ComputedStyle) -> UnderlineStyle {
         b,
         a: parent.color_alpha,
     });
-    line
+    Some(line)
 }
 
 /// Unlike an em length, percentage spacing inherits as a percentage.
@@ -3228,7 +3449,7 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.background_position = (BgLen::Pct(0.), BgLen::Pct(0.));
     ps.background_repeat = BgRepeat::Repeat;
     ps.extra_properties
-        .retain(|key, _| !key.starts_with("background-"));
+        .retain(|key, _| !key.starts_with("background-") && !key.starts_with("animation-"));
     ps.mask_image = None;
     ps.overflow_scrollport = false;
     ps.extra_properties.remove("overflow-x");
@@ -3239,10 +3460,11 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.outline_width = 3.;
     ps.outline_style = "none";
     ps.outline_color = None;
+    ps.outline_offset = 0.;
     ps.transform = None;
     ps.transform_percent = [0.; 4];
     ps.translate = None;
-    ps.transform_origin = (0.5, 0.5);
+    ps.transform_origin = TransformOrigin::default();
     ps.margin = Edges::default();
     ps.padding = Edges::default();
     ps.padding_pct = Edges::default();
@@ -3257,7 +3479,12 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.border_colors = None;
     ps.border_current = 15;
     ps.border_color = element_style.color;
-    ps.underline_style = propagated_underline(element_style);
+    ps.underline = false;
+    ps.underline_style = UnderlineStyle {
+        offset: element_style.underline_style.offset,
+        ..Default::default()
+    };
+    ps.extra_properties.remove("text-decoration-line");
     ps.width = None;
     ps.width_pct = None;
     ps.width_pct_offset = 0.;
@@ -3364,6 +3591,7 @@ fn cascade_pseudo(
         ps.content = None;
         ps.extra_properties.remove("content");
     }
+    ps.propagated_underline = propagated_underline(&ps, element_style);
     resolve_percentage_spacing(&mut ps);
     resolve_border_colors(&mut ps);
     // Keep derived display flags consistent for downstream readers.
@@ -3502,6 +3730,7 @@ pub fn compute_pseudo_style(
 
     blockify_item(element_style.display, &mut ps);
 
+    ps.propagated_underline = propagated_underline(&ps, element_style);
     resolve_percentage_spacing(&mut ps);
     resolve_border_colors(&mut ps);
     // Keep derived display flags consistent for downstream readers.

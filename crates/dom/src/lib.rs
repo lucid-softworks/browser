@@ -64,6 +64,38 @@ pub struct ElementData {
     pub namespace: Option<String>,
 }
 
+/// True if `id` is an editable text field: a text-like `<input>` (type text/search/email/url/tel/
+/// password/number/none) or a `<textarea>`, and not `disabled`/`readonly`. These are the controls
+/// that accept typed character input.
+pub fn is_editable_text_field(doc: &Document, id: NodeId) -> bool {
+    let el = match &doc.get(id).data {
+        NodeData::Element(e) => e,
+        _ => return false,
+    };
+    if el.attrs.contains_key("disabled") || el.attrs.contains_key("readonly") {
+        return false;
+    }
+    if el.tag.eq_ignore_ascii_case("textarea") {
+        return true;
+    }
+    if !el.tag.eq_ignore_ascii_case("input") {
+        return el.attrs.get("contenteditable").is_some_and(|value| {
+            value.is_empty()
+                || value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("plaintext-only")
+        });
+    }
+    let ty = el
+        .attrs
+        .get("type")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ty.as_str(),
+        "" | "text" | "search" | "email" | "url" | "tel" | "password" | "number"
+    )
+}
+
 /// Script preparation uses the same classification for parser-inserted
 /// elements, dynamically inserted elements and child documents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,6 +253,9 @@ pub struct Document {
     /// Image constructor nodes can request a resource before insertion. The
     /// revision distinguishes consecutive assignments, even to the same URL.
     pub constructed_images: Arc<IndexMap<NodeId, u64>>,
+    /// Constructed sheets are mirrored in the document head, but their
+    /// rules belong to the adopting shadow root.
+    pub adopted_sheet_roots: Arc<IndexMap<NodeId, NodeId>>,
     /// Embedding elements with a live document, keyed by the declared
     /// source. Failed objects and raster images use normal fallback/image layout.
     pub embedded_documents: Arc<IndexMap<NodeId, String>>,
@@ -236,6 +271,9 @@ pub struct Document {
     /// Native window support and the selected video for this document.
     pub picture_in_picture_enabled: bool,
     pub picture_in_picture: Option<(NodeId, u64)>,
+    // The first href and target can come from different base elements.
+    // Store node IDs, not resolved URLs: history can change the document URL.
+    base_nodes: std::sync::OnceLock<[Option<NodeId>; 2]>,
     pages: Vec<Arc<Vec<Node>>>,
     len: usize,
 }
@@ -250,6 +288,59 @@ impl Document {
     /// The document root, always [`NodeId`]`(0)`.
     pub fn root(&self) -> NodeId {
         NodeId(0)
+    }
+
+    /// HTML base elements affect only their own document tree. Reflected
+    /// link and image URLs often ask for this many times between mutations.
+    fn base_nodes(&self) -> &[Option<NodeId>; 2] {
+        self.base_nodes.get_or_init(|| {
+            let mut found = [None; 2];
+            let mut pending = vec![self.root()];
+            while let Some(id) = pending.pop() {
+                let node = self.get(id);
+                if node.is_shadow_root {
+                    continue;
+                }
+                if let NodeData::Element(el) = &node.data {
+                    if el
+                        .namespace
+                        .as_deref()
+                        .is_none_or(|ns| ns == "http://www.w3.org/1999/xhtml")
+                    {
+                        if el.tag == "template" {
+                            continue;
+                        }
+                        if el.tag == "base" {
+                            for (slot, name) in found.iter_mut().zip(["href", "target"]) {
+                                if slot.is_none() && el.attrs.contains_key(name) {
+                                    *slot = Some(id);
+                                }
+                            }
+                            if found.iter().all(Option::is_some) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                pending.extend(node.children.iter().rev().copied());
+            }
+            found
+        })
+    }
+
+    pub fn base_href(&self) -> Option<&str> {
+        self.base_value(self.base_nodes()[0]?, "href")
+    }
+
+    pub fn base_target(&self) -> Option<&str> {
+        self.base_value(self.base_nodes()[1]?, "target")
+    }
+
+    fn base_value(&self, id: NodeId, name: &str) -> Option<&str> {
+        let NodeData::Element(el) = &self.get(id).data else {
+            return None;
+        };
+        el.attrs.get(name).map(String::as_str)
     }
 
     /// A matching ID anywhere in the document wins over the first
@@ -293,6 +384,105 @@ impl Document {
             target.and_then(|id| u32::try_from(id.0).ok().and_then(std::num::NonZeroU32::new));
     }
 
+    pub fn stylesheet_root(&self, id: NodeId) -> Option<NodeId> {
+        self.adopted_sheet_roots
+            .get(&id)
+            .copied()
+            .or_else(|| self.containing_shadow_root(id))
+    }
+
+    /// Assign light children in source order to the first slot of each name.
+    /// A nested shadow tree owns its own slots. Its host's light children may
+    /// themselves be slots that forward content from the current tree.
+    pub fn assign_slots(
+        &self,
+        root: NodeId,
+        slots: &mut std::collections::HashMap<NodeId, Vec<NodeId>>,
+    ) {
+        let Some(host) = self.get(root).parent else {
+            return;
+        };
+        let children = &self.get(host).children;
+        let mut first = std::collections::HashMap::new();
+        let mut pending: Vec<_> = self.get(root).children.iter().rev().copied().collect();
+        while let Some(id) = pending.pop() {
+            if id.0 >= self.len() {
+                continue;
+            }
+            let node = self.get(id);
+            if node.is_shadow_root {
+                continue;
+            }
+            if let NodeData::Element(el) = &node.data {
+                if el.tag == "template" {
+                    continue;
+                }
+                if el.tag == "slot" && el.namespace.is_none() {
+                    first
+                        .entry(el.attrs.get("name").map_or("", String::as_str))
+                        .or_insert(id);
+                }
+            }
+            pending.extend(node.children.iter().rev().copied());
+        }
+        if first.is_empty() {
+            return;
+        }
+        for &id in children {
+            if id.0 >= self.len() || self.get(id).is_shadow_root {
+                continue;
+            }
+            let name = match &self.get(id).data {
+                NodeData::Element(el) => el.attrs.get("slot").map_or("", String::as_str),
+                NodeData::Text(_) | NodeData::Cdata(_) => "",
+                _ => continue,
+            };
+            if let Some(&slot) = first.get(name) {
+                slots.entry(slot).or_default().push(id);
+            }
+        }
+    }
+
+    /// Return a snapshot in tree order. Flattening follows forwarded slots
+    /// and substitutes fallback slottables only inside a shadow tree.
+    pub fn assigned_nodes(&self, slot: NodeId, flatten: bool) -> Vec<NodeId> {
+        let Some(root) = self.containing_shadow_root(slot) else {
+            return vec![];
+        };
+        let mut slots = std::collections::HashMap::new();
+        self.assign_slots(root, &mut slots);
+        if !flatten {
+            return slots.remove(&slot).unwrap_or_default();
+        }
+        let mut roots = std::collections::HashSet::from([root]);
+        let mut pending = vec![slot];
+        let mut result = vec![];
+        while let Some(id) = pending.pop() {
+            let node = self.get(id);
+            if node.is_shadow_root {
+                continue;
+            }
+            if matches!(&node.data,NodeData::Element(el) if el.tag=="slot" && el.namespace.is_none())
+            {
+                if let Some(root) = self.containing_shadow_root(id) {
+                    if roots.insert(root) {
+                        self.assign_slots(root, &mut slots);
+                    }
+                    let children = slots.get(&id).unwrap_or(&node.children);
+                    pending.extend(children.iter().rev().copied());
+                    continue;
+                }
+            }
+            if matches!(
+                node.data,
+                NodeData::Element(_) | NodeData::Text(_) | NodeData::Cdata(_)
+            ) {
+                result.push(id);
+            }
+        }
+        result
+    }
+
     pub fn containing_shadow_root(&self, mut id: NodeId) -> Option<NodeId> {
         loop {
             let node = self.get(id);
@@ -308,6 +498,7 @@ impl Document {
     }
 
     pub fn get_mut(&mut self, id: NodeId) -> &mut Node {
+        self.base_nodes.take();
         &mut Arc::make_mut(&mut self.pages[id.0 / PAGE_SIZE])[id.0 % PAGE_SIZE]
     }
 
@@ -330,6 +521,7 @@ impl Document {
     fn same_document_state(&self, other: &Self) -> bool {
         self.fragment_target == other.fragment_target
             && Arc::ptr_eq(&self.registered_properties, &other.registered_properties)
+            && Arc::ptr_eq(&self.disabled_stylesheets, &other.disabled_stylesheets)
             && Arc::ptr_eq(&self.open_popovers, &other.open_popovers)
             && Arc::ptr_eq(&self.modal_dialogs, &other.modal_dialogs)
             && self.quirks_mode == other.quirks_mode
@@ -510,6 +702,17 @@ mod tests {
         };
         el.attrs.insert("class".into(), " a\u{a0}b\x0cc\td ".into());
         assert_eq!(el.classes().collect::<Vec<_>>(), ["a\u{a0}b", "c", "d"]);
+    }
+
+    #[test]
+    fn disabling_a_sheet_invalidates_layout_without_changing_node_pages() {
+        let mut doc = Document::new();
+        let sheet = doc.append_element(doc.root(), "style");
+        let enabled = doc.clone();
+        Arc::make_mut(&mut doc.disabled_stylesheets).insert(sheet);
+        assert!(Arc::ptr_eq(&doc.pages[0], &enabled.pages[0]));
+        assert!(!doc.shares_snapshot(&enabled));
+        assert!(doc.connected_changes(&enabled, 10).is_none());
     }
 
     #[test]

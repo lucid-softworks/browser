@@ -371,18 +371,7 @@ pub(crate) fn is_caret_field(el: &dom::ElementData) -> bool {
 /// Build the paint style for an element from its computed style.
 pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
     let group_filters = cs.image_filters();
-    // Only apply a single blur. Applying part of a filter chain changes its meaning.
-    let backdrop_blur = cs
-        .extra_properties
-        .get("backdrop-filter")
-        .and_then(|s| {
-            s.strip_prefix("blur(")?
-                .strip_suffix("px)")?
-                .parse::<f32>()
-                .ok()
-        })
-        .filter(|v| v.is_finite() && *v > 0.)
-        .unwrap_or_default();
+    let (backdrop_blur, backdrop_colors) = cs.backdrop_filters().unwrap_or_default();
     // CSS individual properties compose as translate, rotate, scale,
     // followed by motion-path positioning and the transform list.
     let mut transform = cs.transform;
@@ -419,8 +408,12 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         prepend(cos, sin, -sin, cos, 0., 0.);
     }
     if motion.is_some() {
-        percent[0] -= cs.transform_origin.0;
-        percent[3] -= cs.transform_origin.1;
+        percent[0] -= cs.transform_origin.fraction.0;
+        percent[3] -= cs.transform_origin.fraction.1;
+        if let Some(matrix) = transform.as_mut() {
+            matrix[4] -= cs.transform_origin.offset.0;
+            matrix[5] -= cs.transform_origin.offset.1;
+        }
     }
     if let Some([x, y, u, v]) = cs.translate {
         let matrix = transform.get_or_insert([1., 0., 0., 1., 0., 0.]);
@@ -462,13 +455,8 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                     .ok()
             })
             .is_some_and(|m33| m33 < 0.);
-    let clip_overflow = cs.extra_properties.get("contain").is_some_and(|v| {
-        v.split_whitespace()
-            .any(|t| matches!(t, "paint" | "content" | "strict"))
-    }) || ["overflow-x", "overflow-y"]
-        .iter()
-        .all(|k| cs.extra_properties.get(*k).is_some_and(|v| v == "clip"));
     PaintStyle {
+        fixed: cs.position == style::Position::Fixed,
         color: cs.color,
         color_alpha: cs.color_alpha,
         text_shadows: cs.text_shadows.clone(),
@@ -502,8 +490,17 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         independent_image_axes: false,
         auto_image_ratio: None,
         relative_pseudo: None,
-        underline: cs.underline,
-        underline_style: cs.underline_style,
+        underline: cs.underline || cs.propagated_underline.is_some(),
+        skip_ink: cs
+            .extra_properties
+            .get("text-decoration-skip-ink")
+            .is_none_or(|v| v != "none"),
+        underline_leading: 0.,
+        underline_style: if cs.underline {
+            cs.underline_style
+        } else {
+            cs.propagated_underline.unwrap_or(cs.underline_style)
+        },
         line_through: cs.line_through,
         overline: cs.overline,
         vertical_align: match cs.vertical_align {
@@ -532,13 +529,15 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         display_block: cs.display_block,
         // CSS 2.1 §11.1.1: scroll/auto on the table grid behave as
         // visible. Hidden still clips the grid, excluding its captions.
-        clips_overflow: clip_overflow
+        clips_overflow: crate::contains_paint(cs)
             || (cs.overflow_scrollport
                 && (!(cs.display == style::Display::Table
                     || cs.display_detail == Some("inline-table"))
                     || ["overflow-x", "overflow-y"]
                         .iter()
                         .any(|axis| cs.get_property(axis) == "hidden"))),
+        clip_axes: ["overflow-x", "overflow-y"]
+            .map(|axis| cs.extra_properties.get(axis).is_some_and(|v| v == "clip")),
         text_ellipsis: cs
             .extra_properties
             .get("text-overflow")
@@ -569,6 +568,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             || transform.is_some()
             || cs.border_radius != 0.0
             || cs.border_radius_pct.is_some()
+            || cs.corner_radii.is_some()
             || cs.mask_image.is_some()
             || cs.modal_backdrop.is_some()
             || group_filters.is_some()
@@ -585,7 +585,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                 horizontal_scroll: None,
                 scroll_owner: None,
                 clip_path: clip_path.map(|s| s.as_str().into()),
-                corner_radii,
+                hit_corner_radii: corner_radii,
                 backface_hidden,
                 modal_backdrop: cs.modal_backdrop,
                 clip_rect: if matches!(
@@ -605,21 +605,26 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                     }
                     _ => None,
                 },
+                gradient_boxes: gradient_boxes(cs),
                 clip_to_text: cs
                     .extra_properties
                     .get("background-clip")
                     .is_some_and(|v| v == "text"),
                 background_gradient: cs.background_gradient.clone(),
-                outline: cs.outline,
+                outline: cs
+                    .outline
+                    .map(|(width, color)| (width, color, cs.outline_offset)),
                 box_shadows: drop_shadow.map_or_else(|| cs.box_shadows.clone(), |s| vec![s]),
                 transform,
                 transform_percent: percent,
                 transform_origin: cs.transform_origin,
                 border_radius: cs.border_radius,
                 border_radius_pct: cs.border_radius_pct,
+                corner_radii: cs.corner_radii,
                 mask_image: cs.mask_image.clone(),
                 group_filters,
                 backdrop_blur,
+                backdrop_colors,
                 mask_gradient: cs.mask_gradient.clone(),
                 background_images: cs.background_images(),
             }))
@@ -652,45 +657,16 @@ pub(crate) struct BuildCtx<'a> {
     pub(crate) focused: Option<dom::NodeId>,
 }
 
-/// Assign light children in source order to the first slot of each name.
-/// A nested shadow tree owns its own slots. Its host's light children may
-/// themselves be slots that forward content from the current tree.
-fn assign_slots(doc: &dom::Document, root: dom::NodeId, children: &[dom::NodeId], bx: &BuildCtx) {
-    let mut first = HashMap::new();
-    let mut pending: Vec<_> = doc.get(root).children.iter().rev().copied().collect();
-    while let Some(id) = pending.pop() {
-        if id.0 >= doc.len() {
-            continue;
-        }
-        let node = doc.get(id);
-        if node.is_shadow_root {
-            continue;
-        }
-        if let dom::NodeData::Element(el) = &node.data {
-            if el.tag == "slot" {
-                first
-                    .entry(el.attrs.get("name").map_or("", String::as_str))
-                    .or_insert(id);
-            }
-        }
-        pending.extend(node.children.iter().rev().copied());
-    }
-    if first.is_empty() {
-        return;
-    }
-    let mut slots = bx.slots.borrow_mut();
-    for &id in children {
-        if id.0 >= doc.len() || doc.get(id).is_shadow_root {
-            continue;
-        }
-        let name = match &doc.get(id).data {
-            dom::NodeData::Element(el) => el.attrs.get("slot").map_or("", String::as_str),
-            dom::NodeData::Text(_) => "",
-            _ => continue,
-        };
-        if let Some(&slot) = first.get(name) {
-            slots.entry(slot).or_default().push(id);
-        }
+impl BuildCtx<'_> {
+    fn content_size(&self, id: dom::NodeId, style: &style::ComputedStyle) -> Option<(f32, f32)> {
+        style.content.as_ref()?;
+        style.content_image_url()?;
+        // Even before decoding, a replacement with two definite dimensions
+        // reserves its CSS box during synchronous script measurements.
+        self.generated_sizes
+            .get(&BoxOrigin::Element(id))
+            .copied()
+            .or_else(|| style.width.zip(style.height))
     }
 }
 
@@ -699,6 +675,7 @@ fn assign_slots(doc: &dom::Document, root: dom::NodeId, children: &[dom::NodeId]
 pub(crate) fn build_children(
     doc: &dom::Document,
     parent_id: dom::NodeId,
+    layout_parent: Option<dom::NodeId>,
     bx: &BuildCtx,
 ) -> Vec<LayoutBox> {
     let styles = bx.styles;
@@ -748,7 +725,7 @@ pub(crate) fn build_children(
         .find(|id| id.0 < doc.len() && doc.get(*id).is_shadow_root);
     let assigned;
     let children = if let Some(root) = shadow {
-        assign_slots(doc, root, children, bx);
+        doc.assign_slots(root, &mut bx.slots.borrow_mut());
         &doc.get(root).children
     } else if matches!(&doc.get(parent_id).data,dom::NodeData::Element(el) if el.tag=="slot") {
         assigned = bx.slots.borrow_mut().remove(&parent_id);
@@ -763,12 +740,12 @@ pub(crate) fn build_children(
         }
         if closed {
             if matches!(&doc.get(child).data, dom::NodeData::Element(el) if el.tag == "summary") {
-                build_box(doc, child, bx, &mut flat);
+                build_box(doc, child, layout_parent, bx, &mut flat);
                 break;
             }
             continue;
         }
-        build_box(doc, child, bx, &mut flat);
+        build_box(doc, child, layout_parent, bx, &mut flat);
     }
 
     if let Some(after) = parent_style.and_then(|s| s.after.as_deref()) {
@@ -810,11 +787,16 @@ pub(crate) fn build_children(
         return flat;
     }
 
-    // Each element is a flex item, including inline and replaced elements.
+    // Each element is a flex or grid item, including inline and replaced elements.
     // Only consecutive text runs need an anonymous item for line layout.
     if matches!(
         styles.get(&parent_id).map(|s| s.display),
-        Some(style::Display::Flex | style::Display::InlineFlex)
+        Some(
+            style::Display::Flex
+                | style::Display::InlineFlex
+                | style::Display::Grid
+                | style::Display::InlineGrid
+        )
     ) {
         let mut items = Vec::new();
         let mut run = Vec::new();
@@ -1052,6 +1034,37 @@ fn continues_text_run(left: &LayoutBox, right: &LayoutBox) -> bool {
         && !crate::linebreak::can_break_between(chars.next(), prev, next, right.style.word_break)
 }
 
+fn gradient_boxes(cs: &style::ComputedStyle) -> Vec<(BackgroundBox, BackgroundBox)> {
+    let Some(gradient) = &cs.background_gradient else {
+        return Vec::new();
+    };
+    let origin = cs.extra_properties.get("background-origin");
+    let clip = cs.extra_properties.get("background-clip");
+    if origin.is_none() && clip.is_none_or(|s| s == "text") {
+        return Vec::new();
+    }
+    let boxes = |value: &str| match value.trim() {
+        "padding-box" => BackgroundBox::Padding,
+        "content-box" => BackgroundBox::Content,
+        _ => BackgroundBox::Border,
+    };
+    let count = match gradient {
+        style::Gradient::Layers(layers) => layers.len(),
+        _ => 1,
+    };
+    let origins = origin
+        .map_or("padding-box", String::as_str)
+        .split(',')
+        .map(boxes)
+        .cycle();
+    let clips = clip
+        .map_or("border-box", String::as_str)
+        .split(',')
+        .map(boxes)
+        .cycle();
+    origins.zip(clips).take(count).collect()
+}
+
 /// Wrap inline children in an anonymous block box.
 pub(crate) fn make_anonymous(children: Vec<LayoutBox>) -> LayoutBox {
     let mut anon = LayoutBox::new(BoxContent::Anonymous, PaintStyle::default(), None);
@@ -1063,6 +1076,7 @@ pub(crate) fn make_anonymous(children: Vec<LayoutBox>) -> LayoutBox {
 /// Returns `None` only for a zero-sized image (nothing to draw). Kept out of `build_box` (and
 /// `#[inline(never)]`) so its locals don't enlarge the recursive box-builder stack frame.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_replaced_or_control(
     doc: &dom::Document,
     el: &dom::ElementData,
@@ -1071,6 +1085,7 @@ pub(crate) fn build_replaced_or_control(
     intrinsic_sizes: &HashMap<dom::NodeId, (f32, f32)>,
     focused: Option<dom::NodeId>,
     measurer: &dyn TextMeasurer,
+    replacement: Option<(f32, f32)>,
 ) -> Option<LayoutBox> {
     let out_of_flow = matches!(
         cs.position,
@@ -1087,7 +1102,8 @@ pub(crate) fn build_replaced_or_control(
     // 300x150); the engine rasterizes its display list into a bitmap and composites it like an img.
     // Resolve inline SVG attributes during box construction so synchronous script layout
     // sees live dimensions before the next engine render.
-    if el.tag.eq_ignore_ascii_case("img")
+    if replacement.is_some()
+        || el.tag.eq_ignore_ascii_case("img")
         || el.is_image_input()
         || el.tag.eq_ignore_ascii_case("video")
         || el.tag.eq_ignore_ascii_case("canvas")
@@ -1103,13 +1119,16 @@ pub(crate) fn build_replaced_or_control(
                 && !intrinsic_sizes.contains_key(&id));
         // `<object>`/`<embed>` rendering an image/SVG resource behave like `<img>` for sizing: the
         // width/height attributes set the used size and a bitmap is supplied for the node id.
-        let is_img = el.tag.eq_ignore_ascii_case("img")
+        let is_img = replacement.is_some()
+            || el.tag.eq_ignore_ascii_case("img")
             || el.is_image_input()
             || el.tag.eq_ignore_ascii_case("video")
             || el.tag.eq_ignore_ascii_case("object")
             || el.tag.eq_ignore_ascii_case("embed")
             || is_frame;
-        let intrinsic = if is_frame {
+        let intrinsic = if replacement.is_some() {
+            replacement
+        } else if is_frame {
             Some((300.0, 150.0))
         } else if is_canvas {
             // Prefer the explicit width/height attributes; fall back to the spec default 300x150.
@@ -1491,28 +1510,11 @@ pub(crate) fn build_replaced_or_control(
             ));
         }
         if caret {
-            // A thin vertical bar ≈ the cap height of the control's text, in the foreground color.
-            // It flows inline (atomically) so it sits right after the value text (or at the start
-            // of an empty field). Vertically centered on the line via a top margin.
-            let fs = if ps.font_size > 0.0 {
-                ps.font_size
-            } else {
-                16.0
-            };
-            let cps = ps;
-            let mut cbx = LayoutBox::new(BoxContent::Caret, cps.clone(), Some(id));
-            let caret_h = (fs * 0.8).round().max(1.0); // ≈ cap height
-            cbx.dimensions.content.width = 2.0;
-            cbx.dimensions.content.height = caret_h;
-            // Center the bar on the text line: the line advance is ~font line-height; split the
-            // slack above/below. Use a top margin so the atomic placement drops the bar down.
-            let line_h = cps.line_height.unwrap_or(fs * 1.2);
-            let top = ((line_h - caret_h) / 2.0).max(0.0);
-            cbx.dimensions.margin.top = top;
-            cbx.dimensions.margin.bottom = (line_h - caret_h - top).max(0.0);
+            // The insertion point paints over the line without advancing it.
+            let mut cbx = LayoutBox::new(BoxContent::Caret, ps, Some(id));
+            cbx.dimensions.content.width = 1.0;
+            cbx.dimensions.margin.right = -cbx.dimensions.content.width;
             if hint && !bx.children.is_empty() {
-                // Start at the hint's leading edge without advancing the text.
-                cbx.dimensions.margin.right = -cbx.dimensions.content.width;
                 bx.children.insert(0, cbx);
             } else {
                 bx.children.push(cbx);
@@ -1561,6 +1563,32 @@ pub(crate) fn build_pseudo_box(
     }
     let mut bx = LayoutBox::new(content, ps.clone(), None);
     bx.generated_pseudo = Some(pseudo);
+    // Preserve image identity for URL-only generated content as well as
+    // the indexed image fragments within a mixed text and image value.
+    let single_image = match pseudo {
+        BoxOrigin::Before(id) => Some(BoxOrigin::BeforeImage(id, 0)),
+        BoxOrigin::After(id) => Some(BoxOrigin::AfterImage(id, 0)),
+        _ => None,
+    };
+    if let Some((origin, size)) = single_image
+        .filter(|_| cs.generated_images.is_empty() && cs.content_image_url().is_some())
+        .and_then(|origin| {
+            sizes
+                .get(&origin)
+                .copied()
+                .or_else(|| cs.width.zip(cs.height))
+                .map(|size| (origin, size))
+        })
+    {
+        bx.generated_pseudo = Some(origin);
+        let (w, h) = image_content_size(cs.width, cs.height, Some(size));
+        bx.content = BoxContent::Image(originating);
+        bx.dimensions.content.width = w;
+        bx.dimensions.content.height = h;
+        if h > 0. {
+            bx.style.auto_image_ratio = Some(w / h);
+        }
+    }
     bx.dimensions.margin = edges_of(cs.margin);
     bx.dimensions.padding = edges_of(cs.padding);
     bx.dimensions.border = edges_of(cs.border);
@@ -1687,6 +1715,7 @@ fn inherit_inline_float_color(
 pub(crate) fn build_box(
     doc: &dom::Document,
     id: dom::NodeId,
+    layout_parent: Option<dom::NodeId>,
     bx_ctx: &BuildCtx,
     out: &mut Vec<LayoutBox>,
 ) {
@@ -1840,7 +1869,9 @@ pub(crate) fn build_box(
                 return;
             }
             if cs.display == style::Display::Contents {
-                out.extend(grow_stack(|| build_children(doc, id, bx_ctx)));
+                out.extend(grow_stack(|| {
+                    build_children(doc, id, layout_parent, bx_ctx)
+                }));
                 return;
             }
             // <br>: a forced line break. Emit a LineBreak box (inline-level, no glyphs); inline
@@ -1866,7 +1897,8 @@ pub(crate) fn build_box(
             // Replaced elements (<img>) and form controls (<input>/<textarea>) build a dedicated
             // box (image / glyph / value text). Handled in a non-recursive helper so this frame —
             // which recurses for deep DOM nesting — stays small.
-            if el.tag.eq_ignore_ascii_case("img")
+            let replacement = bx_ctx.content_size(id, cs);
+            if replacement.is_some() || el.tag.eq_ignore_ascii_case("img")
                 || (el.tag.eq_ignore_ascii_case("video") && intrinsic_sizes.contains_key(&id))
                 || el.tag.eq_ignore_ascii_case("canvas")
                 || el.tag.eq_ignore_ascii_case("svg")
@@ -1890,6 +1922,7 @@ pub(crate) fn build_box(
                     intrinsic_sizes,
                     focused,
                     bx_ctx.measurer,
+                    replacement,
                 ) {
                     if let Some(size) = bx_ctx.vector_sizes.get(&id) {
                         produced.style.svg_ratio_only = size.width.is_none()
@@ -1969,7 +2002,7 @@ pub(crate) fn build_box(
             };
             // Build children FIRST (the deep recursion happens here) so this element's large
             // `LayoutBox` is not alive on the stack during descent — keeps the recursive frame small.
-            let mut children = grow_stack(|| build_children(doc, id, bx_ctx));
+            let mut children = grow_stack(|| build_children(doc, id, Some(id), bx_ctx));
             let mut trailing_floats = Vec::new();
             // Lift leading floats through plain inline wrappers so the surrounding
             // block can wrap text alongside them, including linked images.
@@ -2037,9 +2070,13 @@ pub(crate) fn build_box(
             // independent formatting contexts that cannot be lifted into their parent.
             let block_in_inline = cs.display == style::Display::Inline
                 && matches!(content, BoxContent::Inline)
-                && children
-                    .iter()
-                    .any(|c| matches!(c.content, BoxContent::Block));
+                && children.iter().any(|c| {
+                    // A positioned replaced child also needs the block layout
+                    // pass to resolve insets, even after an inline is split.
+                    matches!(c.content, BoxContent::Block)
+                        || (matches!(c.content, BoxContent::Image(_) | BoxContent::Widget(_))
+                            && is_out_of_flow(c, styles))
+                });
             let content = if block_in_inline {
                 BoxContent::Block
             } else {
@@ -2146,8 +2183,9 @@ pub(crate) fn build_box(
                 && cs.writing_mode == style::WritingMode::HorizontalTb
                 && matches!(cs.position, style::Position::Static | style::Position::Relative)
                 && cs.float == style::Float::None
-                && node
-                    .parent
+                // A shadow fragment has no box. Split in the host's formatting
+                // context so a synthetic wrapper cannot swallow percentage heights.
+                && layout_parent
                     .and_then(|id| styles.get(&id))
                     .is_some_and(|parent| {
                         matches!(
@@ -2247,11 +2285,12 @@ pub(crate) fn build_box(
                     .and_then(|c| style_of(c, styles))
                     .is_some_and(|s| !s.quirky_margin_top && s.margin.top > 0.);
             if (!doc.quirks_mode || collapse_body)
-                && node.parent.is_some_and(|parent| {
+                && layout_parent.is_some_and(|parent| {
                     styles.get(&parent).is_some_and(|s| {
                         matches!(
                             s.display,
                             style::Display::Block
+                                | style::Display::Inline
                                 | style::Display::InlineBlock
                                 | style::Display::TableCell
                                 | style::Display::TableCaption
@@ -2511,6 +2550,7 @@ pub(crate) fn clear_box_effects(run: &mut PaintStyle) {
     run.extras = None;
     run.opacity = 1.;
     run.clips_overflow = false;
+    run.clip_axes = [false; 2];
 }
 
 /// The `white-space` of the nearest element ancestor of node `id` (defaults to Normal). Resolved at

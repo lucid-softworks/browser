@@ -1,20 +1,36 @@
 use crate::*;
 mod image_map;
 
+// HTML integer parsing accepts a signed decimal prefix. Negative tabindex
+// removes an element from sequential navigation but still permits mouse focus.
+fn has_tab_index(element: &dom::ElementData) -> bool {
+    element.attrs.get("tabindex").is_some_and(|value| {
+        let value = value.trim_start_matches([' ', '\t', '\r', '\n', '\x0c']);
+        let sign = usize::from(value.starts_with(['+', '-']));
+        let digits = value[sign..].bytes().take_while(u8::is_ascii_digit).count();
+        value[..sign + digits].parse::<i32>().is_ok()
+    })
+}
+
 fn mouse_focus_control(doc: &dom::Document, mut node: dom::NodeId) -> Option<dom::NodeId> {
-    let mut button = None;
+    let mut target = None;
     while node.0 < doc.len() {
         let current = doc.get(node);
         if let dom::NodeData::Element(el) = &current.data {
             if el.attrs.contains_key("inert") {
                 return None;
             }
-            if (el.tag == "button" || doc.list_box_rows(node).is_some()) && button.is_none() {
-                button = Some(node);
+            if target.is_none()
+                && (el.tag == "button"
+                    || (el.tag == "a" && el.attrs.contains_key("href"))
+                    || has_tab_index(el)
+                    || doc.list_box_rows(node).is_some())
+            {
+                target = Some(node);
             }
         }
         if node == doc.root() {
-            return button;
+            return target;
         }
         node = current.parent?;
     }
@@ -195,7 +211,7 @@ impl Engine {
             .attrs
             .get("target")
             .map(String::as_str)
-            .or_else(|| base_attribute(doc, "target"))
+            .or_else(|| doc.base_target())
             .unwrap_or_default();
         if !(if new_tab {
             target.eq_ignore_ascii_case("_blank")
@@ -267,6 +283,33 @@ impl Engine {
         {
             self.scroll_x = (self.scroll_x + dx).max(0.);
         }
+    }
+
+    /// Dispatch both axes as one cancelable wheel event before the default
+    /// action. Shell input is in device pixels, DOM deltas are CSS pixels.
+    pub fn wheel_at(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+        if self.layout_cache.is_none() && self.session.is_some() {
+            self.render();
+        }
+        let css = |v: f32| f64::from(v / self.scale);
+        let target = self
+            .frame_mouse_target(x, y)
+            .map(|(frame, node, cx, cy)| (Some(frame), node, (cx, cy)))
+            .or_else(|| {
+                self.mouse_target(x, y)
+                    .map(|node| (None, node, (css(x), css(y))))
+            });
+        if let (Some(session), Some((frame, node, position))) = (&self.session, target) {
+            let (mut snapshot, lines, allowed) =
+                session.dispatch_wheel(frame, node.0, position, (css(dx), css(dy)));
+            snapshot.prune_invalid();
+            self.adopt_frame_snapshot(snapshot, lines);
+            if !allowed {
+                return;
+            }
+        }
+        self.scroll_horizontal_at(x, y, dx);
+        self.scroll_at(x, y, dy);
     }
 
     /// Scroll the innermost movable container under the pointer, chaining to the
@@ -371,9 +414,12 @@ impl Engine {
         let Some(session) = &self.session else {
             return false;
         };
+        if kind == "mousedown" {
+            self.js_context.set_pointer_focus(true);
+        }
         let (mut snapshot, lines, allowed) =
             session.dispatch_mouse_with_default(frame, node.0, kind, cx, cy);
-        let button = if frame.is_none() && allowed && kind == "mousedown" {
+        let focus_target = if frame.is_none() && allowed && kind == "mousedown" {
             mouse_focus_control(&snapshot, node)
                 .filter(|&id| !snapshot.control_disabled(id) && !snapshot.disabled_by_fieldset(id))
         } else {
@@ -384,8 +430,8 @@ impl Engine {
             *doc = Some(snapshot);
             console.extend(lines);
             self.layout_cache = None;
-            if let Some(button) = button {
-                self.focus_control(button);
+            if let Some(target) = focus_target {
+                self.focus_control(target);
             }
             return true;
         }
@@ -438,6 +484,7 @@ impl Engine {
             };
             return js::queue_stopped_link(url);
         }
+        self.js_context.set_pointer_focus(true);
         // Allow one matching link action during this click, including explicit noopener opens.
         js::set_blank_link(
             self.ordinary_link(node, true)
@@ -740,12 +787,17 @@ impl Engine {
         if let Some((generation, node, cx, cy)) = self.frame_mouse_target(x, y) {
             return self.send_mouse("mousemove", Some(generation), node, cx, cy);
         }
+        self.pointer_position = Some((x, y));
+        self.pointer_scroll = (self.scroll_x, self.scroll_y);
+        self.update_hover(x, y, true)
+    }
+
+    pub(crate) fn update_hover(&mut self, x: f32, y: f32, moved: bool) -> bool {
         self.sync_script_focus();
         let _host = self.js_context.enter();
-        let node = match self.layout_cache.as_ref() {
-            Some(cache) => deepest_node_at(&cache.root, x + self.scroll_x, y + self.scroll_y),
-            None => None,
-        };
+        // Text runs belong to their enclosing element. Non-bubbling enter
+        // and leave events must target the same element as the press.
+        let node = self.mouse_target(x, y);
         // Unchanged target: no-op (hover stays cheap; we avoid per-pixel churn).
         if node == self.hovered_node {
             return false;
@@ -782,7 +834,9 @@ impl Engine {
         if let Some(n) = node {
             run(session, n.0, "mouseover", true);
             run(session, n.0, "mouseenter", false);
-            run(session, n.0, "mousemove", true);
+            if moved {
+                run(session, n.0, "mousemove", true);
+            }
         }
 
         self.hovered_node = node;
@@ -912,6 +966,9 @@ impl Engine {
             }
             return false;
         }
+        if input.action != KeyAction::Up && !(input.ctrl || input.meta || input.alt) {
+            self.js_context.set_pointer_focus(false);
+        }
         self.sync_script_focus();
         if key == "Tab" {
             self.prepare_script_layout();
@@ -1003,7 +1060,20 @@ impl Engine {
             self.layout_cache = None;
         }
         self.prepare_script_layout();
-        let mut dirty = self.advance_videos(Instant::now()) || animating || images_changed;
+        let mut dirty = self.advance_videos(Instant::now())
+            || animating
+            || images_changed
+            || self.scrollbars.needs_paint();
+        // Dispatch after publishing the sampled style. Handlers may remove
+        // animated nodes or start new animations for the next rendering update.
+        let changes = self.animations.take_events();
+        if let Some(session) = &self.session {
+            if !changes.is_empty() {
+                let (mut snapshot, lines) = session.animation_events(changes);
+                snapshot.prune_invalid();
+                dirty |= self.adopt_frame_snapshot(snapshot, lines);
+            }
+        }
         dirty |= self.deliver_stylesheet_events();
         let session = match &self.session {
             Some(s) => s,
@@ -1120,10 +1190,11 @@ impl Engine {
                     let ey0 = rect.y;
                     let ex1 = rect.x + rect.width;
                     let ey1 = rect.y + rect.height;
-                    let ix0 = ex0.max(view_left);
-                    let iy0 = ey0.max(view_top);
-                    let ix1 = ex1.min(view_right);
-                    let iy1 = ey1.min(view_bottom);
+                    let [top, right, bottom, left] = t.margin;
+                    let ix0 = ex0.max(view_left - left);
+                    let iy0 = ey0.max(view_top - top);
+                    let ix1 = ex1.min(view_right + right);
+                    let iy1 = ey1.min(view_bottom + bottom);
                     let iw = (ix1 - ix0).max(0.0);
                     let ih = (iy1 - iy0).max(0.0);
                     let overlap = iw * ih;
@@ -1138,22 +1209,21 @@ impl Engine {
                         0.0
                     };
                     let key = (t.observer_id, t.node_id);
-                    let changed = match self.prev_intersecting.get(&key) {
-                        Some(&prev) => prev != is_intersecting,
-                        None => true, // initial observation always fires
-                    };
-                    self.prev_intersecting.insert(key, is_intersecting);
-                    if !changed {
+                    let level = t
+                        .thresholds
+                        .partition_point(|&threshold| ratio >= threshold);
+                    let current = (is_intersecting, level);
+                    if self.prev_intersecting.insert(key, current) == Some(current) {
                         continue;
                     }
                     // Report the element rect relative to the viewport (clientRect-style: subtract
                     // the scroll offset) so JS sees usual top/left semantics.
                     items.push(format!(
-                        "{{\"kind\":\"io\",\"observerId\":{},\"nodeId\":{},\"isIntersecting\":{},\"intersectionRatio\":{},\"x\":{},\"y\":{},\"width\":{},\"height\":{},\"ix\":{},\"iy\":{},\"iw\":{},\"ih\":{},\"rootW\":{},\"rootH\":{}}}",
+                        "{{\"kind\":\"io\",\"observerId\":{},\"nodeId\":{},\"isIntersecting\":{},\"intersectionRatio\":{},\"x\":{},\"y\":{},\"width\":{},\"height\":{},\"ix\":{},\"iy\":{},\"iw\":{},\"ih\":{},\"rootX\":{},\"rootY\":{},\"rootW\":{},\"rootH\":{}}}",
                         t.observer_id, t.node_id, is_intersecting, ratio,
                         fnum(rect.x - view_left), fnum(rect.y - view_top), fnum(rect.width), fnum(rect.height),
                         fnum(ix0 - view_left), fnum(iy0 - view_top), fnum(iw), fnum(ih),
-                        fnum(root_w), fnum(root_h),
+                        fnum(-left), fnum(-top), fnum(root_w+left+right), fnum(root_h+top+bottom),
                     ));
                 }
                 ObsKind::Ro => {
@@ -1206,10 +1276,15 @@ impl Engine {
         else {
             return false;
         };
-        if self
-            .focused_node
-            .is_some_and(|id| id.0 < snapshot.len() && is_editable_text_field(&snapshot, id))
-        {
+        // A focused field alone does not invalidate the entire document.
+        // Selection changes can leave the DOM snapshot untouched, however.
+        if self.layout_cache.as_ref().is_some_and(|cache| {
+            self.focused_node.is_some_and(|id| {
+                id.0 < snapshot.len()
+                    && is_editable_text_field(&snapshot, id)
+                    && self.session.as_ref().and_then(|s| s.caret_offset(id)) != cache.caret_offset
+            })
+        }) {
             self.layout_cache = None;
         } else if let (Some(cache), Some(old)) = (&mut self.layout_cache, doc.as_ref()) {
             if cache.before_edits.is_none() && !old.shares_snapshot(&snapshot) {

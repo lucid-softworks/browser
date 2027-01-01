@@ -259,7 +259,16 @@ impl Location {
         }
         let top = global(ctx, "top")?;
         if !top.boolean_value(ctx) || ctx.values_strict_equal(&top, &ctx.global_this()) {
-            set_pending_navigation(href, !mail && matches!(op, "replace" | "reload"));
+            // A redirect during startup must not leave an intermediate entry
+            // that sends Back straight to the destination again.
+            let redirect = !fragment
+                && !mail
+                && lifecycle::load_in_progress(ctx)
+                && !navigator::activation(ctx, false)?.boolean_value(ctx);
+            set_pending_navigation(
+                href,
+                !mail && (redirect || matches!(op, "replace" | "reload")),
+            );
         }
         Ok(Undefined)
     }

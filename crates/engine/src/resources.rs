@@ -453,27 +453,10 @@ fn refresh_target(content: &str, base: &str) -> Option<String> {
     resolve_url(base, raw).filter(|url| url.starts_with("https://") || url.starts_with("http://"))
 }
 
-/// Each base attribute uses the first element that specifies it in document order.
-pub(crate) fn base_attribute<'a>(doc: &'a dom::Document, name: &str) -> Option<&'a str> {
-    let mut nodes = vec![doc.root()];
-    while let Some(id) = nodes.pop() {
-        let node = doc.get(id);
-        if let dom::NodeData::Element(e) = &node.data {
-            if e.tag == "base" {
-                if let Some(value) = e.attrs.get(name) {
-                    return Some(value);
-                }
-            }
-        }
-        nodes.extend(node.children.iter().rev().copied());
-    }
-    None
-}
-
 /// Determine the page's base URL: the response's `final_url`, overridden by the `href` of the
 /// first `<base href>` element (resolved against `final_url`) if one is present.
 pub fn base_url(doc: &dom::Document, final_url: &str) -> String {
-    match base_attribute(doc, "href") {
+    match doc.base_href() {
         Some(href) => resolve_url(final_url, href).unwrap_or_else(|| final_url.to_string()),
         None => final_url.to_string(),
     }
@@ -538,7 +521,7 @@ pub(crate) fn style_sources_with_links(
                     out.push(StyleSource::Inline(
                         raw_text_content(doc, id),
                         e.attrs.get("media").cloned(),
-                        doc.containing_shadow_root(id),
+                        doc.stylesheet_root(id),
                     ));
                     return;
                 }
@@ -555,7 +538,7 @@ pub(crate) fn style_sources_with_links(
                             out.push(StyleSource::External(
                                 abs,
                                 e.attrs.get("media").cloned(),
-                                doc.containing_shadow_root(id),
+                                doc.stylesheet_root(id),
                             ));
                         }
                     }
@@ -1168,7 +1151,7 @@ pub(crate) fn collect_inline_stylesheets(doc: &dom::Document, base: &str) -> Vec
                 // Inline `<style>` resolves relative `url(...)` against the document base URL.
                 let mut sheet = css::parse_with_base(&raw_text_content(doc, id), base);
                 sheet.owner_media = e.attrs.get("media").cloned();
-                sheet.shadow_root = doc.containing_shadow_root(id).map(|id| id.0);
+                sheet.shadow_root = doc.stylesheet_root(id).map(|id| id.0);
                 out.push(sheet);
                 return; // a <style>'s text body isn't markup
             }
@@ -1710,7 +1693,7 @@ impl ImageBatch {
                 let observer = net::NetworkObserver::current();
                 jobs.push(scope.spawn(move || {
                     let _guard = observer.enter();
-                    let result = net::fetch_page_resource(&url);
+                    let result = net::fetch_page_image(&url);
                     (url, result)
                 }));
             }
@@ -2240,12 +2223,12 @@ pub(crate) fn load_images_cached(
                                         net::fetch_batch_image
                                     } else {
                                         let _ = rx.recv_timeout(stylesheet_wait(navigation));
-                                        net::fetch_page_resource
+                                        net::fetch_page_image
                                     }
                                 } else if separate {
                                     net::fetch_batch_image
                                 } else {
-                                    net::fetch_page_resource
+                                    net::fetch_page_image
                                 };
                                 let request = requests.get(&node);
                                 let r = request
@@ -2253,6 +2236,12 @@ pub(crate) fn load_images_cached(
                                     .or(response)
                                     .unwrap_or_else(|| fetch(&url))
                                     .and_then(|resp| {
+                                        if is_object && !(200..300).contains(&resp.status) {
+                                            return Err(format!(
+                                                "HTTP error status {}",
+                                                resp.status
+                                            ));
+                                        }
                                         if let Some(req) = request {
                                             req.record(&url, &resp, origin);
                                         }
@@ -2363,6 +2352,7 @@ pub(crate) fn decode_image(bytes: &[u8]) -> Option<DecodedImage> {
     }
     let rgba = dynimg.into_rgba8();
     Some(DecodedImage {
+        half: Default::default(),
         vector_size: None,
         svg_bytes: None,
         animation: None,
@@ -2554,6 +2544,8 @@ pub(crate) fn decode_any_image(bytes: &[u8], ctype: &str, url: &str) -> Option<D
 /// The bitmap is a bounded sample. Its rounded dimensions need not have
 /// the intrinsic aspect ratio used by CSS to size a vector background.
 pub(crate) struct ImageSource {
+    /// Small SVGs can discard their DOM after rasterization.
+    pub(crate) is_svg: bool,
     pub(crate) ratio_only: bool,
     pub(crate) natural_size: (Option<f32>, Option<f32>),
     pub(crate) vector: Option<Box<VectorBackground>>,
@@ -2603,6 +2595,7 @@ fn decode_source(
 impl ImageSource {
     fn raster(bitmap: std::sync::Arc<DecodedImage>) -> Self {
         Self {
+            is_svg: false,
             ratio_only: false,
             natural_size: (Some(bitmap.w as f32), Some(bitmap.h as f32)),
             vector: None,
@@ -2738,6 +2731,7 @@ fn decode_svg_image(
     });
     Some(ImageSource {
         natural_size,
+        is_svg: true,
         ratio_only,
         ratio,
         bitmap: bitmap.into(),
@@ -2824,6 +2818,7 @@ fn decode_svg_object(bytes: &[u8], base: &str) -> Option<DecodedImage> {
         backdrop[o + 3] = (fa + ba * (255 - fa) / 255).min(255) as u8;
     }
     Some(DecodedImage {
+        half: Default::default(),
         vector_size: Some(vector_size),
         svg_bytes: None,
         animation: None,
@@ -2944,6 +2939,7 @@ pub(crate) fn decode_jxl(bytes: &[u8]) -> Option<DecodedImage> {
         rgba.extend_from_slice(&[r, g, b, a]);
     }
     Some(DecodedImage {
+        half: Default::default(),
         vector_size: None,
         svg_bytes: None,
         animation: None,
@@ -3084,8 +3080,8 @@ pub(crate) fn percent_decode(s: &str) -> Vec<u8> {
     out
 }
 
-/// Draw a single run at `(x, baseline)`. If `bold`, approximate bold by drawing each glyph
-/// twice with a 1px horizontal offset ("faux bold"). `letter_spacing` px is added per character.
+/// Draw a single run at `(x, baseline)` with optional synthetic weight
+/// and `letter_spacing` px added per character.
 /// Returns the final pen x (end of the run), used to size text-decoration underlines.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_run(
@@ -3113,6 +3109,8 @@ pub(crate) fn draw_run(
         letter_spacing,
         0.,
         None,
+        None,
+        false,
     )
 }
 
@@ -3130,6 +3128,8 @@ pub(crate) fn draw_run_with_fill(
     letter_spacing: f32,
     word_spacing: f32,
     fill: Option<&dyn Fn(i32, i32) -> Color>,
+    mut underline: Option<&mut Underline>,
+    mask: bool,
 ) -> f32 {
     let mut pen = x;
     font::emoji::runs(text, |text, emoji| {
@@ -3152,6 +3152,8 @@ pub(crate) fn draw_run_with_fill(
                 italic,
                 letter_spacing,
                 fill,
+                underline.as_deref_mut(),
+                mask,
             )
         };
         if word_spacing == 0. {
@@ -3474,6 +3476,7 @@ mod image_budget_tests {
             rgba: vec![0; 4],
             w: 1,
             h: 1,
+            half: Default::default(),
             vector_size: None,
             svg_bytes: None,
             animation: None,

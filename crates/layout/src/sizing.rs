@@ -14,6 +14,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) measuring_flex: bool,
     /// Logical axes for anonymous line boxes and out-of-flow static positions.
     pub(crate) parent_flow: (style::WritingMode, style::Direction),
+    /// Line limit for an anonymous run split off by positioned siblings.
+    pub(crate) parent_line_clamp: Option<u32>,
     pub(crate) positioned: Rect,
     pub(crate) positioned_rtl: bool,
     pub(crate) fixed_rtl: bool,
@@ -54,6 +56,7 @@ impl Ctx<'_> {
             if cs.position != style::Position::Static || captures_fixed(cs) {
                 self.positioned_rtl = cs.direction == style::Direction::Rtl;
             }
+            self.parent_line_clamp = cs.line_clamp;
             if captures_fixed(cs) {
                 self.fixed_rtl = self.positioned_rtl;
                 self.fixed = parent.dimensions.padding_box();
@@ -114,6 +117,18 @@ pub(crate) fn style_of<'a>(
     styles: &'a HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<&'a style::ComputedStyle> {
     match boxx.generated_pseudo {
+        // A sole replacement image owns the pseudo's box. An image
+        // embedded among generated text is an anonymous child instead.
+        Some(GeneratedPseudo::BeforeImage(id, 0)) => styles
+            .get(&id)?
+            .before
+            .as_deref()
+            .filter(|s| s.generated_images.is_empty()),
+        Some(GeneratedPseudo::AfterImage(id, 0)) => styles
+            .get(&id)?
+            .after
+            .as_deref()
+            .filter(|s| s.generated_images.is_empty()),
         Some(
             GeneratedPseudo::Marker(_)
             | GeneratedPseudo::BeforeImage(..)
@@ -410,4 +425,13 @@ pub(crate) fn text_indent_of(
     style_of(boxx, styles)
         .and_then(|cs| cs.text_indent.resolve_px(boxx.dimensions.content.width))
         .unwrap_or(0.0)
+}
+
+/// Paint containment clips to the padding edge without making the element
+/// a scroll container. Both the content and strict shorthands include paint.
+pub(crate) fn contains_paint(cs: &style::ComputedStyle) -> bool {
+    cs.extra_properties.get("contain").is_some_and(|v| {
+        v.split_ascii_whitespace()
+            .any(|t| matches!(t, "content" | "strict" | "paint"))
+    })
 }

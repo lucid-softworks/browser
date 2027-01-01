@@ -44,17 +44,34 @@ pub(crate) fn place_marker(
             16.0
         };
         let fam = mb.style.font_family.as_deref();
-        let mw = measurer.text_width(text, fs, mb.style.font_weight, fam);
-        let gap = (fs * 0.5).max(4.0);
         let lh = mb
             .style
             .line_height
             .unwrap_or_else(|| measurer.line_height(fs, fam));
-        mb.dimensions.content = Rect {
-            x: (x - mw - gap).max(0.0),
-            y,
-            width: mw,
-            height: lh,
+        mb.dimensions.content = if matches!(text.as_ref(), "•" | "◦" | "▪") {
+            // Outside geometric markers use the first line's ascent, not
+            // the advance or ink bounds of the font's bullet character.
+            let (ascent, descent) = measurer
+                .font_extents(fs, fam)
+                .unwrap_or(((fs * 0.8).round(), (fs * 0.2).round()));
+            let span = (ascent * 2. / 3.).floor();
+            let size = ((ascent + 1.) / 3.).floor().max(1.);
+            let leading = ((lh - ascent - descent) * 0.5).floor();
+            Rect {
+                x: x - span - 7.,
+                y: y + leading + ((ascent - span) * 1.5).floor(),
+                width: size,
+                height: size,
+            }
+        } else {
+            let mw = measurer.text_width(text, fs, mb.style.font_weight, fam);
+            let gap = (fs * 0.5).max(4.0);
+            Rect {
+                x: (x - mw - gap).max(0.),
+                y,
+                width: mw,
+                height: lh,
+            }
         };
     }
     boxx.children.insert(0, *mb);
@@ -291,6 +308,11 @@ pub(crate) fn collapse_block_edges(
             .filter(in_flow)
             .take_while(|child| through(child))
             .any(|child| clear_of(child, styles) != style::Clear::None);
+    parent.collapse_trailing_margin = !may_clear
+        && d.margin.bottom >= 0.
+        && d.border.bottom == 0.
+        && d.padding.bottom == 0.
+        && cs.height.is_none();
     if !may_clear
         && d.border.bottom == 0.
         && d.padding.bottom == 0.
@@ -480,6 +502,12 @@ fn layout_block_beside_floats(
     let tentative_width = match explicit_w {
         Some(w) if border_box => (w - pb_h).max(0.0),
         Some(w) => w,
+        None if style_of(boxx, styles).is_some_and(|s| s.width_fit_content) => {
+            let min = crate::table::cell_min_content_width(boxx, styles, measurer);
+            let max = intrinsic_width(boxx, styles, measurer);
+            let available = containing.width - margin.left - margin.right;
+            (available.max(min).min(max) - pb_h).max(0.)
+        }
         None => intrinsic_row
             .map(|cs| {
                 let width = if cs.width_min_content && cs.display == style::Display::Block {
@@ -520,6 +548,7 @@ fn layout_block_beside_floats(
         explicit_w.is_some()
             || basis.fit_button
             || boxx.textarea_grid.is_some()
+            || style_of(boxx, styles).is_some_and(|s| s.width_fit_content)
             || content_width != tentative_width,
     );
     margin = boxx.dimensions.margin;
@@ -581,7 +610,9 @@ fn layout_block_beside_floats(
             _ => None,
         };
     }
-    if !matches!(position_of(boxx, styles), style::Position::Static) {
+    let establishes_cb = position_of(boxx, styles) != style::Position::Static
+        || style_of(boxx, styles).is_some_and(crate::contains_paint);
+    if establishes_cb {
         child_ctx.positioned = boxx.dimensions.padding_box();
         child_ctx.defer_stretch = definite_content_h.is_none();
     }
@@ -611,7 +642,11 @@ fn layout_block_beside_floats(
                 layout_flex_with_height(boxx, child_ctx, styles, measurer, definite_content_h)
             }
             style::Display::Grid | style::Display::InlineGrid => {
-                layout_grid(boxx, child_ctx, styles, measurer, None)
+                // Fractional tracks share the used content height, after
+                // border-box conversion and min/max constraints.
+                let available =
+                    definite_content_h.map(|h| clamp_height(boxx, h, containing.height, styles));
+                layout_grid(boxx, child_ctx, styles, measurer, available)
             }
             style::Display::Table => {
                 layout_table(boxx, child_ctx, styles, measurer, Some(containing.width))
@@ -656,7 +691,14 @@ fn layout_block_beside_floats(
                             && image_is_block(c, styles))
                 });
                 if any_block {
-                    layout_block_children_with_floats(boxx, child_ctx, styles, measurer, floats)
+                    layout_block_children_with_floats(
+                        boxx,
+                        child_ctx,
+                        styles,
+                        measurer,
+                        floats,
+                        definite_content_h.is_none(),
+                    )
                 } else if !boxx.children.is_empty() {
                     let align = text_align_of(boxx.node, styles);
                     let indent = text_indent_of(boxx, styles);
@@ -961,7 +1003,7 @@ pub(crate) fn layout_block_children(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) -> f32 {
-    layout_block_children_with_floats(boxx, ctx, styles, measurer, None)
+    layout_block_children_with_floats(boxx, ctx, styles, measurer, None, false)
 }
 
 fn continuation_after_float(
@@ -1002,6 +1044,7 @@ fn layout_block_children_with_floats(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
     outer: Option<&mut FloatCtx>,
+    auto_height: bool,
 ) -> f32 {
     let mut content = boxx.dimensions.content;
     // The synthetic document box establishes the initial containing block.
@@ -1053,6 +1096,7 @@ fn layout_block_children_with_floats(
     let mut trailing_space = false;
     let mut float_on_line = false;
     let mut trailing_uncleared = false;
+    let mut trailing_clearance = false;
     let mut last_line: &mut [LayoutBox] = &mut [];
     // Floats placed by this container (its own block formatting context). Empty for the common
     // float-free page, in which case every helper below is a cheap no-op and the flow is unchanged.
@@ -1389,6 +1433,15 @@ fn layout_block_children_with_floats(
             }
         }
         offset_split(child);
+        // A run of empty inline boxes produces no line box. Leave its
+        // position after the preceding margin without breaking adjacency.
+        if matches!(child.content, BoxContent::Anonymous)
+            && child.dimensions.margin_box().height == 0.
+            && child.last_line_end.is_none()
+            && !child.ends_with_break
+        {
+            continue;
+        }
         // For an over-constrained normal-flow box the end margin
         // absorbs the difference. In RTL that is the physical left.
         if rtl
@@ -1406,6 +1459,11 @@ fn layout_block_children_with_floats(
             && !clearance
             && collapsible
             && margin_collapses_through(child);
+        // Clearance on an empty block prevents its adjoining margins
+        // from escaping the parent's bottom edge, including when the
+        // float that caused clearance belongs to an ancestor.
+        trailing_clearance =
+            (clearance || trailing_clearance) && collapsible && margin_collapses_through(child);
         if collapsible && margin_collapses_through(child) {
             pending_margin.add(child.dimensions.margin.bottom);
             // A negative margin inside a collapsing empty chain adjoins
@@ -1431,9 +1489,7 @@ fn layout_block_children_with_floats(
             pending_margin.replace(child.dimensions.margin.bottom);
             cursor_y = collapse_anchor + pending_margin.value();
         } else {
-            // Whitespace in empty inline wrappers generates no line box.
-            leading &= matches!(child.content, BoxContent::Anonymous)
-                && child.dimensions.margin_box().height == 0.;
+            leading = false;
             at_start = false;
             collapse_anchor = cursor_y + child.dimensions.margin_box().height;
             pending_margin = CollapsingMargin::default();
@@ -1512,6 +1568,21 @@ fn layout_block_children_with_floats(
     {
         boxx.dimensions.margin.bottom = boxx.dimensions.margin.bottom.max(pending_margin.value());
         cursor_y = collapse_anchor;
+    } else if auto_height
+        && boxx.collapse_trailing_margin
+        && !trailing_clearance
+        && !at_start
+        && pending_margin.value() > 0.
+    {
+        // A minimum height separates the edges only when it actually
+        // increases the used height. Use the same check as a margin found
+        // during box construction, before a child had been laid out.
+        let (outer, inner) = boxx
+            .pending_bottom_collapse
+            .get_or_insert((boxx.dimensions.margin.bottom, 0.));
+        *inner = inner.max(pending_margin.value());
+        boxx.dimensions.margin.bottom = *outer;
+        cursor_y -= pending_margin.value();
     }
     // Only a formatting context root grows to enclose its floats. In a
     // normal block, later siblings wrap around any protruding floats even
@@ -2189,7 +2260,9 @@ pub(crate) fn shift_in_flow_box(
     }
     boxx.dimensions.content.x += dx;
     boxx.dimensions.content.y += dy;
-    let positioned = inside_positioned || position != style::Position::Static;
+    let positioned = inside_positioned
+        || position != style::Position::Static
+        || style_of(boxx, styles).is_some_and(crate::contains_paint);
     for child in &mut boxx.children {
         shift_in_flow_box(child, dx, dy, positioned, styles);
     }
@@ -2355,6 +2428,14 @@ pub(crate) fn layout_image_box(boxx: &mut LayoutBox, containing: Rect) {
     // width/height already set at build time; leave them.
 }
 
+fn atomic_inline(b: &LayoutBox, styles: &HashMap<dom::NodeId, style::ComputedStyle>) -> bool {
+    matches!(b.content, BoxContent::Block | BoxContent::Inline)
+        && matches!(
+            display_of(b, styles),
+            style::Display::InlineBlock | style::Display::InlineFlex | style::Display::InlineGrid
+        )
+}
+
 /// The (right-edge x, top y) of the last line of inline content in `b`'s subtree, or `None` when
 /// `b` holds no inline content. Used as the static-position origin for an absolutely-positioned box
 /// that follows inline text among its siblings (CSS 2.2 §10.3.7): such a box's hypothetical in-flow
@@ -2364,6 +2445,14 @@ fn inline_end_position(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     flow: (style::WritingMode, style::Direction),
 ) -> Option<(f32, f32)> {
+    if !b.ends_with_break
+        && matches!(b.content, BoxContent::Anonymous)
+        && flow.0 == style::WritingMode::HorizontalTb
+    {
+        if let Some((x, y)) = b.last_line_end {
+            return Some((b.dimensions.content.x + x, b.dimensions.content.y + y));
+        }
+    }
     if matches!(b.content, BoxContent::Anonymous) && flow.0 != style::WritingMode::HorizontalTb {
         // Vertical strips are emitted in logical order. Use the last column's
         // block-start edge and its inline end, even when it is shorter.
@@ -2389,13 +2478,9 @@ fn inline_end_position(
         best: &mut Option<(f32, f32)>,
         styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     ) {
-        // Atomic inlines advance the outer line by their entire margin
-        // box. Their contents have independent line boxes and baselines.
-        if child_is_inline_level(b, styles) {
-            let r = b.dimensions.margin_box();
-            *best = Some((r.x + r.width, r.y));
-            return;
-        }
+        // An atomic inline advances the line by its whole margin box. Its
+        // inner formatting context may be empty or have multiple lines.
+        let atomic = atomic_inline(b, styles);
         let is_inline_leaf = matches!(
             b.content,
             BoxContent::Text(_)
@@ -2404,8 +2489,12 @@ fn inline_end_position(
                 | BoxContent::Caret
                 | BoxContent::Marker(_)
         );
-        if is_inline_leaf {
-            let r = b.dimensions.border_box();
+        if is_inline_leaf || atomic {
+            let r = if atomic {
+                b.dimensions.margin_box()
+            } else {
+                b.dimensions.border_box()
+            };
             let cand = (r.x + r.width, r.y);
             // Prefer the lowest line (largest y); within the same line, the furthest-right edge.
             let take = match *best {
@@ -2416,6 +2505,9 @@ fn inline_end_position(
             };
             if take {
                 *best = Some(cand);
+            }
+            if atomic {
+                return;
             }
         }
         for c in &b.children {
@@ -2591,7 +2683,7 @@ pub(crate) fn resolve_out_of_flow(
             // In-flow sibling (static / relative / sticky): advance the inline cursor past its
             // inline content; a real block box resets it (the next abspos would start a new line).
             _ => match &boxx.children[i].content {
-                BoxContent::Block if !child_is_inline_level(child, styles) => inline_cursor = None,
+                BoxContent::Block if !atomic_inline(child, styles) => inline_cursor = None,
                 _ => {
                     if let Some(mut end) =
                         inline_end_position(&boxx.children[i], styles, ctx.parent_flow)
@@ -2621,9 +2713,10 @@ fn flex_align_offset(align: style::AlignSelf, free: f32) -> f32 {
 fn flex_justify_offset(justify: style::JustifyContent, free: f32, reverse: bool) -> f32 {
     let off = match justify {
         style::JustifyContent::FlexEnd => free,
-        style::JustifyContent::Center
-        | style::JustifyContent::SpaceAround
-        | style::JustifyContent::SpaceEvenly => free / 2.0,
+        style::JustifyContent::Center => free / 2.0,
+        style::JustifyContent::SpaceAround | style::JustifyContent::SpaceEvenly => {
+            free.max(0.) / 2.0
+        }
         // FlexStart / SpaceBetween → start
         _ => 0.0,
     };
@@ -2768,9 +2861,9 @@ fn layout_position_candidate(
 
     let specified_w = deferred("width").or_else(|| cs.resolve_width(cb.width));
     let specified_h = deferred("height").or(cs.height).or_else(|| {
-        // The positioned containing block has a definite final height,
-        // including zero when all its children are out of flow.
+        // The positioned containing block can have a definite zero height.
         cs.height_pct
+            .filter(|_| cb.height > 0.0 || !ctx.defer_stretch)
             .map(|p| (cb.height * p + cs.height_pct_offset).max(0.0))
     });
     let own_h_edges = padding.left + padding.right + border.left + border.right;
@@ -2966,13 +3059,14 @@ fn layout_position_candidate(
         cb.x + cb.width - r - margin_box_w
     } else if let Some((is_row, reverse, justify, align)) = flex_align {
         // Flex static position (horizontal axis = main for a row container, cross for a column).
-        let free = (cb.width - margin_box_w).max(0.0);
+        // Center and end alignment distribute negative free space too.
+        let free = parent_content.width - margin_box_w;
         let off = if is_row {
             flex_justify_offset(justify, free, reverse)
         } else {
             flex_align_offset(align, free)
         };
-        cb.x + off
+        parent_content.x + off
     } else if writing_mode.block_reversed() {
         inline_static
             .map(|(x, _)| x)
@@ -3032,7 +3126,10 @@ fn layout_position_candidate(
                 layout_flex_with_height(boxx, child_ctx, styles, measurer, explicit_h)
             }
             style::Display::Grid | style::Display::InlineGrid => {
-                layout_grid(boxx, child_ctx, styles, measurer, None)
+                // Fractional tracks share the used content height, after
+                // border-box conversion and min/max constraints.
+                let available = explicit_h.map(|h| clamp_height(boxx, h, cb.height, styles));
+                layout_grid(boxx, child_ctx, styles, measurer, available)
             }
             // The insets and origin have already been resolved here, so do
             // not apply the normal-flow table's auto-margin adjustment.
@@ -3130,13 +3227,13 @@ fn layout_position_candidate(
                 + border.bottom
                 + padding.top
                 + padding.bottom;
-            let free = (cb.height - margin_box_h).max(0.0);
+            let free = parent_content.height - margin_box_h;
             let off = if is_row {
                 flex_align_offset(align, free)
             } else {
                 flex_justify_offset(justify, free, reverse)
             };
-            let new_y = cb.y + off + margin.top + border.top + padding.top;
+            let new_y = parent_content.y + off + margin.top + border.top + padding.top;
             shift_subtree(boxx, 0.0, new_y - boxx.dimensions.content.y);
         }
     }
@@ -3221,7 +3318,9 @@ pub(crate) fn apply_positioned_offset(
             && !definite_cb_height
             && matches!(
                 spec,
-                style::InsetValue::Percent(_) | style::InsetValue::Calc { .. }
+                style::InsetValue::Percent(_)
+                    | style::InsetValue::Calc { .. }
+                    | style::InsetValue::Compare { .. }
             )
         {
             None

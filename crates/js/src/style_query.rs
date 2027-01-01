@@ -314,7 +314,20 @@ pub(crate) fn with_cascade_map<R>(
     state: &HostState,
     f: impl FnOnce(&dom::Document, &HashMap<dom::NodeId, style::ComputedStyle>) -> R,
 ) -> R {
-    ensure_cascade(state, CascadeScope::Document);
+    with_metric_styles(state, None, f)
+}
+
+/// Offset and client geometry only inspect the element and its ancestors.
+/// Overflow measurements also walk descendants and need the document map.
+pub(crate) fn with_metric_styles<R>(
+    state: &HostState,
+    path: Option<dom::NodeId>,
+    f: impl FnOnce(&dom::Document, &HashMap<dom::NodeId, style::ComputedStyle>) -> R,
+) -> R {
+    ensure_cascade(
+        state,
+        path.map_or(CascadeScope::Document, CascadeScope::Element),
+    );
     let cache = state.computed_cache.borrow();
     let map = cache
         .as_ref()
@@ -703,6 +716,12 @@ pub(crate) fn prim_computed_style_prop(scope: &mut Ctx, args: NativeArgs, rv: &m
 /// A serialized value needs no thread-local CSS setup. Only properties
 /// independent of geometry are stored by resolved_property below.
 pub(crate) fn cached_property(state: &HostState, id: dom::NodeId, name: &str) -> Option<Value> {
+    // Animation samples can advance without a DOM version change.
+    if matches!(name, "opacity" | "transform" | "box-shadow")
+        && state.animation_samples.borrow().contains_key(&(id, ""))
+    {
+        return None;
+    }
     let cache = state.computed_cache.borrow();
     let current = cache.as_ref()?;
     let (node, key, value) = current.serialized.as_ref()?;
@@ -730,9 +749,23 @@ pub(crate) fn resolved_property(
     let state = host_state(scope);
     let value = match (node, &pseudo) {
         (None, _) | (_, style::GcsPseudo::Invalid) => String::new(),
-        (Some(n), style::GcsPseudo::Pseudo(key)) => {
-            with_pseudo_style(&state, n, key, |cs| cs.map(get).unwrap_or_default())
-        }
+        (Some(n), style::GcsPseudo::Pseudo(key)) => with_pseudo_style(&state, n, key, |cs| {
+            let Some(style) = cs else {
+                return String::new();
+            };
+            let pseudo_name = match key.as_str() {
+                "before" => "::before",
+                "after" => "::after",
+                _ => return get(style),
+            };
+            state
+                .animation_samples
+                .borrow()
+                .get(&(n, pseudo_name))
+                .and_then(|sample| sample.property(style, &name))
+                .map(str::to_owned)
+                .unwrap_or_else(|| get(style))
+        }),
         (Some(n), style::GcsPseudo::Element) => {
             if name == "opacity"
                 && with_computed_style(&state, n, |s| {
@@ -763,6 +796,15 @@ pub(crate) fn resolved_property(
                         })
                     }) {
                         return js_str(scope, &value);
+                    }
+                }
+            }
+            if matches!(name.as_str(), "opacity" | "transform" | "box-shadow") {
+                if let Some(sample) = state.animation_samples.borrow().get(&(n, "")) {
+                    if let Some(value) =
+                        with_computed_style(&state, n, |cs| sample.property(cs?, &name))
+                    {
+                        return js_str(scope, value);
                     }
                 }
             }
@@ -903,11 +945,15 @@ pub(crate) fn resolved_property(
                     let computed = cs.get_property(&name);
                     if (computed != "auto" && !computed.ends_with('%'))
                         || cs.display_none
-                        || cs.display == style::Display::Inline
+                        || (cs.display == style::Display::Inline
+                            && !matches!(&state.doc.borrow().get(n).data, dom::NodeData::Element(e)
+                                if matches!(e.tag.as_str(), "img" | "video" | "canvas" | "iframe" | "embed" | "object" | "svg")))
                     {
                         return (computed, None);
                     }
-                    let edges = if is_width {
+                    let edges = if cs.box_sizing == style::BoxSizing::BorderBox {
+                        (0., 0., 0., 0.)
+                    } else if is_width {
                         (
                             cs.border.left,
                             cs.border.right,
@@ -1500,6 +1546,50 @@ mod cascade_tests {
                 Some("label observer")
             )
         });
+    }
+
+    #[test]
+    fn fresh_dimensions_use_snapshot_and_only_style_positioned_ancestors() {
+        use crate::*;
+        let mut engine = lumen::Engine::new();
+        let ctx = engine.ctx();
+        let doc = html::parse(&format!(
+            r#"<!doctype html><html><body><section style="position:relative;border:2px solid"><div id="box" style="width:30px;height:20px;border:1px solid"></div></section>{}</body></html>"#,
+            "<aside></aside>".repeat(1100)
+        ));
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        install_host_state(ctx, state.clone());
+        install_browser_environment(ctx, "https://example.test/").unwrap();
+        let read = |ctx: &mut Ctx, src: &str| eval_source(ctx, src, "<test>").value.unwrap();
+        read(
+            ctx,
+            "const box=document.getElementById('box');box.getBoundingClientRect().width",
+        );
+        // Simulate a frame supplied by the engine without a script-side cascade.
+        state.computed_cache.borrow_mut().take();
+        assert_eq!(
+            read(
+                ctx,
+                "[box.offsetWidth,box.offsetHeight,document.documentElement.scrollHeight>0].join()"
+            ),
+            "32,22,true"
+        );
+        assert!(state.computed_cache.borrow().is_none());
+        assert_eq!(
+            read(
+                ctx,
+                "[box.clientWidth,box.clientTop,box.offsetParent===box.parentNode].join()"
+            ),
+            "30,1,true"
+        );
+        assert!(state.computed_cache.borrow().as_ref().unwrap().styles.len() < 10);
+        assert_eq!(
+            read(
+                ctx,
+                "box.style.width='56px';[box.offsetWidth,box.clientWidth].join()"
+            ),
+            "58,56"
+        );
     }
 
     #[test]

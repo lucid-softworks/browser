@@ -194,7 +194,7 @@ fn order_context(root: &mut LayoutBox, styles: &HashMap<dom::NodeId, style::Comp
         OverflowClips::default(),
         (&mut Vec::new(), &mut Vec::new()),
         None,
-        (0., 0.),
+        (0., 0., None),
     );
 }
 
@@ -205,7 +205,7 @@ fn order_subtree(
     clips: OverflowClips,
     (overlays, clipped): (&mut Vec<LayoutBox>, &mut Vec<LayoutBox>),
     mut escape: Option<&mut Vec<LayoutBox>>,
-    (mut dx, mut dy): (f32, f32),
+    (mut dx, mut dy, inline_bottom): (f32, f32, Option<f32>),
 ) {
     use style::{Display, Position};
     // Resolve translations once, after normal flow has determined the border box.
@@ -230,12 +230,16 @@ fn order_subtree(
             Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
         )
     });
+    // An anonymous wrapper groups inline runs between block siblings,
+    // but the enclosing block still limits a sticky inline's movement.
+    let bottom =
+        inline_bottom.unwrap_or(boxx.dimensions.content.y + boxx.dimensions.content.height);
     let positioned_parent = crate::position_of(boxx, styles) != Position::Static;
     // A positioned clip contains absolute descendants. Collect overlays here
     // so they can stack across siblings without escaping the padding box.
     // Static clips may sit between an absolute box and its containing block.
-    let collect_here = is_context || (positioned_parent && boxx.style.clips_overflow);
-    let sticky = clips.sticky || boxx.style.clips_overflow;
+    let collect_here = is_context || (positioned_parent && boxx.style.has_overflow_clip());
+    let sticky = clips.sticky || boxx.style.has_overflow_clip();
     let clips = OverflowClips {
         sticky,
         absolute: clips.absolute || (sticky && positioned_parent),
@@ -275,7 +279,7 @@ fn order_subtree(
             None
         } else if escape.is_some() {
             escape.as_deref_mut()
-        } else if child.style.clips_overflow || positioned_parent {
+        } else if child.style.has_overflow_clip() || positioned_parent {
             Some(&mut escaped)
         } else {
             None
@@ -285,6 +289,7 @@ fn order_subtree(
         // An absolute overlay whose containing block is inside the clip
         // can stack above later sections, but must stay under that clip.
         let mut local = Vec::new();
+        let line_wrapper = !item_parent && matches!(child.content, crate::BoxContent::Anonymous);
         order_subtree(
             child,
             styles,
@@ -292,21 +297,20 @@ fn order_subtree(
             descendant_clips,
             (
                 if collect_here { &mut lifted } else { overlays },
-                if boxx.style.clips_overflow || is_context {
+                if boxx.style.has_overflow_clip() || is_context {
                     &mut local
                 } else {
                     clipped
                 },
             ),
             child_escape,
-            (dx, dy),
+            (dx, dy, line_wrapper.then_some(bottom)),
         );
         // A positive z-index can lift a sticky box out of its containing
         // block. Record its limit before the paint tree loses that ancestry.
         if position == Position::Sticky {
             let mb = child.dimensions.margin_box();
-            let containing = boxx.dimensions.content;
-            child.sticky_travel = (containing.y + containing.height - mb.y - mb.height).max(0.);
+            child.sticky_travel = (bottom - mb.y - mb.height).max(0.);
         }
         // Overflow alone does not trap viewport-fixed overlays. Forward them
         // to the stacking context even when other overlays stay in this clip.
@@ -367,6 +371,24 @@ fn order_subtree(
         if position == Position::Absolute {
             if let Some(target) = escape.as_deref_mut() {
                 target.push(boxx.children.remove(index));
+                continue;
+            }
+            // With only static wrappers up to the initial containing block,
+            // collect level-zero absolute boxes alongside fixed backdrops.
+            // Without a previously lifted fixed sibling, keep the box
+            // beside its positioned siblings and any descendants escaping
+            // intervening overflow clips, preserving tree order at level zero.
+            if !is_context
+                && !positioned_parent
+                && !clips.absolute
+                && style.is_some_and(|s| s.z_index.unwrap_or(0) == 0)
+                && overlays.iter().any(|overlay| {
+                    crate::position_of(overlay, styles) == Position::Fixed
+                        && crate::style_of(overlay, styles)
+                            .is_some_and(|s| s.z_index.unwrap_or(0) == 0)
+                })
+            {
+                overlays.push(boxx.children.remove(index));
                 continue;
             }
         }
@@ -868,8 +890,12 @@ fn client_transform(b: &LayoutBox, parent: Option<Affine>) -> Option<Affine> {
         return parent;
     };
     let border = b.dimensions.border_box();
-    let x = border.x + extras.transform_origin.0 * border.width;
-    let y = border.y + extras.transform_origin.1 * border.height;
+    let x = border.x
+        + extras.transform_origin.fraction.0 * border.width
+        + extras.transform_origin.offset.0;
+    let y = border.y
+        + extras.transform_origin.fraction.1 * border.height
+        + extras.transform_origin.offset.1;
     let local = Affine {
         a,
         b: bx,
@@ -928,8 +954,15 @@ fn collect_rects(
                 // Text runs on one line share a client rect. Until the second
                 // line, the accumulated bounds already represent the first line.
                 if let Some(lines) = fragments {
-                    let same_line =
-                        |r: &Rect| rect.y < r.y + r.height && r.y < rect.y + rect.height;
+                    // Consecutive lines of equal-size text may overlap if
+                    // line-height is smaller than the font's own bounds.
+                    let same_line = |r: &Rect| {
+                        if rect.height == r.height {
+                            rect.y == r.y
+                        } else {
+                            rect.y < r.y + r.height && r.y < rect.y + rect.height
+                        }
+                    };
                     if let Some(parts) = lines.get_mut(&node.0) {
                         if let Some(last) = parts.last_mut().filter(|r| same_line(r)) {
                             extend(last, rect);
@@ -962,6 +995,12 @@ fn collect_rects(
         if matches!(boxx.content, crate::BoxContent::Marker(_)) {
             return;
         }
+        // Generated text uses the originating node for hit testing. An
+        // absolutely positioned tooltip and its descendants do not contribute
+        // fragments to that node's client rects.
+        if boxx.generated_pseudo.is_some() && crate::is_out_of_flow(boxx, styles) {
+            return;
+        }
         let matrix = client_transform(boxx, parent);
         let rect = projected_bounds(boxx.dimensions.border_box(), matrix);
         // A generated block splits its inline origin into continuations.
@@ -969,7 +1008,6 @@ fn collect_rects(
         // suppresses its ink (e.g. a spacer above a named fragment target).
         if let Some(id) = boxx.split_inline_parent {
             if boxx.generated_pseudo.is_some()
-                && !crate::is_out_of_flow(boxx, styles)
                 && crate::float_of(boxx, styles) == style::Float::None
             {
                 add(out, fragments, id, rect);
@@ -1005,6 +1043,16 @@ fn collect_rects(
                 }
                 add(out, &mut None, node, rect);
             }
+            // Text retains its full line advance for layout and painting.
+            // Only the inline element's fragments exclude half-leading.
+            let rect = match boxx.inline_font_box {
+                Some((offset, height)) => Rect {
+                    y: rect.y + offset,
+                    height,
+                    ..rect
+                },
+                None => rect,
+            };
             // Positioned descendants have their own boxes, not fragments of an inline ancestor.
             let mut parent = if out_of_flow(node) {
                 None

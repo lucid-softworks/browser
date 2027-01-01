@@ -664,6 +664,7 @@ fn rgb(frame: Frame, full: bool, hd: bool) -> Option<DecodedImage> {
         }
     }
     Some(DecodedImage {
+        half: Default::default(),
         vector_size: None,
         svg_bytes: None,
         animation: None,
