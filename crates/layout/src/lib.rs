@@ -6871,6 +6871,18 @@ mod tests {
     }
 
     #[test]
+    fn spanning_grid_item_grows_only_intrinsic_tracks_after_gaps() {
+        let items = [
+            ("grid-column:1 / 4;width:150px", ""),
+            ("grid-row:2;grid-column:2", ""),
+            ("grid-row:2;grid-column:3", ""),
+        ];
+        let rects=grid_item_rects("display:grid;width:400px;grid-template-columns:30px auto auto;gap:10px;justify-content:start",&items);
+        assert_eq!(rects[1].width, 50.);
+        assert_eq!(rects[2].x - rects[1].x, 60.);
+    }
+
+    #[test]
     fn lane_repeat_distributes_spanning_contributions_across_tracks() {
         let rects=grid_item_rects("display:grid-lanes;width:320px;column-gap:10px;grid-template-columns:repeat(auto-fill,auto)",&[("width:100px;height:10px",""),("grid-column:span 2;width:210px;height:10px","")]);
         assert_eq!(rects[1].x - rects[0].x, 110.);

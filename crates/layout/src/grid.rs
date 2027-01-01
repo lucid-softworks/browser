@@ -1117,6 +1117,10 @@ pub(crate) fn layout_grid(
                 .get("grid-template-rows")
                 .is_some_and(|v| v.starts_with("subgrid"))
             && (s.grid_lanes
+                || (sub.children.len() <= p.row_span
+                    && s.grid_template_columns
+                        .iter()
+                        .all(|t| *t == style::TrackSize::Auto))
                 || s.extra_properties
                     .get("grid-auto-flow")
                     .is_some_and(|v| v.starts_with("column")))
@@ -1173,6 +1177,64 @@ pub(crate) fn layout_grid(
                 maxima[index] = maxima[index].max(max);
             }
         }
+    }
+    // Distribute only the unmet part of a spanning contribution, in
+    // increasing span order. Flexible tracks have their own sizing phase.
+    let mut spanning: Vec<_> = placed
+        .iter()
+        .filter(|p| p.col_span > 1 && p.lane.is_none())
+        .collect();
+    spanning.sort_by_key(|p| p.col_span);
+    for p in spanning {
+        use style::TrackSize::*;
+        let range = p.col..p.col + p.col_span;
+        let tracks = &col_tracks[range.clone()];
+        if tracks
+            .iter()
+            .any(|t| matches!(t, Fr(_) | MinFr(..) | MaxContentFr(_)))
+            || !tracks.iter().any(|t| {
+                matches!(
+                    t,
+                    Auto | MinContent
+                        | MaxContent
+                        | MinContentCapped(_)
+                        | MaxContentCapped(_)
+                        | FitContent(_)
+                        | MaxIntrinsic(_)
+                        | MinIntrinsic(_)
+                        | MinAuto(_)
+                )
+            })
+        {
+            continue;
+        }
+        let child = &boxx.children[p.idx];
+        let s = style_of(child, styles);
+        if s.is_some_and(|c| {
+            c.extra_properties
+                .get("grid-template-columns")
+                .is_some_and(|v| v.starts_with("subgrid"))
+        }) {
+            continue;
+        }
+        let m = child.dimensions.margin;
+        let edges = m.left + m.right - cs.column_gap * gap_count(tracks) as f32;
+        let max = intrinsic_width(child, styles, measurer) + edges;
+        let min = if explicit_width(child, styles).is_some() {
+            max
+        } else if s.is_some_and(|s| s.overflow_scrollport) {
+            item_min_width(child, styles) + edges
+        } else {
+            intrinsic_width_for(child, styles, measurer, true) + edges
+        };
+        distribute_column_span(
+            tracks,
+            &mut minima[range.clone()],
+            &mut maxima[range],
+            content.width,
+            min,
+            max,
+        );
     }
     if shared_columns
         && cs.display == style::Display::InlineGrid
@@ -2475,6 +2537,90 @@ fn track_offsets(tracks: &[style::TrackSize], sizes: &[f32], gap: f32, lead: f32
     offsets
 }
 
+fn distribute_column_span(
+    tracks: &[style::TrackSize],
+    minima: &mut [f32],
+    maxima: &mut [f32],
+    basis: f32,
+    min: f32,
+    max: f32,
+) {
+    use style::TrackSize::*;
+    // First grow intrinsic minimums. When all such tracks are capped
+    // the minimum contribution can exceed the caps.
+    let eligible = |t: &style::TrackSize| {
+        matches!(
+            t,
+            Auto | MinContent
+                | MaxContent
+                | MinContentCapped(_)
+                | MaxContentCapped(_)
+                | FitContent(_)
+        )
+    };
+    let mut needed = min;
+    for (i, t) in tracks.iter().enumerate() {
+        needed -= match *t {
+            Px(v) | MinAuto(v) | FixedRange(v, _) | MinIntrinsic(v) | MaxIntrinsic(v) => v,
+            Pct(p) => basis * p / 100.,
+            _ => minima[i],
+        };
+    }
+    let count = tracks.iter().filter(|t| eligible(t)).count();
+    if count > 0 && needed > 0. {
+        let mut remaining = needed;
+        for (i, t) in tracks.iter().enumerate().filter(|(_, t)| eligible(t)) {
+            let share = needed / count as f32;
+            let inc = match t {
+                MinContentCapped(v) | MaxContentCapped(v) => share.min((v - minima[i]).max(0.)),
+                _ => share,
+            };
+            remaining -= inc;
+            minima[i] += inc;
+        }
+        let uncapped = tracks
+            .iter()
+            .filter(|t| eligible(t) && !matches!(t, MinContentCapped(_) | MaxContentCapped(_)))
+            .count();
+        for (i, t) in tracks.iter().enumerate().filter(|(_, t)| eligible(t)) {
+            if uncapped == 0 || !matches!(t, MinContentCapped(_) | MaxContentCapped(_)) {
+                minima[i] +=
+                    remaining.max(0.) / if uncapped == 0 { count } else { uncapped } as f32;
+            }
+        }
+    }
+    // Growth limits are based on max-content after the minima are known.
+    let grows = |t: &style::TrackSize| {
+        matches!(
+            t,
+            Auto | MaxContent | MaxIntrinsic(_) | MinAuto(_) | FitContent(_)
+        )
+    };
+    let mut deficit = max;
+    for (i, t) in tracks.iter().enumerate() {
+        let size = match *t {
+            Px(v) | Capped(v) | FixedRange(_, v) => v,
+            Pct(p) => basis * p / 100.,
+            MinContentCapped(v) | MaxContentCapped(v) | AutoCapped(v) => v.max(minima[i]),
+            MinAuto(v) | MaxIntrinsic(v) => v.max(maxima[i]),
+            _ if grows(t) => maxima[i].max(minima[i]),
+            _ => minima[i],
+        };
+        deficit -= size;
+        if grows(t) {
+            maxima[i] = size;
+        }
+    }
+    let n = tracks.iter().filter(|t| grows(t)).count();
+    if n > 0 && deficit > 0. {
+        for (i, t) in tracks.iter().enumerate() {
+            if grows(t) {
+                maxima[i] += deficit / n as f32;
+            }
+        }
+    }
+}
+
 /// Resolve intrinsic bounds before the free-space distribution step.
 fn measured_track(track: style::TrackSize, min: f32, max: f32) -> style::TrackSize {
     use style::TrackSize::*;
@@ -2695,7 +2841,8 @@ pub(crate) fn resolve_row_heights(
             // include implicit rows that cannot exist in the shared axis.
             // Instead, size those rows from the descendants' contributions.
             if let Some(sub) = style_of(child, styles).filter(|s| {
-                s.writing_mode == style::WritingMode::HorizontalTb
+                span > 1
+                    && s.writing_mode == style::WritingMode::HorizontalTb
                     && s.extra_properties
                         .get("grid-template-rows")
                         .is_some_and(|v| v.starts_with("subgrid"))
