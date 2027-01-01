@@ -1046,6 +1046,18 @@ pub(crate) fn layout_grid(
         .iter()
         .any(|t| matches!(t, style::TrackSize::MinAuto(_)));
     let mut stretch_cols = Vec::new();
+    // Auto-placed items can land in any lane. Collect the largest
+    // contributions once, independently of the provisional packing order.
+    let mut lane_min = 0f32;
+    let mut lane_max = 0f32;
+    let mut lane_auto = 0f32;
+    let intrinsic_lane = column_lanes
+        && col_tracks.iter().any(|t| {
+            !matches!(
+                t,
+                style::TrackSize::Px(_) | style::TrackSize::Pct(_) | style::TrackSize::Collapsed
+            )
+        });
     // Collect each item's contribution once, after placement has created
     // implicit tracks. An intrinsic minimum may exceed a fixed maximum.
     for p in placed
@@ -1054,20 +1066,29 @@ pub(crate) fn layout_grid(
     {
         use style::TrackSize::*;
         let track = col_tracks[p.col];
-        if !matches!(
-            track,
-            Auto | AutoCapped(_)
-                | FitContent(_)
-                | Fr(_)
-                | MinContent
-                | MaxContent
-                | MinAuto(_)
-                | MinIntrinsic(_)
-                | MaxIntrinsic(_)
-                | MinContentCapped(_)
-                | MaxContentCapped(_)
-                | MaxContentFr(_)
-        ) {
+        let unplaced = intrinsic_lane
+            && placement_to_cell(
+                style_of(&boxx.children[p.idx], styles).and_then(x_placement),
+                explicit_cols,
+            )
+            .0
+            .is_none();
+        if !unplaced
+            && !matches!(
+                track,
+                Auto | AutoCapped(_)
+                    | FitContent(_)
+                    | Fr(_)
+                    | MinContent
+                    | MaxContent
+                    | MinAuto(_)
+                    | MinIntrinsic(_)
+                    | MaxIntrinsic(_)
+                    | MinContentCapped(_)
+                    | MaxContentCapped(_)
+                    | MaxContentFr(_)
+            )
+        {
             continue;
         }
         let child = &boxx.children[p.idx];
@@ -1097,6 +1118,25 @@ pub(crate) fn layout_grid(
         // scrollable item has no automatic content minimum, and an
         // explicit min-width replaces it. Keep the full intrinsic width
         // for min-content tracks and for growth toward max-content.
+        if unplaced {
+            let auto = if !definite
+                && style_of(child, styles)
+                    .is_some_and(|s| s.overflow_scrollport || s.min_width.is_some())
+            {
+                floor
+            } else {
+                min.max(floor)
+            };
+            lane_auto = lane_auto.max(auto + edges);
+            lane_min = lane_min.max(min.max(floor) + edges);
+            let max = if definite {
+                min
+            } else {
+                intrinsic_width(child, styles, measurer)
+            };
+            lane_max = lane_max.max(max.max(floor) + edges);
+            continue;
+        }
         let minimum = if matches!(track, Auto | AutoCapped(_))
             && !definite
             && style_of(child, styles).is_some_and(|s| {
@@ -1140,6 +1180,21 @@ pub(crate) fn layout_grid(
                 intrinsic_width(child, styles, measurer)
             };
             maxima[p.col] = maxima[p.col].max(max.max(floor) + edges);
+        }
+    }
+    if intrinsic_lane {
+        for (index, track) in col_tracks.iter().enumerate() {
+            use style::TrackSize::*;
+            let min = match track {
+                Auto | Fr(_) => lane_auto,
+                AutoCapped(limit) => lane_auto.min(*limit),
+                MinContent | MaxContent | MinContentCapped(_) | MaxContentCapped(_)
+                | MinIntrinsic(_) | MaxIntrinsic(_) | MinAuto(_) | FitContent(_)
+                | MaxContentFr(_) => lane_min,
+                _ => continue,
+            };
+            minima[index] = minima[index].max(min);
+            maxima[index] = maxima[index].max(lane_max);
         }
     }
     // A subgrid's children participate directly in the shared tracks.
@@ -2969,6 +3024,8 @@ pub(crate) fn resolve_row_heights(
     // greater of the single-line intrinsic estimate and the actually-laid-out height (which
     // accounts for wrapped text and nested flex/grid/block subtrees), plus the item's own vertical
     // box edges, so the row track is tall enough to contain its items.
+    let lane_rows = style_of(boxx, styles).filter(|s| s.grid_lanes);
+    let mut auto_lane_height = 0f32;
     let mut content_rows = vec![0.0f32; num];
     let mut spanning = Vec::new();
     for &(r, span, idx) in placed {
@@ -3073,11 +3130,31 @@ pub(crate) fn resolve_row_heights(
                 _ => contribution,
             };
             let h = clamp_height(child, contribution, 0., styles) + v_edges;
+            if span == 1
+                && lane_rows.is_some_and(|grid| {
+                    let placement = style_of(child, styles).and_then(|s| {
+                        if grid.writing_mode == style::WritingMode::HorizontalTb {
+                            s.grid_row
+                        } else {
+                            s.grid_column
+                        }
+                    });
+                    placement_to_cell(placement, num).0.is_none()
+                })
+            {
+                auto_lane_height = auto_lane_height.max(h);
+            }
             if span > 1 {
                 spanning.push((span, r, h));
             } else {
                 content_rows[r] = content_rows[r].max(h);
             }
+        }
+    }
+
+    if auto_lane_height > 0. {
+        for size in &mut content_rows {
+            *size = size.max(auto_lane_height);
         }
     }
 
