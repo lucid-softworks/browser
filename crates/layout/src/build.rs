@@ -2,6 +2,72 @@ use crate::*;
 use std::collections::HashMap;
 mod first_letter;
 
+/// Locate the anchor along the flattened SVG path by accumulated arc length.
+/// The tangent provides the default auto rotation.
+fn motion_position(cs: &style::ComputedStyle) -> Option<(f32, f32, f32)> {
+    use crate::svg::geometry::{flatten_path, Affine};
+    let argument = cs
+        .extra_properties
+        .get("offset-path")?
+        .strip_prefix("path(")?
+        .strip_suffix(')')?
+        .trim();
+    let d = argument.trim_matches(['\'', '"']);
+    let (mut paths, closed) = flatten_path(d, &Affine::identity());
+    for (path, close) in paths.iter_mut().zip(&closed) {
+        if *close {
+            path.push(*path.first()?);
+        }
+    }
+    let segments = || {
+        paths
+            .iter()
+            .flat_map(|path| path.windows(2))
+            .filter_map(|pair| {
+                let (x, y) = pair[0];
+                let (dx, dy) = (pair[1].0 - x, pair[1].1 - y);
+                let len = dx.hypot(dy);
+                (len > 0.).then_some((x, y, dx, dy, len))
+            })
+    };
+    let total: f32 = segments().map(|s| s.4).sum();
+    if total <= 0. {
+        return None;
+    }
+    let mut distance = cs
+        .extra_properties
+        .get("offset-distance")
+        .and_then(|s| style::math::Metrics::current(cs.font_size).length(s, Some(total)))
+        .unwrap_or(0.);
+    distance = if closed.last() == Some(&true) {
+        distance.rem_euclid(total)
+    } else {
+        distance.clamp(0., total)
+    };
+    let mut iter = segments().peekable();
+    while let Some((x, y, dx, dy, len)) = iter.next() {
+        if distance <= len || iter.peek().is_none() {
+            let t = (distance / len).min(1.);
+            let rotate = cs
+                .extra_properties
+                .get("offset-rotate")
+                .map_or("auto", String::as_str);
+            let angle = match rotate {
+                "auto" => dy.atan2(dx),
+                "reverse" => dy.atan2(dx) + std::f32::consts::PI,
+                _ => rotate
+                    .strip_suffix("deg")?
+                    .parse::<f32>()
+                    .ok()?
+                    .to_radians(),
+            };
+            return Some((x + t * dx, y + t * dy, angle));
+        }
+        distance -= len;
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------------------------
 // Box-tree construction
 // ---------------------------------------------------------------------------------------------
@@ -196,8 +262,14 @@ pub(crate) fn size_widget_box(
     default_w: f32,
     default_h: f32,
 ) {
-    bx.dimensions.content.width = cs.width.unwrap_or(default_w).max(1.0);
-    bx.dimensions.content.height = cs.height.unwrap_or(default_h).max(1.0);
+    let p = bx.dimensions.padding;
+    let b = bx.dimensions.border;
+    let size = |specified: Option<f32>, fallback: f32, edges: f32| match specified {
+        Some(px) if cs.box_sizing == style::BoxSizing::BorderBox => (px - edges).max(0.),
+        _ => specified.unwrap_or(fallback).max(1.),
+    };
+    bx.dimensions.content.width = size(cs.width, default_w, p.left + p.right + b.left + b.right);
+    bx.dimensions.content.height = size(cs.height, default_h, p.top + p.bottom + b.top + b.bottom);
 }
 
 fn option_label(doc: &dom::Document, opt: dom::NodeId) -> String {
@@ -314,9 +386,45 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         })
         .filter(|v| v.is_finite() && *v > 0.)
         .unwrap_or_default();
-    // Individual translation precedes the transform list in CSS matrix order.
+    // CSS individual properties compose as translate, rotate, scale,
+    // followed by motion-path positioning and the transform list.
     let mut transform = cs.transform;
     let mut percent = cs.transform_percent;
+    let mut prepend = |a: f32, b: f32, c: f32, d: f32, x: f32, y: f32| {
+        let m = transform.get_or_insert([1., 0., 0., 1., 0., 0.]);
+        for pair in m.chunks_mut(2).chain(percent.chunks_mut(2)) {
+            let (u, v) = (pair[0], pair[1]);
+            pair[0] = a * u + c * v;
+            pair[1] = b * u + d * v;
+        }
+        m[4] += x;
+        m[5] += y;
+    };
+    let motion = motion_position(cs);
+    if let Some((x, y, angle)) = motion {
+        let (sin, cos) = angle.sin_cos();
+        prepend(cos, sin, -sin, cos, x, y);
+    }
+    if let Some(scale) = cs.extra_properties.get("scale") {
+        let mut factors = scale
+            .split_whitespace()
+            .filter_map(|s| s.parse::<f32>().ok());
+        if let Some(sx) = factors.next() {
+            prepend(sx, 0., 0., factors.next().unwrap_or(sx), 0., 0.);
+        }
+    }
+    if let Some(angle) = cs
+        .extra_properties
+        .get("rotate")
+        .and_then(|s| s.strip_suffix("deg")?.parse::<f32>().ok())
+    {
+        let (sin, cos) = angle.to_radians().sin_cos();
+        prepend(cos, sin, -sin, cos, 0., 0.);
+    }
+    if motion.is_some() {
+        percent[0] -= cs.transform_origin.0;
+        percent[3] -= cs.transform_origin.1;
+    }
     if let Some([x, y, u, v]) = cs.translate {
         let matrix = transform.get_or_insert([1., 0., 0., 1., 0., 0.]);
         matrix[4] += x;
@@ -325,6 +433,44 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         percent[3] += v;
     }
     let drop_shadow = cs.opaque_drop_shadow();
+    let clip_path = cs
+        .extra_properties
+        .get("clip-path")
+        .filter(|v| *v != "none");
+    let corners = [
+        "border-top-left-radius",
+        "border-top-right-radius",
+        "border-bottom-right-radius",
+        "border-bottom-left-radius",
+    ];
+    let corner_radii = corners
+        .iter()
+        .any(|c| cs.extra_properties.contains_key(*c))
+        .then(|| Box::new(corners.map(|key| cs.get_property(key))));
+    let backface_hidden = cs
+        .extra_properties
+        .get("backface-visibility")
+        .is_some_and(|v| v == "hidden")
+        && cs
+            .extra_properties
+            .get("transform")
+            // m33 determines which side faces the viewer. A reflected
+            // in-plane axis alone must not hide a front-facing surface.
+            .and_then(|v| {
+                v.strip_prefix("matrix3d(")?
+                    .split(',')
+                    .nth(10)?
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+            })
+            .is_some_and(|m33| m33 < 0.);
+    let clip_overflow = cs.extra_properties.get("contain").is_some_and(|v| {
+        v.split_whitespace()
+            .any(|t| matches!(t, "paint" | "content" | "strict"))
+    }) || ["overflow-x", "overflow-y"]
+        .iter()
+        .all(|k| cs.extra_properties.get(*k).is_some_and(|v| v == "clip"));
     PaintStyle {
         color: cs.color,
         color_alpha: cs.color_alpha,
@@ -377,7 +523,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             .is_some_and(|v| v == "none"),
         visited_link: cs.visited_link,
         display_block: cs.display_block,
-        clips_overflow: cs.overflow_scrollport,
+        clips_overflow: cs.overflow_scrollport || clip_overflow,
         text_ellipsis: cs
             .extra_properties
             .get("text-overflow")
@@ -387,7 +533,9 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         font_family: cs.font_family.as_deref().map(Box::from),
         // Only allocate the extras box when the element actually has a gradient/shadow/transform/
         // border-radius (all rare). border-radius lives here to keep the common PaintStyle small.
-        extras: if cs.clip_rect.is_some()
+        extras: if clip_path.is_some()
+            || corner_radii.is_some()
+            || cs.clip_rect.is_some()
             || (cs.overflow_scrollport
                 && matches!(cs.get_property("overflow-x").as_str(), "auto" | "scroll"))
             || cs.extra_properties.contains_key("background-clip")
@@ -408,6 +556,9 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         {
             Some(Box::new(PaintExtras {
                 horizontal_scroll: None,
+                clip_path: clip_path.map(|s| s.as_str().into()),
+                corner_radii,
+                backface_hidden,
                 modal_backdrop: cs.modal_backdrop,
                 clip_rect: if matches!(
                     cs.position,
@@ -1298,7 +1449,7 @@ pub(crate) fn build_box(
             // this recursive frame small). The runs carry `white_space` so inline layout doesn't
             // re-collapse them.
             let ws = nearest_element_white_space(doc, id, styles);
-            if ws.preserves_spaces() {
+            if ws.preserves_newlines() {
                 push_pre_text(doc, id, text, styles, out);
                 return;
             }
@@ -1370,6 +1521,14 @@ pub(crate) fn build_box(
             }
             // <br>: a forced line break. Emit a LineBreak box (inline-level, no glyphs); inline
             // layout ends the current line and starts a new one when it sees it.
+            if el.tag.eq_ignore_ascii_case("wbr") {
+                out.push(LayoutBox::new(
+                    BoxContent::Text("\u{200b}".into()),
+                    paint_style_of(cs),
+                    Some(id),
+                ));
+                return;
+            }
             if el.tag.eq_ignore_ascii_case("br") {
                 out.push(LayoutBox::new(
                     BoxContent::LineBreak,

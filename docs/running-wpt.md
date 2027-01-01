@@ -58,6 +58,24 @@ comparison appears in the job summary. Add `WPT regression gate` to required bra
 if repository protection should enforce it. The workflow also supports manual dispatch
 with a baseline revision.
 
+The same gate also requires **660/660 on Acid Cat 1.1**. The head job runs the
+[pinned offline fixture](../tools/acid-cat/acid-cat-1.1.html) at 1280 × 800 and DPR 1
+using its release WebDriver. The first 309 checks cover 1.0. All 351 additions must
+also pass regardless of the base score. The 137 syntax probes are informational.
+The job summary shows up to 50 failures with expected and actual values. The
+`wpt-smoke-head` artifact includes `acid-cat.json` and `acid-cat-driver.log`.
+
+To run the Acid Cat check independently from the repository root, use
+
+```sh
+cargo build --locked --release -p webdriver
+WEBDRIVER_BIN="$PWD/target/release/webdriver" python3 tools/acid-cat/run.py /tmp/acid-cat
+python3 tools/acid-cat/check.py /tmp/acid-cat/acid-cat.json
+```
+
+For a benchmark upgrade, review the new fixture, its SHA-256 pin in `run.py`,
+the scored IDs and the gate tests together. Keep the benchmark file unchanged.
+
 To reproduce the comparison with separately built binaries and the same WPT checkout:
 
 ```sh

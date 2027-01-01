@@ -1,3 +1,4 @@
+use crate::svg::geometry::Affine;
 use crate::{LayoutBox, Rect};
 use std::collections::HashMap;
 
@@ -147,6 +148,51 @@ fn collect_top_layer(
     }
 }
 
+/// Effects establish an atomic stacking context even when their visual
+/// result is identity (for example, a zero-radius blur).
+fn effect_context(s: &style::ComputedStyle) -> bool {
+    let props = &s.extra_properties;
+    s.opacity < 1.
+        || s.transform.is_some()
+        || s.translate.is_some()
+        || s.mask_image.is_some()
+        || [
+            "filter",
+            "backdrop-filter",
+            "clip-path",
+            "perspective",
+            "rotate",
+            "scale",
+        ]
+        .iter()
+        .any(|key| props.get(*key).is_some_and(|v| v != "none"))
+        || props.get("isolation").is_some_and(|v| v == "isolate")
+        || props.get("mix-blend-mode").is_some_and(|v| v != "normal")
+        || props.get("contain").is_some_and(|v| {
+            v.split_whitespace()
+                .any(|t| matches!(t, "layout" | "paint" | "content" | "strict"))
+        })
+        || props.get("will-change").is_some_and(|v| {
+            v.split(',').any(|t| {
+                matches!(
+                    t.trim(),
+                    "opacity"
+                        | "transform"
+                        | "filter"
+                        | "backdrop-filter"
+                        | "clip-path"
+                        | "perspective"
+                        | "rotate"
+                        | "scale"
+                        | "translate"
+                        | "mask"
+                        | "mix-blend-mode"
+                        | "isolation"
+                )
+            })
+        })
+}
+
 fn order_context(root: &mut LayoutBox, styles: &HashMap<dom::NodeId, style::ComputedStyle>) {
     order_subtree(
         root,
@@ -221,15 +267,7 @@ fn order_subtree(
         let boundary = style.is_some_and(|s| {
             matches!(s.position, Position::Fixed | Position::Sticky)
                 || ((s.position != Position::Static || item_parent) && s.z_index.is_some())
-                || s.opacity < 1.0
-                || s.transform.is_some()
-                || s.translate.is_some()
-                || child
-                    .style
-                    .extras
-                    .as_ref()
-                    .is_some_and(|e| e.group_filters.is_some())
-                || s.mask_image.is_some()
+                || effect_context(s)
         });
         // A static scrollport between an absolute box and its containing
         // block must not clip it. Collect such boxes just outside the first
@@ -376,14 +414,7 @@ fn order_subtree(
         if cs.position == Position::Static && !child.stacked_item {
             // A transformed or filtered element paints at stack level zero,
             // above ordinary flow. Static non-items still ignore z-index.
-            if cs.transform.is_some()
-                || cs.translate.is_some()
-                || child
-                    .style
-                    .extras
-                    .as_ref()
-                    .is_some_and(|e| e.group_filters.is_some())
-            {
+            if effect_context(cs) {
                 (2, 0)
             } else if !item_parent
                 && (cs.float != style::Float::None
@@ -597,6 +628,42 @@ fn scaled_rects(
     ClientRects { bounds, fragments }
 }
 
+/// Layout already applied translations to boxes and their descendants.
+/// Compose the remaining linear map around each shifted border-box origin.
+fn client_transform(b: &LayoutBox, parent: Option<Affine>) -> Option<Affine> {
+    let Some(extras) = b.style.extras.as_deref() else {
+        return parent;
+    };
+    let Some([a, bx, c, d, e, f]) = extras.transform else {
+        return parent;
+    };
+    let border = b.dimensions.border_box();
+    let x = border.x + extras.transform_origin.0 * border.width;
+    let y = border.y + extras.transform_origin.1 * border.height;
+    let local = Affine {
+        a,
+        b: bx,
+        c,
+        d,
+        e: e + x - a * x - c * y,
+        f: f + y - bx * x - d * y,
+    };
+    Some(parent.map_or(local, |outer| outer.then(local)))
+}
+
+fn projected_bounds(rect: Rect, matrix: Option<Affine>) -> Rect {
+    let Some(m) = matrix else { return rect };
+    let (x, y) = m.apply(rect.x, rect.y);
+    let (u, v) = (m.a * rect.width, m.c * rect.height);
+    let (s, t) = (m.b * rect.width, m.d * rect.height);
+    Rect {
+        x: x + u.min(0.) + v.min(0.),
+        y: y + s.min(0.) + t.min(0.),
+        width: u.abs() + v.abs(),
+        height: s.abs() + t.abs(),
+    }
+}
+
 fn collect_rects(
     root: &LayoutBox,
     doc: &dom::Document,
@@ -655,6 +722,7 @@ fn collect_rects(
         out: &mut HashMap<usize, Rect>,
         fragments: &mut Option<&mut HashMap<usize, Vec<Rect>>>,
         skip_fixed: bool,
+        parent: Option<Affine>,
     ) {
         if skip_fixed && crate::position_of(boxx, styles) == style::Position::Fixed {
             return;
@@ -664,6 +732,8 @@ fn collect_rects(
         if matches!(boxx.content, crate::BoxContent::Marker(_)) {
             return;
         }
+        let matrix = client_transform(boxx, parent);
+        let rect = projected_bounds(boxx.dimensions.border_box(), matrix);
         // A generated block splits its inline origin into continuations.
         // Include the intervening in-flow fragment even when visibility:hidden
         // suppresses its ink (e.g. a spacer above a named fragment target).
@@ -672,11 +742,10 @@ fn collect_rects(
                 && !crate::is_out_of_flow(boxx, styles)
                 && crate::float_of(boxx, styles) == style::Float::None
             {
-                add(out, fragments, id, boxx.dimensions.border_box());
+                add(out, fragments, id, rect);
             }
         }
         if let Some(node) = boxx.node {
-            let rect = boxx.dimensions.border_box();
             let out_of_flow = |id| {
                 styles.get(&id).is_some_and(|cs| {
                     matches!(
@@ -696,6 +765,14 @@ fn collect_rects(
                     crate::BoxContent::Block | crate::BoxContent::Anonymous
                 );
             if !inline_wrapper {
+                if matches!(boxx.content, crate::BoxContent::Block) {
+                    if let (Some(previous), Some(parts)) = (out.get(&node.0), fragments.as_mut()) {
+                        parts
+                            .entry(node.0)
+                            .or_insert_with(|| vec![*previous])
+                            .push(rect);
+                    }
+                }
                 add(out, &mut None, node, rect);
             }
             // Positioned descendants have their own boxes, not fragments of an inline ancestor.
@@ -728,79 +805,25 @@ fn collect_rects(
             return;
         }
         for child in &boxx.children {
-            walk(child, doc, styles, out, fragments, skip_fixed);
+            walk(child, doc, styles, out, fragments, skip_fixed, matrix);
         }
     }
 
     let mut out = HashMap::new();
-    walk(root, doc, styles, &mut out, &mut fragments, skip_fixed);
+    walk(
+        root,
+        doc,
+        styles,
+        &mut out,
+        &mut fragments,
+        skip_fixed,
+        None,
+    );
     out
 }
 
-/// Individual border boxes in paint order, clipped to ancestor padding boxes.
-/// Keep fragments separate so gaps between lines cannot receive a text hit.
-#[derive(Default)]
-pub struct HitRegions(Vec<(dom::NodeId, Rect)>);
-
-impl HitRegions {
-    /// Convert layout coordinates to document CSS pixels at the snapshot boundary.
-    pub fn from_layout(root: &LayoutBox, to_css: f32) -> Self {
-        fn clipped(mut r: Rect, clip: Option<Rect>) -> Rect {
-            if let Some(c) = clip {
-                let right = (r.x + r.width).min(c.x + c.width);
-                let bottom = (r.y + r.height).min(c.y + c.height);
-                r.x = r.x.max(c.x);
-                r.y = r.y.max(c.y);
-                r.width = right - r.x;
-                r.height = bottom - r.y;
-            }
-            r
-        }
-        let mut regions = Vec::new();
-        let mut pending = vec![(root, None)];
-        while let Some((b, clip)) = pending.pop() {
-            let clip = b.clip_rect().map(|r| clipped(r, clip)).or(clip);
-            let mut add = |id, rect| {
-                let r = clipped(rect, clip);
-                if r.width > 0. && r.height > 0. {
-                    regions.push((
-                        id,
-                        Rect {
-                            x: r.x * to_css,
-                            y: r.y * to_css,
-                            width: r.width * to_css,
-                            height: r.height * to_css,
-                        },
-                    ));
-                }
-            };
-            // Register the inline's region first so the child's own border box wins.
-            if let Some(parent) = b.split_inline_parent {
-                add(parent, b.dimensions.margin_box());
-            }
-            if let Some(id) = b.node.filter(|_| b.style.accepts_pointer_events()) {
-                add(id, b.dimensions.border_box());
-            }
-            let clip = if b.style.clips_overflow {
-                let r = clipped(b.dimensions.padding_box(), clip);
-                if r.width <= 0. || r.height <= 0. {
-                    continue;
-                }
-                Some(r)
-            } else {
-                clip
-            };
-            pending.extend(b.children.iter().rev().map(|child| (child, clip)));
-        }
-        Self(regions)
-    }
-
-    pub fn node_at(&self, x: f32, y: f32) -> Option<dom::NodeId> {
-        self.0.iter().rev().find_map(|&(id, r)| {
-            (x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height).then_some(id)
-        })
-    }
-}
+mod hits;
+pub use hits::HitRegions;
 
 /// Move a laid-out subtree, keeping its grid line coordinates in sync.
 pub fn translate_layout_subtree(b: &mut LayoutBox, dx: f32, dy: f32) {
@@ -837,6 +860,9 @@ pub fn viewport_fixed_paths(
     ) {
         if crate::position_of(b, styles) == style::Position::Fixed {
             out.push(path.clone());
+            return;
+        }
+        if crate::style_of(b, styles).is_some_and(crate::sizing::captures_fixed) {
             return;
         }
         for (i, child) in b.children.iter().enumerate() {

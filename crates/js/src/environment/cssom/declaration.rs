@@ -1,6 +1,39 @@
 use super::*;
 use block::{Block, Kind};
 
+/// CSS Transitions matches the last applicable property and repeats the other lists.
+fn transition_timing(before: &style::ComputedStyle, name: &str) -> Option<(f64, f64, String)> {
+    let get = |key: &str, default: &str| {
+        before
+            .extra_properties
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| default.to_string())
+    };
+    let properties = get("transition-property", "all");
+    let index = syntax::split(&properties, |c| c == ',')
+        .iter()
+        .rposition(|p| *p == "all" || *p == name)?;
+    let pick = |key: &str, default: &str| {
+        let value = get(key, default);
+        let list = syntax::split(&value, |c| c == ',');
+        list.get(index % list.len().max(1))
+            .copied()
+            .unwrap_or(default)
+            .to_string()
+    };
+    let ms = |key: &str| {
+        pick(key, "0s")
+            .strip_suffix('s')?
+            .parse::<f64>()
+            .ok()
+            .map(|n| n * 1000.)
+    };
+    let (duration, delay) = (ms("transition-duration")?, ms("transition-delay")?);
+    (duration > 0. && duration + delay > 0.)
+        .then(|| (duration, delay, pick("transition-timing-function", "ease")))
+}
+
 struct Declaration {
     kind: Kind,
     cache: RefCell<Option<(Rc<str>, Block)>>,
@@ -46,7 +79,40 @@ impl Declaration {
         } else {
             let id = ctx.member_get(target, "__styleNode")?;
             let doc = global(ctx, "document")?;
-            invoke(ctx, &doc, "__setAttr", &[id, Value::str("style"), v])?;
+            let mut transitions = Vec::new();
+            if let Some(node) = wrappers::node_id(ctx, &id) {
+                before_change_style(&host_state(ctx), node, |before| {
+                    if !before.extra_properties.contains_key("transition-duration") {
+                        return;
+                    }
+                    let previous = self.cache.borrow();
+                    for (name, (to, _)) in &block.entries {
+                        if name.starts_with("transition")
+                            || previous
+                                .as_ref()
+                                .and_then(|(_, old)| old.entries.get(name))
+                                .is_some_and(|(value, _)| value == to)
+                        {
+                            continue;
+                        }
+                        if let Some(timing) = transition_timing(before, name) {
+                            let from = before.get_property(name);
+                            if !from.is_empty() && &from != to {
+                                transitions.push((name, from, to, timing));
+                            }
+                        }
+                    }
+                });
+            }
+            invoke(
+                ctx,
+                &doc,
+                "__setAttr",
+                &[id.clone(), Value::str("style"), v],
+            )?;
+            for (name, from, to, timing) in transitions {
+                animation::start_transition(ctx, id.clone(), name, &from, to, timing)?;
+            }
         }
         *self.cache.borrow_mut() = Some((text.into(), block));
         let _ = call(ctx, "__scheduleMODelivery", &[]);

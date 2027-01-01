@@ -267,6 +267,14 @@ fn viewport_range_matches(input: &str) -> Option<bool> {
             _ => None,
         }
     }
+    dimension_range_matches(input, dimension, length_px)
+}
+
+fn dimension_range_matches(
+    input: &str,
+    dimension: impl Fn(&str) -> Option<f32>,
+    length_px: impl Fn(&str) -> Option<f32>,
+) -> Option<bool> {
     fn compare(left: f32, op: &str, right: f32) -> bool {
         match op {
             "<" => left < right,
@@ -294,87 +302,119 @@ fn viewport_range_matches(input: &str) -> Option<bool> {
     Some(length_px(left).is_some_and(|px| compare(px, op, value)))
 }
 
-/// Decide whether a rule with the given raw `@container` condition applies, evaluated against an
-/// assumed container width ([`assumed_container_width()`]). Correct container sizing needs layout
-/// (which runs after the cascade), so this is a pragmatic approximation that mirrors
-/// [`media_applies`]: `min-width`/`max-width`/`inline-size`/`width` thresholds are compared
-/// against the assumed width; multiple `and`-joined conditions must all pass. `None` (no
-/// container) always applies, and unrecognized conditions are treated permissively (applied) so
-/// container rules aren't dropped.
+/// The reference matcher has no element context and uses the viewport.
+#[cfg(test)]
 pub(crate) fn container_applies(container: Option<&str>) -> bool {
     let query = match container {
         None => return true,
         Some(q) => q.trim(),
     };
-    if query.is_empty() {
-        return true;
-    }
-    // Conditions joined by `and` must all match. We also tolerate a `(width > 400px)`-style
-    // comparison form in addition to the `(min-width: 400px)` colon form.
-    let lower = query.to_ascii_lowercase();
-    for raw in lower.split(" and ") {
-        let part = raw.trim();
-        if part.is_empty() {
-            continue;
-        }
-        if let Some(inner) = part.strip_prefix('(').and_then(|p| p.strip_suffix(')')) {
-            if !container_feature_matches(inner.trim()) {
-                return false;
-            }
-        }
-        // Non-parenthesized tokens (a bare container name etc.) are ignored → permissive.
-    }
-    true
+    let initial = ComputedStyle::default();
+    container_matches(query, &initial, &initial)
 }
 
-/// Evaluate a single `@container` feature condition (the text inside the parens) against
-/// [`assumed_container_width()`]. Handles the colon form (`min-width: 400px`,
-/// `max-inline-size: 600px`) and the range form (`width >= 400px`, `inline-size < 600px`).
-/// Unrecognized features/forms → `true` (permissive).
-pub(crate) fn container_feature_matches(inner: &str) -> bool {
-    let w = assumed_container_width();
-    // Colon form: `feature: value`.
-    if let Some((feature, value)) = inner.split_once(':') {
-        let feature = feature.trim();
-        let value = value.trim();
-        if let Some(px) = length_px(value) {
-            return match feature {
-                "min-width" | "min-inline-size" => w >= px,
-                "max-width" | "max-inline-size" => w <= px,
-                _ => true, // height/aspect/orientation/unknown → permissive
-            };
+pub(crate) fn container_matches(
+    query: &str,
+    style: &ComputedStyle,
+    parent: &ComputedStyle,
+) -> bool {
+    let mut query = query.trim();
+    let name = query
+        .split_whitespace()
+        .next()
+        .filter(|word| !word.contains('(') && !word.eq_ignore_ascii_case("not"));
+    let mut container = style.query_containers.as_deref();
+    if let Some(name) = name {
+        while let Some(current) = container {
+            if current.names.split_whitespace().any(|n| n == name) {
+                break;
+            }
+            container = current.outer.as_deref();
         }
-        return true;
+        if container.is_none() {
+            return false;
+        }
+        query = query[name.len()..].trim();
     }
-    // Range form: `feature OP value` where OP is one of >= <= > < =.
-    for (op, less, oreq) in [
-        (">=", false, true),
-        ("<=", true, true),
-        (">", false, false),
-        ("<", true, false),
-        ("=", false, false),
-    ] {
-        if let Some((feature, value)) = inner.split_once(op) {
-            let feature = feature.trim();
-            if !matches!(feature, "width" | "inline-size" | "height" | "block-size") {
-                return true; // unknown feature → permissive
-            }
-            if matches!(feature, "height" | "block-size") {
-                return true; // no assumed container height → permissive
-            }
-            if let Some(px) = length_px(value.trim()) {
-                return match (less, oreq) {
-                    (false, true) => w >= px,
-                    (true, true) => w <= px,
-                    (false, false) if op == "=" => (w - px).abs() < f32::EPSILON,
-                    (false, false) => w > px,
-                    (true, false) => w < px,
+    let size = if name.is_some() {
+        container.map_or(style.query_size, |c| c.size)
+    } else {
+        style.query_size
+    };
+    let font = container.map_or(parent.font_size, |c| c.font_size);
+    let vars = if name.is_some() {
+        container.map_or(&parent.custom_props, |c| &c.variables)
+    } else {
+        &parent.custom_props
+    };
+    let negated = query.starts_with("not ");
+    let matches = query
+        .strip_prefix("not ")
+        .unwrap_or(query)
+        .split(" and ")
+        .all(|part| {
+            let part = part.trim();
+            if let Some(inner) = part
+                .strip_prefix("style(")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                return if let Some((key, val)) = inner.split_once(':') {
+                    vars.get(key.trim()).is_some_and(|v| v.trim() == val.trim())
+                } else {
+                    vars.contains_key(inner.trim())
                 };
             }
-            return true;
+            let Some(inner) = part.strip_prefix('(').and_then(|p| p.strip_suffix(')')) else {
+                return false;
+            };
+            container_feature_matches(&inner.trim().to_ascii_lowercase(), size, font)
+        });
+    matches != negated
+}
+
+/// Use the definite dimensions available during cascade. Preserve the
+/// viewport fallback when the queried width depends on subsequent layout.
+fn container_feature_matches(inner: &str, size: (Option<f32>, Option<f32>), font: f32) -> bool {
+    let length_px = |v: &str| parse_length_fs(v, font);
+    let width = size.0.unwrap_or_else(assumed_container_width);
+    let dimension = |key: &str| match key {
+        "width" | "inline-size" => Some(width),
+        "height" | "block-size" => size.1,
+        _ => None,
+    };
+    if let Some((key, value)) = inner.split_once(':') {
+        let (key, value) = (key.trim(), value.trim());
+        if let Some(height) = size.1 {
+            match key {
+                "orientation" => {
+                    return if width > height {
+                        value == "landscape"
+                    } else {
+                        value == "portrait"
+                    }
+                }
+                "aspect-ratio" => {
+                    if let Some((a, b)) = value.split_once('/') {
+                        if let (Ok(a), Ok(b)) = (a.trim().parse::<f32>(), b.trim().parse::<f32>()) {
+                            return width * b == height * a;
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
+        let Some(px) = length_px(value) else {
+            return true;
+        };
+        if let Some(min) = key.strip_prefix("min-") {
+            return dimension(min).is_none_or(|n| n >= px);
+        }
+        if let Some(max) = key.strip_prefix("max-") {
+            return dimension(max).is_none_or(|n| n <= px);
+        }
+        return dimension(key).is_none_or(|n| n == px);
     }
-    true // unrecognized form → permissive
+    dimension_range_matches(inner, dimension, length_px).unwrap_or(true)
 }
 
 /// Parse a media-query length to px. Supports `px`, `rem`/`em` (×16), bare numbers (px).

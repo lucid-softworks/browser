@@ -15,6 +15,7 @@ pub(crate) struct Ctx<'a> {
     /// Logical axes for anonymous line boxes and out-of-flow static positions.
     pub(crate) parent_flow: (style::WritingMode, style::Direction),
     pub(crate) positioned: Rect,
+    pub(crate) fixed: Rect,
     /// Stretch nested absolute boxes only after their containing block is sized.
     pub(crate) defer_stretch: bool,
     /// Nearest size query container's content height, falling back to the viewport.
@@ -25,6 +26,21 @@ pub(crate) struct Ctx<'a> {
     pub(crate) scrollport: Option<Rect>,
 }
 
+pub(crate) fn isolates_layout(cs: &style::ComputedStyle) -> bool {
+    cs.extra_properties.get("contain").is_some_and(|value| {
+        value
+            .split_whitespace()
+            .any(|v| matches!(v, "layout" | "paint" | "content" | "strict"))
+    })
+}
+pub(crate) fn captures_fixed(cs: &style::ComputedStyle) -> bool {
+    cs.transform.is_some()
+        || cs.translate.is_some()
+        || isolates_layout(cs)
+        || ["rotate", "scale", "perspective", "filter"]
+            .iter()
+            .any(|key| cs.extra_properties.get(*key).is_some_and(|v| v != "none"))
+}
 impl Ctx<'_> {
     pub(crate) fn for_children(
         mut self,
@@ -33,6 +49,10 @@ impl Ctx<'_> {
     ) -> Self {
         if let Some(cs) = style_of(parent, styles) {
             self.parent_flow = (cs.writing_mode, cs.direction);
+            if captures_fixed(cs) {
+                self.fixed = parent.dimensions.padding_box();
+                self.positioned = self.fixed;
+            }
         }
         if style_of(parent, styles)
             .and_then(|s| s.extra_properties.get("container-type"))

@@ -67,8 +67,10 @@ pub(crate) fn rgb_origin(value: &str) -> Option<[Option<f32>; 4]> {
         .strip_prefix("rgb(")
         .or_else(|| value.strip_prefix("rgba("))?
         .strip_suffix(')')?;
-    let body = body.replace([',', '/'], " ");
-    let mut parts = body.split_ascii_whitespace();
+    let (main, alpha) = split_alpha(body)?;
+    let mut tokens = tokenize_paren_aware(&main.replace(',', " "));
+    tokens.extend(alpha);
+    let mut parts = tokens.iter().map(String::as_str);
     let mut result = [None; 4];
     for (i, channel) in result.iter_mut().enumerate() {
         let token = if i == 3 {
@@ -82,6 +84,9 @@ pub(crate) fn rgb_origin(value: &str) -> Option<[Option<f32>; 4]> {
         let scale = if i == 3 { 1. } else { 255. };
         let v = match token.strip_suffix('%') {
             Some(p) => p.parse::<f32>().ok()? / 100. * scale,
+            None if token.starts_with("calc(") => {
+                crate::lengths::eval_color_channel(token, crate::cascade::root_em(), scale)?
+            }
             None => token.parse::<f32>().ok()?,
         };
         if !v.is_finite() {

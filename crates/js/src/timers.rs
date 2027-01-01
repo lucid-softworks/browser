@@ -13,6 +13,12 @@ fn wall_time(ctx: &mut Ctx) -> f64 {
     };
     read().ok().and_then(|v| v.as_num_opt()).unwrap_or_default()
 }
+/// The animation timeline follows the event loop, including virtual-time tests.
+pub(super) fn timeline_ms(ctx: &mut Ctx) -> f64 {
+    let queue = clock(ctx);
+    loop_time(ctx, &queue)
+}
+
 fn loop_time(ctx: &mut Ctx, queue: &RefCell<Clock>) -> f64 {
     let (base, start) = {
         let q = queue.borrow();

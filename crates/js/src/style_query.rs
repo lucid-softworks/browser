@@ -10,6 +10,18 @@ pub(crate) struct CachedCascade {
     classes: Option<std::sync::Arc<style::ClassDependencies>>,
 }
 
+/// A transition requires a before-change style from an earlier style update.
+/// Avoid forcing a new cascade for each CSSOM write.
+pub(crate) fn before_change_style<R>(
+    state: &HostState,
+    id: dom::NodeId,
+    read: impl FnOnce(&style::ComputedStyle) -> R,
+) -> Option<R> {
+    let cache = state.computed_cache.borrow();
+    let style = cache.as_ref()?.styles.get(&id)?;
+    Some(read(style))
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum CascadeScope {
     Document,
@@ -722,6 +734,38 @@ pub(crate) fn resolved_property(
             with_pseudo_style(&state, n, key, |cs| cs.map(get).unwrap_or_default())
         }
         (Some(n), style::GcsPseudo::Element) => {
+            if name == "opacity"
+                && with_computed_style(&state, n, |s| {
+                    s.is_some_and(|cs| {
+                        cs.extra_properties
+                            .get("animation-timeline")
+                            .is_some_and(|t| t.starts_with("scroll("))
+                    })
+                })
+            {
+                let port = with_cascade_map(&state, |doc, styles| {
+                    let mut ancestor = doc.get(n).parent;
+                    while let Some(p) = ancestor {
+                        if styles.get(&p).is_some_and(|s| s.overflow_scrollport) {
+                            return Some(p);
+                        }
+                        ancestor = doc.get(p).parent;
+                    }
+                    None
+                });
+                if let Some(progress) =
+                    port.and_then(|p| crate::environment::scroll::block_progress(scope, p))
+                {
+                    let sheets = state.author_sheets(&state.doc.borrow());
+                    if let Some(value) = with_computed_style(&state, n, |cs| {
+                        cs.map(|base| {
+                            get(&style::Animations::scroll_sample(&sheets, base, progress))
+                        })
+                    }) {
+                        return js_str(scope, &value);
+                    }
+                }
+            }
             let grid_axis_is_columns = match name.as_str() {
                 "grid-template-columns" => Some(true),
                 "grid-template-rows" => Some(false),
@@ -754,7 +798,16 @@ pub(crate) fn resolved_property(
             };
             // min-width / min-height: auto resolves to 0px, except a box with a preferred aspect
             // ratio or a flex/grid item keeps `auto`; a box-less element (no layout box) is 0px.
-            if let Some(columns) = grid_axis_is_columns {
+            if name == "transform-origin" && !raw {
+                crate::forced_layout::ensure_layout_fresh(&state);
+                with_computed_style(&state, n, |cs| {
+                    let Some(cs) = cs else { return String::new() };
+                    let Some(&(_, _, width, height)) = state.layout_rects.borrow().get(&n.0) else {
+                        return cs.get_property(&name);
+                    };
+                    cs.resolved_transform_origin(width, height)
+                })
+            } else if let Some(columns) = grid_axis_is_columns {
                 crate::forced_layout::ensure_layout_fresh(&state);
                 let item_count = state.doc.borrow().get(n).children.len();
                 with_computed_style(&state, n, |cs| {

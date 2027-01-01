@@ -57,6 +57,8 @@ pub fn position_try_descriptor(name: &str) -> bool {
 /// `@namespace`).
 #[derive(Debug, Clone, Default)]
 pub struct Stylesheet {
+    pub layers: Vec<String>,
+    pub functions: Vec<CustomFunction>,
     /// Owning shadow tree, or None for a document sheet.
     pub shadow_root: Option<usize>,
     /// Media list on the owning HTML style or link element, independent of nested @media.
@@ -129,6 +131,8 @@ pub struct NamespaceRule {
 /// A single rule: a group of selectors and the declarations they apply.
 #[derive(Debug, Clone, Default)]
 pub struct Rule {
+    pub layer: Option<String>,
+    pub scope: Option<String>,
     pub selectors: Vec<String>,
     pub declarations: Vec<(String, String)>,
     /// The raw `@media` query this rule lives under (`None` if not inside any `@media`).
@@ -136,9 +140,7 @@ pub struct Rule {
     /// not contribute to this (their inner rules surface with the surrounding media context).
     pub media: Option<String>,
     /// The raw `@container` condition this rule lives under (`None` if not inside any
-    /// `@container`). The container name (if any) is dropped — only the `(condition)` part is
-    /// retained (joined with `" and "` when nested). Evaluated like `media` by the `style` crate
-    /// against an assumed container width.
+    /// `@container`). Keep the optional name for ancestor selection during cascade.
     pub container: Option<String>,
     /// The absolute URL of the stylesheet that contains this rule, used to resolve relative
     /// `url(...)` values (`mask-image`, `background-image`, …) against the *stylesheet's* own URL
@@ -158,6 +160,13 @@ pub fn parse(css: &str) -> Stylesheet {
 /// URL. See [`Rule::base_url`].
 pub fn parse_with_base(css: &str, base_url: &str) -> Stylesheet {
     parse_inner(css, Some(base_url))
+}
+
+#[derive(Debug, Clone)]
+pub struct CustomFunction {
+    pub name: String,
+    pub parameters: Vec<String>,
+    pub result: String,
 }
 
 fn parse_inner(css: &str, base_url: Option<&str>) -> Stylesheet {
@@ -201,6 +210,14 @@ fn extract_top_level_at_rules(bytes: &[char], sheet: &mut Stylesheet) {
                 if prelude_end >= end {
                     break;
                 }
+                if name == "layer" {
+                    let prelude: String = bytes[i..prelude_end].iter().collect();
+                    for layer in prelude.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        if !sheet.layers.iter().any(|v| v == layer) {
+                            sheet.layers.push(layer.into());
+                        }
+                    }
+                }
                 if name == "namespace" && bytes[prelude_end] == ';' {
                     let prelude: String = bytes[i..prelude_end].iter().collect();
                     if let Some(ns) = parse_namespace_prelude(prelude.trim()) {
@@ -224,6 +241,32 @@ fn extract_top_level_at_rules(bytes: &[char], sheet: &mut Stylesheet) {
                         sheet
                             .property_rules
                             .push(parse_property_body(&pname, &body));
+                    }
+                } else if name == "function" {
+                    let head: String = bytes[i..prelude_end].iter().collect();
+                    let body: String = bytes[body_start..body_end].iter().collect();
+                    if let Some((name, params)) = head.trim().split_once('(') {
+                        if let Some((params, _)) = params.split_once(')') {
+                            let parameters: Vec<String> = params
+                                .split(',')
+                                .filter_map(|p| p.split_whitespace().next().map(String::from))
+                                .collect();
+                            if let Some((_, result)) = parse_declarations(&body)
+                                .into_iter()
+                                .rev()
+                                .find(|(p, _)| p == "result")
+                            {
+                                if name.starts_with("--")
+                                    && parameters.iter().all(|p| p.starts_with("--"))
+                                {
+                                    sheet.functions.push(CustomFunction {
+                                        name: name.into(),
+                                        parameters,
+                                        result,
+                                    });
+                                }
+                            }
+                        }
                     }
                 } else if name == "position-try" {
                     let prelude: String = bytes[i..prelude_end].iter().collect();
@@ -786,18 +829,6 @@ fn combine_query(existing: Option<&str>, new: &str) -> String {
     }
 }
 
-/// Strip an optional leading container name from an `@container` prelude, returning just the
-/// `(condition …)` part. `@container sidebar (min-width: 400px)` → `(min-width: 400px)`;
-/// `@container (min-width: 400px)` is returned unchanged. If there's no `(`, returns the prelude
-/// trimmed (an unrecognized/`style(...)`-style query the cascade will treat permissively).
-fn strip_container_name(prelude: &str) -> String {
-    let p = prelude.trim();
-    match p.find('(') {
-        Some(idx) => p[idx..].trim().to_string(),
-        None => p.to_string(),
-    }
-}
-
 /// Parse the rules within `bytes[start..end]`, appending them to `out`. `media` is the media
 /// query currently in scope (from enclosing `@media` blocks). At-rules with blocks (`@media`,
 /// `@supports`, `@layer name { … }`) recurse; other at-rules are consumed/skipped.
@@ -914,6 +945,8 @@ fn parse_rule_body(
                     None => {
                         own_rule_idx = Some(out.len());
                         out.push(Rule {
+                            layer: None,
+                            scope: None,
                             selectors: parent_selectors.to_vec(),
                             declarations: decls,
                             media: media.map(str::to_string),
@@ -1145,8 +1178,7 @@ fn parse_nested_at_rule(
             );
         }
         "container" => {
-            let cond = strip_container_name(prelude);
-            let combined = combine_query(container, &cond);
+            let combined = combine_query(container, prelude);
             parse_rule_body(
                 bytes,
                 body_start,
@@ -1190,10 +1222,16 @@ fn scan_to_decl_or_block(bytes: &[char], mut pos: usize, end: usize) -> usize {
     pos
 }
 
-/// Combine a parent selector list with a nested selector list per CSS Nesting, expanding both
-/// comma lists combinatorially. For each (parent, nested) pair: every `&` in the nested selector
-/// is replaced by the parent; a nested selector with no `&` becomes `parent nested` (descendant).
+/// The nesting selector takes the greatest specificity in the parent list,
+/// including selectors that do not match this element, just like :is().
 fn combine_selectors(parents: &[String], nested: &[String]) -> Vec<String> {
+    if parents.len() > 1 {
+        let parent = format!(":is({})", parents.join(", "));
+        return nested
+            .iter()
+            .map(|child| combine_one(&parent, child))
+            .collect();
+    }
     let mut out = Vec::with_capacity(parents.len() * nested.len());
     for child in nested {
         for parent in parents {
@@ -1476,14 +1514,32 @@ fn parse_at_rule(
             parse_rules(bytes, body_start, body_end, Some(&combined), container, out);
         }
         "container" => {
-            // Treat `@container [name] (cond)` like `@media`: drop the optional name, retain the
-            // `(condition)` and tag inner rules so the cascade can evaluate it.
-            let cond = strip_container_name(prelude);
-            let combined = combine_query(container, &cond);
+            let combined = combine_query(container, prelude);
             parse_rules(bytes, body_start, body_end, media, Some(&combined), out);
         }
         "supports" if !supports_condition(prelude) => {}
-        "supports" | "layer" => {
+        "layer" | "scope" => {
+            let first = out.len();
+            parse_rules(bytes, body_start, body_end, media, container, out);
+            for rule in &mut out[first..] {
+                if name == "layer" {
+                    let outer = if prelude.is_empty() {
+                        format!("#anonymous-{start}")
+                    } else {
+                        prelude.to_owned()
+                    };
+                    rule.layer = Some(match rule.layer.take() {
+                        Some(inner) => format!("{outer}.{inner}"),
+                        None => outer,
+                    });
+                } else if let Some(root) =
+                    prelude.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+                {
+                    rule.scope.get_or_insert_with(|| root.trim().to_owned());
+                }
+            }
+        }
+        "supports" => {
             // Unwrap: parse the inner content as normal rules, preserving media/container context.
             parse_rules(bytes, body_start, body_end, media, container, out);
         }
@@ -1967,13 +2023,13 @@ mod tests {
     }
 
     #[test]
-    fn named_container_drops_name_keeps_condition() {
+    fn named_container_preserves_name_and_condition() {
         let sheet = parse("@container sidebar (min-width: 400px) { .a { color: blue } }");
         assert_eq!(sheet.rules.len(), 1);
         assert_eq!(sheet.rules[0].selectors, vec![".a"]);
         assert_eq!(
             sheet.rules[0].container.as_deref(),
-            Some("(min-width: 400px)")
+            Some("sidebar (min-width: 400px)")
         );
     }
 
@@ -2199,7 +2255,7 @@ mod tests {
     fn nesting_comma_expansion() {
         let sheet = parse(".a, .b { & .c { color: red } }");
         assert_eq!(sheet.rules.len(), 1);
-        assert_eq!(sheet.rules[0].selectors, vec![".a .c", ".b .c"]);
+        assert_eq!(sheet.rules[0].selectors, vec![":is(.a, .b) .c"]);
     }
 
     #[test]

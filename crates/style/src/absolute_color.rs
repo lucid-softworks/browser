@@ -1,4 +1,4 @@
-//! Absolute lab() and color() components stay in their declared space for CSSOM.
+//! Absolute lab(), lch() and color() components stay in their declared space for CSSOM.
 //! Only the eight-bit paint value goes through linear sRGB and gamut clipping.
 use crate::{
     lengths::eval_color_channel, parse_percent_or_unit, srgb_encode, tokenize_paren_aware, Rgba,
@@ -16,6 +16,10 @@ struct Color {
 fn paint(space: &str, components: [Option<f32>; 4]) -> Rgba {
     let [r, g, b, alpha] = components.map(Option::unwrap_or_default);
     let byte = |n: f32| (n.clamp(0., 1.) * 255.).round() as u8;
+    if space == "lch" {
+        let hue = b.to_radians();
+        return paint("lab", [r, g * hue.cos(), g * hue.sin(), alpha].map(Some));
+    }
     if space == "lab" {
         // CSS Color 4 Lab uses the D50 white point. Reuse the adapted
         // XYZ matrix below so conversion and clipping only happen for paint.
@@ -120,7 +124,7 @@ fn parse(value: &str, em: Option<f32>) -> Option<Color> {
     let (main, alpha) = crate::relative_rgb::split_alpha(body)?;
     let mut tokens = tokenize_paren_aware(main).into_iter();
     let space = match function {
-        "lab" => "lab".to_owned(),
+        "lab" | "lch" => function.to_owned(),
         "color" => match tokens.next()?.as_str() {
             "xyz" => "xyz-d65".to_owned(),
             s @ ("srgb" | "srgb-linear" | "display-p3" | "display-p3-linear" | "a98-rgb"
@@ -133,9 +137,9 @@ fn parse(value: &str, em: Option<f32>) -> Option<Color> {
         return None;
     }
     let mut values = [None; 4];
-    let lab = space == "lab";
+    let lab = matches!(space.as_str(), "lab" | "lch");
     let mut text = if lab {
-        "lab(".to_owned()
+        format!("{space}(")
     } else {
         format!("color({space}")
     };
@@ -151,6 +155,7 @@ fn parse(value: &str, em: Option<f32>) -> Option<Color> {
         } else {
             let basis = match (lab, i) {
                 (true, 0) => 100.,
+                (true, 1) if space == "lch" => 150.,
                 (true, 1 | 2) => 125.,
                 _ => 1.,
             };
@@ -166,7 +171,9 @@ fn parse(value: &str, em: Option<f32>) -> Option<Color> {
                 if lab && (raw.ends_with('.') || raw.trim_end() != raw) {
                     return None;
                 }
-                let n = if lab && i < 3 && token.ends_with('%') {
+                let n = if space == "lch" && i == 2 {
+                    crate::parse_number(&token)?.rem_euclid(360.)
+                } else if lab && i < 3 && token.ends_with('%') {
                     raw.parse::<f32>().ok()? * (basis / 100.)
                 } else {
                     parse_percent_or_unit(&token)?
@@ -179,6 +186,7 @@ fn parse(value: &str, em: Option<f32>) -> Option<Color> {
             let n = match i {
                 3 => n.clamp(0., 1.),
                 0 if lab => n.clamp(0., 100.),
+                1 if space == "lch" => n.max(0.),
                 _ => n,
             };
             let n = if n == 0. { 0. } else { n };

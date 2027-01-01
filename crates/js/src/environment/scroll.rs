@@ -238,6 +238,12 @@ fn access(ctx: &mut Ctx, obj: Value, vertical: bool, set: bool, args: &[Value]) 
         Ok(Num(value))
     }
 }
+pub(crate) fn block_progress(ctx: &mut Ctx, id: NodeId) -> Option<f32> {
+    let obj = call(ctx, "__cachedNode", &[Num(id.0 as f64)]).ok()?;
+    let range = metric(ctx, &obj, "scrollHeight") - metric(ctx, &obj, "clientHeight");
+    (range > 0.).then(|| (metric(ctx, &obj, "scrollTop") / range) as f32)
+}
+
 fn fire(ctx: &mut Ctx, el: &Value) -> Js {
     let ev = event(ctx, "Event", "scroll", &[])?;
     invoke(ctx, el, "dispatchEvent", &[ev])

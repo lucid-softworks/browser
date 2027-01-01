@@ -203,20 +203,27 @@ pub(crate) fn layout_flex_with_height(
     // The flex main axis is physically horizontal only when the container's writing mode agrees with
     // the flex-direction: a `row` in horizontal-tb, or a `column` in a vertical writing mode. So in a
     // vertical writing mode the axes swap. (`^` since exactly one of the two flips the axis.)
-    let vertical_wm = matches!(
-        cs.writing_mode,
-        style::WritingMode::VerticalRl | style::WritingMode::VerticalLr
-    );
+    let vertical_wm = cs.writing_mode != style::WritingMode::HorizontalTb;
     let main_horizontal = is_row ^ vertical_wm;
-    let main_gap = if main_horizontal {
-        cs.column_gap
+    let inline_reverse = cs.writing_mode.inline_reversed(cs.direction);
+    let block_reverse = cs.writing_mode.block_reversed();
+    let (start_at_end, cross_reverse) = if is_row {
+        (inline_reverse, block_reverse)
     } else {
-        cs.row_gap
+        (block_reverse, inline_reverse)
     };
-    let cross_gap = if main_horizontal {
-        cs.row_gap
+    let reverse = reverse ^ start_at_end;
+    let (inline_size, block_size) = if vertical_wm {
+        (definite_height.unwrap_or_default(), content.width)
     } else {
-        cs.column_gap
+        (content.width, definite_height.unwrap_or_default())
+    };
+    let column_gap = cs.column_gap + cs.gap_fractions[1].unwrap_or_default() * inline_size;
+    let row_gap = cs.row_gap + cs.gap_fractions[0].unwrap_or_default() * block_size;
+    let (main_gap, cross_gap) = if is_row {
+        (column_gap, row_gap)
+    } else {
+        (row_gap, column_gap)
     };
 
     // The main-axis available size. For row this is content width; for column we use explicit
@@ -345,7 +352,20 @@ pub(crate) fn layout_flex_with_height(
         } else if let Some(pct) = ccs.flex_basis_pct.filter(|_| main_avail.is_finite()) {
             (main_avail * pct - main_edges).max(0.0)
         } else if main_horizontal {
-            content_width()
+            if let Some((ratio, height)) = ccs
+                .aspect_ratio
+                .zip(ccs.height)
+                .filter(|_| resolved_width(child, styles, content.width).is_none())
+            {
+                let edges = if ccs.box_sizing == style::BoxSizing::BorderBox {
+                    main_edges
+                } else {
+                    0.
+                };
+                (height * ratio - edges).max(0.)
+            } else {
+                content_width()
+            }
         } else {
             ccs.height
                 .or_else(|| {
@@ -547,7 +567,7 @@ pub(crate) fn layout_flex_with_height(
     // Reverse cross-start after line breaking, preserving the main-axis
     // order within each line. Auto-height rows have no known bottom yet,
     // so place their last line first from the physical top instead.
-    let wrap_reverse = cs.flex_wrap == style::FlexWrap::WrapReverse;
+    let wrap_reverse = (cs.flex_wrap == style::FlexWrap::WrapReverse) ^ cross_reverse;
     let from_end = wrap_reverse && cross_container.is_some();
     if wrap_reverse {
         if let Some(extent) = cross_container {
@@ -606,8 +626,25 @@ pub(crate) fn layout_flex_with_height(
                 sizes[k] = item.base_main;
                 active.push((k, weight, 0f32));
             }
+            let initial_free = main_box - total_gap - sizes.iter().sum::<f32>();
             while !active.is_empty() {
-                let available = main_box - total_gap - sizes.iter().sum::<f32>();
+                let mut available = main_box - total_gap - sizes.iter().sum::<f32>();
+                // Partial flex factors distribute at most that fraction of the
+                // original free space, before weighting shrink by the bases.
+                let sum = active
+                    .iter()
+                    .map(|&(k, _, _)| {
+                        let item = &metas[line[k]];
+                        if growing {
+                            item.grow
+                        } else {
+                            item.shrink
+                        }
+                    })
+                    .sum::<f32>();
+                if sum < 1. && (initial_free * sum).abs() < available.abs() {
+                    available = initial_free * sum;
+                }
                 let total = active.iter().map(|x| x.1).sum::<f32>();
                 let mut violation = 0.;
                 for (k, weight, delta) in &mut active {
@@ -651,6 +688,7 @@ pub(crate) fn layout_flex_with_height(
             // CSS Flexbox §9.7: a larger item gives up proportionally more space. Distributing the
             // deficit by raw flex-shrink alone over-shrinks small items to zero and leaves large ones
             // overflowing (e.g. Wikipedia's 55%/45% columns).
+            let free = free * line.iter().map(|&mi| metas[mi].shrink).sum::<f32>().min(1.);
             let total_scaled: f32 = line
                 .iter()
                 .map(|&mi| metas[mi].shrink * metas[mi].hyp_main)
@@ -721,9 +759,13 @@ pub(crate) fn layout_flex_with_height(
             let stretches_to_line = !wrap
                 && cross_container.is_some()
                 && resolved == style::AlignSelf::Stretch
-                && (main_horizontal
-                    || !style_of(child, styles)
-                        .is_some_and(|s| s.margin_auto[1] || s.margin_auto[3]));
+                && !style_of(child, styles).is_some_and(|s| {
+                    if main_horizontal {
+                        s.margin_auto[0] || s.margin_auto[2]
+                    } else {
+                        s.margin_auto[1] || s.margin_auto[3]
+                    }
+                });
             let measured = (baseline || !fixed_main || !(has_explicit_cross || stretches_to_line))
                 .then(|| {
                     let mut dimensions = child.dimensions;
@@ -961,7 +1003,7 @@ pub(crate) fn layout_flex_with_height(
             } else if (free > 0. || !main_avail.is_finite()) && total_grow > 0. && remaining > 0. {
                 for &mi in line {
                     let meta = &metas[mi];
-                    let grown = extents[mi] + remaining * meta.grow / total_grow;
+                    let grown = extents[mi] + remaining * meta.grow / total_grow.max(1.);
                     extents[mi] = flex_outer_height(
                         &boxx.children[meta.idx],
                         styles,
@@ -1023,6 +1065,31 @@ pub(crate) fn layout_flex_with_height(
             }
         };
 
+        // Items are traversed in physical order. Resolve the leading space
+        // from the same edge, including the fallback for distributed alignment.
+        let keyword = cs.justify_content_css.split_ascii_whitespace().next_back();
+        let at_end = match keyword {
+            Some("start") => start_at_end,
+            Some("end") => !start_at_end,
+            Some("left") if main_horizontal => false,
+            Some("right") if main_horizontal => true,
+            _ => match cs.justify_content {
+                style::JustifyContent::FlexStart => reverse,
+                style::JustifyContent::FlexEnd => !reverse,
+                style::JustifyContent::SpaceBetween if n <= 1 || free_space < 0. => reverse,
+                _ => false,
+            },
+        };
+        if free_space < 0. && cs.justify_content_css.starts_with("safe ") {
+            pos = if start_at_end { free_space } else { 0. };
+        } else if at_end {
+            pos = free_space;
+        } else if matches!(cs.justify_content, style::JustifyContent::FlexEnd)
+            || matches!(keyword, Some("start" | "end" | "left" | "right"))
+        {
+            pos = 0.;
+        }
+
         // ---- Pass B: position each item now that the line cross size is known. For column flex
         // the per-item main extent grows to the laid-out height too, so items stack without
         // overlap; track the running main `pos` from the actual sizes.
@@ -1040,7 +1107,10 @@ pub(crate) fn layout_flex_with_height(
             let child = &boxx.children[meta.idx];
             let auto_inline = !main_horizontal
                 && style_of(child, styles).is_some_and(|s| s.margin_auto[1] || s.margin_auto[3]);
+            let auto_vertical = main_horizontal
+                && style_of(child, styles).is_some_and(|s| s.margin_auto[0] || s.margin_auto[2]);
             let align = if auto_inline
+                || auto_vertical
                 || (!main_horizontal
                     && align == style::AlignSelf::Stretch
                     && resolved_width(child, styles, content.width).is_some())
@@ -1089,7 +1159,9 @@ pub(crate) fn layout_flex_with_height(
                     }
                 }
             };
-            let cross_off = if wrap_reverse
+            let cross_off = if !auto_inline
+                && !auto_vertical
+                && wrap_reverse
                 && matches!(
                     align,
                     style::AlignSelf::FlexStart
@@ -1118,6 +1190,19 @@ pub(crate) fn layout_flex_with_height(
                     (item_cross_outer - meta.cross_edges).max(0.0),
                     true,
                 );
+            }
+            if auto_vertical {
+                let auto = style_of(child, styles).unwrap().margin_auto;
+                let share = (line_cross - item_cross_outer).max(0.)
+                    / (usize::from(auto[0]) + usize::from(auto[2])) as f32;
+                let m = &mut child.dimensions.margin;
+                if auto[0] {
+                    m.top = share;
+                }
+                if auto[2] {
+                    m.bottom = share;
+                }
+                child.used_margins = Some([m.top, m.right, m.bottom, m.left]);
             }
             let mut auto_space = 0.;
             if auto_count > 0 {
@@ -1355,7 +1440,7 @@ fn flex_item_baseline(
     //     axis): use the central baseline — the middle of the margin box.
     if matches!(
         style_of(item, styles).map(|cs| cs.writing_mode),
-        Some(style::WritingMode::VerticalRl | style::WritingMode::VerticalLr)
+        Some(mode) if mode != style::WritingMode::HorizontalTb
     ) {
         let h = item.dimensions.margin_box().height;
         return if container_vertical { h / 2.0 } else { h };
@@ -1674,7 +1759,7 @@ pub(crate) fn intrinsic_cross_height(
     // by forced breaks) — not a single horizontal line-height.
     if matches!(
         style_of(boxx, styles).map(|cs| cs.writing_mode),
-        Some(style::WritingMode::VerticalRl | style::WritingMode::VerticalLr)
+        Some(mode) if mode != style::WritingMode::HorizontalTb
     ) {
         return vertical_inline_extent(boxx, styles);
     }

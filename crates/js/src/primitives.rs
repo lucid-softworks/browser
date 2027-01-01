@@ -1101,6 +1101,43 @@ pub(crate) fn prim_rect(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn
                 parent = doc.get(p).parent;
             }
         }
+        if let Some(id) = node {
+            let sticky = crate::style_query::with_computed_style(&state, id, |s| {
+                s.is_some_and(|s| s.position == style::Position::Sticky)
+            });
+            if sticky {
+                crate::style_query::with_cascade_map(&state, |doc, styles| {
+                    let Some(cs) = styles.get(&id) else { return };
+                    let mut parent = doc.get(id).parent;
+                    let rects = state.layout_rects.borrow();
+                    while let Some(p) = parent {
+                        if let Some(port) = styles.get(&p).filter(|s| s.overflow_scrollport) {
+                            if let Some(&(x, y, pw, ph)) = rects.get(&p.0) {
+                                if let Some(t) = cs.top {
+                                    top = top.max(y - scroll_y + port.border.top + t);
+                                } else if let Some(b) = cs.bottom {
+                                    top = top.min(y - scroll_y + ph - port.border.bottom - b - h);
+                                }
+                                if let Some(l) = cs.left {
+                                    left = left.max(
+                                        x - state.viewport_scroll_x.get() + port.border.left + l,
+                                    );
+                                } else if let Some(r) = cs.right {
+                                    left = left.min(
+                                        x - state.viewport_scroll_x.get() + pw
+                                            - port.border.right
+                                            - r
+                                            - w,
+                                    );
+                                }
+                            }
+                            break;
+                        }
+                        parent = doc.get(p).parent;
+                    }
+                });
+            }
+        }
     }
     let obj = Value::Obj(scope.new_object());
     let mut put = |k: &str, v: f32| {
@@ -1345,14 +1382,13 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                 let container = map.get(&owner);
                 let ((leftward, upward), (placed_right, placed_bottom)) =
                     container.map(reversed_scroll_axes).unwrap_or_default();
-                // Vertical block layout already positions block children from the
-                // appropriate physical edges. Projecting again counts margins twice.
-                let vertical_blocks = container.is_some_and(|s| {
-                    s.writing_mode != style::WritingMode::HorizontalTb
-                        && matches!(
-                            s.display,
-                            style::Display::Block | style::Display::InlineBlock
-                        )
+                // Block layout already positions children from the physical
+                // start edge in RTL and vertical flows. Do not mirror them twice.
+                let physical_blocks = container.is_some_and(|s| {
+                    matches!(
+                        s.display,
+                        style::Display::Block | style::Display::InlineBlock
+                    )
                 });
                 let padding = container.map(|s| s.padding).unwrap_or_default();
                 let mut pending = vec![(owner, true, true, left + client_w, top + client_h)];
@@ -1370,7 +1406,13 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                             // Positioned boxes already have physical offsets.
                             if parent == owner && (leftward || upward) {
                                 if let Some(child_style) = map.get(&child).filter(|s| {
-                                    !(vertical_blocks && s.display == style::Display::Block)
+                                    !(physical_blocks
+                                        && matches!(
+                                            s.display,
+                                            style::Display::Block
+                                                | style::Display::Flex
+                                                | style::Display::Grid
+                                        ))
                                         && !matches!(
                                             s.position,
                                             style::Position::Absolute | style::Position::Fixed
