@@ -1099,9 +1099,16 @@ pub(crate) fn build_replaced_or_control(
         if sps.font_size <= 0.0 {
             sps.font_size = 13.0;
         }
-        let text = format!("{label}  \u{25BE}"); // U+25BE ▾
+        // The indicator stays at the inline end even for short labels.
+        bx.style.white_space = style::WhiteSpace::Nowrap;
+        sps.white_space = style::WhiteSpace::Nowrap;
+        bx.children.push(LayoutBox::new(
+            BoxContent::Text(label),
+            sps.clone(),
+            Some(id),
+        ));
         bx.children
-            .push(LayoutBox::new(BoxContent::Text(text), sps, Some(id)));
+            .push(LayoutBox::new(BoxContent::Text("▾".into()), sps, None));
         return Some(bx);
     }
 
@@ -1151,6 +1158,14 @@ pub(crate) fn build_replaced_or_control(
             // Reserve the field's line height without adding placeholder or selection text.
             bx.children
                 .push(LayoutBox::new(BoxContent::LineBreak, ps.clone(), None));
+        } else if bx.textarea_grid.is_some() && text_style.white_space.preserves_spaces() {
+            push_preserved_lines(
+                id,
+                &show_text,
+                &text_style,
+                cs.text_transform,
+                &mut bx.children,
+            );
         } else if !show_text.is_empty() {
             bx.children.push(LayoutBox::new(
                 BoxContent::Text(show_text),
@@ -1418,7 +1433,7 @@ pub(crate) fn build_box(
                                 + if doc.list_box_rows(id).is_some() {
                                     17.
                                 } else {
-                                    measure("  ▾")
+                                    measure("  ▾").max(20.)
                                 },
                         );
                     }
@@ -1733,6 +1748,16 @@ pub(crate) fn push_pre_text(
 ) {
     let ps = nearest_element_style(doc, id, styles);
     let transform = nearest_element_text_transform(doc, id, styles);
+    push_preserved_lines(id, text, &ps, transform, out);
+}
+
+fn push_preserved_lines(
+    id: dom::NodeId,
+    text: &str,
+    ps: &PaintStyle,
+    transform: style::TextTransform,
+    out: &mut Vec<LayoutBox>,
+) {
     let mut lines = text.split('\n').peekable();
     while let Some(seg) = lines.next() {
         if !seg.is_empty() {

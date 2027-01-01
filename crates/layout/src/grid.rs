@@ -94,6 +94,7 @@ pub(crate) fn layout_grid(
     ctx: Ctx,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
+    assigned_height: Option<f32>,
 ) -> f32 {
     let mut cs = style_of(boxx, styles).cloned().unwrap_or_default();
     if let Some(area) = boxx.subgrid_columns.take() {
@@ -639,7 +640,8 @@ pub(crate) fn layout_grid(
 
     // Row heights: resolve. For auto rows, use an equal share of explicit container height if
     // set, else the tallest measured item (margin-box) in that row.
-    let container_h = explicit_height(boxx, styles)
+    let container_h = assigned_height
+        .or_else(|| explicit_height(boxx, styles))
         .or_else(|| (cs.height_pct.is_some() && content.height > 0.).then_some(content.height));
     let placed_rows: Vec<_> = placed.iter().map(|p| (p.row, p.row_span, p.idx)).collect();
     let mut row_heights = resolve_row_heights(
@@ -804,7 +806,16 @@ pub(crate) fn layout_grid(
             width: cw,
             height: ch,
         };
-        layout_flex_item_contents(child, ctx, styles, measurer);
+        // Only the final pass knows the stretched grid area.
+        let assigned =
+            definite.is_some() || (align == style::AlignSelf::Stretch && !auto_top && !auto_bottom);
+        crate::flex::layout_item_contents_with_height(
+            child,
+            ctx,
+            styles,
+            measurer,
+            assigned.then_some(ch),
+        );
     }
 
     boxx.grid_geometry = Some(GridGeometry {
