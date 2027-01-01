@@ -3123,6 +3123,7 @@ pub(crate) fn draw_run(
         None,
         None,
         false,
+        None,
     )
 }
 
@@ -3142,6 +3143,7 @@ pub(crate) fn draw_run_with_fill(
     fill: Option<&dyn Fn(i32, i32) -> Color>,
     mut underline: Option<&mut Underline>,
     mask: bool,
+    rotation: Option<GlyphRotation>,
 ) -> f32 {
     let mut pen = x;
     font::emoji::runs(text, |text, emoji| {
@@ -3166,6 +3168,7 @@ pub(crate) fn draw_run_with_fill(
                 fill,
                 underline.as_deref_mut(),
                 mask,
+                rotation,
             )
         };
         if word_spacing == 0. {

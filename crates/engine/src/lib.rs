@@ -2095,6 +2095,26 @@ mod tests {
     }
 
     #[test]
+    fn vertical_grid_latin_glyphs_follow_the_inline_axis() {
+        for mode in ["vertical-lr", "vertical-rl", "sideways-lr"] {
+            let mut engine = load_rendered(&format!(
+                "<style>body{{margin:0;display:grid;grid:100px/20px}}div{{font:16px/20px monospace;writing-mode:{mode}}}</style><div>HHHHHH</div>"
+            ), "vertical-glyphs.html", 100, 100);
+            let fb = engine.render();
+            let mut ink = [0; 2];
+            for y in 0..100 {
+                for x in 0..100 {
+                    if fb.pixels[y * fb.stride as usize + x * 4] < 100 {
+                        ink[0] = ink[0].max(x);
+                        ink[1] = ink[1].max(y);
+                    }
+                }
+            }
+            assert!(ink[0] < 20 && ink[1] > 30, "{mode}: {ink:?}");
+        }
+    }
+
+    #[test]
     fn solid_background_clips_to_the_bottom_layer_in_grid_items() {
         let mut engine = load_rendered(
             r#"<!doctype html><style>

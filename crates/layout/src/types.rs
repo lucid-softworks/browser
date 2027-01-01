@@ -161,6 +161,8 @@ pub struct PaintStyle {
     pub overline: bool,
     /// `vertical-align` (sub/super) for inline runs. Drives the painter's baseline shift.
     pub vertical_align: style::VerticalAlign,
+    /// Writing mode of a vertical inline fragment painted sideways.
+    pub sideways_text: Option<style::WritingMode>,
     /// `white-space` mode (collapse vs preserve spaces/newlines). Read by inline layout to decide
     /// whether a text run's spaces are preserved and `\n`s are forced breaks.
     pub white_space: style::WhiteSpace,
@@ -314,6 +316,7 @@ impl Default for PaintStyle {
             line_through: false,
             overline: false,
             vertical_align: style::VerticalAlign::Baseline,
+            sideways_text: None,
             white_space: style::WhiteSpace::Normal,
             word_break: style::WordBreak::Normal,
             emergency_wrap: false,

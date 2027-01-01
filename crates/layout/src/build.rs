@@ -503,6 +503,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         },
         line_through: cs.line_through,
         overline: cs.overline,
+        sideways_text: None,
         vertical_align: match cs.vertical_align {
             style::VerticalAlign::Percent(p) => {
                 style::VerticalAlign::Raise(cs.line_height.unwrap_or(cs.font_size * 1.2) * p / 100.)

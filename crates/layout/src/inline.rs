@@ -618,6 +618,18 @@ pub(crate) fn layout_inline_children(
     // box without pushing the next line down by a fallback font metric.
     let zero_strut = boxx.style.line_height == Some(0.);
     if vertical {
+        let orientation = style_of(boxx, styles)
+            .and_then(|cs| cs.extra_properties.get("text-orientation"))
+            .map(String::as_str);
+        let sideways = |run: &LayoutBox| {
+            let rotate = matches!(
+                writing_mode,
+                style::WritingMode::SidewaysLr | style::WritingMode::SidewaysRl
+            ) || orientation == Some("sideways")
+                || (orientation != Some("upright")
+                    && matches!(&run.content, BoxContent::Text(text) if text.is_ascii()));
+            rotate.then_some(writing_mode)
+        };
         let line_h = |l: &PlacedLine| -> f32 {
             if l.height > 0.0 || zero_strut {
                 l.height
@@ -759,6 +771,7 @@ pub(crate) fn layout_inline_children(
                                 width: lh,
                                 height: advance,
                             };
+                            tb.style.sideways_text = sideways(&tb);
                             new_children.push(tb);
                         }
                         InlineItem::Break { .. } => {}
@@ -796,6 +809,7 @@ pub(crate) fn layout_inline_children(
                 width: lh,
                 height: line.width,
             };
+            tb.style.sideways_text = sideways(&tb);
             new_children.push(tb);
             block_cursor += lh;
         }

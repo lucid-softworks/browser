@@ -1192,6 +1192,19 @@ pub(crate) fn paint_box_opacity(
                     b: glyph.2,
                     a: scale_alpha(alpha, opacity),
                 };
+                let rotation = b.style.sideways_text.map(|mode| {
+                    if mode == style::WritingMode::SidewaysLr {
+                        GlyphRotation::CounterClockwise(
+                            (dx - dy).round() as i32,
+                            (dy + content.height * sy + dx - 1.).round() as i32,
+                        )
+                    } else {
+                        GlyphRotation::Clockwise(
+                            (dx + content.width * sx + dy - 1.).round() as i32,
+                            (dy - dx).round() as i32,
+                        )
+                    }
+                });
                 let x = dx;
                 let ascent = font.line_baseline(s, b.style.font_size, b.style.line_height) * scale;
                 let baseline = (dy + ascent).round();
@@ -1305,6 +1318,7 @@ pub(crate) fn paint_box_opacity(
                                 None,
                                 None,
                                 shadow.blur > 0.,
+                                rotation,
                             );
                         };
                         if shadow.blur > 0. {
@@ -1352,6 +1366,7 @@ pub(crate) fn paint_box_opacity(
                     text_background,
                     underline.as_mut().filter(|_| b.style.skip_ink),
                     false,
+                    rotation,
                 );
                 let run_w = (end_x - x).max(0.0);
                 // A highlight pseudo (`::highlight(name)`/`::selection`) may carry its own underline.
@@ -3741,6 +3756,23 @@ fn glyph_contrast_keeps_solid_interiors_and_adjusts_light_edges() {
     assert!(glyph_contrast(Color::BLACK)[128] < 128);
 }
 
+/// Rotate coverage around the corner of the vertical line box. The pen,
+/// kerning and baseline stay in the font's horizontal coordinate system.
+#[derive(Clone, Copy)]
+pub(crate) enum GlyphRotation {
+    Clockwise(i32, i32),
+    CounterClockwise(i32, i32),
+}
+
+impl GlyphRotation {
+    fn map(self, x: i32, y: i32) -> (i32, i32) {
+        match self {
+            Self::Clockwise(a, b) => (a.saturating_sub(y), b.saturating_add(x)),
+            Self::CounterClockwise(a, b) => (a.saturating_add(y), b.saturating_sub(x)),
+        }
+    }
+}
+
 /// Like [`draw_text`] but adds `letter_spacing` px to the pen after each character. Returns the
 /// final pen x (after the last glyph's advance + spacing), used to size text-decoration lines.
 #[allow(clippy::too_many_arguments)]
@@ -3758,6 +3790,7 @@ pub(crate) fn draw_text_spaced(
     fill: Option<&dyn Fn(i32, i32) -> Color>,
     mut underline: Option<&mut Underline>,
     mask: bool,
+    rotation: Option<GlyphRotation>,
 ) -> f32 {
     let curve = (fill.is_none() && !mask).then(|| glyph_contrast(color));
     let mut draw = |pen: f32, baseline_y: f32, mut glyph: paint::GlyphBitmap, thicken: bool| {
@@ -3773,7 +3806,7 @@ pub(crate) fn draw_text_spaced(
         if let Some(line) = underline.as_deref_mut() {
             line.intersect(pen, baseline_y, g, italic);
         }
-        if !italic && fill.is_none() {
+        if !italic && fill.is_none() && rotation.is_none() {
             fb.draw_glyph(pen.round() as i32, baseline_y.round() as i32, g, color);
             return;
         }
@@ -3789,6 +3822,7 @@ pub(crate) fn draw_text_spaced(
             let mut blend = |col: usize, cov: u8| {
                 if cov != 0 {
                     let (x, y) = (start + col as i32, baseline_y.round() as i32 + y);
+                    let (x, y) = rotation.map_or((x, y), |r| r.map(x, y));
                     if let Some(sample) = fill {
                         fb.blend_coverage(x, y, cov, sample(x, y));
                     }
