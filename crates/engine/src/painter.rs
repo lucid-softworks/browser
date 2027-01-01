@@ -1443,7 +1443,7 @@ pub(crate) fn paint_box_opacity(
             text_background,
             sel_styles,
             // A backdrop saved by an ancestor must be restored into the same buffer.
-            if corners.is_empty()
+            if !corners
                 && layer.is_none()
                 && mask.is_none()
                 && text_background.is_none()
