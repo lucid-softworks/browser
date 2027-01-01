@@ -2131,11 +2131,12 @@ impl Engine {
                 if cs.display_none {
                     continue;
                 }
-                for (origin, pseudo) in [
+                for (origin, source_style) in [
+                    (layout::BoxOrigin::Element(id), Some(cs)),
                     (layout::BoxOrigin::Before(id), cs.before.as_deref()),
                     (layout::BoxOrigin::After(id), cs.after.as_deref()),
                 ] {
-                    if let Some(src) = pseudo
+                    if let Some(src) = source_style
                         .filter(|p| !p.display_none)
                         .and_then(|p| p.content_image_url())
                     {
@@ -2220,7 +2221,6 @@ impl Engine {
                 generated_images,
             )| LayoutCache {
                 generated_images,
-                content_images: PageImages::new(),
                 before_edits: None,
                 images_changed: false,
                 bitmaps_ready: false,
@@ -2464,7 +2464,7 @@ impl Engine {
             return Vec::new();
         };
         let mut targets = Vec::new();
-        collect_bg_targets(&cache.root, &mut targets, &mut |_| {});
+        collect_bg_targets(&cache.root, &mut targets);
         let mut seen = std::collections::HashSet::new();
         targets
             .iter()
@@ -2497,33 +2497,14 @@ impl Engine {
     pub(crate) fn update_bg_image_bitmaps(&mut self) {
         self.fixed_bg_scroll = None;
         let mut targets = Vec::new();
-        let mut replacements = Vec::new();
-        if let Some(cache) = &mut self.layout_cache {
-            cache.content_images.clear();
-            collect_bg_targets(&cache.root, &mut targets, &mut |id| {
-                let Some(cs) = cache.styles.get(&id) else {
-                    return;
-                };
-                if cs.content.is_none() {
-                    return;
-                }
-                let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
-                    return;
-                };
-                if matches!(&doc.get(id).data,dom::NodeData::Element(el) if el.tag.eq_ignore_ascii_case("img"))
-                {
-                    if let Some(url) = cs.content_image_url() {
-                        replacements.push((id, url));
-                    }
-                }
-            });
+        if let Some(cache) = &self.layout_cache {
+            collect_bg_targets(&cache.root, &mut targets);
         }
         let generated = self
             .layout_cache
             .as_ref()
             .map(|cache| &cache.generated_images);
-        if targets.is_empty() && replacements.is_empty() && generated.is_none_or(HashMap::is_empty)
-        {
+        if targets.is_empty() && generated.is_none_or(HashMap::is_empty) {
             if !self.bg_bitmaps.is_empty() {
                 self.bg_bitmaps.clear();
             }
@@ -2545,7 +2526,6 @@ impl Engine {
             .iter()
             .flat_map(|(_, _, layers)| layers)
             .map(|bg| &bg.url)
-            .chain(replacements.iter().map(|(_, url)| url))
             .chain(
                 generated
                     .into_iter()
@@ -2561,14 +2541,6 @@ impl Engine {
             &self.raster_cache,
         );
         self.bg_sources.retain(|k, _| live.contains(k));
-        if let Some(cache) = &mut self.layout_cache {
-            for (id, url) in replacements {
-                if let Some(source) = self.bg_sources.get(&url) {
-                    cache.content_images.insert(id, source.bitmap.clone());
-                }
-            }
-        }
-
         // CSS background propagation: the root (`<html>`) background image — or the `<body>`'s when
         // html has none — is painted on the canvas at the viewport size, not on its own box. (Without
         // this, a body image tiles to the body box's height, which varies with content.)
@@ -3125,15 +3097,7 @@ impl Engine {
                             (0.0, dw as f32),
                             has_bg_image,
                         );
-                        let mut painted = self.videos.overlay(images);
-                        if !cache.content_images.is_empty() {
-                            painted.to_mut().extend(
-                                cache
-                                    .content_images
-                                    .iter()
-                                    .map(|(&id, img)| (id, img.clone())),
-                            );
-                        }
+                        let painted = self.videos.overlay(images);
                         if let Some(page) = layers.as_mut() {
                             page.scroll = [self.scroll_x.round() as i32, scroll_y.round() as i32];
                         }

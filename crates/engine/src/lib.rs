@@ -144,8 +144,7 @@ enum LoadState {
 /// Cached cascade+layout result, reused across renders when only the scroll offset changes.
 /// Invalidated on navigation (`load_url`) and when the device viewport size changes.
 struct LayoutCache {
-    /// CSS content overrides only the painted pixels, never currentSrc or canvas reads.
-    content_images: PageImages,
+    /// CSS content supplies replacement pixels without mutating currentSrc or canvas data.
     generated_images: GeneratedImages,
     /// Keep the original snapshot until the next layout opportunity, even
     /// when several observer callbacks supply edits in the same turn.
@@ -8313,6 +8312,25 @@ mod tests {
         assert_eq!(px_at(&e, 10, 32), (255, 0, 0));
         assert_eq!(e.link_at(10., 32.).as_deref(), Some("https://example.org/"));
         assert_eq!(e.link_at(85., 10.), None);
+    }
+
+    #[test]
+    fn css_content_replaces_inline_children_and_supplies_intrinsic_size() {
+        let mut e = load_rendered(
+            r#"<style>body{margin:0;background:white;line-height:0}
+            .icon{content:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='14'%3E%3Crect width='20' height='14' fill='blue'/%3E%3C/svg%3E")}
+            b{display:inline-block;width:8px;height:14px;background:red}
+            </style><span class="icon"><b></b></span><b></b>"#,
+            "inline_content_image.html",
+            64,
+            64,
+        );
+        assert_eq!(px_at(&e, 5, 5), (0, 0, 255));
+        assert_eq!(px_at(&e, 22, 5), (255, 0, 0));
+        e.console_eval("document.querySelector('span').className=''");
+        e.render();
+        assert_eq!(px_at(&e, 5, 5), (255, 0, 0));
+        assert_eq!(px_at(&e, 22, 5), (255, 255, 255));
     }
 
     #[test]

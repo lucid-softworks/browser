@@ -732,6 +732,7 @@ pub(crate) fn build_replaced_or_control(
     cs: &style::ComputedStyle,
     intrinsic_sizes: &HashMap<dom::NodeId, (f32, f32)>,
     focused: Option<dom::NodeId>,
+    replacement: Option<(f32, f32)>,
 ) -> Option<LayoutBox> {
     let out_of_flow = matches!(
         cs.position,
@@ -748,7 +749,8 @@ pub(crate) fn build_replaced_or_control(
     // 300x150); the engine rasterizes its display list into a bitmap and composites it like an img.
     // Resolve inline SVG attributes during box construction so synchronous script layout
     // sees live dimensions before the next engine render.
-    if el.tag.eq_ignore_ascii_case("img")
+    if replacement.is_some()
+        || el.tag.eq_ignore_ascii_case("img")
         || el.is_image_input()
         || el.tag.eq_ignore_ascii_case("video")
         || el.tag.eq_ignore_ascii_case("canvas")
@@ -764,13 +766,16 @@ pub(crate) fn build_replaced_or_control(
                 && !intrinsic_sizes.contains_key(&id));
         // `<object>`/`<embed>` rendering an image/SVG resource behave like `<img>` for sizing: the
         // width/height attributes set the used size and a bitmap is supplied for the node id.
-        let is_img = el.tag.eq_ignore_ascii_case("img")
+        let is_img = replacement.is_some()
+            || el.tag.eq_ignore_ascii_case("img")
             || el.is_image_input()
             || el.tag.eq_ignore_ascii_case("video")
             || el.tag.eq_ignore_ascii_case("object")
             || el.tag.eq_ignore_ascii_case("embed")
             || is_frame;
-        let intrinsic = if is_frame {
+        let intrinsic = if replacement.is_some() {
+            replacement
+        } else if is_frame {
             Some((300.0, 150.0))
         } else if is_canvas {
             // Prefer the explicit width/height attributes; fall back to the spec default 300x150.
@@ -1355,7 +1360,12 @@ pub(crate) fn build_box(
             // Replaced elements (<img>) and form controls (<input>/<textarea>) build a dedicated
             // box (image / glyph / value text). Handled in a non-recursive helper so this frame —
             // which recurses for deep DOM nesting — stays small.
-            if el.tag.eq_ignore_ascii_case("img")
+            let replacement = cs
+                .content
+                .as_ref()
+                .and_then(|_| bx_ctx.generated.get(&BoxOrigin::Element(id)))
+                .copied();
+            if replacement.is_some() || el.tag.eq_ignore_ascii_case("img")
                 || (el.tag.eq_ignore_ascii_case("video") && intrinsic_sizes.contains_key(&id))
                 || el.tag.eq_ignore_ascii_case("canvas")
                 || el.tag.eq_ignore_ascii_case("svg")
@@ -1371,9 +1381,15 @@ pub(crate) fn build_box(
                 || el.tag.eq_ignore_ascii_case("progress")
                 || el.tag.eq_ignore_ascii_case("meter")
             {
-                if let Some(mut produced) =
-                    build_replaced_or_control(doc, el, id, cs, intrinsic_sizes, focused)
-                {
+                if let Some(mut produced) = build_replaced_or_control(
+                    doc,
+                    el,
+                    id,
+                    cs,
+                    intrinsic_sizes,
+                    focused,
+                    replacement,
+                ) {
                     if el.tag == "img" {
                         if let Some(&ratio) = bx_ctx.vector_ratios.get(&id) {
                             produced.style.svg_ratio_only = true;
