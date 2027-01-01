@@ -570,9 +570,7 @@ fn fetch_module_graph(
                                                 resp.body.len()
                                             ))
                                         }
-                                        Ok(resp) => {
-                                            Ok(String::from_utf8_lossy(&resp.body).into_owned())
-                                        }
+                                        Ok(resp) => Ok(decode_script_source(resp.body)),
                                         Err(e) => {
                                             Err(format!("[failed to load module: {u} — {e}]"))
                                         }
@@ -715,10 +713,30 @@ fn data_script(url: &str) -> Option<(Vec<u8>, String)> {
         .then_some((bytes, mime))
 }
 
+// Keep the download buffer for valid UTF-8. Only malformed scripts need a
+// second buffer for replacement characters.
+fn decode_script_source(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+}
+
+#[test]
+fn classic_scripts_reuse_valid_utf8_and_charge_original_bytes() {
+    let mut budget = ExternalScripts::default();
+    let bytes = "const symbol = 'π';".repeat(1024).into_bytes();
+    let ptr = bytes.as_ptr();
+    let source = budget.accept("script.js", bytes).unwrap();
+    assert_eq!(source.as_ptr(), ptr);
+    assert_eq!(source, "const symbol = 'π';".repeat(1024));
+    let malformed = budget.accept("legacy.js", vec![b'/', b'/', 0xff]).unwrap();
+    assert_eq!(malformed, "//�");
+    assert_eq!(budget.bytes, source.len() + 3);
+}
+
 fn fetch_script_source(u: &str) -> Option<(String, String)> {
     if u.starts_with("data:") {
         let (bytes, mime) = data_script(u)?;
-        return Some((String::from_utf8_lossy(&bytes).into_owned(), mime));
+        return Some((decode_script_source(bytes), mime));
     }
     let response = net::fetch(u).ok()?;
     // A terminal 3xx (for example, 300 without Location) can still carry
@@ -726,8 +744,7 @@ fn fetch_script_source(u: &str) -> Option<(String, String)> {
     if !(200..300).contains(&response.status) {
         return None;
     }
-    let source = String::from_utf8(response.body)
-        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+    let source = decode_script_source(response.body);
     Some((source, response.content_type))
 }
 
@@ -801,7 +818,7 @@ impl ExternalScripts {
             return Err(format!("[skipped script (byte limit exceeded): {url}]"));
         }
         self.bytes += size;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(decode_script_source(bytes))
     }
 }
 
@@ -1083,7 +1100,7 @@ pub(crate) fn start_session(
         let _scope = preload_observer.enter();
         let r = net::fetch(url).ok()?;
         ((200..300).contains(&r.status) && r.body.len() <= MAX_MODULE_BYTES)
-            .then(|| String::from_utf8_lossy(&r.body).into_owned())
+            .then(|| decode_script_source(r.body))
     }));
     notes.extend(mod_notes);
 
