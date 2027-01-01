@@ -1003,6 +1003,16 @@ impl Engine {
         }
         self.prepare_script_layout();
         let mut dirty = self.advance_videos(Instant::now()) || animating || images_changed;
+        // Dispatch after publishing the sampled style. Handlers may remove
+        // animated nodes or start new animations for the next rendering update.
+        let changes = self.animations.take_events();
+        if let Some(session) = &self.session {
+            if !changes.is_empty() {
+                let (mut snapshot, lines) = session.animation_events(changes);
+                snapshot.prune_invalid();
+                dirty |= self.adopt_frame_snapshot(snapshot, lines);
+            }
+        }
         dirty |= self.deliver_stylesheet_events();
         let session = match &self.session {
             Some(s) => s,

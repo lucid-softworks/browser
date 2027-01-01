@@ -8315,6 +8315,40 @@ mod tests {
     }
 
     #[test]
+    fn animation_events_bubble_once_and_allow_overlay_cleanup() {
+        let mut e = load_rendered(
+            r#"<style>@keyframes fade {from{opacity:1}to{opacity:0}}
+            .done{animation:fade 1s -2s both}.pending{animation:fade 60s 60s}</style>
+            <div></div><script>
+            window.seen = [];
+            for (const kind of ['animationstart','animationend','animationcancel']) {
+                document.addEventListener(kind, ev => {
+                    seen.push([ev.type,ev.animationName,ev.elapsedTime,ev.isTrusted,ev instanceof AnimationEvent].join('/'));
+                    if (ev.type === 'animationend') ev.target.remove();
+                });
+            }
+            </script>"#,
+            "animation_lifecycle.html",
+            80,
+            40,
+        );
+        e.console_eval(
+            "const overlay = document.querySelector('div'); overlay.className = 'pending'",
+        );
+        e.tick();
+        e.console_eval("overlay.className = ''");
+        e.tick();
+        e.console_eval("overlay.className = 'done'");
+        e.tick();
+        e.tick();
+        assert_eq!(e.console_eval("seen.join(',')"), "animationcancel/fade/0/true/true,animationstart/fade/1/true/true,animationend/fade/1/true/true");
+        assert_eq!(
+            e.console_eval("document.querySelectorAll('div').length"),
+            "0"
+        );
+    }
+
+    #[test]
     fn positioned_tooltip_does_not_enlarge_its_originating_control() {
         let mut e = load_rendered(
             r#"<style>body{margin:0}a{display:inline-block;position:relative;width:40px;height:40px}

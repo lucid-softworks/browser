@@ -799,6 +799,23 @@ impl Session {
         (doc, console)
     }
 
+    pub fn animation_events(
+        &self,
+        changes: Vec<style::AnimationEvent>,
+    ) -> (dom::Document, Vec<String>) {
+        self.interact(move |ctx| {
+            for change in changes {
+                let Some(id) = crate::wrappers::node_id(ctx, &Value::Num(change.target.0 as f64))
+                else {
+                    continue;
+                };
+                let target = crate::creation::document::wrap(ctx, id)?;
+                crate::events::dispatch::animation(ctx, &target, &change)?;
+            }
+            Ok(Value::Undefined)
+        })
+    }
+
     /// Deliver the navigation loader's results in one turn. An earlier handler
     /// can detach, disable or retarget a later link before its event.
     pub fn stylesheet_events(

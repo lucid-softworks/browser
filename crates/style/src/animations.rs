@@ -4,9 +4,47 @@ use std::{collections::HashMap, time::Instant};
 
 #[derive(Default)]
 pub struct Animations {
-    starts: HashMap<dom::NodeId, (String, Instant)>,
+    starts: HashMap<dom::NodeId, Playback>,
+    pending: Vec<AnimationEvent>,
     sampled: HashMap<dom::NodeId, AnimationSample>,
     running: bool,
+}
+
+struct Playback {
+    name: String,
+    start: Instant,
+    delay: f64,
+    duration: f64,
+    started: bool,
+    ended: bool,
+}
+
+pub struct AnimationEvent {
+    pub target: dom::NodeId,
+    pub name: String,
+    pub kind: &'static str,
+    pub elapsed: f64,
+}
+
+impl Playback {
+    fn elapsed(&self, now: Instant) -> f64 {
+        now.duration_since(self.start).as_secs_f64() - self.delay
+    }
+
+    fn event(&self, target: dom::NodeId, kind: &'static str, elapsed: f64) -> AnimationEvent {
+        AnimationEvent {
+            target,
+            name: self.name.clone(),
+            kind,
+            elapsed: elapsed.clamp(0., self.duration),
+        }
+    }
+
+    fn cancel(&self, target: dom::NodeId, now: Instant, pending: &mut Vec<AnimationEvent>) {
+        if !self.ended {
+            pending.push(self.event(target, "animationcancel", self.elapsed(now)));
+        }
+    }
 }
 
 /// Values contributed by the active keyframes at the last rendering update.
@@ -30,9 +68,9 @@ impl AnimationSample {
     }
 }
 
-fn seconds(value: &str) -> Option<f32> {
+fn seconds(value: &str) -> Option<f64> {
     let n = if let Some(ms) = value.strip_suffix("ms") {
-        ms.parse::<f32>().ok()? / 1000.
+        ms.parse::<f64>().ok()? / 1000.
     } else {
         value.strip_suffix('s')?.parse().ok()?
     };
@@ -135,6 +173,10 @@ fn ease(x: f32, name: &str) -> f32 {
 }
 
 impl Animations {
+    pub fn take_events(&mut self) -> Vec<AnimationEvent> {
+        std::mem::take(&mut self.pending)
+    }
+
     pub fn sampled(&self) -> &HashMap<dom::NodeId, AnimationSample> {
         &self.sampled
     }
@@ -157,7 +199,9 @@ impl Animations {
         self.running = false;
         self.sampled.clear();
         if !sheets.iter().any(|s| !s.keyframes.is_empty()) {
-            self.starts.clear();
+            for (id, playback) in self.starts.drain() {
+                playback.cancel(id, now, &mut self.pending);
+            }
             return;
         }
         let mut old = std::mem::take(&mut self.starts);
@@ -200,14 +244,38 @@ impl Animations {
             {
                 continue;
             }
-            let start = old
-                .remove(&id)
-                .filter(|(n, _)| n == name)
-                .unwrap_or_else(|| (name.to_owned(), now));
-            let elapsed = now.duration_since(start.1).as_secs_f32()
-                - seconds(prop("animation-delay")).unwrap_or(0.);
-            self.starts.insert(id, start);
             let duration = seconds(prop("animation-duration")).unwrap_or(0.).max(0.);
+            let delay = seconds(prop("animation-delay")).unwrap_or(0.);
+            let mut playback = match old.remove(&id) {
+                Some(previous) if previous.name == name => previous,
+                other => {
+                    if let Some(previous) = other {
+                        previous.cancel(id, now, &mut self.pending);
+                    }
+                    Playback {
+                        name: name.to_owned(),
+                        start: now,
+                        duration,
+                        delay,
+                        started: false,
+                        ended: false,
+                    }
+                }
+            };
+            playback.duration = duration;
+            playback.delay = delay;
+            let elapsed = playback.elapsed(now);
+            if elapsed >= 0. && !playback.started {
+                self.pending
+                    .push(playback.event(id, "animationstart", -delay));
+                playback.started = true;
+            }
+            if elapsed >= duration && !playback.ended {
+                self.pending
+                    .push(playback.event(id, "animationend", duration));
+                playback.ended = true;
+            }
+            self.starts.insert(id, playback);
             self.running |= elapsed < duration;
             let fill = prop("animation-fill-mode");
             if elapsed < 0. && !matches!(fill, "backwards" | "both")
@@ -222,7 +290,7 @@ impl Animations {
             } else {
                 elapsed / duration
             };
-            let t = ease(fraction, prop("animation-timing-function"));
+            let t = ease(fraction as f32, prop("animation-timing-function"));
             let endpoint = |rule: &css::Rule| {
                 let mut frame = style.clone();
                 for (key, value) in &rule.declarations {
@@ -269,6 +337,9 @@ impl Animations {
                 sample.transform = Some(style.get_property("transform"));
             }
             self.sampled.insert(id, sample);
+        }
+        for (id, playback) in old {
+            playback.cancel(id, now, &mut self.pending);
         }
     }
 }

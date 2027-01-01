@@ -326,6 +326,19 @@ pub(crate) fn message(ctx: &mut Ctx, target: &Value, init: &Value) -> Js {
     dispatch_with_trust(ctx, target, &event, true)
 }
 
+pub(crate) fn animation(ctx: &mut Ctx, target: &Value, change: &style::AnimationEvent) -> Js {
+    let init = crate::environment::object(
+        ctx,
+        &[
+            ("bubbles", Bool(true)),
+            ("animationName", Value::str(&change.name)),
+            ("elapsedTime", Num(change.elapsed)),
+        ],
+    )?;
+    let event = construct(ctx, "AnimationEvent", change.kind, &init)?;
+    dispatch_with_trust(ctx, target, &event, true)
+}
+
 pub(crate) fn command(ctx: &mut Ctx, target: &Value, init: &Value) -> Js {
     let event = construct(ctx, "CommandEvent", "command", init)?;
     dispatch_with_trust(ctx, target, &event, true)
