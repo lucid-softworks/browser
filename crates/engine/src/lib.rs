@@ -2095,6 +2095,31 @@ mod tests {
     }
 
     #[test]
+    fn solid_background_clips_to_the_bottom_layer_in_grid_items() {
+        let mut engine = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0;display:grid;background:white}
+            div{border:2px solid transparent;padding:3px;height:10px;background:red}
+            .content{background-clip:content-box}
+            .padding{background-image:none,none;background-clip:content-box,padding-box}
+            </style><div class=content></div><div class=padding></div>"#,
+            "grid-background-clip.html",
+            40,
+            40,
+        );
+        let fb = engine.render();
+        for (x, y, rgb) in [
+            (3, 10, [255, 255, 255]),
+            (5, 10, [255, 0, 0]),
+            (1, 30, [255, 255, 255]),
+            (3, 30, [255, 0, 0]),
+        ] {
+            let i = y * fb.stride as usize + 4 * x;
+            assert_eq!(&fb.pixels[i..i + 3], &rgb, "at {x},{y}");
+        }
+    }
+
+    #[test]
     fn fixed_gradient_composites_over_scrolling_background() {
         let mut e = load_rendered(
             r#"<!doctype html><style>

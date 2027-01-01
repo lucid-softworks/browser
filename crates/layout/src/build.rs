@@ -606,6 +606,11 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                     _ => None,
                 },
                 gradient_boxes: gradient_boxes(cs),
+                color_clip: match cs.background_color_clip() {
+                    Some("content-box") => Some(BackgroundBox::Content),
+                    Some("padding-box") => Some(BackgroundBox::Padding),
+                    _ => None,
+                },
                 clip_to_text: cs
                     .extra_properties
                     .get("background-clip")

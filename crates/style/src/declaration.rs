@@ -3012,9 +3012,23 @@ pub(crate) fn apply_declaration(
                     .filter(|layer| split_first_comma(layer).1.is_none())
                     .and_then(|_| parse_gradient(front, current_color, inherited_color));
             } else if split_first_comma(val).1.is_some() {
+                // Empty image layers still participate in background-clip
+                // list matching, including the layer under the solid color.
+                let layers = split_top_level_commas(val);
+                if layers
+                    .iter()
+                    .all(|layer| layer.trim().eq_ignore_ascii_case("none"))
+                {
+                    style
+                        .extra_properties
+                        .insert(prop.into(), vec!["none"; layers.len()].join(", "));
+                    style.background_gradient = None;
+                    style.background_image_url = None;
+                    return;
+                }
                 let mut gradients = Vec::new();
                 let mut texts = Vec::new();
-                for layer in split_top_level_commas(val) {
+                for layer in layers {
                     let Some((text, paint)) = crate::gradient::computed_gradient(
                         layer.trim(),
                         style.font_size,

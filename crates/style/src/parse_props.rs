@@ -761,6 +761,18 @@ impl ComputedStyle {
         single_content_url(self.extra_properties.get("list-style-image")?)
     }
 
+    /// The background color shares the last image layer's clipping area.
+    pub fn background_color_clip(&self) -> Option<&str> {
+        let clips = self.extra_properties.get("background-clip")?;
+        let last = self
+            .extra_properties
+            .get("background-image")
+            .map_or(0, |images| {
+                split_top_level_commas(images).len().saturating_sub(1)
+            });
+        clips.split(',').cycle().nth(last).map(str::trim)
+    }
+
     /// Match longhands to URL layers after cascade. Shorter CSS lists repeat
     /// cyclically, independent of the order in which declarations appeared.
     pub fn background_images(&self) -> Vec<BgImage> {

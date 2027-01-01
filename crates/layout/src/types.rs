@@ -234,6 +234,8 @@ pub struct PaintExtras {
     pub gradient_tile: Option<([style::BgLen; 2], (style::BgLen, style::BgLen))>,
     /// Positioning and clipping boxes in CSS image order, when specified.
     pub gradient_boxes: Vec<(BackgroundBox, BackgroundBox)>,
+    /// The bottom background layer also clips the solid color.
+    pub color_clip: Option<BackgroundBox>,
     /// Restrict the background paint to glyph coverage.
     pub clip_to_text: bool,
     /// A `background-image` gradient (linear/radial), if any. Painted as the box's background.

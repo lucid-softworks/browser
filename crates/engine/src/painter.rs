@@ -807,14 +807,20 @@ pub(crate) fn paint_box_opacity(
                 // Filling the originating box again would cover that image.
                 let on_canvas = canvas_bg_node.is_some() && b.node == canvas_bg_node;
                 if !is_backplate && !on_canvas {
+                    let area = match extras.and_then(|e| e.color_clip) {
+                        Some(layout::BackgroundBox::Content) => b.dimensions.content,
+                        Some(layout::BackgroundBox::Padding) => b.dimensions.padding_box(),
+                        _ => border,
+                    };
+                    let inset = (area.x - border.x).max(area.y - border.y);
                     fill_box(
                         fb,
                         xf,
-                        border.x,
-                        border.y,
-                        border.width,
-                        border.height,
-                        radius,
+                        area.x,
+                        area.y,
+                        area.width,
+                        area.height,
+                        (radius - inset).max(0.),
                         c,
                         axis,
                     );
