@@ -5646,14 +5646,15 @@ pub(crate) fn resolve_row_heights(
                 } else {
                     outer_extra
                 };
-                if lane_rows.is_some_and(|grid| {
+                let auto_subgrid = lane_rows.is_some_and(|grid| {
                     let placement = if grid.writing_mode == style::WritingMode::HorizontalTb {
                         sub.grid_row
                     } else {
                         sub.grid_column
                     };
                     placement_to_cell(placement, num).0.is_none()
-                }) {
+                });
+                if auto_subgrid {
                     auto_lane_height = auto_lane_height.max(largest_extra);
                 } else {
                     for (height, edge) in content_rows[r..r + span].iter_mut().zip(edge_sizes) {
@@ -5752,6 +5753,10 @@ pub(crate) fn resolve_row_heights(
                     let h = outer + above + below;
                     if n > 1 {
                         spanning.push((n, r + local, h));
+                    } else if auto_subgrid {
+                        // A local line number does not assign the outer
+                        // subgrid to a lane during intrinsic sizing.
+                        auto_lane_height = auto_lane_height.max(h);
                     } else {
                         content_rows[r + local] = content_rows[r + local].max(h);
                     }
