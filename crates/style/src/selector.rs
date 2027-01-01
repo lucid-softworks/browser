@@ -1998,7 +1998,7 @@ fn relative_matches(
     }
 }
 
-/// One anchor per :has() expression bounds storage by selector count.
+/// A short history per :has() expression bounds storage by selector count.
 /// The index owns its compiled selectors throughout a single cascade. Their
 /// addresses identify expressions without retaining results across DOM edits.
 #[derive(Default)]
@@ -2006,9 +2006,14 @@ pub(crate) struct HasCache {
     single_compounds: bool,
     positions: std::cell::RefCell<std::collections::HashMap<dom::NodeId, ElementPositions>>,
     preceding: std::cell::RefCell<std::collections::HashMap<*const Compound, PrefixMatch>>,
-    last: std::cell::RefCell<std::collections::HashMap<*const Pseudo, (dom::NodeId, bool)>>,
+    recent: std::cell::RefCell<std::collections::HashMap<*const Pseudo, RecentAnchors>>,
     siblings: std::cell::RefCell<std::collections::HashMap<*const ComplexSelector, SiblingMatches>>,
 }
+
+// Descendant matching can backtrack through several nested anchors for
+// each subject. Keeping only the last one would rescan each subtree.
+#[derive(Default)]
+struct RecentAnchors([Option<(dom::NodeId, bool)>; 4]);
 
 #[derive(Clone, Copy)]
 struct PrefixMatch {
@@ -2091,13 +2096,18 @@ impl HasCache {
             return evaluate();
         }
         let key = std::ptr::from_ref(pseudo);
-        if let Some(&(anchor, result)) = self.last.borrow().get(&key) {
-            if anchor == id {
-                return result;
+        if let Some(recent) = self.recent.borrow().get(&key) {
+            for &(anchor, result) in recent.0.iter().flatten() {
+                if anchor == id {
+                    return result;
+                }
             }
         }
         let result = evaluate();
-        self.last.borrow_mut().insert(key, (id, result));
+        let mut cache = self.recent.borrow_mut();
+        let recent = cache.entry(key).or_default();
+        recent.0.rotate_right(1);
+        recent.0[0] = Some((id, result));
         result
     }
 }
@@ -2153,7 +2163,9 @@ fn has_cache_checks_expression_and_anchor_before_reuse() {
     assert!(!cache.matches(&b, one, || false));
     assert!(!cache.matches(&b, one, || panic!("repeated negative search")));
     assert!(!cache.matches(&a, two, || false));
-    assert_eq!(cache.last.borrow().len(), 2);
+    assert!(cache.matches(&a, one, || panic!("rescanned outer anchor")));
+    assert!(!cache.matches(&a, two, || panic!("rescanned inner anchor")));
+    assert_eq!(cache.recent.borrow().len(), 2);
 }
 
 /// Match a full complex selector against node `id` (right-to-left with backtracking).
