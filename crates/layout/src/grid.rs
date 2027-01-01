@@ -707,6 +707,23 @@ pub(crate) fn intrinsic_columns(
     Some(sizes.iter().sum::<f32>() + cs.column_gap * (count - 1) as f32)
 }
 
+/// Column flow advances by occupied rows. A definite row before the
+/// cursor or a span that no longer fits starts a new implicit column.
+pub(crate) fn next_auto_column(
+    cursor: &mut usize,
+    placement: Option<style::GridPlacement>,
+    rows: usize,
+) -> usize {
+    let (row, span) = placement_to_cell(placement, rows);
+    let span = span.min(rows);
+    let row = row.map(|r| r.min(rows - span));
+    let next = *cursor % rows;
+    let advance = row.map_or(next + span > rows, |r| r < next);
+    let column = *cursor / rows + usize::from(advance);
+    *cursor = column * rows + row.unwrap_or(if advance { 0 } else { next }) + span;
+    column
+}
+
 fn intrinsic_row_lane_width(
     grid: &LayoutBox,
     cs: &style::ComputedStyle,
@@ -1818,26 +1835,28 @@ pub(crate) fn layout_grid(
             };
             let width = packed.unwrap_or_else(|| {
                 let mut widths = Vec::<f32>::new();
-                // Column flow advances by occupied rows, not by item
-                // count. A spanning child can consume the entire column.
+                let column_flow = s
+                    .extra_properties
+                    .get("grid-auto-flow")
+                    .is_some_and(|v| v.starts_with("column"));
                 let mut cursor = 0;
                 for item in sub.children.iter().filter(|c| !is_out_of_flow(c, styles)) {
                     let child_style = style_of(item, styles);
-                    let (row, span) =
-                        placement_to_cell(child_style.and_then(|s| s.grid_row), p.row_span);
                     let (fixed_column, _) = placement_to_cell(
                         child_style.and_then(|s| s.grid_column),
                         s.grid_template_columns.len(),
                     );
-                    let span = span.min(p.row_span);
-                    let next = cursor % p.row_span;
-                    let advance = row.map_or(next + span > p.row_span, |r| r < next);
-                    let column = fixed_column.unwrap_or(cursor / p.row_span + usize::from(advance));
-                    if fixed_column.is_none() {
-                        cursor = column * p.row_span
-                            + row.unwrap_or(if advance { 0 } else { next })
-                            + span;
-                    }
+                    let column = if column_flow {
+                        fixed_column.unwrap_or_else(|| {
+                            next_auto_column(
+                                &mut cursor,
+                                child_style.and_then(|s| s.grid_row),
+                                p.row_span,
+                            )
+                        })
+                    } else {
+                        0
+                    };
                     if column >= widths.len() {
                         widths.resize(column + 1, 0.);
                     }
@@ -4419,7 +4438,25 @@ pub(crate) fn resolve_row_heights(
                     );
                 }
             } else if span > 1 {
-                spanning.push((span, r, h));
+                let automatic = lane_rows.is_some_and(|grid| {
+                    let placement = style_of(child, styles).and_then(|s| {
+                        if grid.writing_mode == style::WritingMode::HorizontalTb {
+                            s.grid_row
+                        } else {
+                            s.grid_column
+                        }
+                    });
+                    placement_to_cell(placement, num).0.is_none()
+                });
+                if automatic {
+                    for start in 0..=num - span {
+                        if !tracks[start..start + span].contains(&style::TrackSize::Collapsed) {
+                            spanning.push((span, start, h));
+                        }
+                    }
+                } else {
+                    spanning.push((span, r, h));
+                }
             } else {
                 content_rows[r] = content_rows[r].max(h);
             }
@@ -4444,45 +4481,51 @@ pub(crate) fn resolve_row_heights(
         }
     }
     spanning.sort_by_key(|&(span, _, _)| span);
-    for (span, start, height) in spanning {
-        use style::TrackSize::*;
-        let range = start..start + span;
-        let rows = &tracks[range.clone()];
-        let sizes = &mut content_rows[range];
-        let flex = rows
-            .iter()
-            .any(|t| matches!(t, Fr(f) | MinFr(_, f) | MaxContentFr(f) if *f > 0.));
-        if flex && container_h.is_some() {
-            // The definite-size solver assigns the remaining space to fr rows.
-            continue;
-        }
-        let mut deficit = height - gap * (span - 1) as f32;
-        // First grow tracks with intrinsic minima. A fixed minimum
-        // and intrinsic maximum only participates in the later phase.
-        let intrinsic_min = rows
-            .iter()
-            .any(|t| matches!(t, Auto | MinAuto(_) | MinContent | MaxContent));
-        let weight = |track: &style::TrackSize| match track {
-            Fr(f) | MinFr(_, f) | MaxContentFr(f) if flex => f.max(0.),
-            MinIntrinsic(_) | MaxIntrinsic(_) if !flex && !intrinsic_min => 1.,
-            Auto | MinAuto(_) | MinContent | MaxContent if !flex => 1.,
-            Pct(_) if !flex && container_h.is_none() => 1.,
-            _ => 0.,
-        };
-        let mut total = 0.;
-        for (track, size) in rows.iter().zip(sizes.iter()) {
-            deficit -= match track {
-                Px(px) | Capped(px) | FixedRange(_, px) | AutoCapped(px) => *px,
-                Pct(p) => container_h.map_or(*size, |space| space * p / 100.),
-                _ => *size,
+    // Items of equal span plan their increases against the same bases.
+    // Only the greatest requested increase per track carries forward.
+    for group in spanning.chunk_by(|a, b| a.0 == b.0) {
+        let mut planned = content_rows.clone();
+        for &(span, start, height) in group {
+            use style::TrackSize::*;
+            let range = start..start + span;
+            let rows = &tracks[range.clone()];
+            let sizes = &content_rows[range.clone()];
+            let flex = rows
+                .iter()
+                .any(|t| matches!(t, Fr(f) | MinFr(_, f) | MaxContentFr(f) if *f > 0.));
+            if flex && container_h.is_some() {
+                // The definite-size solver assigns the remaining space to fr rows.
+                continue;
+            }
+            let mut deficit = height - gap * (span - 1) as f32;
+            // First grow tracks with intrinsic minima. A fixed minimum
+            // and intrinsic maximum only participates in the later phase.
+            let intrinsic_min = rows
+                .iter()
+                .any(|t| matches!(t, Auto | MinAuto(_) | MinContent | MaxContent));
+            let weight = |track: &style::TrackSize| match track {
+                Fr(f) | MinFr(_, f) | MaxContentFr(f) if flex => f.max(0.),
+                MinIntrinsic(_) | MaxIntrinsic(_) if !flex && !intrinsic_min => 1.,
+                Auto | MinAuto(_) | MinContent | MaxContent if !flex => 1.,
+                Pct(_) if !flex && container_h.is_none() => 1.,
+                _ => 0.,
             };
-            total += weight(track);
-        }
-        if deficit > 0. && total > 0. {
-            for (track, size) in rows.iter().zip(sizes) {
-                *size += deficit * weight(track) / total;
+            let mut total = 0.;
+            for (track, size) in rows.iter().zip(sizes.iter()) {
+                deficit -= match track {
+                    Px(px) | Capped(px) | FixedRange(_, px) | AutoCapped(px) => *px,
+                    Pct(p) => container_h.map_or(*size, |space| space * p / 100.),
+                    _ => *size,
+                };
+                total += weight(track);
+            }
+            if deficit > 0. && total > 0. {
+                for ((track, size), target) in rows.iter().zip(sizes).zip(&mut planned[range]) {
+                    *target = target.max(*size + deficit * weight(track) / total);
+                }
             }
         }
+        content_rows = planned;
     }
 
     if let Some(ch) = container_h {

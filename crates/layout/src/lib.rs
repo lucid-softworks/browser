@@ -6946,6 +6946,24 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_row_spans_plan_against_the_same_track_sizes() {
+        let items = [
+            ("grid-area:1/1/3/2;height:80px", ""),
+            ("grid-area:2/1/4/2;height:80px", ""),
+            ("grid-area:1/2", ""),
+            ("grid-area:2/2", ""),
+            ("grid-area:3/2", ""),
+        ];
+        let rects = grid_item_rects(
+            "display:grid;grid-template-columns:30px 30px;grid-template-rows:repeat(3,auto)",
+            &items,
+        );
+        for row in &rects[2..] {
+            assert_eq!(row.height, 40.);
+        }
+    }
+
+    #[test]
     fn spanning_grid_item_grows_only_intrinsic_tracks_after_gaps() {
         let items = [
             ("grid-column:1 / 4;width:150px", ""),

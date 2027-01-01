@@ -320,18 +320,24 @@ pub(crate) fn intrinsic_width_for(
             .iter()
             .filter(|c| !is_out_of_flow(c, styles))
             .collect::<Vec<_>>();
+        let column_flow = cs
+            .extra_properties
+            .get("grid-auto-flow")
+            .is_some_and(|v| v.starts_with("column"));
         if items.iter().all(|item| {
             matches!(
                 item.content,
                 BoxContent::Block | BoxContent::Image(_) | BoxContent::Widget(_)
-            ) && style_of(item, styles)
-                .is_some_and(|s| s.grid_column.is_none() && s.grid_row.is_none())
+            ) && style_of(item, styles).is_some_and(|s| {
+                if column_flow {
+                    crate::grid::placement_to_cell(s.grid_column, cs.grid_template_columns.len()).1
+                        == 1
+                } else {
+                    s.grid_column.is_none() && s.grid_row.is_none()
+                }
+            })
         }) {
             items.sort_by_key(|item| style_of(item, styles).map_or(0, |s| s.order));
-            let column_flow = cs
-                .extra_properties
-                .get("grid-auto-flow")
-                .is_some_and(|v| v.starts_with("column"));
             let rows = if cs
                 .extra_properties
                 .get("grid-template-rows")
@@ -342,15 +348,12 @@ pub(crate) fn intrinsic_width_for(
                 cs.grid_template_rows.len().max(1)
             };
             let count = if column_flow {
-                items
-                    .len()
-                    .div_ceil(rows)
-                    .max(1)
-                    .max(cs.grid_template_columns.len())
+                cs.grid_template_columns.len().max(1)
             } else {
                 cs.grid_template_columns.len()
             };
             let mut widths = vec![0f32; count];
+            let mut cursor = 0;
             for (i, item) in items.into_iter().enumerate() {
                 let m = item.dimensions.margin;
                 let size = if minimum {
@@ -359,10 +362,25 @@ pub(crate) fn intrinsic_width_for(
                     intrinsic_width(item, styles, measurer)
                 };
                 let size = size.max(crate::grid::item_min_width(item, styles));
-                let col = if column_flow { i / rows } else { i % count };
+                let col = if column_flow {
+                    let s = style_of(item, styles);
+                    crate::grid::placement_to_cell(
+                        s.and_then(|s| s.grid_column),
+                        cs.grid_template_columns.len(),
+                    )
+                    .0
+                    .unwrap_or_else(|| {
+                        crate::grid::next_auto_column(&mut cursor, s.and_then(|s| s.grid_row), rows)
+                    })
+                } else {
+                    i % count
+                };
+                if col >= widths.len() {
+                    widths.resize(col + 1, 0.);
+                }
                 widths[col] = widths[col].max(size + m.left + m.right);
             }
-            return edges + widths.iter().sum::<f32>() + cs.column_gap * (count - 1) as f32;
+            return edges + widths.iter().sum::<f32>() + cs.column_gap * (widths.len() - 1) as f32;
         }
     }
 
