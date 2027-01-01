@@ -596,8 +596,12 @@ pub(crate) fn layout_grid(
         .as_ref()
         .map(|p| p.expanded_names(col_count))
         .unwrap_or(inherited_x);
+    let shared_x = subgrid[usize::from(vertical)].then_some(col_tracks.len());
     let x_placement = |s: &style::ComputedStyle| {
-        named_placement(s, !vertical, &x_names, cs.grid_areas.as_deref())
+        constrain_subgrid(
+            named_placement(s, !vertical, &x_names, cs.grid_areas.as_deref()),
+            shared_x,
+        )
     };
     let before_cols = prepend_implicit_tracks(
         &mut col_tracks,
@@ -645,8 +649,13 @@ pub(crate) fn layout_grid(
         .as_ref()
         .map(|p| p.expanded_names(row_count))
         .unwrap_or(inherited_y);
-    let y_placement =
-        |s: &style::ComputedStyle| named_placement(s, vertical, &y_names, cs.grid_areas.as_deref());
+    let shared_y = subgrid[usize::from(!vertical)].then_some(explicit_rows.len());
+    let y_placement = |s: &style::ComputedStyle| {
+        constrain_subgrid(
+            named_placement(s, vertical, &y_names, cs.grid_areas.as_deref()),
+            shared_y,
+        )
+    };
     let before_rows = prepend_implicit_tracks(
         &mut explicit_rows,
         &cs.grid_auto_rows,
@@ -915,6 +924,12 @@ pub(crate) fn layout_grid(
             }
         }
         let (final_r, final_c) = if column_flow { (c, r) } else { (r, c) };
+        let final_c = shared_x.map_or(final_c, |n| final_c.min(n.saturating_sub(1)));
+        let final_r = shared_y.map_or(final_r, |n| final_r.min(n.saturating_sub(1)));
+        let col_span =
+            shared_x.map_or(col_span, |n| col_span.min(n.saturating_sub(final_c).max(1)));
+        let row_span =
+            shared_y.map_or(row_span, |n| row_span.min(n.saturating_sub(final_r).max(1)));
         num_cols = num_cols.max(final_c + col_span);
         placed.push(Placed {
             idx: i,
@@ -2384,6 +2399,49 @@ fn add_local_names(lines: &mut [Vec<String>], style: &style::ComputedStyle, colu
 /// Resolve an occurrence against the expanded list, keeping the identifier
 /// and occurrence intact in computed style. Lines outside the explicit grid
 /// count as matching when a requested occurrence is missing.
+/// A subgrid has no implicit tracks on a shared axis. Intersect a
+/// definite area with the inherited range, retaining the nearest track
+/// if the entire area is outside. Negative lines are relative to its end.
+fn constrain_subgrid(
+    placement: Option<style::GridPlacement>,
+    tracks: Option<usize>,
+) -> Option<style::GridPlacement> {
+    use style::GridEnd;
+    let mut p = placement?;
+    let Some(count) = tracks.filter(|n| *n > 0) else {
+        return Some(p);
+    };
+    let last = count as i64 + 1;
+    let line = |n: i32| if n < 0 { last + 1 + n as i64 } else { n as i64 };
+    let span = p
+        .start_span
+        .or(match p.end {
+            GridEnd::Span(n) => Some(n),
+            _ => None,
+        })
+        .unwrap_or(1)
+        .max(1) as i64;
+    let (mut a, mut b) = match (p.start.map(line), p.end) {
+        (Some(a), GridEnd::Line(b)) => (a, line(b)),
+        (None, GridEnd::Line(b)) => (line(b) - span, line(b)),
+        (Some(a), _) => (a, a + span),
+        (None, _) => {
+            p.start_span = None;
+            p.end = GridEnd::Span(span.min(count as i64) as i32);
+            return Some(p);
+        }
+    };
+    if a > b {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let start = a.clamp(1, last - 1);
+    Some(style::GridPlacement {
+        start: Some(start as i32),
+        start_span: None,
+        end: GridEnd::Line(b.clamp(start + 1, last) as i32),
+    })
+}
+
 fn named_placement(
     item: &style::ComputedStyle,
     columns: bool,

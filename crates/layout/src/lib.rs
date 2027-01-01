@@ -8173,6 +8173,33 @@ mod tests {
     }
 
     #[test]
+    fn subgrid_uses_nearest_track_for_missing_line_names() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        let sub = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;grid-template-columns:20px [a] 30px 40px",
+        );
+        set_attr(
+            &mut doc,
+            sub,
+            "style",
+            "display:grid;grid-column:1 / -1;grid-template-columns:subgrid",
+        );
+        let items = ["missing / span 2", "missing -1 / span 2", "2 / 8"].map(|value| {
+            let item = doc.append_element(sub, "div");
+            set_attr(&mut doc, item, "style", &format!("grid-column:{value}"));
+            item
+        });
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 500., 400., &Stub, &HashMap::new(), None);
+        assert_eq!(items.map(|i| rect_of(&tree, i).width), [40., 20., 70.]);
+    }
+
+    #[test]
     fn subgrid_line_spans_are_local_to_the_inherited_slice() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");
