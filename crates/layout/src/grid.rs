@@ -516,7 +516,7 @@ pub(crate) fn intrinsic_columns(
         || !tracks.iter().all(|t| {
             matches!(
                 t,
-                Auto | Fr(_) | MinContent | MaxContent | Px(_) | Ch { .. }
+                Auto | Fr(_) | MinContent | MaxContent | Px(_) | Pct(_) | Ch { .. }
             )
         })
     {
@@ -1542,11 +1542,10 @@ pub(crate) fn layout_grid(
         for (index, track) in col_tracks.iter().enumerate() {
             use style::TrackSize::*;
             let min = match track {
-                Auto | Fr(_) => lane_auto,
+                Auto | Fr(_) | FitContent(_) => lane_auto,
                 AutoCapped(limit) => lane_auto.min(*limit),
                 MinContent | MaxContent | MinContentCapped(_) | MaxContentCapped(_)
-                | MinIntrinsic(_) | MaxIntrinsic(_) | MinAuto(_) | FitContent(_)
-                | MaxContentFr(_) => lane_min,
+                | MinIntrinsic(_) | MaxIntrinsic(_) | MinAuto(_) | MaxContentFr(_) => lane_min,
                 _ => continue,
             };
             minima[index] = minima[index].max(min);
@@ -1866,7 +1865,14 @@ pub(crate) fn layout_grid(
 
     let natural_width =
         col_widths.iter().sum::<f32>() + cs.column_gap * gap_count(&col_tracks) as f32;
+    // A percentage track resolves against the intrinsic container size.
+    // Its used breadth must not feed back into that same percentage basis.
+    let cyclic_columns = cs
+        .grid_template_columns
+        .iter()
+        .any(|t| matches!(t, style::TrackSize::Pct(_)));
     if (cs.width_max_content || cs.width_min_content || auto_block_width || baseline_sized)
+        && !cyclic_columns
         && !row_lanes
     {
         content.width = clamp_width(boxx, natural_width, content.width, styles);

@@ -268,6 +268,13 @@ pub(crate) fn intrinsic_width_for(
 
     if let Some(cs) = style_of(boxx, styles).filter(|cs| {
         cs.grid_lanes
+            || (matches!(
+                cs.display,
+                style::Display::Grid | style::Display::InlineGrid
+            ) && cs
+                .grid_template_columns
+                .iter()
+                .any(|t| matches!(t, style::TrackSize::Pct(_))))
             || (cs.display == style::Display::InlineGrid
                 && boxx
                     .children
