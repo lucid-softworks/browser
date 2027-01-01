@@ -2185,6 +2185,7 @@ pub(crate) fn layout_grid(
                             style::VerticalAlign::Top | style::VerticalAlign::Bottom => {
                                 first * 2. - strut * 0.5
                             }
+                            _ if last => end,
                             _ => first,
                         }
                     } else if last {
@@ -3785,12 +3786,21 @@ pub(crate) fn layout_grid(
 
     // Lane placement can change after the items' heights are known.
     if column_lanes {
-        (x_baselines, x_groups) = inline_baselines(&placed, boxx, &cs);
-    } else {
-        x_groups.fill([0.; 2]);
-        for &(col, dir, offset, _) in x_baselines.iter().flatten() {
-            x_groups[col][dir] = x_groups[col][dir].max(offset);
+        // Keep measured offsets from nested grids. Only the group
+        // index depends on the item’s final packing position.
+        for p in &placed {
+            if let Some((col, _, _, right)) = &mut x_baselines[p.idx] {
+                *col = if *right ^ rtl {
+                    p.col + p.col_span - 1
+                } else {
+                    p.col
+                };
+            }
         }
+    }
+    x_groups.fill([0.; 2]);
+    for &(col, dir, offset, _) in x_baselines.iter().flatten() {
+        x_groups[col][dir] = x_groups[col][dir].max(offset);
     }
 
     let positioned = cs.position != style::Position::Static || crate::sizing::captures_fixed(&cs);
