@@ -1939,9 +1939,10 @@ fn flex_align_offset(align: style::AlignSelf, free: f32) -> f32 {
 fn flex_justify_offset(justify: style::JustifyContent, free: f32, reverse: bool) -> f32 {
     let off = match justify {
         style::JustifyContent::FlexEnd => free,
-        style::JustifyContent::Center
-        | style::JustifyContent::SpaceAround
-        | style::JustifyContent::SpaceEvenly => free / 2.0,
+        style::JustifyContent::Center => free / 2.0,
+        style::JustifyContent::SpaceAround | style::JustifyContent::SpaceEvenly => {
+            free.max(0.) / 2.0
+        }
         // FlexStart / SpaceBetween → start
         _ => 0.0,
     };
@@ -2085,8 +2086,9 @@ fn layout_position_candidate(
 
     let specified_w = deferred("width").or_else(|| cs.resolve_width(cb.width));
     let specified_h = deferred("height").or(cs.height).or_else(|| {
+        // The positioned containing block can have a definite zero height.
         cs.height_pct
-            .filter(|_| cb.height > 0.0)
+            .filter(|_| cb.height > 0.0 || !ctx.defer_stretch)
             .map(|p| (cb.height * p + cs.height_pct_offset).max(0.0))
     });
     let own_h_edges = padding.left + padding.right + border.left + border.right;
@@ -2248,13 +2250,14 @@ fn layout_position_candidate(
         cb.x + cb.width - r - margin_box_w
     } else if let Some((is_row, reverse, justify, align)) = flex_align {
         // Flex static position (horizontal axis = main for a row container, cross for a column).
-        let free = (cb.width - margin_box_w).max(0.0);
+        // Center and end alignment distribute negative free space too.
+        let free = parent_content.width - margin_box_w;
         let off = if is_row {
             flex_justify_offset(justify, free, reverse)
         } else {
             flex_align_offset(align, free)
         };
-        cb.x + off
+        parent_content.x + off
     } else if writing_mode == style::WritingMode::VerticalRl {
         inline_static
             .map(|(x, _)| x)
@@ -2406,13 +2409,13 @@ fn layout_position_candidate(
                 + border.bottom
                 + padding.top
                 + padding.bottom;
-            let free = (cb.height - margin_box_h).max(0.0);
+            let free = parent_content.height - margin_box_h;
             let off = if is_row {
                 flex_align_offset(align, free)
             } else {
                 flex_justify_offset(justify, free, reverse)
             };
-            let new_y = cb.y + off + margin.top + border.top + padding.top;
+            let new_y = parent_content.y + off + margin.top + border.top + padding.top;
             shift_subtree(boxx, 0.0, new_y - boxx.dimensions.content.y);
         }
     }

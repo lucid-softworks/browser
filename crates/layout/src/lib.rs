@@ -2301,6 +2301,27 @@ mod tests {
     }
 
     #[test]
+    fn centered_absolute_flex_items_overflow_symmetrically_on_both_axes() {
+        let mut doc = dom::Document::new();
+        let card = doc.append_element(doc.root(), "section");
+        set_attr(&mut doc, card, "style", "display:flex;position:relative;align-items:center;justify-content:center;width:30px;height:0");
+        let overlay = doc.append_element(card, "div");
+        set_attr(&mut doc, overlay, "style", "display:flex;position:absolute;align-items:center;justify-content:center;padding:6px;box-sizing:border-box;width:100%;height:100%");
+        let button = doc.append_element(overlay, "i");
+        set_attr(
+            &mut doc,
+            button,
+            "style",
+            "position:absolute;width:40px;height:40px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let card = rect_of(&tree, card);
+        let button = rect_of(&tree, button);
+        assert_eq!((button.x - card.x, button.y - card.y), (-5., -20.));
+    }
+
+    #[test]
     fn centered_percentage_item_fills_stretched_inline_flex() {
         let mut doc = dom::Document::new();
         let row = doc.append_element(doc.root(), "section");
