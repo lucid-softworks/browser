@@ -2346,6 +2346,7 @@ pub(crate) fn layout_grid(
         }
     }
 
+    let mut flex_extent = None;
     if container_h.is_none() {
         // Indefinite flexible rows share one fraction derived from the
         // largest content contribution. If that violates a container
@@ -2365,33 +2366,37 @@ pub(crate) fn layout_grid(
             let natural = row_tmpl
                 .iter()
                 .zip(&row_heights)
-                .map(|(track, height)| height.max(fraction * factor(track)))
+                .map(|(track, height)| {
+                    let floor = match *track {
+                        MinFr(min, _) => min,
+                        _ => *height,
+                    };
+                    floor.max(fraction * factor(track))
+                })
                 .sum::<f32>()
                 + cs.row_gap * gap_count(&row_tmpl) as f32;
             let constrained = clamp_height(boxx, natural, 0., styles);
-            if constrained == natural {
-                for (track, height) in row_tmpl.iter().zip(&mut row_heights) {
-                    *height = height.max(fraction * factor(track));
-                }
-            } else {
-                let tracks: Vec<_> = row_tmpl
-                    .iter()
-                    .zip(&row_heights)
-                    .map(|(track, height)| match *track {
-                        Fr(f) | MaxContentFr(f) => MinFr(*height, f),
-                        MinFr(..) | Collapsed => *track,
-                        _ => Px(*height),
-                    })
-                    .collect();
-                row_heights = resolve_tracks(&tracks, constrained, cs.row_gap, &row_heights);
-            }
+            // A fixed minimum can be smaller than the content that
+            // established the intrinsic fraction. Resolve the final tracks
+            // against the resulting box, retaining its original extent.
+            let tracks: Vec<_> = row_tmpl
+                .iter()
+                .zip(&row_heights)
+                .map(|(track, height)| match *track {
+                    Fr(f) | MaxContentFr(f) => MinFr(*height, f),
+                    MinFr(..) | Collapsed => *track,
+                    _ => Px(*height),
+                })
+                .collect();
+            flex_extent = Some(constrained);
+            row_heights = resolve_tracks(&tracks, constrained, cs.row_gap, &row_heights);
         }
     }
 
     // For an indefinite block size, percentages contribute as auto tracks to
     // the intrinsic grid height. Resolve them once against that content box
     // without feeding the result (including overflow) back into its height.
-    let total_h = container_h.unwrap_or_else(|| {
+    let total_h = container_h.or(flex_extent).unwrap_or_else(|| {
         let natural = row_heights.iter().sum::<f32>() + cs.row_gap * gap_count(&row_tmpl) as f32;
         clamp_height(boxx, natural, 0., styles)
     });

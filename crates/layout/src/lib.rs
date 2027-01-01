@@ -6990,6 +6990,15 @@ mod tests {
     }
 
     #[test]
+    fn grid_fractional_rows_resolve_against_their_intrinsic_extent() {
+        let rects = grid_item_rects(
+            "display:grid;grid-template-rows:repeat(2,minmax(0,0.4fr))",
+            &[("grid-row:2;height:100px", "")],
+        );
+        assert_eq!(rects[0].y, 32.);
+    }
+
+    #[test]
     fn grid_indefinite_fractions_share_intrinsic_and_constrained_space() {
         for (limit, y) in [
             ("", 100.),
