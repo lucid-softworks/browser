@@ -86,6 +86,62 @@ pub(crate) fn alignment_offset(
     }
 }
 
+/// A subgrid's orthogonal text can wrap against a definite row even
+/// while the parent column is under an intrinsic sizing constraint.
+fn orthogonal_contribution(
+    child: &LayoutBox,
+    inherited_height: Option<f32>,
+    ctx: Ctx,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> Option<f32> {
+    let s = style_of(child, styles)?;
+    if s.writing_mode != style::WritingMode::HorizontalTb {
+        let height = s.height.or(inherited_height)?;
+        if !child
+            .children
+            .iter()
+            .all(|c| matches!(c.content, BoxContent::Text(_)))
+        {
+            return None;
+        }
+        let mut probe = child.clone();
+        probe.dimensions.content.height = height;
+        crate::flex::layout_item_contents_with_height(
+            &mut probe,
+            ctx,
+            styles,
+            measurer,
+            Some(height),
+        );
+        return Some(probe.dimensions.border_box().width);
+    }
+    if !s
+        .extra_properties
+        .get("grid-template-columns")
+        .is_some_and(|v| v.starts_with("subgrid"))
+    {
+        return None;
+    }
+    let height = match s.grid_template_rows.as_slice() {
+        [style::TrackSize::Px(v)] => Some(*v),
+        _ if s
+            .extra_properties
+            .get("grid-template-rows")
+            .is_some_and(|v| v.starts_with("subgrid")) =>
+        {
+            inherited_height
+        }
+        _ => s.height,
+    };
+    child
+        .children
+        .iter()
+        .filter(|c| !is_out_of_flow(c, styles))
+        .filter_map(|c| orthogonal_contribution(c, height, ctx, styles, measurer))
+        .reduce(f32::max)
+}
+
 /// Resolve a specified width or a non-stretching fit-content width into a content
 /// width. Use the same conversion for row measurement and final placement.
 fn grid_item_width(
@@ -341,6 +397,12 @@ pub(crate) fn layout_grid(
         cs.grid_patterns[0].as_deref(),
         content.width,
         cs.column_gap,
+        || {
+            items
+                .iter()
+                .map(|&i| intrinsic_width(&boxx.children[i], styles, measurer))
+                .fold(0., f32::max)
+        },
     );
     if let Some(areas) = &cs.grid_areas {
         col_tracks.resize(
@@ -354,7 +416,9 @@ pub(crate) fn layout_grid(
         .as_ref()
         .map(|p| p.expanded_names(col_count))
         .unwrap_or_default();
-    let x_placement = |s: &style::ComputedStyle| named_placement(s, !vertical, &x_names);
+    let x_placement = |s: &style::ComputedStyle| {
+        named_placement(s, !vertical, &x_names, cs.grid_areas.as_deref())
+    };
     let before_cols = prepend_implicit_tracks(
         &mut col_tracks,
         &cs.grid_auto_columns,
@@ -375,6 +439,12 @@ pub(crate) fn layout_grid(
         cs.grid_patterns[1].as_deref(),
         container_h.unwrap_or_default(),
         cs.row_gap,
+        || {
+            items
+                .iter()
+                .map(|&i| crate::flex::intrinsic_cross_height(&boxx.children[i], styles, measurer))
+                .fold(0., f32::max)
+        },
     );
     if let Some(areas) = &cs.grid_areas {
         explicit_rows.resize(
@@ -388,7 +458,8 @@ pub(crate) fn layout_grid(
         .as_ref()
         .map(|p| p.expanded_names(row_count))
         .unwrap_or_default();
-    let y_placement = |s: &style::ComputedStyle| named_placement(s, vertical, &y_names);
+    let y_placement =
+        |s: &style::ComputedStyle| named_placement(s, vertical, &y_names, cs.grid_areas.as_deref());
     let before_rows = prepend_implicit_tracks(
         &mut explicit_rows,
         &cs.grid_auto_rows,
@@ -765,7 +836,9 @@ pub(crate) fn layout_grid(
             || explicit_width(child, styles).is_some()
             || matches!(child.content, BoxContent::Image(_) | BoxContent::Widget(_))
             || style_of(child, styles).is_some_and(|s| s.width_max_content);
-        let min = if definite {
+        let min = if let Some(width) = orthogonal_contribution(child, None, ctx, styles, measurer) {
+            width
+        } else if definite {
             intrinsic_width(child, styles, measurer)
         } else if style_of(child, styles).is_some_and(is_flex_row) {
             // Text alone misses replaced flex items. Use the row's min-content
@@ -853,7 +926,7 @@ pub(crate) fn layout_grid(
 
     let natural_width =
         col_widths.iter().sum::<f32>() + cs.column_gap * gap_count(&col_tracks) as f32;
-    if cs.width_max_content && !row_lanes {
+    if (cs.width_max_content || cs.width_min_content) && !row_lanes {
         content.width = clamp_width(boxx, natural_width, content.width, styles);
         boxx.dimensions.content.width = content.width;
     }
@@ -1581,6 +1654,11 @@ pub(crate) fn layout_grid(
             measurer,
             assigned.then_some(ch),
         );
+        // Orthogonal inline layout measures its intrinsic block size.
+        // Keep the stretched grid item's assigned border edges in place.
+        if item_width.is_none() && ccs.writing_mode != style::WritingMode::HorizontalTb {
+            child.dimensions.content.width = cw;
+        }
     }
 
     // A fallback lane used to lay out an empty grid is not a CSS track.
@@ -1609,6 +1687,7 @@ fn named_placement(
     item: &style::ComputedStyle,
     columns: bool,
     lines: &[Vec<String>],
+    areas: Option<&style::GridAreas>,
 ) -> Option<style::GridPlacement> {
     let (placement, start, end) = if columns {
         (item.grid_column, "grid-column-start", "grid-column-end")
@@ -1629,6 +1708,15 @@ fn named_placement(
             Ok(n) => (n, words.next()?),
             Err(_) => (1, first),
         };
+        if let Some((row, col)) = areas.and_then(|areas| areas.placements.get(name)) {
+            let placement = if columns { col } else { row };
+            if key == start {
+                return placement.start;
+            }
+            if let style::GridEnd::Line(line) = placement.end {
+                return Some(line);
+            }
+        }
         let mut left = n.unsigned_abs();
         for i in 0..lines.len() {
             let index = if n < 0 { lines.len() - 1 - i } else { i };
@@ -1664,6 +1752,7 @@ fn expand_pattern(
     pattern: Option<&style::GridPattern>,
     available: f32,
     gap: f32,
+    measure: impl FnOnce() -> f32,
 ) -> (Vec<style::TrackSize>, std::ops::Range<usize>, usize) {
     use style::TrackSize::*;
     let Some((range, fit)) = pattern
@@ -1672,8 +1761,17 @@ fn expand_pattern(
     else {
         return (expand_auto_repeat_tracks(tracks, available, gap), 0..0, 1);
     };
+    let intrinsic =
+        |track: &style::TrackSize| matches!(track, Auto | MinContent | MaxContent | FitContent(_));
+    let contribution = if tracks[range.clone()].iter().any(intrinsic) {
+        measure()
+    } else {
+        0.
+    };
     let breadth = |track: &style::TrackSize| match *track {
-        Px(v) | MinFr(v, _) => v,
+        Px(v) | MinFr(v, _) | Capped(v) | MinAuto(v) | MinIntrinsic(v) | MaxIntrinsic(v) => v,
+        FitContent(limit) => contribution.min(limit),
+        Auto | MinContent | MaxContent => contribution,
         Pct(p) => p * available / 100.,
         FixedRange(_, max) => max,
         _ => 0.,
@@ -1693,7 +1791,10 @@ fn expand_pattern(
         .min(limit);
     let mut expanded = tracks[..range.start].to_vec();
     for _ in 0..count {
-        expanded.extend_from_slice(&tracks[range.clone()]);
+        expanded.extend(tracks[range.clone()].iter().map(|t| match t {
+            MinContent | MaxContent | FitContent(_) => Px(breadth(t)),
+            _ => *t,
+        }));
     }
     let collapse = if *fit {
         range.start..expanded.len()

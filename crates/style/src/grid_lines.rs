@@ -336,7 +336,7 @@ pub(crate) fn pattern(value: &str, font: f32) -> Option<(Vec<crate::TrackSize>, 
                 data.repeat = Some((index..index + size, mode == "auto-fit"));
                 1
             } else {
-                let n = math::number(mode)?;
+                let n = math::Metrics::current(font).number(mode, None)?;
                 if n < 1. || n.fract() != 0. {
                     return None;
                 }
@@ -417,7 +417,7 @@ pub fn serialize_grid_template_tracks(value: &str, font: Option<f32>) -> Option<
                     seen_auto = true;
                     mode.into()
                 } else if mode.contains('(') {
-                    let n = math::number(mode)?;
+                    let n = math::Metrics::current(font.unwrap_or(16.)).number(mode, None)?;
                     if font.is_some() {
                         format!("{}", (n + 0.5).floor().max(1.))
                     } else {
@@ -430,7 +430,12 @@ pub fn serialize_grid_template_tracks(value: &str, font: Option<f32>) -> Option<
                     }
                     n.to_string()
                 };
-                let child = sequence(body?, font, true, fixed, subgrid)?;
+                let auto_repeat = matches!(mode, "auto-fill" | "auto-fit");
+                let body = body?;
+                if auto_repeat && tokens(body)?.iter().any(|token| token.ends_with("fr")) {
+                    return None;
+                }
+                let child = sequence(body, font, true, fixed && !auto_repeat, subgrid)?;
                 if child.is_empty() {
                     return None;
                 }
@@ -486,10 +491,12 @@ fn explicit_repeat_syntax_and_relative_lengths() {
         serialize_grid_template_tracks("[A] repeat(2, 2em [b c] 1fr) []", Some(10.)).unwrap(),
         "[A] repeat(2, 20px [b c] 1fr)"
     );
+    assert!(serialize_grid_template_tracks("repeat(auto-fit, auto)", None).is_some());
     for invalid in [
         "[auto] 1px",
         "1px [a] [b]",
-        "repeat(auto-fit, auto)",
+        "auto repeat(auto-fit, auto)",
+        "repeat(auto-fit, 1fr)",
         "repeat(2, repeat(2, 1px))",
         "repeat(auto-fill, 1px) repeat(auto-fit, 1px)",
     ] {
