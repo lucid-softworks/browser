@@ -1834,6 +1834,7 @@ dependencies = [
  "re_mp4",
  "rust_h264",
  "serde_json",
+ "skrifa",
  "style",
  "swash",
  "symphonia",

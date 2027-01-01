@@ -3,6 +3,7 @@
 
 mod bundled;
 pub(crate) mod emoji;
+mod hinted;
 mod metrics;
 pub(crate) mod script;
 mod shaping;
@@ -560,10 +561,21 @@ impl GlyphRasterizer for SystemFont {
     }
 
     fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap> {
+        self.rasterize_offset(ch, px, 0.)
+    }
+
+    fn rasterize_offset(&self, ch: char, px: f32, dx: f32) -> Option<GlyphBitmap> {
         let face = self.font_for(ch);
         // Variable CFF2 collections can have valid cmap entries but no static outlines.
         if let Some((font, id)) = face.scaled_outline(ch) {
             return font.rasterize(id, px, 400., &Default::default());
+        }
+        if let Some(outline) = face.outline.as_deref() {
+            let id = face.lookup_glyph_index(ch);
+            let advance = face.base.metrics_indexed(id, px).advance_width;
+            if let Some(bitmap) = hinted::rasterize(outline, id, px, advance, dx) {
+                return Some(bitmap);
+            }
         }
         let (m, coverage) = face.base.rasterize(ch, px);
         if m.width == 0 || m.height == 0 {
@@ -659,10 +671,14 @@ impl GlyphRasterizer for RunFont<'_> {
     }
 
     fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap> {
+        self.rasterize_offset(ch, px, 0.)
+    }
+
+    fn rasterize_offset(&self, ch: char, px: f32, dx: f32) -> Option<GlyphBitmap> {
         if let Some((font, id)) = self.variable_glyph(ch) {
             return font.rasterize(id, px, self.weight, &self.coords);
         }
-        let mut glyph = self.fallback.rasterize(ch, px)?;
+        let mut glyph = self.fallback.rasterize_offset(ch, px, dx)?;
         if self.fixed_pitch && glyph.advance > 0. {
             let cell = self.fallback.advance('0', px);
             glyph.left += ((cell - glyph.advance) / 2.).round() as i32;

@@ -676,6 +676,11 @@ pub trait GlyphRasterizer {
     /// Rasterize a single character at `px` pixels. Returns `None` for glyphs with no
     /// outline (e.g. space) — callers should still advance the pen by `advance`.
     fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap>;
+    /// Rasterize at a fractional offset relative to the rounded pen position.
+    /// Bitmap-only fonts can retain whole-pixel placement.
+    fn rasterize_offset(&self, ch: char, px: f32, _dx: f32) -> Option<GlyphBitmap> {
+        self.rasterize(ch, px)
+    }
     /// Horizontal advance for a character at `px` pixels (used for spaces / metrics).
     fn advance(&self, ch: char, px: f32) -> f32;
 }

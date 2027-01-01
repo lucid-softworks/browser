@@ -3052,7 +3052,9 @@ pub(crate) fn draw_text_spaced(
             pen += font.kerning(left, ch, px);
         }
         prev = Some(ch);
-        if let Some(g) = font.rasterize(ch, px) {
+        // Select one of four horizontal phases without rounding the advance.
+        let dx = (pen * 4.).round() * 0.25 - pen.round();
+        if let Some(g) = font.rasterize_offset(ch, px, dx) {
             draw(pen, baseline_y, &g);
             pen += g.advance;
         } else {
