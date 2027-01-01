@@ -192,7 +192,11 @@ fn unused_web_font(styles: &[css::Stylesheet], doc: &dom::Document, family: &str
         let dom::NodeData::Element(el) = &doc.get(dom::NodeId(i)).data else {
             return false;
         };
+        // Script can create the first matching element and measure it in
+        // the same task. The initial DOM alone cannot prove that a class
+        // selector referencing this face will stay unused.
         el.tag == "canvas"
+            || (el.tag == "script" && !classes.is_empty())
             || el
                 .classes()
                 .any(|name| classes.iter().any(|class| class.eq_ignore_ascii_case(name)))
@@ -252,6 +256,11 @@ fn optional_font_properties_need_a_reference() {
 fn font_declarations_need_a_consumer() {
     let sheets = [css::parse("@font-face{font-family:Demo;src:url(demo.ttf)}")];
     assert!(unused_web_font(&sheets, &html::parse("<p>Text"), "demo"));
+    assert!(unused_web_font(
+        &sheets,
+        &html::parse("<script src=app.js></script>"),
+        "demo"
+    ));
     for markup in [
         "<font face=Demo>",
         "<svg><text font-family='Demo'>x</text></svg>",
@@ -271,6 +280,7 @@ fn class_font_checks_pseudo_elements_and_inline_overrides() {
     for markup in [
         "<i class=icon>",
         "<p class='other alert'>",
+        "<script type=module src=items.js></script>",
         "<p style='font-family:Icons'>",
     ] {
         assert!(!unused_web_font(&sheets, &html::parse(markup), "icons"));
