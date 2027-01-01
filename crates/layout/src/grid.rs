@@ -790,7 +790,11 @@ pub(crate) fn layout_grid(
                 .fold(0., f32::max)
         },
     );
-    if let Some(areas) = &cs.grid_areas {
+    if let Some(areas) = cs
+        .grid_areas
+        .as_ref()
+        .filter(|_| !subgrid[usize::from(vertical)])
+    {
         col_tracks.resize(
             col_tracks
                 .len()
@@ -843,7 +847,11 @@ pub(crate) fn layout_grid(
                 .fold(0., f32::max)
         },
     );
-    if let Some(areas) = &cs.grid_areas {
+    if let Some(areas) = cs
+        .grid_areas
+        .as_ref()
+        .filter(|_| !subgrid[usize::from(!vertical)])
+    {
         explicit_rows.resize(
             explicit_rows
                 .len()
@@ -1783,14 +1791,20 @@ pub(crate) fn layout_grid(
             item.subgrid_columns = Some(Box::new(SubgridAxis {
                 sizes: col_widths[p.col..end].to_vec(),
                 gap: cs.column_gap,
-                names: (p.col..=end)
-                    .map(|line| {
-                        line.checked_sub(before_cols)
-                            .and_then(|index| x_names.get(index))
-                            .cloned()
-                            .unwrap_or_default()
-                    })
-                    .collect(),
+                names: inherited_names(
+                    &x_names,
+                    cs.grid_areas.as_deref(),
+                    !vertical,
+                    before_cols,
+                    p.col..end,
+                    column_lanes
+                        && placement_to_cell(
+                            style_of(item, styles).and_then(x_placement),
+                            explicit_cols,
+                        )
+                        .0
+                        .is_none(),
+                ),
                 reversed: reversed_axis(&cs, true),
             }));
         }
@@ -2569,14 +2583,14 @@ pub(crate) fn layout_grid(
             child.subgrid_rows = Some(Box::new(SubgridAxis {
                 sizes: row_heights[p.row..end_row].to_vec(),
                 gap: cs.row_gap,
-                names: (p.row..=end_row)
-                    .map(|line| {
-                        line.checked_sub(before_rows)
-                            .and_then(|index| y_names.get(index))
-                            .cloned()
-                            .unwrap_or_default()
-                    })
-                    .collect(),
+                names: inherited_names(
+                    &y_names,
+                    cs.grid_areas.as_deref(),
+                    vertical,
+                    before_rows,
+                    p.row..end_row,
+                    row_lanes && placement_to_cell(y_placement(&ccs), num_rows).0.is_none(),
+                ),
                 reversed: reversed_axis(&cs, false),
             }));
         }
@@ -2613,6 +2627,45 @@ pub(crate) fn layout_grid(
     boxx.grid_geometry = Some(geometry);
 
     total_h
+}
+
+/// A subgrid inherits the intersection of named areas with its own
+/// extent, including implicit start/end lines at clipped boundaries.
+fn inherited_names(
+    source: &[Vec<String>],
+    areas: Option<&style::GridAreas>,
+    columns: bool,
+    before: usize,
+    range: std::ops::Range<usize>,
+    ambiguous: bool,
+) -> Vec<Vec<String>> {
+    let mut result = vec![Vec::new(); range.len() + 1];
+    if ambiguous {
+        return result;
+    }
+    for (i, names) in result.iter_mut().enumerate() {
+        if let Some(parent) = (range.start + i)
+            .checked_sub(before)
+            .and_then(|index| source.get(index))
+        {
+            names.clone_from(parent);
+        }
+    }
+    if let Some(areas) = areas {
+        for (name, (row, col)) in &areas.placements {
+            let placement = if columns { col } else { row };
+            let (Some(first), style::GridEnd::Line(last)) = (placement.start, placement.end) else {
+                continue;
+            };
+            let start = (before + first.saturating_sub(1) as usize).max(range.start);
+            let end = (before + last.saturating_sub(1) as usize).min(range.end);
+            if start < end {
+                result[start - range.start].push(format!("{name}-start"));
+                result[end - range.start].push(format!("{name}-end"));
+            }
+        }
+    }
+    result
 }
 
 fn add_local_names(lines: &mut [Vec<String>], style: &style::ComputedStyle, columns: bool) {
@@ -2714,6 +2767,14 @@ fn named_placement(
             }
             if let style::GridEnd::Line(line) = placement.end {
                 return Some(line);
+            }
+        }
+        // A bare custom identifier first looks for the corresponding
+        // named area edge. Explicit occurrence numbers use literal names.
+        if field == name {
+            let edge = format!("{name}-{}", if key == start { "start" } else { "end" });
+            if let Some(index) = lines.iter().position(|labels| labels.contains(&edge)) {
+                return Some(index as i32 + 1);
             }
         }
         let mut left = n.unsigned_abs();
@@ -3947,6 +4008,29 @@ pub(crate) fn item_min_width(
 mod track_tests {
     use super::resolve_tracks;
     use style::TrackSize::{AutoCapped, Capped, Fr};
+
+    #[test]
+    fn inherited_area_edges_clip_to_the_shared_range() {
+        let mut areas = style::GridAreas::default();
+        let columns = style::GridPlacement {
+            start: Some(7),
+            end: style::GridEnd::Line(10),
+            ..Default::default()
+        };
+        areas
+            .placements
+            .insert("content".into(), (Default::default(), columns));
+        let names = super::inherited_names(&[], Some(&areas), true, 0, 4..8, false);
+        assert_eq!(names[2], ["content-start"]);
+        assert_eq!(names[4], ["content-end"]);
+        for (range, ambiguous) in [(0..4, false), (4..8, true)] {
+            assert!(
+                super::inherited_names(&[], Some(&areas), true, 0, range, ambiguous)
+                    .iter()
+                    .all(Vec::is_empty)
+            );
+        }
+    }
 
     #[test]
     fn spanning_tracks_respect_existing_limits_and_max_content_minima() {
