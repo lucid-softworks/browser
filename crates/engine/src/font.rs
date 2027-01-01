@@ -599,10 +599,16 @@ impl RunFont<'_> {
         self.web
     }
     pub(crate) fn synthetic_bold(&self) -> bool {
-        self.weight >= 600.
-            && !self
-                .web
-                .is_some_and(|f| f.font.variable.is_some() || f.weight_range.0 >= 600)
+        // The system fallback has a single regular face. Keep semibold at
+        // its natural weight, synthesizing only above 600. Web font face
+        // selection and its authored weight ranges remain independent.
+        (if self.web.is_none() {
+            self.weight > 600.
+        } else {
+            self.weight >= 600.
+        }) && !self
+            .web
+            .is_some_and(|f| f.font.variable.is_some() || f.weight_range.0 >= 600)
     }
 
     fn variable_glyph(&self, ch: char) -> Option<(&OutlineFont, u16)> {
@@ -683,6 +689,8 @@ fn monospace_fallback_uses_the_same_cell_for_measurement_and_paint() {
         system: &Proportional,
         faces: &Default::default(),
     };
+    assert!(!fonts.pick(Some("sans-serif"), 600.).synthetic_bold());
+    assert!(fonts.pick(Some("sans-serif"), 601.).synthetic_bold());
     let mono = fonts.run_font(true, 400., None);
     let proportional = fonts.pick(Some("sans-serif, monospace"), 400.);
     assert_eq!(proportional.advance('i', 16.), 4.);
