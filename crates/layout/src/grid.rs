@@ -270,6 +270,10 @@ fn subgrid_column_sizes(
         let max = intrinsic_width(child, styles, measurer);
         let min = if explicit_width(child, styles).is_some() {
             max
+        } else if matches!(child.content, BoxContent::Block | BoxContent::Anonymous)
+            && style.is_none_or(|s| s.writing_mode == style::WritingMode::HorizontalTb)
+        {
+            crate::table::cell_min_content_width(child, styles, measurer)
         } else {
             intrinsic_width_for(child, styles, measurer, true)
         };
@@ -1605,8 +1609,19 @@ pub(crate) fn layout_grid(
             other => measured_track(other, minima[i], maxima[i]),
         };
     }
-    let mut col_widths = resolve_tracks(&col_tracks, content.width, cs.column_gap, &minima);
-    if !stretch_cols.is_empty() {
+    // Min-content sizing has no free space to distribute to tracks.
+    // Percentages still refer to the grid's content box.
+    let min_constraint = cs.width_min_content && !row_lanes && !subgrid[0];
+    if min_constraint {
+        for track in &mut col_tracks {
+            if let style::TrackSize::Pct(p) = *track {
+                *track = style::TrackSize::Px(content.width * p / 100.);
+            }
+        }
+    }
+    let available = if min_constraint { 0. } else { content.width };
+    let mut col_widths = resolve_tracks(&col_tracks, available, cs.column_gap, &minima);
+    if !min_constraint && !stretch_cols.is_empty() {
         let spare = (content.width
             - cs.column_gap * gap_count(&col_tracks) as f32
             - col_widths.iter().sum::<f32>())
@@ -1860,7 +1875,11 @@ pub(crate) fn layout_grid(
                 // The track has supplied a definite inline size even when the
                 // item has no explicit width. Reserve its preferred block size
                 // in the auto row before any descendants or images have loaded.
-                let preferred = if ccs.height.is_none() && ccs.height_pct.is_none() {
+                // A cyclic percentage height behaves as auto while its
+                // intrinsic row is sized, then resolves against the final row.
+                let preferred = if ccs.height.is_none()
+                    && (ccs.height_pct.is_none() || container_h.is_none())
+                {
                     ratio_content_height(
                         &ccs,
                         cw,
@@ -1893,7 +1912,7 @@ pub(crate) fn layout_grid(
                 style::AlignSelf::Baseline | style::AlignSelf::LastBaseline
             ) {
                 let last = align == style::AlignSelf::LastBaseline;
-                let height = ccs.height.unwrap_or(laid);
+                let height = explicit_height(child, styles).unwrap_or(laid);
                 child.dimensions.content.height = height;
                 mbox_h[p.idx] = height + edges_v;
                 let baseline = if ccs.writing_mode != style::WritingMode::HorizontalTb
@@ -1925,7 +1944,7 @@ pub(crate) fn layout_grid(
             let basis = container_h.unwrap_or_default();
             let height = style_of(child, styles)
                 .and_then(|s| {
-                    let px = s.height.or_else(|| {
+                    let px = explicit_height(child, styles).or_else(|| {
                         container_h
                             .zip(s.height_pct)
                             .map(|(h, pct)| h * pct + s.height_pct_offset)
@@ -2457,7 +2476,7 @@ pub(crate) fn layout_grid(
         let auto_top = ccs.margin_auto[0];
         let auto_bottom = ccs.margin_auto[2];
         let align = resolved_align[p.idx];
-        let definite = ccs.height.or_else(|| {
+        let definite = explicit_height(child, styles).or_else(|| {
             ccs.height_pct.and_then(|p| {
                 let basis = if column_lanes { container_h? } else { h };
                 Some(p * basis + ccs.height_pct_offset)

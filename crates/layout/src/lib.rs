@@ -1649,6 +1649,33 @@ mod tests {
     }
 
     #[test]
+    fn cyclic_percentage_height_uses_ratio_in_an_intrinsic_subgrid_row() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid-lanes;grid-template-columns:50px 100px;fit-tolerance:0",
+        );
+        let first = doc.append_element(grid, "div");
+        set_attr(&mut doc, first, "style", "grid-column:1;height:100px");
+        let sub = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            sub,
+            "style",
+            "display:grid;writing-mode:vertical-rl;grid:subgrid / auto;overflow:hidden",
+        );
+        let item = doc.append_element(sub, "div");
+        set_attr(&mut doc, item, "style", "height:100%;aspect-ratio:1");
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let rect = rect_of(&root, item);
+        assert_eq!((rect.width, rect.height), (100., 100.));
+    }
+
+    #[test]
     fn inline_lane_width_accounts_for_every_possible_column_and_gaps() {
         for template in ["repeat(4,auto)", "repeat(4,2ch)"] {
             let mut doc = dom::Document::new();
