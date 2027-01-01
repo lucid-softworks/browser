@@ -7308,6 +7308,23 @@ mod tests {
     }
 
     #[test]
+    fn host_child_selectors_skip_the_shadow_fragment() {
+        let mut e = load_rendered(
+            r#"<!doctype html><section></section><script>
+            const root = document.querySelector('section').attachShadow({mode:'open'});
+            root.innerHTML='<article>Direct</article><div><article>Nested</article></div>';
+            const sheet = new CSSStyleSheet();
+            sheet.replaceSync(':host > article {width:90px} :host > div > article {width:70px;margin-bottom:12px} div article {padding-left:4px}');
+            root.adoptedStyleSheets=[sheet];
+            </script>"#,
+            "host_child_selectors.html",
+            400,
+            400,
+        );
+        assert_eq!(e.console_eval("Array.from(root.querySelectorAll('article'), x => [x.offsetWidth,getComputedStyle(x).marginBottom].join('/')).join('|')"), "90/0px|74/12px");
+    }
+
+    #[test]
     fn shadow_root_children_inherit_host_dimensions() {
         let mut e = load_rendered(
             r#"<!doctype html><div style="width:300px;height:304px"></div><script>

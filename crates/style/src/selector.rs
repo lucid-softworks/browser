@@ -2200,10 +2200,32 @@ fn match_from(
         return true;
     }
     let (comb, compound) = &parts[idx];
+    // A shadow fragment has no element type. Only a scoped host selector
+    // may cross it, and :scope can still explicitly name the fragment.
+    let ancestor = |child| {
+        let parent = parent_of(doc, child)?;
+        if !doc.get(parent).is_shadow_root
+            || compound
+                .pseudos
+                .iter()
+                .any(|p| matches!(p, Pseudo::Scope(Some(id)) if *id == parent))
+        {
+            return Some(parent);
+        }
+        if idx + 1 == parts.len()
+            && compound
+                .attrs
+                .first()
+                .is_some_and(|a| a.name == "data-wpt-shadow-host")
+        {
+            return parent_of(doc, parent);
+        }
+        None
+    };
     match comb {
         Combinator::Subject => true, // shouldn't happen past index 0
         Combinator::Child => {
-            if let Some(p) = parent_of(doc, node) {
+            if let Some(p) = ancestor(node) {
                 if el_of(doc, p).is_some() && compound_matches(doc, p, compound, cache) {
                     return match_from(doc, p, parts, idx + 1, cache);
                 }
@@ -2212,7 +2234,7 @@ fn match_from(
         }
         Combinator::Descendant => {
             // Try each ancestor; backtrack.
-            let mut cur = parent_of(doc, node);
+            let mut cur = ancestor(node);
             while let Some(a) = cur {
                 if el_of(doc, a).is_some()
                     && compound_matches(doc, a, compound, cache)
@@ -2220,7 +2242,7 @@ fn match_from(
                 {
                     return true;
                 }
-                cur = parent_of(doc, a);
+                cur = ancestor(a);
             }
             false
         }
