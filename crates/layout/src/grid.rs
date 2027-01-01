@@ -665,25 +665,30 @@ pub(crate) fn intrinsic_columns(
         *size = size.max(amount);
     }
     spans.sort_by_key(|s| s.0);
-    for (span, col, anywhere, width) in spans {
-        let range = if anywhere {
-            0..=count - span
-        } else {
-            col..=col
-        };
+    // Equal spans see the same initial widths, including all possible
+    // placements for items that can occupy any lane.
+    for group in spans.chunk_by(|a, b| a.0 == b.0) {
         let mut planned = sizes.clone();
-        for start in range {
-            let end = start + span;
-            let deficit =
-                width - cs.column_gap * (span - 1) as f32 - sizes[start..end].iter().sum::<f32>();
-            if deficit <= 0. {
-                continue;
-            }
-            let grow = |t: &style::TrackSize| !matches!(t, Px(_) | Ch { .. });
-            let n = tracks[start..end].iter().filter(|t| grow(t)).count();
-            for i in start..end {
-                if grow(&tracks[i]) {
-                    planned[i] = planned[i].max(sizes[i] + deficit / n as f32);
+        for &(span, col, anywhere, width) in group {
+            let range = if anywhere {
+                0..=count - span
+            } else {
+                col..=col
+            };
+            for start in range {
+                let end = start + span;
+                let deficit = width
+                    - cs.column_gap * (span - 1) as f32
+                    - sizes[start..end].iter().sum::<f32>();
+                if deficit <= 0. {
+                    continue;
+                }
+                let grow = |t: &style::TrackSize| !matches!(t, Px(_) | Ch { .. });
+                let n = tracks[start..end].iter().filter(|t| grow(t)).count();
+                for i in start..end {
+                    if grow(&tracks[i]) {
+                        planned[i] = planned[i].max(sizes[i] + deficit / n as f32);
+                    }
                 }
             }
         }
@@ -2239,11 +2244,21 @@ pub(crate) fn layout_grid(
         && col_tracks
             .iter()
             .all(|t| matches!(t, style::TrackSize::Px(_) | style::TrackSize::Collapsed));
+    // Spanning items in column flow can create additional intrinsic
+    // columns that weren't available to the shrink-to-fit estimate.
+    let implicit_growth = column_flow
+        && cs.display == style::Display::InlineGrid
+        && cs.width.is_none()
+        && cs.width_pct.is_none()
+        && cs.grid_template_columns.is_empty()
+        && natural_width > content.width
+        && !subgrid[0];
     if (cs.width_max_content
         || cs.width_min_content
         || auto_block_width
         || baseline_sized
-        || implicit_fixed)
+        || implicit_fixed
+        || implicit_growth)
         && !cyclic_columns
         && !constrained_repeat
         && !cs.contain_width

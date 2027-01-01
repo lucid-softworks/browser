@@ -308,6 +308,19 @@ pub(crate) fn intrinsic_width_for(
                     .iter()
                     .any(|t| matches!(t, style::TrackSize::Pct(_)))))
             || (cs.display == style::Display::InlineGrid
+                && cs.grid_template_columns.iter().any(|t| {
+                    matches!(
+                        t,
+                        style::TrackSize::Fr(_)
+                            | style::TrackSize::MinContent
+                            | style::TrackSize::MaxContent
+                    )
+                })
+                && !cs
+                    .extra_properties
+                    .get("grid-auto-flow")
+                    .is_some_and(|v| v.starts_with("column")))
+            || (cs.display == style::Display::InlineGrid
                 && boxx
                     .children
                     .iter()

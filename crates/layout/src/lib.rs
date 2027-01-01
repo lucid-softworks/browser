@@ -7026,6 +7026,30 @@ mod tests {
     }
 
     #[test]
+    fn inline_column_flow_includes_implicit_columns_created_by_spans() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:inline-grid;grid-template-rows:20px 20px;grid-auto-flow:column;column-gap:2px",
+        );
+        for rule in [
+            "width:15px",
+            "width:15px;grid-column:span 2",
+            "width:15px;grid-column:span 2",
+        ] {
+            let item = doc.append_element(grid, "div");
+            set_attr(&mut doc, item, "style", rule);
+        }
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let grid = find_box(&tree, &|b| b.node == Some(grid)).unwrap();
+        assert_eq!(grid.dimensions.content.width, 32.);
+    }
+
+    #[test]
     fn overlapping_row_spans_plan_against_the_same_track_sizes() {
         let items = [
             ("grid-area:1/1/3/2;height:80px", ""),
