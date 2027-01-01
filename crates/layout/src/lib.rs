@@ -7056,6 +7056,16 @@ mod tests {
     }
 
     #[test]
+    fn row_lanes_align_the_packed_extent_as_one_subject() {
+        let rects = grid_item_rects(
+            "display:grid-lanes;grid-template-rows:20px;width:150px;justify-content:space-around",
+            &[("width:20px", ""), ("width:30px", "")],
+        );
+        assert_eq!(rects[0].x, 50.);
+        assert_eq!(rects[1].x, 70.);
+    }
+
+    #[test]
     fn last_lane_item_stretches_to_the_container_edge() {
         let rows=grid_item_rects("display:grid-lanes;width:300px;height:50px;grid-template-rows:50px;justify-items:stretch;gap:10px",&[("width:100px",""),("","X")]);
         assert_eq!(rows[1].width, 190.);

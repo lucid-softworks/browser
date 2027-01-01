@@ -1485,6 +1485,14 @@ pub(crate) fn flex_item_baseline(
         match next {
             // A childless box is the leaf (atomic / empty), whose synthesized baseline is its bottom
             // margin edge.
+            Some(c)
+                if bcs.is_some_and(|s| s.column_count.is_some() || s.column_width.is_some())
+                    && c.children.is_empty()
+                    && matches!(c.content, BoxContent::Block) =>
+            {
+                let border = c.dimensions.border_box();
+                border.y + border.height
+            }
             Some(c) => leaf_baseline_abs(c, last, styles, line_baseline),
             None => b.dimensions.margin_box().y + b.dimensions.margin_box().height,
         }
@@ -1570,6 +1578,13 @@ pub(crate) fn grid_baseline(
     last: bool,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<f32> {
+    if let Some(offset) = item
+        .grid_geometry
+        .as_ref()
+        .and_then(|g| g.lane_baselines[usize::from(last)])
+    {
+        return Some(item.dimensions.content.y + offset);
+    }
     let parent_align = style_of(item, styles)
         .map(|cs| cs.align_items)
         .unwrap_or(style::AlignItems::Stretch);

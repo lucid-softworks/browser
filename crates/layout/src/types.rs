@@ -62,6 +62,8 @@ pub struct UsedGridAxis {
 /// Resolved grid line geometry for a laid-out grid container, in physical coordinates.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GridGeometry {
+    /// Physical stacking-axis baselines relative to the grid content top.
+    pub lane_baselines: [Option<f32>; 2],
     pub tracks: [Vec<f32>; 2],
     pub subgrid: [bool; 2],
     pub implicit_before: [usize; 2],

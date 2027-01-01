@@ -2790,6 +2790,14 @@ pub(crate) fn layout_grid(
     // In a reversed stack, flow-relative alignment reverses with the
     // packing order. Logical start/end still refer to the container.
     let block_alignment = match cs.align_content_css.as_str() {
+        value
+            if column_lanes
+                && fill_reverse
+                && natural_height > total_h
+                && value.starts_with("safe ") =>
+        {
+            "end"
+        }
         "normal" | "stretch" | "flex-start" | "flow-start" if column_lanes && fill_reverse => "end",
         "flex-end" | "flow-end" if column_lanes && fill_reverse => "start",
         value => value,
@@ -2903,6 +2911,7 @@ pub(crate) fn layout_grid(
 
     let positioned = cs.position != style::Position::Static || crate::sizing::captures_fixed(&cs);
     let mut geometry = GridGeometry {
+        lane_baselines: [None; 2],
         container: boxx.node,
         tracks: if !positioned {
             Default::default()
@@ -2961,10 +2970,33 @@ pub(crate) fn layout_grid(
         ctx
     };
 
+    // On the stacking axis the packed lanes form one alignment subject.
+    // Packing already measures from the opposite edge for fill-reverse.
+    let lane_shift = if row_lanes {
+        let free = content.width - lane_width;
+        let alignment = match cs.justify_content_css.as_str() {
+            value if fill_reverse && free < 0. && value.starts_with("safe ") => "end",
+            "normal" | "stretch" | "flex-start" | "flow-start" if fill_reverse => "end",
+            "flex-end" | "flow-end" if fill_reverse => "start",
+            other => other,
+        };
+        let (lead, _) =
+            track_distribution(&[style::TrackSize::Px(lane_width)], free, alignment, rtl);
+        let shift = lead - if fill_reverse { free } else { 0. };
+        if rtl {
+            -shift
+        } else {
+            shift
+        }
+    } else {
+        0.
+    };
+
     for p in &placed {
         // Cell rect: from start column/row to span.
         let w = cell_width(p);
         let cell_x = content.x
+            + lane_shift
             + if let Some((x, width)) = p.lane {
                 if rtl ^ fill_reverse {
                     let d = &boxx.children[p.idx].dimensions;
@@ -3324,6 +3356,50 @@ pub(crate) fn layout_grid(
             styles,
             !column_lanes || container_h.is_some(),
         );
+    }
+
+    if column_lanes && !placed.is_empty() {
+        // Dense placement can put a later item before an earlier one.
+        // Find both physical extremes independently in each column.
+        let mut lanes = vec![[None::<(f32, usize)>; 2]; num_cols];
+        for p in &placed {
+            let rect = boxx.children[p.idx].dimensions.margin_box();
+            for lane in &mut lanes[p.col..(p.col + p.col_span).min(num_cols)] {
+                if lane[0].is_none_or(|(y, _)| rect.y < y) {
+                    lane[0] = Some((rect.y, p.idx));
+                }
+                if lane[1].is_none_or(|(y, _)| rect.y + rect.height >= y) {
+                    lane[1] = Some((rect.y + rect.height, p.idx));
+                }
+            }
+        }
+        for (i, baseline) in geometry.lane_baselines.iter_mut().enumerate() {
+            let mut candidates = lanes
+                .iter()
+                .filter_map(|lane| lane[i].map(|(_, idx)| idx))
+                .collect::<Vec<_>>();
+            candidates.sort_unstable();
+            candidates.dedup();
+            for index in candidates {
+                let child = &boxx.children[index];
+                let border = child.dimensions.border_box();
+                let line = if style_of(child, styles)
+                    .is_some_and(|s| s.writing_mode != style::WritingMode::HorizontalTb)
+                {
+                    None
+                } else {
+                    crate::flex::nth_line_baseline(child, if i == 0 { 1 } else { u32::MAX }, styles)
+                };
+                let offset = line.unwrap_or(border.y + border.height) - content.y;
+                *baseline = Some(baseline.map_or(offset, |old| {
+                    if i == 0 {
+                        offset.min(old)
+                    } else {
+                        offset.max(old)
+                    }
+                }));
+            }
+        }
     }
 
     // A fallback lane used to lay out an empty grid is not a CSS track.
