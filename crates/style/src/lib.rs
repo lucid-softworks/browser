@@ -4608,6 +4608,62 @@ mod tests {
     }
 
     #[test]
+    fn computed_border_shorthands_serialize_their_longhands() {
+        let cs = cs_of(
+            "<p></p>",
+            "p {border-top: 1px solid red; border-right: 2px dashed rgba(0, 0, 255, 0.5);
+                border-bottom: 3px double lime; border-left: 4px none blue}",
+            |e| e.tag == "p",
+        );
+        for (name, value) in [
+            ("border-top", "1px solid rgb(255, 0, 0)"),
+            ("border-right", "2px dashed rgba(0, 0, 255, 0.5)"),
+            ("border-bottom", "3px double rgb(0, 255, 0)"),
+            ("border-left", "0px none rgb(0, 0, 255)"),
+            ("border-block-end", "3px double rgb(0, 255, 0)"),
+            ("border-inline-start", "0px none rgb(0, 0, 255)"),
+            ("border-width", "1px 2px 3px 0px"),
+            ("border-style", "solid dashed double none"),
+            (
+                "border-color",
+                "rgb(255, 0, 0) rgba(0, 0, 255, 0.5) rgb(0, 255, 0) rgb(0, 0, 255)",
+            ),
+            // One value cannot represent sides that differ.
+            ("border", ""),
+        ] {
+            assert_eq!(cs.get_property(name), value, "{name}");
+        }
+
+        let cs = cs_of("<p></p>", "p {border: 2px solid black}", |e| e.tag == "p");
+        for (name, value) in [
+            ("border", "2px solid rgb(0, 0, 0)"),
+            ("border-width", "2px"),
+            ("border-style", "solid"),
+            ("border-color", "rgb(0, 0, 0)"),
+        ] {
+            assert_eq!(cs.get_property(name), value, "{name}");
+        }
+
+        let cs = cs_of("<p></p>", "", |e| e.tag == "p");
+        assert_eq!(cs.get_property("border"), "0px none rgb(0, 0, 0)");
+    }
+
+    #[test]
+    fn computed_four_sided_shorthands_omit_only_implied_sides() {
+        for (margin, serialized) in [
+            ("1px 1px 1px 1px", "1px"),
+            ("1px 2px 1px 2px", "1px 2px"),
+            ("1px 2px 3px 2px", "1px 2px 3px"),
+            ("1px 1px 1px 2px", "1px 1px 1px 2px"),
+        ] {
+            let cs = cs_of("<p></p>", &format!("p {{margin: {margin}}}"), |e| {
+                e.tag == "p"
+            });
+            assert_eq!(cs.get_property("margin"), serialized);
+        }
+    }
+
+    #[test]
     fn border_style_restores_the_specified_widths() {
         let cs = cs_of(
             "<p>test</p>",
