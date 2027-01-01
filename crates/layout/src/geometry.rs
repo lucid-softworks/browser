@@ -680,6 +680,7 @@ fn collect_foregrounds(
                 clips_overflow: block.style.clips_overflow,
                 clip_axes: block.style.clip_axes,
                 auto_scrollbar: block.style.auto_scrollbar,
+                scroll_tracks: block.style.scroll_tracks,
                 // Preserve the border geometry for clipping without repainting it.
                 border_colors: Some(
                     [style::Rgba {
@@ -818,7 +819,7 @@ pub struct ClientRects {
     pub fragments: HashMap<usize, Vec<Rect>>,
     /// In-flow end edges relative to the scrollport, including anonymous
     /// lines and generated content that have no DOM client rectangle.
-    pub flow_ends: HashMap<usize, (f32, f32, bool)>,
+    pub flow_ends: HashMap<usize, (f32, f32, [bool; 2])>,
 }
 
 /// Stationary rectangles for one layout tree and scale. Discard on any
@@ -914,8 +915,10 @@ fn scaled_rects(
         }
         let port = b.dimensions.padding_box();
         let gutter = cs.scrollbar_gutters(false, b.style.auto_scrollbar);
-        let end = flow_ends.entry(owner.0).or_insert((0f32, 0f32, false));
-        end.2 |= b.style.auto_scrollbar;
+        let end = flow_ends.entry(owner.0).or_insert((0f32, 0f32, [false; 2]));
+        for (flag, measured) in end.2.iter_mut().zip(b.style.auto_scrollbar) {
+            *flag |= measured;
+        }
         for child in &b.children {
             if crate::is_out_of_flow(child, styles) {
                 continue;

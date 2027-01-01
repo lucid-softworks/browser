@@ -1829,6 +1829,41 @@ pub(crate) fn paint_box_opacity(
         );
         fb.clip = grid_clip;
     }
+    // The opaque classic tracks cover the scrolling contents and background.
+    if axis && b.style.visible && !offscreen && opacity > 0. && b.style.scroll_tracks != [0; 2] {
+        let p = b.dimensions.padding_box();
+        let [x, y] = b.style.scroll_tracks.map(f32::from);
+        let color = Color {
+            r: 240,
+            g: 240,
+            b: 240,
+            a: scale_alpha(255, opacity),
+        };
+        if x != 0. {
+            fb.fill_rect(
+                xf_rect(
+                    xf,
+                    p.x,
+                    if x < 0. { p.y } else { p.y + p.height - x },
+                    p.width,
+                    x.abs(),
+                ),
+                color,
+            );
+        }
+        if y != 0. {
+            fb.fill_rect(
+                xf_rect(
+                    xf,
+                    if y < 0. { p.x } else { p.x + p.width - y },
+                    p.y,
+                    y.abs(),
+                    p.height,
+                ),
+                color,
+            );
+        }
+    }
     // Keep the thumb stationary relative to the scrollport, inside its
     // ancestor clips and rounded corners. Use a thin overlay at the lower
     // edge so showing it never changes the layout or scroll extent.

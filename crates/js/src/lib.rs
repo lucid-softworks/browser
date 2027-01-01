@@ -182,7 +182,7 @@ struct HostState {
     /// Individual clipped fragments in paint order, in document CSS pixels.
     hit_regions: RefCell<layout::HitRegions>,
     /// Per-line document CSS rectangles for wrapped inline elements.
-    flow_ends: RefCell<HashMap<usize, (f32, f32, bool)>>,
+    flow_ends: RefCell<HashMap<usize, (f32, f32, [bool; 2])>>,
     inline_fragments: RefCell<HashMap<usize, Vec<layout::Rect>>>,
     /// Element border-box rects pushed by the engine after each (re)layout, keyed by node id.
     /// `(x, y, width, height)` in **CSS px**, document-absolute, top-origin. Empty until the first

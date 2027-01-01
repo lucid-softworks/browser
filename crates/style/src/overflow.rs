@@ -151,9 +151,22 @@ fn overflow_values() {
 }
 
 impl crate::ComputedStyle {
-    /// Space occupied at the inline edges by a classic scrollbar or a stable
-    /// gutter. The viewport accepts the root's gutter even for visible overflow.
-    pub fn scrollbar_gutters(&self, viewport: bool, overflows: bool) -> crate::Edges {
+    /// Physical scrollbar tracks. Stable empty gutters never paint a track.
+    pub fn scrollbar_tracks(&self, overflows: [bool; 2]) -> [bool; 2] {
+        let has = |axis, overflow| match self.get_property(axis).as_str() {
+            "scroll" => true,
+            "auto" => overflow,
+            _ => false,
+        };
+        [
+            has("overflow-x", overflows[0]),
+            has("overflow-y", overflows[1]),
+        ]
+    }
+
+    /// Classic tracks consume space on either axis. Stable gutters only
+    /// reserve the inline edges, even when there is no overflow.
+    pub fn scrollbar_gutters(&self, viewport: bool, overflows: [bool; 2]) -> crate::Edges {
         let mut edges = crate::Edges::default();
         if !viewport && !self.overflow_scrollport {
             return edges;
@@ -162,13 +175,6 @@ impl crate::ComputedStyle {
             .extra_properties
             .get("scrollbar-gutter")
             .map_or("auto", String::as_str);
-        let overflow = self.get_property(physical_axis("overflow-block", self.writing_mode));
-        if overflow != "scroll"
-            && !(overflow == "auto" && overflows)
-            && (mode == "auto" || (!viewport && matches!(overflow.as_str(), "visible" | "clip")))
-        {
-            return edges;
-        }
         let size = match self
             .extra_properties
             .get("scrollbar-width")
@@ -178,18 +184,32 @@ impl crate::ComputedStyle {
             Some("thin") => 6.,
             _ => 12.,
         };
-        let both = mode.ends_with("both-edges");
+        let [x, y] = self.scrollbar_tracks(overflows);
+        let horizontal = self.writing_mode == crate::WritingMode::HorizontalTb;
+        let stable = mode != "auto"
+            && (viewport
+                || !matches!(
+                    self.get_property(physical_axis("overflow-block", self.writing_mode))
+                        .as_str(),
+                    "visible" | "clip"
+                ));
+        let both = stable && mode.ends_with("both-edges");
         let rtl = self.direction == crate::Direction::Rtl;
-        let (start, end) = if self.writing_mode == crate::WritingMode::HorizontalTb {
-            (&mut edges.left, &mut edges.right)
-        } else {
-            (&mut edges.top, &mut edges.bottom)
-        };
-        if both || rtl {
-            *start = size;
+        if y || (stable && horizontal) {
+            if (horizontal && both) || (horizontal && rtl) {
+                edges.left = size;
+            }
+            if (horizontal && both) || !horizontal || !rtl {
+                edges.right = size;
+            }
         }
-        if both || !rtl {
-            *end = size;
+        if x || (stable && !horizontal) {
+            if !horizontal && (both || rtl) {
+                edges.top = size;
+            }
+            if horizontal || both || !rtl {
+                edges.bottom = size;
+            }
         }
         edges
     }

@@ -144,6 +144,8 @@ pub(crate) fn collapse_block_edges(
     if cs.display != style::Display::Block
         || cs.writing_mode != style::WritingMode::HorizontalTb
         || cs.overflow_scrollport
+        || cs.line_clamp.is_some()
+        || cs.auto_line_clamp()
         || matches!(cs.display_detail, Some("flow-root" | "flow-root list-item"))
         || cs.column_count.is_some()
         || cs.column_width.is_some()
@@ -747,7 +749,19 @@ fn layout_block_beside_floats(
                         || (matches!(c.content, BoxContent::Image(_) | BoxContent::Widget(_))
                             && image_is_block(c, styles))
                 });
-                if any_block {
+                if any_block
+                    && child_ctx
+                        .clamp
+                        .is_some_and(|c| Some(c.owner) == boxx.node && c.end.is_some())
+                {
+                    layout_height_clamp(
+                        boxx,
+                        child_ctx,
+                        styles,
+                        measurer,
+                        definite_content_h.is_none(),
+                    )
+                } else if any_block {
                     layout_block_children_with_floats(
                         boxx,
                         child_ctx,
@@ -1102,6 +1116,37 @@ fn continuation_after_float(
     (x + intrinsic_width(next, styles, measurer) <= right).then_some((rect.y, x - left))
 }
 
+/// A rejected block can move the clamp point back onto the preceding
+/// line. Reflow with that line budget so the marker participates in wrapping.
+/// A break after an independent formatting context has no inline marker.
+#[inline(never)]
+fn layout_height_clamp(
+    boxx: &mut LayoutBox,
+    mut ctx: Ctx,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+    auto_height: bool,
+) -> f32 {
+    let original = boxx.children.clone();
+    let height = layout_block_children_with_floats(boxx, ctx, styles, measurer, None, auto_height);
+    let last = boxx.children.iter().rev().find(|child| {
+        !is_out_of_flow(child, styles) && float_of(child, styles) == style::Float::None
+    });
+    if boxx.was_clamped
+        && boxx.clamp_lines > 0
+        && last.is_some_and(|child| child.clamp_lines > 0 && !child.was_clamped)
+    {
+        if let Some(clamp) = &mut ctx.clamp {
+            clamp.remaining = boxx.clamp_lines;
+        }
+        boxx.children = original;
+        boxx.clamp_lines = 0;
+        boxx.was_clamped = false;
+        return layout_block_children_with_floats(boxx, ctx, styles, measurer, None, auto_height);
+    }
+    height
+}
+
 fn layout_block_children_with_floats(
     boxx: &mut LayoutBox,
     ctx: Ctx,
@@ -1355,6 +1400,8 @@ fn layout_block_children_with_floats(
                     || child.style.clips_overflow
                     || style_of(child, styles).is_some_and(|s| {
                         matches!(s.display_detail, Some("flow-root" | "flow-root list-item"))
+                            || s.line_clamp.is_some()
+                            || s.auto_line_clamp()
                             || crate::sizing::isolates_layout(s)
                             || s.contain_width
                             || s.contain_height
@@ -1518,6 +1565,24 @@ fn layout_block_children_with_floats(
                     measurer,
                 );
             }
+        }
+        // An independent context is atomic. For a same-flow block the
+        // minimum used height may likewise exclude every internal break.
+        if ctx.clamp.and_then(|c| c.end).is_some_and(|end| {
+            matches!(child.content, BoxContent::Block)
+                && cursor_y
+                    + child_top_margin
+                    + child.dimensions.border_box().height
+                    + child.dimensions.margin.bottom
+                    > end + 0.01
+                && (!shares_flow
+                    || style_of(child, styles).is_some_and(|s| {
+                        s.height.is_some() || s.min_height.is_some() || s.contain_height
+                    }))
+        }) {
+            first_hidden = Some(index);
+            boxx.was_clamped = true;
+            break;
         }
         if ctx.clamp.is_some() && shares_flow {
             boxx.clamp_lines = boxx.clamp_lines.saturating_add(child.clamp_lines);

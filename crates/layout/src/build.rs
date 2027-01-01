@@ -564,7 +564,8 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                         .any(|axis| cs.get_property(axis) == "hidden"))),
         clip_axes: ["overflow-x", "overflow-y"]
             .map(|axis| cs.extra_properties.get(axis).is_some_and(|v| v == "clip")),
-        auto_scrollbar: false,
+        auto_scrollbar: [false; 2],
+        scroll_tracks: [0; 2],
         text_ellipsis: cs
             .extra_properties
             .get("text-overflow")
@@ -686,7 +687,7 @@ pub(crate) fn edges_of(e: style::Edges) -> Edges {
 /// one reference keeps the recursive `build_box`/`build_children` stack frames small (deep DOM
 /// nesting recurses here), and gives the caret/checkbox code access to the focused node id.
 pub(crate) struct BuildCtx<'a> {
-    pub(crate) auto_scrollbars: &'a std::collections::HashSet<dom::NodeId>,
+    pub(crate) auto_scrollbars: &'a std::collections::HashMap<dom::NodeId, [bool; 2]>,
     pub(crate) slots: std::cell::RefCell<HashMap<dom::NodeId, Vec<dom::NodeId>>>,
     pub(crate) measurer: &'a dyn TextMeasurer,
     pub(crate) styles: &'a HashMap<dom::NodeId, style::ComputedStyle>,
@@ -2228,7 +2229,7 @@ pub(crate) fn build_box(
             };
             // Assemble this element's box after recursion unwinds.
             let mut ps = paint_style_of(cs);
-            ps.auto_scrollbar = bx_ctx.auto_scrollbars.contains(&id);
+            ps.auto_scrollbar = bx_ctx.auto_scrollbars.get(&id).copied().unwrap_or_default();
             // CSS Overflow §3.3: the viewport already clips the rendered page. Applying
             // propagated overflow again at a short root/body would cut off overlays
             // and exclude them from pointer hit testing.
@@ -2252,6 +2253,18 @@ pub(crate) fn build_box(
                         .is_some_and(|s| s.get_property("overflow") == "visible");
                 if at_root || propagated_body {
                     ps.clips_overflow = false;
+                }
+            }
+            if ps.clips_overflow && cs.overflow_scrollport {
+                let [x, y] = cs.scrollbar_tracks(ps.auto_scrollbar);
+                let g = cs.scrollbar_gutters(false, ps.auto_scrollbar);
+                let rtl = cs.direction == style::Direction::Rtl;
+                let horizontal = cs.writing_mode == style::WritingMode::HorizontalTb;
+                if x {
+                    ps.scroll_tracks[0] = if !horizontal && rtl { -g.top } else { g.bottom } as i8;
+                }
+                if y {
+                    ps.scroll_tracks[1] = if horizontal && rtl { -g.left } else { g.right } as i8;
                 }
             }
             // A transparent wrapper can disappear during inline flattening. When

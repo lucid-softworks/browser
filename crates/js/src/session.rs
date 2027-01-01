@@ -63,7 +63,7 @@ pub struct LayoutSnapshot {
     pub hit_regions: layout::HitRegions,
     /// Element translations already applied to descendant rects, in CSS pixels.
     pub applied_scroll: HashMap<usize, (f32, f32)>,
-    pub flow_ends: HashMap<usize, (f32, f32, bool)>,
+    pub flow_ends: HashMap<usize, (f32, f32, [bool; 2])>,
     pub inline_fragments: HashMap<usize, Vec<layout::Rect>>,
     /// `(node_id, x, y, width, height)` per laid-out node, CSS px, document-absolute.
     pub rects: Vec<(usize, f32, f32, f32, f32)>,
