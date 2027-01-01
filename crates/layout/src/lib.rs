@@ -852,6 +852,33 @@ mod tests {
     }
 
     #[test]
+    fn geometric_markers_follow_ascent_instead_of_glyph_width() {
+        struct Metrics;
+        impl TextMeasurer for Metrics {
+            fn text_width(&self, _: &str, _: f32, _: f32, _: Option<&str>) -> f32 {
+                50.
+            }
+            fn line_height(&self, _: f32, _: Option<&str>) -> f32 {
+                40.
+            }
+            fn font_extents(&self, _: f32, _: Option<&str>) -> Option<(f32, f32)> {
+                Some((15., 4.))
+            }
+        }
+        for marker in ["•", "◦", "▪"] {
+            let mut item = LayoutBox::new(BoxContent::Block, Default::default(), None);
+            let bullet =
+                LayoutBox::new(BoxContent::Marker(marker.into()), Default::default(), None);
+            block::place_marker(&mut item, Box::new(bullet), 90., 0., &Metrics);
+            let rect = item.children[0].dimensions.content;
+            assert_eq!(
+                (rect.x, rect.y, rect.width, rect.height),
+                (73., 17., 5., 5.)
+            );
+        }
+    }
+
+    #[test]
     fn ul_generates_bullet_markers_and_ol_numbers() {
         // The ol contains a suppressed li and a div styled as a list item.
         let mut doc = dom::Document::new();

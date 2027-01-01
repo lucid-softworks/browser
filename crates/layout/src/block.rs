@@ -40,17 +40,34 @@ pub(crate) fn place_marker(
             16.0
         };
         let fam = mb.style.font_family.as_deref();
-        let mw = measurer.text_width(text, fs, mb.style.font_weight, fam);
-        let gap = (fs * 0.5).max(4.0);
         let lh = mb
             .style
             .line_height
             .unwrap_or_else(|| measurer.line_height(fs, fam));
-        mb.dimensions.content = Rect {
-            x: (x - mw - gap).max(0.0),
-            y,
-            width: mw,
-            height: lh,
+        mb.dimensions.content = if matches!(text.as_ref(), "•" | "◦" | "▪") {
+            // Outside geometric markers use the first line's ascent, not
+            // the advance or ink bounds of the font's bullet character.
+            let (ascent, descent) = measurer
+                .font_extents(fs, fam)
+                .unwrap_or(((fs * 0.8).round(), (fs * 0.2).round()));
+            let span = (ascent * 2. / 3.).floor();
+            let size = ((ascent + 1.) / 3.).floor().max(1.);
+            let leading = ((lh - ascent - descent) * 0.5).floor();
+            Rect {
+                x: x - span - 7.,
+                y: y + leading + ((ascent - span) * 1.5).floor(),
+                width: size,
+                height: size,
+            }
+        } else {
+            let mw = measurer.text_width(text, fs, mb.style.font_weight, fam);
+            let gap = (fs * 0.5).max(4.0);
+            Rect {
+                x: (x - mw - gap).max(0.),
+                y,
+                width: mw,
+                height: lh,
+            }
         };
     }
     boxx.children.insert(0, *mb);

@@ -314,7 +314,7 @@ pub enum BoxContent {
     /// run is treated atomically by line layout.
     Text(String),
     /// A list-item marker (the bullet / number string for an `<li>`). Positioned by layout in the
-    /// list's left padding (to the left of the li content) and painted as text. `Box<str>` (16B,
+    /// list's left padding (to the left of the li content) and painted as a shape or text. `Box<str>` (16B,
     /// not 24B) so this extra variant doesn't widen `BoxContent` past its niche-packed 24 bytes.
     Marker(Box<str>),
     /// A forced line break (`<br>`, or a preserved `\n` under `white-space: pre`). Carries no
@@ -539,8 +539,11 @@ pub trait TextMeasurer {
         px * 0.5
     }
     /// Pixel-aligned ascent and descent, independent of CSS leading.
-    fn font_box_height(&self, _px: f32, _family: Option<&str>) -> Option<f32> {
+    fn font_extents(&self, _px: f32, _family: Option<&str>) -> Option<(f32, f32)> {
         None
+    }
+    fn font_box_height(&self, px: f32, family: Option<&str>) -> Option<f32> {
+        self.font_extents(px, family).map(|(a, d)| a + d)
     }
     /// The line height (px) for text rendered at `px` size in `family` (see [`Self::text_width`]).
     fn line_height(&self, px: f32, family: Option<&str>) -> f32;

@@ -1265,8 +1265,7 @@ pub(crate) fn paint_box_opacity(
             }
         }
 
-        // (c1b) List-item marker: a bullet/number drawn like a text run at the marker's content
-        // origin (positioned by layout in the list's left padding). No selection handling.
+        // (c1b) Geometric bullets and textual list markers.
         if let layout::BoxContent::Marker(s) = &b.content {
             let (dx, dy) = xf.apply(content.x, content.y);
             if dy < clip_bottom && !s.is_empty() {
@@ -1281,21 +1280,55 @@ pub(crate) fn paint_box_opacity(
                     b: b.style.color.2,
                     a: ta,
                 };
-                let font = fonts.pick(b.style.font_family.as_deref(), b.style.font_weight);
-                let baseline =
-                    dy + text_baseline(&font, fs, b.style.line_height.map(|v| v * scale));
-                draw_run(
-                    fb,
-                    &font,
-                    s,
-                    dx,
-                    baseline,
-                    fs,
-                    color,
-                    font.synthetic_bold(),
-                    b.style.italic,
-                    b.style.letter_spacing * scale,
-                );
+                match s.as_ref() {
+                    "•" | "◦" => {
+                        let radius = content.width * scale * 0.5;
+                        let (cx, cy) = xf.apply(
+                            content.x + content.width * 0.5,
+                            content.y + content.height * 0.5,
+                        );
+                        if s.as_ref() == "•" {
+                            fill_circle(fb, cx, cy, radius, color);
+                        } else {
+                            paint_circle(
+                                fb,
+                                cx,
+                                cy,
+                                radius + scale * 0.5,
+                                (radius - scale * 0.5).max(0.),
+                                color,
+                            );
+                        }
+                    }
+                    "▪" => fill_box(
+                        fb,
+                        xf,
+                        content.x,
+                        content.y,
+                        content.width,
+                        content.height,
+                        0.,
+                        color,
+                        axis,
+                    ),
+                    _ => {
+                        let font = fonts.pick(b.style.font_family.as_deref(), b.style.font_weight);
+                        let baseline =
+                            dy + text_baseline(&font, fs, b.style.line_height.map(|v| v * scale));
+                        draw_run(
+                            fb,
+                            &font,
+                            s,
+                            dx,
+                            baseline,
+                            fs,
+                            color,
+                            font.synthetic_bold(),
+                            b.style.italic,
+                            b.style.letter_spacing * scale,
+                        );
+                    }
+                }
             }
         }
 
@@ -1897,6 +1930,10 @@ pub(crate) fn stroke_rect(fb: &mut Framebuffer, r: Rect, t: i32, c: Color) {
 /// Fill a circle (device-space center `cx,cy`, radius `rad`) source-over at `c`, with 1px AA at the
 /// rim. Used for radio dials and range thumbs.
 pub(crate) fn fill_circle(fb: &mut Framebuffer, cx: f32, cy: f32, rad: f32, c: Color) {
+    paint_circle(fb, cx, cy, rad, 0., c);
+}
+
+fn paint_circle(fb: &mut Framebuffer, cx: f32, cy: f32, rad: f32, inner: f32, c: Color) {
     if rad <= 0.0 {
         return;
     }
@@ -1910,7 +1947,12 @@ pub(crate) fn fill_circle(fb: &mut Framebuffer, cx: f32, cy: f32, rad: f32, c: C
             let dy = y as f32 + 0.5 - cy;
             let d = (dx * dx + dy * dy).sqrt();
             // Full coverage inside (rad-1), linear AA over the outer 1px band.
-            let cov = (rad - d + 0.5).clamp(0.0, 1.0);
+            let hole = if inner > 0. {
+                (inner - d + 0.5).clamp(0., 1.)
+            } else {
+                0.
+            };
+            let cov = (rad - d + 0.5).clamp(0.0, 1.0) - hole;
             if cov > 0.0 {
                 // blend_coverage folds c.a in itself; pass coverage as 0..=255.
                 fb.blend_coverage(x, y, (cov * 255.0).round() as u8, c);

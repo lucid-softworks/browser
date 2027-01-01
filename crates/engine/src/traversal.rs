@@ -41,7 +41,7 @@ impl layout::TextMeasurer for FontMeasurer<'_> {
         total
     }
 
-    fn font_box_height(&self, px: f32, family: Option<&str>) -> Option<f32> {
+    fn font_extents(&self, px: f32, family: Option<&str>) -> Option<(f32, f32)> {
         let font = Fonts {
             system: self.font,
             faces: self.faces,
@@ -49,7 +49,7 @@ impl layout::TextMeasurer for FontMeasurer<'_> {
         .family_face(family)
         .unwrap_or(self.font);
         let (ascent, descent) = font.line_extents(px)?;
-        Some(ascent.round() + descent.round())
+        Some((ascent.round(), descent.round()))
     }
 
     fn line_height(&self, px: f32, family: Option<&str>) -> f32 {
@@ -172,12 +172,12 @@ impl layout::TextMeasurer for PageMeasurer {
         })
     }
 
-    fn font_box_height(&self, px: f32, family: Option<&str>) -> Option<f32> {
+    fn font_extents(&self, px: f32, family: Option<&str>) -> Option<(f32, f32)> {
         FontMeasurer {
             font: &self.font,
             faces: &self.faces,
         }
-        .font_box_height(px, family)
+        .font_extents(px, family)
     }
 
     fn line_height(&self, px: f32, family: Option<&str>) -> f32 {
