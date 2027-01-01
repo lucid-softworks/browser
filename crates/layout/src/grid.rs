@@ -1702,6 +1702,64 @@ pub(crate) fn layout_grid(
             }
         }
     }
+    // Replaced items whose width follows their row height can determine
+    // the intrinsic column widths. When every row contribution is independent
+    // of the columns, resolve auto row stretch before collecting those widths.
+    let needs_basis = !cs.grid_lanes
+        && !vertical
+        && placed.iter().any(|p| {
+            let child = &boxx.children[p.idx];
+            matches!(child.content, BoxContent::Image(_))
+                || style_of(child, styles)
+                    .is_some_and(|s| shares_grid_axis(s, true) && shares_grid_axis(s, false))
+        });
+    let mut independent_rows = Vec::new();
+    let mut independent = needs_basis;
+    if needs_basis {
+        independent_rows.resize(used_rows, 0f32);
+        for p in &placed {
+            let child = &boxx.children[p.idx];
+            let d = &child.dimensions;
+            if p.row_span != 1 || p.row >= used_rows {
+                independent = false;
+                continue;
+            }
+            let height = explicit_height(child, styles).or_else(|| {
+                if matches!(child.content, BoxContent::Image(_)) {
+                    Some(d.content.height)
+                } else {
+                    None
+                }
+            });
+            if let Some(h) = height {
+                let edges = d.margin.top
+                    + d.margin.bottom
+                    + d.padding.top
+                    + d.padding.bottom
+                    + d.border.top
+                    + d.border.bottom;
+                independent_rows[p.row] =
+                    independent_rows[p.row].max(clamp_height(child, h, 0., styles) + edges);
+            } else {
+                independent = false;
+            }
+        }
+        if independent
+            && row_tmpl.iter().all(|t| *t == style::TrackSize::Auto)
+            && matches!(cs.align_content_css.as_str(), "normal" | "stretch")
+        {
+            if let Some(height) = container_h {
+                let extra = (height
+                    - independent_rows.iter().sum::<f32>()
+                    - cs.row_gap * used_rows.saturating_sub(1) as f32)
+                    .max(0.)
+                    / used_rows.max(1) as f32;
+                for h in &mut independent_rows {
+                    *h += extra;
+                }
+            }
+        }
+    }
     // Resolve single-column contributions before sharing space with other tracks.
     let mut minima = vec![0f32; num_cols];
     let mut maxima = vec![0f32; num_cols];
@@ -1869,12 +1927,21 @@ pub(crate) fn layout_grid(
             match row_tmpl.get(p.row) {
                 Some(Px(v)) => Some(*v),
                 Some(Pct(p)) => container_h.map(|h| h * p / 100.),
+                Some(Auto) if independent => independent_rows.get(p.row).copied(),
                 _ => None,
             }
         } else {
             None
         };
-        let min = if let Some(width) =
+        let transferred = row_height.and_then(|height| {
+            let s = style_of(child, styles)?;
+            let width = transferred_image_width(child, s, &cs, content.width, height, styles)?;
+            let d = &child.dimensions;
+            Some(width + d.padding.left + d.padding.right + d.border.left + d.border.right)
+        });
+        let min = if let Some(width) = transferred {
+            width
+        } else if let Some(width) =
             orthogonal_contribution(child, row_height, ctx, styles, measurer)
         {
             width
