@@ -6871,6 +6871,12 @@ mod tests {
     }
 
     #[test]
+    fn lane_repeat_distributes_spanning_contributions_across_tracks() {
+        let rects=grid_item_rects("display:grid-lanes;width:320px;column-gap:10px;grid-template-columns:repeat(auto-fill,auto)",&[("width:100px;height:10px",""),("grid-column:span 2;width:210px;height:10px","")]);
+        assert_eq!(rects[1].x - rects[0].x, 110.);
+    }
+
+    #[test]
     fn grid_flexible_auto_repeat_wraps_and_collapses_unused_gutters() {
         let items = [("height:20px", ""); 3];
         for (width, mode, expected) in [

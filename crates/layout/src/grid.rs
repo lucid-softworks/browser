@@ -419,7 +419,7 @@ pub(crate) fn layout_grid(
 
     // A definite placement before the first explicit line contributes
     // to implicit tracks only, even during the initial repeat estimate.
-    let participates = |i: usize, columns: bool| {
+    let repeat_contribution = |i: usize, columns: bool, size: f32, gap: f32| {
         let placement = style_of(&boxx.children[i], styles).and_then(|s| {
             if columns {
                 s.grid_column
@@ -427,14 +427,20 @@ pub(crate) fn layout_grid(
                 s.grid_row
             }
         });
-        !matches!(
+        if matches!(
             placement,
             Some(style::GridPlacement {
                 start: None,
                 end: style::GridEnd::Line(1),
                 ..
             })
-        )
+        ) {
+            return 0.;
+        }
+        // Divide a spanning item's contribution across its tracks after
+        // removing the intervening gutters from the outer size.
+        let span = placement_to_cell(placement, 1).1.max(1);
+        (size - gap * (span - 1) as f32).max(0.) / span as f32
     };
     // Column tracks: default to a single auto track if unspecified.
     let (mut col_tracks, cols_fit, col_count) = expand_pattern(
@@ -445,8 +451,14 @@ pub(crate) fn layout_grid(
         || {
             items
                 .iter()
-                .filter(|&&i| participates(i, !vertical))
-                .map(|&i| intrinsic_width(&boxx.children[i], styles, measurer))
+                .map(|&i| {
+                    repeat_contribution(
+                        i,
+                        !vertical,
+                        intrinsic_width(&boxx.children[i], styles, measurer),
+                        cs.column_gap,
+                    )
+                })
                 .fold(0., f32::max)
         },
     );
@@ -488,8 +500,14 @@ pub(crate) fn layout_grid(
         || {
             items
                 .iter()
-                .filter(|&&i| participates(i, vertical))
-                .map(|&i| crate::flex::intrinsic_cross_height(&boxx.children[i], styles, measurer))
+                .map(|&i| {
+                    repeat_contribution(
+                        i,
+                        vertical,
+                        crate::flex::intrinsic_cross_height(&boxx.children[i], styles, measurer),
+                        cs.row_gap,
+                    )
+                })
                 .fold(0., f32::max)
         },
     );
