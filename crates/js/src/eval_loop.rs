@@ -155,11 +155,23 @@ pub(crate) struct LoadStart(pub(crate) std::time::Instant);
 
 /// Evaluate in the persistent realm, capturing thrown values and console output.
 pub(crate) fn eval_source(scope: &mut Ctx, source: &str, name: &str) -> EvalOutput {
+    if name == "<script>" {
+        return eval_classic(scope, source, false);
+    }
+    run_operation(scope, |ctx| eval_value(ctx, source))
+}
+
+pub(crate) fn eval_classic(scope: &mut Ctx, source: &str, external: bool) -> EvalOutput {
     run_operation(scope, |ctx| {
-        let result = eval_value(ctx, source);
-        if name == "<script>" {
-            scripts::clear(ctx);
+        // A decode failure occurs before execution. An inner error is an
+        // author exception and must never cause a second execution.
+        let result = if external {
+            host_context::prepared_classic(source).and_then(|script| script.run(ctx).ok())
+        } else {
+            None
         }
+        .unwrap_or_else(|| eval_value(ctx, source));
+        scripts::clear(ctx);
         result
     })
 }

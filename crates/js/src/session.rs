@@ -1265,7 +1265,13 @@ pub(crate) fn session_thread_main(
                 if let Some(id) = node {
                     scripts::advance(scope, Some(dom::NodeId(*id)));
                 }
-                results.push(eval_source(scope, source, "<script>"));
+                let external = node.is_some_and(|id| {
+                    let doc = shared.borrow();
+                    id < doc.len()
+                        && matches!(&doc.get(dom::NodeId(id)).data,
+                        dom::NodeData::Element(el) if el.attrs.contains_key("src"))
+                });
+                results.push(eval_classic(scope, source, external));
             }
             scripts::advance(scope, None);
         }

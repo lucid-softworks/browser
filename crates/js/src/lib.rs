@@ -1733,6 +1733,46 @@ mod tests {
     }
 
     #[test]
+    fn prepared_classics_reuse_only_source_and_run_once_in_each_realm() {
+        let host = HostContext::default();
+        let _guard = host.enter();
+        let source = format!("/*{}*/ let n = 0; var log = [document.currentScript.id, ++n]; queueMicrotask(() => log.push(document.currentScript === null)); throw 'once';", "x".repeat(65536));
+        let parsed = host_context::prepared_classic(&source).unwrap();
+        for id in ["one", "two"] {
+            let doc = html::parse(&format!("<script src='app.js' id='{id}'></script>"));
+            let node = find_by_id(&doc, doc.root(), id).unwrap();
+            let (session, _, outputs) = Session::new_with_script_nodes(
+                doc,
+                vec![(Some(node.0), source.clone())],
+                Vec::new(),
+                HashMap::new(),
+                "https://example.com/",
+                no_fetch(),
+                no_request(),
+                no_ws(),
+                noop_cookie_get(),
+                noop_cookie_set(),
+                None,
+            );
+            assert_eq!(outputs[0].error.as_deref(), Some("once"));
+            assert_eq!(session.repl_eval("log.join('|')").0, format!("{id}|1|true"));
+        }
+        assert!(std::sync::Arc::ptr_eq(
+            &parsed,
+            &host_context::prepared_classic(&source).unwrap()
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &parsed,
+            &host_context::prepared_classic(&source.replace("once", "more")).unwrap()
+        ));
+        let _other = HostContext::default().enter();
+        assert!(!std::sync::Arc::ptr_eq(
+            &parsed,
+            &host_context::prepared_classic(&source).unwrap()
+        ));
+    }
+
+    #[test]
     fn parser_scripts_defer_external_classics_until_data_blocks_are_visible() {
         let doc = html::parse(
             r#"<body>
