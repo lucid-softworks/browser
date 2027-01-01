@@ -611,13 +611,23 @@ pub(crate) fn initial_grid_effects(
     grid_effects(from, to, t)
 }
 
+const GRID_ANIMATED_PROPERTIES: &[&str] = &[
+    "grid-template-columns",
+    "grid-template-rows",
+    "fit-tolerance",
+    "grid-auto-columns",
+    "grid-auto-rows",
+    "grid-auto-flow",
+    "grid-template-areas",
+    "grid-column-start",
+    "grid-column-end",
+    "grid-row-start",
+    "grid-row-end",
+];
+
 fn grid_effects(from: &css::Rule, to: &css::Rule, t: f32) -> Vec<(String, dom::KeyframeSample)> {
     let mut result = Vec::new();
-    for name in [
-        "grid-template-columns",
-        "grid-template-rows",
-        "fit-tolerance",
-    ] {
+    for name in GRID_ANIMATED_PROPERTIES.iter().copied() {
         let find = |rule: &css::Rule, key: &str| {
             rule.declarations
                 .iter()
@@ -690,10 +700,7 @@ pub(crate) fn paused_values(
     from.declarations
         .iter()
         .filter_map(|(prop, a)| {
-            if matches!(
-                prop.as_str(),
-                "grid-template-columns" | "grid-template-rows" | "fit-tolerance"
-            ) {
+            if GRID_ANIMATED_PROPERTIES.contains(&prop.as_str()) {
                 return None;
             }
             let b = &to.declarations.iter().rev().find(|(p, _)| p == prop)?.1;

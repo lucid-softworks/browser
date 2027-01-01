@@ -3801,6 +3801,31 @@ pub(crate) fn apply_declaration(
         }
         "grid-template-columns" | "grid-template-rows" => {
             let axis = usize::from(prop == "grid-template-rows");
+            if val.eq_ignore_ascii_case("inherit") {
+                // Inherit the computed track list, before auto-repeat
+                // expansion and sizing against either container's box.
+                style.grid_patterns[axis] = parent.grid_patterns[axis].clone();
+                if axis == 0 {
+                    style
+                        .grid_template_columns
+                        .clone_from(&parent.grid_template_columns);
+                } else {
+                    style
+                        .grid_template_rows
+                        .clone_from(&parent.grid_template_rows);
+                }
+                if let Some(value) = parent.extra_properties.get(prop) {
+                    style.extra_properties.insert(prop.into(), value.clone());
+                } else {
+                    style.extra_properties.remove(prop);
+                }
+                return;
+            }
+            let val = if matches!(val, "initial" | "unset") {
+                "none"
+            } else {
+                val
+            };
             let value = math::Metrics::current(style.font_size).dimension(prop, val, parent.width);
             if val.trim().eq_ignore_ascii_case("none")
                 || val
