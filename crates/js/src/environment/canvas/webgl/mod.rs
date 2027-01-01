@@ -1,8 +1,9 @@
-//! Experimental CPU WebGL subset. Handles belong to a single context and
+//! Experimental WebGL subset. Handles belong to a single context and
 //! are identified by object identity, never by script-provided indices.
 use super::*;
 use lumen::embed::WeakObject;
 mod bindings;
+mod gpu;
 mod shader;
 mod surface;
 use surface::{Surface, Vertex};
@@ -99,6 +100,7 @@ struct Buffer {
 }
 struct Gl {
     surface: Surface,
+    lost: bool,
     scissor: Rect,
     error: i32,
     buffers: Pool<Buffer>,
@@ -113,10 +115,14 @@ struct Gl {
 }
 impl Gl {
     fn new(size: [usize; 2]) -> Self {
-        let surface = Surface::new(size);
+        let surface = Surface::new(size, gpu::Gpu::new(size).map(Box::new));
+        if surface.gpu.is_none() && gpu::diagnostics() {
+            eprintln!("WebGL CPU rasterizer");
+        }
         Self {
             scissor: surface.viewport,
             surface,
+            lost: false,
             error: 0,
             buffers: Pool::default(),
             element: None,
@@ -128,6 +134,18 @@ impl Gl {
             array: None,
             current: None,
         }
+    }
+    fn check_loss(&mut self) -> bool {
+        if self.surface.gpu.as_ref().is_some_and(|gpu| gpu.poll_loss()) {
+            self.lose();
+        }
+        self.lost
+    }
+    fn lose(&mut self) {
+        self.surface.gpu = None;
+        self.surface.rgba.fill(0);
+        self.lost = true;
+        self.error = bindings::CONTEXT_LOST_WEBGL;
     }
     fn fail(&mut self, error: i32) -> Js {
         if self.error == 0 {
@@ -206,11 +224,14 @@ impl Gl {
             }
         }
         let mut budget = 16 << 20;
+        let accelerated = self.surface.gpu.is_some();
+        let mut batch = Vec::with_capacity(if accelerated { count } else { 0 });
+        let mut exhausted = false;
         for triangle in indices.as_chunks::<3>().0 {
-            let vertices = std::array::from_fn(|corner| {
+            let inputs = triangle.map(|index| {
                 let mut inputs = [[0., 0., 0., 1.]; MAX_ATTRIBUTES];
                 for (input, attr) in inputs.iter_mut().zip(attrs).filter(|(_, a)| a.enabled) {
-                    let offset = attr.offset + triangle[corner] * attr.stride;
+                    let offset = attr.offset + index * attr.stride;
                     let buffer = &self.buffers[attr.buffer.unwrap()].bytes[offset..];
                     for (slot, bytes) in input
                         .iter_mut()
@@ -220,16 +241,44 @@ impl Gl {
                         *slot = f32::from_ne_bytes(*bytes);
                     }
                 }
+                inputs
+            });
+            let vertices = inputs.map(|inputs| {
                 let eval = |expr: &shader::Expr| expr.eval(&inputs, [0.; 4], [0.; 4]);
                 let position = eval(&p.vertex.output);
+                if accelerated {
+                    // Positions alone are needed for the shared draw budget.
+                    return Vertex {
+                        position,
+                        color: [0.; 4],
+                    };
+                }
                 let varying = p.vertex.varying_out.as_ref().map_or([0.; 4], eval);
                 // The supported fragment expressions are linear in the varying.
                 let color = p.fragment.output.eval(&inputs, varying, p.uniform);
                 Vertex { position, color }
             });
+            let before = budget;
             if !self.surface.draw(vertices, &mut budget) {
-                return self.fail(OUT_OF_MEMORY);
+                exhausted = true;
+                break;
             }
+            if accelerated && before != budget {
+                batch.extend_from_slice(&inputs);
+            }
+        }
+        let bounds = self.surface.bounds();
+        if let Some(gpu) = &mut self.surface.gpu {
+            gpu.draw(
+                p,
+                &batch,
+                self.surface.viewport,
+                bounds,
+                self.surface.depth_test,
+            );
+        }
+        if exhausted {
+            return self.fail(OUT_OF_MEMORY);
         }
         Ok(Undefined)
     }
@@ -309,6 +358,17 @@ pub(super) fn create(ctx: &mut Ctx, el: &Value) -> Js {
                 })?;
                 let canvas = ctx.member_get(&this, "canvas")?;
                 let size = size(ctx, &canvas)?.unwrap_or([0, 0]);
+                if gl.check_loss() {
+                    return Ok(match name {
+                        "isContextLost" => Bool(true),
+                        "getError" => Num(std::mem::take(&mut gl.error).into()),
+                        "__list" => ctx.make_array(vec![]),
+                        "drawingBufferWidth" | "drawingBufferHeight" => Num(0.),
+                        "getAttribLocation" => Num(-1.),
+                        n if n.starts_with("get") || n.starts_with("create") => Null,
+                        _ => Undefined,
+                    });
+                }
                 if gl.surface.size != size {
                     gl.surface.resize(size);
                 }
@@ -316,6 +376,10 @@ pub(super) fn create(ctx: &mut Ctx, el: &Value) -> Js {
                     "drawingBufferWidth" => Ok(Num(size[0] as f64)),
                     "drawingBufferHeight" => Ok(Num(size[1] as f64)),
                     "__list" => {
+                        if !gl.surface.sync() {
+                            gl.lose();
+                            return Ok(ctx.make_array(vec![]));
+                        }
                         let cmd = object(
                             ctx,
                             &[

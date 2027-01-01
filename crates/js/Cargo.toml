@@ -7,10 +7,13 @@ license.workspace = true
 [features]
 # Compatibility flag for callers selecting the former experimental backend.
 default = ["backend-lumen"]
-experimental-webgl = []
+experimental-webgl = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 backend-lumen = []
 
 [dependencies]
+wgpu = { version = "30", optional = true, default-features = false, features = ["std", "wgsl", "vulkan", "metal", "dx12"] }
+pollster = { version = "1", optional = true }
+bytemuck = { version = "1", optional = true }
 # WHATWG TextDecoder label and byte decoding, private to encoding.rs.
 encoding_rs = "0.8"
 unicode-segmentation = "1.13.3"

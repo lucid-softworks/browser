@@ -13,7 +13,7 @@ pub enum Input {
     Uniform(usize),
 }
 #[derive(Clone)]
-pub struct Expr([Input; 4]);
+pub struct Expr(pub(super) [Input; 4]);
 impl Expr {
     pub fn eval(&self, attrs: &[Color; MAX_ATTRIBUTES], varying: Color, uniform: Color) -> Color {
         self.0.map(|input| match input {

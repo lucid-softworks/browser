@@ -15670,6 +15670,82 @@ mod tests {
     }
 
     #[cfg(feature = "experimental-webgl")]
+    fn webgl_depth_fixture(name: &str) -> Engine {
+        let html = r#"<canvas width="17" height="13"></canvas><script>
+            var c=document.querySelector('canvas'), g=c.getContext('webgl'), p=g.createProgram();
+            function stage(kind, source) {
+                var s=g.createShader(kind);
+                g.shaderSource(s,source);
+                g.compileShader(s);
+                g.attachShader(p,s);
+            }
+            stage(g.VERTEX_SHADER,'attribute vec3 xyz; attribute vec4 col; varying vec4 v; void main(){gl_Position=vec4(xyz,1.); v=col;}');
+            stage(g.FRAGMENT_SHADER,'precision highp float; varying vec4 v; void main(){gl_FragColor=v;}');
+            g.linkProgram(p);
+            g.useProgram(p);
+            g.bindBuffer(g.ARRAY_BUFFER,g.createBuffer());
+            g.enableVertexAttribArray(0);
+            g.enableVertexAttribArray(1);
+            g.vertexAttribPointer(0,3,g.FLOAT,false,28,0);
+            g.vertexAttribPointer(1,4,g.FLOAT,false,28,12);
+            g.bindBuffer(g.ELEMENT_ARRAY_BUFFER,g.createBuffer());
+            g.bufferData(g.ELEMENT_ARRAY_BUFFER,new Uint8Array([2,0,1]),g.STATIC_DRAW);
+            function upload(z,b) {
+                g.bufferData(g.ARRAY_BUFFER,new Float32Array([
+                    -1,-1,z, 0,0,b,1, 3,-1,z, 1,0,b,1, -1,3,z, 0,1,b,1]),g.STATIC_DRAW);
+            }
+            function draw(){g.drawElements(g.TRIANGLES,3,g.UNSIGNED_BYTE,0);}
+            function pixel(x,y){
+                var v=new Uint8Array(4);
+                g.readPixels(x,y,1,1,g.RGBA,g.UNSIGNED_BYTE,v);
+                return v.join();
+            }
+            upload(0,0);
+        </script>"#;
+        let (mut e, _) = canvas_render_px(html, name);
+        let renderer = e.console_eval("g.getParameter(g.RENDERER)");
+        match std::env::var("BROWSER_WEBGL_BACKEND").as_deref() {
+            Ok("gpu") => assert_eq!(renderer, "Browser GPU rasterizer"),
+            Ok("cpu") => assert_eq!(renderer, "Browser CPU rasterizer"),
+            _ => (),
+        }
+        e
+    }
+
+    #[cfg(feature = "experimental-webgl")]
+    #[test]
+    fn webgl_indexed_clipping_depth_and_padded_readback() {
+        let mut e = webgl_depth_fixture("browser_webgl_depth.html");
+        assert_eq!(e.console_eval("g.enable(g.DEPTH_TEST);g.viewport(2,1,8,8);draw();upload(.5,1);draw();upload(-2,1);draw();[pixel(3,2),pixel(1,2),pixel(10,2),g.isContextLost(),g.getError()].join()"),
+            "24,24,0,255,0,0,0,0,0,0,0,0,false,0");
+        assert_eq!(e.console_eval("g.enable(g.SCISSOR_TEST);g.scissor(3,2,1,1);g.clear(g.DEPTH_BUFFER_BIT);g.disable(g.SCISSOR_TEST);upload(.5,1);draw();[pixel(3,2),pixel(4,2),g.getError()].join()"),
+            "24,24,255,255,40,24,0,255,0");
+        assert_eq!(e.console_eval("g.drawElements(g.TRIANGLES,65537,g.UNSIGNED_BYTE,0);[g.getError()===g.OUT_OF_MEMORY,pixel(3,2)].join()"), "true,24,24,255,255");
+    }
+
+    #[cfg(feature = "experimental-webgl")]
+    #[test]
+    #[ignore = "manual WebGL frame time benchmark"]
+    fn webgl_repeated_indexed_frames() {
+        let mut e = webgl_depth_fixture("browser_webgl_bench.html");
+        e.console_eval("c.width=512;c.height=512;g.viewport(0,0,512,512)");
+        let frame = "for(var i=0;i<8;i++) draw(); [pixel(128,128),g.getError()].join()";
+        assert_eq!(e.console_eval(frame), "32,32,0,255,0");
+        let mut times = Vec::new();
+        for _ in 0..60 {
+            let start = std::time::Instant::now();
+            assert_eq!(e.console_eval(frame), "32,32,0,255,0");
+            times.push(start.elapsed());
+        }
+        times.sort();
+        eprintln!(
+            "{} median {:?} for 8 draws + readback",
+            e.console_eval("g.getParameter(g.RENDERER)"),
+            times[30]
+        );
+    }
+
+    #[cfg(feature = "experimental-webgl")]
     #[test]
     fn webgl_triangle_matches_canvas_and_lower_left_readback() {
         let html = r#"<body style="margin:0"><canvas width="32" height="32"></canvas><script>
@@ -15796,11 +15872,13 @@ mod tests {
                 r#"
             g.readPixels(0,0,2147483647,2147483647,g.RGBA,g.UNSIGNED_BYTE,new Uint8Array(4));
             c.width=8192; c.height=8192;
-            [g.getError()===g.INVALID_OPERATION,g.drawingBufferWidth,__canvasLists().length].join()
+            [g.getError()===g.INVALID_OPERATION,g.drawingBufferWidth].join()
         "#
             ),
-            "true,0,0"
+            "true,0"
         );
+        // Canvas snapshots are a host-only operation.
+        assert_eq!(e.session.as_ref().unwrap().canvas_lists(), "[]");
         assert_eq!(e.console_eval(r#"
             c.width=4; c.height=4;
             var contexts=[g];

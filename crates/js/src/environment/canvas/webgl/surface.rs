@@ -1,6 +1,6 @@
 //! CPU rasterization in lower-left window coordinates. The canvas consumer
 //! reads top-down rows, whereas readPixels starts at the bottom.
-use super::{Color, Rect};
+use super::{gpu::Gpu, Color, Rect};
 
 #[derive(Clone, Copy)]
 pub(super) struct Vertex {
@@ -9,6 +9,7 @@ pub(super) struct Vertex {
 }
 
 pub(super) struct Surface {
+    pub gpu: Option<Box<Gpu>>,
     pub size: [usize; 2],
     pub rgba: Vec<u8>,
     depth: Vec<f32>,
@@ -24,11 +25,16 @@ fn bytes(c: Color) -> [u8; 4] {
 }
 
 impl Surface {
-    pub fn new([w, h]: [usize; 2]) -> Self {
+    pub fn new([w, h]: [usize; 2], gpu: Option<Box<Gpu>>) -> Self {
         Self {
             size: [w, h],
             rgba: vec![0; 4 * w * h],
-            depth: vec![1.; w * h],
+            depth: if gpu.is_none() {
+                vec![1.; w * h]
+            } else {
+                Vec::new()
+            },
+            gpu,
             viewport: [0, 0, w as i32, h as i32],
             scissor: None,
             depth_test: false,
@@ -37,12 +43,22 @@ impl Surface {
         }
     }
     pub fn resize(&mut self, size: [usize; 2]) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.resize(size);
+        }
         self.size = size;
         let n = size[0] * size[1];
         self.rgba = vec![0; 4 * n];
-        self.depth = vec![1.; n];
+        if self.gpu.is_none() {
+            self.depth = vec![1.; n];
+        }
     }
-    fn bounds(&self) -> [i32; 4] {
+    pub fn sync(&mut self) -> bool {
+        self.gpu
+            .as_mut()
+            .is_none_or(|gpu| gpu.snapshot(&mut self.rgba))
+    }
+    pub fn bounds(&self) -> [i32; 4] {
         let [w, h] = self.size.map(|d| d as i32);
         let [x, y, a, b] = self.scissor.unwrap_or([0, 0, w, h]);
         [
@@ -57,6 +73,14 @@ impl Surface {
     }
     pub fn clear(&mut self, color: bool, depth: bool) {
         let [l, b, r, t] = self.bounds();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.clear(
+                [l, b, r, t],
+                color.then_some(self.clear_color),
+                depth.then_some(self.clear_depth),
+            );
+            return;
+        }
         let c = bytes(self.clear_color);
         for y in b..t {
             for x in l..r {
@@ -130,15 +154,26 @@ impl Surface {
                 clipped.clear();
             }
         }
-        for i in 2..polygon.len() {
-            if !self.raster([polygon[0], polygon[i - 1], polygon[i]], budget) {
+        // A clipped triangle can become a fan. Check the whole fan before
+        // emitting any pixels so both backends stop at the same primitive.
+        let triangles = (2..polygon.len()).map(|i| [polygon[0], polygon[i - 1], polygon[i]]);
+        if polygon.len() > 3 && self.gpu.is_none() {
+            let mut remaining = *budget;
+            for triangle in triangles.clone() {
+                if !self.raster(triangle, &mut remaining, false) {
+                    return false;
+                }
+            }
+        }
+        for triangle in triangles {
+            if !self.raster(triangle, budget, self.gpu.is_none()) {
                 return false;
             }
         }
         true
     }
 
-    fn raster(&mut self, mut v: [Vertex; 3], budget: &mut usize) -> bool {
+    fn raster(&mut self, mut v: [Vertex; 3], budget: &mut usize, paint: bool) -> bool {
         let [x, y, w, h] = self.viewport.map(|n| n as f32);
         for vertex in &mut v {
             let [u, t, z, q] = vertex.position;
@@ -177,6 +212,10 @@ impl Surface {
             return false;
         };
         *budget = left;
+        // Charge the same clipped bounding boxes on either backend.
+        if !paint {
+            return true;
+        }
         for y in bottom..top {
             for x in l..r {
                 let e = edges.map(|(a, b)| edge(a, b, x as f32 + 0.5, y as f32 + 0.5));
@@ -214,7 +253,7 @@ mod tests {
 
     #[test]
     fn webgl_clips_to_frustum_and_depth_tests_interpolated_fragments() {
-        let mut s = Surface::new([4, 4]);
+        let mut s = Surface::new([4, 4], None);
         s.depth_test = true;
         let mut budget = 1024;
         // The long edges lie outside the viewport. At window coordinates
