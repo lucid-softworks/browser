@@ -15,6 +15,7 @@ Untitled Browser parses HTML and CSS, lays out each page and paints it with its 
 [Lumen](https://github.com/lucid-softworks/lumen) runs JavaScript and
 [Rune](https://github.com/anomalyco/rune) draws the desktop controls.
 Default builds render [WebGL 1](docs/experimental-webgl.md) on the CPU.
+The `experimental-webgl` feature enables [WebGL 2](docs/webgl2.md).
 Web platform support is still incomplete, so some sites may look or behave differently.
 
 ## Run Untitled Browser

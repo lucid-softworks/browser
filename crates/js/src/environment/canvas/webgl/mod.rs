@@ -926,7 +926,11 @@ pub(super) fn create(ctx: &mut Ctx, el: &Value, opts: &Value, offscreen: bool) -
     }
     let saved = ctx.member_get(el, "__webgl")?;
     if saved.boolean_value(ctx) {
-        return Ok(saved);
+        return Ok(if lookup(ctx, &saved).is_some() {
+            saved
+        } else {
+            Null
+        });
     }
     let mut options = Options::default();
     if !matches!(opts, Null | Undefined) {
@@ -947,7 +951,11 @@ pub(super) fn create(ctx: &mut Ctx, el: &Value, opts: &Value, offscreen: bool) -
         }
         let saved = ctx.member_get(el, "__webgl")?;
         if saved.boolean_value(ctx) {
-            return Ok(saved);
+            return Ok(if lookup(ctx, &saved).is_some() {
+                saved
+            } else {
+                Null
+            });
         }
         if flag(ctx, el, "__ctx2d")? {
             return Ok(Null);
@@ -1238,6 +1246,17 @@ pub(super) fn snapshot(ctx: &mut Ctx, canvas: &Value) -> Js<Option<Vec<u8>>> {
 pub(super) fn snapshot_in(ctx: &mut Ctx, canvas: &Value, space: &str) -> Js<Option<Vec<u8>>> {
     let obj = ctx.member_get(canvas, "__webgl")?;
     let Some(state) = lookup(ctx, &obj) else {
+        #[cfg(feature = "experimental-webgl")]
+        if obj.as_obj().is_some() {
+            let dims = [
+                int(number(ctx, canvas, "width")?),
+                int(number(ctx, canvas, "height")?),
+            ];
+            if let Some((mut data, source)) = webgl2::snapshot(ctx, &obj, dims) {
+                bitmap::convert(&mut data, source, space);
+                return Ok(Some(data));
+            }
+        }
         return Ok(None);
     };
     let size = size(ctx, canvas)?;

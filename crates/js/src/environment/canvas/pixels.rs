@@ -24,7 +24,7 @@ impl Readbacks {
 
 // Origin cleanliness belongs to the bitmap, not to the mutable display list.
 // A clearRect must not restore it. Replacing the canvas bitmap does.
-fn restricted(ctx: &mut Ctx, obj: &Value) -> bool {
+pub(super) fn restricted(ctx: &mut Ctx, obj: &Value) -> bool {
     host_state(ctx)
         .canvas_pixels
         .borrow()

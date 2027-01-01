@@ -33,7 +33,7 @@ struct Registry {
 struct Entry {
     object: WeakObject,
     interface: &'static str,
-    label: Option<Rc<str>>,
+    label: Option<Value>,
     location: Option<(WeakObject, u64, usize)>,
 }
 
@@ -92,23 +92,28 @@ pub(super) fn install_label(ctx: &mut Ctx) -> Js<()> {
                             | "WebGLFramebuffer"
                             | "WebGLRenderbuffer"
                             | "WebGLVertexArrayObjectOES"
+                            | "WebGLVertexArrayObject"
+                            | "WebGLQuery"
+                            | "WebGLTransformFeedback"
+                            | "WebGLSampler"
+                            | "WebGLSync"
                     )
                 }) {
                     return Err(ctx.make_error("TypeError", "Invalid WebGLObject"));
                 }
                 if set {
                     let label = ctx.coerce_string(arg(args, 0))?;
+                    let label = primitives::decode_lumen_string(&label);
+                    let label = primitives::js_str(ctx, &label);
                     if let Some(entry) = registry.entries.borrow_mut().get_mut(&key) {
                         entry.label = Some(label);
                     }
                     Ok(Undefined)
                 } else {
-                    Ok(Value::str(
-                        registry.entries.borrow()[&key]
-                            .label
-                            .as_deref()
-                            .unwrap_or_default(),
-                    ))
+                    Ok(registry.entries.borrow()[&key]
+                        .label
+                        .clone()
+                        .unwrap_or_else(|| Value::str("")))
                 }
             }),
         )
@@ -129,7 +134,11 @@ pub(in crate::environment::canvas) fn mark(ctx: &Ctx, obj: &Value, interface: &'
     Registry::current(ctx).record(obj, interface, None);
 }
 
-pub(super) fn has_interface(ctx: &Ctx, obj: &Value, interface: &str) -> bool {
+pub(in crate::environment::canvas) fn has_interface(
+    ctx: &Ctx,
+    obj: &Value,
+    interface: &str,
+) -> bool {
     obj.as_obj().is_some_and(|o| {
         Registry::current(ctx)
             .entries

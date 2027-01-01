@@ -262,7 +262,7 @@ pub(super) fn members(ctx: &mut Ctx, obj: &Value, name: &str, init: &Value, bag:
                 Array => ctx.make_array(vec![]),
             };
         }
-        if name == "ToggleEvent" {
+        if matches!(name, "ToggleEvent" | "WebGLContextEvent") {
             if key == "source" {
                 if !matches!(v, Null) {
                     aria::receiver(ctx, &v)?;
@@ -446,6 +446,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                 "returnValue",
                 "cancelBubble",
             ],
+            "WebGLContextEvent" => &["statusMessage"],
             "ToggleEvent" => &["oldState", "newState", "source"],
             "MouseEvent" => &["pageX", "pageY", "offsetX", "offsetY", "x", "y"],
             "CookieChangeEvent" | "ExtendableCookieChangeEvent" => &["changed", "deleted"],
