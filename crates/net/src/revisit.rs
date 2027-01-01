@@ -17,7 +17,7 @@ struct Entry {
     request_cookie: Option<String>,
 }
 static ENTRIES: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
-// Keep the original 64 × 512 KiB aggregate bound. A photograph can
+// Keep the original 64 × 512 KiB aggregate bound. A photograph or font can
 // occupy more than one average slot without raising the resident budget.
 const BODY_BUDGET: usize = 32 * 1024 * 1024;
 pub(super) fn is_image(content_type: &str) -> bool {
@@ -28,7 +28,12 @@ pub(super) fn is_image(content_type: &str) -> bool {
 }
 
 pub(super) fn body_limit(content_type: &str) -> usize {
-    if is_image(content_type) {
+    if is_image(content_type)
+        || content_type
+            .trim_start()
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("font/"))
+    {
         BODY_BUDGET
     } else {
         512 * 1024
@@ -530,6 +535,10 @@ fn explicit_lifetime(resp: &ureq::Response, anonymous_variant: bool) -> Option<u
         let directive = directive.trim();
         if directive.eq_ignore_ascii_case("public") {
             public = true;
+        } else if directive.eq_ignore_ascii_case("immutable") {
+            // Immutable applies only while fresh. It supplies no lifetime
+            // and cannot override a restrictive directive or upstream Age.
+            continue;
         } else if !directive.eq_ignore_ascii_case("must-revalidate") {
             let (name, value) = directive.split_once('=')?;
             let value = value.trim();
@@ -998,8 +1007,28 @@ mod tests {
     }
 
     #[test]
-    fn large_images_share_the_existing_memory_budget() {
+    fn immutable_assets_still_require_freshness() {
+        let fresh = |policy: &str| {
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: font/ttf\r\nCache-Control: public, Immutable, {policy}\r\n\r\n").parse().unwrap();
+            expiry(&response).is_some()
+        };
+        assert!(fresh("max-age=31536000\r\nAge: 5520269"));
+        for policy in [
+            "must-revalidate",
+            "max-age=10\r\nAge: 10",
+            "max-age=60, no-cache",
+            "max-age=60, no-store",
+            "max-age=60, private",
+        ] {
+            assert!(!fresh(policy), "{policy}");
+        }
+    }
+
+    #[test]
+    fn large_images_and_fonts_share_the_existing_memory_budget() {
         assert!(body_limit("image/jpeg") > 863551);
+        assert_eq!(body_limit(" Font/TTF"), BODY_BUDGET);
+        assert_eq!(body_limit("font/woff2"), BODY_BUDGET);
         assert_eq!(body_limit("text/html"), 512 * 1024);
         let entry = |n| Entry {
             path: PathBuf::new(),
