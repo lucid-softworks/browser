@@ -2079,7 +2079,13 @@ pub(crate) fn layout_grid(
                         - d.border.right
                         - d.padding.left
                         - d.padding.right;
-                    let fit = if width > available
+                    // An auto-sized inline grid is still collecting its
+                    // intrinsic width. Its provisional width is not a cap.
+                    let shrink_to_fit = cs.display == style::Display::InlineGrid
+                        && cs.width.is_none()
+                        && cs.width_pct.is_none();
+                    let fit = if !shrink_to_fit
+                        && width > available
                         && !s.grid_template_columns.is_empty()
                         && !cs.width_max_content
                         && !s.width_max_content
