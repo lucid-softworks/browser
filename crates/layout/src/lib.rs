@@ -8100,6 +8100,27 @@ mod tests {
     }
 
     #[test]
+    fn fixed_grid_fit_content_includes_gaps_and_replaced_items_preserve_ratio() {
+        for (align, width, height) in [
+            ("normal", 80., 40.),
+            ("stretch normal", 400., 200.),
+            ("normal stretch", 100., 50.),
+            ("stretch", 100., 200.),
+        ] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, grid, "style", &format!("display:grid;width:fit-content;grid:200px / 100px 50px;gap:5px;place-items:{align}"));
+            let img = doc.append_element(grid, "img");
+            let styles = style::cascade(&doc, &[]);
+            let images = HashMap::from([(img, (80., 40.))]);
+            let tree = layout_document(&doc, &styles, 500., 400., &Stub, &images, None);
+            assert_eq!(rect_of(&tree, grid).width, 155.);
+            let item = rect_of(&tree, img);
+            assert_eq!((item.width, item.height), (width, height), "{align}");
+        }
+    }
+
+    #[test]
     fn abspos_grid_descendant_uses_lines_through_static_wrappers() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");

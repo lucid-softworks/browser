@@ -348,7 +348,11 @@ fn layout_block_beside_floats(
     let border_box = box_sizing_of(boxx, styles) == style::BoxSizing::BorderBox;
     let pb_h = padding.left + padding.right + border.left + border.right;
     let intrinsic_row = style_of(boxx, styles).filter(|cs| {
-        (is_flex_row(cs) || cs.display == style::Display::Block)
+        (is_flex_row(cs)
+            || matches!(
+                cs.display,
+                style::Display::Block | style::Display::Grid | style::Display::InlineGrid
+            ))
             && (cs.width_min_content || cs.width_max_content)
     });
     let tentative_width = match explicit_w {

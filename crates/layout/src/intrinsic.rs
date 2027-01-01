@@ -249,6 +249,33 @@ pub(crate) fn intrinsic_width_for(
         return edges + vertical_block_size(boxx, measurer);
     }
 
+    // Fixed tracks contribute their own breadth even when their items are
+    // empty or overflow. In a vertical grid the rows run along physical x.
+    if let Some(cs) = style_of(boxx, styles)
+        .filter(|s| matches!(s.display, style::Display::Grid | style::Display::InlineGrid))
+    {
+        let (tracks, gap) = if cs.writing_mode == style::WritingMode::HorizontalTb {
+            (&cs.grid_template_columns, cs.column_gap)
+        } else {
+            (&cs.grid_template_rows, cs.row_gap)
+        };
+        if !tracks.is_empty() {
+            if let Some(width) = tracks
+                .iter()
+                .map(|t| match t {
+                    style::TrackSize::Px(w) => Some(*w),
+                    style::TrackSize::FixedRange(min, max) => {
+                        Some(if minimum { *min } else { max.max(*min) })
+                    }
+                    _ => None,
+                })
+                .sum::<Option<f32>>()
+            {
+                return edges + width + gap * (tracks.len() - 1) as f32;
+            }
+        }
+    }
+
     // An auto-sized grid contributes the widest item
     // in each column, not just the largest child across the whole grid.
     if let Some(cs) = style_of(boxx, styles).filter(|cs| {

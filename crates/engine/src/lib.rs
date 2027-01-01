@@ -9251,6 +9251,19 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
     }
 
     #[test]
+    fn synchronous_load_handler_sees_image_dimensions() {
+        let e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}</style>
+            <body onload="if(document.querySelector('img').naturalWidth === 12) document.body.style.background='lime'">
+            <img src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='12'%20height='8'%3E%3C/svg%3E">"#,
+            "synchronous_image_load.html",
+            40,
+            40,
+        );
+        assert_eq!(px_at(&e, 20, 20), (0, 255, 0));
+    }
+
+    #[test]
     fn clipped_image_samples_keep_the_full_destination_origin() {
         let e = load_rendered(
             r#"<!doctype html><style>body{margin:0}div{width:2px;overflow:hidden}

@@ -105,6 +105,10 @@ fn grid_item_width(
         } else {
             width
         }
+    } else if matches!(child.content, BoxContent::Image(_))
+        && item_alignment(cs, parent, true) != "stretch"
+    {
+        child.dimensions.content.width
     } else if cs.width_max_content {
         intrinsic_width(child, styles, measurer) - edges
     } else if cs.width_min_content {
@@ -893,9 +897,10 @@ pub(crate) fn layout_grid(
             // Normal alignment preserves a preferred ratio in a taller row.
             // Explicit stretch still fills the row.
             if item.is_some_and(|s| {
-                (s.aspect_ratio.is_some() || c.style.auto_image_ratio.is_some())
-                    && (s.align_self_css == "normal"
-                        || s.align_self_css == "auto" && cs.align_items_css == "normal")
+                (s.aspect_ratio.is_some()
+                    || c.style.auto_image_ratio.is_some()
+                    || matches!(c.content, BoxContent::Image(_)))
+                    && item_alignment(s, &cs, false) == "normal"
             }) {
                 return style::AlignSelf::FlexStart;
             }
@@ -1014,17 +1019,30 @@ pub(crate) fn layout_grid(
                 .map(|(_, width)| width)
                 .or_else(|| grid_item_width(child, &ccs, w, &cs, styles, measurer))
                 .unwrap_or_else(|| clamp_width(child, (w - edges_h).max(0.), w, styles));
+            let image_ratio = if matches!(child.content, BoxContent::Image(_))
+                && child.dimensions.content.height > 0.
+            {
+                Some(child.dimensions.content.width / child.dimensions.content.height)
+            } else {
+                None
+            };
             child.dimensions.content.width = cw;
             let laid = if matches!(child.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
                 // A percentage width was indefinite when the image was built.
                 // Transfer the resolved cell width before sizing the row, so the
                 // bitmap's unscaled height cannot push following content down.
-                if let Some(ratio) = child.style.auto_image_ratio.filter(|ratio| {
-                    *ratio > 0.
-                        && ccs.width_pct.is_some()
-                        && ccs.height.is_none()
-                        && ccs.height_pct.is_none()
-                }) {
+                if let Some(ratio) = child
+                    .style
+                    .auto_image_ratio
+                    .or(image_ratio)
+                    .filter(|ratio| {
+                        *ratio > 0.
+                            && (ccs.width_pct.is_some()
+                                || item_alignment(&ccs, &cs, true) == "stretch")
+                            && ccs.height.is_none()
+                            && ccs.height_pct.is_none()
+                    })
+                {
                     let height = if ccs.aspect_ratio_auto {
                         cw / ratio
                     } else {
@@ -1407,7 +1425,38 @@ pub(crate) fn layout_grid(
         let edges_h = m.left + m.right + b.left + b.right + pad.left + pad.right;
         let edges_v = m.top + m.bottom + b.top + b.bottom + pad.top + pad.bottom;
         let available = (w - edges_h).max(0.);
-        let cw = item_width.unwrap_or_else(|| clamp_width(child, available, w, styles));
+        let mut cw = item_width.unwrap_or_else(|| clamp_width(child, available, w, styles));
+        // Explicit stretch on one axis of a replaced item transfers its
+        // definite size through the natural ratio to an automatic other axis.
+        if matches!(child.content, BoxContent::Image(_))
+            && ccs.width.is_none()
+            && ccs.width_pct.is_none()
+            && item_alignment(&ccs, &cs, true) != "stretch"
+            && child.dimensions.content.height > 0.
+        {
+            let ratio = child
+                .style
+                .auto_image_ratio
+                .unwrap_or(child.dimensions.content.width / child.dimensions.content.height);
+            let height = ccs
+                .height_pct
+                .map(|pct| pct * h + ccs.height_pct_offset)
+                .or_else(|| {
+                    (ccs.height.is_none()
+                        && item_alignment(&ccs, &cs, false) == "stretch"
+                        && !ccs.margin_auto[0]
+                        && !ccs.margin_auto[2])
+                        .then_some(h - edges_v)
+                });
+            if let Some(height) = height {
+                let height = clamp_height(child, height.max(0.), h, styles);
+                cw = clamp_width(child, height * ratio, w, styles);
+                if ccs.margin_auto[1] || ccs.margin_auto[3] {
+                    resolve_block_margins(child, styles, w, cw, true);
+                }
+            }
+        }
+        let m = child.dimensions.margin;
         let inline_off = if let Some((x, _)) = p.lane {
             let end = occupied_lanes
                 .next_start(p.row..p.row + p.row_span, x)

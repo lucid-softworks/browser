@@ -1206,6 +1206,26 @@ impl Engine {
                     // Start parser-discovered images before stylesheet loading and initial
                     // layout. Only the layout thread selects responsive candidates.
                     let mut image_log = Vec::new();
+                    // A synchronous navigation dispatches load inside start_session.
+                    // Seed parser image metrics before that session starts. Reuse
+                    // the decoded images when reconciling script changes below.
+                    let mut seed_images = PageImages::new();
+                    if !previewed && !painted_prefix {
+                        let batch = prepare_images(
+                            &final_doc,
+                            &base,
+                            &mut image_log,
+                            &mut sources,
+                            &mut seed_images,
+                        );
+                        load_images_cached(
+                            batch,
+                            &base,
+                            &mut image_log,
+                            &mut seed_images,
+                            Some(&self.raster_cache),
+                        );
+                    }
 
                     let (session, mut snapshot, sess_console) = std::thread::scope(|scope| {
                         let mut image_job = None;
@@ -1425,11 +1445,10 @@ impl Engine {
                             navigation_css.recycle(&mut early_styles);
                             self.load_web_fonts_early(&final_doc, &base, &mut navigation_css);
                             let inline_styles = collect_inline_stylesheets(&final_doc, &base);
-                            let no_images: PageImages = HashMap::new();
                             compute_initial_rects(
                                 &final_doc,
                                 &inline_styles,
-                                &no_images,
+                                &seed_images,
                                 self.font.as_ref(),
                                 &self.font_faces,
                                 self.vp_w,
@@ -1492,6 +1511,7 @@ impl Engine {
                         }
                         result
                     });
+                    images.extend(seed_images);
                     console.extend(image_log);
                     console.extend(sess_console);
                     // Page JS can leave stale node ids; drop any out of the arena.
