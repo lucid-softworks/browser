@@ -64,6 +64,13 @@ impl FloatCtx {
     /// The available horizontal band `[left, right]` for content occupying the vertical range
     /// `[y, y + height)`, after subtracting every float that overlaps that range.
     pub(crate) fn band(&self, y: f32, height: f32) -> (f32, f32) {
+        let (left, right) = self.exclusion_edges(y, height);
+        (left, right.max(left))
+    }
+
+    // Keep crossed edges for float placement. A clamped zero-width band
+    // cannot distinguish an empty container from an overflowing float.
+    fn exclusion_edges(&self, y: f32, height: f32) -> (f32, f32) {
         let y0 = y;
         let y1 = y + height.max(0.0);
         let overlaps = |f: &FloatRect| f.top < y1 && f.bottom > y0;
@@ -79,7 +86,7 @@ impl FloatCtx {
                 right = right.min(f.left);
             }
         }
-        (left, right.max(left))
+        (left, right)
     }
 
     /// The smallest float bottom strictly greater than `y` — the next vertical position where the
@@ -124,15 +131,14 @@ impl FloatCtx {
     ) -> (f32, f32) {
         let mut y = min_y;
         let (x, y) = loop {
-            let (l, r) = self.band(y, height);
-            let avail = r - l;
+            let (l, r) = self.exclusion_edges(y, height);
             // Compare the same rounded edge that intrinsic sizing used when summing widths.
             // Subtracting the occupied span can lose enough precision to wrap an exact fit.
-            if l + width <= r || avail >= (self.right_edge - self.left_edge) {
+            if l + width <= r || (l == self.left_edge && r == self.right_edge) {
                 // Fits in this band (or the band is already the full width — nothing more to gain
                 // by dropping further, so place it and let it overflow).
                 let x = match side {
-                    style::Float::Right => (r - width).max(l),
+                    style::Float::Right => r - width,
                     _ => l,
                 };
                 break (x, y);
@@ -142,7 +148,7 @@ impl FloatCtx {
                 None => {
                     // No float extends below; place flush to the side at this y.
                     let x = match side {
-                        style::Float::Right => (r - width).max(l),
+                        style::Float::Right => r - width,
                         _ => l,
                     };
                     break (x, y);
@@ -170,5 +176,18 @@ impl FloatCtx {
             .chain(self.rights[self.inherited_right..].iter())
             .map(|f| f.bottom)
             .fold(fallback, f32::max)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn overflowing_floats_wrap_in_zero_width_containers() {
+        for side in [style::Float::Left, style::Float::Right] {
+            let mut floats = super::FloatCtx::new(10., 10.);
+            assert_eq!(floats.place(50., 50., 0., side).1, 0.);
+            assert_eq!(floats.place(50., 50., 0., side).1, 50.);
+            assert_eq!(floats.max_bottom(0.), 100.);
+        }
     }
 }
