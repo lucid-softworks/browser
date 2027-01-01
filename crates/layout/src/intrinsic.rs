@@ -738,6 +738,40 @@ pub(crate) fn vertical_atomic_metrics(
         if let Some(w) = atomic(child) {
             return Some((w, w / 2., w / 2.));
         }
+        // A scroll container exports its descendant's line baseline,
+        // clamped to its own border box even for negative margins.
+        if boxx.style.clips_overflow
+            && cs.display == style::Display::Block
+            && display_of(child, styles) == style::Display::Block
+        {
+            let d = &boxx.dimensions;
+            let left = d.border.left + d.padding.left;
+            let right = d.border.right + d.padding.right;
+            let width = explicit_width(boxx, styles)?
+                - if cs.box_sizing == style::BoxSizing::BorderBox {
+                    left + right
+                } else {
+                    0.
+                };
+            let (extent, first, last) = vertical_atomic_metrics(child, styles, measurer)?;
+            let inner = &child.dimensions;
+            let (start, end, offset) = if cs.writing_mode.block_reversed() {
+                (
+                    right,
+                    left,
+                    inner.margin.right + inner.border.right + inner.padding.right,
+                )
+            } else {
+                (
+                    left,
+                    right,
+                    inner.margin.left + inner.border.left + inner.padding.left,
+                )
+            };
+            let first = (offset + first).clamp(-start, width.max(0.) + end);
+            let last = (width - offset - extent + last).clamp(-end, width.max(0.) + start);
+            return Some((width.max(0.), first, last));
+        }
     }
     if !matches!(
         cs.display,
