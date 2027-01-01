@@ -155,7 +155,7 @@ fn order_context(root: &mut LayoutBox, styles: &HashMap<dom::NodeId, style::Comp
         OverflowClips::default(),
         (&mut Vec::new(), &mut Vec::new()),
         None,
-        (0., 0.),
+        (0., 0., None),
     );
 }
 
@@ -166,7 +166,7 @@ fn order_subtree(
     clips: OverflowClips,
     (overlays, clipped): (&mut Vec<LayoutBox>, &mut Vec<LayoutBox>),
     mut escape: Option<&mut Vec<LayoutBox>>,
-    (mut dx, mut dy): (f32, f32),
+    (mut dx, mut dy, inline_bottom): (f32, f32, Option<f32>),
 ) {
     use style::{Display, Position};
     // Resolve translations once, after normal flow has determined the border box.
@@ -191,6 +191,10 @@ fn order_subtree(
             Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
         )
     });
+    // An anonymous wrapper groups inline runs between block siblings,
+    // but the enclosing block still limits a sticky inline's movement.
+    let bottom =
+        inline_bottom.unwrap_or(boxx.dimensions.content.y + boxx.dimensions.content.height);
     let positioned_parent = crate::position_of(boxx, styles) != Position::Static;
     // A positioned clip contains absolute descendants. Collect overlays here
     // so they can stack across siblings without escaping the padding box.
@@ -251,6 +255,7 @@ fn order_subtree(
         // An absolute overlay whose containing block is inside the clip
         // can stack above later sections, but must stay under that clip.
         let mut local = Vec::new();
+        let line_wrapper = !item_parent && matches!(child.content, crate::BoxContent::Anonymous);
         order_subtree(
             child,
             styles,
@@ -265,14 +270,13 @@ fn order_subtree(
                 },
             ),
             child_escape,
-            (dx, dy),
+            (dx, dy, line_wrapper.then_some(bottom)),
         );
         // A positive z-index can lift a sticky box out of its containing
         // block. Record its limit before the paint tree loses that ancestry.
         if position == Position::Sticky {
             let mb = child.dimensions.margin_box();
-            let containing = boxx.dimensions.content;
-            child.sticky_travel = (containing.y + containing.height - mb.y - mb.height).max(0.);
+            child.sticky_travel = (bottom - mb.y - mb.height).max(0.);
         }
         // Overflow alone does not trap viewport-fixed overlays. Forward them
         // to the stacking context even when other overlays stay in this clip.

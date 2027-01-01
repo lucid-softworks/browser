@@ -5906,6 +5906,31 @@ mod tests {
     }
 
     #[test]
+    fn sticky_inline_control_uses_the_block_beyond_its_anonymous_line() {
+        let mut doc = dom::Document::new();
+        doc.quirks_mode = false;
+        let parent = doc.append_element(doc.root(), "div");
+        let control = doc.append_element(parent, "input");
+        let content = doc.append_element(parent, "div");
+        set_attr(
+            &mut doc,
+            control,
+            "style",
+            "position:sticky;top:0;z-index:1",
+        );
+        set_attr(&mut doc, content, "style", "height:1200px");
+        let styles = style::cascade(&doc, &[]);
+        let mut tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        let mut paths = viewport_sticky_paths(&tree, &styles, 200., 1.);
+        let initial = rect_of(&tree, control);
+        let limit = rect_of(&tree, parent).height - initial.height;
+        for (scroll, expected) in [(760., 760.), (1600., limit), (0., initial.y)] {
+            offset_sticky_boxes(&mut tree, &mut paths, &styles, scroll);
+            assert_eq!(rect_of(&tree, control).y, expected);
+        }
+    }
+
+    #[test]
     fn sticky_start_insets_never_pull_oversized_boxes_backwards() {
         let mut doc = dom::Document::new();
         let parent = doc.append_element(doc.root(), "div");
