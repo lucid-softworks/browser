@@ -1316,6 +1316,40 @@ mod tests {
     }
 
     #[test]
+    fn adopted_sheet_edits_reach_each_root_after_removal_and_readoption() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const sheet = new CSSStyleSheet();
+            sheet.replaceSync(":host { color: red; }");
+            const roots = Array.from({length: 2}, () => {
+                const host = document.body.appendChild(document.createElement("div"));
+                const root = host.attachShadow({mode:"open"});
+                root.adoptedStyleSheets = [sheet];
+                return root;
+            });
+            const mirrors = Array.from(document.querySelectorAll("style[data-adopted-stylesheets]"));
+            const both = s => mirrors.every(m => m.textContent.includes(s));
+            const results = [mirrors.length, both("red"), mirrors[0].textContent !== mirrors[1].textContent];
+            sheet.cssRules[0].style.setProperty("color", "blue");
+            results.push(both("blue"));
+            for (const root of roots) root.adoptedStyleSheets = [];
+            sheet.insertRule(".extra { color: green; }", 1);
+            for (const root of roots) root.adoptedStyleSheets = [sheet];
+            results.push(both("green"));
+            sheet.deleteRule(1);
+            results.push(mirrors.every(m => !m.textContent.includes("green")));
+            results.join("|")
+            "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("2|true|true|true|true|true"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn shadow_sheets_stay_live_and_validate_adoption_atomically() {
         let out = env_eval(
             "https://example.com/",

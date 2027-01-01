@@ -62,7 +62,15 @@ fn refresh(ctx: &mut Ctx, host: &Value) -> Js {
         if flag(ctx, &sheet, "disabled")? {
             continue;
         }
-        let text = field(ctx, &sheet, "cssText")?;
+        // Serialize a shared sheet once per edit. The host selector is
+        // root-specific, so apply scoping only after reading the cached text.
+        let text = if let cached @ Value::Str(_) = ctx.member_get(&sheet, "__adoptedText")? {
+            ctx.coerce_string(&cached)?
+        } else {
+            let text = field(ctx, &sheet, "cssText")?;
+            hidden(ctx, &sheet, "__adoptedText", Value::str(text.as_ref()))?;
+            text
+        };
         css.push(if let Value::Str(s) = &sel {
             scoped(&text, s)
         } else {
