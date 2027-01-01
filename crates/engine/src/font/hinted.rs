@@ -44,7 +44,53 @@ struct CachedFace {
     sizes: Vec<HintingInstance>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MaskKey {
+    face: CacheKey,
+    id: u16,
+    size: u32,
+    phase: u32,
+    bold: bool,
+}
+
 pub(super) fn rasterize(
+    source: &super::OutlineFont,
+    id: u16,
+    px: f32,
+    advance: f32,
+    dx: f32,
+    bold: bool,
+) -> Option<GlyphBitmap> {
+    // Keep frequently repainted text masks on the paint thread. Cache only
+    // small glyphs and bound their total coverage storage to 2 MiB.
+    thread_local! {
+        static MASKS: std::cell::RefCell<std::collections::HashMap<MaskKey, GlyphBitmap>> =
+            std::cell::RefCell::default();
+    }
+    let key = MaskKey {
+        face: source.font_ref().key,
+        id,
+        size: px.to_bits(),
+        phase: dx.to_bits(),
+        bold,
+    };
+    if let Some(mut hit) = MASKS.with_borrow(|m| m.get(&key).cloned()) {
+        hit.advance = advance;
+        return Some(hit);
+    }
+    let bitmap = render_mask(source, id, px, advance, dx, bold)?;
+    if bitmap.coverage.capacity() <= 1024 {
+        MASKS.with_borrow_mut(|m| {
+            if m.len() >= 2048 {
+                m.clear();
+            }
+            m.insert(key, bitmap.clone());
+        });
+    }
+    Some(bitmap)
+}
+
+fn render_mask(
     source: &super::OutlineFont,
     id: u16,
     px: f32,
@@ -202,5 +248,10 @@ fn light_hinting_keeps_layout_advances_and_rescales_stems() {
         let shifted = font.rasterize_offset('ก', px, 0.25).unwrap();
         assert_eq!(shifted.advance, glyph.advance);
         assert_ne!(shifted.coverage, glyph.coverage);
+        let bold = font.rasterize_bold_offset('ก', px, 0.).unwrap();
+        assert_ne!(bold.coverage, glyph.coverage);
+        let again = font.rasterize('ก', px).unwrap();
+        assert_eq!(again.coverage, glyph.coverage);
+        assert_eq!(again.advance, glyph.advance);
     }
 }

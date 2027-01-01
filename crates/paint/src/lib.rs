@@ -650,6 +650,7 @@ fn blend_over(dst: &mut [u8], src: Color) {
 
 /// A rasterized glyph: a coverage (alpha) bitmap plus where to place it relative to the
 /// pen position and how far to advance afterwards. Units are device pixels.
+#[derive(Clone)]
 pub struct GlyphBitmap {
     pub width: usize,
     pub height: usize,
