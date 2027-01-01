@@ -599,6 +599,84 @@ fn endpoints(frames: &[css::Rule]) -> Option<(&css::Rule, &css::Rule)> {
     .then_some((from, to))
 }
 
+/// CSS animations contribute at local time zero before the first
+/// rendering update. Keep the endpoints for neutral and additive effects.
+pub(crate) fn initial_grid_effects(
+    style: &ComputedStyle,
+    frames: &[css::Rule],
+) -> Vec<(String, dom::KeyframeSample)> {
+    let (Some((from, to)), Some(t)) = (endpoints(frames), progress(style, 0.)) else {
+        return Vec::new();
+    };
+    grid_effects(from, to, t)
+}
+
+fn grid_effects(from: &css::Rule, to: &css::Rule, t: f32) -> Vec<(String, dom::KeyframeSample)> {
+    let mut result = Vec::new();
+    for name in [
+        "grid-template-columns",
+        "grid-template-rows",
+        "fit-tolerance",
+    ] {
+        let find = |rule: &css::Rule, key: &str| {
+            rule.declarations
+                .iter()
+                .rev()
+                .find(|(p, _)| p == key)
+                .map(|(_, v)| v.clone())
+        };
+        let endpoints = [from, to].map(|r| find(r, name));
+        if endpoints.iter().all(Option::is_none) {
+            continue;
+        }
+        let additive = [from, to].map(|r| {
+            matches!(
+                find(r, "animation-composition").as_deref(),
+                Some("add" | "accumulate")
+            )
+        });
+        result.push((
+            name.into(),
+            dom::KeyframeSample {
+                endpoints,
+                additive,
+                progress: t,
+            },
+        ));
+    }
+    result
+}
+
+pub(crate) fn sample_grid_effect(
+    name: &str,
+    sample: &dom::KeyframeSample,
+    style: &ComputedStyle,
+    parent: &ComputedStyle,
+) -> String {
+    let underlying = style.get_property(name);
+    let [a, b] = [0, 1].map(|i| {
+        let Some(value) = sample.endpoints[i].as_ref() else {
+            return underlying.clone();
+        };
+        if value == "inherit" {
+            return parent.get_property(name);
+        }
+        if sample.additive[i] && matches!(name, "grid-template-columns" | "grid-template-rows") {
+            if let Some(added) = mix_grid_tracks(&underlying, value, 1., style.font_size, true) {
+                return added;
+            }
+        }
+        value.clone()
+    });
+    interpolate_css(name, &a, &b, sample.progress, style.font_size).unwrap_or_else(|| {
+        if sample.progress < 0.5 {
+            a
+        } else {
+            b
+        }
+    })
+}
+
 /// A paused animation starts at local time zero. Sample registered length
 /// variables before resolving declarations that reference them.
 pub(crate) fn paused_values(
@@ -612,6 +690,12 @@ pub(crate) fn paused_values(
     from.declarations
         .iter()
         .filter_map(|(prop, a)| {
+            if matches!(
+                prop.as_str(),
+                "grid-template-columns" | "grid-template-rows" | "fit-tolerance"
+            ) {
+                return None;
+            }
             let b = &to.declarations.iter().rev().find(|(p, _)| p == prop)?.1;
             let value = if registered
                 .iter()
@@ -966,6 +1050,11 @@ impl Animations {
                         sample.shadow = Some(style.get_property("box-shadow"));
                     }
                 }
+                for (name, effect) in grid_effects(from, to, t) {
+                    let value = sample_grid_effect(&name, &effect, style, &a);
+                    let color = style.color;
+                    apply_declaration(style, &name, &value, &a, color, color, None);
+                }
                 self.sampled.insert(id, sample);
             }
         }
@@ -973,6 +1062,16 @@ impl Animations {
             playback.cancel(id, now, &mut self.pending);
         }
     }
+}
+
+#[test]
+fn negative_delay_samples_grid_keyframes_before_first_render() {
+    let doc = html::parse("<div></div>");
+    let sheet=css::parse("@keyframes columns {from {grid-template-columns:20px 1fr} to {grid-template-columns:40px 2fr}} div {animation:columns 100s linear -50s;}");
+    let styles = crate::cascade(&doc, &[sheet]);
+    assert!(styles
+        .values()
+        .any(|s| s.get_property("grid-template-columns") == "30px 1.5fr"));
 }
 
 #[test]
