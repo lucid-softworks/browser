@@ -376,8 +376,50 @@ pub(crate) fn layout_inline_children(
         lines.truncate(limit);
         let line = &mut lines[limit - 1];
         let indent = if limit == 1 { text_indent } else { 0. };
-        if line.width + ellipsis_width > band(line.top).1 - indent {
-            let (count, width, height, max_font_size) = last_break;
+        let available = band(line.top).1 - indent - ellipsis_width;
+        if line.width > available {
+            let (mut count, mut width, mut height, mut max_font_size) = last_break;
+            // The clamp marker can cut through a word even when normal
+            // wrapping cannot. Keep the original space and inline offset
+            // only when at least one complete grapheme still fits.
+            if let Some((
+                InlineItem::Word {
+                    text,
+                    style,
+                    trailing,
+                    ..
+                },
+                x,
+            )) = line.items.get_mut(count)
+            {
+                let ends: Vec<_> = crate::grapheme_indices(text)
+                    .map(|(start, cluster)| start + cluster.len())
+                    .collect();
+                let measure = |end| {
+                    run_width(
+                        measurer,
+                        &text[..end],
+                        style.font_size,
+                        style.font_weight,
+                        style.letter_spacing,
+                        style.font_family.as_deref(),
+                    )
+                };
+                let fits = ends.partition_point(|&end| *x + measure(end) <= available);
+                if fits > 0 {
+                    let end = ends[fits - 1];
+                    width = *x + measure(end);
+                    text.truncate(end);
+                    *trailing = 0.;
+                    count += 1;
+                    height = height
+                        .max(style.line_height.unwrap_or_else(|| {
+                            measurer.line_height(style.font_size, style.font_family.as_deref())
+                        }))
+                        .max(text_strut);
+                    max_font_size = max_font_size.max(style.font_size);
+                }
+            }
             line.items.truncate(count);
             line.width = width;
             line.height = height;
