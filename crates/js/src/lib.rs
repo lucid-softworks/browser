@@ -5520,6 +5520,29 @@ mod tests {
     }
 
     #[test]
+    fn computed_grid_gap_aliases_survive_grid_reset() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const box = document.createElement('div');
+            document.body.appendChild(box);
+            box.style.cssText='display:grid;grid-row-gap:20px;grid-column-gap:10px';
+            box.style.grid='auto / auto';
+            const s=getComputedStyle(box);
+            [s.gridGap,s.gridRowGap,s['grid-column-gap'],s.gap].join("|")
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("20px 10px|20px|10px|20px 10px")
+        );
+    }
+
+    #[test]
     fn computed_grid_item_minimum_skips_contents_ancestors() {
         let (doc, _) = doc_with_body("");
         let (_, out) = run_with_dom(doc,vec![r#"

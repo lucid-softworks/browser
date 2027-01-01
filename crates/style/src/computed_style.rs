@@ -922,6 +922,9 @@ impl ComputedStyle {
             "order" => self.order.to_string(),
 
             // --- gaps ---
+            "grid-gap" => self.get_property("gap"),
+            "grid-row-gap" => self.get_property("row-gap"),
+            "grid-column-gap" => self.get_property("column-gap"),
             "row-gap" if self.row_gap_normal => "normal".into(),
             "column-gap" if self.column_gap_normal => "normal".into(),
             "row-gap" | "column-gap" => {
