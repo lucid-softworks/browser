@@ -537,38 +537,61 @@ pub(crate) fn layout_inline_children(
             let line = &mut lines[limit - 1];
             let indent = if limit == 1 { text_indent } else { 0. };
             let available = band(line.top, line.height).1 - indent - ellipsis_width;
+            // Hanging pre-wrap spaces are outside the last usable break.
+            while let Some((InlineItem::Word { text, style, .. }, x)) = line.items.last() {
+                if style.white_space != style::WhiteSpace::PreWrap
+                    || !text.chars().all(is_collapsible_space)
+                {
+                    break;
+                }
+                line.width = *x;
+                line.items.pop();
+            }
             if line.width > available {
                 let (mut count, mut width, mut height, mut max_font_size) = line.last_break;
-                // The clamp marker can cut through a word even when normal
-                // wrapping cannot. Keep the original space and inline offset
-                // only when at least one complete grapheme still fits.
-                if let Some((
-                    InlineItem::Word {
-                        text,
-                        style,
-                        trailing,
-                        ..
-                    },
-                    x,
-                )) = line.items.get_mut(count)
-                {
-                    let ends: Vec<_> = crate::grapheme_indices(text)
-                        .map(|(start, cluster)| start + cluster.len())
-                        .collect();
-                    let measure = |end| run_width(measurer, &text[..end], style);
-                    let fits = ends.partition_point(|&end| *x + measure(end) <= available);
-                    if fits > 0 {
-                        let end = ends[fits - 1];
-                        width = *x + measure(end);
-                        text.truncate(end);
-                        *trailing = 0.;
+                // Prefer the last legal wrap. With no fitting break, keep as
+                // many complete graphemes as possible, including across inline
+                // runs in a nowrap sequence.
+                if count == 0 {
+                    while let Some((item, x)) = line.items.get(count) {
+                        let (w, fs, h, _) = item.metrics(measurer);
+                        if *x + w > available {
+                            break;
+                        }
                         count += 1;
-                        height = height
-                            .max(style.line_height.unwrap_or_else(|| {
-                                measurer.line_height(style.font_size, style.font_family.as_deref())
-                            }))
-                            .max(text_strut);
-                        max_font_size = max_font_size.max(style.font_size);
+                        width = *x + w;
+                        height = height.max(h);
+                        max_font_size = max_font_size.max(fs);
+                    }
+                    if let Some((
+                        InlineItem::Word {
+                            text,
+                            style,
+                            trailing,
+                            ..
+                        },
+                        x,
+                    )) = line.items.get_mut(count)
+                    {
+                        let ends: Vec<_> = crate::grapheme_indices(text)
+                            .map(|(start, cluster)| start + cluster.len())
+                            .collect();
+                        let measure = |end| run_width(measurer, &text[..end], style);
+                        let fits = ends.partition_point(|&end| *x + measure(end) <= available);
+                        if fits > 0 {
+                            let end = ends[fits - 1];
+                            width = *x + measure(end);
+                            text.truncate(end);
+                            *trailing = 0.;
+                            count += 1;
+                            height = height
+                                .max(style.line_height.unwrap_or_else(|| {
+                                    measurer
+                                        .line_height(style.font_size, style.font_family.as_deref())
+                                }))
+                                .max(text_strut);
+                            max_font_size = max_font_size.max(style.font_size);
+                        }
                     }
                 }
                 line.items.truncate(count);
@@ -580,6 +603,15 @@ pub(crate) fn layout_inline_children(
             // word belongs to a differently styled span.
             let mut style = boxx.style.clone();
             clear_box_effects(&mut style);
+            if line.items.is_empty() {
+                line.height = style.line_height.unwrap_or_else(|| {
+                    measurer.line_height(style.font_size, style.font_family.as_deref())
+                });
+                line.max_font_size = style.font_size;
+                line.empty_strut = LineStrut::default();
+            }
+            // The marker contributes no additional leading to the line, but
+            // paints on the same baseline as the root inline's strut.
             let ellipsis = InlineItem::Word {
                 text: marker,
                 style: Rc::new(style),
@@ -589,11 +621,8 @@ pub(crate) fn layout_inline_children(
                 leading: 0.,
                 trailing: 0.,
             };
-            let (_, fs, h, _) = ellipsis.metrics(measurer);
             line.items.push((ellipsis, line.width));
             line.width += ellipsis_width;
-            line.height = line.height.max(h);
-            line.max_font_size = line.max_font_size.max(fs);
         }
     }
 
@@ -618,6 +647,12 @@ pub(crate) fn layout_inline_children(
                 ..
             } = item
             {
+                if boxx.style.text_ellipsis.is_some() {
+                    Rc::make_mut(style)
+                        .extras
+                        .get_or_insert_with(Default::default)
+                        .overflow_marker_color = Some(color);
+                }
                 if style.vertical_align == style::VerticalAlign::Baseline
                     && align != style::VerticalAlign::Baseline
                 {

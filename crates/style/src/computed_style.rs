@@ -187,6 +187,7 @@ impl Default for ComputedStyle {
             first_letter: None,
             modal_backdrop: None,
             before: None,
+            scroll_buttons: None,
             marker_group: None,
             scroll_marker: None,
             current_marker: None,

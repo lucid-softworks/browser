@@ -16,6 +16,38 @@ pub(crate) fn quoted_marker(value: &str) -> Option<String> {
     Some(crate::serialize::serialize_css_string(&text))
 }
 
+/// Resolve the end marker to a single inline string. Segment breaks between
+/// wide East Asian characters (except Hangul syllables) leave no space.
+pub fn text_marker(input: &str) -> Option<String> {
+    let parts = css::split_top_level(input, ' ');
+    let value = parts.last()?;
+    match value.as_str() {
+        "ellipsis" => Some("…".into()),
+        "clip" => None,
+        _ => {
+            let decoded = crate::parse_props::parse_content(value)?;
+            let wide = |c: char| matches!(c, '\u{3400}'..='\u{4dff}' | '\u{4e00}'..='\u{9fff}' | '\u{3000}'..='\u{30ff}' | '\u{ff01}'..='\u{ff60}' | '\u{20000}'..='\u{3ffff}');
+            let mut out = String::new();
+            let mut pending = false;
+            for ch in decoded.chars() {
+                if matches!(
+                    ch,
+                    '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+                ) {
+                    pending = true;
+                    continue;
+                }
+                if pending && !(wide(ch) && out.ends_with(wide)) {
+                    out.push(' ');
+                }
+                out.push(ch);
+                pending = false;
+            }
+            Some(out)
+        }
+    }
+}
+
 pub fn initial(name: &str) -> Option<&'static str> {
     match name {
         "scroll-axis-lock" | "scrollbar-gutter" => Some("auto"),
@@ -99,6 +131,9 @@ fn clip_margin(input: &str, font_size: Option<f32>) -> Option<String> {
 
 #[test]
 fn overflow_values() {
+    assert_eq!(text_marker(r#""Hi\A\AHi""#).as_deref(), Some("Hi Hi"));
+    assert_eq!(text_marker(r#""你好\A你好""#).as_deref(), Some("你好你好"));
+    assert_eq!(text_marker("clip ellipsis").as_deref(), Some("…"));
     assert_eq!(
         value("scroll-marker-group", "before", Some(16.)).as_deref(),
         Some("before links")

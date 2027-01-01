@@ -380,15 +380,16 @@ pub(crate) fn scale_alpha(a: u8, opacity: f32) -> u8 {
 }
 
 /// Fit an end marker without splitting combining sequences or emoji.
-fn ellipsize(
-    text: &str,
+fn ellipsize<'a>(
+    text: &'a str,
     available: f32,
+    marker_width: f32,
     font: &dyn GlyphRasterizer,
     px: f32,
     spacing: f32,
     word_spacing: f32,
-) -> String {
-    let mut width = font.advance('…', px);
+) -> &'a str {
+    let mut width = marker_width;
     let mut previous = None;
     for (start, cluster) in layout::grapheme_indices(text) {
         for ch in cluster.chars() {
@@ -407,12 +408,12 @@ fn ellipsize(
         if width > available {
             // When the first character cannot fit with the marker, clip it instead.
             if start == 0 {
-                return cluster.to_owned();
+                return cluster;
             }
-            return format!("{}…", &text[..start]);
+            return &text[..start];
         }
     }
-    text.to_owned()
+    text
 }
 
 /// Paint a box, multiplying every painted alpha by `effective_opacity` (the product of this
@@ -443,7 +444,7 @@ pub(crate) fn paint_box_opacity(
     // colors backplate spans (the WPT refs paint a full-width Canvas block behind each text line,
     // not just the glyph run).
     line_x: (f32, f32),
-    ellipsis_end: Option<f32>,
+    ellipsis_end: Option<(f32, &layout::PaintStyle)>,
     inherited_fill: Option<&dyn Fn(i32, i32) -> Color>,
     sel_styles: &HashMap<dom::NodeId, SelStyle>,
     mut collector: Option<&mut Collector<'_>>,
@@ -1265,18 +1266,28 @@ pub(crate) fn paint_box_opacity(
                 }
                 // Only shorten painted glyphs. Selection, copying and scroll geometry
                 // continue to use the original text and its full advance.
-                let shortened = ellipsis_end
-                    .filter(|end| dx + content.width * sx > *end)
-                    .map(|end| {
-                        ellipsize(
-                            s,
-                            end - dx,
-                            &font,
-                            fs,
-                            b.style.letter_spacing * scale,
-                            b.style.word_spacing * scale,
-                        )
-                    });
+                let overflow =
+                    ellipsis_end.filter(|(end, _)| dx + content.width * sx > *end && dx < *end);
+                let shortened = overflow.map(|(end, owner)| {
+                    let marker = owner.text_ellipsis.as_deref().unwrap_or_default();
+                    let width = fonts.measure_width(
+                        marker,
+                        owner.font_size * scale,
+                        owner.font_weight,
+                        owner.font_family.as_deref(),
+                        owner.kerning,
+                    ) + marker.chars().count() as f32 * owner.letter_spacing * scale;
+
+                    ellipsize(
+                        s,
+                        end - dx,
+                        width,
+                        &font,
+                        fs,
+                        b.style.letter_spacing * scale,
+                        b.style.word_spacing * scale,
+                    )
+                });
                 if let Some(layers) = &b.style.text_shadows {
                     for shadow in layers.iter().rev() {
                         let c = shadow.color;
@@ -1292,7 +1303,7 @@ pub(crate) fn paint_box_opacity(
                             draw_run_with_fill(
                                 fb,
                                 &font,
-                                shortened.as_deref().unwrap_or(s),
+                                shortened.unwrap_or(s),
                                 x,
                                 y,
                                 fs,
@@ -1339,7 +1350,7 @@ pub(crate) fn paint_box_opacity(
                 let end_x = draw_run_with_fill(
                     fb,
                     &font,
-                    shortened.as_deref().unwrap_or(s),
+                    shortened.unwrap_or(s),
                     x,
                     baseline,
                     fs,
@@ -1352,6 +1363,39 @@ pub(crate) fn paint_box_opacity(
                     underline.as_mut().filter(|_| b.style.skip_ink),
                     false,
                 );
+                if let Some((_, owner)) = overflow {
+                    let marker = owner.text_ellipsis.as_deref().unwrap_or_default();
+                    let face = fonts
+                        .pick(owner.font_family.as_deref(), owner.font_weight)
+                        .with_kerning(owner.kerning);
+                    // A text-overflow marker participates in ::first-line.
+                    let (r, g, b) = vlink(
+                        extras
+                            .and_then(|e| e.overflow_marker_color)
+                            .map_or(owner.color, |c| (c.r, c.g, c.b)),
+                    );
+                    draw_run_with_fill(
+                        fb,
+                        &face,
+                        marker,
+                        end_x,
+                        baseline,
+                        owner.font_size * scale,
+                        Color {
+                            r,
+                            g,
+                            b,
+                            a: scale_alpha(owner.color_alpha, opacity),
+                        },
+                        face.synthetic_bold(),
+                        owner.italic,
+                        owner.letter_spacing * scale,
+                        owner.word_spacing * scale,
+                        None,
+                        None,
+                        false,
+                    );
+                }
                 let run_w = (end_x - x).max(0.0);
                 // A highlight pseudo (`::highlight(name)`/`::selection`) may carry its own underline.
                 if run_w > 0.0 {
@@ -1385,7 +1429,7 @@ pub(crate) fn paint_box_opacity(
                         line.paint(
                             fb,
                             x - b.style.underline_leading * scale,
-                            end_x.min(ellipsis_end.unwrap_or(f32::INFINITY)),
+                            end_x.min(ellipsis_end.map_or(f32::INFINITY, |(end, _)| end)),
                             color,
                         );
                     }
@@ -1755,8 +1799,11 @@ pub(crate) fn paint_box_opacity(
             sel_ranges,
             run_idx,
             line_x,
-            if b.style.overflow_clip_axes()[0] && b.style.text_ellipsis && xf.is_axis_aligned() {
-                Some(xf.apply(content.x + content.width, content.y).0)
+            if b.style.overflow_clip_axes()[0]
+                && b.style.text_ellipsis.is_some()
+                && xf.is_axis_aligned()
+            {
+                Some((xf.apply(content.x + content.width, content.y).0, &b.style))
             } else if matches!(
                 b.content,
                 layout::BoxContent::Anonymous | layout::BoxContent::Inline

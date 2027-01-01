@@ -2314,6 +2314,7 @@ pub(crate) fn compute_element_style<'a>(
         first_letter: None,
         modal_backdrop: None,
         before: None,
+        scroll_buttons: None,
         marker_group: None,
         scroll_marker: None,
         current_marker: None,
@@ -2466,6 +2467,7 @@ pub(crate) fn compute_element_style<'a>(
         Vec::new();
     let mut after_matches: Vec<(u8, u32, usize, &'a [(String, String)], Option<&'a str>)> =
         Vec::new();
+    let mut button_matches = Vec::new();
     let mut group_matches = Vec::new();
     let mut marker_matches = Vec::new();
     let mut current_matches = Vec::new();
@@ -2492,6 +2494,9 @@ pub(crate) fn compute_element_style<'a>(
             index.rules[entry.order].base_url.as_deref(),
         );
         match &entry.compiled.pseudo_element {
+            Some(PseudoElement::Other(key)) if key.starts_with("scroll-button(") => {
+                button_matches.push((key.clone(), rule));
+            }
             Some(PseudoElement::Other(key)) if key == "scroll-marker-group" => {
                 group_matches.push(rule)
             }
@@ -3435,6 +3440,56 @@ pub(crate) fn compute_element_style<'a>(
         current_matches.extend(marker_matches);
         style.current_marker = cascade_pseudo(&style, Some(el), &current_matches, &vars);
     }
+    if !button_matches.is_empty() {
+        // These are siblings of the scroller in logical tree order. Button
+        // defaults enter at UA origin, below any author declarations.
+        static DEFAULTS: std::sync::LazyLock<Vec<(String, String)>> =
+            std::sync::LazyLock::new(|| {
+                [
+                    ("display", "inline-block"),
+                    ("box-sizing", "border-box"),
+                    ("border", "1px solid #767676"),
+                    ("padding", "2px 8px"),
+                    ("font-size", "13.3333px"),
+                    ("font-family", "Arial"),
+                    ("line-height", "normal"),
+                    ("color", "black"),
+                    ("background-color", "#efefef"),
+                    ("text-align", "center"),
+                ]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+            });
+        let directions = [
+            "scroll-button(block-start)",
+            "scroll-button(inline-start)",
+            "scroll-button(inline-end)",
+            "scroll-button(block-end)",
+        ];
+        let buttons = directions.map(|direction| {
+            let mut matches = vec![(0, 0, 0, DEFAULTS.as_slice(), None)];
+            for (key, rule) in &button_matches {
+                let (selector, state) = key.split_once(':').unwrap_or((key.as_str(), ""));
+                if !crate::overflow::same_pseudo(&style, selector, direction) {
+                    continue;
+                }
+                let enabled = style.overflow_scrollport && direction.ends_with("-end)");
+                if state.is_empty() || state == if enabled { "enabled" } else { "disabled" } {
+                    matches.push(*rule);
+                }
+            }
+            if matches.len() == 1 {
+                return None;
+            }
+            let mut button = cascade_pseudo(&style, Some(el), &matches, &vars)?;
+            blockify_item(parent.display, &mut button);
+            Some(button)
+        });
+        if buttons.iter().any(Option::is_some) {
+            style.scroll_buttons = Some(Box::new(buttons));
+        }
+    }
     style.before = cascade_pseudo(&style, Some(el), &before_matches, &vars);
     style.after = cascade_pseudo(&style, Some(el), &after_matches, &vars);
     if matches!(
@@ -3537,6 +3592,7 @@ fn resolve_percentage_spacing(style: &mut ComputedStyle) {
 /// custom properties, but must not repaint the originating background.
 fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     let mut ps = element_style.clone();
+    ps.scroll_buttons = None;
     ps.marker_group = None;
     ps.scroll_marker = None;
     ps.current_marker = None;

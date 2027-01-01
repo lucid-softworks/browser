@@ -162,7 +162,7 @@ pub struct PaintStyle {
     pub clips_overflow: bool,
     /// Non-scrollable overflow:clip can apply to just one physical axis.
     pub clip_axes: [bool; 2],
-    pub text_ellipsis: bool,
+    pub text_ellipsis: Option<std::sync::Arc<str>>,
     /// Extra px advance added per character (`letter-spacing`). Painter uses it to space glyphs.
     pub letter_spacing: f32,
     pub word_spacing: f32,
@@ -194,6 +194,8 @@ pub enum OverflowClipMargin {
 /// so unstyled boxes (the overwhelming majority) carry only a null pointer and never allocate.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PaintExtras {
+    /// ::first-line foreground for an end marker painted on this text run.
+    pub overflow_marker_color: Option<style::Rgba>,
     pub overflow_clip_margin: Option<OverflowClipMargin>,
     /// The last background layer supplies the clip for the solid color.
     pub color_clip: Option<BackgroundBox>,
@@ -305,7 +307,7 @@ impl Default for PaintStyle {
             display_block: false,
             clips_overflow: false,
             clip_axes: [false; 2],
-            text_ellipsis: false,
+            text_ellipsis: None,
             kerning: true,
             letter_spacing: 0.0,
             word_spacing: 0.0,
@@ -494,6 +496,7 @@ pub enum BoxOrigin {
     Before(dom::NodeId),
     After(dom::NodeId),
     Marker(dom::NodeId),
+    ScrollButton(dom::NodeId, usize),
     ScrollMarkerGroup(dom::NodeId),
     ScrollMarker(dom::NodeId, bool),
     BeforeImage(dom::NodeId, usize),
@@ -538,7 +541,14 @@ impl LayoutBox {
     /// inline. Split block margins are handled separately by HitRegions.
     pub fn pointer_node(&self) -> Option<dom::NodeId> {
         if self.style.accepts_pointer_events() {
-            self.node
+            match self.generated_pseudo {
+                Some(
+                    BoxOrigin::ScrollButton(id, _)
+                    | BoxOrigin::ScrollMarker(id, _)
+                    | BoxOrigin::ScrollMarkerGroup(id),
+                ) => Some(id),
+                _ => self.node,
+            }
         } else if matches!(self.content, BoxContent::Text(_)) {
             self.split_inline_parent
         } else {

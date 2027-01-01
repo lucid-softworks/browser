@@ -567,7 +567,8 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         text_ellipsis: cs
             .extra_properties
             .get("text-overflow")
-            .is_some_and(|v| v == "ellipsis"),
+            .and_then(|v| style::overflow::text_marker(v))
+            .map(Into::into),
         // At small sizes prefer the font's unadjusted spacing for
         // legibility. Explicit normal always requests pair positioning.
         kerning: match cs.extra_properties.get("font-kerning").map(String::as_str) {
@@ -605,6 +606,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             || cs.extra_properties.contains_key("object-position")
         {
             Some(Box::new(PaintExtras {
+                overflow_marker_color: None,
                 overflow_clip_margin,
                 color_clip: cs.extra_properties.get("background-clip").and_then(|v| {
                     match v.rsplit(',').next()?.trim() {
@@ -831,6 +833,24 @@ pub(crate) fn build_children(
         let start = flat.len();
         build_box(doc, child, layout_parent, bx, &mut flat);
         if flat.len() > start {
+            if let Some(buttons) = styles.get(&child).and_then(|s| s.scroll_buttons.as_deref()) {
+                for (index, button) in buttons.iter().enumerate() {
+                    let Some(cs) = button.as_deref() else {
+                        continue;
+                    };
+                    if let Some(mut button) = build_pseudo_box(
+                        doc,
+                        styles,
+                        child,
+                        cs,
+                        BoxOrigin::ScrollButton(child, index),
+                        bx.generated_sizes,
+                    ) {
+                        apply_ch_lengths(&mut button, cs, bx.measurer);
+                        flat.push(button);
+                    }
+                }
+            }
             if let Some(scroller) = styles
                 .get(&child)
                 .filter(|s| s.marker_group.is_some() && s.overflow_scrollport)
@@ -1561,6 +1581,9 @@ pub(crate) fn build_replaced_or_control(
     if let Some(label) = input_display_text(el, &textarea_default) {
         let text_field = is_caret_field(el);
         let caret = focused == Some(id) && text_field;
+        if caret {
+            bx.style.text_ellipsis = None;
+        }
         // A submit control's value is one label, even when author styles
         // make its outer box inline-flex. Only editors have a size attribute.
         let single_line =
@@ -1761,9 +1784,21 @@ fn ch_advance(cs: &style::ComputedStyle, measurer: &dyn TextMeasurer) -> f32 {
 }
 
 fn apply_ch_lengths(bx: &mut LayoutBox, cs: &style::ComputedStyle, measurer: &dyn TextMeasurer) {
-    if cs.width_ch.is_some() || cs.max_width_ch.is_some() || cs.margin_ch != [0.; 4] {
+    let expression = cs
+        .width_math
+        .as_deref()
+        .filter(|v| v.contains("ch") && !v.contains('%'));
+    if cs.width_ch.is_some()
+        || cs.max_width_ch.is_some()
+        || cs.margin_ch != [0.; 4]
+        || expression.is_some()
+    {
         let ch = ch_advance(cs, measurer);
-        bx.measured_ch_width = cs.width_ch.map(|n| n * ch);
+        bx.measured_ch_width = cs.width_ch.map(|n| n * ch).or_else(|| {
+            let mut metrics = style::math::Metrics::current(cs.font_size);
+            metrics.ch = Some(ch as f64);
+            metrics.length(expression?, None).map(|w| w.max(0.))
+        });
         bx.measured_ch_max_width = cs.max_width_ch.map(|n| n * ch);
         let [t, r, b, l] = cs.margin_ch;
         bx.dimensions.margin.top += t * ch;

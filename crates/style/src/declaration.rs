@@ -4192,12 +4192,13 @@ pub(crate) fn apply_declaration(
             style.width_min_content = val.trim().eq_ignore_ascii_case("min-content");
             style.width_fit_content = val.trim().eq_ignore_ascii_case("fit-content");
             style.width_max_content = val.trim().eq_ignore_ascii_case("max-content");
-            style.width_math = (val.contains('%')
-                && (val.contains("min(")
-                    || val.contains("max(")
-                    || val.contains("clamp(")
-                    || val.contains("sign(")
-                    || val.contains("round("))
+            style.width_math = ((val.contains("ch") && val.contains('(') && !val.contains('%')
+                || val.contains('%')
+                    && (val.contains("min(")
+                        || val.contains("max(")
+                        || val.contains("clamp(")
+                        || val.contains("sign(")
+                        || val.contains("round(")))
                 && math::Metrics::current(style.font_size)
                     .length(val, Some(100.))
                     .is_some())

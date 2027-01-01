@@ -6394,8 +6394,10 @@ mod tests {
         // Stub advances 6px per glyph at 10px. The second line has room
         // for "one two" at 42px, and for "one two…" at 48px.
         for (width, text, expected) in [
-            (42., "1234567 one two three", "1234567one tw…"),
-            (42., "1234567 one ab\u{301} next", "1234567one a…"),
+            // A fitting soft wrap takes precedence over cutting into a word.
+            (42., "1234567 one two three", "1234567one…"),
+            (42., "1234567 one ab\u{301} next", "1234567one…"),
+            (42., "1234567 abcdef\u{301} next", "1234567abcde…"),
             (42., "1234567 abcdefg next", "1234567abcdef…"),
             (48., "1234567 one two three", "1234567one two…"),
             (42., "1234567 one two", "1234567one two"),

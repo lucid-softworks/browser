@@ -8,8 +8,8 @@ pub(crate) struct FontMeasurer<'a> {
     pub(crate) faces: &'a std::collections::HashMap<String, SystemFont>,
 }
 
-impl FontMeasurer<'_> {
-    fn measure_width(
+impl Fonts<'_> {
+    pub(crate) fn measure_width(
         &self,
         text: &str,
         px: f32,
@@ -17,12 +17,7 @@ impl FontMeasurer<'_> {
         family: Option<&str>,
         kerning: bool,
     ) -> f32 {
-        let font = Fonts {
-            system: self.font,
-            faces: self.faces,
-        }
-        .pick(family, weight)
-        .with_kerning(kerning);
+        let font = self.pick(family, weight).with_kerning(kerning);
         // RunFont accounts for both synthetic strokes and real weight axes.
         let mut total = 0.;
         font::emoji::runs(text, |text, emoji| {
@@ -51,11 +46,19 @@ impl FontMeasurer<'_> {
 
 impl layout::TextMeasurer for FontMeasurer<'_> {
     fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
-        self.measure_width(text, px, weight, family, true)
+        Fonts {
+            system: self.font,
+            faces: self.faces,
+        }
+        .measure_width(text, px, weight, family, true)
     }
 
     fn unkerned_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
-        self.measure_width(text, px, weight, family, false)
+        Fonts {
+            system: self.font,
+            faces: self.faces,
+        }
+        .measure_width(text, px, weight, family, false)
     }
 
     fn normal_font_extents(

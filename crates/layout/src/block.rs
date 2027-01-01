@@ -602,7 +602,13 @@ fn layout_block_beside_floats(
     if basis.shares_flow {
         child_ctx.clamp = ctx.clamp.map(|mut clamp| {
             if let Some(end) = &mut clamp.end {
-                *end -= padding.bottom + border.bottom + margin.bottom;
+                // At a column break adjoining margins are truncated. A trailing
+                // margin alone cannot force content into an overflow column.
+                let fragmented = styles.get(&clamp.owner).is_some_and(|owner| {
+                    owner.column_count.is_some() || owner.column_width.is_some()
+                });
+                *end -=
+                    padding.bottom + border.bottom + if fragmented { 0. } else { margin.bottom };
             }
             clamp
         });
@@ -1814,6 +1820,50 @@ pub(crate) fn layout_multicol(
     }
     let gap = cs.column_gap;
     let col_width = ((content.width - gap * n.saturating_sub(1) as f32) / n as f32).max(0.0);
+    // Direct inline content forms one continuous sequence of line boxes.
+    // Wrap at the column width before distributing whole lines into columns.
+    if content.height > 0.
+        && n > 1
+        && !boxx.children.is_empty()
+        && boxx.children.iter().all(|b| {
+            matches!(
+                b.content,
+                BoxContent::Text(_) | BoxContent::Inline | BoxContent::LineBreak
+            )
+        })
+    {
+        let line = cs
+            .line_height
+            .unwrap_or_else(|| measurer.line_height(cs.font_size, cs.font_family.as_deref()));
+        let stride = if line > 0. {
+            (content.height / line).floor().max(1.) * line
+        } else {
+            content.height
+        };
+        if let Some(clamp) = &mut ctx.clamp {
+            if Some(clamp.owner) == boxx.node && clamp.end.is_some() {
+                clamp.end = Some(content.y + stride * n as f32);
+            }
+        }
+        boxx.dimensions.content.width = col_width;
+        let extent = layout_inline_children(
+            boxx,
+            text_align_of(boxx.node, styles),
+            text_indent_of(boxx, styles),
+            ctx,
+            styles,
+            measurer,
+            None,
+        );
+        boxx.dimensions.content = content;
+        for child in &mut boxx.children {
+            let col = ((child.dimensions.content.y - content.y) / stride)
+                .floor()
+                .max(0.);
+            translate_layout_subtree(child, col * (col_width + gap), -col * stride);
+        }
+        return extent.min(content.height);
+    }
     // Ordinary block siblings share a formatting context across column
     // breaks. Resolve adjoining margins, floats and clearance in continuous
     // coordinates before slicing their subtrees into column fragments.
@@ -1968,6 +2018,14 @@ pub(crate) fn layout_multicol(
             && (wrapped_rows
                 || matches!(ccs.display, style::Display::Grid | style::Display::Block)
                 || ccs.column_count.is_some());
+        if col + 1 >= n
+            && cs.auto_line_clamp()
+            && (prev_break_after
+                || (ccs.break_before_column && col_y[col] > col_top)
+                || (fragment_rows && col_y[col] >= end))
+        {
+            break;
+        }
         if col + 1 < n
             && (prev_break_after
                 || (ccs.break_before_column && col_y[col] > col_top)

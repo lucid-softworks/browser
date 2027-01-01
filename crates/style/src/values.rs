@@ -778,6 +778,7 @@ pub struct ComputedStyle {
     /// supplied a `content`. Boxed to keep `ComputedStyle` small. Inherits from this element.
     pub before: Option<Box<ComputedStyle>>,
     /// Generated boxes for a scroll container and its marked descendants.
+    pub scroll_buttons: Option<Box<[Option<Box<ComputedStyle>>; 4]>>,
     pub marker_group: Option<Box<ComputedStyle>>,
     pub scroll_marker: Option<Box<ComputedStyle>>,
     pub current_marker: Option<Box<ComputedStyle>>,

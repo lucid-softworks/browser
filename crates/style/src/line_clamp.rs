@@ -155,7 +155,7 @@ impl ComputedStyle {
             None if self.extra_properties.contains_key("continue") => String::new(),
             Some("no-ellipsis") => String::new(),
             Some(value) if value.starts_with('"') => {
-                crate::parse_props::parse_content(value).unwrap_or_default()
+                crate::overflow::text_marker(value).unwrap_or_default()
             }
             _ => "…".into(),
         }

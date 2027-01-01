@@ -274,7 +274,10 @@ impl HitRegions {
             if let Some(id) = b.split_inline_parent {
                 add(id, b.dimensions.margin_box(), square);
             }
-            if let Some(id) = b.node.filter(|_| b.style.accepts_pointer_events()) {
+            if let Some(id) = b
+                .pointer_node()
+                .filter(|_| b.style.accepts_pointer_events())
+            {
                 add(id, border, corners);
             }
             let axes = b.style.overflow_clip_axes();
