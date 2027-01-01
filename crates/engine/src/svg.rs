@@ -493,13 +493,13 @@ fn apply_paint(
     if let Some(cs) = cs {
         let (cr, cg, cb) = cur_rgb.unwrap_or(cs.color);
         if let Some(extra) = &cs.extra_colors {
-            if let Some(&(r, g, b)) = extra.get("fill") {
-                st.fill = Some(Color { r, g, b, a: 255 });
+            if let Some(&style::Rgba { r, g, b, a }) = extra.get("fill") {
+                st.fill = Some(Color { r, g, b, a });
                 st.fill_url = None;
             }
-            if let Some(&(r, g, b)) = extra.get("stroke") {
+            if let Some(&style::Rgba { r, g, b, a }) = extra.get("stroke") {
                 st.stroke_url = None;
-                st.stroke = Some(Color { r, g, b, a: 255 });
+                st.stroke = Some(Color { r, g, b, a });
             }
         }
         // `fill/stroke: currentColor` follows the element's (possibly forced) color, not the value
@@ -509,7 +509,7 @@ fn apply_paint(
                 r: cr,
                 g: cg,
                 b: cb,
-                a: 255,
+                a: cs.color_alpha,
             });
             st.fill_url = None;
         }
@@ -519,7 +519,7 @@ fn apply_paint(
                 r: cr,
                 g: cg,
                 b: cb,
-                a: 255,
+                a: cs.color_alpha,
             });
         }
         // Explicitly unpainted CSS paths (e.g. an open outline) must not
@@ -1832,7 +1832,7 @@ fn collect_stops(doc: &Document, grad: NodeId, styles: Option<&StyleMap>) -> Vec
         let computed = styles
             .and_then(|map| map.get(&c))
             .and_then(|cs| cs.extra_colors.as_ref()?.get("stop-color"))
-            .map(|&(r, g, b)| Color { r, g, b, a: 255 });
+            .map(|&style::Rgba { r, g, b, a }| Color { r, g, b, a });
         let mut color = computed
             .or_else(|| stop_color_str.and_then(|c| parse_css_color(c.trim())))
             .unwrap_or(Color {

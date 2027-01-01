@@ -535,7 +535,7 @@ impl ComputedStyle {
         // Color-valued properties we only store opaquely (fill, stroke, …): serialize from the map.
         if let Some(extra) = &self.extra_colors {
             if let Some(&c) = extra.get(&name) {
-                return rgb_str(c);
+                return rgba_str((c.r, c.g, c.b), c.a);
             }
         }
         // Logical longhands resolve to a physical property for this element's writing mode.

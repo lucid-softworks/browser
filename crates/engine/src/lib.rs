@@ -10029,6 +10029,35 @@ mod tests {
     }
 
     #[test]
+    fn svg_cascaded_paints_retain_alpha_over_presentation_attributes() {
+        let mut e = load_rendered(
+            r##"<!DOCTYPE html><style>body{margin:0}svg{display:block}
+                path{fill:rgba(0,0,0,.6)}
+                line{stroke:rgba(0,0,255,.6)}
+                stop{stop-color:rgba(255,0,0,.6)}</style>
+            <svg width="180" height="40">
+                <defs><linearGradient id="g"><stop offset="0"/><stop offset="1"/></linearGradient></defs>
+                <path fill="#123BB6" d="M0 0H40V40H0Z"/>
+                <line x1="50" x2="90" y1="20" y2="20" stroke-width="40"/>
+                <rect x="100" width="40" height="40" fill="url(#g)"/>
+                <path transform="translate(140)" opacity=".5" d="M0 0H40V40H0Z"/>
+            </svg>"##,
+            "browser_svg_paint_alpha.html",
+            200,
+            60,
+        );
+        assert_eq!(px_at(&e, 20, 20), (102, 102, 102));
+        assert_eq!(px_at(&e, 70, 20), (102, 102, 255));
+        assert_eq!(px_at(&e, 120, 20), (255, 102, 102));
+        let (r, g, b) = px_at(&e, 160, 20);
+        assert!(matches!(r, 178 | 179) && r == g && g == b);
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('path')).fill"),
+            "rgba(0, 0, 0, 0.6)"
+        );
+    }
+
+    #[test]
     fn visible_use_paints_a_symbol_from_a_hidden_definition_sheet() {
         let mut e = load_rendered(
             r##"<!doctype html><style>body{margin:0}svg{display:block}.def{display:none}#shape path{fill:blue}</style>

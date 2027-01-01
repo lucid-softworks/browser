@@ -428,7 +428,7 @@ pub struct ComputedStyle {
     /// Author-declared colors for properties the engine doesn't otherwise model (fill, stroke,
     /// flood/lighting/stop-color, column-rule-color, text-decoration-color, the -webkit-* emphasis/
     /// tap colors). Lazily allocated (rare). Keyed by the kebab-case property name.
-    pub extra_colors: Option<Box<std::collections::HashMap<String, (u8, u8, u8)>>>,
+    pub extra_colors: Option<Box<std::collections::HashMap<String, Rgba>>>,
     /// Font size in pixels.
     pub font_size: f32,
     /// The medium keyword follows the generic family across inheritance.

@@ -2215,7 +2215,7 @@ pub(crate) fn apply_declaration(
                 "stroke" => style.svg_stroke_current = is_current,
                 _ => {}
             }
-            if let Some(c) = parse_color_ctx(val, current_color, inherited_color) {
+            if let Some(c) = parse_rgba_ctx(val, current_color, inherited_color) {
                 style
                     .extra_colors
                     .get_or_insert_with(Default::default)
