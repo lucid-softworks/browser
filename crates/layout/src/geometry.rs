@@ -676,12 +676,17 @@ fn collect_rects(
         if matches!(boxx.content, crate::BoxContent::Marker(_)) {
             return;
         }
+        // Generated text uses the originating node for hit testing. An
+        // absolutely positioned tooltip and its descendants do not contribute
+        // fragments to that node's client rects.
+        if boxx.generated_pseudo.is_some() && crate::is_out_of_flow(boxx, styles) {
+            return;
+        }
         // A generated block splits its inline origin into continuations.
         // Include the intervening in-flow fragment even when visibility:hidden
         // suppresses its ink (e.g. a spacer above a named fragment target).
         if let Some(id) = boxx.split_inline_parent {
             if boxx.generated_pseudo.is_some()
-                && !crate::is_out_of_flow(boxx, styles)
                 && crate::float_of(boxx, styles) == style::Float::None
             {
                 add(out, fragments, id, boxx.dimensions.border_box());

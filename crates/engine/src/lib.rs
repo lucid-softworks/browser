@@ -8315,6 +8315,22 @@ mod tests {
     }
 
     #[test]
+    fn positioned_tooltip_does_not_enlarge_its_originating_control() {
+        let mut e = load_rendered(
+            r#"<style>body{margin:0}a{display:inline-block;position:relative;width:40px;height:40px}
+            a:after{content:attr(aria-label);position:absolute;white-space:nowrap;right:0;top:50px;background:blue;color:white}
+            </style><a aria-label="Expand image"></a>"#,
+            "positioned_tooltip_rect.html",
+            160,
+            100,
+        );
+        assert_eq!(
+            e.console_eval("const rect = document.querySelector('a').getBoundingClientRect(); [rect.x,rect.y,rect.width,rect.height].join(',')"),
+            "0,0,40,40"
+        );
+    }
+
+    #[test]
     fn computed_opacity_tracks_a_filled_fade_until_its_removal() {
         let mut e = load_rendered(
             r#"<style>@keyframes fade { from{opacity:1} to{opacity:0} }
