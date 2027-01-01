@@ -205,49 +205,62 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     Ok(())
 }
 
+const LISTED: &str = "button,fieldset,input,object,output,select,textarea";
+
 /// Resolve the current tree on every access, including detached forms and
 /// controls outside the form subtree with an explicit owner.
+fn form_controls(ctx: &mut Ctx, form: &Value) -> Js<Vec<Value>> {
+    let root = invoke(ctx, form, "getRootNode", &[])?;
+    let candidates = invoke(ctx, &root, "querySelectorAll", &[Value::str(LISTED)])?;
+    let mut controls = Vec::new();
+    for el in items(ctx, &candidates)? {
+        if tag(ctx, &el) == "input" && control_type(ctx, &el, "text") == "image" {
+            continue;
+        }
+        let parent = owner(ctx, &el)?;
+        if ctx.values_strict_equal(&parent, form) {
+            controls.push(el);
+        }
+    }
+    Ok(controls)
+}
+
+/// Unlike a form, a fieldset lists its descendants, whoever owns them, and
+/// keeps image buttons.
+fn fieldset_controls(ctx: &mut Ctx, fieldset: &Value) -> Js<Vec<Value>> {
+    let controls = invoke(ctx, fieldset, "querySelectorAll", &[Value::str(LISTED)])?;
+    items(ctx, &controls)
+}
+
 pub(crate) fn install_collection(ctx: &mut Ctx) -> Js<()> {
-    let proto = prototype(ctx, "HTMLFormElement")?;
-    for key in ["length", "elements"] {
+    for (class, key) in [
+        ("HTMLFormElement", "length"),
+        ("HTMLFormElement", "elements"),
+        ("HTMLFieldSetElement", "elements"),
+    ] {
+        let proto = prototype(ctx, class)?;
         let getter = ctx.new_native_fn(
             &format!("get {key}"),
             0,
-            Rc::new(move |ctx, form, _| {
-                reflection::checked_receiver(ctx, &form, "HTMLFormElement")?;
-                let state = reflection::wrapper_state(ctx, &form)?;
+            Rc::new(move |ctx, el, _| {
+                reflection::checked_receiver(ctx, &el, class)?;
+                let state = reflection::wrapper_state(ctx, &el)?;
                 let mut list = ctx.member_get(&state, "elements")?;
                 if !list.boolean_value(ctx) {
                     let resolver = ctx.new_native_fn(
                         "resolveFormControls",
                         0,
-                        Rc::new(|ctx, form, _| {
-                            let root = invoke(ctx, &form, "getRootNode", &[])?;
-                            let candidates = invoke(
-                                ctx,
-                                &root,
-                                "querySelectorAll",
-                                &[Value::str(
-                                    "button,fieldset,input,object,output,select,textarea",
-                                )],
-                            )?;
-                            let mut controls = Vec::new();
-                            for el in items(ctx, &candidates)? {
-                                if tag(ctx, &el) == "input"
-                                    && control_type(ctx, &el, "text") == "image"
-                                {
-                                    continue;
-                                }
-                                let parent = owner(ctx, &el)?;
-                                if ctx.values_strict_equal(&parent, &form) {
-                                    controls.push(el);
-                                }
-                            }
+                        Rc::new(move |ctx, el, _| {
+                            let controls = if class == "HTMLFormElement" {
+                                form_controls(ctx, &el)?
+                            } else {
+                                fieldset_controls(ctx, &el)?
+                            };
                             Ok(ctx.make_array(controls))
                         }),
                     );
-                    let bound = bind(ctx, resolver, &[form])?;
-                    list = call(ctx, "__makeHTMLCollection", &[bound])?;
+                    let bound = bind(ctx, resolver, &[el])?;
+                    list = call(ctx, "__makeFormControls", &[bound])?;
                     ctx.member_set(&state, "elements", list.clone())?;
                 }
                 if key == "length" {
