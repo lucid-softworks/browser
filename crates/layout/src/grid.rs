@@ -2762,8 +2762,14 @@ pub(crate) fn layout_grid(
             }
         }
         let m = child.dimensions.margin;
-        let inline_off = if let Some((column, direction, offset, align_right)) = x_baselines[p.idx]
-        {
+        // A subgrid stretches across its area in each shared axis.
+        // Self-alignment cannot displace the inherited grid lines.
+        let shared_y = !column_lanes
+            && shares_grid_axis(&ccs, ccs.writing_mode != style::WritingMode::HorizontalTb);
+        let inline_off = if child.subgrid_columns.is_some() {
+            cw = available;
+            0.
+        } else if let Some((column, direction, offset, align_right)) = x_baselines[p.idx] {
             let shift = x_groups[column][direction] - offset;
             if align_right {
                 w - edges_h - cw - shift
@@ -2851,9 +2857,15 @@ pub(crate) fn layout_grid(
         } else {
             h
         };
-        let ch = clamp_height(child, height.max(0.), height_basis, styles);
+        let ch = if shared_y {
+            (h - edges_v).max(0.)
+        } else {
+            clamp_height(child, height.max(0.), height_basis, styles)
+        };
         let free = (h - ch - edges_v).max(0.);
-        let cross_off = if auto_top || auto_bottom {
+        let cross_off = if shared_y {
+            0.
+        } else if auto_top || auto_bottom {
             let share = if auto_top && auto_bottom {
                 free / 2.
             } else {
@@ -2906,9 +2918,7 @@ pub(crate) fn layout_grid(
             width: cw,
             height: ch,
         };
-        if !column_lanes
-            && shares_grid_axis(&ccs, ccs.writing_mode != style::WritingMode::HorizontalTb)
-        {
+        if shared_y {
             child.subgrid_rows = Some(Box::new(SubgridAxis {
                 sizes: row_heights[p.row..end_row].to_vec(),
                 gap: cs.row_gap,
@@ -2924,7 +2934,7 @@ pub(crate) fn layout_grid(
             }));
         }
         // Only the final pass knows the stretched grid area.
-        let assigned = definite.is_some() || stretch_height;
+        let assigned = shared_y || definite.is_some() || stretch_height;
         crate::flex::layout_item_contents_with_height(
             child,
             ctx,

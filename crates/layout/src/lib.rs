@@ -7018,7 +7018,7 @@ mod tests {
 
     #[test]
     fn grid_relative_insets_resolve_against_the_area_after_placement() {
-        let rects = grid_item_rects(
+        let mut rects = grid_item_rects(
             "display:grid;grid-template-columns:40px 80px;grid-template-rows:60px 90px",
             &[
                 ("position:relative;left:25%;top:-50%", ""),
@@ -7026,9 +7026,20 @@ mod tests {
                 ("", ""),
             ],
         );
+        // Positioned items paint after their static siblings.
+        rects.sort_by(|a, b| a.y.total_cmp(&b.y));
         assert_eq!((rects[0].x, rects[0].y), (10., -30.));
         assert_eq!((rects[1].x, rects[1].y), (40., 0.));
         assert_eq!((rects[2].x, rects[2].y), (0., 60.));
+    }
+
+    #[test]
+    fn subgrid_lines_stay_aligned_despite_self_alignment() {
+        let rects = grid_item_rects("display:grid;grid-template:100px / 100px", &[("display:grid;grid-template:subgrid / subgrid;place-self:end center;margin:10px;padding:10px;border:10px solid","")]);
+        assert_eq!(
+            (rects[0].x, rects[0].y, rects[0].width, rects[0].height),
+            (10., 10., 80., 80.)
+        );
     }
 
     #[test]
