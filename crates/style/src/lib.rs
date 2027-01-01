@@ -4845,6 +4845,19 @@ mod tests {
     }
 
     #[test]
+    fn inherited_dimensions_retain_percentage_terms_and_lengths() {
+        let cs = cs_of(
+            "<div><article></article></div>",
+            "div { width: calc(50% - 8px); height: 304px } article { width: inherit; height: inherit; contain: content }",
+            |e| e.tag == "article",
+        );
+        assert_eq!(cs.width_pct, Some(0.5));
+        assert_eq!(cs.width_pct_offset, -8.);
+        assert_eq!(cs.height, Some(304.));
+        assert!(!cs.contain_width && !cs.contain_height);
+    }
+
+    #[test]
     fn restoring_content_visibility_keeps_only_explicit_size_containment() {
         for (overrides, expected) in [
             ("content-visibility:visible", (false, false)),

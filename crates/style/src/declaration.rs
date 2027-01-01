@@ -12,7 +12,7 @@ fn update_size_containment(style: &mut ComputedStyle) {
     if let Some(value) = style.extra_properties.get("contain") {
         for token in value.split_whitespace() {
             both |= matches!(token, "size" | "strict");
-            inline |= matches!(token, "inline-size" | "content");
+            inline |= token == "inline-size";
         }
     }
     let horizontal = style.writing_mode == WritingMode::HorizontalTb;
@@ -3589,6 +3589,16 @@ pub(crate) fn apply_declaration(
         }
 
         // --- Box model: width / height ---
+        "width" if val.eq_ignore_ascii_case("inherit") => {
+            style.width_authored = true;
+            style.width = parent.width;
+            style.width_pct = parent.width_pct;
+            style.width_pct_offset = parent.width_pct_offset;
+            style.width_min_content = parent.width_min_content;
+            style.width_max_content = parent.width_max_content;
+            style.width_ch = parent.width_ch;
+            style.width_math.clone_from(&parent.width_math);
+        }
         "width" => {
             style.width_authored = true;
             style.width_min_content = val.trim().eq_ignore_ascii_case("min-content");
@@ -3612,6 +3622,12 @@ pub(crate) fn apply_declaration(
                 style.width = parse_length_fs(val, style.font_size);
                 style.width_pct = parse_percent(val).map(|p| p / 100.);
             }
+        }
+        "height" if val.eq_ignore_ascii_case("inherit") => {
+            style.height_authored = true;
+            style.height = parent.height;
+            style.height_pct = parent.height_pct;
+            style.height_pct_offset = parent.height_pct_offset;
         }
         "height" => {
             style.height_authored = true;
