@@ -428,8 +428,9 @@ pub(crate) fn cell_min_content_width(
                 }) {
                     // For a cyclic percentage padding, the intrinsic pass
                     // includes only the fixed part of each edge.
-                    let extent =
-                        crate::grid::intrinsic_repeat_extent(cs, true, 0., child, styles, measurer);
+                    let extent = crate::grid::intrinsic_repeat_extent(
+                        cs, true, 0., None, child, styles, measurer,
+                    );
                     let d = child.dimensions;
                     max_word = max_word.max(
                         extent + d.padding.left + d.padding.right + d.border.left + d.border.right,

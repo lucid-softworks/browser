@@ -1394,7 +1394,13 @@ pub(crate) fn layout_grid(
             }
         }
     }
-    if (cs.width_max_content || auto_block_width) && !row_lanes {
+    // A definite minimum gives an intrinsically sized grid free space
+    // for auto track stretch after counting repetitions.
+    let constrained_repeat = cs.grid_patterns[0]
+        .as_ref()
+        .is_some_and(|p| p.repeat.is_some())
+        && clamp_width(boxx, 0., content.width, styles) > 0.;
+    if (cs.width_max_content || auto_block_width) && !row_lanes && !constrained_repeat {
         for track in &mut col_tracks {
             if *track == style::TrackSize::Auto {
                 *track = style::TrackSize::MaxContent;
@@ -1950,7 +1956,7 @@ pub(crate) fn layout_grid(
     }
     // Min-content sizing has no free space to distribute to tracks.
     // Percentages still refer to the grid's content box.
-    let min_constraint = cs.width_min_content && !row_lanes && !subgrid[0];
+    let min_constraint = cs.width_min_content && !row_lanes && !subgrid[0] && !constrained_repeat;
     if min_constraint {
         for track in &mut col_tracks {
             if let style::TrackSize::Pct(p) = *track {
@@ -2006,10 +2012,18 @@ pub(crate) fn layout_grid(
         .any(|t| matches!(t, style::TrackSize::Pct(_)));
     if (cs.width_max_content || cs.width_min_content || auto_block_width || baseline_sized)
         && !cyclic_columns
+        && !constrained_repeat
         && !cs.contain_width
         && !row_lanes
     {
-        content.width = clamp_width(boxx, natural_width, content.width, styles);
+        content.width = if cs
+            .max_width
+            .is_some_and(|v| !matches!(v, style::SizeConstraint::Px(_)))
+        {
+            natural_width.min(content.width)
+        } else {
+            clamp_width(boxx, natural_width, content.width, styles)
+        };
         boxx.dimensions.content.width = content.width;
     }
     let reverse_y = reversed_axis(&cs, false);
@@ -3361,23 +3375,27 @@ pub(crate) fn intrinsic_repeat_extent(
     cs: &style::ComputedStyle,
     horizontal: bool,
     minimum: f32,
+    containing_size: Option<f32>,
     grid: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) -> f32 {
     use style::TrackSize::*;
-    let maximum = match if horizontal {
+    let limit = if horizontal {
         cs.max_width
     } else {
         cs.max_height
-    } {
-        Some(style::SizeConstraint::Px(px)) => Some(if horizontal {
-            clamp_width(grid, px, 0., styles)
-        } else {
-            clamp_height(grid, px, 0., styles)
-        }),
-        _ => None,
     };
+    let maximum = limit
+        .filter(|v| containing_size.is_some() || matches!(v, style::SizeConstraint::Px(_)))
+        .map(|_| {
+            let cb = containing_size.unwrap_or_default();
+            if horizontal {
+                clamp_width(grid, f32::MAX, cb, styles)
+            } else {
+                clamp_height(grid, f32::MAX, cb, styles)
+            }
+        });
     if minimum <= 0. && maximum.is_none() {
         return 0.;
     }
