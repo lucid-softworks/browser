@@ -2282,6 +2282,7 @@ pub(crate) fn layout_grid(
     spanning.sort_by_key(|p| p.col_span);
     // All items with an equal span see the same starting sizes. Apply
     // the largest planned increase per track after the group is complete.
+    let mut min_content_limits = Vec::<f32>::new();
     for group in spanning.chunk_by(|a, b| a.col_span == b.col_span) {
         let initial_min = minima.clone();
         let initial_max = maxima.clone();
@@ -2398,6 +2399,44 @@ pub(crate) fn layout_grid(
                 } else {
                     crate::table::cell_min_content_width(child, styles, measurer) + edges
                 };
+                // A fixed minimum with a min-content maximum can grow
+                // toward the item's min-content contribution. Preserve the
+                // fixed floor when the available space is smaller.
+                if tracks.iter().any(|t| matches!(t, MinIntrinsic(_)))
+                    && !tracks.iter().any(|t| {
+                        matches!(
+                            t,
+                            Auto | MinContent
+                                | MaxContent
+                                | MinContentCapped(_)
+                                | MaxContentCapped(_)
+                                | FitContent(_)
+                        )
+                    })
+                {
+                    min_content_limits.resize(num_cols, 0.);
+                    let mut rest = min;
+                    let mut count = 0;
+                    for (i, track) in range.clone().zip(tracks) {
+                        rest -= match track {
+                            MinIntrinsic(v) => {
+                                count += 1;
+                                initial_min[i].max(*v)
+                            }
+                            Px(v) | FixedRange(_, v) | Capped(v) => *v,
+                            Pct(v) => content.width * v / 100.,
+                            _ => initial_min[i],
+                        };
+                    }
+                    if rest > 0. {
+                        for (i, track) in range.clone().zip(tracks) {
+                            if let MinIntrinsic(v) = track {
+                                min_content_limits[i] = min_content_limits[i]
+                                    .max(initial_min[i].max(*v) + rest / count as f32);
+                            }
+                        }
+                    }
+                }
                 let mut planned_min = initial_min[range.clone()].to_vec();
                 let mut planned_max = initial_max[range.clone()].to_vec();
                 distribute_column_span(
@@ -2487,6 +2526,12 @@ pub(crate) fn layout_grid(
             style::TrackSize::Auto if !stretch || sized_auto => {
                 style::TrackSize::FixedRange(minima[i], maxima[i].max(minima[i]))
             }
+            style::TrackSize::MinIntrinsic(floor) => style::TrackSize::FixedRange(
+                floor,
+                floor
+                    .max(minima[i])
+                    .max(min_content_limits.get(i).copied().unwrap_or_default()),
+            ),
             style::TrackSize::Fr(f) => style::TrackSize::MinFr(minima[i], f),
             other => measured_track(other, minima[i], maxima[i]),
         };
@@ -5113,13 +5158,25 @@ pub(crate) fn resolve_row_heights(
             let mut deficit = height - gap * (span - 1) as f32;
             // First grow tracks with intrinsic minima. A fixed minimum
             // and intrinsic maximum only participates in the later phase.
-            let intrinsic_min = rows
-                .iter()
-                .any(|t| matches!(t, Auto | MinAuto(_) | MinContent | MaxContent));
+            let intrinsic_min = rows.iter().any(|t| {
+                matches!(
+                    t,
+                    Auto | MinAuto(_)
+                        | MinContent
+                        | MaxContent
+                        | MinContentCapped(_)
+                        | MaxContentCapped(_)
+                )
+            });
             let weight = |track: &style::TrackSize| match track {
                 Fr(f) | MinFr(_, f) | MaxContentFr(f) if flex => f.max(0.),
                 MinIntrinsic(_) | MaxIntrinsic(_) if !flex && !intrinsic_min => 1.,
-                Auto | MinAuto(_) | MinContent | MaxContent | FitContent(_) if !flex => 1.,
+                Auto | MinAuto(_) | MinContent | MaxContent | MinContentCapped(_)
+                | MaxContentCapped(_) | FitContent(_)
+                    if !flex =>
+                {
+                    1.
+                }
                 Pct(_) if !flex && container_h.is_none() => 1.,
                 _ => 0.,
             };

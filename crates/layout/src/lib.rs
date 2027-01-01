@@ -7233,6 +7233,16 @@ mod tests {
     }
 
     #[test]
+    fn spanning_grid_item_sizes_intrinsic_maxima_and_capped_minima() {
+        let rects = grid_item_rects(
+            "display:grid;grid-template-columns:repeat(2,minmax(0,min-content));grid-template-rows:repeat(2,minmax(min-content,10px));width:120px;height:120px",
+            &[("grid-area:1/1/3/3;width:30px;height:30px",""), ("grid-area:1/1","")],
+        );
+        assert_eq!(rects[1].width, 15.);
+        assert_eq!(rects[1].height, 15.);
+    }
+
+    #[test]
     fn spanning_grid_item_grows_only_intrinsic_tracks_after_gaps() {
         let items = [
             ("grid-column:1 / 4;width:150px", ""),
