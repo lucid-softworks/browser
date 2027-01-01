@@ -1033,7 +1033,10 @@ impl Engine {
             self.layout_cache = None;
         }
         self.prepare_script_layout();
-        let mut dirty = self.advance_videos(Instant::now()) || animating || images_changed;
+        let mut dirty = self.advance_videos(Instant::now())
+            || animating
+            || images_changed
+            || self.scrollbars.needs_paint();
         // Dispatch after publishing the sampled style. Handlers may remove
         // animated nodes or start new animations for the next rendering update.
         let changes = self.animations.take_events();

@@ -648,6 +648,7 @@ impl ComputedStyle {
                 Some((c, _)) => rgb_str(c),
                 None => "auto".to_string(),
             },
+            "scrollbar-width" => self.extra_properties.get("scrollbar-width").cloned().unwrap_or_else(|| "auto".into()),
             "scrollbar-color" if crate::forced_colors_active() => "auto".to_string(),
             "font-variant-emoji" if crate::forced_colors_active() => {
                 if self.font_variant_emoji_emoji { "emoji" } else { "text" }.to_string()

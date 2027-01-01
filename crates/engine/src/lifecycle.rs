@@ -305,6 +305,41 @@ fn viewport_scroll_hidden(
     matches!(source.get_property(axis).as_str(), "hidden" | "clip")
 }
 
+/// Overlay thumbs share one visibility animation without reserving layout space.
+#[derive(Default)]
+pub(crate) struct OverlayScrollbars {
+    pub(crate) last_activity: Option<Instant>,
+    offset: (f32, f32),
+    axes: (bool, bool),
+}
+
+impl OverlayScrollbars {
+    const HOLD: f32 = 0.6;
+    const FADE: f32 = 0.2;
+
+    pub(crate) fn needs_paint(&self) -> bool {
+        self.last_activity
+            .is_some_and(|time| time.elapsed().as_secs_f32() >= Self::HOLD)
+    }
+
+    fn opacity(&mut self, offset: (f32, f32), axes: (bool, bool)) -> f32 {
+        if offset != self.offset || axes != self.axes {
+            self.offset = offset;
+            self.axes = axes;
+            self.last_activity = (axes.0 || axes.1).then(Instant::now);
+        }
+        let Some(start) = self.last_activity else {
+            return 0.;
+        };
+        let opacity =
+            (1. - (start.elapsed().as_secs_f32() - Self::HOLD) / Self::FADE).clamp(0., 1.);
+        if opacity == 0. {
+            self.last_activity = None;
+        }
+        opacity
+    }
+}
+
 impl LayoutCache {
     fn clamp_scroll_x(&self, x: f32) -> f32 {
         x.clamp(0., (self.content_w - self.dw as f32).max(0.))
@@ -402,6 +437,7 @@ impl Engine {
             script_fonts: Default::default(),
             active_fonts: None,
             scroll_x: 0.,
+            scrollbars: OverlayScrollbars::default(),
             scroll_y: 0.0,
             fragment_anchor: None,
             is_dark: false,
@@ -883,6 +919,7 @@ impl Engine {
         self.sync_page_measurer();
         js::set_manual_scroll_restoration(false);
         self.scroll_x = 0.;
+        self.scrollbars = OverlayScrollbars::default();
         self.fragment_anchor = None;
         self.scroll_y = 0.0; // new navigation starts at the top
         self.element_scroll_offsets.clear();
@@ -2200,6 +2237,15 @@ impl Engine {
             let hidden = (
                 viewport_scroll_hidden("overflow-x", d, &computed),
                 viewport_scroll_hidden("overflow-y", d, &computed),
+                d.get(d.root())
+                    .children
+                    .iter()
+                    .find_map(|id| computed.get(id))
+                    .is_some_and(|s| {
+                        s.extra_properties
+                            .get("scrollbar-width")
+                            .is_some_and(|v| v == "none")
+                    }),
             );
             Some((
                 root,
@@ -2232,6 +2278,7 @@ impl Engine {
                 observer_rects: None,
                 viewport_x_hidden: viewport_scroll_hidden.0,
                 viewport_scroll_hidden: viewport_scroll_hidden.1,
+                scrollbar_hidden: viewport_scroll_hidden.2,
                 content_w: layout::document_scroll_width(&root, &styles),
                 script_scroll_x: 0.,
                 fixed_scroll_x: 0.,
@@ -3168,27 +3215,47 @@ impl Engine {
                             &sel_styles,
                             collector.as_mut(),
                         );
-                        if !cache.viewport_x_hidden {
-                            paint_scrollbar(
-                                &mut fb,
-                                true,
-                                0.,
-                                dw as f32,
-                                cache.content_w,
-                                self.scroll_x,
-                                self.scale,
-                            );
-                        }
-                        if !cache.viewport_scroll_hidden {
-                            paint_scrollbar(
-                                &mut fb,
-                                false,
-                                header_h,
-                                viewport_height,
-                                cache.content_h,
-                                scroll_y,
-                                self.scale,
-                            );
+                        let horizontal = !cache.scrollbar_hidden
+                            && !cache.viewport_x_hidden
+                            && cache.content_w > dw as f32 + 1.;
+                        let vertical = !cache.scrollbar_hidden
+                            && !cache.viewport_scroll_hidden
+                            && cache.content_h > viewport_height + 1.;
+                        let opacity = self
+                            .scrollbars
+                            .opacity((self.scroll_x, scroll_y), (horizontal, vertical));
+                        if opacity > 0. {
+                            let color = if cache.root_scheme_dark { 255 } else { 0 };
+                            let thumb = Color {
+                                r: color,
+                                g: color,
+                                b: color,
+                                a: scale_alpha(114, opacity),
+                            };
+                            if horizontal {
+                                paint_scrollbar(
+                                    &mut fb,
+                                    true,
+                                    dw as f32,
+                                    cache.content_w,
+                                    self.scroll_x,
+                                    self.scale,
+                                    vertical,
+                                    thumb,
+                                );
+                            }
+                            if vertical {
+                                paint_scrollbar(
+                                    &mut fb,
+                                    false,
+                                    viewport_height,
+                                    cache.content_h,
+                                    scroll_y,
+                                    self.scale,
+                                    horizontal,
+                                    thumb,
+                                );
+                            }
                         }
                     } else if doc.is_none() {
                         draw_text(

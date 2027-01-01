@@ -2998,26 +2998,29 @@ pub(crate) fn page_background(
 }
 
 /// Draw a proportional overlay thumb on the right or bottom viewport edge.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_scrollbar(
     fb: &mut Framebuffer,
     horizontal: bool,
-    start: f32,
     viewport: f32,
     content: f32,
     scroll: f32,
     scale: f32,
+    perpendicular: bool,
+    color: Color,
 ) {
-    if content <= viewport + 1.0 || viewport <= 1.0 {
+    let thickness = (4. * scale).round().max(1.);
+    let cross = if horizontal { fb.height } else { fb.width };
+    let edge = (cross as f32 - thickness - 3. * scale).round() as i32;
+    // Reserve the two end buttons and the corner shared by both axes.
+    let start = 18. * scale;
+    let track = viewport - 2. * start - if perpendicular { 14. * scale } else { 0. };
+    if track <= 0. {
         return;
     }
-    let thickness = (7. * scale).round().max(4.);
-    let cross = if horizontal { fb.height } else { fb.width };
-    let edge = (cross as f32 - thickness - 2. * scale).round() as i32;
-    let length = (viewport * viewport / content)
-        .max(28. * scale)
-        .min(viewport);
+    let length = (track * viewport / content).max(28. * scale).min(track);
     let fraction = (scroll / (content - viewport)).clamp(0., 1.);
-    let pos = (start + fraction * (viewport - length)).round() as i32;
+    let pos = (start + fraction * (track - length)).floor() as i32;
     let (x, y, w, h) = if horizontal {
         (pos, edge, length, thickness)
     } else {
@@ -3031,12 +3034,7 @@ pub(crate) fn paint_scrollbar(
             h: h.round() as i32,
         },
         thickness / 2.,
-        Color {
-            r: 128,
-            g: 128,
-            b: 128,
-            a: 150,
-        },
+        color,
     );
 }
 

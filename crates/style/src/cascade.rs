@@ -2070,6 +2070,7 @@ pub(crate) fn compute_element_style<'a>(
                 | "backdrop-filter"
                 | "background-clip"
                 | "background-origin"
+                | "scrollbar-width"
                 | "background-image"
                 | "background-size"
                 | "background-position"

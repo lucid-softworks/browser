@@ -2927,6 +2927,19 @@ pub(crate) fn apply_declaration(
             };
             style.extra_properties.insert(prop.into(), value);
         }
+        "scrollbar-width" => {
+            let value = val.trim().to_ascii_lowercase();
+            let width = match value.as_str() {
+                "initial" | "unset" | "auto" => "auto",
+                "inherit" => parent
+                    .extra_properties
+                    .get(prop)
+                    .map_or("auto", String::as_str),
+                "none" | "thin" => &value,
+                _ => return,
+            };
+            style.extra_properties.insert(prop.into(), width.into());
+        }
         "overflow" | "overflow-x" | "overflow-y" => {
             let lower = val.trim().to_ascii_lowercase();
             let values: Vec<_> = lower.split_whitespace().collect();

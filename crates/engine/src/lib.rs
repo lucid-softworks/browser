@@ -176,6 +176,7 @@ struct LayoutCache {
     viewport_x_hidden: bool,
     content_h: f32,
     viewport_scroll_hidden: bool,
+    scrollbar_hidden: bool,
     /// The cascade's computed styles (kept so SVG rasterization can read inline `<svg>` shapes'
     /// CSS `fill`/`stroke` and forced-colors state, which aren't carried on the layout tree).
     styles: std::collections::HashMap<dom::NodeId, style::ComputedStyle>,
@@ -255,6 +256,7 @@ pub struct Engine {
     script_fonts: font::script::ScriptFonts,
     active_fonts: Option<HashMap<String, SystemFont>>,
     scroll_x: f32,
+    scrollbars: lifecycle::OverlayScrollbars,
     /// Vertical scroll offset of the page content, in device pixels (0 = top). Clamped to
     /// the laid-out document height during `render`.
     scroll_y: f32,
@@ -14090,6 +14092,32 @@ mod tests {
         );
         assert_eq!(px_rgb(&fb, 1, 1), [0, 0, 0]);
         assert_eq!(px_rgb(&fb, 50, 20), [255, 0, 0]);
+    }
+
+    #[test]
+    fn overlay_scrollbars_fade_and_reappear_without_changing_layout() {
+        let mut e = load_rendered(
+            "<!doctype html><style>body{margin:0;height:1600px;background:white}</style><body></body>",
+            "overlay_scrollbars.html", 300, 800,
+        );
+        assert_eq!(
+            e.console_eval("document.documentElement.clientWidth"),
+            "300"
+        );
+        assert_eq!(px_at(&e, 295, 100), (141, 141, 141));
+        assert_eq!(px_at(&e, 292, 100), (255, 255, 255));
+        e.scrollbars.last_activity = Some(Instant::now() - std::time::Duration::from_secs(1));
+        assert!(e.tick());
+        e.render();
+        assert_eq!(px_at(&e, 295, 100), (255, 255, 255));
+        e.scroll_by(150.);
+        e.render();
+        assert_eq!(px_at(&e, 295, 100), (141, 141, 141));
+        e.console_eval("document.documentElement.style.scrollbarWidth='none'");
+        e.scroll_by(20.);
+        e.render();
+        assert_eq!(px_at(&e, 295, 150), (255, 255, 255));
+        assert_eq!(e.console_eval("scrollY"), "170");
     }
 
     #[test]
