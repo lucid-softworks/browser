@@ -262,8 +262,7 @@ pub(crate) enum Pseudo {
     Required,
     Optional,
     Link, // <a href> (also :any-link)
-    /// `:visited` — a link to a page in history. We treat a link to the current page (empty or
-    /// pure-fragment href) as visited (history has no other entries in our model).
+    /// `:visited` matches only in the paint-only link color cascade.
     Visited,
     // State (interaction)
     Hover,
@@ -2539,17 +2538,9 @@ fn pseudo_matches(
         Pseudo::Required => is_form_control(&el.tag) && has_attr(el, "required"),
         Pseudo::Optional => is_form_control(&el.tag) && !has_attr(el, "required"),
         Pseudo::Link => el.tag.eq_ignore_ascii_case("a") && has_attr(el, "href"),
-        // A link to the current page (empty / pure-fragment href) is in history → visited.
-        Pseudo::Visited => {
-            if crate::cascade::PAINT_VISITED.get() == Some(id) {
-                return true;
-            }
-            el.tag.eq_ignore_ascii_case("a")
-                && el.attrs.get("href").is_some_and(|h| {
-                    let h = h.trim();
-                    h.is_empty() || h.starts_with('#')
-                })
-        }
+        // Even same-document links must use the unvisited style for layout
+        // and script-visible computed values.
+        Pseudo::Visited => crate::cascade::PAINT_VISITED.get() == Some(id),
         Pseudo::Hover => {
             let h = interaction_hovered();
             h == Some(id.0)

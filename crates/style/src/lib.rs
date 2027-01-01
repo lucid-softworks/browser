@@ -3396,6 +3396,20 @@ mod tests {
     }
 
     #[test]
+    fn same_document_links_keep_unvisited_layout_and_computed_style() {
+        for href in ["", "#", "#section"] {
+            let doc = html::parse(&format!("<a href='{href}'>Menu</a>"));
+            let link = elem(&doc, |e| e.tag == "a");
+            let sheets = [css::parse(
+                "a:link { display:inline-block; color:green } a:visited { display:none; color:red; background:magenta }",
+            )];
+            let styles = cascade(&doc, &sheets);
+            assert_eq!(styles[&link].display, Display::InlineBlock);
+            assert_eq!(styles[&link].color, (0, 128, 0));
+        }
+    }
+
+    #[test]
     fn embedded_link_color_is_paint_only() {
         let mut doc = html::parse("<iframe src='next'></iframe><a href='next'>link</a>");
         let link = elem(&doc, |e| e.tag == "a");
