@@ -3396,6 +3396,34 @@ mod tests {
     }
 
     #[test]
+    fn avoiding_a_float_does_not_consume_an_outer_ancestors_margin() {
+        let mut doc = dom::Document::new();
+        let root = doc.append_element(doc.root(), "div");
+        let parent = doc.append_element(root, "div");
+        set_attr(&mut doc, parent, "style", "margin-left:12px");
+        let wrapper = doc.append_element(parent, "div");
+        set_attr(&mut doc, wrapper, "style", "width:125px");
+        let float = doc.append_element(wrapper, "div");
+        set_attr(
+            &mut doc,
+            float,
+            "style",
+            "float:right;width:25px;height:50px",
+        );
+        let child = doc.append_element(wrapper, "div");
+        set_attr(
+            &mut doc,
+            child,
+            "style",
+            "overflow:hidden;height:50px;margin-left:-50px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, child).x, rect_of(&tree, parent).x);
+        assert_eq!(rect_of(&tree, child).width, 100.);
+    }
+
+    #[test]
     fn negative_margin_can_use_the_space_outside_an_indented_block() {
         for width in ["auto", "75px"] {
             let mut doc = dom::Document::new();

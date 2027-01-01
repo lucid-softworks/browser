@@ -21,7 +21,7 @@ pub(crate) struct FloatCtx {
     /// Right content edge of the formatting context (floats can't go right of this).
     right_edge: f32,
     /// A negative inline margin can reach beyond an ordinary parent
-    /// without leaving the enclosing formatting context's float band.
+    /// into space reserved by that parent in its own containing block.
     pub(crate) context_edges: (f32, f32),
     lefts: Vec<FloatRect>,
     rights: Vec<FloatRect>,
@@ -45,7 +45,7 @@ impl FloatCtx {
     }
 
     pub(crate) fn inherit_floats(&mut self, outer: &Self) {
-        self.context_edges = outer.context_edges;
+        self.context_edges = (outer.left_edge, outer.right_edge);
         self.lefts.extend_from_slice(&outer.lefts);
         self.rights.extend_from_slice(&outer.rights);
         self.inherited_left = self.lefts.len();
@@ -85,10 +85,7 @@ impl FloatCtx {
     pub(crate) fn exclusions(&self, y: f32, height: f32) -> (f32, f32) {
         let y0 = y;
         let y1 = y + height.max(0.0);
-        // Even a zero-width float establishes an edge for a box
-        // extending past it via a negative margin. It takes no space
-        // from the normal band or from an oversized following float.
-        let overlaps = |f: &FloatRect| f.top < y1 && f.bottom > y0;
+        let overlaps = |f: &FloatRect| f.right > f.left && f.top < y1 && f.bottom > y0;
         let mut left = f32::NEG_INFINITY;
         let mut right = f32::INFINITY;
         for f in &self.lefts {
@@ -241,12 +238,12 @@ mod tests {
     }
 
     #[test]
-    fn zero_width_float_bounds_negative_margin_overflow() {
+    fn zero_width_float_does_not_constrain_the_opposite_band() {
         let mut floats = FloatCtx::new(20., 145.);
         floats.place(0., 50., 0., style::Float::Left);
         floats.place(25., 50., 50., style::Float::Right);
         assert_eq!(floats.band(0., 50.), (20., 145.));
-        assert_eq!(floats.exclusions(0., 100.), (20., 120.));
+        assert_eq!(floats.exclusions(0., 100.), (f32::NEG_INFINITY, 120.));
         assert_eq!(floats.exclusions(50., 50.), (f32::NEG_INFINITY, 120.));
     }
 

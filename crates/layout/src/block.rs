@@ -2034,7 +2034,7 @@ fn avoid_floats(
             return;
         }
         // A negative margin opposite the float can use the extra space
-        // between the containing block and the formatting context edge.
+        // reserved by the parent within its own containing block.
         // The border box must still avoid floats from the entire context.
         let (context_left, context_right) = floats.context_edges;
         let limit_left = context_left.min(area.x);
