@@ -479,7 +479,13 @@ pub(crate) fn layout_inline_children(
         };
         let block_size: f32 = lines.iter().map(line_h).sum();
         let inline_size: f32 = lines.iter().map(|l| l.width).fold(0.0, f32::max);
-        if !matches!(boxx.content, BoxContent::Anonymous) && explicit_width(boxx, styles).is_none()
+        // Opposing insets already resolved the physical block size, even
+        // when their available space was clamped to zero.
+        let stretched = is_out_of_flow(boxx, styles) && style_of(boxx, styles).is_some_and(|s| {
+            s.left_spec.resolve_px(0.).or(s.left).is_some()
+                && s.right_spec.resolve_px(0.).or(s.right).is_some()
+        });
+        if !stretched && !matches!(boxx.content, BoxContent::Anonymous) && explicit_width(boxx, styles).is_none()
         {
             boxx.dimensions.content.width = block_size;
         }

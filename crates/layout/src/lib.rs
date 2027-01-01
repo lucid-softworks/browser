@@ -8106,6 +8106,34 @@ mod tests {
     }
 
     #[test]
+    fn abspos_grid_descendant_keeps_stretched_orthogonal_width() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;position:relative;grid:30px 50px / 40px 60px;padding:5px",
+        );
+        let wrapper = doc.append_element(grid, "div");
+        let item = doc.append_element(wrapper, "div");
+        set_attr(
+            &mut doc,
+            item,
+            "style",
+            "position:absolute;grid-area:2 / 2 / 3 / 3;top:0;bottom:0;left:40px;right:30px;writing-mode:vertical-lr",
+        );
+        doc.append_child(item, dom::NodeData::Text("ABC".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 300., &Stub, &HashMap::new(), None);
+        let r = find_box(&tree, &|b| b.node == Some(item))
+            .unwrap()
+            .dimensions
+            .content;
+        assert_eq!((r.x, r.y, r.width, r.height), (85., 35., 0., 50.));
+    }
+
+    #[test]
     fn abspos_grid_child_end_lines_use_padding_box_edges() {
         let mut doc = dom::Document::new();
         let root = doc.root();
