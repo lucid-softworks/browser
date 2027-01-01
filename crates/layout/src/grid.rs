@@ -1838,6 +1838,24 @@ pub(crate) fn layout_grid(
     // directions share a group when one requests the last baseline and
     // the other the first. Measure distances from the common edge.
     let rtl = reversed_axis(&cs, true);
+    // A synthesized baseline depends on the final border box. When a
+    // percentage needs an intrinsically sized track, its measurement
+    // during track sizing cannot supply that baseline. Use self-start.
+    let depends_on_item = |track: &style::TrackSize| {
+        use style::TrackSize::*;
+        !matches!(track, Px(_) | Pct(_) | FixedRange(..) | Collapsed)
+    };
+    let cyclic_x = placed
+        .iter()
+        .filter(|p| {
+            style_of(&boxx.children[p.idx], styles).is_some_and(|s| s.width_pct.is_some())
+                && boxx.children[p.idx].children.is_empty()
+                && col_tracks[p.col..p.col + p.col_span]
+                    .iter()
+                    .any(depends_on_item)
+        })
+        .map(|p| p.idx)
+        .collect::<std::collections::HashSet<_>>();
     let inline_baselines = |placed: &[Placed], boxx: &LayoutBox, cs: &style::ComputedStyle| {
         let mut x_baselines = vec![None; boxx.children.len()];
         let mut x_groups = vec![[0f32; 2]; num_cols];
@@ -1851,7 +1869,8 @@ pub(crate) fn layout_grid(
                 "last baseline" => true,
                 _ => continue,
             };
-            if s.margin_auto[1] || s.margin_auto[3] || p.lane.is_some() {
+            if s.margin_auto[1] || s.margin_auto[3] || p.lane.is_some() || cyclic_x.contains(&p.idx)
+            {
                 continue;
             }
             let parallel = s.writing_mode != style::WritingMode::HorizontalTb;
@@ -2971,7 +2990,15 @@ pub(crate) fn layout_grid(
                         &crate::flex::text_baseline,
                     )
                 };
-                if last {
+                let cyclic_y = !column_lanes
+                    && ccs.height_pct.is_some()
+                    && child.children.is_empty()
+                    && row_tmpl[p.row..p.row + p.row_span]
+                        .iter()
+                        .any(depends_on_item);
+                if cyclic_y {
+                    mbox_h[p.idx] = edges_v;
+                } else if last {
                     last_bl[p.idx] = Some(baseline);
                 } else {
                     first_bl[p.idx] = Some(baseline);

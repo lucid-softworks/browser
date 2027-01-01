@@ -7233,6 +7233,16 @@ mod tests {
     }
 
     #[test]
+    fn cyclic_percentage_has_no_synthesized_baseline_during_grid_sizing() {
+        let rects = grid_item_rects(
+            "display:grid;grid-template-columns:100px 100px;align-items:baseline",
+            &[("height:50px", ""), ("height:200%", "")],
+        );
+        assert_eq!(rects[1].height, 100.);
+        assert_eq!(rects[1].y, rects[0].y);
+    }
+
+    #[test]
     fn spanning_grid_item_sizes_intrinsic_maxima_and_capped_minima() {
         let rects = grid_item_rects(
             "display:grid;grid-template-columns:repeat(2,minmax(0,min-content));grid-template-rows:repeat(2,minmax(min-content,10px));width:120px;height:120px",
