@@ -427,6 +427,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                     }
                     _ => None,
                 },
+                gradient_boxes: gradient_boxes(cs),
                 clip_to_text: cs
                     .extra_properties
                     .get("background-clip")
@@ -743,6 +744,37 @@ pub(crate) fn build_children(
         out.push(wrap_run(run));
     }
     out
+}
+
+fn gradient_boxes(cs: &style::ComputedStyle) -> Vec<(BackgroundBox, BackgroundBox)> {
+    let Some(gradient) = &cs.background_gradient else {
+        return Vec::new();
+    };
+    let origin = cs.extra_properties.get("background-origin");
+    let clip = cs.extra_properties.get("background-clip");
+    if origin.is_none() && clip.is_none_or(|s| s == "text") {
+        return Vec::new();
+    }
+    let boxes = |value: &str| match value.trim() {
+        "padding-box" => BackgroundBox::Padding,
+        "content-box" => BackgroundBox::Content,
+        _ => BackgroundBox::Border,
+    };
+    let count = match gradient {
+        style::Gradient::Layers(layers) => layers.len(),
+        _ => 1,
+    };
+    let origins = origin
+        .map_or("padding-box", String::as_str)
+        .split(',')
+        .map(boxes)
+        .cycle();
+    let clips = clip
+        .map_or("border-box", String::as_str)
+        .split(',')
+        .map(boxes)
+        .cycle();
+    origins.zip(clips).take(count).collect()
 }
 
 /// Wrap inline children in an anonymous block box.

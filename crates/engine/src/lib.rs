@@ -1975,6 +1975,28 @@ mod tests {
     }
 
     #[test]
+    fn gradient_layers_keep_their_individual_painting_areas() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}
+            div{width:40px;height:40px;padding:5px;border:5px solid transparent;
+                background:linear-gradient(red,red) content-box,
+                           linear-gradient(blue,blue) padding-box padding-box,
+                           linear-gradient(green,green) border-box}</style><div></div>"#,
+            "gradient-layer-boxes.html",
+            100,
+            80,
+        );
+        let fb = e.render();
+        let pixel = |x: usize| &fb.pixels[30 * fb.stride as usize + 4 * x..][..3];
+        assert_eq!(pixel(2), &[0, 128, 0]);
+        assert_eq!(pixel(7), &[0, 0, 255]);
+        assert_eq!(pixel(12), &[255, 0, 0]);
+        e.console_eval("document.querySelector('div').style.backgroundClip='border-box'");
+        let fb = e.render();
+        assert_eq!(&fb.pixels[30 * fb.stride as usize + 8..][..3], &[255, 0, 0]);
+    }
+
+    #[test]
     fn gradient_layers_show_the_backdrop_through_the_foreground() {
         for prop in ["background", "background-image"] {
             let html = format!(

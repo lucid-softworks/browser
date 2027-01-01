@@ -2069,6 +2069,7 @@ pub(crate) fn compute_element_style<'a>(
                 | "grid-auto-flow"
                 | "backdrop-filter"
                 | "background-clip"
+                | "background-origin"
                 | "background-image"
                 | "background-size"
                 | "background-position"

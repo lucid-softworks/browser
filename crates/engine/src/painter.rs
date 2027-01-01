@@ -779,6 +779,16 @@ pub(crate) fn paint_box_opacity(
                             paint_gradient_fill(fb, xf, tile, 0., grad, opacity, axis);
                             fb.clip = saved;
                         }
+                    } else if !ex.gradient_boxes.is_empty() && axis {
+                        paint_box_gradients(
+                            fb,
+                            xf,
+                            &b.dimensions,
+                            radius,
+                            grad,
+                            &ex.gradient_boxes,
+                            opacity,
+                        );
                     } else {
                         paint_gradient_fill(fb, xf, border, radius, grad, opacity, axis);
                     }
@@ -2299,6 +2309,85 @@ pub(crate) fn blend_pixel(dst: &mut [u8], src: Color) {
     dst[1] = ((src.g as u32 * sa + dst[1] as u32 * ia) / 255) as u8;
     dst[2] = ((src.b as u32 * sa + dst[2] as u32 * ia) / 255) as u8;
     dst[3] = (sa + dst[3] as u32 * ia / 255).min(255) as u8;
+}
+
+// Layers may use different positioning and painting areas. Composite
+// them before applying the element opacity, including at rounded edges.
+fn paint_box_gradients(
+    fb: &mut Framebuffer,
+    xf: &Affine,
+    dimensions: &layout::Dimensions,
+    radius: f32,
+    grad: &style::Gradient,
+    boxes: &[(layout::BackgroundBox, layout::BackgroundBox)],
+    opacity: f32,
+) {
+    let rect = |area| {
+        let b = match area {
+            layout::BackgroundBox::Border => dimensions.border_box(),
+            layout::BackgroundBox::Padding => dimensions.padding_box(),
+            layout::BackgroundBox::Content => dimensions.content,
+        };
+        xf_rect(xf, b.x, b.y, b.width, b.height)
+    };
+    let dst = rect(layout::BackgroundBox::Border);
+    let visible = intersect_clip(fb.clip, dst);
+    let layers = match grad {
+        style::Gradient::Layers(layers) => layers.as_slice(),
+        _ => std::slice::from_ref(grad),
+    };
+    let samples: Vec<_> = layers
+        .iter()
+        .zip(boxes)
+        .rev()
+        .map(|(layer, &(origin, clip))| {
+            let area = rect(clip);
+            let inset = (area.y - dst.y) as f32;
+            let r = (radius - inset)
+                .min(area.w.min(area.h) as f32 * 0.5)
+                .max(0.);
+            (single_gradient(layer, rect(origin)), area, r)
+        })
+        .collect();
+    fb.finish_paint();
+    for y in visible.y.max(0)..(visible.y + visible.h).min(fb.height as i32) {
+        for x in visible.x.max(0)..(visible.x + visible.w).min(fb.width as i32) {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let mut color = style::Rgba {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
+            };
+            for (sample, area, r) in &samples {
+                if x < area.x || x >= area.x + area.w || y < area.y || y >= area.y + area.h {
+                    continue;
+                }
+                let mut layer = sample(px, py);
+                if *r > 0. {
+                    let dx = (px - area.x as f32).min((area.x + area.w) as f32 - px);
+                    let dy = (py - area.y as f32).min((area.y + area.h) as f32 - py);
+                    if dx < *r && dy < *r {
+                        let coverage = (r + 0.5 - (r - dx).hypot(r - dy)).clamp(0., 1.);
+                        layer.a = scale_alpha(layer.a, coverage);
+                    }
+                }
+                color = gradient_over(layer, color);
+            }
+            if color.a != 0 {
+                let offset = y as usize * fb.stride as usize + x as usize * 4;
+                blend_pixel(
+                    &mut fb.pixels[offset..offset + 4],
+                    Color {
+                        r: color.r,
+                        g: color.g,
+                        b: color.b,
+                        a: scale_alpha(color.a, opacity),
+                    },
+                );
+            }
+        }
+    }
 }
 
 /// Sample in the full border box, even when only a clipped part is visible.

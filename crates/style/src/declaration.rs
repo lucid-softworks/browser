@@ -2282,26 +2282,31 @@ pub(crate) fn apply_declaration(
                 style.color_explicit = true;
             }
         }
-        "background-clip" | "-webkit-background-clip" => {
-            let clip = val.trim().to_ascii_lowercase();
-            match clip.as_str() {
-                "text" | "border-box" | "padding-box" | "content-box" => {
-                    style
-                        .extra_properties
-                        .insert("background-clip".into(), clip);
-                }
-                "initial" | "unset" => {
-                    style.extra_properties.remove("background-clip");
-                }
-                "inherit" => {
-                    style.extra_properties.remove("background-clip");
-                    if let Some(v) = parent.extra_properties.get("background-clip") {
-                        style
-                            .extra_properties
-                            .insert("background-clip".into(), v.clone());
+        "background-origin" | "background-clip" | "-webkit-background-clip" => {
+            let key = if prop == "background-origin" {
+                prop
+            } else {
+                "background-clip"
+            };
+            let value = val.trim().to_ascii_lowercase();
+            match value.as_str() {
+                "initial" | "unset" | "inherit" => {
+                    style.extra_properties.remove(key);
+                    if value == "inherit" {
+                        if let Some(v) = parent.extra_properties.get(key) {
+                            style.extra_properties.insert(key.into(), v.clone());
+                        }
                     }
                 }
-                _ => {}
+                _ => {
+                    let boxes: Vec<_> = value.split(',').map(str::trim).collect();
+                    if boxes.iter().all(|&v| {
+                        matches!(v, "border-box" | "padding-box" | "content-box")
+                            || (key == "background-clip" && v == "text")
+                    }) {
+                        style.extra_properties.insert(key.into(), boxes.join(", "));
+                    }
+                }
             }
         }
         "-webkit-text-fill-color" => {
@@ -2354,6 +2359,8 @@ pub(crate) fn apply_declaration(
                         .clone_from(&parent.background_gradient);
                     for key in [
                         "background-image",
+                        "background-clip",
+                        "background-origin",
                         "background-size",
                         "background-position",
                         "background-repeat",
@@ -2380,7 +2387,16 @@ pub(crate) fn apply_declaration(
                 ) else {
                     return;
                 };
-                style.extra_properties.remove("background-clip");
+                for (key, value) in [
+                    ("background-origin", bg.origin),
+                    ("background-clip", bg.clip),
+                ] {
+                    if let Some(value) = value {
+                        style.extra_properties.insert(key.into(), value);
+                    } else {
+                        style.extra_properties.remove(key);
+                    }
+                }
                 style.background_image_url = bg.url.as_deref().map(|u| resolve_css_url(u, base));
                 style.background_gradient = bg.gradient;
                 for key in [

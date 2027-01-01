@@ -163,6 +163,13 @@ pub struct PaintStyle {
     pub extras: Option<Box<PaintExtras>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BackgroundBox {
+    Border,
+    Padding,
+    Content,
+}
+
 /// Gradient / box-shadow / transform paint data, kept behind an `Option<Box<…>>` on [`PaintStyle`]
 /// so unstyled boxes (the overwhelming majority) carry only a null pointer and never allocate.
 #[derive(Debug, Clone, PartialEq)]
@@ -175,6 +182,8 @@ pub struct PaintExtras {
     pub object_position: Option<(style::BgLen, style::BgLen)>,
     /// Explicit tile geometry for a non-repeating gradient.
     pub gradient_tile: Option<([style::BgLen; 2], (style::BgLen, style::BgLen))>,
+    /// Positioning and clipping boxes in CSS image order, when specified.
+    pub gradient_boxes: Vec<(BackgroundBox, BackgroundBox)>,
     /// Restrict the background paint to glyph coverage.
     pub clip_to_text: bool,
     /// A `background-image` gradient (linear/radial), if any. Painted as the box's background.

@@ -445,6 +445,8 @@ pub(crate) fn parse_mask(val: &str) -> Option<MaskImage> {
 
 /// A validated single background layer. Omitted components take their initial values.
 pub(crate) struct BgShorthand {
+    pub origin: Option<String>,
+    pub clip: Option<String>,
     pub fixed: bool,
     pub color: Option<String>,
     pub gradient: Option<Gradient>,
@@ -542,7 +544,23 @@ pub(crate) fn parse_background_shorthand(
             .iter_mut()
             .filter_map(|l| l.gradient.take())
             .collect();
+        let origins = layers.iter().any(|l| l.origin.is_some()).then(|| {
+            layers
+                .iter()
+                .map(|l| l.origin.as_deref().unwrap_or("padding-box"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
+        let clips = layers.iter().any(|l| l.clip.is_some()).then(|| {
+            layers
+                .iter()
+                .map(|l| l.clip.as_deref().unwrap_or("border-box"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
         let mut front = layers.remove(0);
+        front.origin = origins;
+        front.clip = clips;
         front.gradient = Some(Gradient::Layers(gradients));
         front.color = color;
         return Some(front);
@@ -572,7 +590,7 @@ fn parse_background_layer(
     let mut position = Vec::new();
     let mut size = None;
     let mut attachment = None;
-    let mut boxes = 0;
+    let mut boxes = Vec::new();
     let mut tokens = tokenize_paren_aware(spaced).into_iter().peekable();
     let mut in_position = false;
     while let Some(token) = tokens.next() {
@@ -596,7 +614,7 @@ fn parse_background_layer(
             "scroll" | "fixed" | "local" if attachment.is_none() => {
                 attachment = Some(lower == "fixed")
             }
-            "border-box" | "padding-box" | "content-box" if boxes < 2 => boxes += 1,
+            "border-box" | "padding-box" | "content-box" if boxes.len() < 2 => boxes.push(lower),
             "/" if after_position && size.is_none() => {
                 let mut value = tokens.next()?.to_ascii_lowercase();
                 if !matches!(value.as_str(), "cover" | "contain") {
@@ -650,6 +668,8 @@ fn parse_background_layer(
         _ => return None,
     }
     Some(BgShorthand {
+        origin: boxes.first().cloned(),
+        clip: boxes.pop(),
         fixed: attachment.unwrap_or(false),
         color,
         url,
