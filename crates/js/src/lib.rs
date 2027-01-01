@@ -895,6 +895,58 @@ mod tests {
     }
 
     #[test]
+    fn custom_element_names_follow_constructor_identity_during_upgrades() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const events = [];
+            document.body.innerHTML = '<x-one id="a"></x-one><x-two></x-two><x-one id="b"></x-one>';
+            const make = () => class SameName extends HTMLElement {
+                connectedCallback() { events.push(customElements.getName(this.constructor) + this.id); }
+            };
+            const one = make(), two = make();
+            customElements.define('x-two', two);
+            customElements.define('x-one', one);
+            try { customElements.define('x-copy', one); } catch (e) { events.push(e.name); }
+            events.push(customElements.getName(make()) === null);
+            events.push(new one().localName);
+            events.join('|')
+            "#.into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("x-two|x-onea|x-oneb|NotSupportedError|true|x-one")
+        );
+    }
+
+    #[test]
+    fn custom_element_registration_rechecks_identity_after_options_getter() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            class Card extends HTMLElement {}
+            let error;
+            try {
+                customElements.define('x-outer', Card, {
+                    get extends() { customElements.define('x-inner', Card); }
+                });
+            } catch (e) { error = e.name; }
+            [error, customElements.getName(Card), customElements.get('x-outer') === undefined].join('|')
+            "#.into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("NotSupportedError|x-inner|true")
+        );
+    }
+
+    #[test]
     fn custom_elements_upgrade_unwrapped_clone_descendants_on_connection() {
         let (doc, _) = doc_with_body("");
         let (_, out) = run_with_dom(
