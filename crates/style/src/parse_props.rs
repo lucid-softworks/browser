@@ -4,8 +4,8 @@ use crate::*;
 /// value generates no box. Handles: a quoted string (with minimal escape handling — `\"`, `\\`,
 /// and `\XXXX`/`\XX…` hex unicode escapes); `none`/`normal` → `None`; and `attr(name)`, which is
 /// returned verbatim (`attr(name)`) for [`resolve_content_attr`] to resolve once the element is
-/// known. Other functional values (`counter(...)`, `url(...)`, multiple tokens, …) are simplified
-/// to an empty string (a box with no text).
+/// known. The document-order generated-content pass resolves multi-token lists,
+/// quotes and counters after the element and pseudo cascades are complete.
 pub(crate) fn parse_content(val: &str) -> Option<String> {
     // Only the content before a top-level slash is painted. Quoted
     // slashes and URL path separators belong to the content itself.
@@ -30,46 +30,25 @@ pub(crate) fn parse_content(val: &str) -> Option<String> {
     if lower.starts_with("attr(") && v.ends_with(')') {
         return Some(v.to_string());
     }
-    // counter(...)/url(...)/anything else we don't model: an empty box (no text), per the
-    // documented simplification.
+    // Keep a box for non-text content and tokens awaiting the document-order pass.
     Some(String::new())
 }
 
-/// Decode the minimal CSS string escapes used in `content`: `\"`, `\'`, `\\`, and hex escapes
-/// (`\A`, `\2192`, optionally terminated by a space). Unknown escapes drop the backslash.
+/// CSS strings share the same escape and escaped-newline rules as quoted
+/// family names, including CRLF and whitespace following hex escapes.
 pub(crate) fn unescape_content_string(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '\\' && i + 1 < chars.len() {
-            let next = chars[i + 1];
-            if next.is_ascii_hexdigit() {
-                // Up to 6 hex digits, optionally followed by a single whitespace terminator.
-                let mut j = i + 1;
-                let mut hex = String::new();
-                while j < chars.len() && hex.len() < 6 && chars[j].is_ascii_hexdigit() {
-                    hex.push(chars[j]);
-                    j += 1;
-                }
-                if j < chars.len() && chars[j] == ' ' {
-                    j += 1; // consume the terminating space
-                }
-                if let Some(cp) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                    out.push(cp);
-                }
-                i = j;
-                continue;
-            }
-            // Literal escape (`\"`, `\\`, …): emit the escaped char.
-            out.push(next);
-            i += 2;
-            continue;
-        }
-        out.push(chars[i]);
-        i += 1;
+    if !s.contains('\\') {
+        return s.to_owned();
     }
-    out
+    css::decode_family_string(&s.chars().collect::<Vec<_>>()).unwrap_or_else(|| s.to_owned())
+}
+
+#[test]
+fn content_escapes_consume_crlf_and_hex_terminators() {
+    assert_eq!(
+        unescape_content_string("a\\\r\nb\\41\tc\\0 "),
+        "abAc\u{fffd}"
+    );
 }
 
 /// Resolve a parsed `content` string against the originating element: if it's an `attr(name)`
@@ -79,6 +58,11 @@ pub(crate) fn resolve_content_attr(content: &str, el: &dom::ElementData) -> Stri
     let lower = content.to_ascii_lowercase();
     if lower.starts_with("attr(") && content.ends_with(')') {
         let name = content[5..content.len() - 1].trim();
+        // The HTML parser normalizes attribute names. XML, including
+        // namespaced XHTML, retains their spelling and matches exactly.
+        if el.namespace.is_some() {
+            return el.attrs.get(name).cloned().unwrap_or_default();
+        }
         return el
             .attrs
             .get(&name.to_ascii_lowercase())
@@ -227,7 +211,10 @@ pub(crate) fn parse_line_height(val: &str, font_size: f32) -> Option<f32> {
         return pt.trim().parse::<f32>().ok().map(|x| x * 4.0 / 3.0);
     }
     // Unitless: a multiple of the font size.
-    v.parse::<f32>().ok().map(|x| x * font_size)
+    v.parse::<f32>()
+        .ok()
+        .map(|x| x * font_size)
+        .or_else(|| parse_length_fs(&v, font_size))
 }
 
 /// Apply a `text-decoration`/`text-decoration-line` value: detect `underline` / `line-through` /
@@ -344,6 +331,11 @@ fn css_url_and_tail(value: &str) -> Option<(String, &str)> {
     while let Some((i, c)) = chars.next() {
         if c == '\\' {
             chars.next()?;
+        } else if quote.is_none()
+            && (matches!(c, '"' | '\'' | '(')
+                || (c.is_ascii_whitespace() && !body[i..].trim_start().starts_with(')')))
+        {
+            return None;
         } else if c == quote.unwrap_or(')') {
             let mut tail = &body[i + 1..];
             if quote.is_some() {
@@ -760,6 +752,10 @@ impl ComputedStyle {
     /// The computed replacement image, independent of the DOM image request.
     pub fn content_image_url(&self) -> Option<String> {
         single_content_url(self.extra_properties.get("content")?)
+    }
+
+    pub fn list_style_image_url(&self) -> Option<String> {
+        single_content_url(self.extra_properties.get("list-style-image")?)
     }
 
     /// Match longhands to URL layers after cascade. Shorter CSS lists repeat

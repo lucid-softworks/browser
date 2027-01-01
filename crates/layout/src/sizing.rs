@@ -17,6 +17,8 @@ pub(crate) struct Ctx<'a> {
     /// Line limit for an anonymous run split off by positioned siblings.
     pub(crate) parent_line_clamp: Option<u32>,
     pub(crate) positioned: Rect,
+    pub(crate) positioned_rtl: bool,
+    pub(crate) fixed_rtl: bool,
     pub(crate) fixed: Rect,
     /// Stretch nested absolute boxes only after their containing block is sized.
     pub(crate) defer_stretch: bool,
@@ -51,8 +53,12 @@ impl Ctx<'_> {
     ) -> Self {
         if let Some(cs) = style_of(parent, styles) {
             self.parent_flow = (cs.writing_mode, cs.direction);
+            if cs.position != style::Position::Static || captures_fixed(cs) {
+                self.positioned_rtl = cs.direction == style::Direction::Rtl;
+            }
             self.parent_line_clamp = cs.line_clamp;
             if captures_fixed(cs) {
+                self.fixed_rtl = self.positioned_rtl;
                 self.fixed = parent.dimensions.padding_box();
                 self.positioned = self.fixed;
             }
@@ -111,6 +117,24 @@ pub(crate) fn style_of<'a>(
     styles: &'a HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<&'a style::ComputedStyle> {
     match boxx.generated_pseudo {
+        // A sole replacement image owns the pseudo's box. An image
+        // embedded among generated text is an anonymous child instead.
+        Some(GeneratedPseudo::BeforeImage(id, 0)) => styles
+            .get(&id)?
+            .before
+            .as_deref()
+            .filter(|s| s.generated_images.is_empty()),
+        Some(GeneratedPseudo::AfterImage(id, 0)) => styles
+            .get(&id)?
+            .after
+            .as_deref()
+            .filter(|s| s.generated_images.is_empty()),
+        Some(
+            GeneratedPseudo::Marker(_)
+            | GeneratedPseudo::BeforeImage(..)
+            | GeneratedPseudo::AfterImage(..),
+        ) => None,
+        Some(GeneratedPseudo::Element(id)) => styles.get(&id),
         Some(GeneratedPseudo::Before(id)) => styles.get(&id)?.before.as_deref(),
         Some(GeneratedPseudo::After(id)) => styles.get(&id)?.after.as_deref(),
         None => boxx.node.and_then(|n| styles.get(&n)),
@@ -208,10 +232,23 @@ pub(crate) fn display_of(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> style::Display {
     match style_of(boxx, styles) {
+        None if boxx.anonymous_table => {
+            if matches!(boxx.content, BoxContent::Inline) {
+                style::Display::InlineBlock
+            } else {
+                style::Display::Table
+            }
+        }
         None => style::Display::Block, // anonymous / root
         Some(cs) => {
             if cs.display_none {
                 style::Display::None
+            } else if matches!(boxx.content, BoxContent::Image(_) | BoxContent::Widget(_))
+                && crate::table::is_table_part(cs.display)
+            {
+                // CSS Display §2.4. Replaced elements cannot generate
+                // internal table boxes and use inline layout instead.
+                style::Display::Inline
             } else if cs.display == style::Display::Inline && cs.display_block {
                 // Legacy flag set without the enum being updated.
                 style::Display::Block
@@ -382,11 +419,11 @@ pub(crate) fn text_align_of(
 /// The `text-indent` (px) of a box's node — the first-line indent of the block container (0 when
 /// none / box-less). Inline layout offsets the first line's start by this amount.
 pub(crate) fn text_indent_of(
-    node: Option<dom::NodeId>,
+    boxx: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> f32 {
-    node.and_then(|n| styles.get(&n))
-        .map(|cs| cs.text_indent)
+    style_of(boxx, styles)
+        .and_then(|cs| cs.text_indent.resolve_px(boxx.dimensions.content.width))
         .unwrap_or(0.0)
 }
 

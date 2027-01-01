@@ -6,12 +6,10 @@ use std::rc::Rc;
 // Inline layout (line boxes + text wrapping)
 // ---------------------------------------------------------------------------------------------
 
-/// Whether `c` is a whitespace character at which a line may break (so word-splitting separates on
-/// it). Unicode whitespace qualifies EXCEPT the non-breaking spaces — `&nbsp;` (U+00A0), narrow
-/// NBSP (U+202F), figure space (U+2007), and ZWNBSP/BOM (U+FEFF) — which stay glued into their word
-/// and contribute width, per CSS white-space processing.
-fn is_breaking_space(c: char) -> bool {
-    c.is_whitespace() && !matches!(c, '\u{00A0}' | '\u{202F}' | '\u{2007}' | '\u{FEFF}')
+/// CSS white-space processing only collapses document spaces, tabs and
+/// segment breaks. Fixed-width Unicode spaces must retain their advances.
+fn is_collapsible_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
 /// Lay out the inline/text children of `boxx` into line boxes, replacing `boxx.children` with a
@@ -73,6 +71,11 @@ pub(crate) fn layout_inline_children(
         &mut spans,
     );
 
+    boxx.ends_with_break = matches!(items.last(), Some(InlineItem::Break { .. }));
+    let rtl_override = crate::bidi::rtl_override(style_of(boxx, styles));
+    let mut bidi =
+        crate::bidi::Paragraph::resolve(&mut items, &spans.bidi, direction, style_of(boxx, styles));
+
     // A style boundary inside a word is not a line break. Measure the
     // whole group before placing its first run, but paint each run separately.
     if spans.wrapping {
@@ -84,7 +87,18 @@ pub(crate) fn layout_inline_children(
         }) {
             let end = start + group.len();
             if group.len() > 1 {
-                let width = group.iter().map(|item| item.metrics(measurer).0).sum();
+                let width = group
+                    .iter()
+                    .map(|item| {
+                        let edges = match item {
+                            InlineItem::Word {
+                                leading, trailing, ..
+                            } => leading + trailing,
+                            _ => 0.,
+                        };
+                        item.line_metrics(measurer, rtl_override).0 + edges
+                    })
+                    .sum();
                 spans.wrap_groups.insert(start, (width, end));
             }
             start = end;
@@ -116,9 +130,9 @@ pub(crate) fn layout_inline_children(
 
     // Floats constrain line boxes, not the block or percentage sizing of its children.
     let floats = floats.filter(|_| !vertical);
-    let band = |y: f32| {
+    let band = |y: f32, height: f32| {
         if let Some(f) = floats {
-            let (left, right) = f.band(y, 1.);
+            let (left, right) = f.band(y, height);
             let x = left.max(content.x);
             (x, (right.min(content.x + avail) - x).max(0.))
         } else {
@@ -126,9 +140,11 @@ pub(crate) fn layout_inline_children(
         }
     };
     let mut line_top = content.y;
-    let mut available = band(line_top).1;
+    let mut cleared_bottom = content.y;
     // Greedy line breaking. Each line is a list of (item, x-offset-within-line).
     struct PlacedLine {
+        empty_strut: LineStrut,
+        soft_wrap: bool,
         top: f32,
         items: Vec<(InlineItem, f32)>, // item + x offset within line
         width: f32,
@@ -140,6 +156,7 @@ pub(crate) fn layout_inline_children(
     let mut cursor_x = 0.0f32;
     let mut max_fs = 0.0f32;
     let mut line_h = 0.0f32;
+    let mut empty_strut = LineStrut::default();
     // The block's line-height contributes a strut even when every
     // inline descendant uses smaller text.
     let text_strut = style_of(boxx, styles)
@@ -176,22 +193,20 @@ pub(crate) fn layout_inline_children(
         0.
     } else {
         let s = &boxx.style;
-        run_width(
-            measurer,
-            "…",
-            s.font_size,
-            s.font_weight,
-            s.letter_spacing,
-            s.font_family.as_deref(),
-        )
+        run_width(measurer, "…", s)
     };
     let mut group_end = 0;
     let mut last_break = (0, 0., 0., 0.);
-    for (index, (item, first_piece)) in items
+    for (index, (mut item, first_piece)) in items
         .into_iter()
         .enumerate()
         .flat_map(|(i, item)| emergency_breaks(item, avail, measurer).map(move |piece| (i, piece)))
     {
+        // A word containing only bidi controls has already contributed its
+        // embedding state. Its neighboring words own any collapsed separator.
+        if matches!(&item, InlineItem::Word{text,..} if text.is_empty()) {
+            continue;
+        }
         // A single line beyond the limit proves the clamp is necessary.
         if lines.len() > limit {
             break;
@@ -201,6 +216,8 @@ pub(crate) fn layout_inline_children(
         if let InlineItem::Break {
             font_size,
             line_height,
+            clear,
+            ..
         } = &item
         {
             let h = if line_h > 0.0 {
@@ -210,6 +227,8 @@ pub(crate) fn layout_inline_children(
             };
             let fs = if max_fs > 0.0 { max_fs } else { *font_size };
             lines.push(PlacedLine {
+                empty_strut: std::mem::take(&mut empty_strut),
+                soft_wrap: false,
                 top: line_top,
                 items: std::mem::take(&mut cur),
                 width: cursor_x,
@@ -217,13 +236,35 @@ pub(crate) fn layout_inline_children(
                 max_font_size: fs,
             });
             line_top += h;
-            available = band(line_top).1;
+            if let Some(f) = floats.filter(|_| *clear != style::Clear::None) {
+                // A clearing break advances the next line past matching
+                // floats without stretching the glyphs on this line.
+                line_top = f.clear_to(*clear, line_top);
+                cleared_bottom = line_top;
+            }
             cursor_x = 0.0;
             max_fs = 0.0;
             line_h = 0.0;
             continue;
         }
-        let (mut w, fs, h, leads_space) = item.metrics(measurer);
+        // A preserved tab advances to a tab stop on the current line, even
+        // when the preceding run belongs to a different inline element.
+        if let InlineItem::Word {
+            text,
+            style,
+            leading,
+            ..
+        } = &mut item
+        {
+            if text == "\t" {
+                let space = run_width(measurer, " ", style);
+                let indent = if lines.is_empty() { text_indent } else { 0. };
+                let advance = tab_advance(boxx, styles, measurer, cursor_x + indent + *leading);
+                Rc::make_mut(style).word_spacing += advance - space;
+                *text = " ".into();
+            }
+        }
+        let (mut w, fs, h, leads_space) = item.line_metrics(measurer, rtl_override);
         let mut offset = 0.;
         if let InlineItem::Word {
             leading, trailing, ..
@@ -236,7 +277,12 @@ pub(crate) fn layout_inline_children(
         // word continues this paint run or starts a differently colored span.
         let space_style: Option<&PaintStyle> = match (&item, cur.last()) {
             (_, Some((InlineItem::Atomic(b), _))) if b.trailing_space => Some(&boxx.style),
-            (InlineItem::Word { style, .. }, Some(_)) if leads_space => Some(style),
+            (InlineItem::Word { style, .. }, Some(_)) if leads_space => Some(
+                spans
+                    .spaces
+                    .get(&index)
+                    .map_or(style.as_ref(), |(source, _)| source.as_ref()),
+            ),
             // Atomic boxes have no leading text run. Measure a pending source
             // space with the preceding text's font before deciding whether to wrap.
             (
@@ -252,19 +298,10 @@ pub(crate) fn layout_inline_children(
             ) => Some(style),
             _ => None,
         };
-        let space_w = space_style.map_or(0., |style| {
-            run_width(
-                measurer,
-                " ",
-                style.font_size,
-                style.font_weight,
-                style.letter_spacing,
-                style.font_family.as_deref(),
-            )
-        });
+        let space_w = space_style.map_or(0., |style| run_width(measurer, " ", style));
         // `text-indent` narrows only the first line box (the one currently being filled while no
         // line has been emitted yet); later lines get the full available width.
-        let avail = available.min(wrap_width);
+        let avail = band(line_top, line_h.max(h)).1.min(wrap_width);
         let line_avail = if lines.is_empty() {
             (avail - text_indent).max(0.0)
         } else {
@@ -314,7 +351,26 @@ pub(crate) fn layout_inline_children(
                 ),
                 _ => true,
             };
-        let can_wrap = can_wrap && !continuation;
+        // A normal span can create a break after its last collapsed
+        // space inside a pre, but its opening tag alone cannot split a word.
+        let at_pre_boundary = !spans.wrapping && matches!(&item, InlineItem::Word { .. });
+        let can_wrap = if at_pre_boundary && spans.soft_breaks.contains(&index) {
+            // Preserved leading spaces still belong to the preceding
+            // unbreakable run in a preformatted context.
+            matches!(&item, InlineItem::Word { text, .. } if !text.starts_with([' ', '\t']))
+        } else if at_pre_boundary
+            && !leads_space
+            && cur.last().is_some_and(|(previous, _)| {
+                joins_word_boundary(previous, &item, true)
+                    || matches!(previous,
+                InlineItem::Word { style, text, .. }
+                    if style.white_space == style::WhiteSpace::Pre && !text.ends_with(' '))
+            })
+        {
+            false
+        } else {
+            can_wrap && !continuation
+        };
         if lines.len() + 1 == limit && can_wrap && cursor_x + ellipsis_width <= line_avail {
             last_break = (cur.len(), cursor_x, line_h, max_fs);
         }
@@ -332,6 +388,8 @@ pub(crate) fn layout_inline_children(
         let overflow = cursor_x + space_w + group.map_or(w, |&(width, _)| width) - line_avail;
         if can_wrap && !cur.is_empty() && (move_word || overflow > f32::EPSILON * line_avail) {
             lines.push(PlacedLine {
+                empty_strut: std::mem::take(&mut empty_strut),
+                soft_wrap: true,
                 top: line_top,
                 items: std::mem::take(&mut cur),
                 width: cursor_x,
@@ -339,28 +397,86 @@ pub(crate) fn layout_inline_children(
                 max_font_size: max_fs,
             });
             line_top += line_h;
-            available = band(line_top).1;
             cursor_x = 0.0;
             max_fs = 0.0;
             line_h = 0.0;
         }
         if cur.is_empty() {
             if let Some(f) = floats {
-                while w > available && available < content.width {
+                let needed = w + if lines.is_empty() { text_indent } else { 0. };
+                let mut available = band(line_top, h).1;
+                while needed > available && available < content.width {
                     let Some(bottom) = f.next_bottom_below(line_top) else {
                         break;
                     };
                     line_top = bottom;
-                    available = band(line_top).1;
+                    available = band(line_top, h).1;
                 }
             }
         }
         if !cur.is_empty() {
+            // Spaces crossing a span boundary must paint the background
+            // of their own source, and disappear if wrapping discarded them.
+            if space_w > 0. && bidi.is_none() {
+                if let Some((style, node)) = spans.spaces.remove(&index) {
+                    let trailing_edge = match cur.last() {
+                        Some((
+                            InlineItem::Word {
+                                node: previous,
+                                trailing,
+                                ..
+                            },
+                            _,
+                        )) if *previous == node => *trailing,
+                        _ => 0.,
+                    };
+                    if style.background_color.is_some()
+                        || style.underline
+                        || trailing_edge != 0.
+                        || node.is_some_and(|id| spans.decorations.contains_key(&id))
+                    {
+                        // A space from the following text node starts inside
+                        // its opening inline edge. When the runs merge, this
+                        // space supplies the origin of the entire text run.
+                        let space_x = if matches!(&item, InlineItem::Word { node: next, .. } if *next == node)
+                        {
+                            cursor_x + offset
+                        } else {
+                            cursor_x - trailing_edge
+                        };
+                        cur.push((
+                            InlineItem::Word {
+                                text: " ".into(),
+                                style,
+                                node,
+                                leads_space: false,
+                                ends_space: false,
+                                leading: 0.,
+                                trailing: 0.,
+                            },
+                            space_x,
+                        ));
+                        if let InlineItem::Word { leads_space, .. } = &mut item {
+                            *leads_space = false;
+                        }
+                    }
+                }
+            }
             cursor_x += space_w;
+        }
+        if let Some(strut) = spans.empty_struts.get(&index) {
+            empty_strut.include(*strut);
+            line_h = line_h.max(empty_strut.ascent + empty_strut.descent);
         }
         max_fs = max_fs.max(fs);
         line_h = line_h.max(h);
-        if matches!(item, InlineItem::Word { .. }) {
+        // An edge-aligned image can fill the entire line without contributing
+        // a baseline. The parent strut still determines the minimum advance.
+        if matches!(item, InlineItem::Word { .. })
+            || matches!(&item, InlineItem::Atomic(b)
+                if matches!(b.content, BoxContent::Image(_))
+                    && matches!(b.style.vertical_align, style::VerticalAlign::Top | style::VerticalAlign::Bottom))
+        {
             let strut = if lines.is_empty() {
                 style_of(boxx, styles)
                     .and_then(|s| s.first_line_height)
@@ -375,6 +491,8 @@ pub(crate) fn layout_inline_children(
     }
     if !cur.is_empty() {
         lines.push(PlacedLine {
+            empty_strut,
+            soft_wrap: false,
             top: line_top,
             items: cur,
             width: cursor_x,
@@ -387,7 +505,7 @@ pub(crate) fn layout_inline_children(
         lines.truncate(limit);
         let line = &mut lines[limit - 1];
         let indent = if limit == 1 { text_indent } else { 0. };
-        let available = band(line.top).1 - indent - ellipsis_width;
+        let available = band(line.top, line.height).1 - indent - ellipsis_width;
         if line.width > available {
             let (mut count, mut width, mut height, mut max_font_size) = last_break;
             // The clamp marker can cut through a word even when normal
@@ -406,16 +524,7 @@ pub(crate) fn layout_inline_children(
                 let ends: Vec<_> = crate::grapheme_indices(text)
                     .map(|(start, cluster)| start + cluster.len())
                     .collect();
-                let measure = |end| {
-                    run_width(
-                        measurer,
-                        &text[..end],
-                        style.font_size,
-                        style.font_weight,
-                        style.letter_spacing,
-                        style.font_family.as_deref(),
-                    )
-                };
+                let measure = |end| run_width(measurer, &text[..end], style);
                 let fits = ends.partition_point(|&end| *x + measure(end) <= available);
                 if fits > 0 {
                     let end = ends[fits - 1];
@@ -456,15 +565,58 @@ pub(crate) fn layout_inline_children(
         line.max_font_size = line.max_font_size.max(fs);
     }
 
+    // Wait until wrapping has selected the first formatted line. The same
+    // text node may continue onto later lines with its original foreground.
+    if let (Some(line), Some(color)) = (
+        lines.first_mut(),
+        style_of(boxx, styles)
+            .and_then(|s| s.first_line_color)
+            .or(boxx.first_line_color),
+    ) {
+        let line_style = style_of(boxx, styles);
+        let align = line_style.map_or(style::VerticalAlign::Baseline, |s| s.first_line_align);
+        let background = line_style
+            .and_then(|s| s.first_line_background)
+            .or(boxx.first_line_background);
+        for (item, _) in &mut line.items {
+            if let InlineItem::Word { style, .. } = item {
+                if style.vertical_align == style::VerticalAlign::Baseline
+                    && align != style::VerticalAlign::Baseline
+                {
+                    Rc::make_mut(style).vertical_align = align;
+                }
+                // Keep the background on the first line's own font box.
+                // A descendant with a different height paints its own box.
+                if let Some(bg) = background.filter(|_| {
+                    style.background_color.is_none()
+                        && style.font_size == boxx.style.font_size
+                        && style.line_height == boxx.style.line_height
+                }) {
+                    let style = Rc::make_mut(style);
+                    style.background_color = Some((bg.r, bg.g, bg.b));
+                    style.background_alpha = bg.a;
+                }
+                if style.color == boxx.style.color && style.color_alpha == boxx.style.color_alpha {
+                    let style = Rc::make_mut(style);
+                    style.color = (color.r, color.g, color.b);
+                    style.color_alpha = color.a;
+                }
+            }
+        }
+    }
+
     // --- Vertical writing-mode emission (geometry) ------------------------------------------
     // Map the logical lines to physical coordinates: lines stack along the physical X (block) axis —
     // right-to-left for `vertical-rl`, left-to-right for `vertical-lr` — and each line's text advances
     // along physical Y (the inline axis). The element's physical width becomes the block size (Σ line
     // heights) and its physical height the inline size (longest line). One `Text` box is emitted per
     // line as a vertical strip, which is enough for the box-geometry the tests assert.
+    // Zero is a valid computed line height. Glyphs may overflow the line
+    // box without pushing the next line down by a fallback font metric.
+    let zero_strut = boxx.style.line_height == Some(0.);
     if vertical {
         let line_h = |l: &PlacedLine| -> f32 {
-            if l.height > 0.0 {
+            if l.height > 0.0 || zero_strut {
                 l.height
             } else {
                 measurer.line_height(
@@ -535,9 +687,34 @@ pub(crate) fn layout_inline_children(
         let lines_height = lines.iter().map(|line| line.height).sum::<f32>();
         y += (content.height - lines_height).max(0.) / 2.;
     }
+    let line_style =
+        style_of(boxx, styles).or_else(|| boxx.line_style_parent.and_then(|id| styles.get(&id)));
+    let last_align = line_style
+        .and_then(|cs| cs.extra_properties.get("text-align-last"))
+        .map(String::as_str);
+    let justify = line_style.is_some_and(|cs| {
+        cs.extra_properties
+            .get("text-align")
+            .is_some_and(|v| v == "justify")
+    });
+    // A decorated inline can span several text nodes and several lines.
+    // Only the first and last line carry its inline-axis edges.
+    let mut fragment_lines = HashMap::new();
+    if !spans.mixed_decorations.is_empty() {
+        for (index, line) in lines.iter().enumerate() {
+            for (item, _) in &line.items {
+                if let Some(id) = item.fragment_node() {
+                    fragment_lines.entry(id).or_insert((index, index)).1 = index;
+                }
+            }
+        }
+    }
     let mut total_h = 0.0f32;
     let single_line = lines.len() <= 1;
-    for (line_idx, line) in lines.into_iter().enumerate() {
+    for (line_idx, mut line) in lines.into_iter().enumerate() {
+        if let Some(bidi) = &mut bidi {
+            line.width = bidi.reorder(&mut line.items, measurer);
+        }
         let first_child = new_children.len();
         let line_font = if line.max_font_size > 0.0 {
             line.max_font_size
@@ -546,56 +723,81 @@ pub(crate) fn layout_inline_children(
         };
         // The line advance is the tallest item's preferred line-height (its computed
         // `line-height` if set, else the font metric — both already folded into `line.height`).
-        let lh = if line.height > 0.0 {
+        let lh = if line.height > 0.0 || zero_strut {
             line.height
         } else {
             measurer.line_height(line_font, None)
         };
-        // Middle aligns the margin-box midpoint with the parent baseline
-        // plus half the x-height. A tall icon can extend the line on both
-        // sides of that midpoint. Keep text on the parent strut.
-        let half_middle = line
-            .items
-            .iter()
-            .filter_map(|(item, _)| match item {
-                InlineItem::Atomic(b) if b.style.vertical_align == style::VerticalAlign::Middle => {
-                    Some(b.dimensions.margin_box().height * 0.5)
-                }
-                _ => None,
-            })
-            .fold(0.0f32, f32::max);
-        let (lh, text_lh, text_offset, middle) = if half_middle > 0. {
-            let s = &boxx.style;
-            let fs = s.font_size;
-            let family = s.font_family.as_deref();
-            let strut = s
-                .line_height
-                .unwrap_or_else(|| measurer.line_height(fs, family));
-            let baseline = (strut - fs) * 0.5 + fs * 0.8;
-            let center = baseline - measurer.x_height(fs, s.font_weight, family) * 0.5;
-            let middle = center.max(half_middle);
-            let offset = middle - center;
-            (
-                lh.max(middle + half_middle).max(offset + strut),
-                strut,
-                offset,
-                middle,
-            )
-        } else {
-            (lh, lh, 0., 0.)
-        };
+        // Middle-aligned boxes use the line's final baseline, after
+        // measuring the ascents of adjacent baseline-aligned boxes.
+        let text_lh = lh;
         // `text-indent` shifts the first line's start by the indent and shrinks its alignment box.
         let indent = if line_idx == 0 { text_indent } else { 0.0 };
         if line.top > y {
             total_h += line.top - y;
             y = line.top;
         }
-        let (start, avail) = band(y);
+        let (start, avail) = band(y, lh);
         let line_avail = (avail - indent).max(0.0);
+        let line_start = if direction == style::Direction::Rtl {
+            start
+        } else {
+            start + indent
+        };
+        // Distribute unused width over inter-word separators only on
+        // soft-wrapped lines. A forced break ends its paragraph.
+        let mut justification = 0.;
+        let justify_line = if line.soft_wrap {
+            justify
+        } else {
+            last_align == Some("justify")
+        };
+        if justify_line && line_avail > line.width {
+            let spaces = line
+                .items
+                .iter()
+                .skip(1)
+                .filter(|(item, _)| {
+                    matches!(
+                        item,
+                        InlineItem::Word {
+                            leads_space: true,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            if spaces > 0 {
+                justification = (line_avail - line.width) / spaces as f32;
+            }
+        }
+        let align = if line.soft_wrap {
+            align
+        } else {
+            match last_align {
+                Some("left") => TextAlignLocal::Left,
+                Some("right") => TextAlignLocal::Right,
+                Some("center") => TextAlignLocal::Center,
+                Some(edge @ ("start" | "end")) => {
+                    if (edge == "start") == (direction == style::Direction::Ltr) {
+                        TextAlignLocal::Left
+                    } else {
+                        TextAlignLocal::Right
+                    }
+                }
+                _ => align,
+            }
+        };
         let line_x = match align {
-            TextAlignLocal::Left => start + indent,
-            TextAlignLocal::Center => start + indent + (line_avail - line.width).max(0.0) / 2.0,
-            TextAlignLocal::Right => start + indent + (line_avail - line.width).max(0.0),
+            // Expanding separators occupies the entire line in either direction.
+            _ if justification > 0. => line_start,
+            TextAlignLocal::Left => line_start,
+            TextAlignLocal::Center => line_start + (line_avail - line.width).max(0.0) / 2.0,
+            // Oversized RTL content overflows toward inline-end.
+            TextAlignLocal::Right if direction == style::Direction::Rtl => {
+                line_start + line_avail - line.width
+            }
+            TextAlignLocal::Right => line_start + (line_avail - line.width).max(0.0),
         };
 
         if single_line {
@@ -631,28 +833,37 @@ pub(crate) fn layout_inline_children(
         let mut run: Option<Run> = None;
         let flush = |run: &mut Option<Run>, out: &mut Vec<LayoutBox>| {
             if let Some(r) = run.take() {
-                let text = r.text;
-                let ls = r.style.letter_spacing;
+                let mut text = r.text;
+                if !text.is_ascii() {
+                    text.retain(|c| !matches!(c, '\u{200b}' | '\u{feff}'));
+                }
+
                 // `vertical-align: sub|super` shifts the run off the line's baseline by ~0.3em
                 // (of the run's own, already-reduced, font size). Super raises (smaller y), sub
                 // lowers (larger y). Width/height are measured at the run's own font size so the
                 // shifted sub/sup text keeps its reduced size.
                 let run_fs = r.style.font_size;
+                // Top and bottom align the inline's own line-height box.
+                // A taller sibling must not stretch its painted background.
+                let text_lh = if matches!(
+                    r.style.vertical_align,
+                    style::VerticalAlign::Top | style::VerticalAlign::Bottom
+                ) {
+                    r.style.line_height.unwrap_or_else(|| {
+                        measurer.line_height(run_fs, r.style.font_family.as_deref())
+                    })
+                } else {
+                    text_lh
+                };
                 let voff = match r.style.vertical_align {
+                    style::VerticalAlign::Bottom => lh - text_lh,
                     style::VerticalAlign::Super => -run_fs * 0.3,
                     style::VerticalAlign::Sub => run_fs * 0.3,
                     _ => 0.0,
                 };
                 // Match line breaking even for font-size: 0. The line's fallback
                 // font metrics must not give hidden text a visible hit area.
-                let w = run_width(
-                    measurer,
-                    &text,
-                    run_fs,
-                    r.style.font_weight,
-                    ls,
-                    r.style.font_family.as_deref(),
-                );
+                let w = run_width(measurer, &text, &r.style);
                 let mut tb =
                     LayoutBox::new(BoxContent::Text(text), Rc::unwrap_or_clone(r.style), r.node);
                 tb.style.underline_leading = r.underline_leading;
@@ -661,14 +872,37 @@ pub(crate) fn layout_inline_children(
                     .map(|height| (((text_lh - height) * 0.5).floor(), height));
                 tb.dimensions.content = Rect {
                     x: line_x + r.start_off,
-                    y: y + text_offset + voff,
+                    y: y + voff,
                     width: w,
                     height: text_lh,
                 };
+                // Both borders and backgrounds paint around the font's
+                // content area, independent of the line's used leading.
+                if tb.style.background_color.is_some()
+                    || tb
+                        .node
+                        .is_some_and(|id| spans.decorations.contains_key(&id))
+                {
+                    tb.style.normal_text_height =
+                        Some(measurer.line_height(run_fs, tb.style.font_family.as_deref()));
+                }
                 out.push(tb);
             }
         };
-        for (item, off) in line.items {
+        let mut shift = 0.;
+        for (index, (item, off)) in line.items.into_iter().enumerate() {
+            if index > 0
+                && matches!(
+                    item,
+                    InlineItem::Word {
+                        leads_space: true,
+                        ..
+                    }
+                )
+            {
+                shift += justification;
+            }
+            let off = off + shift;
             match item {
                 InlineItem::Word {
                     text,
@@ -678,26 +912,35 @@ pub(crate) fn layout_inline_children(
                     ..
                 } => {
                     match &mut run {
-                        Some(r) if r.node == node && r.style == style => {
+                        Some(r)
+                            if r.node == node
+                                && r.style == style
+                                && (!leads_space || justification == 0.) =>
+                        {
                             if leads_space {
                                 r.text.push(' ');
                             }
                             r.text.push_str(&text);
                         }
                         _ => {
+                            if bidi.is_some() && leads_space {
+                                if let Some(previous) = run.as_mut() {
+                                    if previous.style.background_color.is_some()
+                                        && previous.style.background_color == style.background_color
+                                        && previous.style.font_size == style.font_size
+                                    {
+                                        // Reordering can expose a separator between
+                                        // separately painted text nodes of one inline.
+                                        previous.text.push(' ');
+                                    }
+                                }
+                            }
                             let mut underline_leading = 0.;
                             if leads_space
                                 && style.underline
                                 && run.as_ref().is_some_and(|r| r.style.underline)
                             {
-                                let space = run_width(
-                                    measurer,
-                                    " ",
-                                    style.font_size,
-                                    style.font_weight,
-                                    style.letter_spacing,
-                                    style.font_family.as_deref(),
-                                );
+                                let space = run_width(measurer, " ", &style);
                                 underline_leading = space;
                             }
                             flush(&mut run, &mut new_children);
@@ -725,7 +968,6 @@ pub(crate) fn layout_inline_children(
                     let mb = ab.dimensions.margin_box();
                     let dx = (line_x + off) - mb.x;
                     let offset = match ab.style.vertical_align {
-                        style::VerticalAlign::Middle => middle - mb.height * 0.5,
                         style::VerticalAlign::Bottom => lh - mb.height,
                         _ => 0.,
                     };
@@ -737,7 +979,7 @@ pub(crate) fn layout_inline_children(
                     apply_relative_offset(
                         &mut ab,
                         content,
-                        ctx.scrollport,
+                        &ctx,
                         styles,
                         content.height > 0. || explicit_height(boxx, styles).is_some(),
                     );
@@ -747,12 +989,20 @@ pub(crate) fn layout_inline_children(
         }
         flush(&mut run, &mut new_children);
         let placed = &mut new_children[first_child..];
-        let middle_baseline = (half_middle > 0.).then(|| {
-            let s = &boxx.style;
-            middle + measurer.x_height(s.font_size, s.font_weight, s.font_family.as_deref()) * 0.5
-        });
+        // The baseline of a tall replaced element is its bottom edge.
+        // The parent descent added below it must not shift a named anchor.
+        let anchor_line_height = lh;
+        spans.line_strut = line.empty_strut;
+        let (lh, middle_baseline) = align_inline_blocks(
+            placed,
+            lh,
+            boxx,
+            styles,
+            &spans,
+            measurer,
+            ctx.quirks_table_basis.is_some(),
+        );
         boxx.middle_baseline = middle_baseline.map(|baseline| y - content.y + baseline);
-        let lh = align_inline_blocks(placed, lh, boxx, styles, measurer, middle_baseline);
         // A named anchor next to a tall image sits on the text baseline.
         // A line containing only an empty anchor must not push later content down.
         let only_anchors = !placed.is_empty() && placed.iter().all(|b| b.empty_anchor);
@@ -765,8 +1015,157 @@ pub(crate) fn layout_inline_children(
             anchor.dimensions.content.y = y + if only_anchors {
                 0.
             } else {
-                (lh - anchor.style.font_size).max(0.)
+                (anchor_line_height - anchor.style.font_size).max(0.)
             };
+        }
+        // Apply relative offsets after line sizing, so the unshifted
+        // fragments still determine wrapping and baseline alignment.
+        if spans.has_relative_pseudo || !spans.relative_ancestors.is_empty() {
+            for run in &mut new_children[first_child..] {
+                if let Some(side) = run.style.relative_pseudo {
+                    let id = match run.content {
+                        BoxContent::Image(id) => Some(id),
+                        _ => run.node,
+                    };
+                    let pseudo = id.and_then(|id| styles.get(&id)).and_then(|s| match side {
+                        RelativePseudo::Before => s.before.as_deref(),
+                        RelativePseudo::After => s.after.as_deref(),
+                    });
+                    if let Some(cs) = pseudo {
+                        crate::block::apply_positioned_offset(
+                            run,
+                            content,
+                            &ctx,
+                            styles,
+                            content.height > 0. || explicit_height(boxx, styles).is_some(),
+                            cs,
+                        );
+                    }
+                }
+                if let Some(ids) =
+                    fragment_node(run).and_then(|id| spans.relative_ancestors.get(&id))
+                {
+                    for id in ids {
+                        crate::block::apply_positioned_offset(
+                            run,
+                            content,
+                            &ctx,
+                            styles,
+                            content.height > 0. || explicit_height(boxx, styles).is_some(),
+                            &styles[id],
+                        );
+                    }
+                }
+            }
+        }
+        // An inline containing an atomic child needs a single decoration
+        // around the entire run, including any intervening word spacing.
+        for decoration in &spans.mixed_decorations {
+            let InlineDecoration {
+                first: start,
+                last: end,
+                members,
+                rtl,
+                wrapper,
+                inner_left,
+                inner_right,
+                ends_in_space,
+            } = decoration;
+            let line = &new_children[first_child..];
+            // Earlier decorations have already wrapped their text runs.
+            // An outer fragment still owns those original inline items.
+            // Keep atomic boxes opaque because they form a separate line.
+            let inside = |mut b: &LayoutBox| {
+                while matches!(b.content, BoxContent::Inline)
+                    && !b.node.is_some_and(|id| members.contains(&id))
+                {
+                    let Some(first) = b.children.first() else {
+                        break;
+                    };
+                    b = first;
+                }
+                fragment_node(b).is_some_and(|n| members.contains(&n))
+            };
+            let Some(first) = line.iter().position(inside) else {
+                continue;
+            };
+            let last = line.iter().rposition(inside).unwrap();
+            let mut fragment = (**wrapper).clone();
+            let first_line = fragment_lines.get(start).is_some_and(|v| v.0 == line_idx);
+            let last_line = fragment_lines.get(end).is_some_and(|v| v.1 == line_idx);
+            let (left_edge, right_edge) = if *rtl {
+                (last_line, first_line)
+            } else {
+                (first_line, last_line)
+            };
+            if !left_edge {
+                fragment.dimensions.border.left = 0.;
+                fragment.dimensions.padding.left = 0.;
+                fragment.dimensions.margin.left = 0.;
+            }
+            if !right_edge {
+                fragment.dimensions.border.right = 0.;
+                fragment.dimensions.padding.right = 0.;
+                fragment.dimensions.margin.right = 0.;
+            }
+            let left =
+                line[first].dimensions.border_box().x - if left_edge { *inner_left } else { 0. };
+            let right = line[last].dimensions.border_box();
+            let mut right = right.x + right.width + if right_edge { *inner_right } else { 0. };
+            // The collapsed separator after an atomic child belongs to
+            // the inline that supplied it. It contributes to the outline
+            // and the containing block only if retained on this line.
+            if *ends_in_space && last_line && !rtl && last + 1 < line.len() {
+                right += run_width(measurer, " ", &boxx.style);
+            }
+            let natural = measurer.line_height(
+                fragment.style.font_size,
+                fragment.style.font_family.as_deref(),
+            );
+            let leading = fragment
+                .style
+                .line_height
+                .map_or(0., |h| h - fragment.style.font_size);
+            fragment.dimensions.content = Rect {
+                x: left,
+                y: y + leading * 0.5,
+                width: (right - left).max(0.),
+                height: natural,
+            };
+            fragment.children = new_children
+                .drain(first_child + first..=first_child + last)
+                .collect();
+            // The text run initially filled the line before baseline
+            // alignment narrowed its hit area. Keep the inline's own metrics.
+            for child in &mut fragment.children {
+                if matches!(child.content, BoxContent::Text(_)) && child.style.line_height.is_none()
+                {
+                    child.dimensions.content.height = measurer
+                        .line_height(child.style.font_size, child.style.font_family.as_deref());
+                }
+            }
+            // Atomic descendants were measured before the enclosing
+            // inline's padding box existed. Resolve their positioned
+            // descendants against the final fragment, not the outer block.
+            if position_of(&fragment, styles) == style::Position::Relative
+                && first_line
+                && last_line
+            {
+                let fragment_ctx = Ctx {
+                    positioned: fragment.dimensions.padding_box(),
+                    defer_stretch: false,
+                    ..ctx.for_children(&fragment, styles)
+                };
+                crate::block::reanchor_nested_absolutes(
+                    &mut fragment,
+                    ctx.positioned,
+                    true,
+                    fragment_ctx,
+                    styles,
+                    measurer,
+                );
+            }
+            new_children.insert(first_child + first, fragment);
         }
         let lh = if only_anchors { 0. } else { lh };
         y += lh;
@@ -787,23 +1186,42 @@ pub(crate) fn layout_inline_children(
     }
     let decorations = spans.decorations;
     if !decorations.is_empty() {
-        for runs in new_children.chunk_by_mut(|a, b| a.node == b.node) {
-            let Some(&(padding, border)) = runs[0].node.and_then(|id| decorations.get(&id)) else {
+        // A mixed inline may have wrapped a decorated text run above.
+        // Keep the child's own padding and border inside that wrapper.
+        fn gather_runs<'a>(boxes: &'a mut [LayoutBox], runs: &mut Vec<&'a mut LayoutBox>) {
+            for b in boxes {
+                match b.content {
+                    BoxContent::Inline => gather_runs(&mut b.children, runs),
+                    BoxContent::Text(_) => runs.push(b),
+                    _ => {}
+                }
+            }
+        }
+        let mut runs = Vec::new();
+        gather_runs(&mut new_children, &mut runs);
+        let mut fragments = HashMap::new();
+        for (i, run) in runs.iter().enumerate() {
+            if let Some(id) = run.node.filter(|id| decorations.contains_key(id)) {
+                fragments.entry(id).or_insert((i, i)).1 = i;
+            }
+        }
+        for (i, run) in runs.into_iter().enumerate() {
+            let Some(id) = run.node else { continue };
+            let Some(&(first, last)) = fragments.get(&id) else {
                 continue;
             };
-            let last = runs.len() - 1;
-            for (i, run) in runs.iter_mut().enumerate() {
-                let d = &mut run.dimensions;
-                d.padding = padding;
-                d.border = border;
-                if i != 0 {
-                    d.padding.left = 0.;
-                    d.border.left = 0.;
-                }
-                if i != last {
-                    d.padding.right = 0.;
-                    d.border.right = 0.;
-                }
+            let (padding, border, rtl) = decorations[&id];
+            let (first, last) = if rtl { (last, first) } else { (first, last) };
+            let d = &mut run.dimensions;
+            d.padding = padding;
+            d.border = border;
+            if i != first {
+                d.padding.left = 0.;
+                d.border.left = 0.;
+            }
+            if i != last {
+                d.padding.right = 0.;
+                d.border.right = 0.;
             }
         }
     }
@@ -835,7 +1253,16 @@ pub(crate) fn layout_inline_children(
         }
     }
     boxx.children = new_children;
-    total_h
+    total_h.max(cleared_bottom - content.y)
+}
+
+fn fragment_node(b: &LayoutBox) -> Option<dom::NodeId> {
+    b.node.or_else(|| b.children.iter().find_map(fragment_node))
+}
+
+fn is_inline_table(b: &LayoutBox, styles: &HashMap<dom::NodeId, style::ComputedStyle>) -> bool {
+    b.anonymous_table
+        || style_of(b, styles).is_some_and(|s| s.display_detail == Some("inline-table"))
 }
 
 /// Align inline blocks by their last line box. A replaced, empty or
@@ -845,9 +1272,11 @@ fn align_inline_blocks(
     height: f32,
     parent: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    spans: &InlineSpans,
     measurer: &dyn TextMeasurer,
-    middle_baseline: Option<f32>,
-) -> f32 {
+    quirks: bool,
+) -> (f32, Option<f32>) {
+    use style::VerticalAlign as Align;
     let inline_block = |b: &LayoutBox| {
         matches!(b.content, BoxContent::Block | BoxContent::Inline)
             && display_of(b, styles) == style::Display::InlineBlock
@@ -856,133 +1285,217 @@ fn align_inline_blocks(
     };
     // Replaced inline images share their bottom margin edge with adjacent
     // text, even without an explicit inline-block declaration.
+    let inline_flex = |b: &LayoutBox| {
+        display_of(b, styles) == style::Display::InlineFlex
+            && !matches!(b.content, BoxContent::Text(_))
+    };
     let mixed = line
         .iter()
         .any(|b| matches!(b.content, BoxContent::Text(_)) && b.style.font_size > 0.);
-    if !line.iter().any(|b| {
-        matches!(
-            b.style.vertical_align,
-            style::VerticalAlign::Raise(_)
-                | style::VerticalAlign::TextTop
-                | style::VerticalAlign::TextBottom
-        ) || (display_of(b, styles) == style::Display::InlineFlex
-            && b.style.vertical_align == style::VerticalAlign::Baseline
-            && !matches!(b.content, BoxContent::Text(_)))
-            || (inline_block(b) && !b.children.is_empty())
-            || (matches!(b.content, BoxContent::Image(_))
-                && (mixed
-                    || (!parent.style.quirks_body
-                        && crate::flex::text_baseline(parent) > b.dimensions.margin_box().height)
-                    || display_of(b, styles) == style::Display::InlineBlock)
-                && b.style.vertical_align == style::VerticalAlign::Baseline)
-    }) {
-        return height;
-    }
-    // Baseline-aligned atomic boxes share the line with the parent font strut.
-    // text-top and text-bottom refer to the parent font box, excluding line leading.
-    let s = &parent.style;
-    let fs = s.font_size;
-    let family = s.font_family.as_deref();
-    let metrics = measurer
-        .text_metrics("", fs, s.font_weight, family)
-        .filter(|m| m.ascent > 0.);
-    let strut = s.line_height.unwrap_or_else(|| {
-        if metrics.is_some() {
-            measurer.line_height(fs, family)
-        } else {
-            fs
-        }
+    let edge_alignment = line.iter().any(|b| {
+        (inline_block(b) && matches!(b.style.vertical_align, Align::Top | Align::Bottom))
+            || (matches!(b.content, BoxContent::Text(_))
+                && matches!(b.style.vertical_align, Align::Middle | Align::Bottom))
     });
-    let measured = metrics.is_some();
-    let (above, below) = metrics
-        .map(|m| (m.ascent.round(), m.descent.round()))
-        .unwrap_or((fs * 0.8, fs * 0.2));
-    let baseline = if measured {
-        above + ((strut - above - below) * 0.5).floor()
-    } else {
-        crate::flex::text_baseline(parent)
-    };
-    // Use the same font strut for text in a flex item and adjacent runs.
-    let line_baseline = |b: &LayoutBox| {
-        if b.style.font_size == fs && b.style.font_family == s.font_family && measured {
-            let lh = b
+    // Equal font sizes do not guarantee equal baselines. Runs with
+    // different line heights have different amounts of half-leading.
+    let mut text_heights = line.iter().filter_map(|b| match b.content {
+        BoxContent::Text(_) if b.style.vertical_align == Align::Baseline => Some((
+            b.style.font_size,
+            b.style.line_height,
+            b.style.font_family.as_deref(),
+        )),
+        _ => None,
+    });
+    let mixed_leading = text_heights.next().is_some_and(|first| {
+        // A line made entirely of smaller line-height spans still shares
+        // its baseline with the enclosing block's strut.
+        let taller_strut = first.0 == parent.style.font_size
+            && parent
                 .style
                 .line_height
-                .unwrap_or_else(|| measurer.line_height(fs, family));
-            above + ((lh - above - below) * 0.5).floor()
-        } else {
-            crate::flex::text_baseline(b)
-        }
+                .zip(first.1)
+                .is_some_and(|(outer, inner)| outer > inner);
+        let fallback = first.1.is_none() && first.2.is_some_and(|family| family.contains(','));
+        taller_strut || fallback || text_heights.any(|h| h != first)
+    });
+    if spans.alignments.is_empty()
+        && spans.line_strut == LineStrut::default()
+        && !mixed_leading
+        && !edge_alignment
+        && !line.iter().any(|b| {
+            matches!(
+                b.style.vertical_align,
+                Align::Raise(_) | Align::Middle | Align::TextTop | Align::TextBottom
+            ) || (inline_flex(b) && b.style.vertical_align == Align::Baseline)
+                || (inline_block(b)
+                    && (!b.children.is_empty() || b.style.vertical_align == Align::Baseline))
+                || (matches!(b.content, BoxContent::Image(_))
+                    && (mixed || !quirks || display_of(b, styles) == style::Display::InlineBlock)
+                    && b.style.vertical_align == style::VerticalAlign::Baseline)
+        })
+    {
+        return (height, None);
+    }
+    // Baseline-aligned atomic boxes share the line with the parent font strut.
+    let baseline_of = |b: &LayoutBox| {
+        let fs = b.style.font_size;
+        measurer.line_baseline(fs, b.style.font_family.as_deref(), b.style.line_height)
     };
-    let mut ascent = middle_baseline.unwrap_or(baseline);
-    let mut descent = strut - baseline;
+    let normal_extents = |b: &LayoutBox, text: &str| {
+        if b.style.line_height.is_some() {
+            return None;
+        }
+        measurer.normal_font_extents(
+            text,
+            b.style.font_size,
+            b.style.font_weight,
+            b.style.font_family.as_deref()?,
+        )
+    };
+    let (mut ascent, mut descent) = normal_extents(parent, "").unwrap_or_else(|| {
+        let ascent = baseline_of(parent);
+        (
+            ascent,
+            parent.style.line_height.unwrap_or(parent.style.font_size) - ascent,
+        )
+    });
+    // Even a line consisting solely of replaced elements or empty
+    // inline-blocks has a parent-font strut below the baseline.
+    if !mixed && parent.style.line_height.is_none() {
+        descent =
+            measurer.normal_descent(parent.style.font_size, parent.style.font_family.as_deref());
+    }
+    // Negative leading can put the baseline outside a short line.
+    // A missing strut must not clamp either distance to zero.
+    if spans.line_strut != LineStrut::default() {
+        ascent = ascent.max(spans.line_strut.ascent);
+        descent = descent.max(spans.line_strut.descent);
+    }
     let mut aligned = Vec::new();
+    let mut bottom_aligned = Vec::new();
+    let mut groups = HashMap::<dom::NodeId, (f32, f32, bool)>::new();
+    let mut bottom_height = 0.0f32;
+    let mut has_middle = false;
     for b in line {
         let mb = b.dimensions.margin_box();
-        let own_baseline = || {
-            if display_of(b, styles) == style::Display::InlineFlex
-                && !matches!(b.content, BoxContent::Text(_))
-            {
-                // Inline flex containers export their first flex baseline.
-                crate::flex::flex_item_baseline(b, false, false, styles, &line_baseline)
-            } else if inline_block(b) && !b.style.clips_overflow {
-                b.middle_baseline
-                    .map(|v| v + b.dimensions.content.y - mb.y)
-                    .or_else(|| {
-                        // The final text line uses the same rounded font extents
-                        // as its parent, even if its leading differs.
-                        let last = b.children.last()?;
-                        if !matches!(last.content, BoxContent::Text(_))
-                            || last.style.font_size != fs
-                            || last.style.font_family != s.font_family
-                        {
-                            return None;
-                        }
-                        let lh = last
-                            .style
-                            .line_height
-                            .unwrap_or(last.dimensions.content.height);
-                        Some(
-                            last.dimensions.content.y - mb.y
-                                + above
-                                + ((lh - above - below) * 0.5).floor(),
-                        )
-                    })
-                    .or_else(|| {
-                        crate::flex::measured_line_baseline(b, u32::MAX, styles, &line_baseline)
-                            .map(|y| y - mb.y)
-                    })
-                    .unwrap_or(mb.height)
-            } else if matches!(b.content, BoxContent::Text(_)) {
-                line_baseline(b)
-            } else {
-                mb.height
+        let alignment = b.node.and_then(|id| spans.alignments.get(&id));
+        let font = alignment.map_or(parent.style.font_size, |a| a.font);
+        let raise = match b.style.vertical_align {
+            Align::Baseline | Align::TextTop | Align::TextBottom => 0.,
+            Align::Middle => 0.,
+            Align::Raise(px) => px,
+            Align::Bottom => {
+                bottom_height = bottom_height.max(mb.height);
+                bottom_aligned.push(b);
+                continue;
             }
-        };
-        let baseline = match b.style.vertical_align {
-            style::VerticalAlign::TextTop => above,
-            style::VerticalAlign::TextBottom => mb.height - below,
-            style::VerticalAlign::Baseline => own_baseline(),
-            style::VerticalAlign::Raise(px) => own_baseline() + px,
             _ => continue,
         };
-        ascent = ascent.max(baseline);
+        let extents = match &b.content {
+            BoxContent::Text(text) => normal_extents(b, text),
+            _ => None,
+        };
+        let baseline = if inline_flex(b) {
+            // The outer line uses the first flex baseline, including the
+            // actual font metrics of text inside the flex item.
+            let line_baseline = |run: &LayoutBox| {
+                let s = &run.style;
+                let fs = s.font_size;
+                let family = s.font_family.as_deref();
+                let Some((above, below)) = measurer.font_extents(fs, family) else {
+                    return baseline_of(run);
+                };
+                let lh = s
+                    .line_height
+                    .unwrap_or_else(|| measurer.line_height(fs, family));
+                above + ((lh - above - below) * 0.5).floor()
+            };
+            crate::flex::flex_item_baseline(b, false, false, styles, &line_baseline)
+        } else if inline_block(b) && !b.style.clips_overflow {
+            // An inline table contributes the first row's baseline (§17.5.3).
+            let n = if is_inline_table(b, styles) {
+                1
+            } else {
+                u32::MAX
+            };
+            b.middle_baseline
+                .map(|offset| b.dimensions.content.y + offset)
+                .or_else(|| crate::flex::measured_line_baseline(b, n, styles, &baseline_of))
+                .map_or(mb.height, |y| y - mb.y)
+        } else if matches!(b.content, BoxContent::Text(_)) {
+            extents.map_or_else(|| baseline_of(b), |(above, _)| above)
+        } else {
+            mb.height
+        };
         let h = if matches!(b.content, BoxContent::Text(_)) {
-            let text_height = b.style.line_height.unwrap_or(b.style.font_size);
+            let text_height = extents.map_or_else(
+                || b.style.line_height.unwrap_or(b.style.font_size),
+                |(above, below)| above + below,
+            );
             // The original run filled the line. After shifting to the image
             // baseline its hit area must not extend into subsequent lines.
             b.dimensions.content.height = text_height;
+            // The line may have started at the height of a taller
+            // atomic sibling. Recenter CSSOM fragments on the final run.
+            if let Some((offset, height)) = &mut b.inline_font_box {
+                *offset = ((text_height - *height) * 0.5).floor();
+            }
             text_height
         } else {
             mb.height
         };
-        descent = descent.max(h - baseline);
-        aligned.push((b, baseline));
+        let baseline = match b.style.vertical_align {
+            Align::Middle => {
+                has_middle = true;
+                // The parent baseline lies half an x-height below the midpoint.
+                (h + measurer.x_height(
+                    font,
+                    parent.style.font_weight,
+                    parent.style.font_family.as_deref(),
+                )) * 0.5
+            }
+            Align::TextTop => font * 0.8,
+            Align::TextBottom => h - font * 0.2,
+            _ => baseline + raise,
+        } + alignment.map_or(0., |a| a.raise);
+        let group = alignment.and_then(|a| a.group);
+        if let Some((id, bottom)) = group {
+            let entry = groups.entry(id).or_insert((0., 0., bottom));
+            entry.0 = entry.0.max(baseline);
+            entry.1 = entry.1.max(h - baseline);
+        } else {
+            ascent = ascent.max(baseline);
+            descent = descent.max(h - baseline);
+        }
+        aligned.push((b, baseline, group));
     }
-    for (b, baseline) in aligned {
-        shift_in_flow_box(b, 0., ascent - baseline, false, styles);
+    // Top and bottom aligned subtrees are independent. Increase the
+    // opposite side of the strut only as much as each subtree needs.
+    let mut total = height;
+    for &(above, below, bottom) in groups.values() {
+        total = total.max(above + below);
+        if bottom {
+            bottom_height = bottom_height.max(above + below);
+        }
     }
-    height.max(ascent + descent)
+    ascent = ascent.max(bottom_height - descent);
+    total = total.max(ascent + descent);
+    for (b, baseline, group) in aligned {
+        let origin = group.map_or(ascent, |(id, bottom)| {
+            let (above, below, _) = groups[&id];
+            if bottom {
+                total - below
+            } else {
+                above
+            }
+        });
+        shift_in_flow_box(b, 0., origin - baseline, false, styles);
+    }
+    for b in bottom_aligned {
+        shift_in_flow_box(b, 0., total - height, false, styles);
+    }
+    (total, has_middle.then_some(ascent))
 }
 
 /// Join a line run's words back into the string that gets painted and measured.
@@ -1003,16 +1516,63 @@ fn joined_text<'a>(words: impl Iterator<Item = (&'a str, bool)>) -> String {
     out
 }
 
-/// Advance width of a text run including `letter-spacing` (added once per character).
-pub(crate) fn run_width(
+/// The block container establishes a common grid of tab stops. A span
+/// with its own word spacing changes the pen position, not that grid.
+pub(crate) fn tab_advance(
+    block: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
-    text: &str,
-    px: f32,
-    weight: f32,
-    letter_spacing: f32,
-    family: Option<&str>,
+    position: f32,
 ) -> f32 {
-    let base = measurer.text_width(text, px, weight, family);
+    let s = &block.style;
+    let space = run_width(measurer, " ", s);
+    let interval = style_of(block, styles)
+        .and_then(|cs| cs.extra_properties.get("tab-size"))
+        .and_then(|v| {
+            if let Some(px) = v.strip_suffix("px") {
+                px.parse::<f32>().ok()
+            } else {
+                v.parse::<f32>().ok().map(|n| n * space)
+            }
+        })
+        .filter(|n| n.is_finite() && *n >= 0.)
+        .unwrap_or(8. * space);
+    if interval <= 0. {
+        return 0.;
+    }
+    let advance = interval - position.rem_euclid(interval);
+    let ch = measurer.text_width("0", s.font_size, s.font_weight, s.font_family.as_deref());
+    if advance < 0.5 * ch {
+        advance + interval
+    } else {
+        advance
+    }
+}
+
+/// Advance width of a text run including per-character and inter-word spacing.
+pub(crate) fn run_width(measurer: &dyn TextMeasurer, text: &str, style: &PaintStyle) -> f32 {
+    let px = style.font_size;
+    let weight = style.font_weight;
+    let family = style.font_family.as_deref();
+    let letter_spacing = style.letter_spacing;
+    let word_spacing = style.word_spacing;
+    // Format controls separate collapsible spaces but occupy no advance,
+    // even if the selected font has a visible missing-glyph fallback.
+    let filtered;
+    let text = if !text.is_ascii() && text.contains(['\u{200b}', '\u{feff}']) {
+        filtered = text.replace(['\u{200b}', '\u{feff}'], "");
+        &filtered[..]
+    } else {
+        text
+    };
+    let mut base = if style.kerning {
+        measurer.text_width(text, px, weight, family)
+    } else {
+        measurer.unkerned_width(text, px, weight, family)
+    };
+    if word_spacing != 0. {
+        base += word_spacing * text.matches([' ', '\u{a0}']).count() as f32;
+    }
     if letter_spacing != 0.0 {
         base + letter_spacing * text.chars().count() as f32
     } else {
@@ -1069,6 +1629,8 @@ pub(crate) enum InlineItem {
     /// computed `line-height` when set (so an empty break line honors CSS `line-height`, not just the
     /// font metric).
     Break {
+        paragraph: bool,
+        clear: style::Clear,
         font_size: f32,
         line_height: Option<f32>,
     },
@@ -1149,14 +1711,7 @@ fn balanced_width(items: &[InlineItem], width: f32, measurer: &dyn TextMeasurer)
         }
         let w = item.metrics(measurer).0 + leading + trailing;
         let space = if *leads_space {
-            run_width(
-                measurer,
-                " ",
-                style.font_size,
-                style.font_weight,
-                style.letter_spacing,
-                style.font_family.as_deref(),
-            )
+            run_width(measurer, " ", style)
         } else {
             0.
         };
@@ -1199,9 +1754,25 @@ fn balanced_width(items: &[InlineItem], width: f32, measurer: &dyn TextMeasurer)
 }
 
 impl InlineItem {
+    fn fragment_node(&self) -> Option<dom::NodeId> {
+        match self {
+            Self::Word { node, .. } => *node,
+            Self::Atomic(b) => fragment_node(b),
+            Self::Break { .. } => None,
+        }
+    }
+
     /// Returns (advance_width, font_size, height, leads_with_space). `height` is the item's
     /// preferred line advance: the element's computed `line-height` if set, else the font metric.
-    fn metrics(&self, measurer: &dyn TextMeasurer) -> (f32, f32, f32, bool) {
+    pub(crate) fn metrics(&self, measurer: &dyn TextMeasurer) -> (f32, f32, f32, bool) {
+        self.line_metrics(measurer, false)
+    }
+
+    pub(crate) fn line_metrics(
+        &self,
+        measurer: &dyn TextMeasurer,
+        rtl_override: bool,
+    ) -> (f32, f32, f32, bool) {
         match self {
             InlineItem::Word {
                 text,
@@ -1211,11 +1782,8 @@ impl InlineItem {
             } => {
                 let w = run_width(
                     measurer,
-                    text,
-                    style.font_size,
-                    style.font_weight,
-                    style.letter_spacing,
-                    style.font_family.as_deref(),
+                    &crate::bidi::measurement_text(text, rtl_override),
+                    style,
                 );
                 let lh = style.line_height.unwrap_or_else(|| {
                     measurer.line_height(style.font_size, style.font_family.as_deref())
@@ -1229,6 +1797,7 @@ impl InlineItem {
             InlineItem::Break {
                 font_size,
                 line_height,
+                ..
             } => (
                 0.0,
                 *font_size,
@@ -1246,17 +1815,86 @@ pub(crate) enum TextAlignLocal {
     Right,
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+struct LineStrut {
+    ascent: f32,
+    descent: f32,
+}
+
+impl LineStrut {
+    fn include(&mut self, other: Self) {
+        self.ascent = self.ascent.max(other.ascent);
+        self.descent = self.descent.max(other.descent);
+    }
+}
+
 #[derive(Default)]
 struct InlineSpans {
+    parent_font: Option<f32>,
+    empty_struts: HashMap<usize, LineStrut>,
+    line_strut: LineStrut,
+    alignments: HashMap<dom::NodeId, InlineAlignment>,
+    bidi: crate::bidi::Boundaries,
     // Preserve empty inline positions without introducing line-break opportunities.
     empty: Vec<(usize, LayoutBox)>,
     soft_breaks: std::collections::HashSet<usize>,
+    // First source space at a style boundary, before CSS collapses its siblings.
+    spaces: HashMap<usize, (Rc<PaintStyle>, Option<dom::NodeId>)>,
     has_nowrap: bool,
     pointer_parent: Option<dom::NodeId>,
     pointer_targets: HashMap<dom::NodeId, dom::NodeId>,
-    decorations: HashMap<dom::NodeId, (Edges, Edges)>,
+    has_relative_pseudo: bool,
+    relative_ancestors: HashMap<dom::NodeId, Vec<dom::NodeId>>,
+    decorations: HashMap<dom::NodeId, (Edges, Edges, bool)>,
+    mixed_decorations: Vec<InlineDecoration>,
     wrap_groups: HashMap<usize, (f32, usize)>,
     wrapping: bool,
+}
+
+/// Inline backgrounds also cover space reserved by descendant margins.
+/// Keep that area separate from the inline's own padding and border.
+struct InlineDecoration {
+    first: dom::NodeId,
+    last: dom::NodeId,
+    members: std::collections::HashSet<dom::NodeId>,
+    rtl: bool,
+    wrapper: Box<LayoutBox>,
+    inner_left: f32,
+    inner_right: f32,
+    ends_in_space: bool,
+}
+
+/// A single text run can carry its inline ancestor's edges through
+/// undecorated inline wrappers. Collapsed indentation creates no fragment.
+fn single_inline_text(mut children: &mut [LayoutBox]) -> Option<&mut LayoutBox> {
+    loop {
+        let mut visible = children.iter_mut().filter(|b| {
+            !matches!(&b.content, BoxContent::Text(text)
+                if !b.style.white_space.preserves_spaces()
+                    && text.bytes().all(|c| c.is_ascii_whitespace()))
+        });
+        let only = visible.next()?;
+        if visible.next().is_some() {
+            return None;
+        }
+        match only.content {
+            BoxContent::Text(_) => return Some(only),
+            BoxContent::Inline
+                if only.style.background_color.is_none()
+                    && only.dimensions.border == Edges::default()
+                    && only.dimensions.padding == Edges::default() =>
+            {
+                children = &mut only.children
+            }
+            _ => return None,
+        }
+    }
+}
+
+struct InlineAlignment {
+    font: f32,
+    raise: f32,
+    group: Option<(dom::NodeId, bool)>,
 }
 
 fn joins_inline_word(left: &InlineItem, right: &InlineItem) -> bool {
@@ -1270,8 +1908,6 @@ fn joins_word_boundary(left: &InlineItem, right: &InlineItem, nowrap_suffix: boo
             style: l,
             node: first,
             ends_space: false,
-            leading: 0.,
-            trailing: 0.,
             ..
         },
         InlineItem::Word {
@@ -1279,8 +1915,6 @@ fn joins_word_boundary(left: &InlineItem, right: &InlineItem, nowrap_suffix: boo
             style: r,
             node: second,
             leads_space: false,
-            leading: 0.,
-            trailing: 0.,
             ..
         },
     ) = (left, right)
@@ -1322,18 +1956,151 @@ fn nowrap_width(items: &[InlineItem], measurer: &dyn TextMeasurer) -> Option<f32
             return None;
         }
         if i > 0 && *leads_space {
-            width += run_width(
-                measurer,
-                " ",
-                style.font_size,
-                style.font_weight,
-                style.letter_spacing,
-                style.font_family.as_deref(),
-            );
+            width += run_width(measurer, " ", style);
         }
         width += item.metrics(measurer).0 + leading + trailing;
     }
     Some(width)
+}
+
+/// Collect one text segment between forced line breaks.
+fn collect_text_items(
+    text: &str,
+    paint: &Rc<PaintStyle>,
+    node: Option<dom::NodeId>,
+    out: &mut Vec<InlineItem>,
+    spans: &mut InlineSpans,
+) {
+    if paint.white_space.preserves_spaces() {
+        // The last normal run may own one collapsed space in
+        // addition to this run's preserved leading whitespace.
+        let mut separated = matches!(
+            out.last(),
+            Some(InlineItem::Word {
+                ends_space: true,
+                ..
+            })
+        );
+        let mut emit = |segment: &str| {
+            out.push(InlineItem::Word {
+                text: segment.to_owned(),
+                style: Rc::clone(paint),
+                node,
+                leads_space: std::mem::take(&mut separated),
+                ends_space: false,
+                leading: 0.,
+                trailing: 0.,
+            });
+        };
+        // A tab must be measured at placement time, separately
+        // from the segments before and after it.
+        for part in text.split_inclusive('\t') {
+            let mut rest = part.trim_end_matches('\t');
+            match paint.white_space {
+                style::WhiteSpace::PreWrap => {
+                    while !rest.is_empty() {
+                        let space = rest.starts_with(' ');
+                        let end = rest.find(|c| (c == ' ') != space).unwrap_or(rest.len());
+                        emit(&rest[..end]);
+                        rest = &rest[end..];
+                    }
+                }
+                style::WhiteSpace::BreakSpaces if !rest.is_empty() => {
+                    for segment in crate::linebreak::break_spaces(rest, paint.word_break) {
+                        emit(segment);
+                    }
+                }
+                _ if !rest.is_empty() => emit(rest),
+                _ => {}
+            }
+            if part.ends_with('\t') {
+                emit("\t");
+            }
+        }
+    } else {
+        // Break the run into words at *breaking* spaces. This is Unicode whitespace
+        // EXCEPT the non-breaking spaces (`&nbsp;` U+00A0, narrow NBSP, figure space,
+        // ZWNBSP), which stay part of their word and contribute width — while other
+        // Unicode spaces (e.g. U+2001 EM QUAD) remain line-break opportunities. Empty
+        // splits (leading/trailing/consecutive separators) are dropped, like
+        // `split_whitespace`.
+        let start = out.len();
+        // A text-node boundary (for example a comment) is not whitespace.
+        if text.starts_with(is_collapsible_space) && !out.is_empty() {
+            spans
+                .spaces
+                .entry(start)
+                .or_insert_with(|| (Rc::clone(paint), node));
+        }
+        let separated = text.starts_with(is_collapsible_space)
+            || matches!(
+                out.last(),
+                Some(InlineItem::Word {
+                    ends_space: true,
+                    ..
+                })
+            );
+        for word in text.split(is_collapsible_space).filter(|w| !w.is_empty()) {
+            // A word is the atomic unit the line-filling loop wraps between, so any
+            // break opportunity *inside* it has to be expressed by emitting several
+            // words. Ideographic text has no spaces and would otherwise be one
+            // unbreakable run. Only the first piece inherits the preceding space;
+            // an ideographic break inserts nothing between the pieces.
+            if word.starts_with('\u{200b}') {
+                spans.soft_breaks.insert(out.len());
+            }
+            // A zero-width space between ordinary spaces keeps them
+            // separate during collapsing. An isolated wbr only permits a break.
+            if word == "\u{200b}" && text.contains(is_collapsible_space) {
+                out.push(InlineItem::Word {
+                    text: word.to_owned(),
+                    style: Rc::clone(paint),
+                    node,
+                    leads_space: separated || out.len() != start,
+                    ends_space: false,
+                    leading: 0.,
+                    trailing: 0.,
+                });
+                continue;
+            }
+            for (i, seg) in word
+                .split('\u{200b}')
+                .filter(|s| !s.is_empty())
+                .flat_map(|part| crate::linebreak::segments(part, paint.word_break))
+                .enumerate()
+            {
+                out.push(InlineItem::Word {
+                    text: seg.to_string(),
+                    style: Rc::clone(paint),
+                    node,
+                    leads_space: i == 0 && (separated || out.len() != start),
+                    ends_space: false,
+                    leading: 0.,
+                    trailing: 0.,
+                });
+            }
+        }
+        if text.ends_with('\u{200b}') {
+            spans.soft_breaks.insert(out.len());
+        }
+        if text.ends_with(is_collapsible_space) {
+            if paint.white_space == style::WhiteSpace::Normal {
+                spans.soft_breaks.insert(out.len());
+            }
+            spans
+                .spaces
+                .entry(out.len())
+                .or_insert_with(|| (Rc::clone(paint), node));
+            // A generated quote or string may consist only of
+            // collapsible space. Carry it to the next word even
+            // when this run contributed no glyphs of its own.
+            match out.last_mut() {
+                Some(InlineItem::Word { ends_space, .. }) => *ends_space = true,
+                Some(InlineItem::Atomic(b)) => b.trailing_space = true,
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Recursively collect inline items from an inline subtree (consuming the boxes). Text boxes
@@ -1360,6 +2127,9 @@ fn collect_inline_items(
         if is_element_box {
             if let Some(cs) = style_of(&child, styles) {
                 crate::block::resolve_margin_percentages(&mut child, cs, cb_width, measurer);
+                // Resolve against the containing block before flattening an
+                // inline or shrink-to-fit sizing an atomic box.
+                resolve_padding(&mut child, cs, cb_width);
             }
         }
         // Replaced images are already atomic. Keep them on the image path
@@ -1374,10 +2144,6 @@ fn collect_inline_items(
             );
 
         if is_atomic {
-            // Resolve before shrink-to-fit replaces the available width.
-            if let Some(cs) = style_of(&child, styles) {
-                resolve_padding(&mut child, cs, cb_width);
-            }
             // Lay the atomic box out as a block at a tentative origin (0,0); it'll be repositioned on
             // its line. An atomic box with an EXPLICIT width (px or %) resolves it against the inline
             // formatting context's width (`cb_width`) — so e.g. `width:73%` works. An AUTO-width
@@ -1387,8 +2153,7 @@ fn collect_inline_items(
             // containing block for percentage constraints on that intrinsic size.
             let textarea = child.textarea_grid.is_some();
             // Table layout computes its own preferred width across all columns.
-            let table =
-                style_of(&child, styles).is_some_and(|s| s.display_detail == Some("inline-table"));
+            let table = is_inline_table(&child, styles);
             let width = if textarea || table || resolved_width(&child, styles, cb_width).is_some() {
                 cb_width
             } else {
@@ -1459,133 +2224,93 @@ fn collect_inline_items(
                 // boxes can be traced back to their element for hit-testing.
                 let node = child.node;
                 let paint = Rc::new(child.style);
-                if paint.white_space == style::WhiteSpace::PreWrap {
-                    // Keep whitespace as real text for painting and selection.
-                    // Newlines are already explicit breaks from the box builder.
-                    let mut rest = text.as_str();
-                    while !rest.is_empty() {
-                        let space = rest.starts_with([' ', '\t']);
-                        let end = rest
-                            .find(|c| matches!(c, ' ' | '\t') != space)
-                            .unwrap_or(rest.len());
-                        out.push(InlineItem::Word {
-                            text: rest[..end].to_owned(),
-                            style: Rc::clone(&paint),
-                            node,
-                            leads_space: false,
-                            ends_space: false,
-                            leading: 0.,
-                            trailing: 0.,
+                for segment in text.split_inclusive(['\u{2028}', '\u{2029}']) {
+                    let run = segment.trim_end_matches(['\u{2028}', '\u{2029}']);
+                    if !run.is_empty() {
+                        collect_text_items(run, &paint, node, out, spans);
+                    }
+                    if segment.len() != run.len() {
+                        out.push(InlineItem::Break {
+                            clear: style::Clear::None,
+                            font_size: paint.font_size,
+                            line_height: paint.line_height,
+                            paragraph: segment.ends_with('\u{2029}'),
                         });
-                        rest = &rest[end..];
-                    }
-                } else if paint.white_space == style::WhiteSpace::BreakSpaces {
-                    for segment in crate::linebreak::break_spaces(text, paint.word_break) {
-                        out.push(InlineItem::Word {
-                            text: segment.to_owned(),
-                            style: Rc::clone(&paint),
-                            node,
-                            leads_space: false,
-                            ends_space: false,
-                            leading: 0.,
-                            trailing: 0.,
-                        });
-                    }
-                } else if paint.white_space.preserves_spaces() {
-                    // `white-space: pre`: the run is atomic — spaces are PRESERVED (no
-                    // split) and no inter-word space precedes it (its spaces are inside `text`).
-                    // Newlines were already split into separate runs + `LineBreak`s at build time.
-                    if !text.is_empty() {
-                        out.push(InlineItem::Word {
-                            text: text.clone(),
-                            style: Rc::clone(&paint),
-                            node,
-                            leads_space: false,
-                            ends_space: false,
-                            leading: 0.,
-                            trailing: 0.,
-                        });
-                    }
-                } else {
-                    // Break the run into words at *breaking* spaces. This is Unicode whitespace
-                    // EXCEPT the non-breaking spaces (`&nbsp;` U+00A0, narrow NBSP, figure space,
-                    // ZWNBSP), which stay part of their word and contribute width — while other
-                    // Unicode spaces (e.g. U+2001 EM QUAD) remain line-break opportunities. Empty
-                    // splits (leading/trailing/consecutive separators) are dropped, like
-                    // `split_whitespace`.
-                    let start = out.len();
-                    // A text-node boundary (for example a comment) is not whitespace.
-                    let separated = text.starts_with(is_breaking_space)
-                        || matches!(
-                            out.last(),
-                            Some(InlineItem::Word {
-                                ends_space: true,
-                                ..
-                            })
-                        );
-                    for word in text.split(is_breaking_space).filter(|w| !w.is_empty()) {
-                        // A word is the atomic unit the line-filling loop wraps between, so any
-                        // break opportunity *inside* it has to be expressed by emitting several
-                        // words. Ideographic text has no spaces and would otherwise be one
-                        // unbreakable run. Only the first piece inherits the preceding space;
-                        // an ideographic break inserts nothing between the pieces.
-                        if word.starts_with('\u{200b}') {
-                            spans.soft_breaks.insert(out.len());
-                        }
-                        for (i, seg) in word
-                            .split('\u{200b}')
-                            .filter(|s| !s.is_empty())
-                            .flat_map(|part| crate::linebreak::segments(part, paint.word_break))
-                            .enumerate()
-                        {
-                            out.push(InlineItem::Word {
-                                text: seg.to_string(),
-                                style: Rc::clone(&paint),
-                                node,
-                                leads_space: i == 0 && (separated || out.len() != start),
-                                ends_space: false,
-                                leading: 0.,
-                                trailing: 0.,
-                            });
-                        }
-                    }
-                    if text.ends_with('\u{200b}') {
-                        spans.soft_breaks.insert(out.len());
-                    }
-                    if text.ends_with(is_breaking_space) {
-                        if let Some(InlineItem::Word { ends_space, .. }) = out[start..].last_mut() {
-                            *ends_space = true;
-                        }
                     }
                 }
             }
             BoxContent::LineBreak => {
                 out.push(InlineItem::Break {
+                    paragraph: true,
+                    clear: clear_of(&child, styles),
                     font_size: child.style.font_size,
                     line_height: child.style.line_height,
                 });
             }
             BoxContent::Inline => {
-                // For a text-only inline the emitted runs already carry the
-                // wrapper's paint style. Keep its resolved edges as well.
                 let d = child.dimensions;
+                let rtl =
+                    style_of(&child, styles).is_some_and(|s| s.direction == style::Direction::Rtl);
                 if d.padding != Edges::default() || d.border != Edges::default() {
-                    if let [text] = child.children.as_slice() {
-                        if let (BoxContent::Text(_), Some(id)) = (&text.content, text.node) {
-                            spans.decorations.insert(id, (d.padding, d.border));
+                    // A forced break splits the inline into separate text nodes.
+                    // Keep the inline-start and inline-end edges only on the
+                    // respective boundary fragments, even in an opposite-direction paragraph.
+                    let mut parts = child
+                        .children
+                        .split_mut(|c| matches!(c.content, BoxContent::LineBreak))
+                        .filter_map(single_inline_text)
+                        .peekable();
+                    let mut first = true;
+                    while let Some(text) = parts.next() {
+                        let last = parts.peek().is_none();
+                        let (mut padding, mut border) = (d.padding, d.border);
+                        if !(if rtl { last } else { first }) {
+                            padding.left = 0.;
+                            border.left = 0.;
                         }
+                        if !(if rtl { first } else { last }) {
+                            padding.right = 0.;
+                            border.right = 0.;
+                        }
+                        text.style.border_color = child.style.border_color;
+                        text.style.border_colors = child.style.border_colors;
+                        text.style.border_styles = child.style.border_styles;
+                        if let Some(id) = text.node {
+                            spans.decorations.insert(id, (padding, border, rtl));
+                        }
+                        first = false;
                     }
                 }
                 let start = out.len();
+                spans.has_relative_pseudo |= child.style.relative_pseudo.is_some();
+                let close = spans.bidi.open(start, style_of(&child, styles));
                 let outer = spans.pointer_parent;
                 if child.style.accepts_pointer_events() && child.node.is_some() {
                     spans.pointer_parent = child.node;
                 }
+                let parent_font = spans.parent_font.replace(child.style.font_size);
                 let parent_wraps = spans.wrapping;
                 spans.wrapping = !matches!(
                     child.style.white_space,
                     style::WhiteSpace::Nowrap | style::WhiteSpace::Pre
                 );
+                // Text directly inside an aligned subtree forms anonymous
+                // inline boxes. The subtree moves as a unit, while those
+                // boxes share a baseline with nested in-flow text.
+                let group_text = matches!(
+                    child.style.vertical_align,
+                    style::VerticalAlign::Top | style::VerticalAlign::Bottom
+                ) && child
+                    .children
+                    .iter()
+                    .any(|b| matches!(b.content, BoxContent::Inline));
+                if group_text {
+                    for run in &mut child.children {
+                        if matches!(run.content, BoxContent::Text(_)) {
+                            run.style.vertical_align = style::VerticalAlign::Baseline;
+                        }
+                    }
+                }
                 collect_inline_items(
                     &mut child.children,
                     ctx,
@@ -1595,16 +2320,124 @@ fn collect_inline_items(
                     out,
                     spans,
                 );
+                spans.parent_font = parent_font;
+                // text-top and text-bottom align to the enclosing inline's
+                // font, even after the wrapper has been flattened.
+                if let Some(font) = parent_font.filter(|_| {
+                    matches!(
+                        child.style.vertical_align,
+                        style::VerticalAlign::TextTop | style::VerticalAlign::TextBottom
+                    )
+                }) {
+                    for item in &out[start..] {
+                        if let InlineItem::Word { node: Some(id), .. } = item {
+                            spans.alignments.entry(*id).or_insert(InlineAlignment {
+                                font,
+                                raise: 0.,
+                                group: None,
+                            });
+                        }
+                    }
+                }
+                // A transparent nested inline exposes its enclosing inline's
+                // background, including when bidi reorders the fragments.
+                if child.style.background_color.is_some() {
+                    for item in &mut out[start..] {
+                        if let InlineItem::Word { style, .. } = item {
+                            // Copying an ancestor background onto a taller
+                            // descendant would extend it outside its own line box.
+                            if style.background_color.is_none()
+                                && style.font_size == child.style.font_size
+                                && style.line_height == child.style.line_height
+                            {
+                                let run = Rc::make_mut(style);
+                                run.background_color = child.style.background_color;
+                                run.background_alpha = child.style.background_alpha;
+                            }
+                        }
+                    }
+                }
+                // A raised inline shifts nested baseline runs as a unit.
+                // Its own text already carries the inline's alignment.
+                if let style::VerticalAlign::Raise(px) = child.style.vertical_align {
+                    for item in &mut out[start..] {
+                        if let InlineItem::Word { style, .. } = item {
+                            if style.vertical_align == style::VerticalAlign::Baseline {
+                                Rc::make_mut(style).vertical_align =
+                                    style::VerticalAlign::Raise(px);
+                            }
+                        }
+                    }
+                }
+                spans.bidi.close(out.len(), close);
+                // Preserve the intermediate inline's font and baseline
+                // offset when flattening nested atomic inline boxes.
+                if let Some(wrapper) = child.node {
+                    use style::VerticalAlign as Align;
+                    for item in &out[start..] {
+                        let id = match item {
+                            InlineItem::Atomic(b)
+                                if child.style.vertical_align != Align::Baseline
+                                    || matches!(
+                                        b.style.vertical_align,
+                                        Align::TextTop | Align::TextBottom
+                                    ) =>
+                            {
+                                b.node
+                            }
+                            InlineItem::Word { node, .. } if group_text => *node,
+                            _ => None,
+                        };
+                        let Some(id) = id else { continue };
+                        let a = spans.alignments.entry(id).or_insert(InlineAlignment {
+                            font: child.style.font_size,
+                            raise: 0.,
+                            group: None,
+                        });
+                        if a.group.is_some() {
+                            continue;
+                        }
+                        match child.style.vertical_align {
+                            Align::Raise(px) => a.raise += px,
+                            Align::Top | Align::Bottom => {
+                                a.group =
+                                    Some((wrapper, child.style.vertical_align == Align::Bottom))
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 spans.pointer_parent = outer;
                 spans.wrapping = parent_wraps;
                 if out.len() == start {
                     // An empty inline creates a line only if it has inline-axis
                     // edges. Vertical decorations paint outside the line box.
+                    if let Some(height) = child.style.line_height.filter(|_| {
+                        child.dimensions.margin_box().width == 0.
+                            && child.dimensions.border_box().width == 0.
+                    }) {
+                        // An empty inline alone does not create a line. Where
+                        // adjacent content does, its half-leading participates.
+                        let at = if matches!(out.last(), None | Some(InlineItem::Break { .. })) {
+                            start
+                        } else {
+                            start - 1
+                        };
+                        let ascent = crate::flex::text_baseline(&child);
+                        spans
+                            .empty_struts
+                            .entry(at)
+                            .or_default()
+                            .include(LineStrut {
+                                ascent,
+                                descent: height - ascent,
+                            });
+                    }
                     let d = &mut child.dimensions;
                     if child.empty_anchor {
                         // Keep the insertion point without contributing line height or width.
                         out.push(InlineItem::Atomic(Box::new(child)));
-                    } else if d.margin_box().width != 0. {
+                    } else if d.margin_box().width != 0. || d.border_box().width != 0. {
                         d.content.height = child.style.line_height.unwrap_or_else(|| {
                             measurer.line_height(
                                 child.style.font_size,
@@ -1623,21 +2456,115 @@ fn collect_inline_items(
                     }
                     continue;
                 }
+                if let Some(id) = child
+                    .node
+                    .filter(|_| position_of(&child, styles) == style::Position::Relative)
+                {
+                    for item in &out[start..] {
+                        let node = match item {
+                            InlineItem::Word { node, .. } => *node,
+                            InlineItem::Atomic(b) => fragment_node(b),
+                            InlineItem::Break { .. } => None,
+                        };
+                        if let Some(node) = node {
+                            let ancestors = spans.relative_ancestors.entry(node).or_default();
+                            if ancestors.last() != Some(&id) {
+                                ancestors.push(id);
+                            }
+                        }
+                    }
+                }
                 // The wrapper disappears during flattening. Attach its horizontal spacing to
                 // the boundary fragments so it neither wraps alone nor repeats on
                 // continuation lines. Nested wrappers contribute cumulatively.
                 let d = &child.dimensions;
                 let left = d.padding.left + d.margin.left + d.border.left;
                 let right = d.padding.right + d.margin.right + d.border.right;
+                let rtl = rtl
+                    && (crate::bidi::rtl_override(style_of(&child, styles))
+                        || !crate::bidi::unbroken_ltr(&out[start..]));
+                // If the nested inline has its own background, its text
+                // cannot carry the parent background into the margin or padding.
+                if child.style.background_color.is_some() {
+                    if let (
+                        Some(InlineItem::Word {
+                            node: Some(first),
+                            style,
+                            leading,
+                            ..
+                        }),
+                        Some(InlineItem::Word {
+                            node: Some(last),
+                            trailing,
+                            ..
+                        }),
+                    ) = (out[start..].first(), out[start..].last())
+                    {
+                        if first == last
+                            && style.background_color != child.style.background_color
+                            && (d.padding != Edges::default() || *leading != 0. || *trailing != 0.)
+                        {
+                            spans.mixed_decorations.push(InlineDecoration {
+                                first: *first,
+                                last: *last,
+                                members: std::collections::HashSet::from([*first]),
+                                rtl,
+                                wrapper: Box::new(child.clone()),
+                                inner_left: *leading,
+                                inner_right: *trailing,
+                                ends_in_space: false,
+                            });
+                        }
+                    }
+                }
+                let (start_edge, end_edge) = if rtl { (right, left) } else { (left, right) };
                 match out[start..].first_mut() {
-                    Some(InlineItem::Word { leading, .. }) => *leading += left,
+                    Some(InlineItem::Word { trailing, .. }) if rtl => *trailing += start_edge,
+                    Some(InlineItem::Word { leading, .. }) => *leading += start_edge,
                     Some(InlineItem::Atomic(b)) => b.dimensions.margin.left += left,
                     _ => {}
                 }
-                match out[start..].last_mut() {
-                    Some(InlineItem::Word { trailing, .. }) => *trailing += right,
+                // A final preserved newline has no painted fragment.
+                match out[start..]
+                    .iter_mut()
+                    .rev()
+                    .find(|item| !matches!(item, InlineItem::Break { .. }))
+                {
+                    Some(InlineItem::Word { leading, .. }) if rtl => *leading += end_edge,
+                    Some(InlineItem::Word { trailing, .. }) => *trailing += end_edge,
                     Some(InlineItem::Atomic(b)) => b.dimensions.margin.right += right,
                     _ => {}
+                }
+                if d.border != Edges::default()
+                    || (d.padding != Edges::default() && child.style.background_color.is_some())
+                {
+                    let node = InlineItem::fragment_node;
+                    if let (Some(first), Some(last)) = (
+                        out[start..].iter().find_map(node),
+                        out[start..].iter().rev().find_map(node),
+                    ) {
+                        // Forced breaks between single text runs already have
+                        // sliced edges assigned directly to those runs.
+                        let sliced = out[start..]
+                            .iter()
+                            .any(|item| matches!(item, InlineItem::Break { .. }))
+                            && out[start..]
+                                .iter()
+                                .filter_map(node)
+                                .all(|id| spans.decorations.contains_key(&id));
+                        if first != last && !sliced {
+                            spans.mixed_decorations.push(InlineDecoration {
+                                first,
+                                last,
+                                members: out[start..].iter().filter_map(node).collect(),
+                                rtl,
+                                wrapper: Box::new(child.clone()),
+                                inner_left: 0.,
+                                inner_right: 0.,
+                                ends_in_space: matches!(out.last(), Some(InlineItem::Atomic(b)) if b.trailing_space),
+                            });
+                        }
+                    }
                 }
                 if parent_wraps && child.style.white_space == style::WhiteSpace::Nowrap {
                     if let Some(width) = nowrap_width(&out[start..], measurer) {
@@ -1668,8 +2595,8 @@ fn collect_inline_items(
                             && (cs.height_pct.is_none() || cb_height <= 0.)
                             && cb_width < f32::MAX
                         {
+                            child.dimensions.content.width = cb_width;
                             if let Some(ratio) = child.style.auto_image_ratio {
-                                child.dimensions.content.width = cb_width;
                                 child.dimensions.content.height = cb_width / ratio;
                             }
                         }
@@ -1678,6 +2605,7 @@ fn collect_inline_items(
                             &mut child.dimensions.content,
                             cs,
                             max_width,
+                            child.style.independent_image_axes,
                             cb_width,
                             cb_height,
                         );
@@ -1780,9 +2708,9 @@ fn collect_word_runs(
                 // the whole run. Sizing that consults min-content (grid, flex, tables) depends on
                 // this matching.
                 let start = out.len();
-                let separated =
-                    text.starts_with(is_breaking_space) || out.last().is_some_and(|w| w.ends_space);
-                for word in text.split(is_breaking_space).filter(|w| !w.is_empty()) {
+                let separated = text.starts_with(is_collapsible_space)
+                    || out.last().is_some_and(|w| w.ends_space);
+                for word in text.split(is_collapsible_space).filter(|w| !w.is_empty()) {
                     for (i, seg) in crate::linebreak::segments(word, child.style.word_break)
                         .into_iter()
                         .enumerate()
@@ -1797,11 +2725,13 @@ fn collect_word_runs(
                         });
                     }
                 }
-                if let Some(last) = out[start..].last_mut() {
-                    last.ends_space = text.ends_with(is_breaking_space);
+                if text.ends_with(is_collapsible_space) {
+                    if let Some(last) = out.last_mut() {
+                        last.ends_space = true;
+                    }
                 }
                 if !text.is_empty() {
-                    can_join = !text.ends_with(is_breaking_space);
+                    can_join = !text.ends_with(is_collapsible_space);
                 }
             }
             BoxContent::Inline if descend(child) => {
@@ -1815,4 +2745,16 @@ fn collect_word_runs(
         }
     }
     can_join
+}
+
+#[test]
+fn collapsed_space_in_an_independent_run_separates_neighbors() {
+    let words = ["before", " ", "after"]
+        .map(|text| LayoutBox::new(BoxContent::Text(text.into()), PaintStyle::default(), None));
+    let mut output = Vec::new();
+    collect_inline_words(&words, &mut output, &|_| true);
+    assert_eq!(output.len(), 2);
+    assert!(output[0].ends_space);
+    assert!(output[1].leads_space);
+    assert!(!output[1].joins_previous);
 }

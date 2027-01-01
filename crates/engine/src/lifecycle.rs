@@ -67,7 +67,8 @@ fn parse_preview(prefix: &[u8], mime: &str) -> Option<dom::Document> {
 fn start_prefix_css(bytes: &[u8], url: &str, mime: &str) -> Option<PendingCss> {
     let doc = preview_document(bytes, mime)?;
     let base = base_url(&doc, url);
-    let sources = collect_style_sources(&doc, &base);
+    let mut css = NavigationCss::default();
+    let sources = css.document_sources(&doc, &base, false);
     if sources.is_empty() {
         return None;
     }
@@ -75,7 +76,6 @@ fn start_prefix_css(bytes: &[u8], url: &str, mime: &str) -> Option<PendingCss> {
     let worker = std::thread::Builder::new()
         .spawn(move || {
             let _guard = observer.enter();
-            let mut css = NavigationCss::default();
             let (sheets, _) = css.collect(sources, &base);
             (css, sheets)
         })
@@ -798,7 +798,8 @@ impl Engine {
         let (css, styles) = match mode {
             PrefixCss::Cached => next.preview(&doc, &base)?,
             PrefixCss::Fetch => {
-                let (styles, _) = next.collect(collect_style_sources(&doc, &base), &base);
+                let sources = next.document_sources(&doc, &base, false);
+                let (styles, _) = next.collect(sources, &base);
                 (next, styles)
             }
         };
@@ -1133,7 +1134,7 @@ impl Engine {
                 } else if is_image {
                     html::parse(&image_viewer_html(&meta.final_url))
                 } else if is_xml {
-                    html::parse_xml(&String::from_utf8_lossy(parser.bytes()))
+                    html::parse_xml_bytes(parser.bytes(), &ct)
                 } else {
                     match &self.state {
                         LoadState::Loaded {
@@ -1146,6 +1147,13 @@ impl Engine {
                         _ => parser.finish_with_content_type(&ct),
                     }
                 };
+                final_doc.content_language = meta
+                    .headers
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("content-language"))
+                    .map(|(_, value)| value.trim())
+                    .filter(|value| !value.is_empty() && !value.contains(','))
+                    .map(Into::into);
                 final_doc.referrer_policy = meta
                     .headers
                     .iter()
@@ -1676,7 +1684,7 @@ impl Engine {
         base: &str,
         navigation_css: &mut NavigationCss,
     ) {
-        let sources = collect_style_sources(doc, base);
+        let sources = navigation_css.document_sources(doc, base, false);
         let has_external = sources
             .iter()
             .any(|s| matches!(s, StyleSource::External(_, _, _)));
@@ -2008,6 +2016,9 @@ impl Engine {
         header_h: f32,
         seed: Option<ComputedCascade>,
     ) -> bool {
+        // Layout can also run before paint, e.g. for a screenshot after
+        // a DOM mutation. Resolve font-relative units against this page.
+        let _host = self.js_context.enter();
         // Feed the real logical viewport + scale to the cascade so @media (width/height/resolution),
         // @container, and vw/vh units evaluate against the true window — and, since this runs on
         // every viewport change, they re-evaluate on resize.
@@ -2183,49 +2194,19 @@ impl Engine {
             self.animations
                 .sample(styles, &mut computed, Instant::now());
             style::apply_embedded_link_colors(d, styles, &mut computed);
-            // Generated content takes part in intrinsic sizing. Load the
-            // sources before layout and share them with the CSS image cache.
-            let mut urls = Vec::new();
-            for (&id, cs) in &computed {
-                // The cascade propagates display:none to descendants.
-                if cs.display_none {
-                    continue;
-                }
-                for (origin, source_style) in [
-                    (layout::BoxOrigin::Element(id), Some(cs)),
-                    (layout::BoxOrigin::Before(id), cs.before.as_deref()),
-                    (layout::BoxOrigin::After(id), cs.after.as_deref()),
-                ] {
-                    if let Some(src) = source_style
-                        .filter(|p| !p.display_none)
-                        .and_then(|p| p.content_image_url())
-                    {
-                        urls.push((origin, src));
-                    }
-                }
-            }
-            let missing: std::collections::HashSet<_> = urls
-                .iter()
-                .map(|(_, src)| src)
-                .filter(|src| !self.bg_sources.contains_key(*src))
-                .collect();
-            load_bg_sources(
-                &missing.into_iter().collect::<Vec<_>>(),
+            let vector_sizes = vector_image_sizes(images);
+            let generated_images = load_generated_images(
+                d,
+                &computed,
                 url,
                 Some(font),
-                &mut self.bg_sources,
                 &self.raster_cache,
+                &mut self.bg_sources,
             );
-            let mut generated_images = GeneratedImages::new();
-            let mut generated_sizes = HashMap::new();
-            for (origin, src) in urls {
-                if let Some(image) = self.bg_sources.get(&src) {
-                    let bitmap = &image.bitmap;
-                    generated_sizes.insert(src.clone(), (bitmap.w as f32, bitmap.h as f32));
-                    generated_images.insert(origin, (src, bitmap.clone()));
-                }
-            }
-            let vector_ratios = vector_image_ratios(images);
+            let generated_sizes = generated_images
+                .iter()
+                .map(|(&origin, (_, img))| (origin, (img.w as f32, img.h as f32)))
+                .collect();
             // The remembered size survives image, script and font reflows.
             // Only layout sees the placeholder. CSSOM still reports auto.
             let saved = visibility::apply_skipped(
@@ -2241,9 +2222,9 @@ impl Engine {
                 vh,
                 measurer,
                 layout::ImageMetrics {
-                    generated: &generated_sizes,
                     sizes: &intrinsic_sizes,
-                    vector_ratios: &vector_ratios,
+                    generated: &generated_sizes,
+                    vector_sizes: &vector_sizes,
                 },
                 self.focused_node,
             );
@@ -2647,32 +2628,26 @@ impl Engine {
             let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
                 return None;
             };
-            let mut node = &cache.root;
-            for _ in 0..3 {
+            let root_area = canvas_boxes(&cache.root, doc)
+                .next()?
+                .dimensions
+                .padding_box();
+            for node in canvas_boxes(&cache.root, doc) {
                 if let Some(nid) = node.node {
-                    if let dom::NodeData::Element(el) = &doc.get(nid).data {
-                        if !matches!(el.tag.as_str(), "html" | "body") {
-                            break;
-                        }
-                    }
                     if targets
                         .iter()
                         .any(|(n, _, _)| *n == layout::BoxOrigin::Element(nid))
                     {
-                        return Some((nid, cache.content_h));
+                        return Some((nid, cache.content_h, root_area));
                     }
                     if node.style.background_color.is_some() && node.style.background_alpha != 0 {
                         break;
                     }
                 }
-                match node.children.first() {
-                    Some(c) => node = c,
-                    None => break,
-                }
             }
             None
         });
-        if let Some((pid, content_h)) = prop {
+        if let Some((pid, content_h, area)) = prop {
             if let Some(pos) = targets
                 .iter()
                 .position(|(n, _, _)| *n == layout::BoxOrigin::Element(pid))
@@ -2724,7 +2699,20 @@ impl Engine {
                     &self.bg_sources,
                     x.unwrap_or(vw),
                     y.unwrap_or(vh),
-                    layout::Edges::default(),
+                    // Propagation extends the painting area to the canvas,
+                    // but positioning still uses the root padding box.
+                    |layer| {
+                        if layer.fixed {
+                            layout::Edges::default()
+                        } else {
+                            layout::Edges {
+                                left: area.x,
+                                top: area.y,
+                                right: x.unwrap_or(vw) as f32 - area.x - area.width,
+                                bottom: y.unwrap_or(vh) as f32 - area.y - area.height,
+                            }
+                        }
+                    },
                     &bg,
                 )
                 .map(|bitmap| CanvasBackground {
@@ -2789,7 +2777,7 @@ impl Engine {
                     continue;
                 }
             }
-            if let Some(bitmap) = compose_layers(&self.bg_sources, w, h, border, &bg) {
+            if let Some(bitmap) = compose_layers(&self.bg_sources, w, h, |_| border, &bg) {
                 next.insert(
                     id,
                     BoxBackground {
@@ -2913,12 +2901,12 @@ impl Engine {
             naturals,
             generated_sizes: cache
                 .generated_images
-                .values()
-                .map(|(url, bitmap)| (url.clone(), (bitmap.w as f32, bitmap.h as f32)))
+                .iter()
+                .map(|(&origin, (_, bitmap))| (origin, (bitmap.w as f32, bitmap.h as f32)))
                 .collect(),
             animation_samples: self.animations.sampled().clone(),
-            vector_ratios: match &self.state {
-                LoadState::Loaded { images, .. } => vector_image_ratios(images),
+            vector_sizes: match &self.state {
+                LoadState::Loaded { images, .. } => vector_image_sizes(images),
                 _ => HashMap::new(),
             },
             insets: inset_list,
@@ -3168,14 +3156,20 @@ impl Engine {
         let mut video = self.videos.capture(self.video_waker.as_ref());
         let mut collector = None;
         let mut fb;
+        let color_owner;
         let mut scroll_y = self.scroll_y;
 
         // A loaded HTML page paints on a real document canvas (white by default, or the html/body
         // background). The splash / non-HTML / error states (no layout tree) keep the chrome gradient.
         match (&self.state, &self.layout_cache) {
-            (LoadState::Loaded { .. }, Some(cache)) => {
-                let background =
-                    page_background(&cache.root, cache.root_scheme_dark, self.transparent_canvas);
+            (LoadState::Loaded { doc, .. }, Some(cache)) => {
+                let background;
+                (background, color_owner) = page_background(
+                    &cache.root,
+                    doc.as_ref(),
+                    cache.root_scheme_dark,
+                    self.transparent_canvas,
+                );
                 fb = Framebuffer::page_reusing(dw, dh, background, pixels, self.gpu_paint);
                 // Then the propagated root/body background image (CSS background propagation), at the
                 // canvas origin, scrolled with the page.
@@ -3209,6 +3203,7 @@ impl Engine {
                 }
             }
             _ => {
+                color_owner = None;
                 fb = Framebuffer::new(dw, dh);
                 paint_gradient(&mut fb);
             }
@@ -3338,7 +3333,10 @@ impl Engine {
                             &self.svg_bitmaps,
                             &self.mask_bitmaps,
                             &self.bg_bitmaps,
-                            self.canvas_bg.as_ref().map(|canvas| canvas.node),
+                            self.canvas_bg
+                                .as_ref()
+                                .map(|canvas| canvas.node)
+                                .or(color_owner),
                             &sel_ranges,
                             &mut run_idx,
                             &sel_styles,

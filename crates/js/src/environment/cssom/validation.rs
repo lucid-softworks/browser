@@ -220,7 +220,7 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
         }
     }
     if COLOR_LONGHANDS.contains(&name) {
-        return color(v);
+        return (name == "outline-color" && v == "invert") || color(v);
     }
     if v.contains("progress(") {
         match name {

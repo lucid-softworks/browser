@@ -29,6 +29,7 @@ impl Default for ComputedStyle {
             border_is_system: false,
             font_size: 16.0,
             font_size_medium: true,
+            font_size_keyword: false,
             font_family: None,
             font_weight: 400.,
             italic: false,
@@ -91,12 +92,14 @@ impl Default for ComputedStyle {
             padding_pct: Edges::default(),
             border: Edges::default(),
             specified_border_widths: Edges::all(3.),
-            hidden_border_edges: 0,
+            border_styles: [BorderStyle::None; 4],
+            border_current: 15,
             border_colors: None,
             border_color: (0, 0, 0), // initial border-color is currentColor (black)
             overflow_scrollport: false,
             border_collapse: BorderCollapse::Separate,
             border_spacing: 0.0,
+            border_spacing_y: None,
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::NoWrap,
             justify_content: JustifyContent::FlexStart,
@@ -139,7 +142,8 @@ impl Default for ComputedStyle {
             line_clamp: None,
             text_transform: TextTransform::None,
             letter_spacing: 0.0,
-            text_indent: 0.0,
+            word_spacing: 0.0,
+            text_indent: InsetValue::Length(0.),
             white_space: WhiteSpace::Normal,
             word_break: WordBreak::Normal,
             visibility: Visibility::Visible,
@@ -161,6 +165,9 @@ impl Default for ComputedStyle {
             background_position: (BgLen::Pct(0.0), BgLen::Pct(0.0)),
             box_shadows: Vec::new(),
             outline: None,
+            outline_width: 3.,
+            outline_color: None,
+            outline_style: "none",
             outline_offset: 0.,
             text_shadows: None,
             transform: None,
@@ -170,8 +177,12 @@ impl Default for ComputedStyle {
             mask_image: None,
             mask_gradient: None,
             content: None,
+            generated_images: Box::default(),
             placeholder_color: None,
             first_line_height: None,
+            first_line_color: None,
+            first_line_background: None,
+            first_line_align: VerticalAlign::Baseline,
             first_letter: None,
             modal_backdrop: None,
             before: None,
@@ -598,6 +609,13 @@ impl ComputedStyle {
             .to_string(),
             "position-area" | "position-try-fallbacks" | "anchor-name" => "none".into(),
             "position-anchor" => "auto".into(),
+            "clear" => match self.clear {
+                Clear::None => "none",
+                Clear::Left => "left",
+                Clear::Right => "right",
+                Clear::Both => "both",
+            }
+            .to_string(),
             "float" => match self.float {
                 Float::None => "none",
                 Float::Left => "left",
@@ -651,8 +669,10 @@ impl ComputedStyle {
                     rgba_str((c.r,c.g,c.b),c.a)
                 } else {rgb_str(self.border_color)}
             },
-            // caret-color (auto) and outline-color (currentColor) resolve to the used color value.
-            "caret-color" | "outline-color" => rgb_str(self.color),
+            "caret-color" => rgb_str(self.color),
+            "outline-width" => px(self.outline.map_or(0., |(width, _)| width)),
+            "outline-style" => self.outline_style.to_owned(),
+            "outline-color" => self.outline_color.map_or_else(|| rgb_str(self.color), |c| rgba_str((c.r, c.g, c.b), c.a)),
             "color-scheme" => match self.color_scheme {
                 ColorScheme::Normal => "normal",
                 ColorScheme::Light => "light",
@@ -731,6 +751,7 @@ impl ComputedStyle {
                 TextTransform::MathAuto => "math-auto",
             }
             .to_string(),
+            "font-kerning" => self.extra_properties.get("font-kerning").cloned().unwrap_or_else(|| "auto".into()),
             "letter-spacing" => {
                 if self.letter_spacing == 0.0 {
                     "normal".to_string()
@@ -767,6 +788,9 @@ impl ComputedStyle {
                 Visibility::Collapse => "collapse",
             }
             .to_string(),
+            "quotes" => "auto".into(),
+            "list-style-image" => "none".into(),
+            "list-style-position" => "outside".into(),
             "list-style-type" => match self.list_style_type {
                 ListStyleType::DisclosureOpen => "disclosure-open",
                 ListStyleType::DisclosureClosed => "disclosure-closed",
@@ -800,6 +824,7 @@ impl ComputedStyle {
             "vertical-align" => match self.vertical_align {
                 VerticalAlign::Baseline => "baseline",
                 VerticalAlign::Raise(v) => return px(v),
+                VerticalAlign::Percent(v) => return format!("{}%", num(v)),
                 VerticalAlign::Sub => "sub",
                 VerticalAlign::Super => "super",
                 VerticalAlign::TextTop => "text-top",
@@ -862,20 +887,22 @@ impl ComputedStyle {
             "border-bottom-width" => px(self.border.bottom),
             "border-left-width" => px(self.border.left),
             "border-width" => edges_str(self.border),
-            // Border style isn't tracked separately; approximate from the (rendered) width: a border
-            // with a non-zero width is drawn solid, otherwise the initial `none`.
-            "border-top-style" => if self.border.top > 0.0 { "solid" } else { "none" }.to_string(),
-            "border-right-style" => if self.border.right > 0.0 { "solid" } else { "none" }.to_string(),
-            "border-bottom-style" => if self.border.bottom > 0.0 { "solid" } else { "none" }.to_string(),
-            "border-left-style" => if self.border.left > 0.0 { "solid" } else { "none" }.to_string(),
-
+            "border-top-style" => self.border_styles[0].keyword().to_owned(),
+            "border-right-style" => self.border_styles[1].keyword().to_owned(),
+            "border-bottom-style" => self.border_styles[2].keyword().to_owned(),
+            "border-left-style" => self.border_styles[3].keyword().to_owned(),
             // --- table ---
+            "table-layout" => "auto".into(),
+            "empty-cells" => "show".into(),
             "border-collapse" => match self.border_collapse {
                 BorderCollapse::Separate => "separate",
                 BorderCollapse::Collapse => "collapse",
             }
             .to_string(),
-            "border-spacing" => px(self.border_spacing),
+            "border-spacing" => match self.border_spacing_y {
+                Some(y) if y != self.border_spacing => format!("{} {}",px(self.border_spacing),px(y)),
+                _ => px(self.border_spacing),
+            },
 
             // --- flex container ---
             "flex-direction" => match self.flex_direction {
@@ -1082,6 +1109,8 @@ impl ComputedStyle {
             "border-right-color",
             "border-bottom-color",
             "border-left-color",
+            "table-layout",
+            "empty-cells",
             "border-collapse",
             "border-spacing",
             "opacity",
@@ -1091,6 +1120,7 @@ impl ComputedStyle {
             "font-style",
             "text-align",
             "text-transform",
+            "font-kerning",
             "letter-spacing",
             "word-spacing",
             "text-indent",
