@@ -292,8 +292,14 @@ fn image(ctx: &mut Ctx, obj: &Value, s: &State, args: &[Value]) -> Js {
     if !src.boolean_value(ctx) {
         return Ok(Undefined);
     }
+    pixels::inherit_access(ctx, obj, src)?;
+    let space = field(ctx, obj, "__colorSpace")?;
+    let snapshot = match webgl::snapshot_in(ctx, src, &space)? {
+        Some(pixels) => Some(pixels),
+        None => pixels::snapshot(ctx, src)?,
+    };
     let bitmap = ctx.member_get(src, "__bitmapSnapshot")?.is_callable();
-    let mut id = if bitmap {
+    let mut id = if bitmap || snapshot.is_some() {
         Num(0.)
     } else {
         ctx.member_get(src, "__node")?
@@ -336,7 +342,13 @@ fn image(ctx: &mut Ctx, obj: &Value, s: &State, args: &[Value]) -> Js {
         ("sw", Num(sw)),
         ("sh", Num(sh)),
     ];
-    if bitmap {
+    if let Some(rgba) = snapshot {
+        fields.extend([
+            ("b64", Value::str(primitives::base64_encode(&rgba))),
+            ("iw", Num(w)),
+            ("ih", Num(h)),
+        ]);
+    } else if bitmap {
         let space = ctx.member_get(obj, "__colorSpace")?;
         let encoded = invoke(ctx, src, "__bitmapSnapshot", &[space])?;
         fields.extend([("b64", encoded), ("iw", Num(w)), ("ih", Num(h))]);
