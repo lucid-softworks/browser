@@ -3948,7 +3948,7 @@ pub(crate) fn layout_grid(
     let mut geometry = GridGeometry {
         lane_edges: Default::default(),
         vertical_baselines: [None; 2],
-        baseline_items: if cs.grid_lanes || vertical {
+        baseline_items: if column_lanes || vertical {
             [None; 2]
         } else {
             // A single-track item can supply either baseline of its
