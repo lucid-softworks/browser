@@ -1555,9 +1555,12 @@ impl SelectorBuckets {
             .iter()
             .filter_map(|s| cache.compile(s))
             .collect();
-        if selectors
-            .iter()
-            .any(|c| !crate::selector::valid_pseudos(&c.selector))
+        // A non-forgiving selector list is invalid as a whole. Compile every
+        // entry first so cached selector positions remain stable.
+        if selectors.len() != rule.selectors.len()
+            || selectors
+                .iter()
+                .any(|c| !crate::selector::valid_pseudos(&c.selector))
         {
             return;
         }
@@ -2012,6 +2015,7 @@ pub(crate) fn compute_element_style<'a>(
         visited_link: false,   // not inherited; set by the forced-colors pass
         font_size: parent.font_size,
         font_size_medium: parent.font_size_medium,
+        font_size_keyword: parent.font_size_keyword,
         font_family: parent.font_family.clone(),
         font_weight: parent.font_weight,
         italic: parent.italic,
@@ -2111,7 +2115,8 @@ pub(crate) fn compute_element_style<'a>(
         padding_pct: Edges::default(),
         border: Edges::default(),
         specified_border_widths: Edges::all(3.),
-        hidden_border_edges: 0b1111,
+        border_styles: [BorderStyle::None; 4],
+        border_current: 15,
         border_colors: None,
         border_color: parent.color, // initial border-color is currentColor
         overflow_scrollport: false, // not inherited; initial overflow is `visible`
@@ -2174,14 +2179,7 @@ pub(crate) fn compute_element_style<'a>(
         visibility: parent.visibility,
         list_style_type: parent.list_style_type,
         underline: parent.underline,
-        underline_style: if parent.underline {
-            parent.underline_style
-        } else {
-            UnderlineStyle {
-                offset: parent.underline_style.offset,
-                ..Default::default()
-            }
-        },
+        underline_style: propagated_underline(parent),
         line_through: parent.line_through,
         overline: parent.overline,
         // `vertical-align` is not inherited; each box starts at the baseline.
@@ -2210,8 +2208,11 @@ pub(crate) fn compute_element_style<'a>(
         mask_gradient: None,
         // `content` only applies to generated pseudo-elements; ordinary elements never carry one.
         content: None,
+        generated_images: Box::default(),
         placeholder_color: None,
         first_line_height: None,
+        first_line_color: None,
+        first_line_align: VerticalAlign::Baseline,
         first_letter: None,
         modal_backdrop: None,
         before: None,
@@ -2226,6 +2227,7 @@ pub(crate) fn compute_element_style<'a>(
             && !matches!(
                 name.as_str(),
                 "filter"
+                    | "table-layout"
                     | "counter-reset"
                     | "counter-increment"
                     | "grid-template-columns"
@@ -2674,6 +2676,7 @@ pub(crate) fn compute_element_style<'a>(
                     );
                     style.font_size = font.font_size;
                     style.font_size_medium = font.font_size_medium;
+                    style.font_size_keyword = font.font_size_keyword;
                     style.font_family = font.font_family;
                     style.color_scheme = font.color_scheme;
                 }
@@ -2940,6 +2943,7 @@ pub(crate) fn compute_element_style<'a>(
             apply(&mut style, prop, value, None, false);
         }
     }
+    resolve_border_colors(&mut style);
     for (name, value) in scroll_padding {
         style.set_scroll_padding(&name, &value, parent);
     }
@@ -3121,8 +3125,17 @@ pub(crate) fn compute_element_style<'a>(
         style.display,
         Display::Block | Display::InlineBlock | Display::TableCell
     ) {
-        style.first_line_height =
-            cascade_pseudo(&style, None, &first_line_matches, &vars).and_then(|s| s.line_height);
+        if let Some(line) = cascade_pseudo(&style, None, &first_line_matches, &vars) {
+            style.first_line_height = line.line_height;
+            style.first_line_align = line.vertical_align;
+            let (r, g, b) = line.color;
+            style.first_line_color = Some(Rgba {
+                r,
+                g,
+                b,
+                a: line.color_alpha,
+            });
+        }
         style.first_letter = cascade_pseudo(&style, None, &first_letter_matches, &vars);
     }
 
@@ -3152,6 +3165,27 @@ pub(crate) fn compute_element_style<'a>(
     (style, vars)
 }
 
+/// Decoration color belongs to the box that establishes the underline.
+/// Descendants may change their own text color without changing that line.
+fn propagated_underline(parent: &ComputedStyle) -> UnderlineStyle {
+    if !parent.underline {
+        return UnderlineStyle {
+            offset: parent.underline_style.offset,
+            ..Default::default()
+        };
+    }
+    let mut line = parent.underline_style;
+    line.propagated = true;
+    let (r, g, b) = parent.color;
+    line.color.get_or_insert(Rgba {
+        r,
+        g,
+        b,
+        a: parent.color_alpha,
+    });
+    line
+}
+
 /// Generated boxes and CSSOM queries inherit the same typography and
 /// custom properties, but must not repaint the originating background.
 fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
@@ -3168,6 +3202,10 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.extra_properties
         .retain(|key, _| !key.starts_with("background-"));
     ps.mask_image = None;
+    ps.overflow_scrollport = false;
+    ps.extra_properties.remove("overflow-x");
+    ps.extra_properties.remove("overflow-y");
+    ps.clip_rect = None;
     ps.box_shadows = Vec::new();
     ps.outline = None;
     ps.outline_width = 3.;
@@ -3182,10 +3220,16 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.padding_pct = Edges::default();
     ps.float = Float::None;
     ps.clear = Clear::None;
+    // Anonymous generated children of table parts start on the baseline,
+    // independent of alignment on the originating row or cell.
+    ps.vertical_align = VerticalAlign::Baseline;
     ps.border = Edges::default();
     ps.specified_border_widths = Edges::all(3.);
-    ps.hidden_border_edges = 0b1111;
+    ps.border_styles = [BorderStyle::None; 4];
+    ps.border_colors = None;
+    ps.border_current = 15;
     ps.border_color = element_style.color;
+    ps.underline_style = propagated_underline(element_style);
     ps.width = None;
     ps.width_pct = None;
     ps.width_pct_offset = 0.;
@@ -3216,11 +3260,15 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.border_radius = 0.0;
     ps.border_radius_pct = None;
     ps.display = Display::Inline; // generated content is inline by default
+    ps.display_detail = None;
     ps.display_block = false;
     ps.content = None;
     ps.extra_properties.remove("content");
     ps.extra_properties.remove("counter-reset");
     ps.extra_properties.remove("counter-increment");
+    ps.first_line_height = None;
+    ps.first_line_color = None;
+    ps.first_line_align = VerticalAlign::Baseline;
     ps.first_letter = None;
     ps.before = None;
     ps.after = None;
@@ -3273,19 +3321,21 @@ fn cascade_pseudo(
         }
     }
     if let Some(el) = generated {
-        let content = ps.content.take()?;
-        let resolved = resolve_content_attr(&content, el);
-        if content.starts_with("attr(") {
-            ps.extra_properties.insert(
-                "content".into(),
-                crate::serialize::serialize_css_string(&resolved),
-            );
+        ps.content.as_ref()?;
+        crate::counters::resolve_attrs(&mut ps, el);
+        ps.static_position_block = matches!(
+            ps.display,
+            Display::Block | Display::Flex | Display::Grid | Display::Table
+        );
+        blockify_item(element_style.display, &mut ps);
+        if ps.float != Float::None || matches!(ps.position, Position::Absolute | Position::Fixed) {
+            ps.blockify();
         }
-        ps.content = Some(resolved);
     } else {
         ps.content = None;
         ps.extra_properties.remove("content");
     }
+    resolve_border_colors(&mut ps);
     // Keep derived display flags consistent for downstream readers.
     ps.display_none = ps.display == Display::None;
     ps.display_block = matches!(
@@ -3418,20 +3468,11 @@ pub fn compute_pseudo_style(
         }
     }
 
-    // Resolve `content`'s `attr()` now that we have the element (if any content was set).
-    if let Some(content) = ps.content.take() {
-        let resolved = resolve_content_attr(&content, &el);
-        if content.starts_with("attr(") {
-            ps.extra_properties.insert(
-                "content".into(),
-                crate::serialize::serialize_css_string(&resolved),
-            );
-        }
-        ps.content = Some(resolved);
-    }
+    crate::counters::resolve_attrs(&mut ps, &el);
 
     blockify_item(element_style.display, &mut ps);
 
+    resolve_border_colors(&mut ps);
     // Keep derived display flags consistent for downstream readers.
     ps.display_none = ps.display == Display::None;
     ps.display_block = matches!(

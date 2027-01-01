@@ -65,6 +65,12 @@ pub enum ImageFit {
     Contain,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RelativePseudo {
+    Before,
+    After,
+}
+
 /// Everything the painter needs to draw a box, lifted out of the computed style so the
 /// painter never has to re-consult the style map.
 #[derive(Debug, Clone, PartialEq)]
@@ -83,12 +89,9 @@ pub struct PaintStyle {
     pub row_background: Option<style::Rgba>,
     pub border_color: (u8, u8, u8),
     pub border_colors: Option<[style::Rgba; 4]>,
-    /// `border-collapse` (inherited from the table). On a collapsed table the painter draws cell
-    /// borders as single shared 1px lines (top+left of each cell, plus the table's right/bottom
-    /// rim) instead of per-box 4-edge fills, so adjacent cells don't double up. Read by the painter.
+    pub border_styles: [style::BorderStyle; 4],
+    /// Collapsed cells reserve half a shared grid stroke on each side.
     pub border_collapse: style::BorderCollapse,
-    /// True for a `display: table-cell` box. Lets the painter apply the collapsed-borders single-line
-    /// rule to cells (top+left lines only) while the table box keeps its full outer border frame.
     pub is_table_cell: bool,
     /// True for a `<legend>` element. Its fieldset parent lays it out inside the block-start border
     /// (rather than as a normal in-flow child) and offsets the following content by the legend height.
@@ -111,6 +114,8 @@ pub struct PaintStyle {
     /// Ratio for sizing an image with one percentage dimension and one auto dimension.
     pub auto_image_ratio: Option<f32>,
     /// Draw an underline under text runs (`text-decoration: underline`).
+    /// Preserve relative positioning when an inline pseudo loses its wrapper.
+    pub relative_pseudo: Option<RelativePseudo>,
     pub underline: bool,
     pub underline_style: style::UnderlineStyle,
     /// Draw a strike-through line over text runs (`text-decoration: line-through`).
@@ -161,8 +166,12 @@ pub struct PaintStyle {
 
 /// Gradient / box-shadow / transform paint data, kept behind an `Option<Box<…>>` on [`PaintStyle`]
 /// so unstyled boxes (the overwhelming majority) carry only a null pointer and never allocate.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct PaintExtras {
+    /// Caption extents at the top and bottom of a table wrapper. The grid
+    /// paints its own border and background inside these extents.
+    pub table_captions: Option<(f32, f32)>,
+    pub is_caption: bool,
     /// Horizontal scroll range and current offset, in layout pixels.
     pub horizontal_scroll: Option<(f32, f32)>,
     pub clip_path: Option<Box<str>>,
@@ -218,6 +227,7 @@ impl Default for PaintStyle {
             background_alpha: 255,
             row_background: None,
             border_colors: None,
+            border_styles: [style::BorderStyle::None; 4],
             border_color: (0, 0, 0),
             border_collapse: style::BorderCollapse::Separate,
             is_table_cell: false,
@@ -232,6 +242,7 @@ impl Default for PaintStyle {
             is_svg: false,
             svg_ratio_only: false,
             auto_image_ratio: None,
+            relative_pseudo: None,
             underline: false,
             underline_style: Default::default(),
             line_through: false,
@@ -340,6 +351,8 @@ pub struct LayoutBox {
     /// Preserve flex/grid item stack levels when moved to an ancestor paint context.
     pub(crate) stacked_item: bool,
     pub(crate) empty_anchor: bool,
+    /// Foreground inherited when this box owns an ancestor's first line.
+    pub(crate) first_line_color: Option<style::Rgba>,
     /// A collapsed separator after an atomic inline, consumed only if another item follows on the line.
     pub(crate) trailing_space: bool,
     /// CSS pixels available below a sticky box in its original containing block.
@@ -350,8 +363,14 @@ pub struct LayoutBox {
     pub(crate) split_inline_parent: Option<dom::NodeId>,
     /// Fieldsets establish an independent formatting context for their contents.
     pub(crate) is_fieldset: bool,
+    /// A missing table parent is synthesized before inline/block grouping.
+    pub(crate) anonymous_table: bool,
     /// Block layout found no in-flow content separating the vertical margins.
     pub(crate) children_collapse_through: bool,
+    /// Percentage block margins were resolved before adjoining edges folded.
+    pub(crate) block_margins_resolved: bool,
+    /// Keep the negative part separate until preceding sibling margins join.
+    pub(crate) collapsed_top_negative: f32,
     /// Parent and child bottom margins awaiting the used min-height check.
     pub(crate) pending_bottom_collapse: Option<(f32, f32)>,
     /// Widest option label plus the dropdown indicator, in CSS pixels.
@@ -383,11 +402,7 @@ pub struct LayoutBox {
     pub(crate) generated_pseudo: Option<GeneratedPseudo>,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum GeneratedPseudo {
-    Before(dom::NodeId),
-    After(dom::NodeId),
-}
+pub(crate) type GeneratedPseudo = BoxOrigin;
 
 /// Distinguish generated boxes from their originating element in paint caches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -395,6 +410,9 @@ pub enum BoxOrigin {
     Element(dom::NodeId),
     Before(dom::NodeId),
     After(dom::NodeId),
+    Marker(dom::NodeId),
+    BeforeImage(dom::NodeId, usize),
+    AfterImage(dom::NodeId, usize),
 }
 
 impl LayoutBox {
@@ -411,11 +429,8 @@ impl LayoutBox {
     }
 
     pub fn origin(&self) -> Option<BoxOrigin> {
-        match self.generated_pseudo {
-            Some(GeneratedPseudo::Before(id)) => Some(BoxOrigin::Before(id)),
-            Some(GeneratedPseudo::After(id)) => Some(BoxOrigin::After(id)),
-            None => self.node.map(BoxOrigin::Element),
-        }
+        self.generated_pseudo
+            .or_else(|| self.node.map(BoxOrigin::Element))
     }
 
     /// Resolve CSS clip against the positioned box's border edges.
@@ -448,11 +463,15 @@ impl LayoutBox {
             may_overflow_vertically: false,
             stacked_item: false,
             empty_anchor: false,
+            first_line_color: None,
             trailing_space: false,
             sticky_travel: 0.,
             split_inline_parent: None,
             is_fieldset: false,
+            anonymous_table: false,
             children_collapse_through: false,
+            block_margins_resolved: false,
+            collapsed_top_negative: 0.,
             pending_bottom_collapse: None,
             select_width: None,
             input_size: None,
@@ -500,6 +519,10 @@ pub trait TextMeasurer {
     /// Distance from baseline to the top of x, or CSS's half-em fallback.
     fn x_height(&self, px: f32, _weight: f32, _family: Option<&str>) -> f32 {
         px * 0.5
+    }
+    /// Descent below the alphabetic baseline for line-height: normal.
+    fn normal_descent(&self, px: f32, _family: Option<&str>) -> f32 {
+        px * 0.2
     }
     /// The line height (px) for text rendered at `px` size in `family` (see [`Self::text_width`]).
     fn line_height(&self, px: f32, family: Option<&str>) -> f32;

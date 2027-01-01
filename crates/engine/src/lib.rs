@@ -94,6 +94,7 @@ struct CanvasBackground {
     repeat_y: bool,
 }
 
+type GeneratedImages = HashMap<layout::BoxOrigin, std::sync::Arc<DecodedImage>>;
 type PageImages = HashMap<dom::NodeId, std::sync::Arc<DecodedImage>>;
 
 fn vector_image_ratios(images: &PageImages) -> HashMap<dom::NodeId, f32> {
@@ -145,6 +146,7 @@ enum LoadState {
 struct LayoutCache {
     /// CSS content overrides only the painted pixels, never currentSrc or canvas reads.
     content_images: PageImages,
+    generated_images: GeneratedImages,
     /// Keep the original snapshot until the next layout opportunity, even
     /// when several observer callbacks supply edits in the same turn.
     before_edits: Option<dom::Document>,
@@ -995,6 +997,16 @@ mod tests {
                 style::serialize_px(fonts.x_height(Some("TestFace"), 700., face, 20.))
             )
         );
+        let ex = fonts.x_height(Some("TestFace"), 700., face, 20.);
+        e.console_eval("label.style.paddingTop='2ex'");
+        e.ensure_layout(800, 600, 0.);
+        let cache = e.layout_cache.as_ref().unwrap();
+        let label = cache
+            .styles
+            .values()
+            .find(|s| s.font_family.as_deref() == Some("TestFace"))
+            .unwrap();
+        assert!((label.padding.top - 2. * ex).abs() < 0.01);
         let forced = e.console_eval(
             "label.textContent='Privacy settings and controls';label.getBoundingClientRect().width",
         );
@@ -8244,6 +8256,28 @@ mod tests {
     }
 
     #[test]
+    fn generated_images_keep_separate_pseudo_and_marker_boxes() {
+        let red = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let e = load_rendered(
+            &format!(
+                r#"<style>
+                body {{ margin: 0; background: white }}
+                div {{ display:list-item; list-style:none inside; list-style-image:url("{red}") }}
+                div::before, div::after {{ content:url("{red}") }}
+                </style><div></div>"#
+            ),
+            "browser_generated_images.html",
+            64,
+            64,
+        );
+        let red_pixels = (0..64)
+            .flat_map(|y| (0..64).map(move |x| (x, y)))
+            .filter(|&(x, y)| px_at(&e, x, y) == (255, 0, 0))
+            .count();
+        assert_eq!(red_pixels, 3);
+    }
+
+    #[test]
     fn inline_wrapper_filters_apply_after_nested_image_filters() {
         let red = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
         let e = load_rendered(
@@ -12115,6 +12149,62 @@ mod tests {
     }
 
     #[test]
+    fn xhtml_load_can_disable_the_only_author_stylesheet() {
+        let mut engine = load_rendered(
+            r#"<!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml">
+                <head><style id="sheet" type="text/css">span { display: block ! important }</style>
+                <script type="text/javascript"><![CDATA[
+                function disableSheet() {
+                    document.getElementById('sheet').disabled = true;
+                }
+                ]]></script></head>
+                <body onload="disableSheet()"><span id="cell" style="display:table-cell">a</span></body>
+            </html>"#,
+            "browser-xhtml-disable-sheet.xht",
+            800,
+            600,
+        );
+        assert_eq!(
+            engine.console_eval("document.getElementById('sheet').disabled"),
+            "true"
+        );
+        assert_eq!(
+            engine.console_eval("getComputedStyle(document.getElementById('cell')).display"),
+            "table-cell"
+        );
+        let id = engine.node_by_attr_id("cell").unwrap();
+        assert!(engine.node_device_rect(id).unwrap().width < 100.);
+    }
+
+    #[test]
+    fn toggling_stylesheet_disabled_updates_layout_without_editing_the_source() {
+        let mut engine = load_rendered(
+            "<style>div{width:40px}</style><style id='s'>div{width:80px}</style><div id='box'></div>",
+            "browser-cssom-sheet-disabled.html",
+            800,
+            600,
+        );
+        let id = engine.node_by_attr_id("box").unwrap();
+        let width = |engine: &mut Engine| {
+            engine.render();
+            engine.node_device_rect(id).unwrap().width
+        };
+        assert_eq!(width(&mut engine), 80.);
+        engine.console_eval("document.getElementById('s').disabled = true");
+        assert_eq!(
+            engine.console_eval("document.getElementById('s').textContent"),
+            "div{width:80px}"
+        );
+        assert_eq!(
+            engine.console_eval("getComputedStyle(document.getElementById('box')).width"),
+            "40px"
+        );
+        assert_eq!(width(&mut engine), 40.);
+        engine.console_eval("document.getElementById('s').sheet.disabled = false");
+        assert_eq!(width(&mut engine), 80.);
+    }
+
+    #[test]
     fn cssom_edits_after_navigation_resize_gallery_cards() {
         let mut e = load_rendered(
             "<style>.card { width: 90px }</style><body><div id='box' class='card'>item</div>",
@@ -12890,6 +12980,7 @@ mod tests {
             28.0,
             300.0,
             &images,
+            &GeneratedImages::new(),
             &mut None,
             &no_canvas,
             &no_canvas,
@@ -12958,6 +13049,7 @@ mod tests {
                 0.0,
                 200.0,
                 &imgs,
+                &GeneratedImages::new(),
                 &mut None,
                 &no_canvas,
                 &no_canvas,
@@ -13044,6 +13136,7 @@ mod tests {
             0.0,
             h as f32,
             &imgs,
+            &GeneratedImages::new(),
             &mut None,
             &no_canvas,
             &no_canvas,
@@ -14577,6 +14670,14 @@ mod tests {
             assert_eq!(red(2 + usize::from(italic), 0), 255);
             assert_eq!(red(2 - usize::from(italic), 8), 255);
             assert_eq!(red(3, 2), if italic { 128 } else { 0 });
+            let mut fb = Framebuffer::new(16, 9);
+            let end = draw_run(
+                &mut fb, &Stroke, "II", 1.75, 4., 9., Color::WHITE, false, italic, 0.875,
+            );
+            assert_eq!(end, 15.5);
+            for x in [2, 9] {
+                assert_eq!(fb.pixels[4 * (16 * 4 + x)], 255);
+            }
         }
     }
 

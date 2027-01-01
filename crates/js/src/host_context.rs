@@ -275,6 +275,17 @@ impl HostContext {
     }
 
     pub fn enter(&self) -> HostContextGuard {
+        // Non-scripted pages also resolve font-relative CSS dimensions.
+        // The callback always consults the currently entered page.
+        style::set_font_unit_resolver(|cs, unit| {
+            let metrics = page_measurer()?;
+            let family = cs.font_family.as_deref();
+            Some(match unit {
+                "ch" => metrics.text_width("0", cs.font_size, cs.font_weight, family),
+                "ex" => metrics.x_height(cs.font_size, cs.font_weight, family),
+                _ => return None,
+            })
+        });
         let previous = CURRENT.with(|c| c.replace(self.clone()));
         HostContextGuard {
             previous,
@@ -599,15 +610,6 @@ pub(crate) fn sync_style_context(state: &crate::HostState) {
         }
     }
     style::set_viewport_metrics(size.0, size.1, metrics.2);
-    style::set_font_unit_resolver(|cs, unit| {
-        let metrics = page_measurer()?;
-        let family = cs.font_family.as_deref();
-        Some(match unit {
-            "ch" => metrics.text_width("0", cs.font_size, cs.font_weight, family),
-            "ex" => metrics.x_height(cs.font_size, cs.font_weight, family),
-            _ => return None,
-        })
-    });
     style::set_color_scheme_dark(dark);
     style::set_prefers_reduced_motion(reduced_motion);
     style::set_prefers_contrast(contrast);

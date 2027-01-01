@@ -530,6 +530,9 @@ pub(crate) fn style_sources_with_links(
         link: &mut impl FnMut(dom::NodeId, &str, &str),
     ) {
         if let dom::NodeData::Element(e) = &doc.get(id).data {
+            if doc.disabled_stylesheets.contains(&id) {
+                return;
+            }
             match e.tag.as_str() {
                 "style" => {
                     out.push(StyleSource::Inline(
@@ -548,9 +551,7 @@ pub(crate) fn style_sources_with_links(
                             resolve_url(base, href)
                         };
                         if let Some(abs) = url {
-                            if !abs.starts_with("data:") {
-                                link(id, href, &abs);
-                            }
+                            link(id, href, &abs);
                             out.push(StyleSource::External(
                                 abs,
                                 e.attrs.get("media").cloned(),
@@ -578,7 +579,9 @@ pub(crate) fn style_sources_with_links(
 /// sequential. The cascade order UA < these (DOM order) < inline `style=""` is preserved
 /// because this list is interleaved by document position.
 pub fn collect_stylesheets(doc: &dom::Document, base: &str) -> (Vec<css::Stylesheet>, Vec<String>) {
-    NavigationCss::default().collect(collect_style_sources(doc, base), base)
+    let mut css = NavigationCss::default();
+    let sources = css.document_sources(doc, base, false);
+    css.collect(sources, base)
 }
 
 /// Reuse downloaded styles across font discovery, navigation and later stylesheet edits.
@@ -589,7 +592,9 @@ pub(crate) struct NavigationCss {
     sources: Vec<StyleSource>,
     base: String,
     bodies: HashMap<String, std::sync::Arc<str>>,
-    css_types: HashMap<String, String>,
+    css_types: HashMap<String, (String, &'static str)>,
+    document_encoding: Option<&'static str>,
+    link_encodings: HashMap<String, &'static str>,
     // Match parsed external sheets to their decoded source, even when a
     // script inserts a style before them and changes their cascade order.
     external_slots: Vec<(usize, String)>,
@@ -606,6 +611,7 @@ pub(crate) struct NavigationCss {
 /// detection scoped to the enclosing media list.
 #[derive(Default)]
 struct SheetVisits {
+    encoding: Option<&'static str>,
     media: Option<String>,
     shadow_root: Option<dom::NodeId>,
     imports: Vec<std::sync::Arc<str>>,
@@ -807,7 +813,8 @@ impl NavigationCss {
         base: &str,
     ) -> Option<(Self, Vec<css::Stylesheet>)> {
         self.cache_only = true;
-        let (sheets, errors) = self.collect(collect_style_sources(doc, base), base);
+        let sources = self.document_sources(doc, base, false);
+        let (sheets, errors) = self.collect(sources, base);
         self.cache_only = false;
         errors.is_empty().then_some((self, sheets))
     }
@@ -831,9 +838,35 @@ impl NavigationCss {
     }
 
     pub(crate) fn layout_sources(&mut self, doc: &dom::Document, base: &str) -> Vec<StyleSource> {
-        self.pending.clear();
+        self.document_sources(doc, base, true)
+    }
+
+    /// Read link hints alongside the URL walk, including during preload so a
+    /// cached source cannot be decoded differently from the final layout.
+    pub(crate) fn document_sources(
+        &mut self,
+        doc: &dom::Document,
+        base: &str,
+        track_events: bool,
+    ) -> Vec<StyleSource> {
+        if track_events {
+            self.pending.clear();
+        }
         let mut active = std::collections::HashSet::new();
+        let mut hints = HashMap::new();
         let sources = style_sources_with_links(doc, base, |id, href, url| {
+            if let dom::NodeData::Element(el) = &doc.get(id).data {
+                if let Some(name) = el
+                    .attrs
+                    .get("charset")
+                    .and_then(|label| html::encoding_name(label))
+                {
+                    hints.insert(url.to_owned(), name);
+                }
+            }
+            if !track_events || url.starts_with("data:") {
+                return;
+            }
             active.insert(id);
             if !self
                 .delivered
@@ -843,7 +876,22 @@ impl NavigationCss {
                 self.pending.push((id, href.to_owned(), url.to_owned()));
             }
         });
-        self.delivered.retain(|id, _| active.contains(id));
+        if track_events {
+            self.delivered.retain(|id, _| active.contains(id));
+        }
+        if self.document_encoding != doc.source_encoding || hints != self.link_encodings {
+            // CSS imports can depend transitively on their parent's encoding.
+            self.bodies.clear();
+            self.css_types.clear();
+            // Force refresh if the same links acquired a new encoding hint.
+            // Keep the old list when removing the last stylesheet so refresh
+            // still observes the removal.
+            if !sources.is_empty() {
+                self.sources.clear();
+            }
+            self.document_encoding = doc.source_encoding;
+            self.link_encodings = hints;
+        }
         sources
     }
 
@@ -856,7 +904,7 @@ impl NavigationCss {
             .map(|(slot, url)| (url, *slot))
             .collect();
         for (id, _, url) in &self.pending {
-            if let (Some(text), Some(mime)) = (self.bodies.get(url), self.css_types.get(url)) {
+            if let (Some(text), Some((mime, _))) = (self.bodies.get(url), self.css_types.get(url)) {
                 let parsed = slots.remove(url).and_then(|slot| styles.get(slot)).cloned();
                 snapshot.linked_styles.push(js::LinkedStyle {
                     node: *id,
@@ -902,11 +950,17 @@ impl NavigationCss {
                 let first = sheets.sheets.len();
                 match source {
                     StyleSource::Inline(src, media, root) => {
+                        visits.encoding = self.document_encoding;
                         visits.shadow_root = *root;
                         visits.media.clone_from(media);
                         self.process_css_text(src, base, &mut sheets, &mut console, &mut visits);
                     }
                     StyleSource::External(url, media, root) => {
+                        visits.encoding = self
+                            .link_encodings
+                            .get(url)
+                            .copied()
+                            .or(self.document_encoding);
                         visits.shadow_root = *root;
                         visits.media.clone_from(media);
                         self.fetch_css(url, &mut sheets, &mut console, &mut visits);
@@ -953,9 +1007,16 @@ impl NavigationCss {
         console: &mut Vec<String>,
         visits: &mut SheetVisits,
     ) {
-        let imports: Vec<_> = css::stylesheet_imports(text)
+        let imports: Vec<_> = style::stylesheet_imports(text)
             .into_iter()
-            .map(|(spec, media)| (resolve_url(base_url, &spec).ok_or(spec), media))
+            .map(|(spec, media)| {
+                let url = if spec.starts_with("data:") {
+                    Ok(spec)
+                } else {
+                    resolve_url(base_url, &spec).ok_or(spec)
+                };
+                (url, media)
+            })
             .collect();
         let mut imports = imports.into_iter();
         while let Some((import, media)) = imports.next() {
@@ -1041,7 +1102,7 @@ impl NavigationCss {
                 let Some(bytes) = decode_data_url(url) else {
                     return;
                 };
-                let mime = data.split([',', ';']).next().unwrap_or_default().to_owned();
+                let mime = data.split(',').next().unwrap_or_default().to_owned();
                 (bytes, mime)
             } else if self.cache_only {
                 let Some(body) = net::cached_body_with_type(url) else {
@@ -1070,13 +1131,19 @@ impl NavigationCss {
                 console.push(format!("[ignored non-CSS stylesheet ({essence}): {url}]"));
                 return;
             }
-            self.css_types.insert(url.to_owned(), mime);
-            let text = decode_stylesheet(&body);
+            let (source, encoding) = html::decode_stylesheet(&body, &mime, visits.encoding);
+            let text: std::sync::Arc<str> = source.as_ref().into();
+            self.css_types.insert(url.to_owned(), (mime, encoding));
             self.bodies.insert(url.to_owned(), text.clone());
             text
         };
         visits.active.insert(url.to_owned());
+        let parent_encoding = visits.encoding;
+        if let Some((_, encoding)) = self.css_types.get(url) {
+            visits.encoding = Some(*encoding);
+        }
         self.process_css_text(&text, url, sheets, console, visits);
+        visits.encoding = parent_encoding;
         visits.active.remove(url);
         sheets
             .sheets
@@ -1089,13 +1156,6 @@ impl NavigationCss {
     }
 }
 
-// Consume the UTF-8 signature only at the byte boundary. In inline CSS,
-// U+FEFF is part of the source and can be a valid identifier character.
-fn decode_stylesheet(bytes: &[u8]) -> std::sync::Arc<str> {
-    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    String::from_utf8_lossy(bytes).as_ref().into()
-}
-
 /// Collect ONLY inline `<style>` stylesheets, parsed directly — NO `<link>`/`@import` network
 /// fetches. Used for PARTIAL frames during a streaming load so early paints never block on the
 /// network: they show page structure plus inline-CSS styling, and the final frame (built with the
@@ -1104,7 +1164,7 @@ fn decode_stylesheet(bytes: &[u8]) -> std::sync::Arc<str> {
 pub(crate) fn collect_inline_stylesheets(doc: &dom::Document, base: &str) -> Vec<css::Stylesheet> {
     fn walk(doc: &dom::Document, id: dom::NodeId, base: &str, out: &mut Vec<css::Stylesheet>) {
         if let dom::NodeData::Element(e) = &doc.get(id).data {
-            if e.tag == "style" {
+            if e.tag == "style" && !doc.disabled_stylesheets.contains(&id) {
                 // Inline `<style>` resolves relative `url(...)` against the document base URL.
                 let mut sheet = css::parse_with_base(&raw_text_content(doc, id), base);
                 sheet.owner_media = e.attrs.get("media").cloned();
@@ -2491,6 +2551,7 @@ pub(crate) fn decode_any_image(bytes: &[u8], ctype: &str, url: &str) -> Option<D
 /// the intrinsic aspect ratio used by CSS to size a vector background.
 pub(crate) struct ImageSource {
     pub(crate) ratio_only: bool,
+    pub(crate) natural_size: (Option<f32>, Option<f32>),
     pub(crate) vector: Option<Box<VectorBackground>>,
     pub(crate) bitmap: std::sync::Arc<DecodedImage>,
     pub(crate) ratio: Option<f32>,
@@ -2539,6 +2600,7 @@ impl ImageSource {
     fn raster(bitmap: std::sync::Arc<DecodedImage>) -> Self {
         Self {
             ratio_only: false,
+            natural_size: (Some(bitmap.w as f32), Some(bitmap.h as f32)),
             vector: None,
             ratio: Some(bitmap.w as f32 / bitmap.h.max(1) as f32),
             bitmap,
@@ -2646,15 +2708,18 @@ fn decode_svg_image(
     let dom::NodeData::Element(el) = &doc.get(svg_id).data else {
         return None;
     };
-    let (iw, ih) = crate::svg::intrinsic_size(el);
-    let (w, h) = svg_bitmap_size(iw, ih);
+    let length = |name| layout::svg::attr(el, name).and_then(layout::svg::parse_len);
+    let natural_size = (length("width"), length("height"));
     let ratio = crate::svg::intrinsic_ratio(el);
-    let ratio_only = ratio.is_some()
-        && ["width", "height"].iter().all(|name| {
-            layout::svg::attr(el, name)
-                .and_then(layout::svg::parse_len)
-                .is_none()
-        });
+    let ratio_only = ratio.is_some() && natural_size == (None, None);
+    // A single definite dimension and a viewBox determine the other
+    // dimension. Rasterize in that aspect ratio to avoid letterboxing.
+    let (iw, ih) = match (natural_size, ratio) {
+        ((Some(w), None), Some(r)) => (w, w / r),
+        ((None, Some(h)), Some(r)) => (h * r, h),
+        _ => crate::svg::intrinsic_size(el),
+    };
+    let (w, h) = svg_bitmap_size(iw, ih);
     let mut bitmap = crate::svg::rasterize_svg(&doc, svg_id, w, h, font, None);
     if retain_svg && w.max(h) < SVG_SAMPLE_EDGE {
         bitmap.svg_bytes = Some(bytes.into());
@@ -2668,6 +2733,7 @@ fn decode_svg_image(
         })
     });
     Some(ImageSource {
+        natural_size,
         ratio_only,
         ratio,
         bitmap: bitmap.into(),
@@ -3438,9 +3504,44 @@ mod sheet_parser_tests {
 
     #[test]
     fn leading_utf8_signature_does_not_hide_stylesheet_imports() {
-        let text = decode_stylesheet(b"\xef\xbb\xbf@import url(//example.test/font.css);.book{}");
+        let (text, _) = html::decode_stylesheet(
+            b"\xef\xbb\xbf@import url(//example.test/font.css);.book{}",
+            "",
+            None,
+        );
         assert_eq!(css::extract_imports(&text), ["//example.test/font.css"]);
-        assert_eq!(&*decode_stylesheet("a\u{feff}{}".as_bytes()), "a\u{feff}{}");
+        assert_eq!(
+            &*html::decode_stylesheet("a\u{feff}{}".as_bytes(), "", None).0,
+            "a\u{feff}{}"
+        );
+    }
+
+    #[test]
+    fn stylesheet_links_and_imports_inherit_their_resource_encoding() {
+        let doc = html::parse(
+            r#"<link rel="stylesheet" charset="Shift_JIS" href="data:text/css,.%95%BD%98a%7Bcolor:green%7D">
+            <link rel="stylesheet" href="data:text/css;charset=windows-1252,%40import%20%27data:text/css,.caf%25E9%257Bcolor:lime%257D%27;%20.a%7Bcolor:red%7D">"#,
+        );
+        let (sheets, errors) = collect_stylesheets(&doc, "https://example.test/");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(sheets.len(), 3);
+        assert_eq!(sheets[0].rules[0].selectors, [".平和"]);
+        assert_eq!(sheets[1].rules[0].selectors, [".café"]);
+    }
+
+    #[test]
+    fn refresh_removes_the_last_link_with_a_charset_hint() {
+        let doc = html::parse(
+            r#"<link rel="stylesheet" charset="Shift_JIS" href="data:text/css,a%7Bcolor:red%7D">"#,
+        );
+        let mut css = NavigationCss::default();
+        let mut sheets = Vec::new();
+        let mut messages = Vec::new();
+        let base = "https://example.test/";
+        assert!(css.refresh(&doc, base, &mut sheets, &mut messages));
+        assert_eq!(sheets.len(), 1);
+        assert!(css.refresh(&html::parse(""), base, &mut sheets, &mut messages));
+        assert!(sheets.is_empty());
     }
 
     #[test]

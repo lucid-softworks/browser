@@ -69,21 +69,48 @@ pub(super) fn prepare(ctx: &mut Ctx, first: NodeId) {
     let pending = {
         let doc = state.doc.borrow();
         collect_by_tag(&doc, doc.root(), "script", &mut ids);
-        // The first executable script is already in its final position.
-        ids.into_iter()
-            .skip_while(|&id| id != first)
-            .skip(1)
-            .filter_map(|id| {
-                let parent = doc.get(id).parent?;
-                let children = &doc.get(parent).children;
-                let i = children.iter().position(|&n| n == id)?;
-                Some(Pending {
-                    id,
-                    parent,
-                    following: children[i + 1..].to_vec(),
-                })
-            })
-            .collect::<VecDeque<_>>()
+        // When the parser pauses in the head, later head nodes are not
+        // visible yet. Append them as parsing advances, after any nodes
+        // inserted by the current script, preserving stylesheet order.
+        let head = doc.get(first).parent.filter(|&parent| {
+            matches!(&doc.get(parent).data, dom::NodeData::Element(el) if el.tag == "head")
+        });
+        let mut pending = VecDeque::new();
+        if let Some(parent) = head {
+            pending.extend(
+                doc.get(parent)
+                    .children
+                    .iter()
+                    .copied()
+                    .skip_while(|&id| id != first)
+                    .skip(1)
+                    .map(|id| Pending {
+                        id,
+                        parent,
+                        following: Vec::new(),
+                    }),
+            );
+        }
+        // Outside the head, retain the original script insertion anchors.
+        pending.extend(
+            ids.into_iter()
+                .skip_while(|&id| id != first)
+                .skip(1)
+                .filter_map(|id| {
+                    let parent = doc.get(id).parent?;
+                    if Some(parent) == head {
+                        return None;
+                    }
+                    let children = &doc.get(parent).children;
+                    let i = children.iter().position(|&n| n == id)?;
+                    Some(Pending {
+                        id,
+                        parent,
+                        following: children[i + 1..].to_vec(),
+                    })
+                }),
+        );
+        pending
     };
     for entry in &pending {
         prim_remove_child(

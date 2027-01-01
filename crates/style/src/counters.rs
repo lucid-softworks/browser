@@ -1,4 +1,4 @@
-//! Generated counters follow box order, including the originating element's
+//! Generated counters and quotes follow box order, including the originating element's
 //! ::before and ::after children. A reset lasts through following siblings.
 use crate::ComputedStyle;
 use std::collections::HashMap;
@@ -23,7 +23,7 @@ pub(crate) fn operations(value: &str, default: i32) -> Option<Vec<(String, i32)>
 }
 
 /// Split adjacent strings and functions, respecting quoted separators.
-fn content_items(mut rest: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn content_items(mut rest: &str) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         rest = rest.trim_start();
         if rest.is_empty() {
@@ -71,6 +71,37 @@ fn content_items(mut rest: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Resolve attr() on each token while the originating element is known.
+/// Quoted "attr(...)" remains literal, and separate functions keep their
+/// boundaries for the later document-order counter and quote pass.
+pub(crate) fn resolve_attrs(style: &mut ComputedStyle, el: &dom::ElementData) {
+    let Some(raw) = style.extra_properties.get("content") else {
+        return;
+    };
+    if !raw.contains('(') {
+        return;
+    }
+    let mut changed = false;
+    let values: Vec<_> = content_items(raw)
+        .map(|token| {
+            if token
+                .get(..5)
+                .is_some_and(|name| name.eq_ignore_ascii_case("attr("))
+            {
+                changed = true;
+                crate::serialize::serialize_css_string(&crate::resolve_content_attr(token, el))
+            } else {
+                token.to_owned()
+            }
+        })
+        .collect();
+    if changed {
+        let tokens = values.join(" ");
+        style.content = crate::parse_content(&tokens);
+        style.extra_properties.insert("content".into(), tokens);
+    }
+}
+
 pub(crate) fn valid_content(value: &str) -> bool {
     if !value.contains("counter(") && !value.contains("counters(") {
         return true;
@@ -100,11 +131,51 @@ pub(crate) fn valid_content(value: &str) -> bool {
     })
 }
 
-#[derive(Default)]
-struct Counters(Vec<(String, i32)>);
+/// Each level supplies an opening and closing string. Levels beyond the
+/// supplied pairs reuse the last, even when one or both strings are empty.
+pub(crate) fn quote_pairs(raw: &str) -> Option<Vec<(String, String)>> {
+    match raw {
+        "none" => return Some(Vec::new()),
+        "auto" => return Some(vec![("“".into(), "”".into()), ("‘".into(), "’".into())]),
+        _ => {}
+    }
+    let mut tokens = content_items(raw);
+    let mut pairs = Vec::new();
+    let string = |t: &str| {
+        let quote = t.chars().next()?;
+        if !matches!(quote, '\'' | '"') || t.len() < 2 || !t.ends_with(quote) {
+            return None;
+        }
+        crate::parse_content(t)
+    };
+    while let Some(open) = tokens.next() {
+        pairs.push((string(open)?, string(tokens.next()?)?));
+    }
+    (!pairs.is_empty()).then_some(pairs)
+}
 
-impl Counters {
+#[derive(Default)]
+struct GeneratedContent {
+    counters: Vec<(String, i32)>,
+    quote_depth: usize,
+}
+
+impl GeneratedContent {
+    fn change(&mut self, name: String, n: i32, start: usize, reset: bool) {
+        if reset {
+            if let Some((_, value)) = self.counters[start..].iter_mut().find(|(k, _)| *k == name) {
+                *value = n;
+                return;
+            }
+        } else if let Some((_, value)) = self.counters.iter_mut().rev().find(|(k, _)| *k == name) {
+            *value = value.saturating_add(n);
+            return;
+        }
+        self.counters.push((name, n));
+    }
+
     fn apply(&mut self, style: &ComputedStyle, start: usize) {
+        let mut increment_item = style.is_list_item();
         for (key, default) in [("counter-reset", 0), ("counter-increment", 1)] {
             let Some(list) = style
                 .extra_properties
@@ -114,21 +185,18 @@ impl Counters {
                 continue;
             };
             for (name, n) in list {
-                if default == 0 {
-                    if let Some((_, value)) = self.0[start..].iter_mut().find(|(k, _)| *k == name) {
-                        *value = n;
-                        continue;
-                    }
-                } else if let Some((_, value)) = self.0.iter_mut().rev().find(|(k, _)| *k == name) {
-                    *value = value.saturating_add(n);
-                    continue;
+                if default == 1 && name == "list-item" {
+                    increment_item = false;
                 }
-                self.0.push((name, n));
+                self.change(name, n, start, default == 0);
             }
+        }
+        if increment_item {
+            self.change("list-item".into(), 1, start, false);
         }
     }
 
-    fn pseudo(&mut self, ps: Option<&mut ComputedStyle>, start: usize, el: &dom::ElementData) {
+    fn pseudo(&mut self, ps: Option<&mut ComputedStyle>, start: usize) {
         let Some(ps) = ps.filter(|p| !p.display_none) else {
             return;
         };
@@ -136,15 +204,47 @@ impl Counters {
         let Some(raw) = ps.extra_properties.get("content") else {
             return;
         };
-        if !raw.contains("counter(") && !raw.contains("counters(") {
-            return;
-        }
+        // A quote's depth is document-wide, while the strings come from
+        // the computed quotes property at the point of insertion.
+        let quotes = raw.contains("quote").then(|| {
+            quote_pairs(
+                ps.extra_properties
+                    .get("quotes")
+                    .map_or("auto", String::as_str),
+            )
+            .unwrap_or_default()
+        });
         let mut text = String::new();
+        let mut images = Vec::new();
         for token in content_items(raw) {
             if token.starts_with(['\'', '"']) {
                 text.push_str(&crate::parse_content(token).unwrap_or_default());
-            } else if token.starts_with("attr(") {
-                text.push_str(&crate::resolve_content_attr(token, el));
+            } else if let Some(url) = crate::single_content_url(token) {
+                images.push((text.len(), url));
+            } else if token == "/" {
+                break; // The rest is alternative text.
+            } else if matches!(
+                token,
+                "open-quote" | "close-quote" | "no-open-quote" | "no-close-quote"
+            ) {
+                let opening = token.ends_with("open-quote");
+                if !opening {
+                    if self.quote_depth == 0 {
+                        continue;
+                    }
+                    self.quote_depth -= 1;
+                }
+                if !token.starts_with("no-") {
+                    if let Some((open, close)) = quotes
+                        .as_ref()
+                        .and_then(|pairs| pairs.get(self.quote_depth).or_else(|| pairs.last()))
+                    {
+                        text.push_str(if opening { open } else { close });
+                    }
+                }
+                if opening {
+                    self.quote_depth += 1;
+                }
             } else {
                 let Some((fun, args)) = token.strip_suffix(')').and_then(|s| s.split_once('('))
                 else {
@@ -157,10 +257,14 @@ impl Counters {
                 else {
                     return;
                 };
-                if !self.0.iter().any(|(k, _)| *k == name) {
-                    self.0.push((name.clone(), 0));
+                if !self.counters.iter().any(|(k, _)| *k == name) {
+                    self.counters.push((name.clone(), 0));
                 }
-                let mut values = self.0.iter().filter(|(k, _)| *k == name).map(|(_, n)| *n);
+                let mut values = self
+                    .counters
+                    .iter()
+                    .filter(|(k, _)| *k == name)
+                    .map(|(_, n)| *n);
                 match fun {
                     "counter" if args.len() <= 2 => {
                         text.push_str(&format_value(values.next_back().unwrap_or(0), args.get(1)))
@@ -179,6 +283,7 @@ impl Counters {
             }
         }
         ps.content = Some(text);
+        ps.generated_images = images.into_boxed_slice();
     }
 
     fn visit(
@@ -194,25 +299,37 @@ impl Counters {
                 return;
             };
             self.apply(s, start);
-            let child_start = self.0.len();
-            self.pseudo(s.before.as_deref_mut(), child_start, el);
+            let child_start = self.counters.len();
+            // An HTML list establishes a fresh scope for its list-item
+            // children, unless the author has supplied that reset.
+            if matches!(el.tag.as_str(), "ol" | "ul" | "menu")
+                && !s
+                    .extra_properties
+                    .get("counter-reset")
+                    .is_some_and(|v| v.split_ascii_whitespace().any(|k| k == "list-item"))
+            {
+                let first = el
+                    .attrs
+                    .get("start")
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .unwrap_or(1);
+                self.counters
+                    .push(("list-item".into(), first.saturating_sub(1)));
+            }
+            self.pseudo(s.before.as_deref_mut(), child_start);
             child_start
         } else {
-            self.0.len()
+            self.counters.len()
         };
         for &child in &node.children {
             if child.0 < doc.len() {
                 self.visit(doc, styles, child, child_start);
             }
         }
-        if let dom::NodeData::Element(el) = &node.data {
-            self.pseudo(
-                styles.get_mut(&id).and_then(|s| s.after.as_deref_mut()),
-                child_start,
-                el,
-            );
+        if let Some(s) = styles.get_mut(&id) {
+            self.pseudo(s.after.as_deref_mut(), child_start);
         }
-        self.0.truncate(child_start);
+        self.counters.truncate(child_start);
     }
 }
 
@@ -228,6 +345,53 @@ fn format_value(mut value: i32, kind: Option<&String>) -> String {
                 value -= 1;
                 text.insert(0, (base + (value % 26) as u8) as char);
                 value /= 26;
+            }
+            text
+        }
+        "lower-greek" if value > 0 => {
+            let mut text = String::new();
+            while value > 0 {
+                value -= 1;
+                let letter = "αβγδεζηθικλμνξοπρστυφχψω"
+                    .chars()
+                    .nth((value % 24) as usize)
+                    .unwrap();
+                text.insert(0, letter);
+                value /= 24;
+            }
+            text
+        }
+        kind @ ("armenian" | "upper-armenian" | "lower-armenian")
+            if (1..=9999).contains(&value) =>
+        {
+            let base = if kind == "lower-armenian" {
+                0x561
+            } else {
+                0x531
+            };
+            let mut text = String::new();
+            for group in (0..4).rev() {
+                let digit = (value as u32 / 10u32.pow(group)) % 10;
+                if digit > 0 {
+                    text.push(char::from_u32(base + group * 9 + digit - 1).unwrap());
+                }
+            }
+            text
+        }
+        "georgian" if (1..=19999).contains(&value) => {
+            let mut text = String::new();
+            for (weight, digits) in [
+                (10000, "ჵ"),
+                (1000, "ჩცძწჭხჴჯჰ"),
+                (100, "რსტჳფქღყშ"),
+                (10, "იკლმნჲოპჟ"),
+                (1, "აბგდევზჱთ"),
+            ] {
+                let digit = value / weight;
+                if digit > 0 {
+                    text.push(digits.chars().nth((digit - 1) as usize).unwrap());
+                }
+                value %= weight;
             }
             text
         }
@@ -271,7 +435,7 @@ pub(crate) fn resolve(doc: &dom::Document, styles: &mut HashMap<dom::NodeId, Com
         .values()
         .any(|s| s.before.is_some() || s.after.is_some())
     {
-        Counters::default().visit(doc, styles, doc.root(), 0);
+        GeneratedContent::default().visit(doc, styles, doc.root(), 0);
     }
 }
 
@@ -308,4 +472,109 @@ fn invalid_counter_style_does_not_replace_previous_content() {
         .before
         .as_ref()
         .is_some_and(|ps| ps.content.as_deref() == Some("kept"))));
+}
+
+#[cfg(test)]
+mod generated_tests {
+    use super::*;
+
+    fn generated(doc: &dom::Document, sheet: &str) -> Vec<String> {
+        let styles = crate::cascade(doc, &[css::parse(sheet)]);
+        (0..doc.len())
+            .filter_map(|idx| styles.get(&dom::NodeId(idx)))
+            .flat_map(|s| [s.before.as_ref(), s.after.as_ref()])
+            .flatten()
+            .filter_map(|s| s.content.clone())
+            .collect()
+    }
+
+    #[test]
+    fn quote_depth_tracks_hidden_quotes_and_uses_current_pairs() {
+        let doc = html::parse("<div><span></span><i></i></div>");
+        let css = r#"div {quotes: "[" "]" "<" ">"}
+        span:before {content: close-quote open-quote no-open-quote}
+        span:after {content: open-quote "x" no-close-quote}
+        i:before {quotes: none; content:close-quote}
+        i:after {quotes:"{" "}";content:close-quote close-quote}"#;
+        assert_eq!(generated(&doc, css), ["[", "<x", "", "}"]);
+    }
+
+    #[test]
+    fn explicit_counter_increment_overrides_automatic_list_item_step() {
+        let doc = html::parse("<ol><li></li><li class='jump'></li><li></li></ol>");
+        let css = r#"ol {counter-reset:list-item -3;list-style:none} li:before{content:counter(list-item) ". "}
+        .jump{counter-increment:list-item 4}"#;
+        assert_eq!(generated(&doc, css), ["-2. ", "2. ", "3. "]);
+    }
+
+    #[test]
+    fn counter_alphabets_follow_their_own_ranges() {
+        for (kind, num, want) in [
+            ("lower-greek", 24, "ω"),
+            ("lower-greek", 25, "αα"),
+            ("armenian", 9999, "ՔՋՂԹ"),
+            ("armenian", 10000, "10000"),
+            ("georgian", 19999, "ჵჰშჟთ"),
+            ("georgian", 20000, "20000"),
+        ] {
+            assert_eq!(format_value(num, Some(&kind.to_string())), want);
+        }
+    }
+
+    #[test]
+    fn mixed_attribute_tokens_resolve_without_reinterpreting_literals() {
+        let doc = html::parse("<p title='A' data-label='B'></p>");
+        let sheet = r#"p:before {content:attr(title) ":" attr(data-label)} p:after {content:"attr(title)"}"#;
+        assert_eq!(generated(&doc, sheet), ["A:B", "attr(title)"]);
+    }
+
+    #[test]
+    fn metadata_and_inherited_generated_content_use_origin_attributes() {
+        let doc = html::parse(
+            "<html><head><meta content='ok'></head><body><p title='label'></p></body></html>",
+        );
+        let css = r#"head, meta{display:block} meta:before{content:attr(content)}
+        p {content:'hello'} p:before {content:inherit} p:after {content:attr(Title)}"#;
+        assert_eq!(generated(&doc, css), ["ok", "hello", "label"]);
+        let xml =
+            html::parse_xml("<p xmlns='http://www.w3.org/1999/xhtml' title='case-sensitive'/>");
+        assert_eq!(generated(&xml, css), ["hello", ""]);
+    }
+
+    #[test]
+    fn image_offsets_follow_resolved_counter_and_attribute_text() {
+        let doc = html::parse("<div title='α'></div>");
+        let styles = crate::cascade(
+            &doc,
+            &[css::parse(
+                r#"div:before {counter-increment:s;content:counter(s) url(a.png) attr(title) url(b.png) "!"}"#,
+            )],
+        );
+        let ps = styles.values().find_map(|s| s.before.as_deref()).unwrap();
+        assert_eq!(ps.content.as_deref(), Some("1α!"));
+        assert_eq!(
+            &*ps.generated_images,
+            &[(1, "a.png".into()), (3, "b.png".into())]
+        );
+    }
+
+    #[test]
+    fn list_style_shorthand_resets_position_and_disambiguates_none() {
+        let doc = html::parse("<ol><li></li><li></li></ol>");
+        let styles = crate::cascade(
+            &doc,
+            &[css::parse(
+                "ol{list-style:inside decimal url(cat.png)} li:first-child{list-style:none square}",
+            )],
+        );
+        let items: Vec<_> = (0..doc.len())
+            .filter_map(|idx| styles.get(&dom::NodeId(idx)))
+            .filter(|s| s.is_list_item())
+            .collect();
+        assert_eq!(items[0].get_property("list-style-type"), "square");
+        assert_eq!(items[0].get_property("list-style-position"), "outside");
+        assert_eq!(items[1].get_property("list-style-position"), "inside");
+        assert_eq!(items[0].list_style_image_url(), None);
+        assert_eq!(items[1].list_style_image_url().as_deref(), Some("cat.png"));
+    }
 }

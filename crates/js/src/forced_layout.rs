@@ -192,6 +192,7 @@ fn measure(
         .map_or(&measurer as &dyn layout::TextMeasurer, |m| m);
     let images = layout::ImageMetrics {
         sizes: &intrinsics,
+        generated: &Default::default(),
         vector_ratios: &state.vector_ratios.borrow(),
     };
     if let Some(block) = branch {

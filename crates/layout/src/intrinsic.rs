@@ -374,25 +374,51 @@ pub(crate) fn intrinsic_width_for(
         return edges + crate::table::intrinsic_grid_width(boxx, styles, measurer, minimum);
     }
 
-    // Forced breaks separate independent max-content contributions. Soft
-    // wraps must remain disabled while finding the widest line.
+    // Percentages have an indefinite basis for intrinsic sizing. An absolute
+    // indent contributes only to the first formatted line.
+    let indent = style_of(boxx, styles)
+        .filter(|_| matches!(boxx.content, BoxContent::Block))
+        .and_then(|cs| cs.text_indent.resolve_px(0.))
+        .unwrap_or(0.);
     edges
         + boxx
             .children
             .split(|child| matches!(child.content, BoxContent::LineBreak))
-            .map(|line| intrinsic_line_width(line, &boxx.style, styles, measurer))
+            .enumerate()
+            .map(|(index, line)| {
+                intrinsic_line_width(
+                    line,
+                    boxx,
+                    styles,
+                    measurer,
+                    if index == 0 { indent } else { 0. },
+                    minimum,
+                )
+            })
             .fold(0., f32::max)
 }
 
 fn intrinsic_line_width(
     children: &[LayoutBox],
-    parent: &PaintStyle,
+    boxx: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
+    indent: f32,
+    minimum: bool,
 ) -> f32 {
     // Walk in source order so a pending space can cross an inline wrapper
     // and be consumed by either a word or an atomic inline, just as in line filling.
+    // Indentation belongs to the first formatted line. Floats and positioned
+    // children alone do not create one.
+    let parent = &boxx.style;
+    let rtl_override = crate::bidi::rtl_override(style_of(boxx, styles));
+    let mut pending_indent = indent;
     let mut max_inline = 0.0f32;
+    let wrap = minimum
+        && !matches!(
+            parent.white_space,
+            style::WhiteSpace::Pre | style::WhiteSpace::Nowrap
+        );
     let mut max_block = 0.0f32;
     let mut words = Vec::new();
     let mut pending = vec![children.iter()];
@@ -410,7 +436,28 @@ fn intrinsic_line_width(
             s.font_family.as_deref(),
         )
     };
+    // A child contributes its constrained border box to its parent's
+    // preferred width. Percentage limits still have an indefinite basis.
+    let contribution = |child: &LayoutBox| {
+        let mut width = intrinsic_width(child, styles, measurer);
+        if let Some(cs) = style_of(child, styles) {
+            if let Some(style::SizeConstraint::Px(max)) = child.max_width(cs) {
+                let d = child.dimensions;
+                let edges = d.padding.left + d.padding.right + d.border.left + d.border.right;
+                let limit = if cs.box_sizing == style::BoxSizing::BorderBox {
+                    max.max(edges)
+                } else {
+                    max + edges
+                };
+                width = width.min(limit);
+            }
+        }
+        width.max(definite_min_border_width(child, styles))
+    };
     let (mut left, mut right) = (0.0f32, 0.0f32);
+    // Only floats on the first band compete with the unwrapped line.
+    // A clearing float starts a later band even if the text follows it.
+    let mut first_band = None;
     while let Some(iter) = pending.last_mut() {
         let Some(child) = iter.next() else {
             pending.pop();
@@ -421,8 +468,28 @@ fn intrinsic_line_width(
         if matches!(child.content, BoxContent::Text(_)) {
             words.clear();
             collect_inline_words(std::slice::from_ref(child), &mut words, &|_| false);
+            // A whitespace-only inline still separates the preceding and
+            // following words, including preserved runs in adjacent spans.
+            if words.is_empty()
+                && has_item
+                && matches!(&child.content,
+                BoxContent::Text(text) if text.starts_with([' ', '\t', '\n', '\r']))
+            {
+                separator.get_or_insert(&child.style);
+            }
             for word in &words {
-                if has_item && (word.leads_space || separator.is_some()) {
+                let text = crate::bidi::measurement_text(&word.text, rtl_override);
+                if text.is_empty() {
+                    if has_item && (word.leads_space || word.ends_space) {
+                        separator.get_or_insert(&child.style);
+                    }
+                    continue;
+                }
+                max_inline += std::mem::take(&mut pending_indent);
+                if wrap && has_item && (after_atomic || word.leads_space || separator.is_some()) {
+                    max_block = max_block.max(max_inline);
+                    max_inline = 0.;
+                } else if has_item && (word.leads_space || separator.is_some()) {
                     let font = if after_atomic {
                         separator.unwrap_or(&word.style)
                     } else {
@@ -430,7 +497,7 @@ fn intrinsic_line_width(
                     };
                     max_inline += measure(" ", font);
                 }
-                max_inline += measure(&word.text, &word.style);
+                max_inline += measure(&text, &word.style);
                 has_item = true;
                 after_atomic = false;
                 separator = word.ends_space.then_some(&child.style);
@@ -453,14 +520,20 @@ fn intrinsic_line_width(
         }
         let side = float_of(child, styles);
         if side != style::Float::None {
-            match clear_of(child, styles) {
+            let clear = clear_of(child, styles);
+            if (left > 0. && matches!(clear, style::Clear::Left | style::Clear::Both))
+                || (right > 0. && matches!(clear, style::Clear::Right | style::Clear::Both))
+            {
+                first_band.get_or_insert(left + right);
+            }
+            match clear {
                 style::Clear::Left => left = 0.,
                 style::Clear::Right => right = 0.,
                 style::Clear::Both => (left, right) = (0., 0.),
                 style::Clear::None => {}
             }
             let margin = child.dimensions.margin;
-            let width = intrinsic_width(child, styles, measurer) + margin.left + margin.right;
+            let width = contribution(child) + margin.left + margin.right;
             // An empty zero-height float does not exclude later floats
             // from this band. It still contributes its own width.
             if child.children.is_empty()
@@ -489,8 +562,14 @@ fn intrinsic_line_width(
             style::Display::InlineBlock | style::Display::InlineFlex | style::Display::InlineGrid
         ) || matches!(child.content, BoxContent::Caret)
             || (matches!(child.content, BoxContent::Image(_)) && !image_is_block(child, styles));
+        if atomic || matches!(child.content, BoxContent::Anonymous) {
+            max_inline += std::mem::take(&mut pending_indent);
+        }
         if atomic {
-            if let Some(font) = separator {
+            if wrap && has_item {
+                max_block = max_block.max(max_inline);
+                max_inline = 0.;
+            } else if let Some(font) = separator {
                 max_inline += measure(" ", font);
             }
             separator = child.trailing_space.then_some(parent);
@@ -514,20 +593,7 @@ fn intrinsic_line_width(
                     | style::Display::InlineGrid
             ) =>
             {
-                // Atomic inlines contribute at least their definite minimum border-box
-                // size. Percentage minima have no definite basis during this pass.
-                let mut width = intrinsic_width(child, styles, measurer);
-                if let Some((cs, style::SizeConstraint::Px(min))) =
-                    style_of(child, styles).and_then(|cs| cs.min_width.map(|min| (cs, min)))
-                {
-                    let d = &child.dimensions;
-                    let extra = if cs.box_sizing == style::BoxSizing::BorderBox {
-                        0.0
-                    } else {
-                        d.padding.left + d.padding.right + d.border.left + d.border.right
-                    };
-                    width = width.max(min + extra);
-                }
+                let width = contribution(child);
                 // Atomic inlines occupy their margin box on the line.
                 let margin = child.dimensions.margin;
                 max_inline += width + margin.left + margin.right;
@@ -546,21 +612,26 @@ fn intrinsic_line_width(
                     + border.right;
                 pending.push(child.children.iter());
             }
-            BoxContent::Block | BoxContent::Anonymous => {
+            BoxContent::Anonymous => {
+                max_inline += contribution(child);
+                has_item = true;
+            }
+            BoxContent::Block => {
+                max_block = max_block.max(max_inline + first_band.take().unwrap_or(left + right));
+                max_inline = 0.;
                 (left, right) = (0., 0.);
                 // Use specified margins here so a previous layout's resolved auto
                 // margins do not feed back into the next intrinsic measurement.
                 let margins =
                     style_of(child, styles).map_or(0.0, |s| s.margin.left + s.margin.right);
-                let width = intrinsic_width(child, styles, measurer)
-                    .max(definite_min_border_width(child, styles));
+                let width = contribution(child);
                 max_block = max_block.max(width + margins);
             }
             _ => {}
         }
     }
 
-    max_inline.max(max_block)
+    (max_inline + first_band.unwrap_or(left + right)).max(max_block)
 }
 
 /// The block size (sum of per-line line-heights) of a vertical-writing-mode element's inline content,

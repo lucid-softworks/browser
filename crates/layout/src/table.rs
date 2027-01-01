@@ -1,4 +1,6 @@
 use crate::*;
+#[path = "collapsed.rs"]
+mod collapsed;
 use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------------------------
@@ -77,6 +79,8 @@ pub(crate) fn table_span(cell: &LayoutBox, name: &str) -> usize {
 
 #[derive(Default)]
 struct TableRow {
+    node: Option<dom::NodeId>,
+    group: Option<dom::NodeId>,
     cells: Vec<LayoutBox>,
     min_height: f32,
 }
@@ -137,55 +141,71 @@ fn collect_table_rows(
     rows
 }
 
-/// Collect explicit per-column widths declared by `<colgroup>`/`<col>` children of the table, in
-/// column order. Each entry is `Some(px)` when a column has an explicit width (from a `width`
-/// attribute mapped to `style.width`, or CSS `width` on the `<col>`), else `None`. A `<col span=N>`
-/// repeats its width across N columns; a `<colgroup width=W>` with no `<col>` children applies `W`
-/// to the single column it represents (we don't model multi-column colgroup spans without `<col>`
-/// — a documented simplification). Returns an empty vec when the table has no columns.
-pub(crate) fn collect_col_widths(
+/// One entry per declared track. A column may inherit its group's
+/// width and paint over its group's background.
+#[derive(Clone, Copy, Default)]
+struct Column<'a> {
+    node: Option<dom::NodeId>,
+    group: Option<dom::NodeId>,
+    sizing: Option<&'a style::ComputedStyle>,
+    background: Option<style::Rgba>,
+}
+
+fn table_background(b: &LayoutBox) -> Option<style::Rgba> {
+    // A track with an image paints its background color beneath the
+    // image on the track itself. Repeating it on cells hides the image.
+    if b.style
+        .extras
+        .as_ref()
+        .is_some_and(|e| !e.background_images.is_empty() || e.background_gradient.is_some())
+    {
+        return None;
+    }
+    b.style
+        .background_color
+        .map(|(r, g, b_channel)| style::Rgba {
+            r,
+            g,
+            b: b_channel,
+            a: b.style.background_alpha,
+        })
+}
+
+fn columns<'a>(
     table: &LayoutBox,
-    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
-) -> Vec<Option<f32>> {
-    let mut widths: Vec<Option<f32>> = Vec::new();
-    // `<col>`'s span comes from the same `TABLE_SPANS` snapshot used for cells' colspan (it stores
-    // any element's colspan-like attribute), but `<col span>` uses the `span` attribute — read it
-    // directly via `table_span(.., "colspan")` won't see `span`, so fall back to 1 here. We honor
-    // an explicit width and a `span` value via the box's node attributes captured at build time.
+    styles: &'a HashMap<dom::NodeId, style::ComputedStyle>,
+) -> Vec<Column<'a>> {
+    let column = |b: &LayoutBox, group: Column<'a>| Column {
+        node: b.node,
+        group: group.node,
+        sizing: style_of(b, styles)
+            .filter(|s| s.resolve_width(0.).is_some())
+            .or(group.sizing),
+        background: table_background(b).or(group.background),
+    };
+    let mut out = Vec::new();
     for child in &table.children {
-        let d = style_of(child, styles).map(|cs| cs.display);
-        match d {
-            Some(style::Display::TableColumn) => {
-                let w = style_of(child, styles).and_then(|cs| cs.width);
-                let span = col_span_attr(child).max(1);
-                for _ in 0..span {
-                    widths.push(w);
+        let d = display_of(child, styles);
+        if !matches!(
+            d,
+            style::Display::TableColumn | style::Display::TableColumnGroup
+        ) {
+            continue;
+        }
+        let own = column(child, Column::default());
+        let start = out.len();
+        if d == style::Display::TableColumnGroup {
+            for col in &child.children {
+                if display_of(col, styles) == style::Display::TableColumn {
+                    out.extend(std::iter::repeat_n(column(col, own), col_span_attr(col)));
                 }
             }
-            Some(style::Display::TableColumnGroup) => {
-                // A colgroup with <col> children contributes those; otherwise itself = 1 column.
-                let group_w = style_of(child, styles).and_then(|cs| cs.width);
-                let mut had_col = false;
-                for col in &child.children {
-                    if style_of(col, styles).map(|cs| cs.display)
-                        == Some(style::Display::TableColumn)
-                    {
-                        had_col = true;
-                        let w = style_of(col, styles).and_then(|cs| cs.width).or(group_w);
-                        let span = col_span_attr(col).max(1);
-                        for _ in 0..span {
-                            widths.push(w);
-                        }
-                    }
-                }
-                if !had_col {
-                    widths.push(group_w);
-                }
-            }
-            _ => {}
+        }
+        if out.len() == start {
+            out.extend(std::iter::repeat_n(own, col_span_attr(child)));
         }
     }
-    widths
+    out
 }
 
 /// The `span` attribute of a `<col>`/`<colgroup>` box (default 1), read from the table-span
@@ -198,6 +218,76 @@ pub(crate) fn col_span_attr(col: &LayoutBox) -> usize {
     TABLE_SPANS.with(|t| t.borrow().get(&node).map(|(c, _)| (*c).max(1)).unwrap_or(1))
 }
 
+pub(crate) fn is_table_part(display: style::Display) -> bool {
+    use style::Display;
+    matches!(
+        display,
+        Display::TableRow
+            | Display::TableCell
+            | Display::TableRowGroup
+            | Display::TableHeaderGroup
+            | Display::TableFooterGroup
+            | Display::TableColumn
+            | Display::TableColumnGroup
+            | Display::TableCaption
+    )
+}
+
+/// CSS 2.1 §17.2.1. Generate the missing table parent before grouping
+/// mixed inline and block runs. In an inline parent the wrapper is itself
+/// atomic inline, so text on either side can share its line.
+pub(crate) fn wrap_table_runs(
+    children: &mut Vec<LayoutBox>,
+    parent: &style::ComputedStyle,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) {
+    use style::Display;
+    if parent.display_detail == Some("inline-table")
+        || !matches!(
+            parent.display,
+            Display::Block
+                | Display::Inline
+                | Display::InlineBlock
+                | Display::TableCell
+                | Display::TableCaption
+        )
+    {
+        return;
+    }
+    let part = |child: &LayoutBox| is_table_part(display_of(child, styles));
+    if !children.iter().any(part) {
+        return;
+    }
+    let mut source = std::mem::take(children).into_iter().peekable();
+    while let Some(first) = source.next() {
+        if !part(&first) {
+            children.push(first);
+            continue;
+        }
+        let kind = if parent.display == Display::Inline {
+            BoxContent::Inline
+        } else {
+            BoxContent::Block
+        };
+        let mut table = LayoutBox::new(kind, PaintStyle::default(), None);
+        table.anonymous_table = true;
+        table.style.border_collapse = parent.border_collapse;
+        table.children.push(first);
+        while let Some(next) = source.next_if(part) {
+            table.children.push(next);
+        }
+        // Spaces between table parts disappear. Only a separator after
+        // the last part belongs to the surrounding inline context.
+        if parent.display == Display::Inline {
+            table.trailing_space = table
+                .children
+                .last()
+                .is_some_and(|last| last.trailing_space);
+        }
+        children.push(table);
+    }
+}
+
 /// CSS 2.1 §17.2.1. Misparented cells share an implicit row. Within a
 /// row, contiguous non-cell content shares a single anonymous cell.
 #[derive(Default)]
@@ -208,7 +298,16 @@ struct AnonymousRow {
 
 impl AnonymousRow {
     fn flush_cell(&mut self) {
-        if !self.loose.is_empty() {
+        // Discard whitespace *only* when the entire run between table
+        // parts consists of separators. Preserved spaces next to inline
+        // content belong to the generated cell.
+        if self.loose.iter().all(|item| match &item.content {
+            BoxContent::Text(text) => text.chars().all(|c| c.is_ascii_whitespace()),
+            BoxContent::LineBreak => true,
+            _ => false,
+        }) {
+            self.loose.clear();
+        } else {
             self.cells
                 .push(make_anonymous(std::mem::take(&mut self.loose)));
         }
@@ -221,8 +320,7 @@ impl AnonymousRow {
         if display_of(&child, styles) == style::Display::TableCell {
             self.flush_cell();
             self.cells.push(child);
-        } else if !matches!(&child.content, BoxContent::Text(text) if text.chars().all(|c| c.is_ascii_whitespace()))
-        {
+        } else {
             self.loose.push(child);
         }
     }
@@ -243,6 +341,8 @@ fn collect_group_rows(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     out: &mut Vec<TableRow>,
 ) {
+    let background = table_background(&group);
+    let start = out.len();
     let mut implicit = AnonymousRow::default();
     for child in group.children {
         if display_of(&child, styles) == style::Display::TableRow {
@@ -253,6 +353,14 @@ fn collect_group_rows(
         }
     }
     implicit.finish(out);
+    for row in &mut out[start..] {
+        row.group = group.node;
+        if background.is_some() {
+            for cell in &mut row.cells {
+                cell.style.row_background = cell.style.row_background.or(background);
+            }
+        }
+    }
 }
 
 /// Extract the cell boxes (`display: table-cell`) that are children of one `<tr>` box.
@@ -260,12 +368,7 @@ fn extract_cells(row: LayoutBox, styles: &HashMap<dom::NodeId, style::ComputedSt
     let min_height = explicit_height(&row, styles).unwrap_or_default().max(0.0);
     // In separated tables the row color covers the cells, but not the
     // inter-cell spacing. Keep the cell's own background as a separate layer.
-    let background = row.style.background_color.map(|(r, g, b)| style::Rgba {
-        r,
-        g,
-        b,
-        a: row.style.background_alpha,
-    });
+    let background = table_background(&row);
     let mut contents = AnonymousRow::default();
     for child in row.children {
         contents.push(child, styles);
@@ -275,7 +378,12 @@ fn extract_cells(row: LayoutBox, styles: &HashMap<dom::NodeId, style::ComputedSt
     for cell in &mut cells {
         cell.style.row_background = background;
     }
-    TableRow { cells, min_height }
+    TableRow {
+        cells,
+        min_height,
+        node: row.node,
+        group: None,
+    }
 }
 
 /// Reserve an image's outer width unless it can shrink with its cell.
@@ -372,6 +480,7 @@ pub(crate) fn cell_min_content_width(
     });
     let mut max_word = 0.0f32;
     let mut run = 0.;
+    let rtl_override = crate::bidi::rtl_override(style_of(boxx, styles));
     for w in &words {
         // Segmentation already respects non-breaking spaces. Inline markup
         // alone does not introduce a break, as in [<a>view&nbsp;diff</a>].
@@ -380,7 +489,7 @@ pub(crate) fn cell_min_content_width(
         }
         run += run_width(
             measurer,
-            &w.text,
+            &crate::bidi::measurement_text(&w.text, rtl_override),
             w.style.font_size,
             w.style.font_weight,
             w.style.letter_spacing,
@@ -435,7 +544,10 @@ pub(crate) fn cell_min_content_width(
                 continue;
             }
             if matches!(child.content, BoxContent::Block) {
-                max_word = max_word.max(crate::intrinsic::definite_min_border_width(child, styles));
+                let margin = child.dimensions.margin;
+                let floor = crate::intrinsic::definite_min_border_width(child, styles)
+                    .max(border_box_width(child, styles, 0.));
+                max_word = max_word.max(floor + margin.left + margin.right);
             }
             // An atomic inline with a specified width cannot wrap below it,
             // even when nested in an anonymous caption wrapper.
@@ -448,7 +560,9 @@ pub(crate) fn cell_min_content_width(
                             | style::Display::InlineGrid
                     ))
             {
-                max_word = max_word.max(intrinsic_width(child, styles, measurer));
+                let margin = child.dimensions.margin;
+                max_word = max_word
+                    .max(intrinsic_width(child, styles, measurer) + margin.left + margin.right);
             } else if !child.children.is_empty() {
                 max_word = max_word.max(nowrap_width(child, false));
                 pending.push(&child.children);
@@ -508,9 +622,89 @@ pub(crate) struct TableProbe {
     cells: usize,
 }
 
+fn border_box_width(
+    item: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    width: f32,
+) -> f32 {
+    let d = item.dimensions;
+    let edges = d.padding.left + d.padding.right + d.border.left + d.border.right;
+    if box_sizing_of(item, styles) == style::BoxSizing::BorderBox {
+        width.max(edges)
+    } else {
+        width + edges
+    }
+}
+
+fn caption_width(
+    caption: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+    minimum: bool,
+) -> f32 {
+    let width = if let Some(px) = explicit_width(caption, styles) {
+        border_box_width(caption, styles, px)
+    } else if minimum {
+        cell_min_content_width(caption, styles, measurer)
+    } else {
+        intrinsic_width(caption, styles, measurer)
+    };
+    let margins = caption.dimensions.margin;
+    width.max(crate::intrinsic::definite_min_border_width(caption, styles))
+        + margins.left
+        + margins.right
+}
+
+/// CSS 2.1 §17.5.2.1. Columns win over the first row, and later rows
+/// cannot influence track widths. The space for percentages excludes gaps.
+fn fixed_column_widths(
+    cells: &[TableCell],
+    count: usize,
+    columns: &[Column<'_>],
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    available: f32,
+    spacing: f32,
+) -> Vec<f32> {
+    let mut tracks = vec![None; count];
+    for (track, col) in tracks.iter_mut().zip(columns) {
+        *track = col.sizing.and_then(|s| s.resolve_width(available));
+    }
+    for cell in cells.iter().take_while(|c| c.row == 0) {
+        let Some(width) = resolved_width(&cell.boxx, styles, available) else {
+            continue;
+        };
+        let outer = border_box_width(&cell.boxx, styles, width);
+        let span = &mut tracks[cell.col..cell.col + cell.colspan];
+        let remaining = span.iter().filter(|w| w.is_none()).count();
+        if remaining > 0 {
+            let reserved = span.iter().flatten().sum::<f32>() + spacing * (cell.colspan - 1) as f32;
+            let share = (outer - reserved).max(0.) / remaining as f32;
+            for w in span {
+                w.get_or_insert(share);
+            }
+        }
+    }
+    let used = tracks.iter().flatten().sum::<f32>();
+    let autos = tracks.iter().filter(|v| v.is_none()).count();
+    let spare = (available - used).max(0.);
+    tracks
+        .into_iter()
+        .map(|w| {
+            if autos > 0 {
+                w.unwrap_or(spare / autos as f32)
+            } else if used > 0. {
+                w.unwrap_or_default() * (1. + spare / used)
+            } else {
+                available / count as f32
+            }
+        })
+        .collect()
+}
+
 fn column_widths(
     cells: &[TableCell],
     col_count: usize,
+    spacing: f32,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) -> (Vec<f32>, Vec<f32>) {
@@ -554,8 +748,10 @@ fn column_widths(
         if cell.colspan > 1 {
             let start = cell.col;
             let end = (start + cell.colspan).min(col_count);
-            let span_min: f32 = col_min[start..end].iter().sum();
-            let span_pref: f32 = col_pref[start..end].iter().sum();
+            // Internal gaps already belong to this cell's border box.
+            let gaps = spacing * (end - start).saturating_sub(1) as f32;
+            let span_min = gaps + col_min[start..end].iter().sum::<f32>();
+            let span_pref = gaps + col_pref[start..end].iter().sum::<f32>();
             let need_min = minimum(&cell.boxx);
             let need_pref = intrinsic_width(&cell.boxx, styles, measurer);
             let n = (end - start) as f32;
@@ -584,6 +780,9 @@ pub(crate) fn wraps_rows(
     item: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> bool {
+    if item.anonymous_table {
+        return true;
+    }
     match display_of(item, styles) {
         style::Display::TableRowGroup
         | style::Display::TableHeaderGroup
@@ -612,6 +811,13 @@ pub(crate) fn wraps_rows(
     }
 }
 
+/// CSS2 §17.6.2 suppresses table padding in the collapsed border model.
+/// This applies even without cells, and includes intrinsic measurements.
+pub(crate) fn ignores_padding(cs: &style::ComputedStyle) -> bool {
+    cs.border_collapse == style::BorderCollapse::Collapse
+        && (cs.display == style::Display::Table || cs.display_detail == Some("inline-table"))
+}
+
 /// Measure the same column grid as final layout without draining the original tree.
 pub(crate) fn intrinsic_grid_width(
     group: &LayoutBox,
@@ -619,20 +825,51 @@ pub(crate) fn intrinsic_grid_width(
     measurer: &dyn TextMeasurer,
     minimum: bool,
 ) -> f32 {
-    let rows = collect_table_rows(&mut group.clone(), styles);
-    let (cells, count) = position_cells(rows);
-    let (min, pref) = column_widths(&cells, count, styles, measurer);
-    let columns = collect_col_widths(group, styles);
-    let spacing = style_of(group, styles)
+    let mut table = group.clone();
+    let rows = collect_table_rows(&mut table, styles);
+    let collapsed = style_of(group, styles)
+        .is_some_and(|s| s.border_collapse == style::BorderCollapse::Collapse);
+    let origins: Vec<_> = if collapsed {
+        rows.iter().map(|r| (r.node, r.group)).collect()
+    } else {
+        Vec::new()
+    };
+    let (mut cells, count) = position_cells(rows);
+    let columns = columns(group, styles);
+    // The caller already adds the table's own edges. Substitute the
+    // winning outer half-borders, which can come from any grid part.
+    let mut perimeter_delta = 0.;
+    if collapsed && !cells.is_empty() {
+        let height = cells
+            .iter()
+            .map(|c| c.row + c.rowspan)
+            .max()
+            .unwrap_or(0)
+            .max(origins.len());
+        collapsed::resolve(
+            &mut table, styles, &origins, &columns, &mut cells, height, count,
+        );
+        let old = group.dimensions.border;
+        let new = table.dimensions.border;
+        perimeter_delta = new.left + new.right - old.left - old.right;
+    }
+    let gap = style_of(group, styles)
         .filter(|s| count > 0 && s.border_collapse != style::BorderCollapse::Collapse)
-        .map_or(0., |s| s.border_spacing.max(0.) * (count + 1) as f32);
+        .map_or(0., |s| s.border_spacing.max(0.));
+    let (min, pref) = column_widths(&cells, count, gap, styles, measurer);
+    let spacing = gap * (count + 1) as f32;
     let tracks = min
         .into_iter()
         .zip(pref)
         .enumerate()
         .map(|(i, (min, pref))| {
             let width = if minimum { min } else { min.max(pref) };
-            width.max(columns.get(i).copied().flatten().unwrap_or_default())
+            width.max(
+                columns
+                    .get(i)
+                    .and_then(|c| c.sizing?.width)
+                    .unwrap_or_default(),
+            )
         })
         .sum::<f32>();
     // A caption belongs to the table wrapper. Its outer width competes
@@ -641,16 +878,8 @@ pub(crate) fn intrinsic_grid_width(
         .children
         .iter()
         .filter(|child| display_of(child, styles) == style::Display::TableCaption)
-        .map(|caption| {
-            let margins = caption.dimensions.margin;
-            let width = if minimum {
-                cell_min_content_width(caption, styles, measurer)
-            } else {
-                intrinsic_width(caption, styles, measurer)
-            };
-            width + margins.left + margins.right
-        })
-        .fold(tracks + spacing, f32::max)
+        .map(|caption| caption_width(caption, styles, measurer, minimum))
+        .fold(tracks + spacing + perimeter_delta, f32::max)
 }
 
 // At final placement the column width is unchanged. Static content can
@@ -708,7 +937,8 @@ pub(crate) fn layout_table(
     // Border model. In the SEPARATE model, `border-spacing` opens a gap between adjacent cells (and
     // a margin between the cells and the table edge). In the COLLAPSE model cells are flush (no
     // spacing) and adjacent borders resolve to a single shared line (drawn by the painter).
-    let collapsed = table_cs.border_collapse == style::BorderCollapse::Collapse;
+    let collapsed = table_cs.border_collapse == style::BorderCollapse::Collapse
+        || (boxx.anonymous_table && boxx.style.border_collapse == style::BorderCollapse::Collapse);
     let row_spacing = if collapsed {
         0.
     } else {
@@ -722,6 +952,38 @@ pub(crate) fn layout_table(
     } else {
         table_cs.border_spacing.max(0.0)
     };
+
+    // Row and group boxes are flattened into the grid. Preserve their
+    // positioned children for the normal out-of-flow pass, including
+    // when the table has no in-flow cells.
+    fn take_positioned(
+        parent: &mut LayoutBox,
+        styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+        items: &mut Vec<LayoutBox>,
+    ) {
+        let direct = parent
+            .children
+            .extract_if(.., |child| {
+                if is_out_of_flow(child, styles) {
+                    return true;
+                }
+                if matches!(
+                    display_of(child, styles),
+                    style::Display::TableRow
+                        | style::Display::TableRowGroup
+                        | style::Display::TableHeaderGroup
+                        | style::Display::TableFooterGroup
+                        | style::Display::TableColumnGroup
+                ) {
+                    take_positioned(child, styles, items);
+                }
+                false
+            })
+            .collect::<Vec<_>>();
+        items.extend(direct);
+    }
+    let mut positioned = Vec::new();
+    take_positioned(boxx, styles, &mut positioned);
 
     // --- 1. Pull out captions (laid out above the grid) and collect rows of cells. ---
     // Captions are direct table children with display: table-caption.
@@ -742,10 +1004,7 @@ pub(crate) fn layout_table(
     // padding and borders before storing the enlarged content width.
     let caption_min = captions
         .iter()
-        .map(|caption| {
-            cell_min_content_width(caption, styles, measurer)
-                .max(crate::intrinsic::definite_min_border_width(caption, styles))
-        })
+        .map(|caption| caption_width(caption, styles, measurer, true))
         .fold(0.0f32, f32::max);
     if caption_min > 0.0 {
         let padding = boxx.dimensions.padding;
@@ -755,9 +1014,10 @@ pub(crate) fn layout_table(
         boxx.dimensions.content.width = content.width;
     }
     // Explicit column widths from `<colgroup>`/`<col>` (read before the children are drained).
-    let col_attr_widths = collect_col_widths(boxx, styles);
+    let columns = columns(boxx, styles);
     let row_cells = collect_table_rows(boxx, styles);
 
+    let origins: Vec<_> = row_cells.iter().map(|r| (r.node, r.group)).collect();
     let mut row_h: Vec<_> = row_cells.iter().map(|row| row.min_height).collect();
     let (mut cells, col_count) = position_cells(row_cells);
     let num_rows = cells
@@ -767,9 +1027,26 @@ pub(crate) fn layout_table(
         .unwrap_or(0)
         .max(row_h.len());
     if col_count == 0 || cells.is_empty() {
+        // An empty auto-sized table has no track contribution. A column
+        // declaration without any cells must not consume the whole line.
+        if let Some(available) = block_width {
+            if table_cs.resolve_width(available).is_none() {
+                let d = boxx.dimensions;
+                let edges = d.border.left + d.border.right + d.padding.left + d.padding.right;
+                content.width = clamp_width(boxx, 0., available, styles).max(caption_min - edges);
+                boxx.dimensions.content.width = content.width;
+            }
+        }
         // Rows without cells can still reserve space below the captions.
         let h = layout_table_captions(&mut captions, content, ctx, styles, measurer);
+        if h != 0. {
+            boxx.style
+                .extras
+                .get_or_insert_with(Default::default)
+                .table_captions = Some((h, 0.));
+        }
         boxx.children = captions;
+        boxx.children.append(&mut positioned);
         return h
             + row_h.iter().sum::<f32>()
             + if num_rows > 0 {
@@ -779,44 +1056,13 @@ pub(crate) fn layout_table(
             };
     }
 
-    let key = boxx
-        .node
-        .filter(|_| table_cs.display == style::Display::Table && boxx.generated_pseudo.is_none());
-    let cached = key.and_then(|id| {
-        let probes = ctx.table_probes.borrow();
-        let probe = probes.get(&id)?;
-        (probe.min.len() == col_count && probe.cells == cells.len())
-            .then(|| (probe.min.clone(), probe.preferred.clone()))
-    });
-    let (mut col_min, mut col_pref) = cached.unwrap_or_else(|| {
-        let (min, preferred) = column_widths(&cells, col_count, styles, measurer);
-        if let Some(id) = key {
-            ctx.table_probes.borrow_mut().insert(
-                id,
-                TableProbe {
-                    min: min.clone(),
-                    preferred: preferred.clone(),
-                    cells: cells.len(),
-                },
-            );
-        }
-        (min, preferred)
-    });
-    // Apply explicit `<col>`/`<colgroup>` widths as another minimum contribution. A cell's own
-    // specified width can be larger and must not be overwritten by a narrower column declaration.
-    for c in 0..col_count {
-        if let Some(Some(w)) = col_attr_widths.get(c) {
-            col_pref[c] = col_pref[c].max(*w).max(col_min[c]);
-        }
+    if collapsed {
+        collapsed::resolve(
+            boxx, styles, &origins, &columns, &mut cells, num_rows, col_count,
+        );
+        content = boxx.dimensions.content;
     }
 
-    // Ensure preferred >= min per column.
-    for c in 0..col_count {
-        col_pref[c] = col_pref[c].max(col_min[c]);
-    }
-
-    let sum_pref: f32 = col_pref.iter().sum();
-    let sum_min: f32 = col_min.iter().sum();
     // Total inter-cell + edge spacing consumed horizontally (separated model). `spacing` is 0 when
     // collapsed, so this term vanishes and cells sit flush.
     let h_spacing_total = spacing * (col_count as f32 + 1.0);
@@ -825,116 +1071,194 @@ pub(crate) fn layout_table(
     // capped to the available content width.
     let avail = (content.width - h_spacing_total).max(0.0);
 
-    let target = match table_cs.width {
-        Some(w) => (w - h_spacing_total).max(sum_min).min(avail.max(sum_min)),
-        // A percentage width (e.g. `width: 100%`) is already resolved into `content.width`, so the
-        // table fills the available width rather than shrinking to its preferred width.
-        None if table_cs.width_pct.is_some()
-            || (boxx.node.is_none()
-                && cells
-                    .iter()
-                    .all(|c| style_of(&c.boxx, styles).is_some_and(|s| s.width_pct.is_some()))) =>
-        {
-            avail.max(sum_min)
-        }
-        None => sum_pref.min(avail),
-    };
-    // Reserve fixed widths before dividing the remainder among percentage
-    // columns. Keep intrinsic sizing for auto columns or infeasible splits.
-    let mut fixed: Vec<_> = (0..col_count)
-        .map(|c| col_attr_widths.get(c).is_some_and(Option::is_some))
-        .collect();
-    let mut percentages = vec![0.0f32; col_count];
-    for cell in &cells {
-        if cell.colspan != 1 {
-            continue;
-        }
-        if let Some(s) = style_of(&cell.boxx, styles) {
-            fixed[cell.col] |= s.width.is_some() || s.width_pct.is_some();
-            if s.width_pct_offset == 0.0 {
-                percentages[cell.col] = percentages[cell.col].max(s.width_pct.unwrap_or_default());
+    let fixed_layout = table_cs
+        .extra_properties
+        .get("table-layout")
+        .is_some_and(|v| v == "fixed")
+        && table_cs.resolve_width(content.width).is_some();
+    let col_w = if fixed_layout {
+        fixed_column_widths(&cells, col_count, &columns, styles, avail, spacing)
+    } else {
+        let col_attr_widths: Vec<_> = columns
+            .iter()
+            .map(|c| c.sizing.and_then(|s| s.width))
+            .collect();
+        let key = boxx.node.filter(|_| {
+            table_cs.display == style::Display::Table && boxx.generated_pseudo.is_none()
+        });
+        let cached = key.and_then(|id| {
+            let probes = ctx.table_probes.borrow();
+            let probe = probes.get(&id)?;
+            (probe.min.len() == col_count && probe.cells == cells.len())
+                .then(|| (probe.min.clone(), probe.preferred.clone()))
+        });
+        let (mut col_min, mut col_pref) = cached.unwrap_or_else(|| {
+            let (min, preferred) = column_widths(&cells, col_count, spacing, styles, measurer);
+            if let Some(id) = key {
+                ctx.table_probes.borrow_mut().insert(
+                    id,
+                    TableProbe {
+                        min: min.clone(),
+                        preferred: preferred.clone(),
+                        cells: cells.len(),
+                    },
+                );
+            }
+            (min, preferred)
+        });
+        // Apply explicit `<col>`/`<colgroup>` widths as another minimum contribution. A cell's own
+        // specified width can be larger and must not be overwritten by a narrower column declaration.
+        for c in 0..col_count {
+            if let Some(Some(w)) = col_attr_widths.get(c) {
+                col_pref[c] = col_pref[c].max(*w).max(col_min[c]);
             }
         }
-    }
-    let total = percentages.iter().sum::<f32>();
-    // In a mixed grid, reserve the requested percentages before sizing
-    // auto columns. Only lock them when all intrinsic minima still fit.
-    if total > 0. && fixed.contains(&false) {
-        let requested = |c: usize| (target * percentages[c]).max(col_min[c]);
-        if (0..col_count).map(requested).sum::<f32>() <= target {
-            for c in 0..col_count {
-                if percentages[c] > 0. {
-                    col_min[c] = col_min[c].max(target * percentages[c]);
-                    col_pref[c] = col_min[c];
+
+        // Ensure preferred >= min per column.
+        for c in 0..col_count {
+            col_pref[c] = col_pref[c].max(col_min[c]);
+        }
+
+        let sum_pref: f32 = col_pref.iter().sum();
+        let sum_min: f32 = col_min.iter().sum();
+        let target = match table_cs.width {
+            Some(w) => (w - h_spacing_total).max(sum_min).min(avail.max(sum_min)),
+            // A percentage width (e.g. `width: 100%`) is already resolved into `content.width`, so the
+            // table fills the available width rather than shrinking to its preferred width.
+            None if table_cs.width_pct.is_some()
+                || (boxx.node.is_none()
+                    && cells.iter().all(|c| {
+                        style_of(&c.boxx, styles).is_some_and(|s| s.width_pct.is_some())
+                    })) =>
+            {
+                avail.max(sum_min)
+            }
+            None => sum_pref.min(avail),
+        };
+        // Reserve fixed widths before dividing the remainder among percentage
+        // columns. Keep intrinsic sizing for auto columns or infeasible splits.
+        let mut fixed: Vec<_> = (0..col_count)
+            .map(|c| col_attr_widths.get(c).is_some_and(Option::is_some))
+            .collect();
+        let mut percentages = vec![0.0f32; col_count];
+        for cell in &cells {
+            if cell.colspan != 1 {
+                continue;
+            }
+            if let Some(s) = style_of(&cell.boxx, styles) {
+                fixed[cell.col] |= s.width.is_some() || s.width_pct.is_some();
+                if s.width_pct_offset == 0.0 {
+                    percentages[cell.col] =
+                        percentages[cell.col].max(s.width_pct.unwrap_or_default());
                 }
             }
         }
-    }
-    let sum_min = col_min.iter().sum::<f32>();
-    let sum_pref = col_pref.iter().sum::<f32>();
-    let mut col_w = col_pref.clone();
-    let reserved: f32 = (0..col_count)
-        .filter(|&c| percentages[c] == 0.)
-        .map(|c| col_pref[c])
-        .sum();
-    let remaining = target - reserved;
-    if total > 0.
-        && (0..col_count).all(|c| {
-            if percentages[c] > 0. {
-                remaining * (percentages[c] / total) >= col_min[c]
-            } else {
-                fixed[c]
-            }
-        })
-    {
-        for (width, pct) in col_w.iter_mut().zip(percentages) {
-            if pct > 0. {
-                *width = remaining * (pct / total);
+        let total = percentages.iter().sum::<f32>();
+        // In a mixed grid, reserve the requested percentages before sizing
+        // auto columns. Only lock them when all intrinsic minima still fit.
+        if total > 0. && fixed.contains(&false) {
+            let requested = |c: usize| (target * percentages[c]).max(col_min[c]);
+            if (0..col_count).map(requested).sum::<f32>() <= target {
+                for c in 0..col_count {
+                    if percentages[c] > 0. {
+                        col_min[c] = col_min[c].max(target * percentages[c]);
+                        col_pref[c] = col_min[c];
+                    }
+                }
             }
         }
-    } else if target > sum_pref && sum_pref > 0.0 {
-        // Give surplus space to auto columns before growing constrained columns.
-        let auto_pref: f32 = (0..col_count)
-            .filter(|&c| !fixed[c])
+        let sum_min = col_min.iter().sum::<f32>();
+        let sum_pref = col_pref.iter().sum::<f32>();
+        let mut col_w = col_pref.clone();
+        let reserved: f32 = (0..col_count)
+            .filter(|&c| percentages[c] == 0.)
             .map(|c| col_pref[c])
             .sum();
-        let autos = fixed.iter().filter(|&&v| !v).count();
-        let extra = target - sum_pref;
-        for c in 0..col_count {
-            let share = if autos > 0 && auto_pref == 0. {
-                if fixed[c] {
-                    0.
+        let remaining = target - reserved;
+        if total > 0.
+            && (0..col_count).all(|c| {
+                if percentages[c] > 0. {
+                    remaining * (percentages[c] / total) >= col_min[c]
                 } else {
-                    1. / autos as f32
+                    fixed[c]
                 }
-            } else if auto_pref == 0.0 {
-                col_pref[c] / sum_pref
-            } else if fixed[c] {
-                0.0
-            } else {
-                col_pref[c] / auto_pref
-            };
-            col_w[c] = col_pref[c] + extra * share;
-        }
-    } else if target < sum_pref {
-        // Shrink columns toward min-content, distributing the deficit by shrinkable slack.
-        let shrinkable: f32 = (sum_pref - sum_min).max(0.0);
-        let deficit = sum_pref - target.max(sum_min);
-        if shrinkable > 0.0 && deficit > 0.0 {
-            for c in 0..col_count {
-                let slack = col_pref[c] - col_min[c];
-                let take = if shrinkable > 0.0 {
-                    deficit * (slack / shrinkable)
-                } else {
-                    0.0
-                };
-                col_w[c] = (col_pref[c] - take).max(col_min[c]);
+            })
+        {
+            for (width, pct) in col_w.iter_mut().zip(percentages) {
+                if pct > 0. {
+                    *width = remaining * (pct / total);
+                }
             }
-        } else {
-            col_w = col_min.clone();
+        } else if target > sum_pref && sum_pref > 0.0 {
+            // Give surplus space to auto columns before growing constrained columns.
+            let auto_pref: f32 = (0..col_count)
+                .filter(|&c| !fixed[c])
+                .map(|c| col_pref[c])
+                .sum();
+            let autos = fixed.iter().filter(|&&v| !v).count();
+            let extra = target - sum_pref;
+            for c in 0..col_count {
+                let share = if autos > 0 && auto_pref == 0. {
+                    if fixed[c] {
+                        0.
+                    } else {
+                        1. / autos as f32
+                    }
+                } else if auto_pref == 0.0 {
+                    col_pref[c] / sum_pref
+                } else if fixed[c] {
+                    0.0
+                } else {
+                    col_pref[c] / auto_pref
+                };
+                col_w[c] = col_pref[c] + extra * share;
+            }
+        } else if target < sum_pref {
+            // Shrink columns toward min-content, distributing the deficit by shrinkable slack.
+            let shrinkable: f32 = (sum_pref - sum_min).max(0.0);
+            let deficit = sum_pref - target.max(sum_min);
+            if shrinkable > 0.0 && deficit > 0.0 {
+                for c in 0..col_count {
+                    let slack = col_pref[c] - col_min[c];
+                    let take = if shrinkable > 0.0 {
+                        deficit * (slack / shrinkable)
+                    } else {
+                        0.0
+                    };
+                    col_w[c] = (col_pref[c] - take).max(col_min[c]);
+                }
+            } else {
+                col_w = col_min.clone();
+            }
         }
-    }
 
+        col_w
+    };
+
+    // CSS 2.1 §17.5.5. A collapsed track participates in sizing, but its
+    // space and associated gutter disappear from the final grid.
+    let hidden_track = |node: Option<dom::NodeId>, group: Option<dom::NodeId>| {
+        [node, group].into_iter().flatten().any(|id| {
+            styles
+                .get(&id)
+                .is_some_and(|s| s.visibility == style::Visibility::Collapse)
+        })
+    };
+    let hidden_cols: Vec<_> = (0..col_count)
+        .map(|i| {
+            columns
+                .get(i)
+                .is_some_and(|c| hidden_track(c.node, c.group))
+        })
+        .collect();
+    let hidden_rows: Vec<_> = (0..num_rows)
+        .map(|i| {
+            origins
+                .get(i)
+                .is_some_and(|&(node, group)| hidden_track(node, group))
+        })
+        .collect();
+    let mut removed = 0.;
     // Column x offsets. In the separated model each column is preceded by `spacing` (and there's a
     // leading `spacing` before column 0); collapsed → `spacing == 0` so columns are flush. `col_x[c]`
     // is the left edge of column c's cell box; the table's used width includes the trailing spacing.
@@ -942,25 +1266,39 @@ pub(crate) fn layout_table(
     let mut x = spacing;
     for c in 0..col_count {
         col_x[c] = x;
-        x += col_w[c] + spacing;
+        if hidden_cols[c] {
+            removed += col_w[c] + spacing;
+        } else {
+            x += col_w[c] + spacing;
+        }
     }
     col_x[col_count] = x; // right edge incl. trailing spacing
     let cols_only: f32 = col_w.iter().sum();
     // For an auto table in block flow, the initial block width was a budget,
     // not a minimum. Resolve auto margins before positioning captions and cells.
-    let mut table_width = (cols_only + h_spacing_total).max(content.width);
+    let mut table_width = ((cols_only + h_spacing_total).max(content.width) - removed).max(0.);
     if let Some(available) = block_width {
         if table_cs.width.is_none() && table_cs.width_pct.is_none() {
             let d = boxx.dimensions;
             let edges = d.border.left + d.border.right + d.padding.left + d.padding.right;
             let minimum = clamp_width(boxx, 0., available, styles).max(caption_min - edges);
-            table_width = (cols_only + h_spacing_total).max(minimum);
+            table_width = (cols_only + h_spacing_total - removed).max(minimum);
             resolve_block_margins(boxx, styles, available, table_width, true);
             content.x += boxx.dimensions.margin.left - d.margin.left;
             content.width = table_width;
             boxx.dimensions.content = content;
         }
     }
+
+    // Keep source indices and spans in logical order. Mirror a complete
+    // cell at placement time so a colspan reverses as one unit.
+    let cell_left = |column: usize, width: f32| {
+        if table_cs.direction == style::Direction::Rtl {
+            content.x + table_width - col_x[column] - width
+        } else {
+            content.x + col_x[column]
+        }
+    };
 
     // --- Captions: `caption-side: bottom` ones go below the grid, the rest above. ---
     let (mut bottom_captions, mut top_captions): (Vec<LayoutBox>, Vec<LayoutBox>) =
@@ -974,33 +1312,74 @@ pub(crate) fn layout_table(
 
     // --- 4. Measure each cell's content height at its column width. ---
     // A cell's content box width = sum of its spanned columns minus the cell's own h-edges.
+    // A baseline-aligned cell contributes its distance from the row's
+    // top border to the first line. Resolve all rows before placing cells.
+    let mut row_baseline = vec![0.0f32; num_rows];
     let mut measurements = Vec::with_capacity(cells.len());
     for cell in &mut cells {
         let start = cell.col;
         let end = (start + cell.colspan).min(col_count);
         // A spanning cell also covers the inter-column spacing between the columns it spans.
-        let last = end.saturating_sub(1).max(start);
-        let cell_border_w: f32 = (col_x[last] + col_w[last] - col_x[start]).max(0.0);
+        let cell_border_w = col_w[start..end].iter().sum::<f32>()
+            + spacing * (end - start).saturating_sub(1) as f32;
+        if !collapsed
+            && cell.boxx.children.is_empty()
+            && style_of(&cell.boxx, styles)
+                .and_then(|s| s.extra_properties.get("empty-cells"))
+                .is_some_and(|v| v == "hide")
+        {
+            cell.boxx.style.visible = false;
+        }
+        if cell.boxx.style.row_background.is_none() {
+            cell.boxx.style.row_background = columns.get(start).and_then(|c| c.background);
+        }
+        // An unconstrained track can receive no space at all under fixed
+        // layout. Its padding must not paint over a neighbouring column.
+        if fixed_layout {
+            let d = &mut cell.boxx.dimensions;
+            let room = (cell_border_w - d.border.left - d.border.right).max(0.);
+            let padding = d.padding.left + d.padding.right;
+            if padding > room {
+                d.padding.left *= room / padding;
+                d.padding.right *= room / padding;
+            }
+        }
         let m = cell.boxx.dimensions.margin;
         let b = cell.boxx.dimensions.border;
         let p = cell.boxx.dimensions.padding;
         let h_edges = m.left + m.right + b.left + b.right + p.left + p.right;
         let cw = (cell_border_w - h_edges).max(0.0);
-        cell.boxx.dimensions.content.x = content.x + col_x[start] + m.left + b.left + p.left;
+        cell.boxx.dimensions.content.x = cell_left(start, cell_border_w) + m.left + b.left + p.left;
         cell.boxx.dimensions.content.y = grid_top + m.top + b.top + p.top;
         cell.boxx.dimensions.content.width = cw;
         let reusable = can_move_cell_contents(&cell.boxx, styles);
-        let laid = if reusable {
-            layout_flex_item_contents(&mut cell.boxx, ctx, styles, measurer)
+        let mut probe;
+        let measured = if reusable {
+            &mut cell.boxx
         } else {
             // Keep structural children intact for the height-dependent pass.
-            layout_flex_item_contents(&mut cell.boxx.clone(), ctx, styles, measurer)
+            probe = cell.boxx.clone();
+            &mut probe
+        };
+        let laid = layout_flex_item_contents(measured, ctx, styles, measurer);
+        let baseline = if measured.style.vertical_align == style::VerticalAlign::Baseline {
+            let first = if measured.children.is_empty() {
+                laid
+            } else {
+                crate::flex::nth_line_baseline(measured, 1, styles)
+                    .map_or(laid, |y| y - measured.dimensions.content.y)
+            };
+            let distance = b.top + p.top + first;
+            row_baseline[cell.row] = row_baseline[cell.row].max(distance);
+            Some(distance)
+        } else {
+            None
         };
         // Honor an explicit cell height as a floor.
         let explicit_h = style_of(&cell.boxx, styles)
             .and_then(|cs| cs.height)
             .unwrap_or(0.0);
-        measurements.push((laid.max(explicit_h), reusable.then_some(laid)));
+        measurements.push((laid, explicit_h, reusable, baseline));
     }
 
     // --- Row heights = max cell (border-box) height; rowspan distributes to the last covered row. ---
@@ -1010,7 +1389,9 @@ pub(crate) fn layout_table(
         let p = cell.boxx.dimensions.padding;
         let m = cell.boxx.dimensions.margin;
         let v_edges = m.top + m.bottom + b.top + b.bottom + p.top + p.bottom;
-        let total = measurements[i].0 + v_edges;
+        let (laid, explicit_h, _, baseline) = measurements[i];
+        let shift = baseline.map_or(0., |y| row_baseline[cell.row] - y);
+        let total = (laid + shift).max(explicit_h) + v_edges;
         if cell.rowspan <= 1 {
             let r = cell.row.min(num_rows.saturating_sub(1));
             row_h[r] = row_h[r].max(total);
@@ -1046,22 +1427,44 @@ pub(crate) fn layout_table(
     let mut y = row_spacing;
     for r in 0..num_rows {
         row_y[r] = y;
-        y += row_h[r] + row_spacing;
+        if !hidden_rows[r] {
+            y += row_h[r] + row_spacing;
+        }
     }
     row_y[num_rows] = y;
     let grid_h: f32 = y; // includes leading + trailing + inter-row spacing
 
     // --- Final placement: each cell fills its spanned column/row rect. ---
-    for (cell, (_, measured)) in cells.iter_mut().zip(measurements) {
+    for (cell, (laid, _, reusable, baseline)) in cells.iter_mut().zip(measurements) {
         let start_c = cell.col;
         let end_c = (start_c + cell.colspan).min(col_count);
         let start_r = cell.row.min(num_rows.saturating_sub(1));
         let end_r = (cell.row + cell.rowspan).min(num_rows);
-        let last_c = end_c.saturating_sub(1).max(start_c);
-        let last_r = end_r.saturating_sub(1).max(start_r);
-        // Spanning cells also cover the inter-track spacing between the tracks they span.
-        let cell_border_w: f32 = (col_x[last_c] + col_w[last_c] - col_x[start_c]).max(0.0);
-        let cell_border_h: f32 = (row_y[last_r] + row_h[last_r] - row_y[start_r]).max(0.0);
+        let cell_border_w = (col_x[end_c] - col_x[start_c] - spacing).max(0.);
+        let cell_border_h = (row_y[end_r] - row_y[start_r] - row_spacing).max(0.);
+        // Keep a spanning cell's content in its original coordinate system.
+        // Clip off any leading collapsed rows or columns instead of reflowing.
+        let clipped = hidden_cols[start_c..end_c].contains(&true)
+            || hidden_rows[start_r..end_r].contains(&true);
+        let mut cut_x = 0.;
+        let mut cut_y = 0.;
+        if clipped {
+            cell.boxx.style.clips_overflow = true;
+            let rtl = table_cs.direction == style::Direction::Rtl;
+            for i in 0..end_c - start_c {
+                let c = if rtl { end_c - 1 - i } else { start_c + i };
+                if !hidden_cols[c] {
+                    break;
+                }
+                cut_x += col_w[c];
+            }
+            for r in start_r..end_r {
+                if !hidden_rows[r] {
+                    break;
+                }
+                cut_y += row_h[r];
+            }
+        }
         let m = cell.boxx.dimensions.margin;
         let b = cell.boxx.dimensions.border;
         let p = cell.boxx.dimensions.padding;
@@ -1069,8 +1472,9 @@ pub(crate) fn layout_table(
         let v_edges = m.top + m.bottom + b.top + b.bottom + p.top + p.bottom;
         let cw = (cell_border_w - h_edges).max(0.0);
         let ch = (cell_border_h - v_edges).max(0.0);
-        let cx = content.x + col_x[start_c] + m.left + b.left + p.left;
+        let cx = cell_left(start_c, cell_border_w) + m.left + b.left + p.left;
         let cy = grid_top + row_y[start_r] + m.top + b.top + p.top;
+        let dx = cx - cell.boxx.dimensions.content.x;
         let dy = cy - cell.boxx.dimensions.content.y;
         cell.boxx.dimensions.content = Rect {
             x: cx,
@@ -1080,23 +1484,23 @@ pub(crate) fn layout_table(
         };
         // Align the contents within the final row allocation. The cell's
         // border, background and hit area still span the whole track.
-        let laid = measured
-            .unwrap_or_else(|| layout_flex_item_contents(&mut cell.boxx, ctx, styles, measurer));
+        let laid = if reusable {
+            laid
+        } else {
+            layout_flex_item_contents(&mut cell.boxx, ctx, styles, measurer)
+        };
         let spare = (ch - laid).max(0.);
         let offset = match cell.boxx.style.vertical_align {
             style::VerticalAlign::Middle => spare / 2.,
             style::VerticalAlign::Bottom => spare,
-            _ => 0.,
+            _ => baseline.map_or(0., |y| row_baseline[cell.row] - y),
         };
-        let offset = if measured.is_some() {
-            dy + offset
-        } else {
-            offset
-        };
-        if offset != 0. {
+        let offset = (if reusable { dy + offset } else { offset }) - cut_y;
+        let dx = (if reusable { dx } else { 0. }) - cut_x;
+        if offset != 0. || dx != 0. {
             for child in &mut cell.boxx.children {
                 if !is_out_of_flow(child, styles) {
-                    translate_layout_subtree(child, 0., offset);
+                    translate_layout_subtree(child, dx, offset);
                 }
             }
         }
@@ -1104,13 +1508,6 @@ pub(crate) fn layout_table(
 
     // The table box is at least as wide as its columns. Record the used width.
     boxx.dimensions.content.width = table_width;
-
-    // Collapsed-borders resolution is handled entirely in the painter (see `paint_box_opacity`):
-    // each collapsed cell draws a 1px line on its left/top edges and on its OUTER right/bottom edge
-    // coordinate, so a cell's right line and its neighbour's left line land on the SAME device pixel
-    // (cells are flush) — a clean single-line grid instead of a doubled/gapped pair. (Documented
-    // simplification: borders are not resolved per-edge by width; one line is drawn where any border
-    // exists, using the cell's own border color.)
 
     // Rebuild the table box's children: captions first (above), then the flattened cells (the row /
     // row-group boxes were structural only — cells carry their own borders/backgrounds, so we drop
@@ -1123,13 +1520,58 @@ pub(crate) fn layout_table(
     let bottom_caption_h =
         layout_table_captions(&mut bottom_captions, bottom_origin, ctx, styles, measurer);
 
+    if caption_h != 0. || bottom_caption_h != 0. {
+        boxx.style
+            .extras
+            .get_or_insert_with(Default::default)
+            .table_captions = Some((caption_h, bottom_caption_h));
+    }
     let mut new_children: Vec<LayoutBox> =
         Vec::with_capacity(top_captions.len() + cells.len() + bottom_captions.len());
     new_children.append(&mut top_captions);
+    // Row and column boxes are flattened, but each image positions
+    // against its entire originating track or group, not individual cells.
+    for group in [true, false] {
+        image_layers(
+            &mut new_children,
+            styles,
+            columns
+                .iter()
+                .take(col_count)
+                .map(|c| if group { c.group } else { c.node }),
+            |first, last| {
+                let width = col_x[last] + col_w[last] - col_x[first];
+                Rect {
+                    x: cell_left(first, width),
+                    y: grid_top + row_spacing,
+                    width,
+                    height: (grid_h - 2. * row_spacing).max(0.),
+                }
+            },
+        );
+    }
+    for group in [true, false] {
+        image_layers(
+            &mut new_children,
+            styles,
+            origins.iter().map(|r| if group { r.1 } else { r.0 }),
+            |first, last| Rect {
+                x: content.x + spacing,
+                y: grid_top + row_y[first],
+                width: (table_width - 2. * spacing).max(0.),
+                height: row_y[last] + row_h[last] - row_y[first],
+            },
+        );
+    }
     for cell in cells {
-        new_children.push(cell.boxx);
+        if hidden_cols[cell.col..cell.col + cell.colspan].contains(&false)
+            && hidden_rows[cell.row..cell.row + cell.rowspan].contains(&false)
+        {
+            new_children.push(cell.boxx);
+        }
     }
     new_children.append(&mut bottom_captions);
+    new_children.append(&mut positioned);
     boxx.children = new_children;
 
     caption_h + grid_h + bottom_caption_h
@@ -1146,6 +1588,10 @@ pub(crate) fn layout_table_captions(
 ) -> f32 {
     let mut y = content.y;
     for cap in captions.iter_mut() {
+        cap.style
+            .extras
+            .get_or_insert_with(Default::default)
+            .is_caption = true;
         let containing = Rect {
             x: content.x,
             y,
@@ -1156,4 +1602,397 @@ pub(crate) fn layout_table_captions(
         y += cap.dimensions.margin_box().height;
     }
     y - content.y
+}
+
+/// Preserve an image-bearing internal table box once per originating
+/// element, including columns with span and groups with several rows.
+fn image_layers(
+    out: &mut Vec<LayoutBox>,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    tracks: impl Iterator<Item = Option<dom::NodeId>>,
+    rect: impl Fn(usize, usize) -> Rect,
+) {
+    let mut tracks = tracks.enumerate().peekable();
+    while let Some((first, id)) = tracks.next() {
+        let Some(id) = id else { continue };
+        let mut last = first;
+        while let Some((i, _)) = tracks.next_if(|(_, next)| *next == Some(id)) {
+            last = i;
+        }
+        let Some(cs) = styles.get(&id) else { continue };
+        if cs.background_image_url.is_none() && cs.background_gradient.is_none() {
+            continue;
+        }
+        let paint = paint_style_of(cs);
+        let mut layer = LayoutBox::new(BoxContent::Block, paint, Some(id));
+        layer.dimensions.content = rect(first, last);
+        out.push(layer);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Metrics;
+    impl TextMeasurer for Metrics {
+        fn text_width(&self, text: &str, px: f32, _weight: f32, _family: Option<&str>) -> f32 {
+            text.len() as f32 * px
+        }
+        fn line_height(&self, px: f32, _family: Option<&str>) -> f32 {
+            px
+        }
+    }
+
+    fn add(doc: &mut dom::Document, parent: dom::NodeId, tag: &str, css: &str) -> dom::NodeId {
+        let id = doc.append_element(parent, tag);
+        if let dom::NodeData::Element(el) = &mut doc.get_mut(id).data {
+            el.attrs.insert("style".into(), css.into());
+        }
+        id
+    }
+
+    fn grid(doc: &dom::Document, table: dom::NodeId) -> LayoutBox {
+        let styles = style::cascade(doc, &[]);
+        let root = layout_document(doc, &styles, 800., 600., &Metrics, &HashMap::new(), None);
+        root.children
+            .into_iter()
+            .find(|b| b.node == Some(table))
+            .expect("table")
+    }
+
+    #[test]
+    fn empty_collapsed_tables_have_no_padding_even_when_shrink_wrapped() {
+        for sizing in ["content-box", "border-box"] {
+            let mut doc = dom::Document::new();
+            let root = doc.root();
+            let wrap = add(&mut doc, root, "div", "float:left");
+            add(&mut doc, wrap, "table", &format!("border-collapse:collapse;box-sizing:{sizing};width:100px;height:100px;padding:100px 50%"));
+            let wrapper = grid(&doc, wrap);
+            assert_eq!(wrapper.dimensions.content.width, 100.);
+            assert_eq!(wrapper.dimensions.content.height, 100.);
+        }
+    }
+
+    #[test]
+    fn shrink_to_fit_accounts_for_the_outer_half_of_collapsed_cell_borders() {
+        let mut doc = dom::Document::new();
+        let root = doc.root();
+        let wrap = add(&mut doc, root, "div", "float:left");
+        let table = add(
+            &mut doc,
+            wrap,
+            "div",
+            "display:table;border-collapse:collapse",
+        );
+        add(
+            &mut doc,
+            table,
+            "div",
+            "display:table-cell;border-right:10px solid",
+        );
+        assert_eq!(grid(&doc, wrap).dimensions.content.width, 10.);
+    }
+
+    #[test]
+    fn caption_minimum_includes_auto_sized_block_borders() {
+        let mut doc = dom::Document::new();
+        let root = doc.root();
+        let table = add(&mut doc, root, "div", "display:table");
+        let caption = add(
+            &mut doc,
+            table,
+            "div",
+            "display:table-caption;padding-right:50px;border-right:10px solid",
+        );
+        add(&mut doc, caption, "div", "border-right:10px solid");
+        assert_eq!(grid(&doc, table).dimensions.content.width, 70.);
+    }
+
+    #[test]
+    fn misparented_inline_cells_share_an_atomic_table_between_words() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let span = add(&mut doc, parent, "span", "");
+        doc.append_child(span, dom::NodeData::Text("a ".into()));
+        for text in ["b", "c"] {
+            let cell = add(&mut doc, span, "span", "display:table-cell");
+            doc.append_child(cell, dom::NodeData::Text(text.into()));
+        }
+        doc.append_child(span, dom::NodeData::Text(" ".into()));
+        let end = add(&mut doc, span, "span", "");
+        doc.append_child(end, dom::NodeData::Text("d".into()));
+        let line = grid(&doc, parent);
+        assert_eq!(line.children.len(), 3);
+        let table = &line.children[1];
+        assert!(table.anonymous_table);
+        assert_eq!(table.children.len(), 2);
+        assert_eq!(table.dimensions.content.width, 32.);
+        assert_eq!(table.dimensions.content.x, 32.);
+        assert_eq!(line.children[2].dimensions.content.x, 80.);
+        assert_eq!(
+            line.children[2].dimensions.content.y,
+            line.children[0].dimensions.content.y
+        );
+    }
+
+    #[test]
+    fn replaced_table_parts_share_an_anonymous_cell_with_preserved_spaces() {
+        let mut doc = dom::Document::new();
+        let root = doc.root();
+        let table = add(&mut doc, root, "div", "display:table;white-space:pre");
+        let row = add(&mut doc, table, "div", "display:table-row");
+        let mut sizes = HashMap::new();
+        for _ in 0..2 {
+            doc.append_child(row, dom::NodeData::Text(" ".into()));
+            let img = add(&mut doc, row, "img", "display:table-cell");
+            sizes.insert(img, (16., 16.));
+        }
+        doc.append_child(row, dom::NodeData::Text(" ".into()));
+        add(&mut doc, row, "div", "display:table-cell;width:16px");
+        doc.append_child(row, dom::NodeData::Text("  ".into()));
+        add(&mut doc, row, "div", "display:table-cell;width:16px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Metrics, &sizes, None);
+        let cells = &tree.children[0].children;
+        assert_eq!(cells.len(), 3);
+        assert_eq!(cells[0].dimensions.content.width, 80.);
+        assert_eq!(cells[1].dimensions.content.x, 80.);
+    }
+
+    #[test]
+    fn empty_internal_parts_do_not_force_a_line_break() {
+        for display in ["table-column-group", "table-caption"] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "div");
+            let span = add(&mut doc, parent, "span", "");
+            doc.append_child(span, dom::NodeData::Text("a ".into()));
+            add(&mut doc, span, "span", &format!("display:{display}"));
+            doc.append_child(span, dom::NodeData::Text("b".into()));
+            let line = grid(&doc, parent);
+            assert_eq!(line.children[1].dimensions.content.width, 0.);
+            assert_eq!(line.children[2].dimensions.content.x, 32.);
+        }
+    }
+
+    #[test]
+    fn inline_border_encloses_text_and_adjacent_anonymous_table() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let span = add(&mut doc, parent, "span", "border:3px solid");
+        doc.append_child(span, dom::NodeData::Text("a ".into()));
+        let cell = add(&mut doc, span, "span", "display:table-cell");
+        doc.append_child(cell, dom::NodeData::Text("b".into()));
+        let line = grid(&doc, parent);
+        let fragment = &line.children[0];
+        assert_eq!(fragment.node, Some(span));
+        assert_eq!(fragment.dimensions.border_box().width, 54.);
+        assert_eq!(fragment.children.len(), 2);
+    }
+
+    #[test]
+    fn inline_table_aligns_its_first_row_to_adjacent_text() {
+        let mut doc = dom::Document::new();
+        let root = doc.root();
+        let parent = add(&mut doc, root, "div", "font-size:0");
+        let before = add(&mut doc, parent, "span", "font:16px/1 serif");
+        doc.append_child(before, dom::NodeData::Text("left".into()));
+        doc.append_child(parent, dom::NodeData::Text(" ".into()));
+        let table = add(
+            &mut doc,
+            parent,
+            "span",
+            "display:inline-table;font:16px/1 serif",
+        );
+        for text in ["first", "second"] {
+            let row = add(&mut doc, table, "span", "display:table-row");
+            doc.append_child(row, dom::NodeData::Text(text.into()));
+        }
+        let line = grid(&doc, parent);
+        let rows = &line.children[1].children;
+        assert_eq!(line.children[1].dimensions.content.x, 64.);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            line.children[0].dimensions.content.y,
+            rows[0].children[0].dimensions.content.y
+        );
+        assert!(rows[1].dimensions.content.y > rows[0].dimensions.content.y);
+    }
+
+    #[test]
+    fn captions_reserve_wrapper_space_outside_the_painted_grid() {
+        let mut doc = dom::Document::new();
+        let table = doc.append_element(doc.root(), "table");
+        add(
+            &mut doc,
+            table,
+            "caption",
+            "display:table-caption;height:12px;width:100px",
+        );
+        let row = add(&mut doc, table, "tr", "");
+        add(&mut doc, row, "td", "height:20px");
+        add(
+            &mut doc,
+            table,
+            "caption",
+            "display:table-caption;height:8px;caption-side:bottom",
+        );
+        let grid = grid(&doc, table);
+        assert_eq!(
+            grid.style.extras.as_ref().unwrap().table_captions,
+            Some((12., 8.))
+        );
+        assert_eq!(grid.dimensions.border_box().width, 100.);
+        assert_eq!(grid.children.len(), 3);
+    }
+
+    #[test]
+    fn rtl_table_starts_first_column_at_the_right_edge() {
+        let mut doc = dom::Document::new();
+        let root = doc.root();
+        let table = add(
+            &mut doc,
+            root,
+            "table",
+            "direction:rtl;table-layout:fixed;width:100px;border-spacing:0",
+        );
+        let row = add(&mut doc, table, "tr", "");
+        add(&mut doc, row, "td", "width:30px;padding:0");
+        add(&mut doc, row, "td", "");
+        let grid = grid(&doc, table);
+        assert_eq!(grid.children[0].dimensions.border_box().x, 70.);
+        assert_eq!(grid.children[1].dimensions.border_box().x, 0.);
+    }
+
+    #[test]
+    fn fixed_table_reserves_columns_before_first_row_cell_widths() {
+        let mut doc = dom::Document::new();
+        let table = doc.append_element(doc.root(), "table");
+        if let dom::NodeData::Element(el) = &mut doc.get_mut(table).data {
+            el.attrs.insert(
+                "style".into(),
+                "table-layout:fixed;width:428px;border:6px solid;border-spacing:4px 0".into(),
+            );
+        }
+        let group = add(&mut doc, table, "colgroup", "background:lime");
+        add(&mut doc, group, "col", "width:40%;background:orange");
+        let row = add(&mut doc, table, "tr", "");
+        add(&mut doc, row, "td", "width:250px");
+        add(&mut doc, row, "td", "width:60px;padding:0 10px");
+        add(&mut doc, row, "td", "");
+        let next = add(&mut doc, table, "tr", "");
+        let wide = add(&mut doc, next, "td", "width:600px");
+        doc.append_child(wide, dom::NodeData::Text("unbreakable-unbreakable".into()));
+        let styles = style::cascade(&doc, &[]);
+        assert_eq!(styles[&table].get_property("table-layout"), "fixed");
+        assert_eq!(styles[&row].get_property("table-layout"), "auto");
+        let grid = grid(&doc, table);
+        assert_eq!(grid.dimensions.border_box().width, 428.);
+        let widths: Vec<_> = grid
+            .children
+            .iter()
+            .map(|b| b.dimensions.border_box().width)
+            .collect();
+        assert_eq!(widths, [160., 80., 160., 160.]);
+        assert_eq!(
+            grid.children[0].style.row_background,
+            Some(style::Rgba {
+                r: 255,
+                g: 165,
+                b: 0,
+                a: 255
+            })
+        );
+    }
+
+    #[test]
+    fn collapsed_tracks_retain_sizing_contributions_but_not_gutters() {
+        let mut doc = dom::Document::new();
+        let root = doc.root();
+        let table = add(&mut doc, root, "table", "border-spacing:5px");
+        add(&mut doc, table, "col", "visibility:collapse");
+        add(&mut doc, table, "col", "");
+        let row = add(&mut doc, table, "tr", "visibility:collapse");
+        add(&mut doc, row, "td", "padding:0;width:30px;height:30px");
+        add(&mut doc, row, "td", "padding:0;width:80px");
+        let row = add(&mut doc, table, "tr", "");
+        add(&mut doc, row, "td", "padding:0");
+        add(&mut doc, row, "td", "padding:0;height:20px");
+        let grid = grid(&doc, table);
+        assert_eq!(grid.children.len(), 1);
+        let cell = grid.children[0].dimensions.content;
+        assert_eq!(
+            (cell.x, cell.y, cell.width, cell.height),
+            (5., 5., 80., 20.)
+        );
+        assert_eq!(grid.dimensions.content.width, 90.);
+        assert_eq!(grid.dimensions.content.height, 30.);
+    }
+
+    #[test]
+    fn separated_table_includes_gaps_in_the_spanning_cell_width() {
+        let mut doc = dom::Document::new();
+        let root = doc.root();
+        let table = add(
+            &mut doc,
+            root,
+            "table",
+            "border-spacing:20px;empty-cells:hide",
+        );
+        let row = add(&mut doc, table, "tr", "");
+        let span = add(&mut doc, row, "td", "width:100px;padding:0");
+        if let dom::NodeData::Element(el) = &mut doc.get_mut(span).data {
+            el.attrs.insert("colspan".into(), "3".into());
+        }
+        let grid = grid(&doc, table);
+        assert_eq!(grid.children[0].dimensions.content.width, 100.);
+        assert!(!grid.children[0].style.visible);
+    }
+
+    #[test]
+    fn fixed_table_divides_a_spanning_width_without_counting_internal_gaps_twice() {
+        let mut doc = dom::Document::new();
+        let root = doc.root();
+        let table = add(
+            &mut doc,
+            root,
+            "table",
+            "table-layout:fixed;width:220px;border-spacing:5px",
+        );
+        add(&mut doc, table, "col", "width:40px");
+        let row = add(&mut doc, table, "tr", "");
+        let span = add(&mut doc, row, "td", "width:125px;padding:0");
+        if let dom::NodeData::Element(el) = &mut doc.get_mut(span).data {
+            el.attrs.insert("colspan".into(), "2".into());
+        }
+        add(&mut doc, row, "td", "");
+        let next = add(&mut doc, table, "tr", "");
+        for _ in 0..3 {
+            add(&mut doc, next, "td", "");
+        }
+        let grid = grid(&doc, table);
+        let widths: Vec<_> = grid
+            .children
+            .iter()
+            .map(|b| b.dimensions.border_box().width)
+            .collect();
+        assert_eq!(widths, [125., 80., 40., 80., 80.]);
+    }
+
+    #[test]
+    fn table_row_aligns_first_lines_through_nested_padding() {
+        let mut doc = dom::Document::new();
+        let table = doc.append_element(doc.root(), "table");
+        let row = add(&mut doc, table, "tr", "vertical-align:baseline");
+        for (outer, inner) in [(0, 40), (12, 3), (40, 0)] {
+            let td = add(&mut doc, row, "td", &format!("padding:{outer}px 0 0"));
+            let div = add(&mut doc, td, "div", &format!("padding-top:{inner}px"));
+            doc.append_child(div, dom::NodeData::Text("text".into()));
+        }
+        let grid = grid(&doc, table);
+        for cell in grid.children {
+            let run = &cell.children[0].children[0];
+            assert_eq!(run.dimensions.content.y - grid.dimensions.content.y, 42.);
+        }
+    }
 }

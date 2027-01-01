@@ -211,6 +211,8 @@ pub fn discrete_animation_property(prop: &str, a: &str, b: &str) -> bool {
         "clear"
             | "float"
             | "border-collapse"
+            | "empty-cells"
+            | "table-layout"
             | "border-top-style"
             | "border-right-style"
             | "border-bottom-style"
@@ -711,15 +713,16 @@ fn line_height_interpolation_keeps_ratios_distinct_from_lengths() {
 
 #[test]
 fn discrete_keyframes_sample_the_initial_delay_and_midpoint() {
-    for (delay, expected) in [("-1s", "none"), ("-2s", "both")] {
+    for (delay, expected, cells) in [("-1s", "none", "show"), ("-2s", "both", "hide")] {
         let doc = html::parse("<div></div>");
-        let sheet = css::parse(&format!("@keyframes shift {{from{{clear:initial}}to{{clear:both}}}}div{{animation:shift 4s linear {delay}}}"));
+        let sheet = css::parse(&format!("@keyframes shift {{from{{clear:initial;empty-cells:initial}}to{{clear:both;empty-cells:hide}}}}div{{animation:shift 4s linear {delay}}}"));
         let styles = crate::cascade(&doc, &[sheet]);
         let target = styles
             .values()
             .find(|s| s.extra_properties.contains_key("animation-name"))
             .unwrap();
         assert_eq!(target.get_property("clear"), expected);
+        assert_eq!(target.get_property("empty-cells"), cells);
     }
 }
 

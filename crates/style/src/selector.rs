@@ -1,5 +1,13 @@
 use crate::*;
 
+/// Locate applicable imports using the same selector grammar as the cascade.
+/// Ignored style rules leave the import section open.
+pub fn stylesheet_imports(source: &str) -> Vec<(String, Option<String>)> {
+    css::stylesheet_imports_with_selector_check(source, |text| {
+        parse_complex(text).as_ref().is_some_and(valid_pseudos)
+    })
+}
+
 /// If any selector in `selectors` matches `el`, return the highest specificity among the
 /// matching ones (encoded as id*100 + class*10 + type). `None` if none match.
 ///
@@ -220,10 +228,9 @@ impl ClassDependencies {
         };
         changed(before, new)
             || changed(new, before)
-            || self
-                .attributes
-                .iter()
-                .any(|a| attr_value_matches(old, a) != attr_value_matches(Some(new), a))
+            || self.attributes.iter().any(|a| {
+                attr_value_matches(old, a, false) != attr_value_matches(Some(new), a, false)
+            })
     }
 }
 
@@ -233,7 +240,7 @@ pub(crate) struct AttrSel {
     name: String,
     op: AttrOp,
     value: String,
-    case_insensitive: bool,
+    case_insensitive: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -536,7 +543,7 @@ pub(crate) fn compile_selector(sel: &str) -> Option<Compiled> {
     } else if let Some(class) = subject.classes.first() {
         BucketKey::Class(class.clone())
     } else if let Some(t) = &subject.type_part {
-        BucketKey::Type(t.clone())
+        BucketKey::Type(t.to_lowercase())
     } else if let Some(attr) = subject.attrs.first() {
         BucketKey::Attribute(attr.name.to_ascii_lowercase())
     } else {
@@ -603,6 +610,16 @@ pub(crate) fn parse_complex(sel: &str) -> Option<ComplexSelector> {
         };
     while i < n {
         let c = chars[i];
+        // A backslash followed by a newline in a CSS string continues
+        // the string without contributing a character to its value.
+        if quote.is_some() && c == '\\' && matches!(chars.get(i + 1), Some('\r' | '\n' | '\x0c')) {
+            i += if chars[i + 1..].starts_with(&['\r', '\n']) {
+                3
+            } else {
+                2
+            };
+            continue;
+        }
         // Keep escaped combinators and hex terminators inside the compound.
         if c == '\\' {
             let start = i;
@@ -640,13 +657,13 @@ pub(crate) fn parse_complex(sel: &str) -> Option<ComplexSelector> {
                 cur.push(c);
             }
             _ if depth_brk > 0 || depth_par > 0 => cur.push(c),
-            c if c.is_whitespace() => {
+            c if c.is_ascii_whitespace() => {
                 // Whitespace: flush the current compound, then tentatively mark the next
                 // combinator as descendant. An explicit combinator immediately after overrides
                 // it (so `.a > .b` parses Child, not Descendant).
                 flush(&mut cur, &mut pending_comb, &mut parts);
                 pending_comb = Combinator::Descendant;
-                while i + 1 < n && chars[i + 1].is_whitespace() {
+                while i + 1 < n && chars[i + 1].is_ascii_whitespace() {
                     i += 1;
                 }
             }
@@ -662,7 +679,7 @@ pub(crate) fn parse_complex(sel: &str) -> Option<ComplexSelector> {
                     '+' => Combinator::NextSibling,
                     _ => Combinator::SubsequentSibling,
                 };
-                while i + 1 < n && chars[i + 1].is_whitespace() {
+                while i + 1 < n && chars[i + 1].is_ascii_whitespace() {
                     i += 1;
                 }
             }
@@ -738,7 +755,7 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
                 *i += 1;
             }
         }
-        (!name.is_empty()).then(|| name.to_lowercase())
+        (!name.is_empty()).then_some(name)
     };
     // Optional leading namespace prefix + type / universal. A `|` may appear after an ident, a `*`,
     // or at the very start (`|tag` = null namespace). Recognize: `prefix|tag`, `prefix|*`, `*|tag`,
@@ -1424,7 +1441,13 @@ pub(crate) fn parse_attr(inner: &str) -> Option<AttrSel> {
         .trim_ascii()
         .split_once('|')
         .unwrap_or(("", name.trim_ascii()));
-    if local.is_empty() {
+    if local.is_empty()
+        || local == "-"
+        || local
+            .strip_prefix('-')
+            .unwrap_or(local)
+            .starts_with(|c: char| c.is_ascii_digit())
+    {
         return None;
     }
     let mut name = decode_css_ident(local)?;
@@ -1435,7 +1458,7 @@ pub(crate) fn parse_attr(inner: &str) -> Option<AttrSel> {
         name: name.to_ascii_lowercase(),
         op,
         value,
-        case_insensitive: flag == Some('i'),
+        case_insensitive: flag.map(|c| c == 'i'),
     })
 }
 
@@ -2353,7 +2376,7 @@ fn compound_matches(
         return false;
     };
     if let Some(t) = &c.type_part {
-        if !el.tag.eq_ignore_ascii_case(t) {
+        if el.tag != *t && (doc.is_xml || !el.tag.eq_ignore_ascii_case(t)) {
             return false;
         }
     }
@@ -2441,17 +2464,18 @@ pub(crate) fn attr_matches(el: &dom::ElementData, a: &AttrSel) -> bool {
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(&a.name))
         .map(|(_, v)| v.as_str());
-    attr_value_matches(actual, a)
+    let html_lang = a.name == "lang" && el.namespace.as_deref().unwrap_or(XHTML_NS) == XHTML_NS;
+    attr_value_matches(actual, a, html_lang)
 }
 
-fn attr_value_matches(actual: Option<&str>, a: &AttrSel) -> bool {
+fn attr_value_matches(actual: Option<&str>, a: &AttrSel, insensitive: bool) -> bool {
     let Some(val) = actual else {
         return false;
     };
     if a.op == AttrOp::Exists {
         return true;
     }
-    let (hay, needle) = if a.case_insensitive {
+    let (hay, needle) = if a.case_insensitive.unwrap_or(insensitive) {
         (val.to_ascii_lowercase(), a.value.to_ascii_lowercase())
     } else {
         (val.to_string(), a.value.clone())
@@ -2731,24 +2755,47 @@ pub(crate) fn has_attr(el: &dom::ElementData, name: &str) -> bool {
 
 /// The content language of element `id` per HTML: the `lang` (or `xml:lang`) attribute of the
 /// nearest inclusive ancestor that has one. Returns `None` if no ancestor sets a language.
-pub(crate) fn element_lang(doc: &dom::Document, id: dom::NodeId) -> Option<String> {
+pub fn element_lang(doc: &dom::Document, id: dom::NodeId) -> Option<String> {
     let mut cur = Some(id);
     while let Some(n) = cur {
         if let Some(el) = el_of(doc, n) {
-            if let Some((_, v)) = el
-                .attrs
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("lang") || k.eq_ignore_ascii_case("xml:lang"))
-            {
-                let v = v.trim();
-                if !v.is_empty() {
-                    return Some(v.to_string());
-                }
+            if let Some(value) = el.attrs.get("xml:lang").or_else(|| el.attrs.get("lang")) {
+                // An empty lang explicitly stops inheritance.
+                return Some(value.trim().to_owned());
             }
         }
         cur = parent_of(doc, n);
     }
-    None
+    // A language pragma on the document head takes precedence over the
+    // transport fallback. A list of multiple languages gives no default.
+    let child = |id, tag| {
+        doc.get(id)
+            .children
+            .iter()
+            .copied()
+            .find(|&n| el_of(doc, n).is_some_and(|e| e.tag == tag))
+    };
+    if let Some(head) = child(doc.root(), "html").and_then(|html| child(html, "head")) {
+        for &n in doc.get(head).children.iter().rev() {
+            let Some(el) = el_of(doc, n) else { continue };
+            if el.tag == "meta"
+                && el
+                    .attrs
+                    .get("http-equiv")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("content-language"))
+            {
+                if let Some(value) = el
+                    .attrs
+                    .get("content")
+                    .map(|v| v.trim())
+                    .filter(|v| !v.is_empty() && !v.contains(','))
+                {
+                    return Some(value.to_owned());
+                }
+            }
+        }
+    }
+    doc.content_language.as_deref().map(str::to_owned)
 }
 
 pub(crate) fn is_form_control(tag: &str) -> bool {
@@ -2876,7 +2923,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
         "html { color: {TEXT}; font-size: medium }
          body { margin: 8px }
          slot { display: contents }
-         script, style, title { display: none }
+         head, link, meta, script, style, title { display: none }
          address, article, aside, blockquote, center, div, figure, figcaption, footer, form,
          h1, h2, h3, h4, h5, h6, header, hgroup, hr, legend, listing, main, nav, p, plaintext,
          pre, search, section, summary, xmp, table, caption, colgroup, col, thead, tbody, tfoot,
@@ -2914,7 +2961,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          noframes { display: none }
          frameset, frame { display: block }
          center { display: block; text-align: -webkit-center }
-         table { display: table; border-spacing: 2px }
+         table { display: table; border-spacing: 2px; box-sizing: border-box }
          thead, tbody, tfoot, tr { vertical-align: middle }
          thead > tr, tbody > tr, tfoot > tr { vertical-align: inherit }
          tr { display: table-row }
@@ -2963,8 +3010,8 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          sub, sup { font-size: smaller }
          sub { vertical-align: sub }
          sup { vertical-align: super }
-         q::before { content: \"\\201C\" }
-         q::after { content: \"\\201D\" }
+         q::before { content: open-quote }
+         q::after { content: close-quote }
          input, textarea, select, button { display: inline-block; border: 1px solid #767676; color: #000000; background-color: #ffffff; padding: 1px 2px }
          input, textarea, select { text-align: start }
          button { box-sizing: border-box }

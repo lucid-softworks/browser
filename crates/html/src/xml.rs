@@ -25,6 +25,7 @@ pub(super) fn parser_error() -> Document {
 
 pub(super) fn parse_frame_xml(src: &str) -> Document {
     let mut doc = Document::new();
+    doc.is_xml = true;
     let Ok(tree) = roxmltree::Document::parse(src) else {
         return parser_error();
     };
@@ -68,6 +69,7 @@ pub(super) fn parse_frame_xml(src: &str) -> Document {
 /// Parse an XML document string into a [`dom::Document`].
 pub fn parse_xml(src: &str) -> Document {
     let mut doc = Document::new();
+    doc.is_xml = true;
     let root = doc.root();
     let mut p = XmlParser {
         b: src.as_bytes(),

@@ -41,6 +41,16 @@ impl layout::TextMeasurer for FontMeasurer<'_> {
         total
     }
 
+    fn normal_descent(&self, px: f32, family: Option<&str>) -> f32 {
+        Fonts {
+            system: self.font,
+            faces: self.faces,
+        }
+        .family_face(family)
+        .unwrap_or(self.font)
+        .normal_descent(px)
+    }
+
     fn line_height(&self, px: f32, family: Option<&str>) -> f32 {
         Fonts {
             system: self.font,
@@ -159,6 +169,14 @@ impl layout::TextMeasurer for PageMeasurer {
             }
             .text_width(text, px, weight, family)
         })
+    }
+
+    fn normal_descent(&self, px: f32, family: Option<&str>) -> f32 {
+        FontMeasurer {
+            font: &self.font,
+            faces: &self.faces,
+        }
+        .normal_descent(px, family)
     }
 
     fn line_height(&self, px: f32, family: Option<&str>) -> f32 {
@@ -608,6 +626,15 @@ pub(crate) fn scale_layout_tree(b: &mut layout::LayoutBox, s: f32) {
     b.style.font_size *= s;
     b.style.letter_spacing *= s;
     b.style.word_spacing *= s;
+    if let style::VerticalAlign::Raise(value) = &mut b.style.vertical_align {
+        *value *= s;
+    }
+    if let Some(offset) = &mut b.style.underline_style.offset {
+        *offset *= s;
+    }
+    if let Some(thickness) = &mut b.style.underline_style.thickness {
+        *thickness *= s;
+    }
     if let Some(lh) = b.style.line_height.as_mut() {
         *lh *= s;
     }
@@ -713,6 +740,7 @@ pub(crate) fn compute_initial_rects(
         &measurer,
         layout::ImageMetrics {
             sizes: &intrinsic_sizes,
+            generated: &HashMap::new(),
             vector_ratios: &vector_ratios,
         },
         None,
@@ -849,6 +877,80 @@ fn secure_backgrounds_upgrade_only_matching_origins() {
         background_request_url("http://example.org/", "tile.png").as_deref(),
         Some("http://example.org/tile.png")
     );
+}
+
+/// Generated content needs its natural size before line breaking. Keep each
+/// pseudo and marker distinct from the element's own replaced image.
+pub(crate) fn load_generated_images(
+    doc: &dom::Document,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    base: &str,
+    font: Option<&SystemFont>,
+    cache: &RasterCache,
+) -> GeneratedImages {
+    use layout::BoxOrigin;
+    let mut requests = HashMap::<String, Vec<BoxOrigin>>::new();
+    for (&id, cs) in styles {
+        if cs.display_none {
+            continue;
+        }
+        fn images(ps: Option<&style::ComputedStyle>) -> Option<&[(usize, String)]> {
+            ps.filter(|s| !s.display_none && !s.generated_images.is_empty())
+                .map(|s| s.generated_images.as_ref())
+        }
+        let before = images(cs.before.as_deref());
+        let after = images(cs.after.as_deref());
+        let marker = if cs.is_list_item() {
+            cs.list_style_image_url()
+        } else {
+            None
+        };
+        if before.is_none() && after.is_none() && marker.is_none() {
+            continue;
+        }
+        let mut parent = doc.get(id).parent;
+        while let Some(p) = parent {
+            if styles.get(&p).is_some_and(|s| s.display_none) {
+                break;
+            }
+            parent = doc.get(p).parent;
+        }
+        if parent.is_some() {
+            continue;
+        }
+        for (index, (_, url)) in before.unwrap_or_default().iter().enumerate() {
+            requests
+                .entry(url.clone())
+                .or_default()
+                .push(BoxOrigin::BeforeImage(id, index));
+        }
+        for (index, (_, url)) in after.unwrap_or_default().iter().enumerate() {
+            requests
+                .entry(url.clone())
+                .or_default()
+                .push(BoxOrigin::AfterImage(id, index));
+        }
+        if let Some(url) = marker {
+            requests.entry(url).or_default().push(BoxOrigin::Marker(id));
+        }
+    }
+    let mut sources = HashMap::new();
+    load_bg_sources(
+        &requests.keys().collect::<Vec<_>>(),
+        base,
+        font,
+        &mut sources,
+        cache,
+    );
+    let mut images = GeneratedImages::new();
+    for (url, origins) in requests {
+        if let Some(source) = sources.get(&url) {
+            for origin in origins {
+                images.insert(origin, source.bitmap.clone());
+            }
+        }
+    }
+    images
 }
 
 /// Overlap independent network reads, keeping at most one image batch in
@@ -1105,7 +1207,6 @@ pub(crate) fn bg_tile_size(
     box_h: u32,
     size: style::BgSize,
 ) -> (f32, f32) {
-    let (sw, sh) = (src.bitmap.w.max(1) as f32, src.bitmap.h.max(1) as f32);
     let (bw, bh) = (box_w as f32, box_h as f32);
     let dimensions = match size {
         style::BgSize::Auto => (None, None),
@@ -1115,18 +1216,20 @@ pub(crate) fn bg_tile_size(
     };
     // The decoded bitmap can be rounded or capped independently on each
     // axis. Auto sizing follows the source's intrinsic aspect ratio.
-    let ratio = src
-        .ratio
-        .filter(|r| r.is_finite() && *r > 0.)
-        .unwrap_or(sw / sh);
+    let ratio = src.ratio.filter(|r| r.is_finite() && *r > 0.);
+    let (nw, nh) = src.natural_size;
     match dimensions {
         (Some(w), Some(h)) => (w, h),
-        (Some(w), None) => (w, w / ratio),
-        (None, Some(h)) => (h * ratio, h),
-        // A viewBox supplies a ratio, not a CSS pixel size. Fit it into
-        // the positioning area when neither axis is specified.
-        (None, None) if src.ratio_only => fit_size(src.ratio, bw, bh, style::BgSize::Contain),
-        (None, None) => (sw, sh),
+        (Some(w), None) => (w, ratio.map_or_else(|| nh.unwrap_or(bh), |r| w / r)),
+        (None, Some(h)) => (ratio.map_or_else(|| nw.unwrap_or(bw), |r| h * r), h),
+        // With two auto axes, prefer the natural size. A viewBox alone
+        // supplies only a ratio. Missing axes without a ratio stretch.
+        (None, None) => match (nw, nh, ratio) {
+            (Some(w), None, Some(r)) => (w, w / r),
+            (None, Some(h), Some(r)) => (h * r, h),
+            (None, None, Some(_)) => fit_size(ratio, bw, bh, style::BgSize::Contain),
+            _ => (nw.unwrap_or(bw), nh.unwrap_or(bh)),
+        },
     }
 }
 
@@ -1148,7 +1251,7 @@ pub(crate) fn compose_layers(
     sources: &HashMap<String, ImageSource>,
     w: u32,
     h: u32,
-    border: layout::Edges,
+    border: impl Fn(&style::BgImage) -> layout::Edges,
     layers: &[style::BgImage],
 ) -> Option<DecodedImage> {
     let mut available = layers
@@ -1156,9 +1259,9 @@ pub(crate) fn compose_layers(
         .rev()
         .filter_map(|layer| Some((sources.get(&layer.url)?, layer)));
     let (source, back) = available.next()?;
-    let mut result = compose_background(source, w, h, border, back);
+    let mut result = compose_background(source, w, h, border(back), back);
     for (source, layer) in available {
-        paint_background_layer(&mut result, source, border, layer);
+        paint_background_layer(&mut result, source, border(layer), layer);
     }
     Some(result)
 }
@@ -1723,6 +1826,26 @@ mod background_tests {
         let sized = br#"<svg width="100" height="100" viewBox="0 0 100 100"></svg>"#;
         let source = decode_image_source(sized, "image/svg+xml", "").unwrap();
         assert_eq!(bg_tile_size(&source, 48, 60, BgSize::Auto), (100., 100.));
+    }
+
+    #[test]
+    fn svg_background_resolves_missing_axes_independently() {
+        for (attrs, expected) in [
+            ("", (80., 100.)),
+            ("width='60'", (60., 100.)),
+            ("height='60'", (80., 60.)),
+            ("width='40%' height='60%'", (80., 100.)),
+            ("width='40' viewBox='0 0 4 6'", (40., 60.)),
+            ("height='60' viewBox='0 0 4 6'", (40., 60.)),
+        ] {
+            let svg = format!("<svg {attrs}></svg>");
+            let source = decode_image_source(svg.as_bytes(), "image/svg+xml", "").unwrap();
+            assert_eq!(
+                bg_tile_size(&source, 80, 100, BgSize::Auto),
+                expected,
+                "{attrs}"
+            );
+        }
     }
 
     #[test]

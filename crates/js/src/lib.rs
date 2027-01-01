@@ -1974,6 +1974,48 @@ mod tests {
     }
 
     #[test]
+    fn parser_appends_later_head_styles_after_script_insertions() {
+        let doc = html::parse_xml(
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><head>
+                <script id="first"></script>
+                <style id="later">p {color: green}</style>
+                <link rel="stylesheet" id="linked"/>
+                <script id="last"></script>
+            </head><body/></html>"#,
+        );
+        let first = find_by_id(&doc, doc.root(), "first").unwrap();
+        let last = find_by_id(&doc, doc.root(), "last").unwrap();
+        let (session, _, outputs) = Session::new_with_script_nodes(
+            doc,
+            vec![
+                (Some(first.0), r#"
+                    var log = [document.querySelectorAll('style, link').length];
+                    var style = document.createElement('style');
+                    style.id = 'inserted';
+                    document.getElementsByTagName('head')[0].appendChild(style);
+                "#.into()),
+                (Some(last.0), r#"
+                    log.push(Array.from(document.querySelectorAll('style, link'), n => n.id).join(','));
+                "#.into()),
+            ],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.com/",
+            no_fetch(),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(outputs.iter().all(|o| o.error.is_none()), "{outputs:?}");
+        assert_eq!(
+            session.repl_eval("log.join('|')").0,
+            "0|inserted,later,linked"
+        );
+    }
+
+    #[test]
     fn parser_scripts_preserve_write_order_and_current_script() {
         let doc = html::parse("<body><script id=first></script><script id=last></script></body>");
         let first = find_by_id(&doc, doc.root(), "first").unwrap();

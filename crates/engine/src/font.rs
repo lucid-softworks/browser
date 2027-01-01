@@ -3,6 +3,7 @@
 
 mod bundled;
 pub(crate) mod emoji;
+mod local;
 mod metrics;
 pub(crate) mod script;
 mod shaping;
@@ -16,8 +17,7 @@ use paint::{GlyphBitmap, GlyphRasterizer};
 /// — a monospace default makes every page (e.g. wikipedia.org) render fixed-width. Prefer modern
 /// fonts with a proper UNICODE cmap: legacy fonts (e.g. macOS Monaco/Geneva) carry a Mac-Roman cmap
 /// where byte 0xB7 is `∑`, so `·` (U+00B7) and most non-ASCII glyphs map to the WRONG glyph.
-/// (A future upgrade is `font-kit` for true system font enumeration + per-`font-family` serif
-/// selection; this fixed list is dependency-free.)
+/// Named families use the separate installed font index in `local`.
 #[cfg(target_os = "macos")]
 const FONT_CANDIDATES: &[&str] = &[
     "/System/Library/Fonts/Supplemental/Arial.ttf", // proportional sans (reliable single-file TTF)
@@ -320,20 +320,11 @@ impl<'a> Fonts<'a> {
                 let face = monospace_font();
                 return (face, face.is_none());
             }
-            if [
-                "sans-serif",
-                "serif",
-                "system-ui",
-                "ui-sans-serif",
-                "ui-serif",
-            ]
-            .iter()
-            .any(|name| fam.eq_ignore_ascii_case(name))
-            {
+            if style::is_reserved_font_family_word(fam) {
                 break;
             }
             let name = fam.trim_matches(['"', '\'']).to_ascii_lowercase();
-            if let Some(face) = self.faces.get(&name) {
+            if let Some(face) = self.faces.get(&name).or_else(|| local::lookup(&name)) {
                 return (Some(face), false);
             }
         }
@@ -361,7 +352,7 @@ impl<'a> Fonts<'a> {
     }
 
     /// Pick the loaded font for a computed `font-family` list: the first comma-separated family that
-    /// names a loaded web font or a generic monospace face, else the system font.
+    /// names a web font, an installed family, or a supported generic.
     pub(crate) fn pick(&self, family: Option<&str>, weight: f32) -> RunFont<'a> {
         let (face, synthesize) = self.family(family);
         self.run_font(synthesize, weight, face.map(|f| f.for_weight(weight)))
@@ -385,6 +376,15 @@ impl<'a> Fonts<'a> {
 impl SystemFont {
     pub(crate) fn install_js_font(&self) {
         js::set_parsed_font(self.font.base.clone());
+    }
+
+    pub(crate) fn normal_descent(&self, px: f32) -> f32 {
+        self.font
+            .base
+            .horizontal_line_metrics(px)
+            .map(|metrics| (-metrics.descent + metrics.line_gap * 0.5).ceil())
+            .filter(|d| d.is_finite() && *d >= 0.)
+            .unwrap_or(px * 0.2)
     }
 
     pub(crate) fn normal_line_height(&self, px: f32) -> f32 {
@@ -534,6 +534,37 @@ impl SystemFont {
     }
 }
 
+/// Grid-fit solid rectangular outlines (e.g. block elements and rules).
+/// Fractional bearings otherwise leave a seam when adjoining glyphs
+/// tile a line. Preserve the advance and all non-rectangular outlines.
+fn grid_fit_rectangle(width: usize, coverage: &mut [u8]) {
+    if width < 2 || coverage.len() < width * 3 {
+        return;
+    }
+    let mut rows = coverage.chunks_exact(width);
+    let top = rows.next().unwrap();
+    let bottom = rows.next_back().unwrap();
+    if top.iter().all(|&a| a == top[0])
+        && bottom.iter().all(|&a| a == bottom[0])
+        && rows.all(|row| row.iter().all(|&a| a == 255))
+    {
+        for alpha in coverage {
+            *alpha = if *alpha >= 128 { 255 } else { 0 };
+        }
+    }
+}
+
+#[test]
+fn rectangular_ink_snaps_to_device_rows_without_changing_curves() {
+    let mut rectangle = [204, 204, 255, 255, 51, 51];
+    grid_fit_rectangle(2, &mut rectangle);
+    assert_eq!(rectangle, [255, 255, 255, 255, 0, 0]);
+    let mut diagonal = [204, 121, 255, 255, 51, 51];
+    let original = diagonal;
+    grid_fit_rectangle(2, &mut diagonal);
+    assert_eq!(diagonal, original);
+}
+
 impl GlyphRasterizer for SystemFont {
     fn kerning(&self, left: char, right: char, px: f32) -> f32 {
         let face = self.font_for(left);
@@ -560,10 +591,11 @@ impl GlyphRasterizer for SystemFont {
         if let Some((font, id)) = face.scaled_outline(ch) {
             return font.rasterize(id, px, 400., &Default::default());
         }
-        let (m, coverage) = face.base.rasterize(ch, px);
+        let (m, mut coverage) = face.base.rasterize(ch, px);
         if m.width == 0 || m.height == 0 {
             return None;
         }
+        grid_fit_rectangle(m.width, &mut coverage);
         Some(GlyphBitmap {
             width: m.width,
             height: m.height,

@@ -197,7 +197,10 @@ pub(crate) fn alpha_to_u8(tok: &str) -> Option<u8> {
 
 /// Parse a hex color preserving alpha (`#rgba`/`#rrggbbaa` carry alpha; `#rgb`/`#rrggbb` → opaque).
 pub(crate) fn parse_hex_alpha(hex: &str) -> Option<Rgba> {
-    let h = hex.trim();
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let h = hex;
     let hx = |s: &str| u8::from_str_radix(s, 16).ok();
     match h.len() {
         3 => {
@@ -239,7 +242,24 @@ pub(crate) fn parse_color_function(func: &str, inner: &str) -> Option<(u8, u8, u
         .collect();
     match func {
         "rgb" | "rgba" => {
-            if toks.len() < 3 {
+            if main.contains(',') {
+                // Legacy RGB syntax requires homogeneous channel units.
+                let parts: Vec<_> = main.split(',').map(str::trim).collect();
+                if !matches!(parts.len(), 3 | 4)
+                    || inner.contains('/')
+                    || parts.len() != toks.len()
+                    || parts[..3]
+                        .iter()
+                        .any(|v| v.ends_with('%') != parts[0].ends_with('%'))
+                    || parts.get(3).is_some_and(|v| alpha_to_u8(v).is_none())
+                {
+                    return None;
+                }
+            } else if toks.len() != 3
+                || inner
+                    .split_once('/')
+                    .is_some_and(|(_, alpha)| alpha_to_u8(alpha).is_none())
+            {
                 return None;
             }
             Some((
@@ -606,7 +626,10 @@ pub fn system_color(lower: &str) -> Option<(u8, u8, u8)> {
 }
 
 pub(crate) fn parse_hex(hex: &str) -> Option<(u8, u8, u8)> {
-    let h = hex.trim();
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let h = hex;
     let hx = |s: &str| u8::from_str_radix(s, 16).ok();
     match h.len() {
         // #rgb
@@ -639,4 +662,12 @@ pub(crate) fn parse_hex(hex: &str) -> Option<(u8, u8, u8)> {
         }
         _ => None,
     }
+}
+
+#[test]
+fn malformed_color_tokens_do_not_override_the_cascade() {
+    for invalid in ["# ff0000", "#éé", "rgb(100%, 0, 0)", "rgb(0,0,0,)"] {
+        assert_eq!(parse_color(invalid), None, "{invalid}");
+    }
+    assert_eq!(parse_color("rgb(100% 0 0)"), Some((255, 0, 0)));
 }

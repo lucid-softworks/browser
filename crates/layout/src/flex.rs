@@ -1644,6 +1644,12 @@ pub(crate) fn nth_line_baseline(
                 let border = b.dimensions.border_box();
                 out.push((border.y, border.y + border.height));
             }
+            // An empty block establishes no line box. The inline block
+            // then uses its own bottom margin edge as the fallback.
+            BoxContent::Block | BoxContent::Anonymous
+                if inline_baseline
+                    && b.children.is_empty()
+                    && display_of(b, styles) != style::Display::InlineBlock => {}
             _ if b.children.is_empty() => {
                 let mb = b.dimensions.margin_box();
                 out.push((mb.y, mb.y + mb.height));
@@ -1938,7 +1944,7 @@ pub(crate) fn layout_item_contents_with_height(
                 layout_block_children(boxx, child_ctx, styles, measurer)
             } else if !boxx.children.is_empty() {
                 let align = text_align_of(boxx.node, styles);
-                let indent = text_indent_of(boxx.node, styles);
+                let indent = text_indent_of(boxx, styles);
                 layout_inline_children(boxx, align, indent, child_ctx, styles, measurer, None)
             } else {
                 0.0

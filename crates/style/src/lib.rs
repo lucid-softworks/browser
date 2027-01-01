@@ -515,6 +515,35 @@ mod tests {
     }
 
     #[test]
+    fn size_inheritance_keeps_percentages_and_ignores_negative_limits() {
+        let doc = html::parse("<div><p></p></div>");
+        let sheet = css::parse("div {width:50%;height:40px;max-height:30px;max-height:-1px}
+            p {width:inherit;height:inherit;max-height:inherit;max-width:-1em}");
+        let map = cascade(&doc, &[sheet]);
+        let child = &map[&elem(&doc, |e| e.tag == "p")];
+        assert_eq!(child.resolve_width(300.), Some(150.));
+        assert_eq!(child.height, Some(40.));
+        assert_eq!(child.max_height, Some(SizeConstraint::Px(30.)));
+        assert_eq!(child.max_width, None);
+    }
+
+    #[test]
+    fn background_image_longhands_inherit_independently() {
+        let doc = html::parse("<div><p></p></div>");
+        let sheet = css::parse(
+            "div { background: url(tile.png) no-repeat 21px 30px }
+             p { background: red; background-image:inherit; background-repeat:inherit;
+                 background-position:inherit; background-image:url(other.png) repeat }",
+        );
+        let map = cascade(&doc, &[sheet]);
+        let child = &map[&elem(&doc, |e| e.tag == "p")];
+        assert_eq!(child.background_image_url.as_deref(), Some("tile.png"));
+        assert_eq!(child.background_repeat, BgRepeat::NoRepeat);
+        assert_eq!(child.background_position, (BgLen::Px(21.), BgLen::Px(30.)));
+        assert_eq!(child.background_color, Some((255, 0, 0)));
+    }
+
+    #[test]
     fn background_shorthand_resets_only_after_successful_parse() {
         let doc = html::parse("<button>Menu</button><div></div><p></p><span></span><i></i>");
         let sheet = css::parse(
@@ -862,6 +891,23 @@ mod tests {
             s.background_color.is_some(),
             "hr should have a visible background fill"
         );
+    }
+
+    #[test]
+    fn language_pragma_and_transport_are_fallbacks_only() {
+        let mut doc = html::parse(
+            "<meta http-equiv='Content-Language' content='fr'><p lang='ES'></p><div></div>",
+        );
+        doc.content_language = Some("en".into());
+        let p = elem_nth(&doc, 0, |e| e.tag == "p");
+        let div = elem_nth(&doc, 0, |e| e.tag == "div");
+        assert_eq!(element_matches(&doc, p, "[lang|=es]:lang(es)"), Some(true));
+        assert_eq!(element_matches(&doc, p, "[lang=es s]"), Some(false));
+        assert_eq!(element_matches(&doc, div, ":lang(fr)"), Some(true));
+        let mut doc = html::parse("<p></p>");
+        doc.content_language = Some("en-US".into());
+        let p = elem_nth(&doc, 0, |e| e.tag == "p");
+        assert_eq!(element_matches(&doc, p, ":lang(en)"), Some(true));
     }
 
     #[test]
@@ -1570,6 +1616,21 @@ mod tests {
     }
 
     #[test]
+    fn inherited_spacing_preserves_computed_lengths_auto_and_percentages() {
+        let doc = html::parse("<div><span></span></div>");
+        let sheet = css::parse("div {font-size:20px;margin:1em 10% auto 7px;padding:2em 15%}
+            span {font-size:30px;margin:inherit;margin-left:4px;padding:1px;
+                  padding-top:inherit;padding-right:inherit}");
+        let styles = cascade(&doc, &[sheet]);
+        let child = &styles[&elem(&doc, |e| e.tag == "span")];
+        assert_eq!((child.margin.top, child.margin.left), (20., 4.));
+        assert_eq!(child.margin_pct[1], Some(10.));
+        assert!(child.margin_auto[2]);
+        assert_eq!((child.padding.top, child.padding.bottom), (40., 1.));
+        assert_eq!(child.padding_pct.right, 0.15);
+    }
+
+    #[test]
     fn margin_shorthand_one_value() {
         assert_eq!(parse_edges_shorthand("10px", 16.0), Some(Edges::all(10.0)));
         assert_eq!(
@@ -1924,6 +1985,10 @@ mod tests {
         assert_eq!(map[&a].right, None); // auto
         assert_eq!(map[&a].bottom, Some(5.0));
         assert_eq!(map[&a].z_index, Some(7));
+        for (value, expected) in [("inherit", Some(7)), ("unset", None), ("initial", None)] {
+            let style = cs_of("<div><span></span></div>", &format!("div {{z-index:7}} span {{z-index:-1;z-index:{value}}}"), |e| e.tag == "span");
+            assert_eq!(style.z_index, expected);
+        }
     }
 
     #[test]
@@ -2820,6 +2885,29 @@ mod tests {
     }
 
     #[test]
+    fn absolute_font_lengths_and_keyword_steps() {
+        for value in ["1in", "6pc", "2.54cm", "25.4mm", "72pt"] {
+            assert_eq!(parse_font_size(value, 16.), Some(96.), "{value}");
+        }
+        for value in ["-0pc", "+0cm", "0mm", "0in"] {
+            assert_eq!(parse_font_size(value, 16.), Some(0.), "{value}");
+        }
+        assert_eq!(parse_font_size("-1in", 16.), None);
+        let cs = cs_of(
+            "<div><span>x</span></div>",
+            "div {font: italic 1in Ahem} span {font-size: inherit}",
+            |el| el.tag == "span",
+        );
+        assert_eq!(cs.font_size, 96.);
+        let cs = cs_of(
+            "<div><span><em>x</em></span></div>",
+            "div {font-size: xx-small} span, em {font-size: larger}",
+            |el| el.tag == "em",
+        );
+        assert_eq!(cs.font_size, 13.);
+    }
+
+    #[test]
     fn font_size_relative_keywords() {
         assert_eq!(parse_font_size("smaller", 16.0), Some(16.0 / 1.2));
         assert_eq!(parse_font_size("larger", 10.0), Some(12.0));
@@ -3381,6 +3469,49 @@ mod tests {
     }
 
     #[test]
+    fn type_selector_case_depends_on_the_document_parser() {
+        let source = "<html xmlns='http://www.w3.org/1999/xhtml'><body><p>text</p></body></html>";
+        for (doc, matches) in [
+            (html::parse(source), true),
+            (html::parse_xml(source), false),
+        ] {
+            let styles = cascade(&doc, &[css::parse("P { color: red }")]);
+            let p = elem_nth(&doc, 0, |e| e.tag == "p");
+            assert_eq!(styles[&p].color == red(), matches);
+        }
+    }
+
+    #[test]
+    fn attribute_string_line_continuations_are_ignored() {
+        let doc = html::parse("<p title='one two'>text</p>");
+        let sheet = css::parse(
+            r"p[title='one\
+ two'] { color: red }",
+        );
+        let p = elem_nth(&doc, 0, |e| e.tag == "p");
+        assert_eq!(cascade(&doc, &[sheet])[&p].color, red());
+    }
+
+    #[test]
+    fn ignored_rules_do_not_close_the_import_section() {
+        let source = "@media; @page; # {} :unknown {} @import 'a.css'; p {} @import 'b.css';";
+        assert_eq!(stylesheet_imports(source), [("a.css".to_owned(), None)]);
+    }
+
+    #[test]
+    fn invalid_selector_discards_its_entire_rule() {
+        let doc = html::parse("<p data-x='1'>word</p>");
+        let sheet = css::parse(
+            r"p, [data-x=1] { color: red }
+              [data-x=\31] { font-weight: bold }",
+        );
+        let styles = cascade(&doc, &[sheet]);
+        let p = elem_nth(&doc, 0, |e| e.tag == "p");
+        assert_ne!(styles[&p].color, red());
+        assert!(styles[&p].is_bold());
+    }
+
+    #[test]
     fn attribute_selectors() {
         let sheet = css::parse(
             "[data-x] { color: red }
@@ -3721,6 +3852,25 @@ mod tests {
         assert_eq!(
             compile_selector("div::after").unwrap().pseudo_element,
             Some(PseudoElement::After)
+        );
+    }
+
+    #[test]
+    fn first_line_foreground_resolves_independently_of_block_color() {
+        let cs = cs_of(
+            "<div>Text</div>",
+            "div { color: red } div:FiRsT-LiNe { color: green }",
+            |el| el.tag == "div",
+        );
+        assert_eq!(cs.color, red());
+        assert_eq!(
+            cs.first_line_color,
+            Some(Rgba {
+                r: 0,
+                g: 128,
+                b: 0,
+                a: 255
+            })
         );
     }
 
@@ -4962,6 +5112,17 @@ mod tests {
         );
         // Box-less (display:none): even an absolutely-positioned element reports the computed value.
         assert_eq!(cs.resolved_inset(EdgeSide::Left, true, 400.0), "25%");
+    }
+
+    #[test]
+    fn invalid_size_literals_preserve_previous_dimensions() {
+        let cs = cs_of(
+            "<div></div>",
+            "div { width: 11px; width: 'auto'; height: +20px; height: + 10px; height: 1/**/0px }",
+            |e| e.tag == "div",
+        );
+        assert_eq!(cs.width, Some(11.));
+        assert_eq!(cs.height, Some(20.));
     }
 
     #[test]

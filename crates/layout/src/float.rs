@@ -122,32 +122,48 @@ impl FloatCtx {
         min_y: f32,
         side: style::Float,
     ) -> (f32, f32) {
-        let mut y = min_y;
-        let (x, y) = loop {
+        // A later float cannot rise above an earlier float, including one
+        // placed by another block in the same formatting context.
+        let mut y = self
+            .lefts
+            .last()
+            .into_iter()
+            .chain(self.rights.last())
+            .fold(min_y, |top, other| top.max(other.top));
+        let x = loop {
             let (l, r) = self.band(y, height);
-            let avail = r - l;
-            // Compare the same rounded edge that intrinsic sizing used when summing widths.
-            // Subtracting the occupied span can lose enough precision to wrap an exact fit.
-            if l + width <= r || avail >= (self.right_edge - self.left_edge) {
-                // Fits in this band (or the band is already the full width — nothing more to gain
-                // by dropping further, so place it and let it overflow).
-                let x = match side {
-                    style::Float::Right => (r - width).max(l),
-                    _ => l,
-                };
-                break (x, y);
+            let x = if side == style::Float::Right {
+                r - width
+            } else {
+                l
+            };
+            if l + width <= r {
+                break x;
             }
-            match self.next_bottom_below(y) {
-                Some(next) => y = next,
-                None => {
-                    // No float extends below; place flush to the side at this y.
-                    let x = match side {
-                        style::Float::Right => (r - width).max(l),
-                        _ => l,
-                    };
-                    break (x, y);
-                }
+            // An oversized float overflows away from its own side. Other
+            // floats may lie outside this narrower containing block, so a
+            // full-width band alone does not establish that it fits.
+            let (same, opposite) = if side == style::Float::Right {
+                (&self.rights, &self.lefts)
+            } else {
+                (&self.lefts, &self.rights)
+            };
+            if !same.iter().any(|f| f.bottom > y)
+                && !opposite.iter().any(|f| {
+                    f.bottom > y
+                        && if side == style::Float::Right {
+                            f.right > x
+                        } else {
+                            f.left < x + width
+                        }
+                })
+            {
+                break x;
             }
+            let Some(next) = self.next_bottom_below(y) else {
+                break x;
+            };
+            y = next;
         };
         let rect = FloatRect {
             top: y,

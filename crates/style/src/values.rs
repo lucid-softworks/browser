@@ -366,6 +366,8 @@ impl WritingMode {
 /// Authored underline geometry in CSS pixels. None keeps the automatic value.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct UnderlineStyle {
+    /// A line propagated from an ancestor stays on its original baseline.
+    pub propagated: bool,
     pub offset: Option<f32>,
     pub thickness: Option<f32>,
     pub color: Option<Rgba>,
@@ -432,6 +434,8 @@ pub struct ComputedStyle {
     pub font_size: f32,
     /// The medium keyword follows the generic family across inheritance.
     pub font_size_medium: bool,
+    /// Whether relative keywords should follow the absolute keyword steps.
+    pub font_size_keyword: bool,
     /// The specified `font-family` list, serialized to CSSOM canonical form (quoting normalized).
     /// `None` = the UA/initial default (reported as the empty string). Inherited.
     pub font_family: Option<String>,
@@ -546,9 +550,11 @@ pub struct ComputedStyle {
     /// Border *widths* (px). Not inherited.
     pub border: Edges,
     /// Specified widths survive a none/hidden style until another declaration
-    /// makes the edge visible. Bits follow CSS top, right, bottom, left order.
+    /// makes the edge visible. Sides follow CSS top, right, bottom, left order.
     pub specified_border_widths: Edges,
-    pub hidden_border_edges: u8,
+    pub border_styles: [BorderStyle; 4],
+    /// TRBL bits for sides whose computed color remains currentColor.
+    pub border_current: u8,
     /// Border color (r, g, b).
     pub border_color: (u8, u8, u8),
     /// Overrides for transparent and independently colored edges in TRBL order.
@@ -648,8 +654,8 @@ pub struct ComputedStyle {
     /// `letter-spacing` in px added per character (0 = normal). Inherits.
     pub letter_spacing: f32,
     pub word_spacing: f32,
-    /// `text-indent` in px applied to the first line of a block container (0 = none). Inherits.
-    pub text_indent: f32,
+    /// First-line indentation. Descendants inherit percentages before layout resolves them.
+    pub text_indent: InsetValue,
     /// `white-space` processing mode (collapse vs preserve spaces/newlines). Inherits.
     pub white_space: WhiteSpace,
     /// `word-break` soft-wrap opportunity policy (whether CJK may break, whether every character
@@ -719,11 +725,16 @@ pub struct ComputedStyle {
     /// The resolved `content` string for a generated pseudo-element box. `None` for ordinary
     /// elements and for pseudo-elements whose `content` is `none`/`normal`/unsupported (no box).
     pub content: Option<String>,
+    /// Byte offsets in resolved generated text and their replacement URLs, in source order.
+    pub generated_images: Box<[(usize, String)]>,
     /// Foreground of the placeholder, independent of the field value.
     pub placeholder_color: Option<Rgba>,
     /// Style for the first typographic letter, applied when building inline runs.
     pub first_letter: Option<Box<ComputedStyle>>,
     pub first_line_height: Option<f32>,
+    /// Applied after line breaking to text inheriting the block foreground.
+    pub first_line_color: Option<Rgba>,
+    pub first_line_align: VerticalAlign,
     /// Present for modal dialogs, including a transparent backdrop.
     pub modal_backdrop: Option<Rgba>,
     /// Computed style of the `::before` pseudo-element, set only when a matching `::before` rule
@@ -849,6 +860,8 @@ pub enum VerticalAlign {
     #[default]
     Baseline,
     Raise(f32),
+    TextTop,
+    TextBottom,
     Sub,
     Super,
     Top,
@@ -1167,5 +1180,56 @@ impl SizeConstraint {
                 .max(0.)
             }
         }
+    }
+}
+
+/// Ordered by CSS 2 collapsed-border conflict precedence. Hidden suppresses
+/// every competing border, even when the competing edge is wider.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BorderStyle {
+    #[default]
+    None,
+    Inset,
+    Groove,
+    Outset,
+    Ridge,
+    Dotted,
+    Dashed,
+    Solid,
+    Double,
+    Hidden,
+}
+impl BorderStyle {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "none" => Self::None,
+            "inset" => Self::Inset,
+            "groove" => Self::Groove,
+            "outset" => Self::Outset,
+            "ridge" => Self::Ridge,
+            "dotted" => Self::Dotted,
+            "dashed" => Self::Dashed,
+            "solid" => Self::Solid,
+            "double" => Self::Double,
+            "hidden" => Self::Hidden,
+            _ => return None,
+        })
+    }
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Inset => "inset",
+            Self::Groove => "groove",
+            Self::Outset => "outset",
+            Self::Ridge => "ridge",
+            Self::Dotted => "dotted",
+            Self::Dashed => "dashed",
+            Self::Solid => "solid",
+            Self::Double => "double",
+            Self::Hidden => "hidden",
+        }
+    }
+    pub fn visible(self) -> bool {
+        !matches!(self, Self::None | Self::Hidden)
     }
 }

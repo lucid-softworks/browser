@@ -203,12 +203,19 @@ pub mod stream;
 pub struct Document {
     /// Current CSS transition samples, separate from author declarations.
     pub transition_samples: Arc<IndexMap<NodeId, IndexMap<String, String>>>,
+    /// CSSOM disabled flags on owner-backed stylesheets. Disabling a
+    /// sheet changes neither the owner's attributes nor its source text.
+    pub disabled_stylesheets: Arc<indexmap::IndexSet<NodeId>>,
     /// Script registrations take precedence over author @property rules.
     pub registered_properties: Arc<Vec<css::PropertyRule>>,
     /// Set by the HTML parser. Editing the doctype later cannot change the mode.
     pub quirks_mode: bool,
+    /// XML parsing preserves the case of element names, including in XHTML.
+    pub is_xml: bool,
     /// Encoding selected when parsing a byte stream, independent of later meta edits.
     pub source_encoding: Option<&'static str>,
+    /// A single language tag supplied by the HTTP Content-Language header.
+    pub content_language: Option<Arc<str>>,
     /// Referrer policy supplied by the navigation response.
     pub referrer_policy: Option<Arc<str>>,
     /// Image constructor nodes can request a resource before insertion. The
@@ -326,7 +333,9 @@ impl Document {
             && Arc::ptr_eq(&self.open_popovers, &other.open_popovers)
             && Arc::ptr_eq(&self.modal_dialogs, &other.modal_dialogs)
             && self.quirks_mode == other.quirks_mode
+            && self.is_xml == other.is_xml
             && self.source_encoding == other.source_encoding
+            && self.content_language == other.content_language
             && self.referrer_policy == other.referrer_policy
             && self.picture_in_picture == other.picture_in_picture
             && self.picture_in_picture_enabled == other.picture_in_picture_enabled

@@ -103,6 +103,16 @@ fn associated(ctx: &mut Ctx, el: &Value) -> Js {
     }
     let sheet = instance(ctx, "CSSStyleSheet")?;
     init(ctx, &sheet, el, false)?;
+    if let Some(id) = nodes::check(ctx, el)? {
+        if host_state(ctx)
+            .doc
+            .borrow()
+            .disabled_stylesheets
+            .contains(&id)
+        {
+            hidden(ctx, &sheet, "__disabled", Bool(true))?;
+        }
+    }
     let mut text = field(ctx, el, "textContent")?;
     if activation::tag(ctx, el) == "link" {
         let href = attr(ctx, el, "href")?;
@@ -218,7 +228,30 @@ fn property(ctx: &mut Ctx, sheet: Value, key: &'static str, value: Option<&Value
             if let Some(v) = value {
                 let disabled = v.boolean_value(ctx);
                 hidden(ctx, &sheet, "__disabled", Bool(disabled))?;
-                dirty(ctx, &sheet)?;
+                let owner = ctx.member_get(&sheet, "__ownerNode")?;
+                // Namespaced XHTML nodes use canonical wrappers without
+                // a native handle. Validate either representation.
+                let owner_id = if owner.as_obj().is_some() {
+                    nodes::check(ctx, &owner)?
+                } else {
+                    None
+                };
+                if let Some(id) = owner_id {
+                    let state = host_state(ctx);
+                    let mut doc = state.doc.borrow_mut();
+                    let sheets = std::sync::Arc::make_mut(&mut doc.disabled_stylesheets);
+                    let changed = if disabled {
+                        sheets.insert(id)
+                    } else {
+                        sheets.shift_remove(&id)
+                    };
+                    if changed {
+                        state.bump_dom_version();
+                    }
+                } else {
+                    // Constructed sheets update all adoption hosts.
+                    dirty(ctx, &sheet)?;
+                }
             }
             ctx.member_get(&sheet, "__disabled")
         }

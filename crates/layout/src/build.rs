@@ -72,12 +72,9 @@ fn motion_position(cs: &style::ComputedStyle) -> Option<(f32, f32, f32)> {
 // Box-tree construction
 // ---------------------------------------------------------------------------------------------
 
-/// Tags whose subtrees are never rendered (metadata / scripting).
+/// Inert subtrees. Ordinary metadata elements can override the UA display rule.
 pub(crate) fn is_non_rendered_tag(tag: &str) -> bool {
-    matches!(
-        tag.to_ascii_lowercase().as_str(),
-        "script" | "head" | "noscript" | "template" | "meta" | "link"
-    )
+    matches!(tag.to_ascii_lowercase().as_str(), "noscript" | "template")
 }
 
 /// The default value of a `<textarea>`: its descendant text content. The HTML parser already
@@ -486,6 +483,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         background_alpha: cs.background_alpha,
         row_background: None,
         border_colors: cs.border_colors,
+        border_styles: cs.border_styles,
         border_color: cs.border_color,
         border_collapse: cs.border_collapse,
         is_table_cell: cs.display == style::Display::TableCell,
@@ -500,6 +498,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         is_svg: false,
         svg_ratio_only: false,
         auto_image_ratio: None,
+        relative_pseudo: None,
         underline: cs.underline,
         underline_style: cs.underline_style,
         line_through: cs.line_through,
@@ -523,7 +522,15 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             .is_some_and(|v| v == "none"),
         visited_link: cs.visited_link,
         display_block: cs.display_block,
-        clips_overflow: cs.overflow_scrollport || clip_overflow,
+        // CSS 2.1 §11.1.1: scroll/auto on the table grid behave as
+        // visible. Hidden still clips the grid, excluding its captions.
+        clips_overflow: clip_overflow
+            || (cs.overflow_scrollport
+                && (!(cs.display == style::Display::Table
+                    || cs.display_detail == Some("inline-table"))
+                    || ["overflow-x", "overflow-y"]
+                        .iter()
+                        .any(|axis| cs.get_property(axis) == "hidden"))),
         text_ellipsis: cs
             .extra_properties
             .get("text-overflow")
@@ -556,6 +563,8 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             || cs.extra_properties.contains_key("object-position")
         {
             Some(Box::new(PaintExtras {
+                table_captions: None,
+                is_caption: false,
                 horizontal_scroll: None,
                 clip_path: clip_path.map(|s| s.as_str().into()),
                 corner_radii,
@@ -621,6 +630,7 @@ pub(crate) struct BuildCtx<'a> {
     pub(crate) styles: &'a HashMap<dom::NodeId, style::ComputedStyle>,
     pub(crate) vector_ratios: &'a HashMap<dom::NodeId, f32>,
     pub(crate) intrinsic_sizes: &'a HashMap<dom::NodeId, (f32, f32)>,
+    pub(crate) generated_sizes: &'a HashMap<BoxOrigin, (f32, f32)>,
     pub(crate) focused: Option<dom::NodeId>,
 }
 
@@ -682,13 +692,28 @@ pub(crate) fn build_children(
     let parent_style = styles.get(&parent_id);
     if let Some(cs) = parent_style {
         if let Some(before) = cs.before.as_deref() {
-            if let Some(b) = build_pseudo_box(parent_id, before, GeneratedPseudo::Before(parent_id))
-            {
+            if let Some(b) = build_pseudo_box(
+                doc,
+                styles,
+                parent_id,
+                before,
+                GeneratedPseudo::Before(parent_id),
+                bx.generated_sizes,
+            ) {
                 flat.push(b);
             }
         }
         if cs.is_list_item() {
-            push_li_marker(doc, parent_id, cs, styles, &mut flat);
+            push_li_marker(
+                doc,
+                parent_id,
+                cs,
+                styles,
+                &mut flat,
+                bx.generated_sizes
+                    .get(&BoxOrigin::Marker(parent_id))
+                    .copied(),
+            );
         }
     }
     // Closed details only lays out its first summary, even when an
@@ -728,7 +753,14 @@ pub(crate) fn build_children(
     }
 
     if let Some(after) = parent_style.and_then(|s| s.after.as_deref()) {
-        if let Some(b) = build_pseudo_box(parent_id, after, GeneratedPseudo::After(parent_id)) {
+        if let Some(b) = build_pseudo_box(
+            doc,
+            styles,
+            parent_id,
+            after,
+            GeneratedPseudo::After(parent_id),
+            bx.generated_sizes,
+        ) {
             flat.push(b);
         }
     }
@@ -747,8 +779,10 @@ pub(crate) fn build_children(
         });
     }
 
-    if let Some(letter) = parent_style.and_then(|s| s.first_letter.as_deref()) {
-        first_letter::apply(&mut flat, letter);
+    if let Some(parent) = parent_style {
+        if let Some(letter) = parent.first_letter.as_deref() {
+            first_letter::apply(&mut flat, letter, parent, styles);
+        }
     }
 
     // The surrounding formatting context groups these runs with their siblings.
@@ -792,42 +826,22 @@ pub(crate) fn build_children(
         return items;
     }
 
-    // Adjacent cells outside a table need a shared anonymous table even
-    // when generated content or other siblings surround the run.
-    if parent_style.is_some_and(|s| s.display == style::Display::Block)
-        && flat
-            .iter()
-            .any(|b| display_of(b, styles) == style::Display::TableCell)
-        && !flat.iter().any(|b| {
-            matches!(
-                display_of(b, styles),
-                style::Display::TableRow
+    if let Some(parent) = parent_style {
+        crate::table::wrap_table_runs(&mut flat, parent, styles);
+        // The table fix-up rules group this content into anonymous cells.
+        // Wrapping preserved indentation in anonymous blocks here would
+        // turn whitespace between rows and cells into extra tracks.
+        if parent.white_space.preserves_spaces()
+            && (matches!(
+                parent.display,
+                style::Display::Table
+                    | style::Display::TableRow
                     | style::Display::TableRowGroup
                     | style::Display::TableHeaderGroup
                     | style::Display::TableFooterGroup
-                    | style::Display::TableCaption
-            )
-        })
-    {
-        let mut children = flat.into_iter().peekable();
-        flat = Vec::new();
-        while let Some(child) = children.next() {
-            if display_of(&child, styles) != style::Display::TableCell {
-                flat.push(child);
-                continue;
-            }
-            let mut table = LayoutBox::new(BoxContent::Block, PaintStyle::default(), None);
-            table.children.push(child);
-            let part_of_row = |b: &LayoutBox| {
-                display_of(b, styles) == style::Display::TableCell
-                    || matches!(&b.content, BoxContent::Text(t) if t.chars().all(|c| c.is_ascii_whitespace()))
-            };
-            while let Some(cell) = children.next_if(part_of_row) {
-                if display_of(&cell, styles) == style::Display::TableCell {
-                    table.children.push(cell);
-                }
-            }
-            flat.push(table);
+            ) || parent.display_detail == Some("inline-table"))
+        {
+            return flat;
         }
     }
 
@@ -925,6 +939,7 @@ pub(crate) fn build_replaced_or_control(
     cs: &style::ComputedStyle,
     intrinsic_sizes: &HashMap<dom::NodeId, (f32, f32)>,
     focused: Option<dom::NodeId>,
+    measurer: &dyn TextMeasurer,
 ) -> Option<LayoutBox> {
     let out_of_flow = matches!(
         cs.position,
@@ -983,7 +998,13 @@ pub(crate) fn build_replaced_or_control(
                     .then(|| crate::svg::intrinsic_size(el))
             })
         };
-        let (css_w, css_h) = (cs.width, cs.height);
+        // Resolve ch before deciding whether this image has a size
+        // and before deriving an automatic height from its ratio.
+        let css_w = cs
+            .width_ch
+            .map(|n| n * ch_advance(cs, measurer))
+            .or(cs.width);
+        let css_h = cs.height;
         let horizontal_edges =
             cs.padding.left + cs.padding.right + cs.border.left + cs.border.right;
         let vertical_edges = cs.padding.top + cs.padding.bottom + cs.border.top + cs.border.bottom;
@@ -1363,27 +1384,22 @@ pub(crate) fn build_replaced_or_control(
     Some(bx)
 }
 
-/// Build an anonymous generated-content box for a `::before`/`::after` pseudo-element from its
-/// computed style `cs`. The box is inline by default (so it flows with the element's text) unless
-/// the pseudo style says block/flex/grid. It holds a single `Text` child with the resolved content
-/// string. The box itself carries NO DOM node (it is anonymous, with no backing element) — the
-/// `originating` id is only used so the text run inherits a sensible style lookup if needed.
-///
-/// Returns `None` only for `display: none`. An empty content string still yields a box (it may
-/// carry a visible background/border); the inner `Text` child is skipped when the string is empty.
+/// Generated boxes are anonymous, with their originating node used for
+/// text hit testing. Construct the same display type as an ordinary element.
 pub(crate) fn build_pseudo_box(
+    doc: &dom::Document,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     originating: dom::NodeId,
     cs: &style::ComputedStyle,
     pseudo: GeneratedPseudo,
+    sizes: &HashMap<BoxOrigin, (f32, f32)>,
 ) -> Option<LayoutBox> {
     if cs.display_none {
         return None;
     }
     let content_str = cs.content.clone().unwrap_or_default();
-    let block_display = matches!(
-        cs.display,
-        style::Display::Block | style::Display::Flex | style::Display::Grid | style::Display::Table
-    ) || (cs.display == style::Display::Inline && cs.display_block);
+    let block_display = is_block_level_display(cs.display)
+        || (cs.display == style::Display::Inline && cs.display_block);
     let positioned = matches!(
         cs.position,
         style::Position::Absolute | style::Position::Fixed
@@ -1393,35 +1409,83 @@ pub(crate) fn build_pseudo_box(
     } else {
         BoxContent::Inline
     };
-    let ps = paint_style_of(cs);
+    let mut ps = paint_style_of(cs);
+    if cs.position == style::Position::Relative && cs.display == style::Display::Inline {
+        ps.relative_pseudo = match pseudo {
+            GeneratedPseudo::Before(_) => Some(RelativePseudo::Before),
+            GeneratedPseudo::After(_) => Some(RelativePseudo::After),
+            _ => None,
+        };
+    }
     let mut bx = LayoutBox::new(content, ps.clone(), None);
     bx.generated_pseudo = Some(pseudo);
     bx.dimensions.margin = edges_of(cs.margin);
     bx.dimensions.padding = edges_of(cs.padding);
     bx.dimensions.border = edges_of(cs.border);
-    if !content_str.is_empty() {
-        // The text run carries the originating element's id so its paint style resolves the same
-        // way ordinary text does if the box's own style isn't consulted directly.
-        bx.children.push(LayoutBox::new(
-            BoxContent::Text(content_str),
-            ps,
-            Some(originating),
-        ));
+    // Columns contribute track geometry, but never generate text boxes.
+    if matches!(
+        cs.display,
+        style::Display::TableColumn | style::Display::TableColumnGroup
+    ) {
+        return Some(bx);
     }
+    if cs.is_list_item() {
+        push_li_marker(doc, originating, cs, styles, &mut bx.children, None);
+    }
+    let push_text = |text: &str, children: &mut Vec<LayoutBox>| {
+        if cs.white_space.preserves_newlines() {
+            push_preserved_lines(originating, text, &ps, cs.text_transform, children);
+        } else if !text.is_empty() {
+            children.push(LayoutBox::new(
+                BoxContent::Text(apply_text_transform(text, cs.text_transform)),
+                ps.clone(),
+                Some(originating),
+            ));
+        }
+    };
+    let mut start = 0;
+    for (index, (at, _)) in cs.generated_images.iter().enumerate() {
+        let origin = match pseudo {
+            GeneratedPseudo::Before(id) => BoxOrigin::BeforeImage(id, index),
+            GeneratedPseudo::After(id) => BoxOrigin::AfterImage(id, index),
+            _ => continue,
+        };
+        let Some(&(width, height)) = sizes.get(&origin) else {
+            continue;
+        };
+        let Some(text) = content_str.get(start..*at) else {
+            continue;
+        };
+        push_text(text, &mut bx.children);
+        start = *at;
+        // Anonymous replaced children have independent image pixels and no
+        // decorations from the containing pseudo-element.
+        let mut image_style = ps.clone();
+        clear_box_effects(&mut image_style);
+        let mut image = LayoutBox::new(BoxContent::Image(originating), image_style, None);
+        image.generated_pseudo = Some(origin);
+        image.dimensions.content.width = width;
+        image.dimensions.content.height = height;
+        bx.children.push(image);
+    }
+    push_text(&content_str[start..], &mut bx.children);
     Some(bx)
 }
 
 /// Resolve character lengths after font selection, including controls that
 /// return before the ordinary element box is built.
+fn ch_advance(cs: &style::ComputedStyle, measurer: &dyn TextMeasurer) -> f32 {
+    let advance = measurer.text_width("0", cs.font_size, cs.font_weight, cs.font_family.as_deref());
+    if advance > 0. {
+        advance
+    } else {
+        cs.font_size * 0.5
+    }
+}
+
 fn apply_ch_lengths(bx: &mut LayoutBox, cs: &style::ComputedStyle, measurer: &dyn TextMeasurer) {
     if cs.width_ch.is_some() || cs.max_width_ch.is_some() || cs.margin_ch != [0.; 4] {
-        let advance =
-            measurer.text_width("0", cs.font_size, cs.font_weight, cs.font_family.as_deref());
-        let ch = if advance > 0. {
-            advance
-        } else {
-            cs.font_size * 0.5
-        };
+        let ch = ch_advance(cs, measurer);
         bx.measured_ch_width = cs.width_ch.map(|n| n * ch);
         bx.measured_ch_max_width = cs.max_width_ch.map(|n| n * ch);
         let [t, r, b, l] = cs.margin_ch;
@@ -1429,6 +1493,44 @@ fn apply_ch_lengths(bx: &mut LayoutBox, cs: &style::ComputedStyle, measurer: &dy
         bx.dimensions.margin.right += r * ch;
         bx.dimensions.margin.bottom += b * ch;
         bx.dimensions.margin.left += l * ch;
+    }
+}
+
+/// A leading float does not itself form the first line. If it was lifted
+/// through an inline, it still inherits from the inline's first fragment.
+fn inherit_inline_float_color(
+    doc: &dom::Document,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    block: dom::NodeId,
+    float: &mut LayoutBox,
+    color: style::Rgba,
+) {
+    let Some(mut ancestor) = float.node.and_then(|id| doc.get(id).parent) else {
+        return;
+    };
+    if ancestor == block {
+        return;
+    }
+    while ancestor != block {
+        if !styles
+            .get(&ancestor)
+            .is_some_and(|s| s.display == style::Display::Inline && !s.color_explicit)
+        {
+            return;
+        }
+        let Some(parent) = doc.get(ancestor).parent else {
+            return;
+        };
+        ancestor = parent;
+    }
+    let mut stack = vec![float];
+    while let Some(item) = stack.pop() {
+        if style_of(item, styles).is_some_and(|s| s.color_explicit) {
+            continue;
+        }
+        item.style.color = (color.r, color.g, color.b);
+        item.style.color_alpha = color.a;
+        stack.extend(&mut item.children);
     }
 }
 
@@ -1446,7 +1548,7 @@ pub(crate) fn build_box(
     let focused = bx_ctx.focused;
     let node = doc.get(id);
     match &node.data {
-        dom::NodeData::Text(text) => {
+        dom::NodeData::Text(text) | dom::NodeData::Cdata(text) => {
             // Under `white-space: pre`/`pre-wrap` (inherited from the nearest element), spaces and
             // newlines are PRESERVED: emitted as `Text` runs split by `LineBreak`s (helper keeps
             // this recursive frame small). The runs carry `white_space` so inline layout doesn't
@@ -1460,9 +1562,11 @@ pub(crate) fn build_box(
             // pending separator when whitespace follows an atomic inline.
             if !text.is_empty() && text.as_bytes().iter().all(u8::is_ascii_whitespace) {
                 if let Some(prev) = out.last_mut().filter(|b| {
+                    let display = display_of(b, styles);
                     matches!(b.content, BoxContent::Image(_) | BoxContent::Widget(_))
+                        || crate::table::is_table_part(display)
                         || matches!(
-                            display_of(b, styles),
+                            display,
                             style::Display::InlineBlock
                                 | style::Display::InlineFlex
                                 | style::Display::InlineGrid
@@ -1474,12 +1578,57 @@ pub(crate) fn build_box(
             }
             let collapsed = collapse_whitespace(text);
             if collapsed.is_empty() {
+                // The separator belongs to the parent, not the preceding
+                // inline. Do not give zero-width indentation the font of a
+                // larger descendant when folding it into the previous run.
+                if node
+                    .parent
+                    .and_then(|parent| styles.get(&parent))
+                    .is_some_and(|s| {
+                        s.font_size == 0. && s.letter_spacing == 0. && s.word_spacing == 0.
+                    })
+                {
+                    return;
+                }
+                // An inline consisting only of whitespace can still separate
+                // two siblings of the wrapper. Defer that decision until its
+                // contents share a line with those siblings.
+                if out.is_empty()
+                    && !text.is_empty()
+                    && node
+                        .parent
+                        .and_then(|p| styles.get(&p))
+                        .is_some_and(|s| s.display == style::Display::Inline && !s.display_block)
+                {
+                    out.push(LayoutBox::new(
+                        BoxContent::Text(" ".into()),
+                        nearest_element_style(doc, id, styles),
+                        Some(id),
+                    ));
+                    return;
+                }
                 // Preserve a separator between inline runs without generating
                 // an anonymous line box for indentation between blocks.
                 let mut previous = out.last_mut();
                 while let Some(b) = previous {
                     match &mut b.content {
-                        BoxContent::Inline => previous = b.children.last_mut(),
+                        BoxContent::Inline => {
+                            // Empty ::after content (e.g. no-close-quote)
+                            // must not eat the following separator.
+                            previous = b.children.iter_mut().rev().find(|child| {
+                                child.generated_pseudo.is_none() || !child.children.is_empty()
+                            });
+                        }
+                        BoxContent::Text(_) if b.style.white_space.preserves_spaces() => {
+                            // The following indentation belongs to the normal
+                            // parent. Appending it to a pre would preserve it.
+                            out.push(LayoutBox::new(
+                                BoxContent::Text(" ".into()),
+                                nearest_element_style(doc, id, styles),
+                                Some(id),
+                            ));
+                            break;
+                        }
                         BoxContent::Text(t) if !text.is_empty() && !t.ends_with(' ') => {
                             t.push(' ');
                             break;
@@ -1495,7 +1644,18 @@ pub(crate) fn build_box(
             // Apply text-transform (inherited from the nearest element) to the rendered string so
             // the transformed text is what gets measured + painted.
             let transform = nearest_element_text_transform(doc, id, styles);
-            let mut transformed = apply_text_transform(&collapsed, transform);
+            let continues = transform == style::TextTransform::Capitalize
+                && !text.starts_with(char::is_whitespace)
+                && continues_word(doc, id, styles);
+            let turkic = !matches!(
+                transform,
+                style::TextTransform::None | style::TextTransform::MathAuto
+            ) && collapsed.contains(['i', 'I', 'İ'])
+                && style::element_lang(doc, id).is_some_and(|lang| {
+                    let lang = lang.split('-').next().unwrap_or_default();
+                    lang.eq_ignore_ascii_case("tr") || lang.eq_ignore_ascii_case("az")
+                });
+            let mut transformed = transform_text(&collapsed, transform, continues, turkic);
             // Keep one pending separator for inline layout. Only a following item
             // on the same line can consume it.
             if text.starts_with(|c: char| c.is_ascii_whitespace()) {
@@ -1532,7 +1692,9 @@ pub(crate) fn build_box(
                 ));
                 return;
             }
-            if el.tag.eq_ignore_ascii_case("br") {
+            // BR behaves as a generated newline unless an author supplies
+            // replacement content for ::before.
+            if el.tag.eq_ignore_ascii_case("br") && cs.before.is_none() {
                 out.push(LayoutBox::new(
                     BoxContent::LineBreak,
                     paint_style_of(cs),
@@ -1559,9 +1721,15 @@ pub(crate) fn build_box(
                 || el.tag.eq_ignore_ascii_case("progress")
                 || el.tag.eq_ignore_ascii_case("meter")
             {
-                if let Some(mut produced) =
-                    build_replaced_or_control(doc, el, id, cs, intrinsic_sizes, focused)
-                {
+                if let Some(mut produced) = build_replaced_or_control(
+                    doc,
+                    el,
+                    id,
+                    cs,
+                    intrinsic_sizes,
+                    focused,
+                    bx_ctx.measurer,
+                ) {
                     if el.tag == "img" {
                         if let Some(&ratio) = bx_ctx.vector_ratios.get(&id) {
                             produced.style.svg_ratio_only = true;
@@ -1600,7 +1768,10 @@ pub(crate) fn build_box(
                                 },
                         );
                     }
-                    if produced.input_size.is_some() || produced.textarea_grid.is_some() {
+                    if produced.input_size.is_some()
+                        || produced.textarea_grid.is_some()
+                        || matches!(produced.content, BoxContent::Image(_))
+                    {
                         apply_ch_lengths(&mut produced, cs, bx_ctx.measurer);
                     }
                     out.push(produced);
@@ -1771,6 +1942,9 @@ pub(crate) fn build_box(
             bx.dimensions.margin = edges_of(cs.margin);
             bx.dimensions.padding = edges_of(cs.padding);
             bx.dimensions.border = edges_of(cs.border);
+            if crate::table::ignores_padding(cs) {
+                bx.dimensions.padding = Edges::default();
+            }
             if bx.style.is_table_cell && cs.border_collapse == style::BorderCollapse::Collapse {
                 // Each cell contributes half the shared grid line to its
                 // track. Count it once in both intrinsic and final sizes.
@@ -1782,6 +1956,8 @@ pub(crate) fn build_box(
             }
             apply_ch_lengths(&mut bx, cs, bx_ctx.measurer);
             if block_in_inline
+                // Group effects must composite the intervening block too.
+                && !crate::geometry::effect_context(cs)
                 && cs.writing_mode == style::WritingMode::HorizontalTb
                 && cs.position == style::Position::Static
                 && cs.float == style::Float::None
@@ -1810,6 +1986,40 @@ pub(crate) fn build_box(
                 bx.dimensions.padding.bottom = 0.;
             }
             bx.children = children;
+            if let Some(color) = cs.first_line_color {
+                for child in &mut bx.children {
+                    if is_out_of_flow(child, styles) {
+                        continue;
+                    }
+                    if float_of(child, styles) == style::Float::None {
+                        break;
+                    }
+                    inherit_inline_float_color(doc, styles, id, child, color);
+                }
+                // A block's first formatted line can be inside the first
+                // in-flow block descendant or an anonymous inline wrapper.
+                let mut container = &mut bx;
+                while let Some(first) = container.children.iter_mut().find(|child| {
+                    !is_out_of_flow(child, styles) && float_of(child, styles) == style::Float::None
+                }) {
+                    match first.content {
+                        BoxContent::Anonymous => {
+                            first.style.color = cs.color;
+                            first.style.color_alpha = cs.color_alpha;
+                        }
+                        BoxContent::Block
+                            if style_of(first, styles).is_some_and(|child| {
+                                child.display == style::Display::Block
+                                    && child.first_line_color.is_none()
+                                    && child.color == cs.color
+                                    && child.color_alpha == cs.color_alpha
+                            }) => {}
+                        _ => break,
+                    }
+                    first.first_line_color = Some(color);
+                    container = first;
+                }
+            }
             if doc.quirks_mode && cs.display == style::Display::TableCell {
                 // Inline wrappers containing blocks (e.g. legacy <font>) are
                 // blockified above. Look through them, but stop at real blocks.
@@ -1832,11 +2042,25 @@ pub(crate) fn build_box(
                     container = last;
                 }
             }
-            if !doc.quirks_mode
+            // In quirks mode the body's author-specified first margin
+            // still collapses. UA paragraph margins are suppressed later.
+            let collapse_body = bx.style.quirks_body
+                && bx
+                    .children
+                    .first()
+                    .and_then(|c| style_of(c, styles))
+                    .is_some_and(|s| !s.quirky_margin_top && s.margin.top > 0.);
+            if (!doc.quirks_mode || collapse_body)
                 && node.parent.is_some_and(|parent| {
-                    styles
-                        .get(&parent)
-                        .is_some_and(|s| s.display == style::Display::Block)
+                    styles.get(&parent).is_some_and(|s| {
+                        matches!(
+                            s.display,
+                            style::Display::Block
+                                | style::Display::InlineBlock
+                                | style::Display::TableCell
+                                | style::Display::TableCaption
+                        ) && s.display_detail != Some("inline-table")
+                    })
                 })
             {
                 collapse_block_edges(&mut bx, cs, styles);
@@ -1873,7 +2097,7 @@ fn split_inline(
                 edges.right = 0.;
             }
         }
-        if !run.is_empty() || d.margin_box().width != 0. {
+        if !run.is_empty() || d.margin_box().width != 0. || d.border_box().width != 0. {
             fragment.children = run;
             out.push(fragment);
         }
@@ -1946,16 +2170,38 @@ pub(crate) fn push_li_marker(
     cs: &style::ComputedStyle,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     children: &mut Vec<LayoutBox>,
+    image_size: Option<(f32, f32)>,
 ) {
-    if let Some(marker) = li_marker_text(doc, id, cs, styles) {
+    let inside = cs
+        .extra_properties
+        .get("list-style-position")
+        .is_some_and(|v| v == "inside")
+        || matches!(&doc.get(id).data, dom::NodeData::Element(el) if el.tag == "summary");
+    if let Some((width, height)) = image_size {
+        let mut ps = paint_style_of(cs);
+        clear_box_effects(&mut ps);
+        let content = if inside {
+            BoxContent::Image(id)
+        } else {
+            BoxContent::Marker("".into())
+        };
+        let mut marker = LayoutBox::new(content, ps, None);
+        marker.generated_pseudo = Some(GeneratedPseudo::Marker(id));
+        marker.dimensions.content.width = width;
+        marker.dimensions.content.height = height;
+        if inside {
+            marker.dimensions.margin.right = marker.style.font_size * 0.25;
+        }
+        children.insert(0, marker);
+    } else if let Some(marker) = li_marker_text(doc, id, cs, styles) {
         let mut mps = paint_style_of(cs);
         if mps.font_size <= 0.0 {
             mps.font_size = 16.0;
         }
-        // Summary markers occupy space inside the line, ahead of authored
-        // ::before content. Ordinary list markers hang outside the line.
-        let content = if matches!(&doc.get(id).data, dom::NodeData::Element(el) if el.tag == "summary")
-        {
+        // Markers inherit typography, without painting the item's background.
+        clear_box_effects(&mut mps);
+        // Inside markers participate in the first line, ahead of ::before.
+        let content = if inside {
             BoxContent::Text(format!("{marker} "))
         } else {
             BoxContent::Marker(marker.into())
@@ -2076,30 +2322,99 @@ pub(crate) fn nearest_element_text_transform(
     style::TextTransform::None
 }
 
-/// Apply a CSS `text-transform` to a string. `Capitalize` upper-cases the first letter of each
-/// whitespace-separated word.
+/// Inline boundaries do not start a new word. Look through adjacent
+/// inline descendants until a character or formatting boundary is found.
+fn continues_word(
+    doc: &dom::Document,
+    mut id: dom::NodeId,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> bool {
+    while let Some(parent) = doc.get(id).parent {
+        let siblings = &doc.get(parent).children;
+        let Some(index) = siblings.iter().position(|&n| n == id) else {
+            return false;
+        };
+        let mut pending = vec![siblings[..index].iter().rev()];
+        while let Some(nodes) = pending.last_mut() {
+            let Some(&previous) = nodes.next() else {
+                pending.pop();
+                continue;
+            };
+            match &doc.get(previous).data {
+                dom::NodeData::Text(text) => {
+                    if let Some(end) = text.chars().next_back() {
+                        return end.is_alphanumeric();
+                    }
+                }
+                dom::NodeData::Element(el) => {
+                    let Some(cs) = styles.get(&previous) else {
+                        continue;
+                    };
+                    if cs.display_none {
+                        continue;
+                    }
+                    if el.tag == "br"
+                        || !matches!(
+                            cs.display,
+                            style::Display::Inline | style::Display::Contents
+                        )
+                    {
+                        return false;
+                    }
+                    pending.push(doc.get(previous).children.iter().rev());
+                }
+                _ => {}
+            }
+        }
+        if !styles
+            .get(&parent)
+            .is_some_and(|s| matches!(s.display, style::Display::Inline | style::Display::Contents))
+        {
+            return false;
+        }
+        id = parent;
+    }
+    false
+}
+
 pub(crate) fn apply_text_transform(s: &str, t: style::TextTransform) -> String {
+    transform_text(s, t, false, false)
+}
+
+fn transform_text(s: &str, t: style::TextTransform, continues: bool, turkic: bool) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
     match t {
         style::TextTransform::None => s.to_string(),
         style::TextTransform::MathAuto => {
             style::math_auto(s).map_or_else(|| s.to_owned(), |c| c.to_string())
         }
+        style::TextTransform::Uppercase if turkic => s.replace('i', "İ").to_uppercase(),
+        style::TextTransform::Lowercase if turkic => s
+            .replace("I\u{307}", "i")
+            .replace('I', "ı")
+            .replace('İ', "i")
+            .to_lowercase(),
         style::TextTransform::Uppercase => s.to_uppercase(),
         style::TextTransform::Lowercase => s.to_lowercase(),
         style::TextTransform::Capitalize => {
             let mut out = String::with_capacity(s.len());
-            let mut at_word_start = true;
-            for ch in s.chars() {
-                if ch.is_whitespace() {
-                    at_word_start = true;
-                    out.push(ch);
-                } else if at_word_start {
-                    out.extend(ch.to_uppercase());
-                    at_word_start = false;
-                } else {
-                    out.push(ch);
+            let mut start = 0;
+            for (index, word) in s.unicode_word_indices() {
+                if continues && index == 0 {
+                    continue;
                 }
+                let Some(ch) = word.chars().next() else {
+                    continue;
+                };
+                out.push_str(&s[start..index]);
+                if turkic && ch == 'i' {
+                    out.push('İ');
+                } else {
+                    out.extend(ch.to_uppercase());
+                }
+                start = index + ch.len_utf8();
             }
+            out.push_str(&s[start..]);
             out
         }
     }
@@ -2125,4 +2440,65 @@ pub(crate) fn collapse_whitespace(s: &str) -> String {
     // glyph (e.g. the width contributed by a trailing `&nbsp;`).
     out.trim_matches(|c: char| c.is_ascii_whitespace())
         .to_string()
+}
+
+#[cfg(test)]
+mod generated_box_tests {
+    use super::*;
+
+    #[test]
+    fn capitalization_respects_inline_continuations_quotes_and_language() {
+        use style::TextTransform::*;
+        assert_eq!(
+            transform_text("his text ‘begins’", Capitalize, true, false),
+            "his Text ‘Begins’"
+        );
+        assert_eq!(transform_text("i ı", Uppercase, false, true), "İ I");
+        assert_eq!(transform_text("I İ", Lowercase, false, true), "ı i");
+    }
+
+    #[test]
+    fn pseudo_display_controls_markers_columns_and_preserved_line_breaks() {
+        let mut doc = dom::Document::new();
+        let id = doc.append_element(doc.root(), "div");
+        let styles = HashMap::new();
+        let marker = style::ComputedStyle {
+            display: style::Display::Block,
+            display_detail: Some("list-item"),
+            list_style_type: style::ListStyleType::Square,
+            extra_properties: HashMap::from([("list-style-position".into(), "inside".into())]),
+            white_space: style::WhiteSpace::Pre,
+            content: Some("one\ntwo".into()),
+            ..Default::default()
+        };
+        let column = style::ComputedStyle {
+            display: style::Display::TableColumn,
+            content: Some("invisible".into()),
+            ..Default::default()
+        };
+        let before = build_pseudo_box(
+            &doc,
+            &styles,
+            id,
+            &marker,
+            GeneratedPseudo::Before(id),
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(matches!(before.content, BoxContent::Block));
+        assert!(matches!(&before.children[0].content,BoxContent::Text(t) if t=="▪ "));
+        assert!(matches!(&before.children[1].content,BoxContent::Text(t) if t=="one"));
+        assert!(matches!(&before.children[2].content, BoxContent::LineBreak));
+        assert!(matches!(&before.children[3].content,BoxContent::Text(t) if t=="two"));
+        let after = build_pseudo_box(
+            &doc,
+            &styles,
+            id,
+            &column,
+            GeneratedPseudo::After(id),
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(after.children.is_empty());
+    }
 }

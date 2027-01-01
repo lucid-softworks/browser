@@ -794,17 +794,20 @@ pub(crate) fn apply_border_component(style: &mut ComputedStyle, prop: &str, val:
         _ => 15,
     };
     if prop.ends_with("-style") {
-        let mut values = [false; 4];
+        let mut values = [BorderStyle::None; 4];
         let mut n = 0;
         for token in val.split_whitespace() {
             if n == 4 || (n > 0 && mask != 15) {
                 return;
             }
             values[n] = match token.to_ascii_lowercase().as_str() {
-                "none" | "hidden" | "initial" | "unset" => true,
-                "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset"
-                | "outset" => false,
-                _ => return,
+                "initial" | "unset" => BorderStyle::None,
+                v => {
+                    let Some(style) = BorderStyle::parse(v) else {
+                        return;
+                    };
+                    style
+                }
             };
             n += 1;
         }
@@ -820,11 +823,11 @@ pub(crate) fn apply_border_component(style: &mut ComputedStyle, prop: &str, val:
         if n < 4 {
             values[3] = values[1];
         }
-        let hidden = values
-            .into_iter()
-            .enumerate()
-            .fold(0, |bits, (i, hide)| bits | ((hide as u8) << i));
-        style.hidden_border_edges = (style.hidden_border_edges & !mask) | (hidden & mask);
+        for (i, value) in values.into_iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                style.border_styles[i] = value;
+            }
+        }
     } else if mask == 15 {
         let Some(widths) = parse_edges_shorthand(val, style.font_size) else {
             return;
@@ -844,6 +847,10 @@ pub(crate) fn apply_border_component(style: &mut ComputedStyle, prop: &str, val:
             }
         }
     }
+    update_border_widths(style, mask);
+}
+
+fn update_border_widths(style: &mut ComputedStyle, mask: u8) {
     let e = &mut style.border;
     let specified = style.specified_border_widths;
     for (i, (edge, width)) in [
@@ -856,7 +863,7 @@ pub(crate) fn apply_border_component(style: &mut ComputedStyle, prop: &str, val:
     .enumerate()
     {
         if mask & (1 << i) != 0 {
-            *edge = if style.hidden_border_edges & (1 << i) == 0 {
+            *edge = if style.border_styles[i].visible() {
                 width
             } else {
                 0.
@@ -866,12 +873,7 @@ pub(crate) fn apply_border_component(style: &mut ComputedStyle, prop: &str, val:
 }
 
 fn stroke_keyword(value: &str) -> Option<&'static str> {
-    [
-        "none", "hidden", "solid", "dashed", "dotted", "double", "groove", "ridge", "inset",
-        "outset",
-    ]
-    .into_iter()
-    .find(|&keyword| keyword == value)
+    BorderStyle::parse(value).map(BorderStyle::keyword)
 }
 
 struct Stroke {
@@ -1014,6 +1016,10 @@ pub(crate) fn apply_border_shorthand(
     };
     let visible = !matches!(line_style, "none" | "hidden");
     let (r, g, b) = current_color;
+    let current = color.is_none()
+        || val
+            .split_ascii_whitespace()
+            .any(|v| v.eq_ignore_ascii_case("currentcolor"));
     let color = color.unwrap_or(Rgba { r, g, b, a: 255 });
     // Omitted style resets to none, even over an existing UA border. A visible
     // style without an explicit width gets the initial width (medium).
@@ -1024,10 +1030,11 @@ pub(crate) fn apply_border_shorthand(
         EdgeSide::Bottom => 4,
         EdgeSide::Left => 8,
     };
-    if visible {
-        style.hidden_border_edges &= !mask;
-    } else {
-        style.hidden_border_edges |= mask;
+    let kind = BorderStyle::parse(line_style).unwrap_or_default();
+    for (i, edge) in style.border_styles.iter_mut().enumerate() {
+        if mask & (1 << i) != 0 {
+            *edge = kind;
+        }
     }
 
     match side {
@@ -1047,6 +1054,9 @@ pub(crate) fn apply_border_shorthand(
     }
     // A shorthand resets omitted longhands, including an earlier explicit color.
     set_border_color(style, side, color);
+    if current {
+        style.border_current |= mask;
+    }
 }
 
 /// The common sRGB tint form mixes a color with transparent. Premultiplication
@@ -1080,6 +1090,7 @@ pub(crate) fn parse_border_color(
 pub(crate) fn set_border_color(style: &mut ComputedStyle, side: EdgeSide, c: Rgba) {
     let i = match side {
         EdgeSide::All => {
+            style.border_current = 0;
             style.border_color = (c.r, c.g, c.b);
             style.border_colors = (c.a != 255).then_some([c; 4]);
             return;
@@ -1089,6 +1100,7 @@ pub(crate) fn set_border_color(style: &mut ComputedStyle, side: EdgeSide, c: Rgb
         EdgeSide::Bottom => 2,
         EdgeSide::Left => 3,
     };
+    style.border_current &= !(1 << i);
     let (r, g, b) = style.border_color;
     style
         .border_colors
@@ -1115,21 +1127,39 @@ pub(crate) fn parse_font_weight(val: &str, parent: f32) -> Option<f32> {
     })
 }
 
-/// The `<absolute-size>` keywords, on the scale browsers converged on with `medium` = 16px.
-///
-/// Lowercase input is assumed; callers have already normalised.
+/// Absolute keyword steps at the default medium size of 16 CSS pixels.
+const FONT_SIZES: [(&str, f32); 8] = [
+    ("xx-small", 9.),
+    ("x-small", 10.),
+    ("small", 13.),
+    ("medium", 16.),
+    ("large", 18.),
+    ("x-large", 24.),
+    ("xx-large", 32.),
+    ("xxx-large", 48.),
+];
+
 pub(crate) fn absolute_font_size(v: &str) -> Option<f32> {
-    Some(match v {
-        "xx-small" => 9.0,
-        "x-small" => 10.0,
-        "small" => 13.0,
-        "medium" => 16.0,
-        "large" => 18.0,
-        "x-large" => 24.0,
-        "xx-large" => 32.0,
-        "xxx-large" => 48.0,
-        _ => return None,
-    })
+    FONT_SIZES
+        .iter()
+        .find_map(|&(name, px)| (v == name).then_some(px))
+}
+
+/// Relative keywords move one step on the keyword scale when the parent
+/// was sized by that scale. Other sizes keep the continuous multiplier.
+pub(crate) fn resolve_font_size(v: &str, parent: &ComputedStyle) -> Option<(f32, bool)> {
+    if parent.font_size_keyword && matches!(v, "smaller" | "larger") {
+        for pair in FONT_SIZES.windows(2) {
+            let (from, to) = if v == "larger" { (0, 1) } else { (1, 0) };
+            if pair[from].1 == parent.font_size {
+                return Some((pair[to].1, true));
+            }
+        }
+    }
+    Some((
+        parse_font_size(v, parent.font_size)?,
+        absolute_font_size(v).is_some(),
+    ))
 }
 
 /// Parse a `font-size`: an `<absolute-size>` keyword, `Npx`, `Npt` (×4/3), or `Nem` (relative to
@@ -1149,23 +1179,102 @@ pub(crate) fn parse_font_size(val: &str, parent_px: f32) -> Option<f32> {
         // `em` in a font-size resolves against the parent font size.
         return font_length(&v, parent_px);
     }
-    let num = |suffix: &str| {
-        v.strip_suffix(suffix)
-            .and_then(|n| n.trim().parse::<f32>().ok())
-    };
-    if let Some(px) = num("px") {
-        Some(px)
-    } else if let Some(pt) = num("pt") {
-        Some(pt * 4.0 / 3.0)
-    } else if let Some(em) = num("em") {
-        Some(em * parent_px)
-    } else if let Some(rem) = num("rem") {
-        Some(rem * crate::cascade::root_em())
-    } else if let Some(pct) = num("%") {
-        // Percentage font-size is relative to the PARENT's computed font size (e.g. `500%` on the
-        // big browserscore.dev score number → 5× its parent).
-        Some(pct / 100.0 * parent_px).filter(|n| *n >= 0.0)
-    } else {
-        v.parse::<f32>().ok().filter(|n| *n >= 0.0)
+    let (number, unit) = math::numeric(&v)?;
+    if !number.is_finite() || number < 0. {
+        return None;
     }
+    let px = match unit {
+        "" | "px" => number as f32,
+        "%" => number as f32 / 100. * parent_px,
+        "em" => number as f32 * parent_px,
+        "rem" => number as f32 * crate::cascade::root_em(),
+        _ if math::unit(unit) => math::Metrics::current(parent_px).length(&v, None)?,
+        _ => return None,
+    };
+    px.is_finite().then_some(px)
+}
+
+/// Explicit inheritance copies the computed width, including when the
+/// parent's style suppresses painting. currentColor remains a keyword.
+pub(crate) fn inherit_border(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    prop: &str,
+) -> bool {
+    let Some(rest) = prop.strip_prefix("border") else {
+        return false;
+    };
+    let (mask, part) = ["-top", "-right", "-bottom", "-left"]
+        .iter()
+        .enumerate()
+        .find_map(|(i, side)| rest.strip_prefix(side).map(|tail| (1u8 << i, tail)))
+        .unwrap_or((15, rest));
+    if !matches!(part, "" | "-width" | "-style" | "-color") {
+        return false;
+    }
+    let p = parent.specified_border_widths;
+    let widths = [p.top, p.right, p.bottom, p.left];
+    let e = &mut style.specified_border_widths;
+    for (i, edge) in [&mut e.top, &mut e.right, &mut e.bottom, &mut e.left]
+        .into_iter()
+        .enumerate()
+    {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        if part.is_empty() || part == "-width" {
+            *edge = widths[i];
+        }
+        if part.is_empty() || part == "-style" {
+            style.border_styles[i] = parent.border_styles[i];
+        }
+    }
+    if part.is_empty() || part == "-color" {
+        let (r, g, b) = parent.border_color;
+        let colors = parent
+            .border_colors
+            .unwrap_or([Rgba { r, g, b, a: 255 }; 4]);
+        for (i, side) in [
+            EdgeSide::Top,
+            EdgeSide::Right,
+            EdgeSide::Bottom,
+            EdgeSide::Left,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if mask & (1 << i) != 0 {
+                set_border_color(style, side, colors[i]);
+            }
+        }
+        style.border_current |= parent.border_current & mask;
+    }
+    update_border_widths(style, mask);
+    true
+}
+
+pub(crate) fn resolve_border_colors(style: &mut ComputedStyle) {
+    if style.border_current == 15 {
+        style.border_color = style.color;
+        style.border_colors = None;
+    } else if let Some(colors) = &mut style.border_colors {
+        let (r, g, b) = style.color;
+        for (i, c) in colors.iter_mut().enumerate() {
+            if style.border_current & (1 << i) != 0 {
+                *c = Rgba { r, g, b, a: 255 };
+            }
+        }
+    }
+}
+
+#[test]
+fn inherited_border_components_preserve_lengths_and_current_color() {
+    let doc = html::parse("<div><p></p></div>");
+    let sheet=css::parse("div{border-width: 1em 3px; color:red; border-right-color:blue}p{border:inherit; font-size:8px; border-style:solid;color:green}");
+    let map = crate::cascade(&doc, &[sheet]);
+    let s = map.values().find(|s| s.font_size == 8.).unwrap();
+    assert_eq!(s.border.top, 16.);
+    assert_eq!(s.border.right, 3.);
+    assert_eq!(s.get_property("border-top-color"), "rgb(0, 128, 0)");
+    assert_eq!(s.get_property("border-right-color"), "rgb(0, 0, 255)");
 }
