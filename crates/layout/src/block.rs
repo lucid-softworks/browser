@@ -360,7 +360,20 @@ fn layout_block_beside_floats(
         Some(w) if border_box => (w - pb_h).max(0.0),
         Some(w) => w,
         None if style_of(boxx, styles).is_some_and(|s| s.width_fit_content) => {
-            let min = crate::table::cell_min_content_width(boxx, styles, measurer);
+            let min = if style_of(boxx, styles).is_some_and(|s| {
+                matches!(s.display, style::Display::Grid | style::Display::InlineGrid)
+                    && !s.grid_template_columns.is_empty()
+                    && s.grid_template_columns.iter().all(|t| {
+                        matches!(
+                            t,
+                            style::TrackSize::Px(_) | style::TrackSize::FixedRange(..)
+                        )
+                    })
+            }) {
+                intrinsic_width_for(boxx, styles, measurer, true)
+            } else {
+                crate::table::cell_min_content_width(boxx, styles, measurer)
+            };
             let max = intrinsic_width(boxx, styles, measurer);
             let available = containing.width - margin.left - margin.right;
             (available.max(min).min(max) - pb_h).max(0.)
@@ -1653,7 +1666,11 @@ fn layout_float_child(
             let h_edges = own_edges + m.left + m.right;
             let intrinsic = (intrinsic_width(child, styles, measurer) - own_edges).max(0.0);
             let avail = (content.width - h_edges).max(0.0);
-            let minimum = if style_of(child, styles).is_some_and(is_flex_row) && avail < intrinsic {
+            let minimum = if style_of(child, styles).is_some_and(|s| {
+                is_flex_row(s)
+                    || matches!(s.display, style::Display::Grid | style::Display::InlineGrid)
+            }) && avail < intrinsic
+            {
                 (intrinsic_width_for(child, styles, measurer, true) - own_edges).max(0.)
             } else {
                 0.

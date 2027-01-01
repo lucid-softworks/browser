@@ -281,9 +281,13 @@ pub(crate) fn intrinsic_width_for(
                 .iter()
                 .map(|t| match &crate::grid::font_track(*t, cs, measurer) {
                     style::TrackSize::Px(w) => Some(*w),
-                    style::TrackSize::FixedRange(min, max) => {
-                        Some(if minimum { *min } else { max.max(*min) })
-                    }
+                    style::TrackSize::FixedRange(min, max) => Some(
+                        if minimum && cs.writing_mode == style::WritingMode::HorizontalTb {
+                            *min
+                        } else {
+                            max.max(*min)
+                        },
+                    ),
                     _ => None,
                 })
                 .sum::<Option<f32>>()

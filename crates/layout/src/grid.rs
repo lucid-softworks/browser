@@ -1559,7 +1559,12 @@ pub(crate) fn layout_grid(
         .as_ref()
         .is_some_and(|p| p.repeat.is_some())
         && clamp_width(boxx, 0., content.width, styles) > 0.;
-    if (cs.width_max_content || auto_block_width) && !row_lanes && !constrained_repeat {
+    let max_constrained =
+        matches!(cs.max_width,Some(style::SizeConstraint::Px(limit)) if content.width>=limit);
+    if ((cs.width_max_content && !max_constrained) || auto_block_width)
+        && !row_lanes
+        && !constrained_repeat
+    {
         for track in &mut col_tracks {
             if *track == style::TrackSize::Auto {
                 *track = style::TrackSize::MaxContent;
@@ -2166,7 +2171,12 @@ pub(crate) fn layout_grid(
     }
     // Min-content sizing has no free space to distribute to tracks.
     // Percentages still refer to the grid's content box.
-    let min_constraint = cs.width_min_content && !row_lanes && !subgrid[0] && !constrained_repeat;
+    let min_constraint = !vertical
+        && cs.width_min_content
+        && !row_lanes
+        && !subgrid[0]
+        && !constrained_repeat
+        && clamp_width(boxx, 0., content.width, styles) == 0.;
     if min_constraint {
         for track in &mut col_tracks {
             if let style::TrackSize::Pct(p) = *track {
@@ -4646,9 +4656,19 @@ pub(crate) fn resolve_row_heights(
                 style::TrackSize::Fr(_) | style::TrackSize::MaxContentFr(_) => content_rows[i],
                 style::TrackSize::MinFr(min, 0.) => *min,
                 style::TrackSize::MinFr(min, _) => min.max(content_rows[i]),
-                style::TrackSize::Capped(limit)
-                | style::TrackSize::AutoCapped(limit)
-                | style::TrackSize::FixedRange(_, limit) => *limit,
+                style::TrackSize::Capped(limit) | style::TrackSize::AutoCapped(limit) => *limit,
+                style::TrackSize::FixedRange(min, limit) => {
+                    if style_of(boxx, styles).is_some_and(|s| {
+                        s.writing_mode != style::WritingMode::HorizontalTb
+                            && s.extra_properties
+                                .get("height")
+                                .is_some_and(|h| h == "min-content")
+                    }) {
+                        *min
+                    } else {
+                        *limit
+                    }
+                }
                 style::TrackSize::Auto
                 | style::TrackSize::FitContent(_)
                 | style::TrackSize::MinContent
