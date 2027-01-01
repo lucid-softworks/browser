@@ -369,3 +369,12 @@ pub(crate) fn text_indent_of(
         .map(|cs| cs.text_indent)
         .unwrap_or(0.0)
 }
+
+/// Paint containment clips to the padding edge without making the element
+/// a scroll container. Both the content and strict shorthands include paint.
+pub(crate) fn contains_paint(cs: &style::ComputedStyle) -> bool {
+    cs.extra_properties.get("contain").is_some_and(|v| {
+        v.split_ascii_whitespace()
+            .any(|t| matches!(t, "content" | "strict" | "paint"))
+    })
+}

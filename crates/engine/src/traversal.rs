@@ -1240,25 +1240,61 @@ fn filtered_pixel(src: &DecodedImage, x: Sample, y: Sample) -> [u8; 4] {
     ] {
         let i = ((row * src.w + col) * 4) as usize;
         let pixel = &src.rgba[i..i + 4];
-        // Interpolate premultiplied colors so fully transparent neighbors
-        // cannot tint an edge, then return straight alpha for compositing.
-        let alpha = weight * pixel[3] as u32;
+        // Filter in premultiplied RGBA8, including the quantization of
+        // translucent source pixels before interpolation.
+        let a = u32::from(pixel[3]);
         for c in 0..3 {
-            sum[c] += alpha * pixel[c] as u32;
+            sum[c] += weight * ((a * u32::from(pixel[c]) + 127) / 255);
         }
-        sum[3] += alpha;
+        sum[3] += weight * a;
     }
-    let alpha = sum[3];
+    let alpha = sum[3] / 256;
     if alpha == 0 {
         return [0; 4];
     }
-    let channel = |c: usize| (sum[c] / alpha) as u8;
-    [
-        channel(0),
-        channel(1),
-        channel(2),
-        ((alpha + 128) / 256) as u8,
-    ]
+    // The straight-alpha compositor truncates after multiplying by alpha.
+    // Round up here to preserve the filtered premultiplied channel.
+    let channel = |c: usize| ((sum[c] / 256) * 255).div_ceil(alpha) as u8;
+    [channel(0), channel(1), channel(2), alpha as u8]
+}
+
+/// Filter only the visible part of the destination. The full-size target may
+/// be a sprite sheet or extend well beyond the viewport with object-fit:cover.
+pub(crate) fn scaled_pixels(
+    src: &DecodedImage,
+    target: Rect,
+    bounds: Rect,
+    visible: Rect,
+) -> Vec<u8> {
+    if visible.w <= 0 || visible.h <= 0 {
+        return Vec::new();
+    }
+    let scale_x = src.w as f32 / target.w as f32;
+    let scale_y = src.h as f32 / target.h as f32;
+    // A cover crop defines a source subrectangle. Extend its edge texels
+    // during filtering, independently of later viewport and ancestor clips.
+    let crop = |start: i32, length: i32, origin: i32, scale: f32, extent: u32| {
+        let lo = (((start - origin) as f32 * scale).floor() as u32).min(extent - 1);
+        let end = ((start + length - origin) as f32 * scale).ceil() as u32;
+        let hi = end.saturating_sub(1).clamp(lo, extent - 1);
+        move |pos: i32| {
+            let mut sample = Sample::new((pos - origin) as f32, scale, extent, true);
+            sample.lo = sample.lo.clamp(lo, hi);
+            sample.hi = sample.hi.clamp(lo, hi);
+            sample
+        }
+    };
+    let horizontal = crop(bounds.x, bounds.w, target.x, scale_x, src.w);
+    let vertical = crop(bounds.y, bounds.h, target.y, scale_y, src.h);
+    let columns: Vec<_> = (visible.x..visible.x + visible.w).map(horizontal).collect();
+    let mut pixels = Vec::with_capacity(visible.w as usize * visible.h as usize * 4);
+    for y in visible.y..visible.y + visible.h {
+        let sy = vertical(y);
+        for &sx in &columns {
+            pixels.extend_from_slice(&filtered_pixel(src, sx, sy));
+        }
+    }
+    pixels
 }
 
 fn paint_background_layer(
@@ -1759,7 +1795,8 @@ mod background_tests {
             position: (BgLen::Pct(0.5), BgLen::Pct(0.5)),
         };
         let small = compose_background(&source, 1, 1, layout::Edges::default(), &bg);
-        assert_eq!(small.rgba, [127, 0, 127, 128]);
+        // On white the 1px sample composites to (191, 128, 191).
+        assert_eq!(small.rgba, [127, 0, 127, 127]);
         bg.size = BgSize::Exact(BgLen::Px(4.), BgLen::Px(2.));
         let large = compose_background(&source, 4, 2, layout::Edges::default(), &bg);
         assert_eq!(

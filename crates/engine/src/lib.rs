@@ -8301,6 +8301,40 @@ mod tests {
     }
 
     #[test]
+    fn paint_containment_anchors_and_clips_descendants() {
+        let e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}
+            section{width:100px;height:80px;margin:30px;contain:content;border-radius:15px}
+            article{width:140px;height:100px;background:lime}
+            aside{position:absolute;bottom:0;right:0;width:16px;height:16px;background:blue}
+            </style><section><article></article><aside></aside></section>"#,
+            "paint_containment.html",
+            200,
+            160,
+        );
+        assert_eq!(px_at(&e, 30, 30), (255, 255, 255));
+        assert_eq!(px_at(&e, 50, 50), (0, 255, 0));
+        assert_eq!(px_at(&e, 114, 94), (0, 0, 255));
+        assert_eq!(px_at(&e, 132, 80), (255, 255, 255));
+        assert_eq!(px_at(&e, 198, 158), (255, 255, 255));
+    }
+
+    #[test]
+    fn clipped_image_samples_keep_the_full_destination_origin() {
+        let e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}div{width:2px;overflow:hidden}
+            img{display:block;width:4px;height:2px;margin-left:-1px}</style>
+            <div><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR4AWP4z8Dwn4Hh/38AD/kD/dtv74kAAAAASUVORK5CYII="></div>"#,
+            "filtered_clipped_image.html",
+            40,
+            40,
+        );
+        assert_eq!(px_at(&e, 0, 0), (191, 0, 63));
+        assert_eq!(px_at(&e, 1, 0), (63, 0, 191));
+        assert_eq!(px_at(&e, 2, 0), (255, 255, 255));
+    }
+
+    #[test]
     fn generated_images_use_separate_intrinsic_sizes_and_pixels() {
         let e = load_rendered(
             r#"<!doctype html><style>body{margin:0}

@@ -2127,6 +2127,10 @@ impl Engine {
             // sources before layout and share them with the CSS image cache.
             let mut urls = Vec::new();
             for (&id, cs) in &computed {
+                // The cascade propagates display:none to descendants.
+                if cs.display_none {
+                    continue;
+                }
                 for (origin, pseudo) in [
                     (layout::BoxOrigin::Before(id), cs.before.as_deref()),
                     (layout::BoxOrigin::After(id), cs.after.as_deref()),
@@ -2135,16 +2139,7 @@ impl Engine {
                         .filter(|p| !p.display_none)
                         .and_then(|p| p.content_image_url())
                     {
-                        let mut parent = Some(id);
-                        while let Some(node) = parent {
-                            if computed.get(&node).is_some_and(|s| s.display_none) {
-                                break;
-                            }
-                            parent = d.get(node).parent;
-                        }
-                        if parent.is_none() {
-                            urls.push((origin, src));
-                        }
+                        urls.push((origin, src));
                     }
                 }
             }

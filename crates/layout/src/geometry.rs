@@ -221,6 +221,7 @@ fn order_subtree(
         let boundary = style.is_some_and(|s| {
             matches!(s.position, Position::Fixed | Position::Sticky)
                 || ((s.position != Position::Static || item_parent) && s.z_index.is_some())
+                || crate::contains_paint(s)
                 || s.opacity < 1.0
                 || s.transform.is_some()
                 || s.translate.is_some()

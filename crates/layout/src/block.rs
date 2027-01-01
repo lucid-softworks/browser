@@ -392,7 +392,9 @@ fn layout_block_beside_floats(
             _ => None,
         };
     }
-    if !matches!(position_of(boxx, styles), style::Position::Static) {
+    let establishes_cb = position_of(boxx, styles) != style::Position::Static
+        || style_of(boxx, styles).is_some_and(crate::contains_paint);
+    if establishes_cb {
         child_ctx.positioned = boxx.dimensions.padding_box();
         child_ctx.defer_stretch = definite_content_h.is_none();
     }
@@ -550,7 +552,7 @@ fn layout_block_beside_floats(
     // block for absolutes) is known. `child_ctx.positioned` was captured before this box's height
     // was resolved, so recompute the padding box here — otherwise `bottom`/`right` anchoring would
     // see a zero-height/zero-width containing block.
-    let resolve_ctx = if !matches!(position_of(boxx, styles), style::Position::Static) {
+    let resolve_ctx = if establishes_cb {
         Ctx {
             positioned: boxx.dimensions.padding_box(),
             defer_stretch: false,
@@ -1537,7 +1539,9 @@ pub(crate) fn shift_in_flow_box(
     }
     boxx.dimensions.content.x += dx;
     boxx.dimensions.content.y += dy;
-    let positioned = inside_positioned || position != style::Position::Static;
+    let positioned = inside_positioned
+        || position != style::Position::Static
+        || style_of(boxx, styles).is_some_and(crate::contains_paint);
     for child in &mut boxx.children {
         shift_in_flow_box(child, dx, dy, positioned, styles);
     }

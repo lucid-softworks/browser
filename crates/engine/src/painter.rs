@@ -1323,18 +1323,43 @@ pub(crate) fn paint_box_opacity(
                             target.y += y.round() as i32;
                             fb.clip = Some(intersect_clip(saved, dst));
                         }
-                        if opacity >= 0.999 && b.style.image_filters.is_none() {
-                            if !video.as_mut().is_some_and(|v| v.reserve(fb, *node, target)) {
-                                fb.blit_rgba(target, &img.rgba, img.w, img.h);
+                        let plain = opacity >= 0.999 && b.style.image_filters.is_none();
+                        let reserved =
+                            plain && video.as_mut().is_some_and(|v| v.reserve(fb, *node, target));
+                        if !reserved {
+                            let raster = !b.style.is_svg
+                                && !canvas_bitmaps.contains_key(node)
+                                && img.svg_bytes.is_none()
+                                && img.w > 0
+                                && img.h > 0;
+                            let scaled;
+                            let (dst, pixels, w, h) = if raster
+                                && (target.w != img.w as i32 || target.h != img.h as i32)
+                            {
+                                let viewport = Rect {
+                                    x: 0,
+                                    y: 0,
+                                    w: fb.width as i32,
+                                    h: fb.height as i32,
+                                };
+                                let visible =
+                                    intersect_clip(Some(intersect_clip(fb.clip, viewport)), target);
+                                scaled = scaled_pixels(img, target, dst, visible);
+                                (visible, &scaled, visible.w as u32, visible.h as u32)
+                            } else {
+                                (target, &img.rgba, img.w, img.h)
+                            };
+                            if plain {
+                                fb.blit_rgba(dst, pixels, w, h);
+                            } else {
+                                fb.blit_rgba_with(dst, pixels, w, h, |c| {
+                                    image_sample(
+                                        c,
+                                        b.style.image_filters.as_deref().unwrap_or_default(),
+                                        opacity,
+                                    )
+                                });
                             }
-                        } else {
-                            fb.blit_rgba_with(target, &img.rgba, img.w, img.h, |c| {
-                                image_sample(
-                                    c,
-                                    b.style.image_filters.as_deref().unwrap_or_default(),
-                                    opacity,
-                                )
-                            });
                         }
                         if corners {
                             fb.pop_corners();

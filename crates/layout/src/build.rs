@@ -377,7 +377,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             .is_some_and(|v| v == "none"),
         visited_link: cs.visited_link,
         display_block: cs.display_block,
-        clips_overflow: cs.overflow_scrollport,
+        clips_overflow: cs.overflow_scrollport || crate::contains_paint(cs),
         text_ellipsis: cs
             .extra_properties
             .get("text-overflow")
