@@ -407,7 +407,11 @@ fn subgrid_column_sizes(
         s.column_gap
     };
     let half = (gap - parent_gap) * 0.5;
+    // Track indices are local to this subgrid. Map them to physical
+    // edges before adding decoration and passing contributions upward.
+    let reversed = reversed_axis(s, true);
     let extra = |col: usize| {
+        let col = if reversed { count - col - 1 } else { col };
         let left = if col == 0 {
             d.padding.left + d.margin.left + d.border.left
         } else {
@@ -590,6 +594,16 @@ fn subgrid_row_edges(
         }
     }
     sizes
+}
+
+fn consume_subgrid_edges(tracks: &mut [f32], reversed: bool, start: f32, end: f32) {
+    let (first, last) = if reversed { (end, start) } else { (start, end) };
+    if let Some(size) = tracks.first_mut() {
+        *size = (*size - first).max(0.);
+    }
+    if let Some(size) = tracks.last_mut() {
+        *size = (*size - last).max(0.);
+    }
 }
 
 // A subgrid shares line centers with the parent. Different gutter widths
@@ -1345,12 +1359,12 @@ pub(crate) fn layout_grid(
         inherited_y = names;
         add_local_names(&mut inherited_y, &cs, vertical);
         let d = &boxx.dimensions;
-        if let Some(first) = heights.first_mut() {
-            *first = (*first - d.padding.top - d.border.top - d.margin.top).max(0.);
-        }
-        if let Some(last) = heights.last_mut() {
-            *last = (*last - d.padding.bottom - d.border.bottom - d.margin.bottom).max(0.);
-        }
+        consume_subgrid_edges(
+            &mut heights,
+            reversed_axis(&cs, false),
+            d.padding.top + d.border.top + d.margin.top,
+            d.padding.bottom + d.border.bottom + d.margin.bottom,
+        );
         subgrid_gap(
             &mut heights,
             gap,
@@ -1375,12 +1389,12 @@ pub(crate) fn layout_grid(
         // The outer lines coincide with the parent's. Consume the item's
         // padding, borders and margins at the two outside edges only.
         let d = &boxx.dimensions;
-        if let Some(first) = widths.first_mut() {
-            *first = (*first - d.padding.left - d.border.left - d.margin.left).max(0.);
-        }
-        if let Some(last) = widths.last_mut() {
-            *last = (*last - d.padding.right - d.border.right - d.margin.right).max(0.);
-        }
+        consume_subgrid_edges(
+            &mut widths,
+            reversed_axis(&cs, true),
+            d.padding.left + d.border.left + d.margin.left,
+            d.padding.right + d.border.right + d.margin.right,
+        );
         subgrid_gap(
             &mut widths,
             gap,
