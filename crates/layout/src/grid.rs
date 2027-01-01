@@ -2509,7 +2509,14 @@ fn named_placement(
         while left > 0 {
             line = line.saturating_add(step);
             if line < 1 || line > lines.len() as i32 {
-                return Some(line.clamp(1, lines.len() as i32));
+                // Every implicit line in the search direction matches the name.
+                let remaining = (left - 1).min(style::MAX_GRID_TRACKS) as i32;
+                let target = line.saturating_add(step * remaining);
+                return Some(if target < 1 {
+                    target.saturating_sub(lines.len() as i32 + 1)
+                } else {
+                    target
+                });
             }
             if lines[line as usize - 1].iter().any(|n| n == name) {
                 left -= 1;
@@ -2546,6 +2553,22 @@ fn resolve_relative_track(track: style::TrackSize, basis: Option<f32>) -> style:
     use style::TrackSize::*;
     match track {
         Calc { pct, offset } => basis.map_or(Auto, |size| Px((pct * size / 100. + offset).max(0.))),
+        PercentRange(min, max) => {
+            let floor = min
+                .resolve_px(basis.unwrap_or_default())
+                .unwrap_or_default()
+                .max(0.);
+            if basis.is_none() && !matches!(max, style::InsetValue::Length(_)) {
+                MinAuto(floor)
+            } else {
+                FixedRange(
+                    floor,
+                    max.resolve_px(basis.unwrap_or_default())
+                        .unwrap_or_default()
+                        .max(floor),
+                )
+            }
+        }
         MaxIntrinsicPct(p) => MaxIntrinsic(basis.unwrap_or_default() * p / 100.),
         FitContentPct(p) => basis.map_or(MaxContent, |size| FitContent(size * p / 100.)),
         _ => track,
@@ -2955,7 +2978,7 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
     for (i, t) in tracks.iter().enumerate() {
         match t {
             style::TrackSize::Px(v) => fixed += v,
-            style::TrackSize::Pct(p) => fixed += space * (p / 100.0),
+            style::TrackSize::Pct(p) => fixed += avail * (p / 100.0),
             style::TrackSize::Fr(f) => fr_total += f,
             style::TrackSize::MinFr(min, f) => {
                 fixed += min;
@@ -2963,11 +2986,6 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
                     fr_total += f;
                     floors.push((*min, *f));
                 }
-            }
-            style::TrackSize::PercentRange { min, pct, offset } => {
-                // Percentages use the content box before subtracting gutters.
-                fixed += min;
-                caps.push((avail * pct / 100. + offset - min).max(0.));
             }
             style::TrackSize::Capped(limit) => caps.push(*limit),
             style::TrackSize::FixedRange(min, max) => {
@@ -2980,7 +2998,8 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
                 fixed += base;
                 caps.push((*limit - base).max(0.));
             }
-            style::TrackSize::Calc { .. }
+            style::TrackSize::PercentRange(..)
+            | style::TrackSize::Calc { .. }
             | style::TrackSize::FitContentPct(_)
             | style::TrackSize::MaxIntrinsicPct(_)
             | style::TrackSize::FitContent(_)
@@ -3035,15 +3054,13 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
         .map(|(i, t)| match t {
             style::TrackSize::Px(v) => *v,
             style::TrackSize::AutoCapped(limit) => (minima[i] + share).min(limit.max(minima[i])),
-            style::TrackSize::Pct(p) => space * (p / 100.0),
+            style::TrackSize::Pct(p) => avail * (p / 100.0),
             style::TrackSize::Fr(f) => fr_unit * f,
             style::TrackSize::MinFr(min, f) => min.max(fr_unit * f),
-            style::TrackSize::PercentRange { min, pct, offset } => {
-                (min + share).min((avail * pct / 100. + offset).max(*min))
-            }
             style::TrackSize::Capped(limit) => share.min(*limit),
             style::TrackSize::FixedRange(min, max) => (min + share).min(*max),
-            style::TrackSize::Calc { .. }
+            style::TrackSize::PercentRange(..)
+            | style::TrackSize::Calc { .. }
             | style::TrackSize::FitContentPct(_)
             | style::TrackSize::MaxIntrinsicPct(_)
             | style::TrackSize::FitContent(_)
@@ -3284,14 +3301,13 @@ pub(crate) fn resolve_row_heights(
             .enumerate()
             .map(|(i, t)| match t {
                 style::TrackSize::Px(v) => *v,
-                style::TrackSize::Calc { .. }
+                style::TrackSize::PercentRange(..)
+                | style::TrackSize::Calc { .. }
                 | style::TrackSize::FitContentPct(_)
                 | style::TrackSize::MaxIntrinsicPct(_)
                 | style::TrackSize::Pct(_) => content_rows[i],
                 style::TrackSize::Fr(_) | style::TrackSize::MaxContentFr(_) => content_rows[i],
-                style::TrackSize::MinFr(min, _) | style::TrackSize::PercentRange { min, .. } => {
-                    min.max(content_rows[i])
-                }
+                style::TrackSize::MinFr(min, _) => min.max(content_rows[i]),
                 style::TrackSize::Capped(limit)
                 | style::TrackSize::AutoCapped(limit)
                 | style::TrackSize::FixedRange(_, limit) => *limit,
@@ -3586,6 +3602,23 @@ pub(crate) fn item_min_width(
 mod track_tests {
     use super::resolve_tracks;
     use style::TrackSize::{AutoCapped, Capped, Fr};
+
+    #[test]
+    fn percentage_bounds_use_the_content_box_before_gutters() {
+        use style::{InsetValue::Percent, TrackSize::*};
+        let tracks = [Pct(50.), PercentRange(Percent(5.), Percent(10.)), Fr(1.)];
+        assert_eq!(
+            super::resolve_unmeasured_grid_tracks(&tracks, 200., 10., 3),
+            [100., 20., 60.]
+        );
+        assert_eq!(
+            super::resolve_relative_track(
+                PercentRange(style::InsetValue::Length(30.), Percent(6.5)),
+                Some(200.)
+            ),
+            FixedRange(30., 30.)
+        );
+    }
 
     #[test]
     fn fractional_minima_reserve_space_before_caps_and_freeze_when_needed() {

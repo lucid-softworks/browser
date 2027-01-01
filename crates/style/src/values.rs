@@ -286,12 +286,8 @@ pub enum TrackSize {
     },
     FitContentPct(f32),
     MaxIntrinsicPct(f32),
-    /// A minmax track whose upper bound needs the grid's percentage basis.
-    PercentRange {
-        min: f32,
-        pct: f32,
-        offset: f32,
-    },
+    /// A minmax track with one or two percentage-dependent bounds.
+    PercentRange(InsetValue, InsetValue),
     /// minmax(<length>, <length>) with a nonzero minimum.
     FixedRange(f32, f32),
     /// minmax(auto, <length>)

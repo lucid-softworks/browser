@@ -678,13 +678,8 @@ pub(crate) fn sample_grid_effect(
         }
         value.clone()
     });
-    interpolate_css(name, &a, &b, sample.progress, style.font_size).unwrap_or_else(|| {
-        if sample.progress < 0.5 {
-            a
-        } else {
-            b
-        }
-    })
+    interpolate_css(name, &a, &b, sample.progress, style.font_size)
+        .unwrap_or(if sample.progress < 0.5 { a } else { b })
 }
 
 /// A paused animation starts at local time zero. Sample registered length

@@ -1208,6 +1208,19 @@ pub(crate) fn parse_track_size_fs(tok: &str, font_size: f32) -> Option<TrackSize
                 return (p >= 0. && p.is_finite()).then_some(TrackSize::MaxIntrinsicPct(p));
             }
         }
+        if (min.contains('%') || max.contains('%')) && !max.trim().ends_with("fr") {
+            let bound = |value: &str| {
+                let value = value.trim();
+                if let Some(p) = parse_percent(value) {
+                    return (p.is_finite() && p >= 0.).then_some(InsetValue::Percent(p));
+                }
+                if value.contains('%') {
+                    return crate::lengths::parse_calc_percent(value, font_size);
+                }
+                length(value).map(InsetValue::Length)
+            };
+            return Some(TrackSize::PercentRange(bound(min)?, bound(max)?));
+        }
         let min = length(min.trim())?;
         if !min.is_finite() || min < 0. {
             return None;
@@ -1220,29 +1233,6 @@ pub(crate) fn parse_track_size_fs(tok: &str, font_size: f32) -> Option<TrackSize
         }
         if max.trim() == "min-content" {
             return Some(TrackSize::MinIntrinsic(min));
-        }
-        if max.contains('%') {
-            if let Some(pct) = max
-                .trim()
-                .strip_suffix('%')
-                .and_then(|p| p.parse::<f32>().ok())
-            {
-                return (pct.is_finite() && pct >= 0.).then_some(TrackSize::PercentRange {
-                    min,
-                    pct,
-                    offset: 0.,
-                });
-            }
-            if let InsetValue::Calc { pct, px } =
-                crate::lengths::parse_calc_percent(max.trim(), font_size)?
-            {
-                return Some(TrackSize::PercentRange {
-                    min,
-                    pct,
-                    offset: px,
-                });
-            }
-            return None;
         }
         if let Some(limit) = parse_length_fs(max.trim(), font_size) {
             if !limit.is_finite() || limit < 0. {
