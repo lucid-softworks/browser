@@ -4150,11 +4150,11 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
 
     #[test]
     fn clamped_headline_with_positioned_pseudo_keeps_line_limit() {
-        let mut e = load_rendered(
+        let mut e = load_rendered_with_inter(
             r#"<!doctype html><style>
             div { width:200px; display:flex; flex-direction:column }
             a { display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical;
-                overflow:hidden; font:20px/26px Arial }
+                overflow:hidden; font:20px/26px sans-serif }
             a::after { content:""; position:absolute; inset:0 }
             </style><div><a>This headline has so many words it should be clipped after three
             lines and the rest is hidden from sight entirely</a></div>"#,
@@ -7774,9 +7774,21 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
     /// Load `html`, size the viewport, render, and return the engine (with a built layout cache).
     #[cfg(test)]
     fn load_rendered(html: &str, name: &str, w: u32, h: u32) -> Engine {
+        load_rendered_in(Engine::new(), html, name, w, h)
+    }
+
+    // Exact line-box and baseline assertions need identical ascent and descent on every OS.
+    fn load_rendered_with_inter(html: &str, name: &str, w: u32, h: u32) -> Engine {
+        let font = SystemFont::from_bytes(
+            include_bytes!("../../desktop/assets/Inter-Regular.ttf").to_vec(),
+        )
+        .unwrap();
+        load_rendered_in(Engine::with_font(Some(font)), html, name, w, h)
+    }
+
+    fn load_rendered_in(mut e: Engine, html: &str, name: &str, w: u32, h: u32) -> Engine {
         let path = std::env::temp_dir().join(name);
         std::fs::write(&path, html).unwrap();
-        let mut e = Engine::new();
         e.set_viewport(w, h, 1.0);
         assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
         let _ = e.render();
@@ -11497,11 +11509,11 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
 
     #[test]
     fn scrolling_past_auto_content_anchors_once_across_reflows() {
-        let mut e = load_rendered(
+        let mut e = load_rendered_with_inter(
             r#"<!doctype html><style>
             body { margin:0;height:2400px }
             section { display:flex }
-            article { padding-bottom:10px;overflow:hidden;font:16px/20px Arial }
+            article { padding-bottom:10px;overflow:hidden;font:16px/22px sans-serif }
             main { height:100%;display:inline-flex;align-items:center }
             div { width:200px;height:246px;contain:content }
             aside { content-visibility:auto;display:flex;width:240px;height:100%;
@@ -11535,11 +11547,11 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
 
     #[test]
     fn skipped_flex_items_supply_intrinsic_height_until_percentages_resolve() {
-        let mut e = load_rendered(
+        let mut e = load_rendered_with_inter(
             r#"<!doctype html><style>
             body { margin:0 }
             section { display:flex }
-            article { padding-bottom:10px;overflow:hidden;font:16px/20px Arial }
+            article { padding-bottom:10px;overflow:hidden;font:16px/22px sans-serif }
             main { height:100%;display:inline-flex;align-items:center }
             div { width:200px;height:246px;contain:content }
             aside { content-visibility:hidden;contain-intrinsic-size:240px 251px;
