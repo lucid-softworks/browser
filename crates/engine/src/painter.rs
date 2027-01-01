@@ -1235,9 +1235,9 @@ pub(crate) fn paint_box_opacity(
                                 .max(edge.left + pad.left)
                                 .max(edge.right + pad.right)
                                 .max(edge.bottom + pad.bottom);
-                            save_rounded_corners(fb, dst, (radius - inset) * xf.a.abs())
+                            fb.push_corners(dst, (radius - inset) * xf.a.abs())
                         } else {
-                            Vec::new()
+                            false
                         };
                         let mut target = dst;
                         if b.style.image_fit.is_some() && dst.w > 0 && dst.h > 0 {
@@ -1261,7 +1261,9 @@ pub(crate) fn paint_box_opacity(
                                 )
                             });
                         }
-                        restore_rounded_corners(fb, corners);
+                        if corners {
+                            fb.pop_corners();
+                        }
                         fb.clip = saved;
                     }
                     None => {
@@ -1329,7 +1331,7 @@ pub(crate) fn paint_box_opacity(
     // what hides `overflow:hidden` content — including the `width:1px;overflow:hidden` "screen
     // reader only" idiom whose text would otherwise leak and disrupt layout.
     let saved_clip = fb.clip;
-    let mut corners = Vec::new();
+    let mut corners = false;
     let swaps_axes = xf.a.abs() < 1e-4 && xf.d.abs() < 1e-4;
     if b.style.clips_overflow && (axis || swaps_axes) {
         let pb = b.dimensions.padding_box();
@@ -1339,7 +1341,7 @@ pub(crate) fn paint_box_opacity(
             let edges = b.dimensions.border;
             let inset = edges.top.max(edges.bottom).max(edges.left).max(edges.right);
             let scale = if axis { xf.a.abs() } else { xf.c.abs() };
-            corners = save_rounded_corners(fb, r, (radius - inset) * scale);
+            corners = fb.push_corners(r, (radius - inset) * scale);
         }
     }
     for child in &b.children {
@@ -1412,7 +1414,9 @@ pub(crate) fn paint_box_opacity(
             }
         }
     }
-    restore_rounded_corners(fb, corners);
+    if corners {
+        fb.pop_corners();
+    }
     fb.clip = outer_clip;
     // Interpolate with the backdrop once, after all children have painted.
     if let Some(layer) = layer {
@@ -1438,7 +1442,8 @@ fn blur_backdrop(fb: &mut Framebuffer, dst: Rect, radius: f32, sigma: f32, opaci
     if area.w == 0 || area.h == 0 || sigma <= 0. {
         return;
     }
-    let corners = save_rounded_corners(fb, dst, radius);
+    fb.finish_paint();
+    let corners = fb.push_corners(dst, radius);
     let stride = fb.stride as usize;
     let start = area.y as usize * stride + area.x as usize * 4;
     let row_bytes = area.w as usize * 4;
@@ -1460,7 +1465,9 @@ fn blur_backdrop(fb: &mut Framebuffer, dst: Rect, radius: f32, sigma: f32, opaci
             }
         }
     }
-    restore_rounded_corners(fb, corners);
+    if corners {
+        fb.pop_corners();
+    }
 }
 
 struct Backdrop {
@@ -1489,6 +1496,7 @@ impl Backdrop {
         if length == 0 {
             return None;
         }
+        fb.finish_paint();
         let mut pixels = Vec::with_capacity(length);
         for y in area.y..area.y + area.h {
             let start = y as usize * fb.stride as usize + area.x as usize * 4;
@@ -1547,60 +1555,6 @@ impl Backdrop {
             }
         });
     }
-}
-
-fn restore_rounded_corners(fb: &mut Framebuffer, corners: Vec<(usize, [u8; 4], f32)>) {
-    // Restore the part of the parent outside the curve. Saving just the
-    // affected corner pixels keeps this independent of the panel's length.
-    for (i, before, coverage) in corners {
-        for (channel, old) in fb.pixels[i..i + 4].iter_mut().zip(before) {
-            *channel = (old as f32 + (*channel as f32 - old as f32) * coverage).round() as u8;
-        }
-    }
-}
-
-fn save_rounded_corners(fb: &Framebuffer, r: Rect, radius: f32) -> Vec<(usize, [u8; 4], f32)> {
-    let radius = radius.min(r.w.min(r.h) as f32 * 0.5);
-    let mut saved = Vec::new();
-    if radius <= 0. {
-        return saved;
-    }
-    let visible = intersect_clip(
-        fb.clip,
-        Rect {
-            x: 0,
-            y: 0,
-            w: fb.width as i32,
-            h: fb.height as i32,
-        },
-    );
-    let right = r.x.saturating_add(r.w);
-    let bottom = r.y.saturating_add(r.h);
-    let size = radius.ceil() as i32;
-    let mid_x = r.x + r.w / 2;
-    let mid_y = r.y + r.h / 2;
-    for (y0, y1) in [
-        (r.y, (r.y + size).min(mid_y)),
-        ((bottom - size).max(mid_y), bottom),
-    ] {
-        for y in y0.max(visible.y)..y1.min(visible.y + visible.h) {
-            let dy = (radius - (y - r.y).min(bottom - y - 1) as f32 - 0.5).max(0.);
-            for (x0, x1) in [
-                (r.x, (r.x + size).min(mid_x)),
-                ((right - size).max(mid_x), right),
-            ] {
-                for x in x0.max(visible.x)..x1.min(visible.x + visible.w) {
-                    let dx = (radius - (x - r.x).min(right - x - 1) as f32 - 0.5).max(0.);
-                    let coverage = (radius + 0.5 - dx.hypot(dy)).clamp(0., 1.);
-                    if coverage < 1. {
-                        let i = y as usize * fb.stride as usize + x as usize * 4;
-                        saved.push((i, fb.pixels[i..i + 4].try_into().unwrap(), coverage));
-                    }
-                }
-            }
-        }
-    }
-    saved
 }
 
 /// Intersect an optional existing clip rect with `r` (both device px) for nested overflow clipping.
@@ -2089,6 +2043,7 @@ pub(crate) fn paint_widget(
 /// testing each pixel center for inclusion (consistent winding). Also handles diagonal
 /// joins between differently colored border sides.
 pub(crate) fn fill_quad(fb: &mut Framebuffer, pts: [(f32, f32); 4], c: Color) {
+    fb.finish_paint();
     let xs = [pts[0].0, pts[1].0, pts[2].0, pts[3].0];
     let ys = [pts[0].1, pts[1].1, pts[2].1, pts[3].1];
     let minx = xs.iter().cloned().fold(f32::MAX, f32::min).floor().max(0.0) as i32;
@@ -2364,6 +2319,9 @@ pub(crate) fn paint_gradient_fill(
     let sample = gradient_sampler(grad, dst);
     let vertical =
         matches!(grad, style::Gradient::Linear { angle_deg, .. } if angle_deg % 180.0 == 0.0);
+    if !vertical {
+        fb.finish_paint();
+    }
     // Horizontal gradients have the same source colors on every scanline.
     // Blend separately because the backdrop and rounded clip can vary by row.
     if y1 - y0 > 1
@@ -2851,6 +2809,10 @@ pub(crate) fn draw_text_spaced(
     fill: Option<&dyn Fn(i32, i32) -> Color>,
 ) -> f32 {
     let mut draw = |pen: f32, baseline_y: f32, g: &paint::GlyphBitmap| {
+        if !italic && fill.is_none() {
+            fb.draw_glyph(pen as i32, baseline_y as i32, g, color);
+            return;
+        }
         for row in 0..g.height {
             // Synthesize a 14-degree slant about the baseline. Interpolate
             // coverage across columns so the shear preserves thin strokes

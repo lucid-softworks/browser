@@ -320,6 +320,7 @@ pub struct Engine {
     /// size/repeat/position), keyed by element or pseudo-element. Rebuilt each layout (`update_bg_image_bitmaps`).
     fixed_bg_scroll: Option<f32>,
     transparent_canvas: bool,
+    gpu_paint: bool,
     bg_bitmaps: HashMap<layout::BoxOrigin, DecodedImage>,
     /// The root/body `background-image` propagated to the viewport (CSS background propagation),
     /// composed at the full viewport size. Painted on the canvas after the background color; the

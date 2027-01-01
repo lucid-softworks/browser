@@ -192,7 +192,7 @@ impl Commands {
 impl Worker {
     pub fn spawn(
         repaint: Arc<dyn Fn() + Send + Sync>,
-        picture_in_picture: bool,
+        windowed: bool,
         interactive: bool,
     ) -> std::io::Result<Self> {
         let interrupt = Arc::new(Mutex::new(None));
@@ -208,7 +208,7 @@ impl Worker {
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let tab = Tab::new(worker_mailbox.clone(), repaint.clone(),picture_in_picture);
+                    let tab = Tab::new(worker_mailbox.clone(), repaint.clone(), windowed);
                     if interactive {
                         let repaint = repaint.clone();
                         let prompts = worker_mailbox.clone();
@@ -376,7 +376,7 @@ impl Tab {
     fn new(
         mailbox: Arc<Mutex<Mailbox>>,
         repaint: Arc<dyn Fn() + Send + Sync>,
-        picture_in_picture: bool,
+        windowed: bool,
     ) -> Self {
         static FONT: std::sync::OnceLock<engine::SystemFont> = std::sync::OnceLock::new();
         let font = FONT.get_or_init(|| {
@@ -387,7 +387,8 @@ impl Tab {
         engine.set_audio_output(crate::audio::open);
         engine.enable_background_media();
         engine.set_video_waker(repaint.clone());
-        if picture_in_picture {
+        if windowed {
+            engine.set_gpu_paint(std::env::var_os("BROWSER_SOFTWARE_PAINT").is_none());
             engine.enable_picture_in_picture();
         }
         engine.defer_startup_tasks();

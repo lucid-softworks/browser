@@ -83,6 +83,7 @@ impl Capture {
         if area.w <= 0 || area.h <= 0 {
             return false;
         }
+        fb.finish_paint();
         for y in area.y..area.y + area.h {
             let start = y as usize * fb.stride as usize + area.x as usize * 4;
             fb.pixels[start..start + area.w as usize * 4].fill(0);

@@ -14,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 maudio = "0.1.16"
 browser-identity = { path = "../identity" }
-engine = { path = "../engine" }
+engine = { path = "../engine", features = ["gpu-paint"] }
 # The reusable window/input/GPU toolkit stays behind this desktop-shell boundary.
 rune = { git = "https://github.com/anomalyco/rune", rev = "1dba3423fd1f1904553422e7814700f817abe8af", default-features = false, features = ["embedded-fonts", "accessibility", "dbus", "metal-backend", "tooling"] }
 
