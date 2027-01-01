@@ -10,7 +10,11 @@ use swash::{
 impl SystemFont {
     pub(crate) fn text_metrics(&self, text: &str, px: f32, weight: f32) -> Option<TextMetrics> {
         let mut metrics = TextMetrics::default();
-        if let Some(line) = self.font.base.horizontal_line_metrics(px) {
+        if let Some(line) = self
+            .font
+            .base()
+            .and_then(|font| font.horizontal_line_metrics(px))
+        {
             metrics.ascent = line.ascent;
             metrics.descent = -line.descent;
         }
@@ -70,10 +74,9 @@ impl SystemFont {
                     .chars()
                     .all(char::is_whitespace);
                 for glyph in cluster.glyphs {
-                    if glyph.id >= face.base.glyph_count() {
+                    let Some(b) = face.glyph_bounds(glyph.id, px) else {
                         continue;
-                    }
-                    let b = face.base.metrics_indexed(glyph.id, px).bounds;
+                    };
                     if !whitespace && b.width > 0. && b.height > 0. {
                         let min = Point::new(metrics.width + glyph.x + b.xmin, glyph.y + b.ymin);
                         let max = Point::new(min.x + b.width, min.y + b.height);

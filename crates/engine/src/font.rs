@@ -241,8 +241,9 @@ const FALLBACK_CANDIDATES: &[&str] = &[
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 const FALLBACK_CANDIDATES: &[&str] = &[];
 
-/// The shared, lazily-loaded fallback font chain (parsed once for the whole process). Web-font
-/// faces and the system font both consult it for glyphs they lack.
+/// The shared, lazily-loaded fallback font chain (read once for the whole process). Web-font
+/// faces and the system font both consult it for glyphs they lack. Broad faces hold tens of
+/// thousands of glyphs, so outlines are decoded per glyph rather than when the chain loads.
 fn fallback_fonts() -> &'static [Face] {
     use std::sync::OnceLock;
     static FONTS: OnceLock<Vec<Face>> = OnceLock::new();
@@ -250,14 +251,14 @@ fn fallback_fonts() -> &'static [Face] {
         fallback_paths()
             .into_iter()
             .filter_map(|path| std::fs::read(path).ok())
-            .filter_map(Face::load)
+            .filter_map(Face::on_demand)
             .collect()
     })
 }
 
 struct Face {
     sfnt_len: usize,
-    base: std::sync::Arc<fontdue::Font>,
+    base: std::sync::OnceLock<Option<std::sync::Arc<fontdue::Font>>>,
     variable: Option<std::sync::Arc<OutlineFont>>,
     outline: Option<std::sync::Arc<OutlineFont>>,
 }
@@ -271,10 +272,60 @@ impl Face {
         Some(Self {
             sfnt_len,
             outline: outline.clone(),
-            base: std::sync::Arc::new(base),
+            base: Some(std::sync::Arc::new(base)).into(),
             variable: outline.filter(|font| font.has_weight_axis()),
         })
     }
+
+    /// Keep the SFNT and read its tables when a glyph is needed.
+    fn on_demand(bytes: Vec<u8>) -> Option<Self> {
+        let sfnt_len = bytes.len();
+        let outline = std::sync::Arc::new(OutlineFont::new(bytes)?);
+        Some(Self {
+            sfnt_len,
+            base: std::sync::OnceLock::new(),
+            variable: outline.has_weight_axis().then(|| outline.clone()),
+            outline: Some(outline),
+        })
+    }
+
+    /// The fully parsed face. An on-demand face parses every glyph here, so prefer its outline.
+    fn base(&self) -> Option<&std::sync::Arc<fontdue::Font>> {
+        self.base
+            .get_or_init(|| {
+                let bytes = self.outline.as_ref()?.bytes();
+                fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
+                    .ok()
+                    .map(std::sync::Arc::new)
+            })
+            .as_ref()
+    }
+
+    /// The outline of a face whose glyphs have not all been parsed.
+    fn unparsed(&self) -> Option<&OutlineFont> {
+        self.outline
+            .as_deref()
+            .filter(|_| self.base.get().is_none())
+    }
+
+    /// The unhinted ink box of a glyph. `None` if the face has no such glyph.
+    fn glyph_bounds(&self, id: u16, px: f32) -> Option<fontdue::OutlineBounds> {
+        if let Some(font) = self.unparsed() {
+            return font.glyph_bounds(id, px);
+        }
+        let font = self.base()?;
+        (id < font.glyph_count()).then(|| font.metrics_indexed(id, px).bounds)
+    }
+
+    fn advance(&self, id: u16, px: f32) -> f32 {
+        match self.unparsed() {
+            Some(font) => font.advance(id, px, 400., &Default::default()),
+            None => self
+                .base()
+                .map_or(0., |font| font.metrics_indexed(id, px).advance_width),
+        }
+    }
+
     fn scaled_outline(&self, ch: char) -> Option<(&OutlineFont, u16)> {
         let id = self.lookup_glyph_index(ch);
         if id == 0 {
@@ -284,7 +335,56 @@ impl Face {
     }
 
     fn lookup_glyph_index(&self, ch: char) -> u16 {
-        self.base.lookup_glyph_index(ch)
+        match self.unparsed() {
+            Some(font) => font.glyph_index(ch),
+            None => self.base().map_or(0, |font| font.lookup_glyph_index(ch)),
+        }
+    }
+}
+
+#[test]
+fn on_demand_faces_match_fully_parsed_faces() {
+    let bundled = include_bytes!("../assets/noto-scripts/NotoSansGeorgian-Regular.ttf").to_vec();
+    let system = fallback_paths()
+        .into_iter()
+        .filter(|_| std::env::var_os("CHECK_SYSTEM_FONTS").is_some())
+        .filter_map(|path| std::fs::read(path).ok());
+    for bytes in std::iter::once(bundled).chain(system) {
+        let font = |face| SystemFont {
+            font: std::sync::Arc::new(face),
+            ranges: vec![],
+            subsets: vec![],
+            weight_range: (400, 400),
+            variants: vec![],
+        };
+        let parsed = font(Face::load(bytes.clone()).unwrap());
+        let lazy = font(Face::on_demand(bytes).unwrap());
+        let all = ('\0'..=char::MAX).filter(|&ch| {
+            let id = parsed.font.lookup_glyph_index(ch);
+            assert_eq!(lazy.font.lookup_glyph_index(ch), id, "{ch:?}");
+            id != 0
+        });
+        for (i, ch) in all.enumerate() {
+            assert_eq!(lazy.advance(ch, 15.), parsed.advance(ch, 15.), "{ch:?}");
+            if i % 37 == 0 || ch.is_whitespace() {
+                let ink = |font: &SystemFont| {
+                    font.rasterize(ch, 15.)
+                        .map(|g| (g.left, g.top, g.width, g.advance, g.coverage))
+                };
+                assert_eq!(ink(&lazy), ink(&parsed), "{ch:?}");
+            }
+        }
+        assert!(lazy.font.unparsed().is_some());
+        // Canvas text metrics also come from the outline.
+        let a = parsed.text_metrics("\u{10d0}\u{10d1}", 32., 400.).unwrap();
+        let b = lazy.text_metrics("\u{10d0}\u{10d1}", 32., 400.).unwrap();
+        assert_eq!(a.width, b.width);
+        assert_eq!(a.ink.is_some(), b.ink.is_some());
+        if let (Some(a), Some(b)) = (a.ink, b.ink) {
+            let near = |a: f32, b: f32| (a - b).abs() < 1.;
+            assert!(near(a.x, b.x) && near(a.y, b.y), "{a:?} {b:?}");
+            assert!(near(a.width, b.width) && near(a.height, b.height));
+        }
     }
 }
 
@@ -363,8 +463,10 @@ impl<'a> Fonts<'a> {
             .family(family)
             .face()
             .map_or(fallback, |face| face.for_weight(weight));
-        let bounds = font.font_for('x').base.metrics('x', px).bounds;
-        let height = bounds.ymin + bounds.height;
+        let height = font.font_for('x').base().map_or(0., |font| {
+            let bounds = font.metrics('x', px).bounds;
+            bounds.ymin + bounds.height
+        });
         if height > 0. {
             height
         } else {
@@ -424,15 +526,17 @@ impl<'a> Fonts<'a> {
 
 impl SystemFont {
     pub(crate) fn install_js_font(&self) {
-        js::set_parsed_font(self.font.base.clone());
+        if let Some(font) = self.font.base() {
+            js::set_parsed_font(font.clone());
+        }
     }
 
     /// Position of the alphabetic baseline within an em-sized line.
     /// Share positive or negative extra leading equally between both edges.
     pub(crate) fn em_baseline(&self, px: f32) -> f32 {
         self.font
-            .base
-            .horizontal_line_metrics(px)
+            .base()
+            .and_then(|font| font.horizontal_line_metrics(px))
             // Some faces encode the depth below the baseline as a
             // positive magnitude instead of a negative coordinate.
             .map(|m| (px + m.ascent - m.descent.abs()) * 0.5)
@@ -442,8 +546,8 @@ impl SystemFont {
 
     pub(crate) fn normal_descent(&self, px: f32) -> f32 {
         self.font
-            .base
-            .horizontal_line_metrics(px)
+            .base()
+            .and_then(|font| font.horizontal_line_metrics(px))
             .map(|metrics| (metrics.descent.abs() + metrics.line_gap * 0.5).ceil())
             .filter(|d| d.is_finite() && *d >= 0.)
             .unwrap_or(px * 0.2)
@@ -453,8 +557,8 @@ impl SystemFont {
         // Use the face's ascent, descent and line gap. Keep the previous fallback
         // for fonts without usable horizontal metrics.
         self.font
-            .base
-            .horizontal_line_metrics(px)
+            .base()
+            .and_then(|font| font.horizontal_line_metrics(px))
             // Align the alphabetic baseline and the bottom of the font
             // independently, as in text_baseline during painting.
             .map(|metrics| {
@@ -684,7 +788,7 @@ fn rectangular_ink_snaps_to_device_rows_without_changing_curves() {
 
 impl GlyphRasterizer for SystemFont {
     fn line_extents(&self, px: f32) -> Option<(f32, f32)> {
-        let m = self.font.base.horizontal_line_metrics(px)?;
+        let m = self.font.base()?.horizontal_line_metrics(px)?;
         (m.ascent > 0. && m.descent <= 0.).then_some((m.ascent, -m.descent))
     }
 
@@ -693,7 +797,12 @@ impl GlyphRasterizer for SystemFont {
         if face.variable.is_some() || !std::ptr::eq(face, self.font_for(right)) {
             return 0.;
         }
-        face.base.horizontal_kern(left, right, px).unwrap_or(0.)
+        if face.unparsed().is_some_and(|font| !font.has_kern_table()) {
+            return 0.;
+        }
+        face.base()
+            .and_then(|font| font.horizontal_kern(left, right, px))
+            .unwrap_or(0.)
     }
 
     fn shape_run(
@@ -716,7 +825,7 @@ impl GlyphRasterizer for SystemFont {
         let face = self.font_for(ch);
         let outline = face.outline.as_deref()?;
         let id = face.lookup_glyph_index(ch);
-        let advance = face.base.metrics_indexed(id, px).advance_width;
+        let advance = face.advance(id, px);
         hinted::rasterize(outline, id, px, advance, dx, true)
     }
 
@@ -729,12 +838,20 @@ impl GlyphRasterizer for SystemFont {
         }
         if let Some(outline) = face.outline.as_deref() {
             let id = face.lookup_glyph_index(ch);
-            let advance = face.base.metrics_indexed(id, px).advance_width;
+            let advance = face.advance(id, px);
             if let Some(bitmap) = hinted::rasterize(outline, id, px, advance, dx, false) {
                 return Some(bitmap);
             }
+            // Spaces have no ink. Do not parse a whole on-demand face to find that out.
+            if face.unparsed().is_some()
+                && outline
+                    .rasterize(id, px, 400., &Default::default())
+                    .is_none()
+            {
+                return None;
+            }
         }
-        let (m, mut coverage) = face.base.rasterize(ch, px);
+        let (m, mut coverage) = face.base()?.rasterize(ch, px);
         if m.width == 0 || m.height == 0 {
             return None;
         }
@@ -758,7 +875,7 @@ impl GlyphRasterizer for SystemFont {
         if let Some((font, id)) = face.scaled_outline(ch) {
             return font.advance(id, px, 400., &Default::default());
         }
-        face.base.metrics(ch, px).advance_width
+        face.advance(face.lookup_glyph_index(ch), px)
     }
 }
 
