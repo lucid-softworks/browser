@@ -212,6 +212,7 @@ pub(crate) fn edges_str(e: Edges) -> String {
 
 pub(crate) fn track_str(t: TrackSize) -> String {
     match t {
+        TrackSize::Ch { fallback, .. } => px(fallback),
         TrackSize::Calc { pct, offset } => format!(
             "calc({}% {} {})",
             num(pct),

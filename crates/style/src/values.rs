@@ -285,6 +285,11 @@ impl TrackBound {
 /// A grid track size.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TrackSize {
+    /// Font-relative width, with a fallback for hosts without a text measurer.
+    Ch {
+        count: f32,
+        fallback: f32,
+    },
     /// minmax(<length>, auto)
     MinAuto(f32),
     /// minmax(<length>, min-content)

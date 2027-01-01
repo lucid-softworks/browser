@@ -1174,6 +1174,12 @@ pub(crate) fn parse_track_size(tok: &str) -> Option<TrackSize> {
 
 pub(crate) fn parse_track_size_fs(tok: &str, font_size: f32) -> Option<TrackSize> {
     let t = tok.trim();
+    if let Some(count) = ch_count(t) {
+        return (count >= 0.).then_some(TrackSize::Ch {
+            count,
+            fallback: count * font_size * 0.5,
+        });
+    }
     let length = |value: &str| {
         let px = parse_length_fs(value, font_size)?;
         (px.is_finite() && (px >= 0. || value.starts_with("calc("))).then_some(px.max(0.))
@@ -3817,7 +3823,7 @@ pub(crate) fn apply_declaration(
             }
             // A percentage within a track uses the grid's own content
             // box. Do not resolve it against the parent during cascade.
-            let input = if val.contains('%') {
+            let input = if val.contains('%') || val.contains("ch") {
                 val
             } else {
                 value.as_deref().unwrap_or(val)

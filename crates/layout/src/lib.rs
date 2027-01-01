@@ -1649,6 +1649,20 @@ mod tests {
     }
 
     #[test]
+    fn inline_lane_width_accounts_for_every_possible_column_and_gaps() {
+        for template in ["repeat(4,auto)", "repeat(4,2ch)"] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc,grid,"style",&format!("display:inline grid-lanes;grid-template-columns:{template};gap:2px;font-size:20px"));
+            let item = doc.append_element(grid, "div");
+            set_attr(&mut doc, item, "style", "width:2ch;height:10px");
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 1280., 900., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&root, grid).width, 102., "{template}");
+        }
+    }
+
+    #[test]
     fn ch_width_and_margins_use_the_actual_zero_advance() {
         let mut doc = dom::Document::new();
         let term = doc.append_element(doc.root(), "div");

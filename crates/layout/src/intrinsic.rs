@@ -252,7 +252,7 @@ pub(crate) fn intrinsic_width_for(
         if !tracks.is_empty() {
             if let Some(width) = tracks
                 .iter()
-                .map(|t| match t {
+                .map(|t| match &crate::grid::font_track(*t, cs, measurer) {
                     style::TrackSize::Px(w) => Some(*w),
                     style::TrackSize::FixedRange(min, max) => {
                         Some(if minimum { *min } else { max.max(*min) })
@@ -263,6 +263,19 @@ pub(crate) fn intrinsic_width_for(
             {
                 return edges + width + gap * (tracks.len() - 1) as f32;
             }
+        }
+    }
+
+    if let Some(cs) = style_of(boxx, styles).filter(|cs| {
+        cs.grid_lanes
+            || (cs.display == style::Display::InlineGrid
+                && boxx
+                    .children
+                    .iter()
+                    .any(|item| style_of(item, styles).is_some_and(|s| s.grid_column.is_some())))
+    }) {
+        if let Some(width) = crate::grid::intrinsic_columns(boxx, cs, styles, measurer, minimum) {
+            return edges + width;
         }
     }
 

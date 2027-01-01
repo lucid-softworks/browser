@@ -418,10 +418,158 @@ impl LaneOccupancy {
     }
 }
 
-/// Lay out the grid items of `boxx`. Resolves `grid-template-columns`/`rows` into pixel tracks,
-/// places items row-major into cells (honoring explicit `grid-column`/`grid-row` start lines and
-/// spans where parsed), applies gaps, and positions each item's content within its cell.
-/// Unsupported: auto-flow `dense`, implicit-track sizing beyond an equal share.
+pub(crate) fn font_track(
+    t: style::TrackSize,
+    cs: &style::ComputedStyle,
+    measurer: &dyn TextMeasurer,
+) -> style::TrackSize {
+    if let style::TrackSize::Ch { count, fallback } = t {
+        let advance =
+            measurer.text_width("0", cs.font_size, cs.font_weight, cs.font_family.as_deref());
+        return style::TrackSize::Px(if advance > 0. {
+            count * advance
+        } else {
+            fallback
+        });
+    }
+    t
+}
+
+/// Measure content-based tracks before an inline grid has a containing width.
+/// An unplaced lane item contributes to every possible starting position.
+pub(crate) fn intrinsic_columns(
+    grid: &LayoutBox,
+    cs: &style::ComputedStyle,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+    minimum: bool,
+) -> Option<f32> {
+    use style::TrackSize::*;
+    let tracks = &cs.grid_template_columns;
+    let count = tracks.len();
+    if count == 0
+        || cs.grid_patterns[0]
+            .as_ref()
+            .is_some_and(|p| p.repeat.is_some())
+        || cs.grid_areas.is_some()
+        || cs.writing_mode != style::WritingMode::HorizontalTb
+        || !tracks.iter().all(|t| {
+            matches!(
+                t,
+                Auto | Fr(_) | MinContent | MaxContent | Px(_) | Ch { .. }
+            )
+        })
+    {
+        return None;
+    }
+    let mut sizes: Vec<_> = tracks
+        .iter()
+        .map(|&t| match font_track(t, cs, measurer) {
+            Px(w) => w,
+            _ => 0.,
+        })
+        .collect();
+    let mut cursor = 0;
+    let mut spans = Vec::new();
+    let mut lanes = (0f32, 0f32);
+    for child in grid
+        .children
+        .iter()
+        .filter(|item| !is_out_of_flow(item, styles))
+    {
+        let (start, span) =
+            placement_to_cell(style_of(child, styles).and_then(|s| s.grid_column), count);
+        if start.unwrap_or(0) + span > count {
+            return None;
+        }
+        let col = start.unwrap_or_else(|| if cursor + span <= count { cursor } else { 0 });
+        if !cs.grid_lanes && start.is_none() {
+            cursor = col + span;
+        }
+        let m = child.dimensions.margin;
+        let edges = m.left + m.right;
+        let floor = item_min_width(child, styles);
+        let max = intrinsic_width(child, styles, measurer).max(floor) + edges;
+        let min = if explicit_width(child, styles).is_some() {
+            max
+        } else {
+            crate::table::cell_min_content_width(child, styles, measurer).max(floor) + edges
+        };
+        if span > 1 {
+            spans.push((
+                span,
+                start.unwrap_or(col),
+                start.is_none() && cs.grid_lanes,
+                if minimum { min } else { max },
+            ));
+        } else if start.is_none() && cs.grid_lanes {
+            lanes.0 = lanes.0.max(min);
+            lanes.1 = lanes.1.max(max);
+        } else {
+            let amount = match tracks[col] {
+                Px(_) | Ch { .. } => continue,
+                MinContent => min,
+                MaxContent => max,
+                _ if minimum => min,
+                _ => max,
+            };
+            sizes[col] = sizes[col].max(amount);
+        }
+    }
+    for (size, t) in sizes.iter_mut().zip(tracks) {
+        let amount = match t {
+            Px(_) | Ch { .. } => continue,
+            MinContent => lanes.0,
+            MaxContent => lanes.1,
+            _ if minimum => lanes.0,
+            _ => lanes.1,
+        };
+        *size = size.max(amount);
+    }
+    spans.sort_by_key(|s| s.0);
+    for (span, col, anywhere, width) in spans {
+        let range = if anywhere {
+            0..=count - span
+        } else {
+            col..=col
+        };
+        let mut planned = sizes.clone();
+        for start in range {
+            let end = start + span;
+            let deficit =
+                width - cs.column_gap * (span - 1) as f32 - sizes[start..end].iter().sum::<f32>();
+            if deficit <= 0. {
+                continue;
+            }
+            let grow = |t: &style::TrackSize| !matches!(t, Px(_) | Ch { .. });
+            let n = tracks[start..end].iter().filter(|t| grow(t)).count();
+            for i in start..end {
+                if grow(&tracks[i]) {
+                    planned[i] = planned[i].max(sizes[i] + deficit / n as f32);
+                }
+            }
+        }
+        sizes = planned;
+    }
+    if !minimum {
+        let unit = tracks
+            .iter()
+            .zip(&sizes)
+            .filter_map(|(t, w)| match t {
+                Fr(f) if *f > 0. => Some(w / f.max(1.)),
+                _ => None,
+            })
+            .fold(0f32, f32::max);
+        for (t, w) in tracks.iter().zip(&mut sizes) {
+            if let Fr(f) = t {
+                *w = w.max(unit * f);
+            }
+        }
+    }
+    Some(sizes.iter().sum::<f32>() + cs.column_gap * (count - 1) as f32)
+}
+
+/// Resolve grid placement and track sizes, then lay out each item in its area.
 pub(crate) fn layout_grid(
     boxx: &mut LayoutBox,
     ctx: Ctx,
@@ -430,6 +578,17 @@ pub(crate) fn layout_grid(
     assigned_height: Option<f32>,
 ) -> f32 {
     let mut cs = style_of(boxx, styles).cloned().unwrap_or_default();
+    if let Some(original) = style_of(boxx, styles) {
+        for t in cs
+            .grid_template_columns
+            .iter_mut()
+            .chain(&mut cs.grid_template_rows)
+            .chain(&mut cs.grid_auto_columns)
+            .chain(&mut cs.grid_auto_rows)
+        {
+            *t = font_track(*t, original, measurer);
+        }
+    }
     let mut content = boxx.dimensions.content;
     let container_h = assigned_height
         .or_else(|| explicit_height(boxx, styles))
@@ -2552,6 +2711,7 @@ fn named_placement(
 fn resolve_relative_track(track: style::TrackSize, basis: Option<f32>) -> style::TrackSize {
     use style::TrackSize::*;
     match track {
+        Ch { fallback, .. } => Px(fallback),
         Calc { pct, offset } => basis.map_or(Auto, |size| Px((pct * size / 100. + offset).max(0.))),
         MinMax(min, max) => {
             use style::TrackBound as B;
@@ -3055,7 +3215,8 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
                 fixed += base;
                 caps.push((*limit - base).max(0.));
             }
-            style::TrackSize::MinMax(..)
+            style::TrackSize::Ch { .. }
+            | style::TrackSize::MinMax(..)
             | style::TrackSize::Calc { .. }
             | style::TrackSize::FitContentPct(_)
             | style::TrackSize::FitContent(_)
@@ -3115,7 +3276,8 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
             style::TrackSize::MinFr(min, f) => min.max(fr_unit * f),
             style::TrackSize::Capped(limit) => share.min(*limit),
             style::TrackSize::FixedRange(min, max) => (min + share).min(*max),
-            style::TrackSize::MinMax(..)
+            style::TrackSize::Ch { .. }
+            | style::TrackSize::MinMax(..)
             | style::TrackSize::Calc { .. }
             | style::TrackSize::FitContentPct(_)
             | style::TrackSize::FitContent(_)
@@ -3356,7 +3518,8 @@ pub(crate) fn resolve_row_heights(
             .enumerate()
             .map(|(i, t)| match t {
                 style::TrackSize::Px(v) => *v,
-                style::TrackSize::MinMax(..)
+                style::TrackSize::Ch { .. }
+                | style::TrackSize::MinMax(..)
                 | style::TrackSize::Calc { .. }
                 | style::TrackSize::FitContentPct(_)
                 | style::TrackSize::Pct(_) => content_rows[i],
