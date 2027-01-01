@@ -211,6 +211,33 @@ pub(crate) fn intrinsic_width_for(
             w + edges
         };
     }
+    // With both a preferred column width and count, max-content must
+    // accommodate all the columns and their intervening gutters.
+    if let Some((cs, width, count)) = style_of(boxx, styles)
+        .filter(|cs| {
+            !minimum
+                && !matches!(
+                    cs.display,
+                    style::Display::Grid
+                        | style::Display::InlineGrid
+                        | style::Display::Flex
+                        | style::Display::InlineFlex
+                )
+        })
+        .and_then(|cs| Some((cs, cs.column_width?, cs.column_count?)))
+    {
+        let count = count.max(1) as f32;
+        let preferred = width * count + (count - 1.) * cs.column_gap;
+        let spanner = boxx
+            .children
+            .iter()
+            .filter(|c| {
+                !is_out_of_flow(c, styles) && style_of(c, styles).is_some_and(|s| s.column_span_all)
+            })
+            .map(|child| intrinsic_width(child, styles, measurer))
+            .fold(0., f32::max);
+        return edges + preferred.max(spanner);
+    }
     if let Some(w) = boxx.textarea_width(measurer) {
         return w + edges;
     }

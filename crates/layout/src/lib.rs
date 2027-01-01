@@ -5356,6 +5356,29 @@ mod tests {
     }
 
     #[test]
+    fn flex_item_reserves_preferred_columns_and_discards_break_margins() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, parent, "style", "display:flex;align-items:start");
+        let columns = doc.append_element(parent, "div");
+        set_attr(
+            &mut doc,
+            columns,
+            "style",
+            "column-count:2;column-width:100px;column-gap:10px",
+        );
+        for rule in ["height:50px;margin-bottom:10px", "height:40px"] {
+            let item = doc.append_element(columns, "div");
+            set_attr(&mut doc, item, "style", rule);
+        }
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let columns = find_box(&tree, &|b| b.node == Some(columns)).unwrap();
+        assert_eq!(columns.dimensions.content.width, 210.);
+        assert!((columns.dimensions.content.height - 50.).abs() < 0.01);
+    }
+
+    #[test]
     fn multicol_places_children_in_side_by_side_columns() {
         // A `column-count: 2` box with two children separated by a column break lays them out side by
         // side (distinct x, same top), and its height is the tallest column (50), not the stacked sum.

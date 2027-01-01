@@ -1361,11 +1361,13 @@ pub(crate) fn layout_multicol(
                 let mut y = 0.;
                 for item in items.iter() {
                     let h = item.dimensions.margin_box().height;
-                    if h > mid {
+                    // A trailing margin at a column break is discarded.
+                    let required = h - item.dimensions.margin.bottom.max(0.);
+                    if required > mid {
                         used = n.saturating_add(1);
                         break;
                     }
-                    if y + h > mid {
+                    if y + required > mid {
                         used += 1;
                         y = 0.;
                     }
@@ -1380,7 +1382,8 @@ pub(crate) fn layout_multicol(
             let (mut column, mut y) = (0, 0.);
             for item in items.iter_mut() {
                 let rect = item.dimensions.margin_box();
-                if y + rect.height > high && column + 1 < n {
+                if y + rect.height - item.dimensions.margin.bottom.max(0.) > high && column + 1 < n
+                {
                     column += 1;
                     y = 0.;
                 }
