@@ -242,9 +242,11 @@ pub enum ScrollControl {
 /// An arena of nodes. Node 0 is always the [`NodeData::Document`] root.
 #[derive(Debug, Clone, Default)]
 pub struct Document {
-    /// The selected originating element of each scroller's marker group.
+    /// Relative positions of links in scroll-target groups during selector matching.
+    pub scroll_link_states: Arc<IndexMap<NodeId, std::cmp::Ordering>>,
     pub focused_scroll_control: Option<ScrollControl>,
     pub hovered_scroll_control: Option<ScrollControl>,
+    /// The selected originating element of each scroller's marker group.
     pub scroll_marker_targets: Arc<IndexMap<NodeId, NodeId>>,
     /// Current CSS transition samples, separate from author declarations.
     pub transition_samples: Arc<IndexMap<NodeId, IndexMap<String, String>>>,

@@ -323,6 +323,7 @@ pub(crate) enum Pseudo {
     /// Unrecognized syntax is an error in unforgiving DOM selector lists.
     Unknown,
     Target(Option<dom::NodeId>),
+    ScrollTarget(std::cmp::Ordering),
     Scope(Option<dom::NodeId>),
 }
 
@@ -1548,6 +1549,9 @@ pub(crate) fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<(Pseudo, Spe
         "popover-open" => Pseudo::PopoverOpen,
         // Best-effort never-match (parse cleanly, never match).
         "target" => Pseudo::Target(None),
+        "target-before" => Pseudo::ScrollTarget(std::cmp::Ordering::Less),
+        "target-current" => Pseudo::ScrollTarget(std::cmp::Ordering::Equal),
+        "target-after" => Pseudo::ScrollTarget(std::cmp::Ordering::Greater),
         "scope" => Pseudo::Scope(None),
         "host" => {
             if let Some(arg) = arg {
@@ -2857,6 +2861,7 @@ fn pseudo_matches(
         Pseudo::Is(list) | Pseudo::Where(list) => {
             list.iter().any(|s| match_selector(doc, id, s, cache))
         }
+        Pseudo::ScrollTarget(order) => doc.scroll_link_states.get(&id) == Some(order),
         Pseudo::Target(node) => node.or(doc.fragment_target()) == Some(id),
         Pseudo::Host(_) | Pseudo::NeverMatch | Pseudo::Unknown => false,
     }

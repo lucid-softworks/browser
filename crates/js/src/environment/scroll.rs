@@ -254,8 +254,21 @@ fn access(ctx: &mut Ctx, obj: Value, vertical: bool, set: bool, args: &[Value]) 
 fn update_marker_target(ctx: &mut Ctx, owner: NodeId, offset: (f32, f32)) {
     let state = host_state(ctx);
     let selected = crate::style_query::with_metric_styles(&state, None, |doc, styles| {
-        let s = styles.get(&owner)?;
-        s.marker_group.as_ref()?;
+        let mut targets = Vec::new();
+        if styles.get(&owner).is_some_and(|s| s.marker_group.is_some()) {
+            targets = style::overflow::marker_targets(doc, styles, owner);
+        }
+        for (_, target, scroller) in style::overflow::link_groups(doc, styles)
+            .into_iter()
+            .flatten()
+        {
+            if scroller == owner {
+                targets.push(target);
+            }
+        }
+        if targets.is_empty() {
+            return None;
+        }
         let rects = state.layout_rects.borrow();
         let &(left, top, w, h) = rects.get(&owner.0)?;
         let (old_x, old_y) = state
@@ -268,7 +281,7 @@ fn update_marker_target(ctx: &mut Ctx, owner: NodeId, offset: (f32, f32)) {
         let distance = |&(tx, ty, _, _): &(f32, f32, f32, f32)| {
             ((tx - x) / w.max(1.)).hypot((ty - y) / h.max(1.))
         };
-        style::overflow::marker_targets(doc, styles, owner)
+        targets
             .into_iter()
             .filter_map(|target| {
                 let rect = rects.get(&target.0)?;

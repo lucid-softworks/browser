@@ -2846,6 +2846,34 @@ mod tests {
     }
 
     #[test]
+    fn overflow_target_links_follow_their_scroller() {
+        let mut e = load_rendered(
+            r##"<!doctype html><style>
+          nav {scroll-target-group:auto}
+          a:target-current {color:green}
+          #port {height:100px;overflow:auto}
+          section {height:100px}
+          </style><nav><a id="one" href="#first">One</a><a id="two" href="#second">Two</a></nav>
+          <div id="port"><section id="first"></section><section id="second"></section></div>"##,
+            "scroll-links.html",
+            300,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector(':target-current').id"),
+            "one"
+        );
+        e.console_eval("port.scrollTop=100");
+        e.tick();
+        assert_eq!(e.console_eval("[one.matches(':target-before'),two.matches(':target-current'),getComputedStyle(two).color].join(';')"),"true;true;rgb(0, 128, 0)");
+        e.console_eval("two.removeAttribute('href')");
+        assert_eq!(
+            e.console_eval("document.querySelector(':target-current').id"),
+            "one"
+        );
+    }
+
+    #[test]
     fn overflow_marker_tracks_the_selected_child() {
         let mut e = load_rendered(
             r#"<!doctype html><style>

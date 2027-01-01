@@ -203,6 +203,85 @@ pub(crate) fn physical_axis(name: &str, mode: crate::WritingMode) -> &str {
     }
 }
 
+/// Resolve fragment links in tree order, stopping at nested target groups.
+/// The scroller containing the destination need not contain the navigation.
+pub fn link_groups(
+    doc: &dom::Document,
+    styles: &std::collections::HashMap<dom::NodeId, crate::ComputedStyle>,
+) -> Vec<Vec<(dom::NodeId, dom::NodeId, dom::NodeId)>> {
+    let group = |s: &crate::ComputedStyle| {
+        s.extra_properties
+            .get("scroll-target-group")
+            .is_some_and(|v| v == "auto")
+    };
+    let mut groups = Vec::new();
+    for (&owner, s) in styles {
+        if !group(s) || s.display_none {
+            continue;
+        }
+        let mut links = Vec::new();
+        let mut pending: Vec<_> = doc.get(owner).children.iter().rev().copied().collect();
+        while let Some(id) = pending.pop() {
+            let Some(s) = styles.get(&id).filter(|s| !s.display_none) else {
+                continue;
+            };
+            if !group(s) {
+                pending.extend(doc.get(id).children.iter().rev().copied());
+            }
+            let dom::NodeData::Element(el) = &doc.get(id).data else {
+                continue;
+            };
+            if el.tag != "a" {
+                continue;
+            }
+            let Some(target) = el
+                .attrs
+                .get("href")
+                .and_then(|href| href.strip_prefix('#'))
+                .and_then(|v| doc.find_fragment(v))
+            else {
+                continue;
+            };
+            let mut scroller = target;
+            while let Some(parent) = doc.get(scroller).parent {
+                scroller = parent;
+                if styles.get(&parent).is_some_and(|s| s.overflow_scrollport) {
+                    break;
+                }
+            }
+            links.push((id, target, scroller));
+        }
+        if !links.is_empty() {
+            groups.push(links);
+        }
+    }
+    groups
+}
+
+/// Use a transient document snapshot so selector queries and the cascade see
+/// the same group membership, including after href or ancestry changes.
+pub fn with_link_states(
+    doc: &dom::Document,
+    styles: &std::collections::HashMap<dom::NodeId, crate::ComputedStyle>,
+) -> Option<dom::Document> {
+    let groups = link_groups(doc, styles);
+    if groups.is_empty() {
+        return None;
+    }
+    let mut snapshot = doc.clone();
+    let states = std::sync::Arc::make_mut(&mut snapshot.scroll_link_states);
+    for links in groups {
+        let active = links
+            .iter()
+            .position(|&(_, target, owner)| doc.scroll_marker_targets.get(&owner) == Some(&target))
+            .unwrap_or(0);
+        for (i, (id, _, _)) in links.into_iter().enumerate() {
+            states.insert(id, i.cmp(&active));
+        }
+    }
+    Some(snapshot)
+}
+
 /// Marker ownership follows the flat sequence of descendants up to the
 /// next scroll container that generates an independent group.
 pub fn marker_targets(

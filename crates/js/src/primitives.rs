@@ -1800,7 +1800,16 @@ fn prim_element_matches(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn
     let node = arg_node(scope, &args, 0);
     let selectors = arg_str(scope, &args, 1);
     let state = host_state(scope);
-    match node.and_then(|id| style::element_matches(&state.doc.borrow(), id, &selectors)) {
+    let snapshot = selectors
+        .contains(":target-")
+        .then(|| {
+            crate::style_query::with_metric_styles(&state, None, style::overflow::with_link_states)
+        })
+        .flatten();
+    let doc = state.doc.borrow();
+    match node
+        .and_then(|id| style::element_matches(snapshot.as_ref().unwrap_or(&doc), id, &selectors))
+    {
         Some(matched) => rv.set_bool(matched),
         None => rv.set_null(),
     }

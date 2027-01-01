@@ -123,6 +123,20 @@ pub(crate) fn cascade_document(
         &index,
         &mut out,
     );
+    // Group membership depends on the computed scroll-target-group value.
+    if let Some(snapshot) = crate::overflow::with_link_states(doc, &out) {
+        out.clear();
+        cascade_node(
+            &snapshot,
+            snapshot.root(),
+            PathFilter::default(),
+            &initial,
+            &initial_vars,
+            false,
+            &index,
+            &mut out,
+        );
+    }
     if forced_colors_active() {
         apply_forced_colors(doc, doc.root(), false, (0, 0, 0), false, &mut out);
     }

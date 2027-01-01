@@ -157,7 +157,18 @@ fn select(ctx: &mut Ctx, cache: &QueryCache, id: NodeId, selector: &str, all: bo
     let unshadowed = matches!(host_get(ctx, "__shadowRootIds"), Undefined | Null);
     let reusable = all && unshadowed;
     let snapshot = {
-        let doc = state.doc.borrow();
+        let links = selector
+            .contains(":target-")
+            .then(|| {
+                crate::style_query::with_metric_styles(
+                    &state,
+                    None,
+                    style::overflow::with_link_states,
+                )
+            })
+            .flatten();
+        let borrowed = state.doc.borrow();
+        let doc = links.as_ref().unwrap_or(&borrowed);
         let target = doc.fragment_target();
         if !all && unshadowed {
             style::query_first(&doc, id, selector, target)
