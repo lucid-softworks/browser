@@ -88,6 +88,30 @@ pub(crate) fn alignment_offset(
     }
 }
 
+// An independent formatting context cannot share tracks. Size or style
+// containment alone does not establish one, but size query containers do.
+fn shares_grid_axis(s: &style::ComputedStyle, columns: bool) -> bool {
+    let props = &s.extra_properties;
+    let template = if columns {
+        "grid-template-columns"
+    } else {
+        "grid-template-rows"
+    };
+    props
+        .get(template)
+        .is_some_and(|v| v.split_whitespace().next() == Some("subgrid"))
+        && !props.get("contain").is_some_and(|v| {
+            v.split_whitespace()
+                .any(|t| matches!(t, "layout" | "paint" | "strict" | "content"))
+        })
+        && !props
+            .get("container-type")
+            .is_some_and(|v| matches!(v.as_str(), "size" | "inline-size"))
+        && !props
+            .get("content-visibility")
+            .is_some_and(|v| matches!(v.as_str(), "auto" | "hidden"))
+}
+
 /// A subgrid's orthogonal text can wrap against a definite row even
 /// while the parent column is under an intrinsic sizing constraint.
 fn orthogonal_contribution(
@@ -121,22 +145,12 @@ fn orthogonal_contribution(
         );
         return Some(probe.dimensions.border_box().width);
     }
-    if !s
-        .extra_properties
-        .get("grid-template-columns")
-        .is_some_and(|v| v.starts_with("subgrid"))
-    {
+    if !shares_grid_axis(s, true) {
         return None;
     }
     let height = match s.grid_template_rows.as_slice() {
         [style::TrackSize::Px(v)] => Some(*v),
-        _ if s
-            .extra_properties
-            .get("grid-template-rows")
-            .is_some_and(|v| v.starts_with("subgrid")) =>
-        {
-            inherited_height
-        }
+        _ if shares_grid_axis(s, false) => inherited_height,
         _ => s.height,
     };
     child
@@ -247,11 +261,7 @@ fn subgrid_column_sizes(
             cursor = local + span;
         }
         let any_lane = start.is_none() && s.grid_lanes;
-        if let Some(nested) = style.filter(|c| {
-            c.extra_properties
-                .get("grid-template-columns")
-                .is_some_and(|v| v.starts_with("subgrid"))
-        }) {
+        if let Some(nested) = style.filter(|c| shares_grid_axis(c, true)) {
             let mut contributions =
                 subgrid_column_sizes(child, nested, span, gap, styles, measurer);
             if reversed_axis(nested, true) != reversed_axis(s, true) {
@@ -1553,9 +1563,7 @@ pub(crate) fn layout_grid(
         };
         if p.col_span == 1
             && s.writing_mode == style::WritingMode::HorizontalTb
-            && s.extra_properties
-                .get("grid-template-rows")
-                .is_some_and(|v| v.starts_with("subgrid"))
+            && shares_grid_axis(s, false)
             && (s.grid_lanes
                 || (sub.children.len() <= p.row_span
                     && s.grid_template_columns
@@ -1593,12 +1601,7 @@ pub(crate) fn layout_grid(
             minima[p.col] = minima[p.col].max(size);
             maxima[p.col] = maxima[p.col].max(size);
         }
-        if s.writing_mode != style::WritingMode::HorizontalTb
-            || !s
-                .extra_properties
-                .get("grid-template-columns")
-                .is_some_and(|v| v.starts_with("subgrid"))
-        {
+        if s.writing_mode != style::WritingMode::HorizontalTb || !shares_grid_axis(s, true) {
             continue;
         }
         shared_columns = true;
@@ -1724,11 +1727,7 @@ pub(crate) fn layout_grid(
                 }
                 let child = &boxx.children[p.idx];
                 let s = style_of(child, styles);
-                if s.is_some_and(|c| {
-                    c.extra_properties
-                        .get("grid-template-columns")
-                        .is_some_and(|v| v.starts_with("subgrid"))
-                }) {
+                if s.is_some_and(|c| shares_grid_axis(c, true)) {
                     continue;
                 }
                 let m = child.dimensions.margin;
@@ -2004,13 +2003,7 @@ pub(crate) fn layout_grid(
         }
         if !row_lanes
             && style_of(item, styles).is_some_and(|s| {
-                s.extra_properties
-                    .get(if s.writing_mode == style::WritingMode::HorizontalTb {
-                        "grid-template-columns"
-                    } else {
-                        "grid-template-rows"
-                    })
-                    .is_some_and(|v| v.split_whitespace().next() == Some("subgrid"))
+                shares_grid_axis(s, s.writing_mode == style::WritingMode::HorizontalTb)
             })
         {
             let end = (p.col + p.col_span).min(num_cols);
@@ -2835,14 +2828,7 @@ pub(crate) fn layout_grid(
             height: ch,
         };
         if !column_lanes
-            && ccs
-                .extra_properties
-                .get(if ccs.writing_mode == style::WritingMode::HorizontalTb {
-                    "grid-template-rows"
-                } else {
-                    "grid-template-columns"
-                })
-                .is_some_and(|v| v.split_whitespace().next() == Some("subgrid"))
+            && shares_grid_axis(&ccs, ccs.writing_mode != style::WritingMode::HorizontalTb)
         {
             child.subgrid_rows = Some(Box::new(SubgridAxis {
                 sizes: row_heights[p.row..end_row].to_vec(),
@@ -3865,9 +3851,7 @@ pub(crate) fn resolve_row_heights(
             if let Some(sub) = style_of(child, styles).filter(|s| {
                 span > 1
                     && s.writing_mode == style::WritingMode::HorizontalTb
-                    && s.extra_properties
-                        .get("grid-template-rows")
-                        .is_some_and(|v| v.starts_with("subgrid"))
+                    && shares_grid_axis(s, false)
             }) {
                 let half = if sub.row_gap_normal {
                     0.

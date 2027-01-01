@@ -7237,6 +7237,33 @@ mod tests {
     }
 
     #[test]
+    fn subgrid_shares_tracks_only_inside_the_parent_formatting_context() {
+        for (rule, width) in [
+            ("contain:size", 30.),
+            ("contain:style", 30.),
+            ("contain:layout", 100.),
+            ("contain:paint", 100.),
+            ("container-type:inline-size", 100.),
+        ] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                grid,
+                "style",
+                "display:grid;grid-template-columns:30px 70px",
+            );
+            let sub = doc.append_element(grid, "div");
+            set_attr(&mut doc, sub, "style", &format!("display:grid;grid-column:span 2;grid-template-columns:subgrid;width:100px;{rule}"));
+            let item = doc.append_element(sub, "div");
+            set_attr(&mut doc, item, "style", "grid-column:1");
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&root, item).width, width, "{rule}");
+        }
+    }
+
+    #[test]
     fn grid_area_tracks_continue_into_implicit_auto_size_lists() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");
