@@ -595,6 +595,7 @@ fn subgrid_row_edges(
     s: &style::ComputedStyle,
     count: usize,
     parent_gap: f32,
+    nested_grid: bool,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Vec<f32> {
     let d = &sub.dimensions;
@@ -633,9 +634,25 @@ fn subgrid_row_edges(
             cursor += 1;
         }
         if !shares_grid_axis(item, false) {
+            // Direct items are measured in the parent's placement pass.
+            // Below that level, forward a definite single-track contribution
+            // with the intervening subgrids' edge and gutter adjustments.
+            if nested_grid && span == 1 {
+                if let Some(height) = explicit_height(child, styles) {
+                    let d = &child.dimensions;
+                    let outer = clamp_height(child, height, 0., styles)
+                        + d.padding.top
+                        + d.padding.bottom
+                        + d.border.top
+                        + d.border.bottom
+                        + d.margin.top
+                        + d.margin.bottom;
+                    sizes[row] = sizes[row].max(extra(row) + outer);
+                }
+            }
             continue;
         }
-        let mut nested = subgrid_row_edges(child, item, span, gap, styles);
+        let mut nested = subgrid_row_edges(child, item, span, gap, true, styles);
         if reversed_axis(item, false) != reversed_axis(s, false) {
             nested.reverse();
         }
@@ -2499,6 +2516,26 @@ pub(crate) fn layout_grid(
                     .all(|c| matches!(c.content, BoxContent::Text(_))))
         {
             intrinsic_width(child, styles, measurer)
+        } else if style_of(child, styles).is_some_and(|s| {
+            shares_grid_axis(s, false)
+                && !s.grid_lanes
+                && s.grid_template_columns.is_empty()
+                && s.writing_mode == style::WritingMode::HorizontalTb
+        }) {
+            // On the standalone axis each nested item contributes its
+            // unbreakable content and its own box edges together.
+            let d = &child.dimensions;
+            let nested = child
+                .children
+                .iter()
+                .filter(|c| !is_out_of_flow(c, styles))
+                .map(|c| {
+                    let m = c.dimensions.margin;
+                    crate::table::cell_min_content_width(c, styles, measurer) + m.left + m.right
+                })
+                .fold(0., f32::max);
+            crate::table::cell_min_content_width(child, styles, measurer)
+                .max(nested + d.padding.left + d.padding.right + d.border.left + d.border.right)
         } else if style_of(child, styles).is_some_and(is_flex_row) {
             // Text alone misses replaced flex items. Use the row's min-content
             // contributions, including definite image widths and flex bases.
@@ -5598,7 +5635,7 @@ pub(crate) fn resolve_row_heights(
                 };
                 // An unplaced item can land in any lane. Its maximum
                 // extra margin must include both sides at the same position.
-                let edge_sizes = subgrid_row_edges(child, sub, span, gap, styles);
+                let edge_sizes = subgrid_row_edges(child, sub, span, gap, false, styles);
                 let largest_extra = edge_sizes.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 // Item contributions already include their own descendants'
                 // edge sizes. Add only this subgrid's extra margins.

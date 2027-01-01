@@ -11784,6 +11784,64 @@ mod tests {
     }
 
     #[test]
+    fn nested_row_subgrid_minimum_includes_child_padding_and_text() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;grid-template-columns:min-content;grid-template-rows:40px 40px",
+        );
+        let sub = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            sub,
+            "style",
+            "display:grid;grid-template-rows:subgrid;grid-row:1/-1;padding:2px",
+        );
+        let child = doc.append_element(sub, "div");
+        set_attr(&mut doc, child, "style", "padding:12px");
+        doc.append_child(child, dom::NodeData::Text("Word".into()));
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let sub = find_box(&root, &|b| b.node == Some(sub)).unwrap();
+        assert!(sub.dimensions.content.width > 24.);
+        assert_eq!(
+            sub.dimensions.content.width,
+            sub.children[0].dimensions.border_box().width
+        );
+    }
+
+    #[test]
+    fn nested_auto_placed_subgrid_passes_fixed_height_through_row_gutters() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid-lanes;grid-template-rows:auto auto auto;gap:10px",
+        );
+        let mut parent = grid;
+        for _ in 0..2 {
+            parent = doc.append_element(parent, "div");
+            set_attr(
+                &mut doc,
+                parent,
+                "style",
+                "display:grid;grid-template-rows:subgrid;grid-row:span 3;gap:30px",
+            );
+        }
+        let child = doc.append_element(parent, "div");
+        set_attr(&mut doc, child, "style", "grid-row:2;height:40px");
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let grid = find_box(&root, &|b| b.node == Some(grid)).unwrap();
+        assert_eq!(grid.grid_geometry.as_ref().unwrap().tracks[1], [60.; 3]);
+    }
+
+    #[test]
     fn auto_placed_lane_subgrid_transfers_the_selected_row_to_standalone_columns() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");
