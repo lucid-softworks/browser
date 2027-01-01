@@ -85,7 +85,10 @@ impl FloatCtx {
     pub(crate) fn exclusions(&self, y: f32, height: f32) -> (f32, f32) {
         let y0 = y;
         let y1 = y + height.max(0.0);
-        let overlaps = |f: &FloatRect| f.right > f.left && f.top < y1 && f.bottom > y0;
+        // Even a zero-width float establishes an edge for a box
+        // extending past it via a negative margin. It takes no space
+        // from the normal band or from an oversized following float.
+        let overlaps = |f: &FloatRect| f.top < y1 && f.bottom > y0;
         let mut left = f32::NEG_INFINITY;
         let mut right = f32::INFINITY;
         for f in &self.lefts {
@@ -235,6 +238,16 @@ mod tests {
         inner.inherit_floats(&outer);
         assert_eq!(inner.place(425., 10., 0., style::Float::Right), (75., 0.));
         assert_eq!(inner.place(475., 10., 0., style::Float::Right), (25., 100.));
+    }
+
+    #[test]
+    fn zero_width_float_bounds_negative_margin_overflow() {
+        let mut floats = FloatCtx::new(20., 145.);
+        floats.place(0., 50., 0., style::Float::Left);
+        floats.place(25., 50., 50., style::Float::Right);
+        assert_eq!(floats.band(0., 50.), (20., 145.));
+        assert_eq!(floats.exclusions(0., 100.), (20., 120.));
+        assert_eq!(floats.exclusions(50., 50.), (f32::NEG_INFINITY, 120.));
     }
 
     #[test]
