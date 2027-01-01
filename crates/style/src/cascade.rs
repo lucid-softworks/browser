@@ -2144,7 +2144,7 @@ pub(crate) fn compute_element_style<'a>(
     // later, higher-specificity entries last so they win when applied in order.
     #[derive(Clone, Copy)]
     struct MatchEntry<'a> {
-        origin: u8, // 0 = UA, 1 = hints, 2 = :host, 3 = author, 4 = inline, 5+ = ::part
+        origin: u8, // 0 = UA, 1 = hints, 2 = :host, 3 = ::slotted, 4 = author, 5 = inline, 6+ = ::part
         specificity: u32,
         order: usize,
         decls: &'a [(String, String)],
@@ -2208,7 +2208,7 @@ pub(crate) fn compute_element_style<'a>(
                         } else if entry.compiled.targets_adopting_host() {
                             2
                         } else {
-                            3
+                            4
                         },
                         entry.compiled.specificity,
                         index.rules[entry.order].declarations.as_slice(),
@@ -2288,7 +2288,7 @@ pub(crate) fn compute_element_style<'a>(
                             *spec = (*spec).max(entry.compiled.specificity)
                         })
                         .or_insert((
-                            2,
+                            3,
                             entry.compiled.specificity,
                             index.rules[entry.order].declarations.as_slice(),
                             index.rules[entry.order].base_url.as_deref(),
@@ -2303,7 +2303,7 @@ pub(crate) fn compute_element_style<'a>(
     if let Some(parts) = el.attrs.get("part").filter(|_| !index.by_part.is_empty()) {
         let mut names: std::collections::HashSet<_> = parts.split_ascii_whitespace().collect();
         let mut current = node_id;
-        let mut level = 5u8;
+        let mut level = 6u8;
         while let Some(host) = doc
             .containing_shadow_root(current)
             .and_then(|r| doc.get(r).parent)
@@ -2410,7 +2410,7 @@ pub(crate) fn compute_element_style<'a>(
         // same origin/specificity, so the exact value is immaterial. Use MAX to keep the
         // "applied last" intent explicit.
         matches.push(MatchEntry {
-            origin: 4,
+            origin: 5,
             specificity: 0,
             order: usize::MAX,
             decls: &inline_decls,
@@ -2429,13 +2429,14 @@ pub(crate) fn compute_element_style<'a>(
     // Encapsulation order reverses for important declarations. Keep
     // specificity and source order intact within each tree scope.
     let important_order = |level: u8| match level {
-        5.. => (2, u8::MAX - level), // Outermost exposed parts first.
-        2 => (5, 0),                 // Inner :host
+        6.. => (2, u8::MAX - level), // Outermost exposed parts first.
+        3 => (6, 0),                 // Receiving slot
+        2 => (7, 0),                 // Inner :host
         _ => (level, 0),
     };
     let important_matches = matches
         .iter()
-        .any(|m| matches!(m.origin, 2 | 5..))
+        .any(|m| matches!(m.origin, 2 | 3 | 6..))
         .then(|| {
             let mut reversed = matches.clone();
             reversed.sort_by_key(|m| important_order(m.origin));

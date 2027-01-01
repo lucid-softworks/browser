@@ -7628,6 +7628,22 @@ mod tests {
     }
 
     #[test]
+    fn slotted_rules_outrank_host_defaults_and_reverse_for_important() {
+        let mut e = load_rendered(
+            r#"<!doctype html><x-strip><template shadowrootmode="open">
+            <style>::slotted(*) { color:green; background:green!important }</style>
+            <slot></slot></template>
+            <x-button id=action><template shadowrootmode="open">
+            <style>:host(#action) { color:red; background:red!important }</style>
+            <slot></slot></template>More</x-button></x-strip>"#,
+            "slotted_host_order.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval("var s=getComputedStyle(document.querySelector('x-button')); [s.color,s.backgroundColor].join('|')"),"rgb(0, 128, 0)|rgb(255, 0, 0)");
+    }
+
+    #[test]
     fn exported_parts_follow_names_aliases_and_encapsulation_order() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
