@@ -18,7 +18,7 @@ pub(crate) fn paint_box(
     clip_top: f32,
     clip_bottom: f32,
     images: &PageImages,
-    generated: &GeneratedImages,
+    generated_images: &GeneratedImages,
     video: &mut Option<media::Capture>,
     canvas_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     svg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
@@ -41,7 +41,7 @@ pub(crate) fn paint_box(
         clip_top,
         clip_bottom,
         images,
-        generated,
+        generated_images,
         video,
         canvas_bitmaps,
         svg_bitmaps,
@@ -388,6 +388,7 @@ fn ellipsize(
     font: &dyn GlyphRasterizer,
     px: f32,
     spacing: f32,
+    word_spacing: f32,
 ) -> String {
     let mut width = font.advance('…', px);
     let mut previous = None;
@@ -396,7 +397,13 @@ fn ellipsize(
             if let Some(left) = previous {
                 width += font.kerning(left, ch, px);
             }
-            width += font.advance(ch, px) + spacing;
+            width += font.advance(ch, px)
+                + spacing
+                + if matches!(ch, ' ' | '\u{a0}') {
+                    word_spacing
+                } else {
+                    0.
+                };
             previous = Some(ch);
         }
         if width > available {
@@ -423,7 +430,7 @@ pub(crate) fn paint_box_opacity(
     clip_top: f32,
     clip_bottom: f32,
     images: &PageImages,
-    generated: &GeneratedImages,
+    generated_images: &GeneratedImages,
     video: &mut Option<media::Capture>,
     canvas_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     svg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
@@ -470,7 +477,7 @@ pub(crate) fn paint_box_opacity(
                 0.,
                 r.h as f32,
                 images,
-                generated,
+                generated_images,
                 video,
                 canvas_bitmaps,
                 svg_bitmaps,
@@ -665,7 +672,49 @@ pub(crate) fn paint_box_opacity(
     // `visibility: hidden`/`collapse` keeps the box in layout (so children still position and the
     // run counter still advances below) but paints none of its OWN content. Children are recursed
     // regardless — `visibility` inherits, but a descendant can opt back in with `visibility: visible`.
+    let mut grid_colors = None;
     if !offscreen && opacity > 0.0 && b.style.visible {
+        // Captions take part in wrapper geometry, outside the table grid.
+        let mut border = border;
+        // CSS2 §10.6.1: padding and borders of a non-replaced inline
+        // start at the content area. Half-leading belongs to the line.
+        if matches!(b.content, layout::BoxContent::Text(_)) {
+            // Align the painted content area with the same baseline as the
+            // glyphs. Line height changes the half-leading, not the extent
+            // of an inline's background, padding or border.
+            let natural = b.style.normal_text_height.unwrap_or(b.style.font_size);
+            if let Some(height) = b.style.line_height {
+                // Use the same strut as the normal baseline. A named
+                // face includes its own leading, while the platform
+                // fallback uses the em box. Extra CSS leading is split
+                // equally above and below the painted content.
+                let strut = if b.style.normal_text_height.is_some()
+                    && fonts.family_face(b.style.font_family.as_deref()).is_some()
+                {
+                    natural
+                } else {
+                    b.style.font_size
+                };
+                border.y += (height - strut) * 0.5;
+            }
+            border.height += natural - b.dimensions.content.height;
+            // Use shared horizontal edges for adjacent inline backgrounds.
+            if axis && xf.a == 1. && b.style.background_color.is_some() {
+                let (x, _) = xf.apply(border.x, border.y);
+                border.width = (x + border.width).round() - x.round();
+            }
+        }
+        if b.style.is_table_cell && axis && xf.a == 1. && xf.d == 1. {
+            // Snap grid boundaries, not widths. Two adjacent half-pixel
+            // tracks must share the same physical edge.
+            let (x, y) = xf.apply(border.x, border.y);
+            border.width = (x + border.width).round() - x.round();
+            border.height = (y + border.height).round() - y.round();
+        }
+        if let Some((top, bottom)) = extras.and_then(|e| e.table_captions) {
+            border.y += top;
+            border.height = (border.height - top - bottom).max(0.);
+        }
         // In forced colors mode the cascade keeps a visited link's color/border as LinkText (so
         // getComputedStyle can't leak visited state); map that LinkText to VisitedText for painting.
         let vlink = |c: (u8, u8, u8)| {
@@ -723,7 +772,7 @@ pub(crate) fn paint_box_opacity(
         // (a) Background fills the border box: a gradient if set, else the solid color. When the box
         // carries a `mask-image`, the background is composited only through the mask's opaque pixels
         // (the icon technique: `background: currentColor; mask: url(icon.svg)`) — see `paint_masked_bg`.
-        if clipped.is_none() {
+        let paint_background = |fb: &mut Framebuffer| {
             let mask_cov = b.origin().and_then(|n| mask_bitmaps.get(&n));
             if let Some(cov) = mask_cov {
                 if let Some((r, g, bl)) = b.style.background_color {
@@ -778,6 +827,12 @@ pub(crate) fn paint_box_opacity(
                     .as_ref()
                     .filter(|_| mask_cov.is_none())
                 {
+                    // The default background positioning area is the padding box.
+                    let border = if b.dimensions.border_box() == border {
+                        b.dimensions.padding_box()
+                    } else {
+                        border
+                    };
                     if let Some(([w, h], (x, y))) = ex.gradient_tile.filter(|_| axis) {
                         let width = resolve_bg_len(w, border.width).unwrap_or(border.width);
                         let height = resolve_bg_len(h, border.height).unwrap_or(border.height);
@@ -843,11 +898,30 @@ pub(crate) fn paint_box_opacity(
                     paint_gradient_fill(fb, xf, border, radius, grad, opacity, axis);
                 }
             }
+        };
+        if clipped.is_none() {
+            if let Some(cells) = extras.and_then(|ex| ex.table_cell_clips.as_deref()) {
+                // A track shares a single image origin across its cells.
+                // Border spacing belongs to the table's background alone.
+                let saved = fb.clip;
+                for cell in cells {
+                    let clip = xf_rect(
+                        xf,
+                        border.x + cell.x,
+                        border.y + cell.y,
+                        cell.width,
+                        cell.height,
+                    );
+                    fb.clip = Some(intersect_clip(saved, clip));
+                    paint_background(fb);
+                }
+                fb.clip = saved;
+            } else {
+                paint_background(fb);
+            }
         }
-        // (b) Borders. For a collapsed table CELL, draw single shared 1px lines: left/top at the
-        // border-box edges and right/bottom at the OUTER edge coordinate, so a cell's right line and
-        // its flush neighbour's left line land on the same device pixel (a clean single-line grid,
-        // not a doubled/gapped pair). Otherwise: the normal four filled edge rects.
+        // (b) Borders. Collapsed cells reserve half of each winning
+        // stroke in layout and paint it centered on the shared grid line.
         let e = b.dimensions.border;
         let (r, g, b_channel) = b.style.border_color;
         let colors = b
@@ -870,59 +944,32 @@ pub(crate) fn paint_box_opacity(
                     a: scale_alpha(c.a, opacity),
                 }
             });
-        let bc = colors[0];
+        // A missing side (including a sliced inline edge) has no join.
+        // Its computed color must not change how the other sides snap.
+        let widths = [e.top, e.right, e.bottom, e.left];
+        let mut painted = colors.iter().zip(widths).filter(|(_, w)| *w > 0.);
+        let bc = painted.next().map_or(colors[0], |(color, _)| *color);
         let collapsed_cell = b.style.is_table_cell
             && b.style.border_collapse == style::BorderCollapse::Collapse
             && (e.top > 0.0 || e.right > 0.0 || e.bottom > 0.0 || e.left > 0.0);
         if collapsed_cell {
-            let lw = 1.0f32; // single hairline regardless of declared width (simplified resolution)
-                             // left + top at the border-box edges
-            fill_box(
-                fb,
-                xf,
-                border.x,
-                border.y,
-                lw,
-                border.height + lw,
-                0.0,
-                bc,
-                axis,
-            );
-            fill_box(
-                fb,
-                xf,
-                border.x,
-                border.y,
-                border.width + lw,
-                lw,
-                0.0,
-                bc,
-                axis,
-            );
-            // right + bottom at the OUTER edge coordinate (coincides with the neighbour's left/top)
-            fill_box(
-                fb,
-                xf,
-                border.x + border.width,
-                border.y,
-                lw,
-                border.height + lw,
-                0.0,
-                bc,
-                axis,
-            );
-            fill_box(
-                fb,
-                xf,
-                border.x,
-                border.y + border.height,
-                border.width + lw,
-                lw,
-                0.0,
-                bc,
-                axis,
-            );
-        } else if radius == 0. && colors.iter().any(|c| *c != bc) {
+            grid_colors = Some(colors);
+        } else if radius == 0.
+            && (painted.any(|(c, _)| *c != bc)
+                || b.style
+                    .border_styles
+                    .iter()
+                    .zip(widths)
+                    .any(|(kind, width)| {
+                        width > 0.
+                            && matches!(
+                                kind,
+                                style::BorderStyle::Groove
+                                    | style::BorderStyle::Ridge
+                                    | style::BorderStyle::Double
+                            )
+                    }))
+        {
             // Adjacent differently colored borders meet along the diagonal between
             // outer and inner corners. A zero-size box collapses each side into a
             // triangle, as used for dropdown arrows with transparent side borders.
@@ -940,10 +987,58 @@ pub(crate) fn paint_box_opacity(
                 xf.apply(right - e.right, bottom - e.bottom),
                 xf.apply(x + e.left, bottom - e.bottom),
             ];
-            for (i, thickness) in [e.top, e.right, e.bottom, e.left].into_iter().enumerate() {
+            for (i, thickness) in widths.into_iter().enumerate() {
                 if thickness > 0. && colors[i].a != 0 {
                     let j = (i + 1) % 4;
-                    fill_quad(fb, [outer[i], outer[j], inner[j], inner[i]], colors[i]);
+                    let point = |k: usize, t: f32| {
+                        (
+                            outer[k].0 + (inner[k].0 - outer[k].0) * t,
+                            outer[k].1 + (inner[k].1 - outer[k].1) * t,
+                        )
+                    };
+                    let mut stripe = |start, end, color| {
+                        fill_quad(
+                            fb,
+                            [
+                                point(i, start),
+                                point(j, start),
+                                point(j, end),
+                                point(i, end),
+                            ],
+                            color,
+                        )
+                    };
+                    let color = colors[i];
+                    match b.style.border_styles[i] {
+                        style::BorderStyle::Double if thickness >= 3. => {
+                            let fraction = (thickness / 3.).round() / thickness;
+                            stripe(0., fraction, color);
+                            stripe(1. - fraction, 1., color);
+                        }
+                        kind @ (style::BorderStyle::Groove | style::BorderStyle::Ridge)
+                            if thickness >= 2. =>
+                        {
+                            // Opposing bevels meet halfway through the border.
+                            let dark = |c: u8| ((c as u16 * 2) / 3) as u8;
+                            let light = |c: u8| ((c as u16 * 2 + 255) / 3) as u8;
+                            let low = Color {
+                                r: dark(color.r),
+                                g: dark(color.g),
+                                b: dark(color.b),
+                                ..color
+                            };
+                            let high = Color {
+                                r: light(color.r),
+                                g: light(color.g),
+                                b: light(color.b),
+                                ..color
+                            };
+                            let inset = (kind == style::BorderStyle::Groove) == matches!(i, 0 | 3);
+                            stripe(0., 0.5, if inset { low } else { high });
+                            stripe(0.5, 1., if inset { high } else { low });
+                        }
+                        _ => stripe(0., 1., color),
+                    }
                 }
             }
         } else if axis
@@ -1061,7 +1156,9 @@ pub(crate) fn paint_box_opacity(
             // Draw the run in the same face layout measured it with: the first `font-family` that
             // names a loaded `@font-face`, else the system font. Drawing in the system font instead
             // would mis-render any web-font text (e.g. a fallback face whose 'F' glyph spells PASS).
-            let font = fonts.pick(b.style.font_family.as_deref(), b.style.font_weight);
+            let font = fonts
+                .pick(b.style.font_family.as_deref(), b.style.font_weight)
+                .with_kerning(b.style.kerning);
             let (dx, dy) = xf.apply(content.x, content.y);
             if dy < clip_bottom {
                 // Scale font size by the affine's average linear magnitude so scale() enlarges text.
@@ -1090,8 +1187,8 @@ pub(crate) fn paint_box_opacity(
                     a: scale_alpha(alpha, opacity),
                 };
                 let x = dx;
-                let baseline =
-                    dy + text_baseline(&font, fs, b.style.line_height.map(|v| v * scale));
+                let ascent = font.line_baseline(s, b.style.font_size, b.style.line_height) * scale;
+                let baseline = (dy + ascent).round();
                 // Selection highlight: if this run (identified by its DFS index) has a selected
                 // character sub-range, fill a rect behind those glyphs BEFORE drawing the text so the
                 // glyphs stay legible on top. Advance widths use the SAME scaled font size +
@@ -1107,7 +1204,13 @@ pub(crate) fn paint_box_opacity(
                             if i == cs {
                                 hx0 = pen;
                             }
-                            pen += font.advance(ch, fs) + ls;
+                            pen += font.advance(ch, fs)
+                                + ls
+                                + if matches!(ch, ' ' | '\u{a0}') {
+                                    b.style.word_spacing * scale
+                                } else {
+                                    0.
+                                };
                             if i + 1 == ce {
                                 break;
                             }
@@ -1159,7 +1262,16 @@ pub(crate) fn paint_box_opacity(
                 // continue to use the original text and its full advance.
                 let shortened = ellipsis_end
                     .filter(|end| dx + content.width * sx > *end)
-                    .map(|end| ellipsize(s, end - dx, &font, fs, b.style.letter_spacing * scale));
+                    .map(|end| {
+                        ellipsize(
+                            s,
+                            end - dx,
+                            &font,
+                            fs,
+                            b.style.letter_spacing * scale,
+                            b.style.word_spacing * scale,
+                        )
+                    });
                 if let Some(layers) = &b.style.text_shadows {
                     for shadow in layers.iter().rev() {
                         let c = shadow.color;
@@ -1183,6 +1295,7 @@ pub(crate) fn paint_box_opacity(
                                 font.synthetic_bold(),
                                 b.style.italic,
                                 b.style.letter_spacing * scale,
+                                b.style.word_spacing * scale,
                                 None,
                                 None,
                                 shadow.blur > 0.,
@@ -1202,10 +1315,22 @@ pub(crate) fn paint_box_opacity(
                         }
                     }
                 }
-                let mut underline = b
-                    .style
-                    .underline
-                    .then(|| Underline::new(b.style.underline_style, baseline, fs, scale));
+                let mut underline = b.style.underline.then(|| {
+                    // A propagated decoration remains on the originating
+                    // baseline when the current run is raised or lowered.
+                    let line = b.style.underline_style;
+                    let raise = if line.propagated {
+                        match b.style.vertical_align {
+                            style::VerticalAlign::Raise(value) => value * scale,
+                            style::VerticalAlign::Super => fs * 0.3,
+                            style::VerticalAlign::Sub => -fs * 0.3,
+                            _ => 0.,
+                        }
+                    } else {
+                        0.
+                    };
+                    Underline::new(line, baseline + raise, fs, scale)
+                });
                 let end_x = draw_run_with_fill(
                     fb,
                     &font,
@@ -1217,6 +1342,7 @@ pub(crate) fn paint_box_opacity(
                     font.synthetic_bold(),
                     b.style.italic,
                     b.style.letter_spacing * scale,
+                    b.style.word_spacing * scale,
                     text_background,
                     underline.as_mut().filter(|_| b.style.skip_ink),
                     false,
@@ -1251,7 +1377,12 @@ pub(crate) fn paint_box_opacity(
                             b: c.b,
                             a: scale_alpha(c.a, opacity),
                         });
-                        line.paint(fb, x - b.style.underline_leading * scale, end_x, color);
+                        line.paint(
+                            fb,
+                            x - b.style.underline_leading * scale,
+                            end_x.min(ellipsis_end.unwrap_or(f32::INFINITY)),
+                            color,
+                        );
                     }
                     if b.style.line_through {
                         let my = (baseline - fs * 0.3).round() as i32;
@@ -1329,7 +1460,9 @@ pub(crate) fn paint_box_opacity(
                         axis,
                     ),
                     _ => {
-                        let font = fonts.pick(b.style.font_family.as_deref(), b.style.font_weight);
+                        let font = fonts
+                            .pick(b.style.font_family.as_deref(), b.style.font_weight)
+                            .with_kerning(b.style.kerning);
                         let baseline =
                             dy + text_baseline(&font, fs, b.style.line_height.map(|v| v * scale));
                         draw_run(
@@ -1379,7 +1512,15 @@ pub(crate) fn paint_box_opacity(
         }
 
         // (d) Replaced image content: blit the decoded pixels into the content rect, scaled.
-        if let layout::BoxContent::Image(node) = &b.content {
+        let image_node = match &b.content {
+            layout::BoxContent::Image(id) => Some(*id),
+            layout::BoxContent::Marker(_) => match b.origin() {
+                Some(layout::BoxOrigin::Marker(id)) => Some(id),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(ref node) = image_node {
             let dst = image_rect(xf, content.x, content.y, content.width, content.height);
             let transformed = !axis || xf.a < 0. || xf.d < 0.;
             if transformed || dst.y < clip_bottom as i32 {
@@ -1387,13 +1528,17 @@ pub(crate) fn paint_box_opacity(
                 // rasterized subtree bitmap, everything else to a decoded <img>. All composite
                 // identically.
                 let bitmap = match b.origin() {
-                    Some(origin @ (layout::BoxOrigin::Before(_) | layout::BoxOrigin::After(_))) => {
-                        generated.get(&origin).map(|(_, image)| image.as_ref())
-                    }
+                    Some(
+                        origin @ (layout::BoxOrigin::BeforeImage(..)
+                        | layout::BoxOrigin::AfterImage(..)
+                        | layout::BoxOrigin::Marker(_)),
+                    ) => generated_images
+                        .get(&origin)
+                        .map(|(_, image)| image.as_ref()),
                     _ => svg_bitmaps
                         .get(node)
                         .or_else(|| {
-                            generated
+                            generated_images
                                 .get(&layout::BoxOrigin::Element(*node))
                                 .map(|(_, image)| image.as_ref())
                         })
@@ -1424,8 +1569,9 @@ pub(crate) fn paint_box_opacity(
                             fb.clip = Some(intersect_clip(saved, dst));
                         }
                         let plain = opacity >= 0.999 && b.style.image_filters.is_none();
-                        let reserved =
-                            plain && video.as_mut().is_some_and(|v| v.reserve(fb, *node, target));
+                        let reserved = plain
+                            && b.node.is_some()
+                            && video.as_mut().is_some_and(|v| v.reserve(fb, *node, target));
                         if !reserved {
                             let raster = !b.style.is_svg
                                 && !canvas_bitmaps.contains_key(node)
@@ -1466,6 +1612,8 @@ pub(crate) fn paint_box_opacity(
                         }
                         fb.clip = saved;
                     }
+                    // An untouched canvas has a transparent bitmap.
+                    None if b.style.is_canvas => {}
                     None => {
                         let ph = Color {
                             r: 140,
@@ -1534,7 +1682,11 @@ pub(crate) fn paint_box_opacity(
     let mut corners = false;
     let swaps_axes = xf.a.abs() < 1e-4 && xf.d.abs() < 1e-4;
     if b.style.has_overflow_clip() && (axis || swaps_axes) {
-        let pb = b.dimensions.padding_box();
+        let mut pb = b.dimensions.padding_box();
+        if let Some((top, bottom)) = extras.and_then(|e| e.table_captions) {
+            pb.y += top;
+            pb.height = (pb.height - top - bottom).max(0.);
+        }
         let mut r = xf_rect(xf, pb.x, pb.y, pb.width, pb.height);
         let mut axes = b.style.overflow_clip_axes();
         if swaps_axes {
@@ -1572,7 +1724,12 @@ pub(crate) fn paint_box_opacity(
             corners = fb.push_corners(r, (radius - inset) * scale);
         }
     }
+    let grid_clip = fb.clip;
     for child in &b.children {
+        // Caption boxes are siblings of the grid inside the wrapper.
+        if child.style.extras.as_ref().is_some_and(|e| e.is_caption) {
+            fb.clip = saved_clip;
+        }
         paint_box_opacity(
             fb,
             fonts,
@@ -1581,7 +1738,7 @@ pub(crate) fn paint_box_opacity(
             clip_top,
             clip_bottom,
             images,
-            generated,
+            generated_images,
             video,
             canvas_bitmaps,
             svg_bitmaps,
@@ -1618,6 +1775,7 @@ pub(crate) fn paint_box_opacity(
             },
             false,
         );
+        fb.clip = grid_clip;
     }
     // Keep the thumb stationary relative to the scrollport, inside its
     // ancestor clips and rounded corners. Use a thin overlay at the lower
@@ -1659,6 +1817,51 @@ pub(crate) fn paint_box_opacity(
         fb.pop_corners();
     }
     fb.clip = outer_clip;
+    // Collapsed grid lines are a shared table layer. Paint after the
+    // cell contents, outside the cell's own overflow clip.
+    if let Some(colors) = grid_colors {
+        let e = b.dimensions.border;
+        let x = border.x - e.left;
+        let y = border.y - e.top;
+        let w = border.width + e.left + e.right;
+        let h = border.height + e.top + e.bottom;
+        for ((x, y, w, h), color) in [
+            (x, y, w, 2. * e.top),
+            (x + w - 2. * e.right, y, 2. * e.right, h),
+            (x, y + h - 2. * e.bottom, w, 2. * e.bottom),
+            (x, y, 2. * e.left, h),
+        ]
+        .into_iter()
+        .zip(colors)
+        {
+            if w > 0. && h > 0. && color.a != 0 {
+                fill_box(fb, xf, x, y, w, h, 0., color, axis);
+            }
+        }
+        if let Some(corners) = extras.and_then(|e| e.collapsed_corners) {
+            let right = x + w - 2. * e.right;
+            let bottom = y + h - 2. * e.bottom;
+            for ((x, y, half_w, half_h), color) in [
+                (x, y, e.left, e.top),
+                (right, y, e.right, e.top),
+                (right, bottom, e.right, e.bottom),
+                (x, bottom, e.left, e.bottom),
+            ]
+            .into_iter()
+            .zip(corners)
+            {
+                if half_w > 0. && half_h > 0. && color.a != 0 {
+                    let color = Color {
+                        r: color.r,
+                        g: color.g,
+                        b: color.b,
+                        a: scale_alpha(color.a, opacity),
+                    };
+                    fill_box(fb, xf, x, y, 2. * half_w, 2. * half_h, 0., color, axis);
+                }
+            }
+        }
+    }
     // Interpolate with the backdrop once, after all children have painted.
     if let Some(layer) = layer {
         layer.composite_filtered(fb, filters);
@@ -3218,51 +3421,77 @@ pub(crate) fn paint_box_shadow(
     }
 }
 
-/// A simple computed vertical gradient — proof the pixels came from our code.
-/// The page canvas background. CSS "background propagation": the canvas takes the root element's
-/// (`<html>`) background; if that's transparent, the `<body>`'s background propagates up. Defaults
-/// to white when neither sets one. Walks the first-child chain (html → body) so it never picks up a
-/// content element's background.
+/// Stacking can put positioned descendants ahead of the document element
+/// or body in paint order. Only the actual root and body can propagate.
+pub(crate) fn canvas_boxes<'a>(
+    root: &'a layout::LayoutBox,
+    doc: &dom::Document,
+) -> impl Iterator<Item = &'a layout::LayoutBox> {
+    let element = |b: &layout::LayoutBox, name: &str, parent: dom::NodeId| {
+        b.node.is_some_and(|id| {
+            let node = doc.get(id);
+            node.parent == Some(parent)
+                && matches!(&node.data, dom::NodeData::Element(el) if el.tag.eq_ignore_ascii_case(name))
+        })
+    };
+    let html = root
+        .children
+        .iter()
+        .find(|b| element(b, "html", doc.root()));
+    let body = html.and_then(|h| {
+        let id = h.node?;
+        h.children.iter().find(|b| element(b, "body", id))
+    });
+    html.into_iter().chain(body)
+}
+
+/// Return the canvas color and its originating element, if any. Once a
+/// color has propagated it must not be painted over negative stack levels.
 pub(crate) fn page_background(
     root: &layout::LayoutBox,
+    doc: Option<&dom::Document>,
     root_scheme_dark: bool,
     transparent: bool,
-) -> Color {
-    // In forced colors mode the viewport background comes only from the root element (`<html>`) —
-    // `<body>`'s background (and its `forced-color-adjust`) does NOT propagate to the viewport — and
-    // defaults to Canvas (white) otherwise.
+) -> (Color, Option<dom::NodeId>) {
     let forced = style::forced_colors_active();
-    let mut node = root;
-    for _ in 0..3 {
-        if let Some((r, g, b)) = node.style.background_color {
-            return Color::rgb(r, g, b);
-        }
-        if forced {
-            break;
-        }
-        match node.children.first() {
-            Some(c) => node = c,
-            None => break,
+    if let Some(doc) = doc {
+        for node in canvas_boxes(root, doc) {
+            if let Some((r, g, b)) = node.style.background_color {
+                return (Color::rgb(r, g, b), node.node);
+            }
+            if forced
+                || node
+                    .style
+                    .extras
+                    .as_ref()
+                    .is_some_and(|e| !e.background_images.is_empty())
+            {
+                break;
+            }
         }
     }
     if forced {
-        return Color::WHITE; // Canvas
+        return (Color::WHITE, None); // Canvas
     }
     if transparent {
-        return Color {
-            r: 0,
-            g: 0,
-            b: 0,
-            a: 0,
-        };
+        return (
+            Color {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
+            },
+            None,
+        );
     }
     // No explicit html/body background: default canvas is white, or dark (`#1e1e1e`) when the page
     // opted into a dark `color-scheme` (resolved during the cascade and stored on the layout cache).
-    if root_scheme_dark {
+    let canvas = if root_scheme_dark {
         Color::rgb(0x1e, 0x1e, 0x1e)
     } else {
         Color::WHITE
-    }
+    };
+    (canvas, None)
 }
 
 /// Draw a proportional overlay thumb on the right or bottom viewport edge.
@@ -3614,6 +3843,22 @@ pub(crate) fn draw_text_spaced(
         pen += letter_spacing;
     }
     pen
+}
+
+impl font::RunFont<'_> {
+    /// Layout and painting use the same baseline in CSS pixels. A normal
+    /// line uses its measured face extents or the fallback em strut.
+    pub(crate) fn line_baseline(&self, text: &str, size: f32, height: Option<f32>) -> f32 {
+        match height {
+            None => self
+                .normal_extents(text, size)
+                .map_or(size * 0.8, |(above, _)| above),
+            Some(h) => match self.web_font() {
+                Some(face) => face.em_baseline(size) + (h - size) * 0.5,
+                None => text_baseline(self, size, Some(h)),
+            },
+        }
+    }
 }
 
 /// Center the pixel-aligned font metrics inside the line box. Odd leading

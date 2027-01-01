@@ -473,6 +473,33 @@ fn unsupported_font_formats_skip_only_marked_candidates() {
 }
 
 /// Parse a family and its usable URL sources in fallback order.
+/// Keep separators and newlines inside an escape opaque to structural scans.
+/// Even a six-digit hex escape consumes one optional whitespace character.
+#[derive(Default)]
+enum EscapeState {
+    #[default]
+    Plain,
+    Backslash,
+    Hex(u8),
+    CarriageReturn,
+}
+
+impl EscapeState {
+    fn consumes(&mut self, c: char) -> bool {
+        *self = match std::mem::take(self) {
+            Self::Backslash if c.is_ascii_hexdigit() => Self::Hex(1),
+            Self::Hex(n) if n < 6 && c.is_ascii_hexdigit() => Self::Hex(n + 1),
+            Self::Backslash | Self::Hex(_) if c == '\r' => Self::CarriageReturn,
+            Self::Backslash => Self::Plain,
+            Self::Hex(_) if c.is_ascii_whitespace() => Self::Plain,
+            Self::CarriageReturn if c == '\n' => Self::Plain,
+            _ if c == '\\' => Self::Backslash,
+            _ => return false,
+        };
+        true
+    }
+}
+
 /// Consume one escape, including the optional whitespace terminating a hex escape.
 pub fn consume_escape(chars: &[char], i: &mut usize) -> Option<char> {
     *i += 1;
@@ -829,6 +856,39 @@ fn combine_query(existing: Option<&str>, new: &str) -> String {
     }
 }
 
+fn starts_identifier(input: &[char]) -> bool {
+    match input {
+        ['-', rest @ ..] if !rest.starts_with(&['-']) => starts_name(rest),
+        _ => starts_name(input),
+    }
+}
+
+fn starts_name(input: &[char]) -> bool {
+    match input {
+        ['\\', next, ..] => !matches!(next, '\n' | '\r' | '\x0c'),
+        [c, ..] => c.is_ascii_alphabetic() || !c.is_ascii() || matches!(c, '_' | '-'),
+        _ => false,
+    }
+}
+
+/// At stylesheet level only, HTML comment markers are ignored as individual
+/// tokens. They need not occur in pairs or enclose the entire stylesheet.
+fn skip_rule_space(bytes: &[char], mut pos: usize, end: usize, top_level: bool) -> usize {
+    while pos < end {
+        let tail = &bytes[pos..end];
+        if bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        } else if top_level && tail.starts_with(&['<', '!', '-', '-']) {
+            pos += 4;
+        } else if top_level && tail.starts_with(&['-', '-', '>']) {
+            pos += 3;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
 /// Parse the rules within `bytes[start..end]`, appending them to `out`. `media` is the media
 /// query currently in scope (from enclosing `@media` blocks). At-rules with blocks (`@media`,
 /// `@supports`, `@layer name { … }`) recurse; other at-rules are consumed/skipped.
@@ -842,22 +902,13 @@ fn parse_rules(
 ) {
     let mut pos = start;
     while pos < end {
-        // Skip leading whitespace.
-        while pos < end && bytes[pos].is_whitespace() {
-            pos += 1;
-        }
+        pos = skip_rule_space(bytes, pos, end, start == 0);
         if pos >= end {
             break;
         }
 
-        if bytes[pos] == '@' {
+        if bytes[pos] == '@' && starts_identifier(&bytes[pos + 1..end]) {
             pos = parse_at_rule(bytes, pos, end, media, container, out);
-            continue;
-        }
-
-        if bytes[pos] == '}' {
-            // Stray close brace; skip it.
-            pos += 1;
             continue;
         }
 
@@ -870,15 +921,10 @@ fn parse_rules(
             // Dangling prelude with no block — ignore.
             break;
         }
-        if bytes[pos] == '}' {
-            // No declaration block — skip the `}` and ignore the dangling prelude.
-            pos += 1;
-            continue;
-        }
-        if bytes[pos] == ';' {
-            // A semicolon is part of a qualified rule's prelude. It makes
-            // the selector invalid, so discard the entire following block.
-            while pos < end && bytes[pos] == ';' {
+        if matches!(bytes[pos], ';' | '}') {
+            // Neither semicolons nor stray closing braces terminate a
+            // qualified rule's prelude. Discard its whole invalid block.
+            while pos < end && matches!(bytes[pos], ';' | '}') {
                 pos = scan_to_block_or_semi(bytes, pos + 1, end);
             }
             if pos < end && bytes[pos] == '{' {
@@ -909,6 +955,35 @@ fn parse_rules(
             );
         }
     }
+}
+
+fn close_declaration_at_eof(tail: &[char], buf: &mut String) {
+    let mut quote = None;
+    let mut escape = EscapeState::default();
+    let mut depth = 0usize;
+    for &c in tail {
+        if escape.consumes(c) {
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if matches!(c, '\r' | '\n' | '\x0c') {
+                return;
+            }
+        } else {
+            match c {
+                '"' | '\'' => quote = Some(c),
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    if let Some(q) = quote {
+        buf.push(q);
+    }
+    buf.extend(std::iter::repeat_n(')', depth));
 }
 
 /// Parse a rule body (`bytes[start..end]`) that may interleave declarations and nested rule
@@ -978,8 +1053,12 @@ fn parse_rule_body(
         let seg_start = pos;
         pos = scan_to_decl_or_block(bytes, pos, end);
         if pos >= end {
-            // Trailing declaration text with no terminator.
-            decl_buf.extend(&bytes[seg_start..end]);
+            // At EOF CSS implicitly closes open strings and functions.
+            let tail = &bytes[seg_start..end];
+            decl_buf.extend(tail);
+            if end == bytes.len() && !tail.ends_with(&['\\']) {
+                close_declaration_at_eof(tail, &mut decl_buf);
+            }
             break;
         }
         match bytes[pos] {
@@ -1091,7 +1170,7 @@ fn supports_condition(prelude: &str) -> bool {
             if rest.first() != Some(&'(') {
                 return None;
             }
-            let end = skip_balanced(rest, 0, rest.len(), '(', ')');
+            let end = skip_balanced(rest, 0, rest.len(), ')');
             if end < 2 || rest[end - 1] != ')' {
                 return None;
             }
@@ -1211,8 +1290,8 @@ fn scan_to_decl_or_block(bytes: &[char], mut pos: usize, end: usize) -> usize {
     while pos < end {
         match bytes[pos] {
             ';' | '{' | '}' => return pos,
-            '(' => pos = skip_balanced(bytes, pos, end, '(', ')'),
-            '[' => pos = skip_balanced(bytes, pos, end, '[', ']'),
+            '(' => pos = skip_balanced(bytes, pos, end, ')'),
+            '[' => pos = skip_balanced(bytes, pos, end, ']'),
             '\\' => pos = (pos + 2).min(end),
             '"' => pos = skip_string(bytes, pos, end, '"'),
             '\'' => pos = skip_string(bytes, pos, end, '\''),
@@ -1307,6 +1386,15 @@ pub fn extract_imports(css: &str) -> Vec<String> {
 
 /// URLs and optional media lists in top-level import order.
 pub fn stylesheet_imports(css: &str) -> Vec<(String, Option<String>)> {
+    stylesheet_imports_with_selector_check(css, |_| true)
+}
+
+/// A style rule ends the import section only when its selector list is
+/// valid. The style crate supplies the selector grammar for this check.
+pub fn stylesheet_imports_with_selector_check(
+    css: &str,
+    valid_selector: impl Fn(&str) -> bool,
+) -> Vec<(String, Option<String>)> {
     // Large dynamic pages repeatedly inspect sheets containing @media or
     // @font-face but no imports. Avoid tokenizing the whole sheet in that
     // case. Comments immediately following @ can disappear during stripping.
@@ -1327,9 +1415,7 @@ pub fn stylesheet_imports(css: &str) -> Vec<(String, Option<String>)> {
     let mut pos = 0usize;
 
     while pos < end {
-        while pos < end && bytes[pos].is_whitespace() {
-            pos += 1;
-        }
+        pos = skip_rule_space(bytes, pos, end, true);
         if pos >= end {
             break;
         }
@@ -1347,10 +1433,32 @@ pub fn stylesheet_imports(css: &str) -> Vec<(String, Option<String>)> {
                 .collect::<String>()
                 .to_ascii_lowercase();
             let prelude_end = scan_to_block_or_semi(bytes, i, end);
-            if name == "import" && prelude_end < end && bytes[prelude_end] == ';' {
+            if name == "import" && (prelude_end == end || bytes[prelude_end] == ';') {
                 if let Some(u) = parse_import_specifier(&bytes[i..prelude_end]) {
                     out.push(u);
                 }
+            }
+            // A valid non-import rule closes the import section. A layer
+            // statement can precede imports, but a layer block cannot.
+            if (bytes.get(prelude_end) == Some(&'{')
+                && matches!(
+                    name.as_str(),
+                    "media"
+                        | "supports"
+                        | "font-face"
+                        | "keyframes"
+                        | "page"
+                        | "container"
+                        | "property"
+                        | "scope"
+                        | "layer"
+                ))
+                || (name == "namespace"
+                    && bytes[i..prelude_end]
+                        .iter()
+                        .any(|c| !c.is_ascii_whitespace()))
+            {
+                break;
             }
             // Advance past this at-rule (skip its block if it has one).
             if prelude_end >= end {
@@ -1369,13 +1477,23 @@ pub fn stylesheet_imports(css: &str) -> Vec<(String, Option<String>)> {
             }
             continue;
         }
-        // A normal rule: skip its prelude and balanced block.
+        // Even an empty style rule ends the import section. A prelude
+        // beginning with a number cannot be a valid selector.
+        let start = pos;
         pos = scan_to_block_or_semi(bytes, pos, end);
         if pos >= end {
             break;
         }
         match bytes[pos] {
             '{' => {
+                let prelude: String = bytes[start..pos].iter().collect();
+                let selectors = parse_selector_list(&prelude);
+                if !bytes[start].is_ascii_digit()
+                    && !selectors.is_empty()
+                    && selectors.iter().all(|s| valid_selector(s))
+                {
+                    break;
+                }
                 let body_end = scan_balanced_block_end(bytes, pos + 1, end);
                 pos = if body_end < end {
                     body_end + 1
@@ -1407,18 +1525,28 @@ fn parse_import_specifier(chars: &[char]) -> Option<(String, Option<String>)> {
     let (url, mut pos) = match chars.get(start)? {
         quote @ ('\'' | '"') => {
             let end = skip_string(chars, start, chars.len(), *quote);
-            if end < start + 2 || chars[end - 1] != *quote {
+            if end < chars.len() && chars[end - 1] != *quote {
                 return None;
             }
-            (chars[start + 1..end - 1].iter().collect(), end)
+            let last = if end > start + 1 && chars[end - 1] == *quote {
+                end - 1
+            } else {
+                end
+            };
+            (decode_family_string(&chars[start + 1..last])?, end)
         }
         _ if keyword(start, "url(") => {
-            let end = skip_balanced(chars, start + 3, chars.len(), '(', ')');
-            if chars[end - 1] != ')' {
-                return None;
-            }
+            let end = skip_balanced(chars, start + 3, chars.len(), ')');
+            let last = if chars[end - 1] == ')' { end - 1 } else { end };
+            let raw = chars[start + 4..last].iter().collect::<String>();
+            let raw = raw.trim();
+            let spec = if let Some(quote @ ('\'' | '"')) = raw.chars().next() {
+                raw[1..].strip_suffix(quote).unwrap_or(&raw[1..])
+            } else {
+                raw
+            };
             (
-                unquote(&chars[start + 4..end - 1].iter().collect::<String>()),
+                decode_family_string(&spec.chars().collect::<Vec<_>>())?,
                 end,
             )
         }
@@ -1430,7 +1558,7 @@ fn parse_import_specifier(chars: &[char]) -> Option<(String, Option<String>)> {
         if keyword(pos, name) {
             let next = pos + name.len();
             if chars.get(next) == Some(&'(') {
-                pos = skip_balanced(chars, next, chars.len(), '(', ')');
+                pos = skip_balanced(chars, next, chars.len(), ')');
             } else if name == "layer" && chars.get(next).is_none_or(|c| c.is_whitespace()) {
                 pos = next;
             }
@@ -1445,20 +1573,6 @@ fn parse_import_specifier(chars: &[char]) -> Option<(String, Option<String>)> {
             .to_owned()
     });
     Some((url, media))
-}
-
-/// Strip surrounding matching quotes from a string, if present.
-fn unquote(s: &str) -> String {
-    let s = s.trim();
-    let bytes = s.as_bytes();
-    if bytes.len() >= 2
-        && (bytes[0] == b'"' || bytes[0] == b'\'')
-        && bytes[bytes.len() - 1] == bytes[0]
-    {
-        s[1..s.len() - 1].to_string()
-    } else {
-        s.to_string()
-    }
 }
 
 /// Parse an at-rule starting at `start` (`bytes[start] == '@'`). `@media`/`@supports`/`@layer`
@@ -1484,7 +1598,11 @@ fn parse_at_rule(
 
     // Find the prelude end: the first top-level `{` or `;`.
     let prelude_start = i;
-    let prelude_end = scan_to_block_or_semi(bytes, i, end);
+    let mut prelude_end = scan_to_block_or_semi(bytes, i, end);
+    // Outside a nested block a stray closing brace is part of the prelude.
+    while prelude_end < end && bytes[prelude_end] == '}' {
+        prelude_end = scan_to_block_or_semi(bytes, prelude_end + 1, end);
+    }
 
     if prelude_end >= end {
         return prelude_end;
@@ -1558,8 +1676,8 @@ fn scan_to_block_or_semi(bytes: &[char], mut pos: usize, end: usize) -> usize {
     while pos < end {
         match bytes[pos] {
             '{' | ';' | '}' => return pos,
-            '(' => pos = skip_balanced(bytes, pos, end, '(', ')'),
-            '[' => pos = skip_balanced(bytes, pos, end, '[', ']'),
+            '(' => pos = skip_balanced(bytes, pos, end, ')'),
+            '[' => pos = skip_balanced(bytes, pos, end, ']'),
             '\\' => pos = (pos + 2).min(end),
             '"' => pos = skip_string(bytes, pos, end, '"'),
             '\'' => pos = skip_string(bytes, pos, end, '\''),
@@ -1587,8 +1705,8 @@ fn scan_balanced_block_end(bytes: &[char], mut pos: usize, end: usize) -> usize 
                 depth += 1;
                 pos += 1;
             }
-            '(' => pos = skip_balanced(bytes, pos, end, '(', ')'),
-            '[' => pos = skip_balanced(bytes, pos, end, '[', ']'),
+            '(' => pos = skip_balanced(bytes, pos, end, ')'),
+            '[' => pos = skip_balanced(bytes, pos, end, ']'),
             '\\' => pos = (pos + 2).min(end),
             '"' => pos = skip_string(bytes, pos, end, '"'),
             '\'' => pos = skip_string(bytes, pos, end, '\''),
@@ -1598,29 +1716,41 @@ fn scan_balanced_block_end(bytes: &[char], mut pos: usize, end: usize) -> usize 
     pos
 }
 
-/// Skip a balanced `open … close` run starting at `pos` (which is `open`). Handles nesting and
-/// strings inside. Returns the index just past the matching `close` (or `end`).
-fn skip_balanced(bytes: &[char], mut pos: usize, end: usize, open: char, close: char) -> usize {
-    let mut depth = 0usize;
+/// Skip a parenthesized or bracketed component value. A mismatched
+/// closing delimiter is a token inside the innermost open block.
+fn skip_balanced(bytes: &[char], mut pos: usize, end: usize, mut close: char) -> usize {
+    // Brackets in unquoted URL paths are payload characters, not blocks.
+    let mut url = close == ')'
+        && pos >= 3
+        && bytes[pos - 3..pos]
+            .iter()
+            .zip("url".chars())
+            .all(|(a, b)| a.eq_ignore_ascii_case(&b));
+    let mut outer = Vec::new();
+    pos += 1;
     while pos < end {
-        let c = bytes[pos];
-        if c == '\\' {
-            pos = (pos + 2).min(end);
-        } else if c == open {
-            depth += 1;
-            pos += 1;
-        } else if c == close {
-            depth -= 1;
-            pos += 1;
-            if depth == 0 {
-                return pos;
+        match bytes[pos] {
+            '\\' => pos = (pos + 2).min(end),
+            quote @ ('"' | '\'') => {
+                url = false;
+                pos = skip_string(bytes, pos, end, quote);
             }
-        } else if c == '"' {
-            pos = skip_string(bytes, pos, end, '"');
-        } else if c == '\'' {
-            pos = skip_string(bytes, pos, end, '\'');
-        } else {
-            pos += 1;
+            '[' | '{' if url => pos += 1,
+            open @ ('(' | '[' | '{') => {
+                outer.push(close);
+                close = match open {
+                    '(' => ')',
+                    '[' => ']',
+                    _ => '}',
+                };
+                pos += 1;
+            }
+            c if c == close => {
+                pos += 1;
+                let Some(previous) = outer.pop() else { break };
+                close = previous;
+            }
+            _ => pos += 1,
         }
     }
     pos
@@ -1630,16 +1760,17 @@ fn skip_balanced(bytes: &[char], mut pos: usize, end: usize, open: char, close: 
 /// the closing quote (or `end`). Handles backslash escapes.
 fn skip_string(bytes: &[char], pos: usize, end: usize, quote: char) -> usize {
     let mut i = pos + 1;
+    let mut escape = EscapeState::default();
     while i < end {
         let c = bytes[i];
+        if escape.consumes(c) {
+            i += 1;
+            continue;
+        }
         // An unescaped newline terminates a CSS string (a bad-string token), letting error recovery
         // resume at the next rule instead of swallowing the rest of the stylesheet.
         if c == '\n' || c == '\r' || c == '\u{0c}' {
             return i;
-        }
-        if c == '\\' {
-            i = (i + 2).min(end);
-            continue;
         }
         if c == quote {
             return i + 1;
@@ -1647,6 +1778,48 @@ fn skip_string(bytes: &[char], pos: usize, end: usize, quote: char) -> usize {
         i += 1;
     }
     i
+}
+
+/// Decode identifier escapes before matching property names and keywords.
+/// Leave punctuation escaped so it cannot turn into a token separator. CSS
+/// strings and URL payloads are decoded by their own property parsers.
+fn declaration_text(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_owned();
+    }
+    let chars: Vec<_> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut pos = 0;
+    while pos < chars.len() {
+        let start = pos;
+        match chars[pos] {
+            quote @ ('\'' | '"') => {
+                pos = skip_string(&chars, start, chars.len(), quote);
+                out.extend(&chars[start..pos]);
+            }
+            '(' if out
+                .get(out.len().saturating_sub(3)..)
+                .is_some_and(|s| s.eq_ignore_ascii_case("url")) =>
+            {
+                pos = skip_balanced(&chars, start, chars.len(), ')');
+                out.extend(&chars[start..pos]);
+            }
+            '\\' => {
+                if let Some(c) = consume_escape(&chars, &mut pos)
+                    .filter(|c| c.is_ascii_alphabetic() || !c.is_ascii() || matches!(c, '_' | '-'))
+                {
+                    out.push(c);
+                } else {
+                    out.extend(&chars[start..pos]);
+                }
+            }
+            c => {
+                out.push(c);
+                pos += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Parse an inline `style="..."` attribute value (or any bare declaration block) into a
@@ -1661,14 +1834,34 @@ pub fn parse_declarations(s: &str) -> Vec<(String, String)> {
         }
         // Split on the FIRST top-level colon (values may contain `:` inside `url(...)` etc.).
         if let Some(idx) = find_top_level(chunk, ':') {
-            let raw = chunk[..idx].trim();
-            // Custom properties (`--name`) are case-sensitive; everything else is lowercased.
-            let prop = if raw.starts_with("--") {
-                raw.to_string()
+            let name = chunk[..idx].trim_ascii();
+            let mut prop = if name.contains('\\') {
+                let Some(mut words) = family_words(&name.chars().collect::<Vec<_>>()) else {
+                    continue;
+                };
+                if words.len() != 1 {
+                    continue;
+                }
+                words.remove(0)
             } else {
-                raw.to_ascii_lowercase()
+                if name == "-"
+                    || name
+                        .strip_prefix('-')
+                        .unwrap_or(name)
+                        .starts_with(|c: char| c.is_ascii_digit())
+                    || name.bytes().any(|b| {
+                        b.is_ascii() && !b.is_ascii_alphanumeric() && !matches!(b, b'_' | b'-')
+                    })
+                {
+                    continue;
+                }
+                name.to_owned()
             };
-            let val = chunk[idx + 1..].trim().to_string();
+            // Custom properties (`--name`) are case-sensitive; everything else is lowercased.
+            if !prop.starts_with("--") {
+                prop.make_ascii_lowercase();
+            }
+            let val = declaration_text(chunk[idx + 1..].trim());
             // An empty custom property is defined and suppresses var() fallbacks.
             if !prop.is_empty() && (!val.is_empty() || prop.starts_with("--")) {
                 out.push((prop, val));
@@ -1686,25 +1879,26 @@ pub fn split_top_level(s: &str, sep: char) -> Vec<String> {
 // Visit borrowed slices so parsing a declaration or selector list only
 // allocates for the names and values retained by the stylesheet.
 fn top_level_parts(s: &str, sep: char) -> impl Iterator<Item = &str> {
-    let mut depth = 0usize;
+    let mut parens = 0usize;
+    let mut brackets = 0usize;
     let mut quote = None;
-    let mut escaped = false;
+    let mut escape = EscapeState::default();
     s.split(move |c| {
-        if std::mem::take(&mut escaped) {
+        if escape.consumes(c) {
             return false;
         }
-        if c == '\\' {
-            escaped = true;
-        } else if let Some(q) = quote {
-            if c == q {
+        if let Some(q) = quote {
+            if c == q || matches!(c, '\n' | '\r' | '\x0c') {
                 quote = None;
             }
         } else {
             match c {
                 '"' | '\'' => quote = Some(c),
-                '(' | '[' => depth += 1,
-                ')' | ']' => depth = depth.saturating_sub(1),
-                _ => return depth == 0 && c == sep,
+                '(' => parens += 1,
+                ')' => parens = parens.saturating_sub(1),
+                '[' if parens == 0 => brackets += 1,
+                ']' if parens == 0 => brackets = brackets.saturating_sub(1),
+                _ => return parens == 0 && brackets == 0 && c == sep,
             }
         }
         false
@@ -1766,10 +1960,15 @@ pub fn trim_selector(s: &str) -> &str {
 /// pseudo-classes with comma-separated arguments — `:is(.a, .b)`, `:not(h1, h2)`,
 /// `:nth-child(2n, …)` — and attribute values containing commas survive intact.
 fn parse_selector_list(s: &str) -> Vec<String> {
-    top_level_parts(s, ',')
-        .map(|sel| trim_selector(sel).to_string())
-        .filter(|sel| !sel.is_empty())
-        .collect()
+    let mut selectors = Vec::new();
+    for selector in top_level_parts(s, ',') {
+        let selector = trim_selector(selector);
+        if selector.is_empty() {
+            return Vec::new();
+        }
+        selectors.push(selector.to_string());
+    }
+    selectors
 }
 
 /// Strip `/* ... */` comments. Unterminated comments swallow the rest of the input.
@@ -1785,19 +1984,41 @@ fn strip_comments_inner(css: &str, unicode_range: bool) -> std::borrow::Cow<'_, 
     let mut quote = None;
     let mut chars = css.chars().peekable();
     let mut brackets = 0usize;
+    let mut escape = EscapeState::default();
     while let Some(c) = chars.next() {
-        if c == '\\' {
+        if escape.consumes(c) {
             out.push(c);
-            out.extend(chars.next());
             continue;
         }
         if let Some(q) = quote {
-            if c == q {
+            if c == q || matches!(c, '\n' | '\r' | '\x0c') {
                 quote = None;
             }
         } else {
             match c {
                 '"' | '\'' => quote = Some(c),
+                '(' if out
+                    .get(out.len().saturating_sub(3)..)
+                    .is_some_and(|name| name.eq_ignore_ascii_case("url")) =>
+                {
+                    // An unquoted URL is a single token. In particular /* in
+                    // a URL path cannot consume the rest of the stylesheet.
+                    out.push(c);
+                    while chars.peek().is_some_and(char::is_ascii_whitespace) {
+                        out.extend(chars.next());
+                    }
+                    if !matches!(chars.peek(), Some('"' | '\'')) {
+                        while let Some(ch) = chars.next() {
+                            out.push(ch);
+                            if ch == '\\' {
+                                out.extend(chars.next());
+                            } else if ch == ')' {
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 '[' => brackets += 1,
                 ']' => brackets = brackets.saturating_sub(1),
                 '/' if chars.next_if_eq(&'*').is_some() => {
@@ -2164,6 +2385,94 @@ mod tests {
     }
 
     // --- @import extraction -----------------------------------------------------------------
+
+    #[test]
+    fn imports_stop_after_style_rules_and_close_at_eof() {
+        assert_eq!(
+            extract_imports("@layer base; @import 'x'; a{} @import 'y';"),
+            ["x"]
+        );
+        assert_eq!(extract_imports("@import \"x"), ["x"]);
+        assert_eq!(extract_imports("@import 'x'"), ["x"]);
+        assert_eq!(extract_imports("1invalid{} @import 'x';"), ["x"]);
+    }
+
+    #[test]
+    fn url_path_brackets_do_not_consume_subsequent_declarations() {
+        let sheet = parse("a { background: url([); color: green } b { color: red }");
+        assert_eq!(sheet.rules.len(), 2);
+        assert_eq!(sheet.rules[0].declarations[1].0, "color");
+        let sheet = parse(r#"p { background: url(}{""{)}); color: green }"#);
+        assert_eq!(sheet.rules[0].declarations[1].0, "color");
+    }
+
+    #[test]
+    fn escaped_newlines_do_not_end_strings_or_expose_comments() {
+        for escape in ["\\\r\n", "\\00000a\n", "\\a\r\n", "\\a\r", "\\A\n"] {
+            let value = format!("\"text{escape}/*kept*/; tail\"");
+            let sheet = parse(&format!("p {{ content: {value}; color: green }}"));
+            assert_eq!(
+                sheet.rules[0].declarations,
+                [("content".into(), value), ("color".into(), "green".into())]
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_string_recovers_after_the_next_declaration_separator() {
+        let sheet = parse("p { font-family: test'foo;\ncolor: red; background: green }");
+        assert_eq!(sheet.rules[0].declarations.last().unwrap().0, "background");
+        assert!(!sheet.rules[0]
+            .declarations
+            .iter()
+            .any(|(p, _)| p == "color"));
+        let sheet = parse("broken; } body { color: red } p { color: green }");
+        assert_eq!(sheet.rules.len(), 1);
+        assert_eq!(sheet.rules[0].selectors, ["p"]);
+    }
+
+    #[test]
+    fn ignores_mismatched_block_terminators() {
+        let sheet = parse("div { [(]) } .bad { color: red } ] } @foo ] } ) ; .ok { color: green }");
+        assert_eq!(sheet.rules.len(), 1);
+        assert_eq!(sheet.rules[0].selectors, [".ok"]);
+    }
+
+    #[test]
+    fn unexpected_eof_closes_functions_and_import_urls() {
+        assert_eq!(extract_imports("@import url(sheet.css"), ["sheet.css"]);
+        assert_eq!(
+            parse("p{color:rgb(0,128,0").rules[0].declarations[0].1,
+            "rgb(0,128,0)"
+        );
+        assert_eq!(
+            parse("p{background:url('img.png").rules[0].declarations[0].1,
+            "url('img.png')"
+        );
+        assert_eq!(
+            strip_comments("url(file/*name) /*test*/"),
+            "url(file/*name) "
+        );
+    }
+
+    #[test]
+    fn declaration_escapes_are_resolved_outside_strings() {
+        let d = parse_declarations(
+            r#"\63 \6f l\6f r:\67 r\65 en; content: "\65"; background: \75 rl(x\20 y)"#,
+        );
+        assert_eq!(d[0], ("color".into(), "green".into()));
+        assert_eq!(d[1].1, r#""\65""#);
+        assert_eq!(d[2].1, r"url(x\20 y)");
+    }
+
+    #[test]
+    fn css_rule_recovery_and_html_comment_markers() {
+        let sheet = parse(
+            "<!-- --> @ import 'a'; p{color:red} --> p,,a{color:red} <!-- p {color:green} -->",
+        );
+        assert_eq!(sheet.rules.len(), 1);
+        assert_eq!(sheet.rules[0].declarations[0].1, "green");
+    }
 
     #[test]
     fn imports_keep_media_lists_after_urls_and_modifiers() {

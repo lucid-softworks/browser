@@ -518,6 +518,9 @@ pub(crate) fn collect_author_sheets(
         doc_base: &str,
     ) {
         if let dom::NodeData::Element(e) = &doc.get(id).data {
+            if doc.disabled_stylesheets.contains(&id) {
+                return;
+            }
             if e.tag.eq_ignore_ascii_case("style") {
                 // An adopted-stylesheet mirror carries its constructed sheet's base via
                 // `data-base-url`; a normal <style>'s rules resolve against the document base.
@@ -598,7 +601,7 @@ pub(crate) fn collect_author_sheets(
         out: &mut Vec<SheetEntry>,
     ) {
         if entry.css.contains('@') {
-            for (spec, media) in css::stylesheet_imports(&entry.css) {
+            for (spec, media) in style::stylesheet_imports(&entry.css) {
                 let url = join_url(&entry.base, &spec);
                 if !seen.insert(url.clone()) {
                     continue;
@@ -719,13 +722,13 @@ fn fetch_link_response(
         if !css_mime(meta) {
             return Some(None);
         }
-        let data = percent_decode_str(data);
-        if meta.trim_end().to_ascii_lowercase().ends_with(";base64") {
-            return Some(
-                base64_decode(&data).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
-            );
-        }
-        return Some(Some(data));
+        let data = percent_decode_bytes(data);
+        let bytes = if meta.trim_end().to_ascii_lowercase().ends_with(";base64") {
+            std::str::from_utf8(&data).ok().and_then(base64_decode)
+        } else {
+            Some(data)
+        };
+        return Some(bytes.map(|b| html::decode_stylesheet(&b, meta, None).0.into_owned()));
     }
     let (body, ctype) = fetcher(href)?;
     // A linked stylesheet whose response declares a non-`text/css` type isn't a CSS resource and
@@ -740,6 +743,10 @@ fn css_mime(ctype: &str) -> bool {
 
 /// Minimal percent-decoding for `data:` URL bodies (`%XX` → byte; other chars pass through).
 pub(crate) fn percent_decode_str(s: &str) -> String {
+    String::from_utf8_lossy(&percent_decode_bytes(s)).into_owned()
+}
+
+pub(crate) fn percent_decode_bytes(s: &str) -> Vec<u8> {
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -756,7 +763,7 @@ pub(crate) fn percent_decode_str(s: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 /// `__cookie()` -> string — current document.cookie value for the page URL (from the host jar).
@@ -2642,6 +2649,16 @@ pub(super) fn install_base64(ctx: &mut Ctx) -> Result<(), Value> {
 mod lumen_tests {
     use super::normalize_css_numbers;
     use crate::*;
+
+    #[test]
+    fn parser_preserves_non_utf8_data_stylesheet_bytes() {
+        let fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>> = Rc::new(|_| None);
+        assert_eq!(
+            super::fetch_link_css("data:text/css;charset=windows-1252,.caf%E9%7B%7D", &fetcher)
+                .as_deref(),
+            Some(".café{}")
+        );
+    }
 
     #[test]
     fn css_numeric_normalization_preserves_strings_and_units() {

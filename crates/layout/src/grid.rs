@@ -238,7 +238,7 @@ fn transferred_image_width(
     // Explicit stretch on one axis of a replaced item transfers its
     // definite size through the natural ratio to an automatic other axis.
     if matches!(child.content, BoxContent::Image(_))
-        && (!child.style.svg_no_ratio || child.style.auto_image_ratio.is_some())
+        && (!child.style.independent_image_axes || child.style.auto_image_ratio.is_some())
         && ccs.width.is_none()
         && ccs.width_pct.is_none()
         && item_alignment(ccs, cs, true) != "stretch"
@@ -3213,7 +3213,7 @@ pub(crate) fn layout_grid(
                 .map(|(_, width)| width)
                 .or_else(|| grid_item_width(child, &ccs, w, &cs, styles, measurer))
                 .unwrap_or_else(|| clamp_width(child, (w - edges_h).max(0.), w, styles));
-            let image_ratio = if !child.style.svg_no_ratio
+            let image_ratio = if !child.style.independent_image_axes
                 && matches!(child.content, BoxContent::Image(_))
                 && child.dimensions.content.height > 0.
             {
@@ -4313,7 +4313,7 @@ pub(crate) fn layout_grid(
                 width: if row_lanes { content.width } else { w },
                 height: if column_lanes { total_h } else { h },
             },
-            ctx.scrollport,
+            &ctx,
             styles,
             !column_lanes || container_h.is_some(),
         );

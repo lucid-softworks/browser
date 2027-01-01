@@ -1840,6 +1840,13 @@ pub(crate) fn measured_line_baseline(
         }
         match &b.content {
             BoxContent::LineBreak => {}
+            // CSSOM retains the insertion point of an empty inline, but
+            // it does not create a line box or export a baseline.
+            BoxContent::Inline
+                if b.children.is_empty()
+                    && display_of(b, styles) == style::Display::Inline
+                    && b.dimensions.margin_box().width == 0.
+                    && b.dimensions.border_box().width == 0. => {}
             BoxContent::Text(_) | BoxContent::Marker(_) => {
                 out.push((
                     b.dimensions.content.y,
@@ -1858,12 +1865,18 @@ pub(crate) fn measured_line_baseline(
                 let y = b.dimensions.content.y;
                 out.push((y, y + b.middle_baseline.unwrap()));
             }
-            // An empty block following an inline run establishes no line
-            // box, so it cannot replace the run's baseline.
-            BoxContent::Block
+            // A preserved line break creates a real line even when it
+            // is the only item and generated no positioned text leaves.
+            _ if inline_baseline && b.ends_with_break && b.children.is_empty() => {
+                let y = b.dimensions.content.y;
+                out.push((y, y + text_baseline(b)));
+            }
+            // An empty block establishes no line box. The inline block
+            // then uses its own bottom margin edge as the fallback.
+            BoxContent::Block | BoxContent::Anonymous
                 if inline_baseline
                     && b.children.is_empty()
-                    && display_of(b, styles) == style::Display::Block => {}
+                    && display_of(b, styles) != style::Display::InlineBlock => {}
             _ if b.children.is_empty() => {
                 let mb = b.dimensions.margin_box();
                 out.push((mb.y, mb.y + mb.height));
@@ -2177,7 +2190,7 @@ pub(crate) fn layout_item_contents_with_height(
                 layout_block_children(boxx, child_ctx, styles, measurer)
             } else if !boxx.children.is_empty() {
                 let align = text_align_of(boxx.node, styles);
-                let indent = text_indent_of(boxx.node, styles);
+                let indent = text_indent_of(boxx, styles);
                 layout_inline_children(boxx, align, indent, child_ctx, styles, measurer, None)
             } else {
                 0.0

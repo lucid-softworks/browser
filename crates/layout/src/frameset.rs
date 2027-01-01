@@ -24,6 +24,11 @@ pub(super) fn layout(
     };
     let html = child(doc.root(), "html")?;
     let set = child(html, "frameset")?;
+    // A script can insert both siblings. In that case the body still
+    // participates in normal layout and can propagate viewport overflow.
+    if child(html, "body").is_some() {
+        return None;
+    }
     let viewport = Rect {
         x: 0.,
         y: 0.,

@@ -187,15 +187,22 @@ fn apply(ctx: &mut Ctx, anim: &Value) -> Js<()> {
     let el = ctx.member_get(&effect, "target")?;
     let list = ctx.member_get(&effect, "__frames")?;
     let n = number(ctx, &list, "length")? as usize;
-    if n < 2 || !el.boolean_value(ctx) {
+    if n == 0 || !el.boolean_value(ctx) {
         return Ok(());
     }
     let style = ctx.member_get(&el, "style")?;
     if !style.boolean_value(ctx) {
         return Ok(());
     }
-    let a = ctx.member_get(&list, "0")?;
-    let b = ctx.member_get(&list, &(n - 1).to_string())?;
+    let mut a = ctx.member_get(&list, "0")?;
+    let mut b = ctx.member_get(&list, &(n - 1).to_string())?;
+    if n == 1 {
+        if matches!(ctx.member_get(&a, "offset")?, Num(0.)) {
+            b = object(ctx, &[])?;
+        } else {
+            a = object(ctx, &[])?;
+        }
+    }
     let transition = matches!(ctx.member_get(anim, "transitionProperty")?, Value::Str(_));
     let p = if transition {
         style::animation_ease(
@@ -271,6 +278,46 @@ fn apply(ctx: &mut Ctx, anim: &Value) -> Js<()> {
         let to = endpoint(ctx, &b)?;
         let av = ctx.coerce_string(&from)?;
         let bv = ctx.coerce_string(&to)?;
+        if matches!(k.as_str(), "line-height" | "lineHeight") {
+            let raw = ctx.member_get(&el, "__node")?;
+            if let Some(id) = wrappers::node_id(ctx, &raw) {
+                let state = host_state(ctx);
+                let (font_size, underlying) =
+                    crate::style_query::with_computed_style(&state, id, |s| {
+                        s.map(|cs| (cs.font_size, cs.animation_line_height()))
+                            .unwrap_or((16., "normal".into()))
+                    });
+                let resolve = |v: &str| match v {
+                    "" => underlying.clone(),
+                    "initial" => "normal".into(),
+                    "inherit" | "unset" => {
+                        let parent = state.doc.borrow().get(id).parent;
+                        parent
+                            .and_then(|p| {
+                                crate::style_query::with_computed_style(&state, p, |s| {
+                                    s.map(style::ComputedStyle::animation_line_height)
+                                })
+                            })
+                            .unwrap_or_else(|| "normal".into())
+                    }
+                    _ => v.to_owned(),
+                };
+                let value = style::interpolate_css(
+                    "line-height",
+                    &resolve(&av),
+                    &resolve(&bv),
+                    p as f32,
+                    font_size,
+                );
+                if transition {
+                    let done = flag(ctx, anim, "__done")?;
+                    sample_transition(ctx, &el, "line-height", if done { None } else { value })?;
+                } else if let Some(v) = value {
+                    ctx.member_set(&style, &k, Value::str(v))?;
+                }
+                continue;
+            }
+        }
         if transition {
             let value = if flag(ctx, anim, "__done")? {
                 None
@@ -285,6 +332,12 @@ fn apply(ctx: &mut Ctx, anim: &Value) -> Js<()> {
             };
             sample_transition(ctx, &el, &k, value)?;
             continue;
+        }
+        if k == "visibility" {
+            if let Some(value) = style::interpolate_css(&k, &av, &bv, p as f32, 16.) {
+                ctx.member_set(&style, &k, Value::str(value))?;
+                continue;
+            }
         }
         let value = match (dimension(&av), dimension(&bv)) {
             (Some((x, unit)), Some((y, u))) if unit == u => {

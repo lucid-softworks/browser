@@ -373,6 +373,13 @@ fn image(ctx: &mut Ctx, obj: &Value, s: &State, args: &[Value]) -> Js {
         _ => values(ctx, &args[1..])?,
     }
     .map(zero);
+    // Negative extents grow the rectangle toward the opposite edge.
+    // Only the transform itself can flip the pixels.
+    let normalize = |start: f64, length: f64| (start + length.min(0.), length.abs());
+    let (sx, sw) = normalize(sx, sw);
+    let (sy, sh) = normalize(sy, sh);
+    let (x, dw) = normalize(x, dw);
+    let (y, dh) = normalize(y, dh);
     let mut fields = vec![
         ("sx", Num(sx)),
         ("sy", Num(sy)),

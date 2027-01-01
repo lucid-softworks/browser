@@ -349,6 +349,11 @@ fn run(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
     if task.kind == Kind::Frame {
         let global = ctx.global_this();
         let frozen = queue.borrow().frame_time;
+        // Present the preceding frame once per animation callback batch.
+        #[cfg(feature = "experimental-webgl")]
+        if frozen.is_none() {
+            environment::canvas::present(ctx);
+        }
         let time = if let Some(t) = frozen {
             t
         } else {

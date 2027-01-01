@@ -301,6 +301,16 @@ impl Block {
     }
 }
 #[test]
+fn specified_rgb_colors_round_trip_across_longhands() {
+    let b = Block::parse("color:#1000; background-color:rgb(+100%, -1%, 1%); outline-color:#abc; border-top-color:rgb(256,0,0); text-decoration-color:red", Kind::Style);
+    assert_eq!(b.value("color"), "rgba(17, 0, 0, 0)");
+    assert_eq!(b.value("background-color"), "rgb(255, 0, 3)");
+    assert_eq!(b.value("outline-color"), "rgb(170, 187, 204)");
+    assert_eq!(b.value("border-top-color"), "rgb(255, 0, 0)");
+    assert_eq!(b.value("text-decoration-color"), "red");
+}
+
+#[test]
 fn shorthand_and_priority() {
     let b = Block::parse(
         "margin:1px 2px; margin-left: 3px !important; margin-left: 4px; --Case: 'A;B';",

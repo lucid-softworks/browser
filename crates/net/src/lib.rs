@@ -538,29 +538,978 @@ pub use gateway::GatewayAddress;
 mod issuers;
 mod native_ipfs;
 
+fn accept_language_override() -> &'static std::sync::RwLock<Option<String>> {
+    static LANG: OnceLock<std::sync::RwLock<Option<String>>> = OnceLock::new();
+    LANG.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+/// Overrides the default `Accept-Language` header sent on HTTP requests (when the caller did not
+/// supply an explicit `Accept-Language` header). Pass `None` to restore `"en-US,en;q=0.9"`.
+pub fn set_accept_language(lang: Option<String>) {
+    let cleaned = lang.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty() && trimmed.len() <= 256).then(|| trimmed.to_owned())
+    });
+    if let Ok(mut guard) = accept_language_override().write() {
+        *guard = cleaned;
+    }
+}
+
+/// Category set on [`RequestFailure`] when a navigation response was handed off to the registered
+/// [`DownloadHandler`] instead of committing as a new document.
+pub const DOWNLOAD_HANDOFF_CATEGORY: &str = "download";
+
+/// Metadata for an HTTP `401 Unauthorized` Basic authentication challenge.
+#[derive(Clone, Debug)]
+pub struct AuthChallenge {
+    pub url: String,
+    pub host: String,
+    pub port: u16,
+    pub realm: String,
+    pub scheme: String,
+    pub failed: bool,
+}
+
+/// Username and password returned by an [`AuthHandler`] to satisfy an HTTP authentication challenge.
+#[derive(Clone, Debug)]
+pub struct AuthCredentials {
+    pub username: String,
+    pub password: String,
+}
+
+pub type AuthHandler =
+    std::sync::Arc<dyn Fn(AuthChallenge) -> Option<AuthCredentials> + Send + Sync>;
+
+type AuthSlot = Option<(u64, AuthHandler)>;
+
+fn next_auth_context_id() -> u64 {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn global_auth_handler() -> &'static std::sync::RwLock<AuthSlot> {
+    static HANDLER: OnceLock<std::sync::RwLock<AuthSlot>> = OnceLock::new();
+    HANDLER.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+thread_local! {
+    static THREAD_AUTH_HANDLER: std::cell::RefCell<AuthSlot> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Restores the previous thread-local [`AuthHandler`] on drop and evicts cached credentials
+/// belonging to the retired handler context.
+#[must_use]
+pub struct AuthGuard(AuthSlot, std::marker::PhantomData<std::rc::Rc<()>>);
+
+impl Drop for AuthGuard {
+    fn drop(&mut self) {
+        let retired = THREAD_AUTH_HANDLER
+            .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), self.0.take()));
+        if let Some((ctx_id, _)) = retired {
+            evict_auth_context(ctx_id);
+        }
+    }
+}
+
+/// Installs a process-wide fallback HTTP authentication handler.
+pub fn set_auth_handler(handler: Option<AuthHandler>) {
+    let next = handler.map(|h| (next_auth_context_id(), h));
+    let retired = if let Ok(mut guard) = global_auth_handler().write() {
+        std::mem::replace(&mut *guard, next)
+    } else {
+        None
+    };
+    if let Some((ctx_id, _)) = retired {
+        evict_auth_context(ctx_id);
+    }
+}
+
+/// Installs a thread-local HTTP authentication handler (e.g. for a specific tab worker thread),
+/// taking precedence over the process-wide handler for the lifetime of the returned guard.
+pub fn with_thread_auth_handler(handler: Option<AuthHandler>) -> AuthGuard {
+    let next = handler.map(|h| (next_auth_context_id(), h));
+    let prev = THREAD_AUTH_HANDLER.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), next));
+    AuthGuard(prev, std::marker::PhantomData)
+}
+
+fn current_auth_context() -> Option<(u64, AuthHandler)> {
+    THREAD_AUTH_HANDLER
+        .with(|slot| slot.borrow().clone())
+        .or_else(|| global_auth_handler().read().ok().and_then(|g| g.clone()))
+}
+
+type AuthRealmKey = (u64, String, String, u16, String);
+type AuthCache = std::collections::HashMap<AuthRealmKey, String>;
+
+fn auth_cache() -> &'static std::sync::Mutex<AuthCache> {
+    static CACHE: OnceLock<std::sync::Mutex<AuthCache>> = OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(AuthCache::default()))
+}
+
+fn evict_auth_context(ctx_id: u64) {
+    if let Ok(mut cache) = auth_cache().lock() {
+        cache.retain(|k, _| k.0 != ctx_id);
+    }
+}
+
+/// Clears cached HTTP Basic authentication headers for the process.
+pub fn clear_auth_cache() {
+    if let Ok(mut cache) = auth_cache().lock() {
+        cache.clear();
+    }
+}
+
+// Each hop starts without credentials. Only the server's challenge can
+// identify the protection space, even for two paths on the same origin.
+#[derive(Default)]
+struct BasicAuth {
+    attempts: u8,
+    sent: Option<(AuthRealmKey, String)>,
+}
+
+impl BasicAuth {
+    fn header(&self) -> Option<&str> {
+        let (key, value) = self.sent.as_ref()?;
+        (current_auth_context()?.0 == key.0).then_some(value)
+    }
+
+    fn retry(&mut self, context: u64, url: &str, response: &ureq::Response) -> bool {
+        let rejected = self.sent.take();
+        if let Some((key, value)) = &rejected {
+            if let Ok(mut cache) = auth_cache().lock() {
+                if cache.get(key) == Some(value) {
+                    cache.remove(key);
+                }
+            }
+        }
+        if self.attempts >= 3 {
+            return false;
+        }
+        let (Some((id, handler)), Some(realm), Some((scheme, host, port))) = (
+            current_auth_context().filter(|(id, _)| *id == context),
+            parse_basic_auth_challenge(&response.all("WWW-Authenticate")),
+            url_origin_key(url),
+        ) else {
+            return false;
+        };
+        self.attempts += 1;
+        let key = (id, scheme, host.clone(), port, realm.clone());
+        if let Some(value) = auth_cache()
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&key).cloned())
+        {
+            self.sent = Some((key, value));
+            return true;
+        }
+        let failed = rejected.is_some_and(|(previous, _)| previous == key);
+        let Some(creds) = handler(AuthChallenge {
+            url: url.to_owned(),
+            host,
+            port,
+            realm,
+            scheme: "Basic".into(),
+            failed,
+        }) else {
+            return false;
+        };
+        self.sent = Some((key, encode_basic_auth(&creds)));
+        true
+    }
+
+    fn accepted(&mut self) {
+        let Some((key, value)) = self.sent.take() else {
+            return;
+        };
+        if current_auth_context().is_some_and(|(id, _)| id == key.0) {
+            if let Ok(mut cache) = auth_cache().lock() {
+                cache.insert(key, value);
+            }
+        }
+    }
+}
+
+fn encode_basic_auth(creds: &AuthCredentials) -> String {
+    use base64::Engine as _;
+    let raw = format!("{}:{}", creds.username, creds.password);
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(raw.as_bytes())
+    )
+}
+
+/// Parses `WWW-Authenticate` header values and returns `Some(realm)` if and only if an HTTP
+/// `Basic` challenge is present. Returns `None` for missing headers or non-Basic schemes (such as
+/// `Bearer` or `Digest`).
+fn parse_basic_auth_challenge(headers: &[&str]) -> Option<String> {
+    for &raw in headers {
+        if let Some(realm) = find_basic_challenge_in_header(raw) {
+            return Some(realm);
+        }
+    }
+    None
+}
+
+fn find_basic_challenge_in_header(raw: &str) -> Option<String> {
+    // Split on top-level commas outside quotes; each segment is either a new challenge
+    // (`Scheme [param=value]`) or a continuation parameter (`param=value`) of the current scheme.
+    let mut current_is_basic = false;
+    let mut found_basic = false;
+    let mut basic_realm = String::new();
+
+    for segment in split_unquoted_commas(raw) {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        // Check if this segment begins a new auth scheme (first token is NOT followed by `=`).
+        let first_end = seg
+            .find(|c: char| c.is_ascii_whitespace() || c == '=')
+            .unwrap_or(seg.len());
+        let first = &seg[..first_end];
+        let after_first = &seg[first_end..];
+        let starts_param = after_first.trim_start().starts_with('=');
+
+        let param_part = if !starts_param {
+            current_is_basic = first.eq_ignore_ascii_case("basic");
+            if current_is_basic {
+                found_basic = true;
+            }
+            after_first.trim()
+        } else {
+            seg
+        };
+
+        if current_is_basic && !param_part.is_empty() {
+            if let Some((k, v)) = param_part.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("realm") {
+                    basic_realm = unquote_http_param(v.trim());
+                }
+            }
+        }
+    }
+
+    found_basic.then_some(basic_realm)
+}
+
+fn split_unquoted_commas(input: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = input.as_bytes();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else if b == b'"' {
+            in_quotes = true;
+        } else if b == b',' {
+            out.push(&input[start..i]);
+            start = i + 1;
+        }
+    }
+    out.push(&input[start..]);
+    out
+}
+
+fn unquote_http_param(val: &str) -> String {
+    let Some(rest) = val.strip_prefix('"') else {
+        return val
+            .split(|c: char| c.is_ascii_whitespace() || c == ';')
+            .next()
+            .unwrap_or("")
+            .to_string();
+    };
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in rest.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            break;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn url_origin_key(url: &str) -> Option<(String, String, u16)> {
+    let parsed = wurl::Url::parse(url).ok()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let host = parsed.hostname().to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let port = parsed
+        .port_or_default()
+        .unwrap_or_else(|| if scheme == "https" { 443 } else { 80 });
+    Some((scheme, host, port))
+}
+
+fn stream_download_body(
+    mut reader: impl Read,
+    expected_len: Option<u64>,
+    mut sink: Box<dyn DownloadSink>,
+) -> Result<(), String> {
+    let mut buf = [0u8; 32 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => {
+                if let Some(expected) = expected_len {
+                    if total != expected {
+                        let msg =
+                            format!("truncated download: expected {expected} bytes, got {total}");
+                        sink.finish(Err(msg.clone()));
+                        return Err(msg);
+                    }
+                }
+                sink.finish(Ok(()));
+                return Ok(());
+            }
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                if !sink.write(&buf[..n]) {
+                    sink.finish(Err("download cancelled".to_string()));
+                    return Ok(());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let msg = format!("download read error: {e}");
+                sink.finish(Err(msg.clone()));
+                return Err(msg);
+            }
+        }
+    }
+}
+
+/// Metadata passed to [`DownloadHandler::start`] when a navigation or explicit download begins.
+#[derive(Clone, Debug)]
+pub struct DownloadInfo {
+    pub url: String,
+    pub suggested_name: String,
+    pub content_type: String,
+    pub content_length: Option<u64>,
+}
+
+/// Streaming destination for an active download.
+pub trait DownloadSink: Send {
+    /// Receives the next body chunk. Return `false` to cancel the download immediately.
+    fn write(&mut self, chunk: &[u8]) -> bool;
+    /// Called once when the download finishes (`Ok(())`) or terminates due to an error or cancel.
+    fn finish(self: Box<Self>, result: Result<(), String>);
+}
+
+/// Embedder hook that intercepts downloadable navigation responses and explicit `<a download>`
+/// requests.
+pub trait DownloadHandler: Send + Sync {
+    /// Starts a download and returns a sink to receive streamed chunks, or `None` to decline.
+    fn start(&self, info: DownloadInfo) -> Option<Box<dyn DownloadSink>>;
+}
+
+fn global_download_handler(
+) -> &'static std::sync::RwLock<Option<std::sync::Arc<dyn DownloadHandler>>> {
+    static HANDLER: OnceLock<std::sync::RwLock<Option<std::sync::Arc<dyn DownloadHandler>>>> =
+        OnceLock::new();
+    HANDLER.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+thread_local! {
+    static THREAD_DOWNLOAD_HANDLER: std::cell::RefCell<Option<std::sync::Arc<dyn DownloadHandler>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Restores the previous thread-local [`DownloadHandler`] on drop.
+#[must_use]
+pub struct DownloadGuard(
+    Option<std::sync::Arc<dyn DownloadHandler>>,
+    std::marker::PhantomData<std::rc::Rc<()>>,
+);
+
+impl Drop for DownloadGuard {
+    fn drop(&mut self) {
+        THREAD_DOWNLOAD_HANDLER.with(|slot| {
+            *slot.borrow_mut() = self.0.take();
+        });
+    }
+}
+
+/// Installs a process-wide fallback download handler.
+pub fn set_download_handler(handler: Option<std::sync::Arc<dyn DownloadHandler>>) {
+    if let Ok(mut guard) = global_download_handler().write() {
+        *guard = handler;
+    }
+}
+
+/// Returns whether a download handler is currently active on this thread or globally.
+pub fn has_download_handler() -> bool {
+    current_download_handler().is_some()
+}
+
+/// Installs a thread-local download handler (e.g. for a specific tab worker thread).
+pub fn with_thread_download_handler(
+    handler: Option<std::sync::Arc<dyn DownloadHandler>>,
+) -> DownloadGuard {
+    let prev =
+        THREAD_DOWNLOAD_HANDLER.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), handler));
+    DownloadGuard(prev, std::marker::PhantomData)
+}
+
+fn current_download_handler() -> Option<std::sync::Arc<dyn DownloadHandler>> {
+    THREAD_DOWNLOAD_HANDLER
+        .with(|slot| slot.borrow().clone())
+        .or_else(|| {
+            global_download_handler()
+                .read()
+                .ok()
+                .and_then(|g| g.clone())
+        })
+}
+
+fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    String::from_utf8_lossy(&percent_decode_bytes(input)).into_owned()
+}
+
+fn sanitize_download_name(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches('"')
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn filename_from_content_disposition(header: &str) -> Option<String> {
+    // Prefer RFC 5987 `filename*=` when present, falling back to `filename=`.
+    let mut plain: Option<String> = None;
+    for part in header.split(';').skip(1) {
+        let Some((key, value)) = part.trim().split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if key == "filename*" {
+            let encoded = value
+                .splitn(3, '\'')
+                .nth(2)
+                .unwrap_or(value)
+                .trim_matches('"');
+            if let Some(name) = sanitize_download_name(&percent_decode_utf8(encoded)) {
+                return Some(name);
+            }
+        } else if key == "filename" && plain.is_none() {
+            plain = sanitize_download_name(value);
+        }
+    }
+    plain
+}
+
+fn filename_from_url(url: &str) -> String {
+    if let Ok(parsed) = wurl::Url::parse(url) {
+        let path = parsed.path_str();
+        let seg = path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("");
+        if let Some(name) = sanitize_download_name(&percent_decode_utf8(seg)) {
+            return name;
+        }
+    }
+    "download".to_string()
+}
+
+fn should_download_navigation(content_disposition: Option<&str>, content_type: &str) -> bool {
+    if let Some(cd) = content_disposition {
+        let disp = cd
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if disp == "attachment" {
+            return true;
+        }
+    }
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if essence.is_empty()
+        || essence.starts_with("text/")
+        || essence.starts_with("image/")
+        || matches!(
+            essence.as_str(),
+            "application/xhtml+xml"
+                | "application/xml"
+                | "application/json"
+                | "application/javascript"
+                | "application/ecmascript"
+                | "application/x-javascript"
+        )
+        || essence.ends_with("+xml")
+        || essence.ends_with("+json")
+    {
+        return false;
+    }
+    true
+}
+
+/// Fetches `url` and streams the response body into the active [`DownloadHandler`] (e.g. for
+/// `<a download>` links or explicit host-initiated downloads).
+pub fn download_url(url: &str, suggested_name: Option<&str>) -> Result<(), String> {
+    let handler =
+        current_download_handler().ok_or_else(|| "no download handler installed".to_string())?;
+    let upgraded = hsts_upgrade(url);
+    let url = upgraded.as_ref();
+
+    if let Some(path) = url.strip_prefix("file://") {
+        let resp = fetch_file(path, url)?;
+        let name = suggested_name
+            .and_then(sanitize_download_name)
+            .unwrap_or_else(|| filename_from_url(url));
+        let info = DownloadInfo {
+            url: resp.final_url,
+            suggested_name: name,
+            content_type: resp.content_type,
+            content_length: Some(resp.body.len() as u64),
+        };
+        if let Some(mut sink) = handler.start(info) {
+            let ok = sink.write(&resp.body);
+            sink.finish(if ok {
+                Ok(())
+            } else {
+                Err("download cancelled".to_string())
+            });
+        }
+        return Ok(());
+    }
+
+    if let Some(rest) = url.strip_prefix("data:") {
+        let Some((meta, data)) = rest.split_once(',') else {
+            return Err("invalid data URL".to_string());
+        };
+        let is_base64 = meta.split(';').any(|p| p.eq_ignore_ascii_case("base64"));
+        let content_type = meta
+            .split(';')
+            .next()
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("base64"))
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let body = if is_base64 {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(data.trim())
+                .map_err(|e| format!("invalid base64 data URL: {e}"))?
+        } else {
+            percent_decode_bytes(data)
+        };
+        let name = suggested_name
+            .and_then(sanitize_download_name)
+            .unwrap_or_else(|| "download".to_string());
+        let info = DownloadInfo {
+            url: url.to_string(),
+            suggested_name: name,
+            content_type,
+            content_length: Some(body.len() as u64),
+        };
+        if let Some(mut sink) = handler.start(info) {
+            let ok = sink.write(&body);
+            sink.finish(if ok {
+                Ok(())
+            } else {
+                Err("download cancelled".to_string())
+            });
+        }
+        return Ok(());
+    }
+
+    let mut destination = url.to_string();
+    let mut redirects = 0usize;
+    let auth_context = current_auth_context().map(|(id, _)| id);
+    let mut auth = BasicAuth::default();
+    let resp = loop {
+        let hop_url = destination.as_str();
+        // Always disable automatic redirects here so each hop re-evaluates proxy rules,
+        // cookies, HSTS, and per-origin auth cache isolation.
+        if hop_url.starts_with("https://") {
+            prepare_tls();
+        }
+        let ag = agent_for_url(hop_url, AgentPool::Manual)?;
+        let cookie_header = cookies_for_request(hop_url);
+        let mut req = ag
+            .get(hop_url)
+            .set("User-Agent", browser_identity::user_agent());
+        let lang = accept_language_override()
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        req = req.set(
+            "Accept-Language",
+            lang.as_deref().unwrap_or("en-US,en;q=0.9"),
+        );
+        if !cookie_header.is_empty() {
+            req = req.set("Cookie", &cookie_header);
+        }
+        if let Some(hdr) = auth.header() {
+            req = req.set("Authorization", hdr);
+        }
+        match req.call() {
+            Ok(resp) if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) => {
+                auth.accepted();
+                let Some(location) = resp.header("Location") else {
+                    break resp;
+                };
+                let next = wurl::Url::parse(hop_url)
+                    .and_then(|base| wurl::Url::parse_with_base(location, &base))
+                    .ok()
+                    .filter(|u| {
+                        matches!(u.scheme(), "http" | "https")
+                            && u.username().is_empty()
+                            && u.password().is_empty()
+                            && redirects < 20
+                    })
+                    .ok_or_else(|| "invalid or excessive download redirect".to_string())?;
+                for sc in resp.all("set-cookie") {
+                    set_cookie_from_http(hop_url, sc);
+                }
+                destination = hsts_upgrade(&next.href()).into_owned();
+                auth = BasicAuth::default();
+                redirects += 1;
+            }
+            Ok(resp) => {
+                auth.accepted();
+                break resp;
+            }
+            Err(ureq::Error::Status(401, resp)) => {
+                if auth_context.is_some_and(|id| auth.retry(id, hop_url, &resp)) {
+                    continue;
+                }
+                return Err(format!("HTTP error status 401 for {hop_url}"));
+            }
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(format!("HTTP error status {code} for {hop_url}"));
+            }
+            Err(e) => return Err(format!("download failed: {e}")),
+        }
+    };
+
+    let final_url = {
+        let u = resp.get_url();
+        if u.is_empty() {
+            destination.clone()
+        } else {
+            u.to_string()
+        }
+    };
+    let content_type = resp
+        .header("Content-Type")
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let content_length = resp
+        .header("Content-Length")
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let name = suggested_name
+        .and_then(sanitize_download_name)
+        .or_else(|| {
+            resp.header("Content-Disposition")
+                .and_then(filename_from_content_disposition)
+        })
+        .unwrap_or_else(|| filename_from_url(&final_url));
+    let info = DownloadInfo {
+        url: final_url,
+        suggested_name: name,
+        content_type,
+        content_length,
+    };
+    let Some(sink) = handler.start(info) else {
+        return Ok(());
+    };
+    stream_download_body(resp.into_reader(), content_length, sink)
+}
+
+#[derive(Clone, Default)]
+struct ProxyRules {
+    http: Option<String>,
+    https: Option<String>,
+    other: Option<String>,
+    bypass: Vec<String>,
+}
+
+impl ProxyRules {
+    fn parse(server: &str, bypass_list: Option<&str>) -> Result<Self, String> {
+        let is_sep = |c: char| c == ';' || c.is_whitespace();
+        let normalize = |raw: &str, default_scheme: &str| -> Result<String, String> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("empty proxy endpoint".to_string());
+            }
+            if trimmed.contains("://") {
+                Ok(trimmed.to_owned())
+            } else {
+                Ok(format!("{default_scheme}://{trimmed}"))
+            }
+        };
+        let mut rules = Self::default();
+        for entry in server.split(is_sep).filter(|s| !s.is_empty()) {
+            match entry.split_once('=') {
+                Some((scheme, spec)) => match scheme.to_ascii_lowercase().as_str() {
+                    "http" => rules.http = Some(normalize(spec, "http")?),
+                    "https" => rules.https = Some(normalize(spec, "http")?),
+                    other => return Err(format!("unsupported proxy scheme prefix '{other}'")),
+                },
+                None => rules.other = Some(normalize(entry, "http")?),
+            }
+        }
+        if rules.http.is_none() && rules.https.is_none() && rules.other.is_none() {
+            return Err("proxy specification contained no valid endpoints".to_string());
+        }
+        for spec in [
+            rules.http.as_deref(),
+            rules.https.as_deref(),
+            rules.other.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            validate_proxy_spec(spec)?;
+        }
+        if let Some(bypass) = bypass_list {
+            rules.bypass = bypass
+                .split(|c| is_sep(c) || c == ',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        Ok(rules)
+    }
+
+    fn is_bypassed(&self, host: &str) -> bool {
+        let host = host.to_ascii_lowercase();
+        self.bypass.iter().any(|pattern| {
+            if pattern == "<local>" {
+                // wurl retains the brackets around IPv6 literals.
+                let address = host
+                    .strip_prefix('[')
+                    .and_then(|h| h.strip_suffix(']'))
+                    .unwrap_or(&host);
+                match address.parse::<std::net::IpAddr>() {
+                    Ok(ip) => ip.to_canonical().is_loopback(),
+                    Err(_) => !host.contains(['.', ':']),
+                }
+            } else if let Some(suffix) = pattern.strip_prefix("*.") {
+                host == suffix || host.ends_with(&format!(".{suffix}"))
+            } else if let Some(suffix) = pattern.strip_prefix('.') {
+                host == suffix || host.ends_with(pattern)
+            } else {
+                host == *pattern
+            }
+        })
+    }
+
+    fn proxy_for_url(&self, url: &str) -> Option<&str> {
+        let parsed = wurl::Url::parse(url).ok()?;
+        if self.is_bypassed(&parsed.hostname()) {
+            return None;
+        }
+        match parsed.scheme().to_ascii_lowercase().as_str() {
+            "http" => self.http.as_deref().or(self.other.as_deref()),
+            "https" => self.https.as_deref().or(self.other.as_deref()),
+            _ => self.other.as_deref(),
+        }
+    }
+}
+
+// Keep image bursts off the document connection even through a proxy.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum AgentPool {
+    Automatic,
+    Manual,
+    ImageBatch,
+}
+
+struct ProxyState {
+    rules: Option<ProxyRules>,
+    agents: std::collections::HashMap<(String, AgentPool), ureq::Agent>,
+}
+
+fn proxy_state() -> &'static std::sync::RwLock<ProxyState> {
+    static STATE: OnceLock<std::sync::RwLock<ProxyState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        std::sync::RwLock::new(ProxyState {
+            rules: None,
+            agents: std::collections::HashMap::new(),
+        })
+    })
+}
+
+fn has_proxy_rules() -> bool {
+    proxy_state()
+        .read()
+        .ok()
+        .is_some_and(|state| state.rules.is_some())
+}
+
+/// Configures a process-wide Chromium-style `--proxy-server` and optional `--proxy-bypass-list`.
+/// Pass `None` for `server` to restore direct connections. Returns `Err` if any configured proxy
+/// endpoint is invalid, leaving the previous proxy configuration untouched.
+pub fn set_proxy(server: Option<String>, bypass_list: Option<String>) -> Result<(), String> {
+    let parsed = match server.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) => Some(ProxyRules::parse(spec, bypass_list.as_deref())?),
+        None => None,
+    };
+    if let Ok(mut guard) = proxy_state().write() {
+        guard.rules = parsed;
+        guard.agents.clear();
+    }
+    Ok(())
+}
+
+fn validate_proxy_spec(spec: &str) -> Result<ureq::Proxy, String> {
+    let Some((scheme, rest)) = spec.split_once("://") else {
+        return Err(format!("invalid proxy URL '{spec}': missing scheme"));
+    };
+    let scheme_lc = scheme.to_ascii_lowercase();
+    if !matches!(scheme_lc.as_str(), "http" | "https") {
+        return Err(format!(
+            "invalid proxy URL '{spec}': unsupported scheme '{scheme}'"
+        ));
+    }
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("invalid proxy URL '{spec}': invalid authority"));
+    }
+    let hostport = match authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => authority,
+    };
+    if hostport.is_empty() {
+        return Err(format!("invalid proxy URL '{spec}': missing host"));
+    }
+    if let Some(after_open) = hostport.strip_prefix('[') {
+        let Some((host, after_close)) = after_open.split_once(']') else {
+            return Err(format!("invalid proxy URL '{spec}': unclosed IPv6 host"));
+        };
+        if host.is_empty() {
+            return Err(format!("invalid proxy URL '{spec}': empty IPv6 host"));
+        }
+        if !after_close.is_empty() {
+            let Some(port_str) = after_close.strip_prefix(':') else {
+                return Err(format!("invalid proxy URL '{spec}': malformed port"));
+            };
+            let port: u16 = port_str
+                .parse()
+                .map_err(|_| format!("invalid proxy URL '{spec}': invalid port '{port_str}'"))?;
+            if port == 0 {
+                return Err(format!("invalid proxy URL '{spec}': port must be non-zero"));
+            }
+        }
+    } else if let Some((host, port_str)) = hostport.split_once(':') {
+        if host.is_empty() || port_str.contains(':') {
+            return Err(format!("invalid proxy URL '{spec}': malformed host:port"));
+        }
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| format!("invalid proxy URL '{spec}': invalid port '{port_str}'"))?;
+        if port == 0 {
+            return Err(format!("invalid proxy URL '{spec}': port must be non-zero"));
+        }
+    }
+    ureq::Proxy::new(spec).map_err(|e| format!("invalid proxy URL '{spec}': {e}"))
+}
+
+fn build_agent(follow_redirects: bool, proxy_spec: Option<&str>) -> Result<ureq::Agent, String> {
+    let mut builder = ureq::AgentBuilder::new()
+        .resolver(gateway::socket_addresses)
+        .timeout_connect(std::time::Duration::from_secs(10))
+        .timeout_read(std::time::Duration::from_secs(15))
+        .max_idle_connections_per_host(16);
+    if !follow_redirects {
+        builder = builder.redirects(0);
+    }
+    if let Some(spec) = proxy_spec {
+        let proxy = validate_proxy_spec(spec)?;
+        builder = builder.proxy(proxy);
+    }
+    if let Some(cfg) = wpt_tls_config().or_else(issuers::config) {
+        builder = builder.tls_config(std::sync::Arc::new(cfg));
+    }
+    Ok(builder.build())
+}
+
+fn agent_for_url(url: &str, pool: AgentPool) -> Result<ureq::Agent, String> {
+    let follow_redirects = pool == AgentPool::Automatic;
+    let proxy_spec = proxy_state()
+        .read()
+        .ok()
+        .and_then(|state| state.rules.as_ref()?.proxy_for_url(url).map(str::to_owned));
+    if let Some(spec) = proxy_spec {
+        let key = (spec.clone(), pool);
+        if let Ok(state) = proxy_state().read() {
+            if let Some(cached) = state.agents.get(&key) {
+                return Ok(cached.clone());
+            }
+        }
+        let built = build_agent(follow_redirects, Some(&spec))?;
+        if let Ok(mut state) = proxy_state().write() {
+            state.agents.insert(key, built.clone());
+        }
+        return Ok(built);
+    }
+    Ok(if follow_redirects {
+        agent().clone()
+    } else {
+        agent_no_redirect(pool == AgentPool::ImageBatch).clone()
+    })
+}
+
 /// A single shared HTTP agent: it pools TCP/TLS connections and caches DNS per host, so many
 /// concurrent fetches to the same origin (e.g. a 200+ module graph) reuse connections instead
 /// of each doing its own DNS lookup + handshake — which previously overwhelmed flaky resolvers
 /// ("failed to lookup address") and was slow.
 fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        let mut builder = ureq::AgentBuilder::new()
-            .resolver(gateway::socket_addresses)
-            .timeout_connect(std::time::Duration::from_secs(10))
-            .timeout_read(std::time::Duration::from_secs(15))
-            .max_idle_connections_per_host(16);
-        // Cookies are managed by our own cookie_store() (see cookies_for_document / set_cookie)
-        // so that document.cookie and HTTP requests share the same jar. We intentionally do NOT
-        // call .cookie_store(...) here; we inject the Cookie header and parse Set-Cookie ourselves.
-        // Test-driving env knobs (no effect on normal browsing):
-        //  - `WPT_INSECURE_TLS=1`: explicitly opt in to accepting any server certificate.
-        //  - `WPT_CA_FILE`: trust a specific extra CA (the WPT `tools/certs/cacert.pem`).
-        if let Some(cfg) = wpt_tls_config().or_else(issuers::config) {
-            builder = builder.tls_config(std::sync::Arc::new(cfg));
-        }
-        builder.build()
-    })
+    AGENT.get_or_init(|| build_agent(true, None).expect("direct agent build"))
 }
 
 /// A sibling of [`agent`] configured to NOT follow redirects (`redirects(0)`). ureq's redirect
@@ -570,18 +1519,7 @@ fn agent_no_redirect(image_batch: bool) -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     static IMAGES: OnceLock<ureq::Agent> = OnceLock::new();
     let pool = if image_batch { &IMAGES } else { &AGENT };
-    pool.get_or_init(|| {
-        let mut builder = ureq::AgentBuilder::new()
-            .resolver(gateway::socket_addresses)
-            .timeout_connect(std::time::Duration::from_secs(10))
-            .timeout_read(std::time::Duration::from_secs(15))
-            .max_idle_connections_per_host(16)
-            .redirects(0);
-        if let Some(cfg) = wpt_tls_config().or_else(issuers::config) {
-            builder = builder.tls_config(std::sync::Arc::new(cfg));
-        }
-        builder.build()
-    })
+    pool.get_or_init(|| build_agent(false, None).expect("direct no-redirect agent build"))
 }
 
 // Select AWS-LC explicitly even if another dependency enables a second provider.
@@ -1120,12 +2058,19 @@ impl Default for RequestOpts {
 // The URL-only disk cache synthesizes 200 and drops response headers. Fetch/XHR
 // need actual statuses and headers (including CORS), even for a simple GET.
 // Bypass both reads and writes for requests with different semantics.
-fn can_use_body_cache(method: &str, headers: &[(String, String)], opts: RequestOpts) -> bool {
+fn can_use_body_cache(
+    method: &str,
+    headers: &[(String, String)],
+    opts: RequestOpts,
+    auth_context: Option<u64>,
+) -> bool {
     method == "GET"
         && headers.is_empty()
         && !opts.allow_error_status
         && opts.follow_redirects
         && opts.credentials
+        // Both caches key by URL and cannot distinguish embedder credentials.
+        && auth_context.is_none()
 }
 
 /// Like [`request`] but with explicit [`RequestOpts`]. Backs the `fetch()`/XHR request fetcher.
@@ -1669,8 +2614,18 @@ fn request_streaming_inner(
     } else {
         String::new()
     };
-    let cache_path = if !matches!(kind, RequestKind::Bounded(_) | RequestKind::Media(_))
-        && can_use_body_cache(&method_uc, headers, opts)
+    // A handler installed during this request belongs to a different context.
+    let auth_context = if opts.credentials {
+        current_auth_context().map(|(id, _)| id)
+    } else {
+        None
+    };
+    // A cached body or a 304 can omit Content-Disposition, even for an HTML
+    // attachment. Use the same handler for cache eligibility and handoff.
+    let download_handler = navigation.then(current_download_handler).flatten();
+    let cache_path = if download_handler.is_none()
+        && !matches!(kind, RequestKind::Bounded(_) | RequestKind::Media(_))
+        && can_use_body_cache(&method_uc, headers, opts, auth_context)
     {
         cache_path(url)
     } else {
@@ -1731,7 +2686,7 @@ fn request_streaming_inner(
 
     // Whether this method carries a request body.
     let mut method = method;
-    let mut headers = headers;
+    let mut headers = std::borrow::Cow::Borrowed(headers);
     let mut has_body = matches!(method_uc.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
 
     // Retry policy is asymmetric, because retry cost differs hugely by failure type:
@@ -1747,7 +2702,7 @@ fn request_streaming_inner(
     };
     // ureq ties redirect policy to the pool. Follow hops explicitly for
     // documents and their page resources, selecting cookies per URL.
-    let manual_redirects =
+    let explicit_redirects =
         navigation || matches!(kind, RequestKind::PageResource | RequestKind::Image { .. });
     let mut conditional =
         memory_key.and_then(|key| revisit::conditional(key, url, navigation, &cookie_header));
@@ -1788,6 +2743,7 @@ fn request_streaming_inner(
     }
     let mut redirects = usize::from(destination != url);
     let mut attempt = 0;
+    let mut auth = BasicAuth::default();
     let resp = loop {
         let url = destination.as_str();
         let timeout = remaining().min(REQUEST_TIMEOUT);
@@ -1806,11 +2762,23 @@ fn request_streaming_inner(
         if url.starts_with("https://") {
             prepare_tls();
         }
-        let ag = if opts.follow_redirects && !manual_redirects && conditional.is_none() {
-            agent()
+        // Select the proxy and credentials for each hop. A 401 must challenge
+        // the origin that issued it, even after a redirect.
+        let manual_redirects = opts.follow_redirects
+            && (explicit_redirects || auth_context.is_some() || has_proxy_rules())
+            && conditional.is_none();
+        let pool = if matches!(kind, RequestKind::Image { batch: true }) {
+            AgentPool::ImageBatch
+        } else if opts.follow_redirects && !manual_redirects && conditional.is_none() {
+            AgentPool::Automatic
         } else {
-            agent_no_redirect(matches!(kind, RequestKind::Image { batch: true }))
+            AgentPool::Manual
         };
+        let ag = agent_for_url(url, pool).map_err(|message| RequestFailure {
+            status: 0,
+            category: "proxy",
+            message,
+        })?;
         // A default header is sent only when the caller did not set one of its own (case-insensitive)
         // — an author-supplied `Accept` / `Accept-Language` (e.g. an XHR `setRequestHeader`) must be
         // the only such header on the wire, not be shadowed or duplicated by our default.
@@ -1839,13 +2807,28 @@ fn request_streaming_inner(
             );
         }
         if !has("Accept-Language") {
-            req = req.set("Accept-Language", "en-US,en;q=0.9");
+            let lang = accept_language_override()
+                .read()
+                .ok()
+                .and_then(|guard| guard.clone());
+            req = req.set(
+                "Accept-Language",
+                lang.as_deref().unwrap_or("en-US,en;q=0.9"),
+            );
         }
         if !cookie_header.is_empty() {
             req = req.set("Cookie", &cookie_header);
         }
-        for (name, value) in headers {
-            req = req.set(name, value);
+        if opts.credentials && !has("Authorization") {
+            if let Some(hdr) = auth.header() {
+                req = req.set("Authorization", hdr);
+            }
+        }
+        for (name, value) in headers.iter() {
+            // Proxy credentials belong to the transport, never the origin.
+            if !name.eq_ignore_ascii_case("Proxy-Authorization") {
+                req = req.set(name, value);
+            }
         }
         let result = if has_body {
             req.send_bytes(body.unwrap_or(&[]))
@@ -1879,6 +2862,7 @@ fn request_streaming_inner(
             Ok(resp)
                 if manual_redirects && matches!(resp.status(), 301 | 302 | 303 | 307 | 308) =>
             {
+                auth.accepted();
                 let Some(location) = resp.header("Location") else {
                     break resp;
                 };
@@ -1896,18 +2880,34 @@ fn request_streaming_inner(
                         category: "redirect",
                         message: "invalid or excessive redirect".into(),
                     })?;
+                let next_url = hsts_upgrade(&next.href()).into_owned();
+                let same_origin = || {
+                    wurl::Url::parse(url)
+                        .and_then(|from| {
+                            wurl::Url::parse(&next_url).map(|to| from.origin() == to.origin())
+                        })
+                        .unwrap_or(false)
+                };
                 if has_body {
                     if matches!(resp.status(), 301..=303) {
                         method = "GET";
-                        headers = &[];
+                        headers = std::borrow::Cow::Borrowed(&[]);
                         has_body = false;
-                    } else if !wurl::Url::parse(url).is_ok_and(|u| u.origin() == next.origin()) {
+                    } else if !same_origin() {
                         return Err(RequestFailure {
                             status: resp.status(),
                             category: "redirect",
                             message: "refused cross-origin form body redirect".into(),
                         });
                     }
+                } else if !headers.is_empty() && !same_origin() {
+                    // Strip caller credentials permanently, even if a later hop
+                    // returns to the initial origin. Jar cookies are reselected below.
+                    headers.to_mut().retain(|(name, _)| {
+                        !name.eq_ignore_ascii_case("Authorization")
+                            && !name.eq_ignore_ascii_case("Proxy-Authorization")
+                            && !name.eq_ignore_ascii_case("Cookie")
+                    });
                 }
                 if navigation && redirects == 0 {
                     let target = next.href();
@@ -1946,19 +2946,26 @@ fn request_streaming_inner(
                         }
                     }
                 }
-                for sc in resp.all("set-cookie") {
-                    set_cookie_from_http(url, sc);
+                if opts.credentials {
+                    for sc in resp.all("set-cookie") {
+                        set_cookie_from_http(url, sc);
+                    }
                 }
                 // Creating the reader returns an empty response's connection
                 // to the pool without waiting for a redirect body.
                 if resp.header("Content-Length") == Some("0") {
                     drop(resp.into_reader());
                 }
-                destination = hsts_upgrade(&next.href()).into_owned();
-                cookie_header = cookies_for_request(&destination);
+                destination = next_url;
+                cookie_header = if opts.credentials {
+                    cookies_for_request(&destination)
+                } else {
+                    String::new()
+                };
+                auth = BasicAuth::default();
                 // Always request a temporary redirect again. Its exact target
                 // can independently have a fresh anonymous representation.
-                if redirects == 0 && cookie_header.is_empty() {
+                if redirects == 0 && cookie_header.is_empty() && auth_context.is_none() {
                     if !navigation
                         && anonymous
                         && memory_key.is_some()
@@ -1981,7 +2988,31 @@ fn request_streaming_inner(
                 redirects += 1;
                 attempt = 0;
             }
-            Ok(resp) => break resp,
+            Ok(resp) => {
+                auth.accepted();
+                break resp;
+            }
+            Err(ureq::Error::Status(401, resp))
+                if auth_context.is_some()
+                    && (navigation || !opts.allow_error_status)
+                    && !has("Authorization") =>
+            {
+                if auth_context.is_some_and(|id| auth.retry(id, url, &resp)) {
+                    continue;
+                }
+                let error_document = matches!(kind, RequestKind::Navigation(_))
+                    && resp.header("Content-Type").is_some_and(|ct| {
+                        ct.split(';')
+                            .next()
+                            .unwrap_or_default()
+                            .trim()
+                            .eq_ignore_ascii_case("text/html")
+                    });
+                if opts.allow_error_status || error_document {
+                    break resp;
+                }
+                return Err(RequestFailure::http(401, url));
+            }
             // A 4xx/5xx status. The Fetch model (fetch()/XHR) wants the response itself — return it
             // verbatim, no status-based retry. Other callers keep the historical Err mapping (with a
             // backoff retry for rate-limit/server statuses).
@@ -2075,6 +3106,37 @@ fn request_streaming_inner(
         .header("Content-Type")
         .unwrap_or("application/octet-stream")
         .to_string();
+
+    // Intercept downloadable top-level navigations (`Content-Disposition: attachment` or
+    // non-renderable binary MIME types) and stream directly into the registered download handler
+    // without touching `on_chunk` or replacing the current page.
+    if let Some(handler) = download_handler {
+        if (200..300).contains(&status)
+            && should_download_navigation(resp.header("Content-Disposition"), &content_type)
+        {
+            let content_length = resp
+                .header("Content-Length")
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            let suggested_name = resp
+                .header("Content-Disposition")
+                .and_then(filename_from_content_disposition)
+                .unwrap_or_else(|| filename_from_url(&final_url));
+            let info = DownloadInfo {
+                url: final_url.clone(),
+                suggested_name,
+                content_type: content_type.clone(),
+                content_length,
+            };
+            if let Some(sink) = handler.start(info) {
+                let _ = stream_download_body(resp.into_reader(), content_length, sink);
+                return Err(RequestFailure {
+                    status,
+                    category: DOWNLOAD_HANDOFF_CATEGORY,
+                    message: "handed off to download handler".to_string(),
+                });
+            }
+        }
+    }
 
     // Snapshot every response header (lowercased name, duplicate fields combined with `, ` per the
     // Fetch standard) before the response is consumed by `into_reader`. Powers `fetch()`/XHR header
@@ -3558,12 +4620,12 @@ mod tests {
     #[test]
     fn body_cache_only_serves_plain_gets() {
         let plain = RequestOpts::default();
-        assert!(can_use_body_cache("GET", &[], plain));
-        assert!(!can_use_body_cache("POST", &[], plain));
+        assert!(can_use_body_cache("GET", &[], plain, None));
+        assert!(!can_use_body_cache("POST", &[], plain, None));
         let flight = [("RSC".into(), "1".into())];
-        assert!(!can_use_body_cache("GET", &flight, plain));
+        assert!(!can_use_body_cache("GET", &flight, plain, None));
         let origin = [("Origin".into(), "https://example.org".into())];
-        assert!(!can_use_body_cache("GET", &origin, plain));
+        assert!(!can_use_body_cache("GET", &origin, plain, None));
         // Even a headerless same-origin fetch needs the original HTTP metadata.
         for opts in [
             RequestOpts {
@@ -3579,8 +4641,20 @@ mod tests {
                 ..plain
             },
         ] {
-            assert!(!can_use_body_cache("GET", &[], opts));
+            assert!(!can_use_body_cache("GET", &[], opts, None));
         }
+    }
+
+    #[test]
+    fn auth_context_bypasses_shared_body_cache() {
+        let plain = RequestOpts::default();
+        {
+            let _guard = with_thread_auth_handler(Some(std::sync::Arc::new(|_| None)));
+            let context = current_auth_context().map(|(id, _)| id);
+            assert!(!can_use_body_cache("GET", &[], plain, context));
+        }
+        let context = current_auth_context().map(|(id, _)| id);
+        assert!(can_use_body_cache("GET", &[], plain, context));
     }
 
     #[test]
@@ -3782,5 +4856,618 @@ mod tests {
         assert_eq!(r.body, data);
         assert_eq!(r.status, 200);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn http_basic_auth_401_retries_with_credentials() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 4096];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                if req.contains("Authorization: Basic YWxpY2U6c2VjcmV0") {
+                    let body = b"<h1>Welcome Alice</h1>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(body);
+                } else {
+                    let body = b"<h1>401 Unauthorized</h1>";
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"Vault\"\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+            }
+        });
+
+        let seen = Arc::new(Mutex::new(Vec::<AuthChallenge>::new()));
+        let seen_cb = Arc::clone(&seen);
+        let _guard = with_thread_auth_handler(Some(Arc::new(move |challenge| {
+            seen_cb.lock().unwrap().push(challenge);
+            Some(AuthCredentials {
+                username: "alice".to_string(),
+                password: "secret".to_string(),
+            })
+        })));
+
+        let url = format!("http://{addr}/secret");
+        let mut body = Vec::new();
+        let meta = navigate_with_body(&url, None, None, &mut |chunk, _| {
+            body.extend_from_slice(chunk);
+        })
+        .expect("authenticated navigation");
+        assert_eq!(meta.status, 200);
+        assert_eq!(body, b"<h1>Welcome Alice</h1>");
+        let challenges = seen.lock().unwrap();
+        assert_eq!(challenges.len(), 1);
+        assert_eq!(challenges[0].realm, "Vault");
+        assert_eq!(challenges[0].scheme, "Basic");
+        assert!(!challenges[0].failed);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn direct_407_never_prompts_or_forwards_proxy_credentials() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::Arc;
+
+        struct NoDownload;
+        impl DownloadHandler for NoDownload {
+            fn start(&self, _: DownloadInfo) -> Option<Box<dyn DownloadSink>> {
+                panic!("407 must not start a download")
+            }
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                for header in BufReader::new(&stream)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|s| !s.is_empty())
+                {
+                    assert!(!header.to_ascii_lowercase().contains("authorization:"));
+                }
+                stream.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        let _auth = with_thread_auth_handler(Some(Arc::new(|_| panic!("unexpected auth prompt"))));
+        let _download = with_thread_download_handler(Some(Arc::new(NoDownload)));
+        let headers = [("Proxy-Authorization".into(), "Basic dummy".into())];
+        assert!(request("GET", &url, None, &headers).is_err());
+        assert!(download_url(&url, None).is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn basic_auth_waits_for_the_matching_realm_on_each_request() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::Arc;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for status in [
+                "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"One\"",
+                "200 OK",
+                "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"Two\"",
+                "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"One\"",
+                "200 OK",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let headers: Vec<_> = BufReader::new(&stream)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty())
+                    .collect();
+                seen.push(headers.iter().any(|h| h.starts_with("Authorization:")));
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+            seen
+        });
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&prompts);
+        let _guard = with_thread_auth_handler(Some(Arc::new(move |challenge| {
+            log.lock().unwrap().push(challenge.realm.clone());
+            (challenge.realm == "One").then(|| AuthCredentials {
+                username: "alice".into(),
+                password: "example".into(),
+            })
+        })));
+        let first = format!("{origin}/one");
+        request("GET", &first, None, &[]).unwrap();
+        assert!(request("GET", &format!("{origin}/two"), None, &[]).is_err());
+        request("GET", &first, None, &[]).unwrap();
+        assert_eq!(server.join().unwrap(), [false, true, false, false, true]);
+        assert_eq!(*prompts.lock().unwrap(), ["One", "Two"]);
+    }
+
+    #[test]
+    fn redirected_auth_challenge_identifies_the_destination() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        let start = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/start", start.local_addr().unwrap());
+        let addr = target.local_addr().unwrap();
+        let destination = format!("http://{addr}/private");
+        let redirect = format!("302 Found\r\nLocation: {destination}");
+        let server = std::thread::spawn(move || {
+            let challenge = "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"Destination\"";
+            for (listener, status) in [(start, redirect.as_str()), (target, challenge)] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+                assert!(lines.any(|line| line.is_empty()));
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+        let seen = Arc::new(OnceLock::new());
+        let callback = Arc::clone(&seen);
+        let _guard = with_thread_auth_handler(Some(Arc::new(move |challenge| {
+            callback.set(challenge).unwrap();
+            None
+        })));
+        assert!(request("GET", &url, None, &[]).is_err());
+        server.join().unwrap();
+        let challenge = seen.get().unwrap();
+        assert_eq!(challenge.url, destination);
+        assert_eq!(challenge.port, addr.port());
+    }
+
+    #[test]
+    fn http_basic_auth_respects_credentials_flag_and_context_isolation() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_auth_headers = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let seen_srv = Arc::clone(&seen_auth_headers);
+        let server = std::thread::spawn(move || {
+            // 1: initial unauthenticated -> 401
+            // 2: retry with Basic auth -> 200
+            // 3: credentials=false request -> must NOT send Authorization -> 401
+            // 4: second handler context -> must NOT reuse first context's cached creds -> 401
+            // 5: second context prompts and retries -> 200
+            for _ in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 4096];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let has_auth = req
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("authorization:"));
+                seen_srv.lock().unwrap().push(has_auth);
+                if req.contains("Authorization: Basic YWxpY2U6c2VjcmV0") {
+                    let body = b"ok-alice";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(body);
+                } else {
+                    let body = b"denied";
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"Iso\"\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/iso");
+        {
+            let _guard1 = with_thread_auth_handler(Some(Arc::new(|_| {
+                Some(AuthCredentials {
+                    username: "alice".to_string(),
+                    password: "secret".to_string(),
+                })
+            })));
+            let r1 = request("GET", &url, None, &[]).expect("auth ctx 1");
+            assert_eq!(r1.status, 200);
+            assert_eq!(r1.body, b"ok-alice");
+
+            // Credentials omitted must never attach cached Authorization or prompt.
+            let r_anon = request_ext(
+                "GET",
+                &url,
+                None,
+                &[],
+                RequestOpts {
+                    allow_error_status: true,
+                    follow_redirects: true,
+                    credentials: false,
+                },
+            )
+            .expect("anon request");
+            assert_eq!(r_anon.status, 401);
+        }
+
+        // A separate handler context must not inherit cached credentials from the previous context.
+        let prompts_ctx2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prompts_cb = Arc::clone(&prompts_ctx2);
+        {
+            let _guard2 = with_thread_auth_handler(Some(Arc::new(move |_| {
+                prompts_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(AuthCredentials {
+                    username: "alice".to_string(),
+                    password: "secret".to_string(),
+                })
+            })));
+            let r2 = request("GET", &url, None, &[]).expect("auth ctx 2");
+            assert_eq!(r2.status, 200);
+        }
+        assert_eq!(prompts_ctx2.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            *seen_auth_headers.lock().unwrap(),
+            vec![false, true, false, false, true]
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn http_401_non_basic_challenge_does_not_prompt_or_send_basic() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.read(&mut req_buf);
+            let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"api\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let called_cb = Arc::clone(&called);
+        let _guard = with_thread_auth_handler(Some(Arc::new(move |_| {
+            called_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(AuthCredentials {
+                username: "u".into(),
+                password: "p".into(),
+            })
+        })));
+        let url = format!("http://{addr}/bearer");
+        assert!(request("GET", &url, None, &[]).is_err());
+        assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 0);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn navigation_attachment_hands_off_to_download_handler() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        struct CaptureSink {
+            buf: Arc<Mutex<Vec<u8>>>,
+            done: Arc<Mutex<Option<Result<(), String>>>>,
+        }
+        impl DownloadSink for CaptureSink {
+            fn write(&mut self, chunk: &[u8]) -> bool {
+                self.buf.lock().unwrap().extend_from_slice(chunk);
+                true
+            }
+            fn finish(self: Box<Self>, result: Result<(), String>) {
+                *self.done.lock().unwrap() = Some(result);
+            }
+        }
+        struct CaptureHandler {
+            info: Arc<Mutex<Option<DownloadInfo>>>,
+            buf: Arc<Mutex<Vec<u8>>>,
+            done: Arc<Mutex<Option<Result<(), String>>>>,
+        }
+        impl DownloadHandler for CaptureHandler {
+            fn start(&self, info: DownloadInfo) -> Option<Box<dyn DownloadSink>> {
+                *self.info.lock().unwrap() = Some(info);
+                Some(Box::new(CaptureSink {
+                    buf: Arc::clone(&self.buf),
+                    done: Arc::clone(&self.done),
+                }))
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.read(&mut req_buf);
+            let payload = b"hello-download-bytes";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"report.bin\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(payload);
+        });
+
+        let info = Arc::new(Mutex::new(None));
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(Mutex::new(None));
+        let _guard = with_thread_download_handler(Some(Arc::new(CaptureHandler {
+            info: Arc::clone(&info),
+            buf: Arc::clone(&buf),
+            done: Arc::clone(&done),
+        })));
+
+        let url = format!("http://{addr}/download");
+        let mut received_chunks = 0usize;
+        let err = match navigate_with_body(&url, None, None, &mut |_, _| {
+            received_chunks += 1;
+        }) {
+            Err(e) => e,
+            Ok(_) => panic!("expected download handoff error"),
+        };
+        assert_eq!(err.category, DOWNLOAD_HANDOFF_CATEGORY);
+        assert_eq!(received_chunks, 0);
+        assert_eq!(buf.lock().unwrap().as_slice(), b"hello-download-bytes");
+        assert_eq!(done.lock().unwrap().as_ref(), Some(&Ok(())));
+        let dl = info.lock().unwrap().clone().expect("download info");
+        assert_eq!(dl.suggested_name, "report.bin");
+        assert_eq!(dl.content_length, Some(20));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn truncated_download_reports_single_error_completion() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        struct CountingSink {
+            finishes: Arc<Mutex<Vec<Result<(), String>>>>,
+        }
+        impl DownloadSink for CountingSink {
+            fn write(&mut self, _chunk: &[u8]) -> bool {
+                true
+            }
+            fn finish(self: Box<Self>, result: Result<(), String>) {
+                self.finishes.lock().unwrap().push(result);
+            }
+        }
+        struct CountingHandler {
+            finishes: Arc<Mutex<Vec<Result<(), String>>>>,
+        }
+        impl DownloadHandler for CountingHandler {
+            fn start(&self, _info: DownloadInfo) -> Option<Box<dyn DownloadSink>> {
+                Some(Box::new(CountingSink {
+                    finishes: Arc::clone(&self.finishes),
+                }))
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf);
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"short.bin\"\r\nContent-Length: 100\r\nConnection: close\r\n\r\n0123456789";
+                let _ = stream.write_all(resp.as_bytes());
+                // Drop stream immediately without sending the remaining 90 bytes.
+            }
+        });
+
+        let finishes = Arc::new(Mutex::new(Vec::new()));
+        let _guard = with_thread_download_handler(Some(Arc::new(CountingHandler {
+            finishes: Arc::clone(&finishes),
+        })));
+
+        let url = format!("http://{addr}/short.bin");
+        let _ = navigate_with_body(&url, None, None, &mut |_, _| {});
+        assert!(download_url(&url, None).is_err());
+
+        let results = finishes.lock().unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(
+            results[0].is_err(),
+            "navigation truncated download must fail"
+        );
+        assert!(results[1].is_err(), "direct truncated download must fail");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn data_download_preserves_non_utf8_bytes() {
+        use std::sync::{Arc, Mutex};
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl DownloadHandler for Capture {
+            fn start(&self, info: DownloadInfo) -> Option<Box<dyn DownloadSink>> {
+                assert_eq!(info.content_length, Some(2));
+                Some(Box::new(Capture(Arc::clone(&self.0))))
+            }
+        }
+        impl DownloadSink for Capture {
+            fn write(&mut self, bytes: &[u8]) -> bool {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                true
+            }
+            fn finish(self: Box<Self>, result: Result<(), String>) {
+                result.unwrap();
+            }
+        }
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let _guard = with_thread_download_handler(Some(Arc::new(Capture(Arc::clone(&bytes)))));
+        download_url("data:application/octet-stream,%FF%00", None).unwrap();
+        assert_eq!(*bytes.lock().unwrap(), [0xff, 0]);
+    }
+
+    #[test]
+    fn local_proxy_bypass_distinguishes_hostnames_and_ip_literals() {
+        let proxy = "http://proxy.example:8080";
+        let rules = ProxyRules::parse(proxy, Some("<local>")).unwrap();
+        for url in [
+            "http://printer/",
+            "http://localhost/",
+            "http://127.0.0.2/",
+            "http://[::1]/",
+        ] {
+            assert_eq!(rules.proxy_for_url(url), None, "{url}");
+        }
+        for url in [
+            "https://[2001:db8::1]/",
+            "http://192.0.2.1/",
+            "http://printer.example/",
+        ] {
+            assert_eq!(rules.proxy_for_url(url), Some(proxy), "{url}");
+        }
+    }
+
+    fn proxy_test_lock() -> &'static std::sync::Mutex<()> {
+        static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
+    #[test]
+    fn proxy_rejects_invalid_config_and_routes_redirects_across_bypass_boundary() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        struct ProxyResetGuard;
+        impl Drop for ProxyResetGuard {
+            fn drop(&mut self) {
+                let _ = set_proxy(None, None);
+            }
+        }
+        let _lock = proxy_test_lock().lock().unwrap();
+        let _reset = ProxyResetGuard;
+
+        set_accept_language(Some("fr-CA,fr;q=0.9".into()));
+        set_accept_language(None);
+        assert!(set_proxy(Some("bad_scheme=proxy:8080".into()), None).is_err());
+        assert!(set_proxy(Some("http://:invalid:port".into()), None).is_err());
+        assert!(set_proxy(Some("ftp://proxy:21".into()), None).is_err());
+        for scheme in ["socks4", "socks4a", "socks5", "socks5h"] {
+            assert!(set_proxy(Some(format!("{scheme}://proxy:1080")), None).is_err());
+        }
+
+        // Origin A (127.0.0.1, bypassed): redirects to http://localhost:<port>/target (non-bypassed).
+        let origin_a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_a_addr = origin_a.local_addr().unwrap();
+        // Proxy server: handles the redirected hop to `localhost` and serves `via-proxy`.
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+
+        let origin_handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = origin_a.accept().unwrap();
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf);
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://localhost:9/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let proxy_handle = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let mut page_socket = None;
+            for hop in 0..4 {
+                let (mut stream, _) = proxy.accept().unwrap();
+                let req = BufReader::new(&stream)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    req.starts_with("GET http://localhost:9/target "),
+                    "expected proxy-form request, got: {req}"
+                );
+                if hop == 0 {
+                    assert!(req.contains("keep-this"));
+                    assert!(!req.contains("origin-only"), "{req}");
+                }
+                let body = b"via-proxy";
+                // Keep the page connection open while accepting the image
+                // request to verify the proxy uses a separate image pool.
+                let connection = if hop == 2 { "keep-alive" } else { "close" };
+                write!(stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n",
+                    body.len()
+                ).unwrap();
+                stream.write_all(body).unwrap();
+                if hop == 2 {
+                    page_socket = Some(stream);
+                }
+            }
+            drop(page_socket);
+        });
+
+        set_proxy(
+            Some(format!("http://127.0.0.1:{}", proxy_addr.port())),
+            Some("127.0.0.1".into()),
+        )
+        .expect("valid proxy config");
+
+        let start_url = format!("http://{origin_a_addr}/start");
+        let headers = [
+            ("aUtHoRiZaTiOn".into(), "Bearer origin-only".into()),
+            ("Cookie".into(), "session=origin-only".into()),
+            ("X-Test".into(), "keep-this".into()),
+        ];
+        let resp = request("GET", &start_url, None, &headers).expect("proxied redirect request");
+        assert_eq!(resp.body, b"via-proxy");
+
+        struct BufSink(Arc<Mutex<Vec<u8>>>);
+        impl DownloadSink for BufSink {
+            fn write(&mut self, chunk: &[u8]) -> bool {
+                self.0.lock().unwrap().extend_from_slice(chunk);
+                true
+            }
+            fn finish(self: Box<Self>, _result: Result<(), String>) {}
+        }
+        struct BufHandler(Arc<Mutex<Vec<u8>>>);
+        impl DownloadHandler for BufHandler {
+            fn start(&self, _info: DownloadInfo) -> Option<Box<dyn DownloadSink>> {
+                Some(Box::new(BufSink(Arc::clone(&self.0))))
+            }
+        }
+        let dl_buf = Arc::new(Mutex::new(Vec::new()));
+        let _dl_guard =
+            with_thread_download_handler(Some(Arc::new(BufHandler(Arc::clone(&dl_buf)))));
+        download_url(&start_url, None).expect("proxied redirect download");
+        assert_eq!(dl_buf.lock().unwrap().as_slice(), b"via-proxy");
+
+        let resource = fetch_page_resource(&start_url).expect("proxied page resource redirect");
+        assert_eq!(resource.body, b"via-proxy");
+        let image = fetch_batch_image(&start_url).expect("proxied image batch redirect");
+        assert_eq!(image.body, b"via-proxy");
+
+        set_proxy(None, None).expect("clear proxy");
+        origin_handle.join().unwrap();
+        proxy_handle.join().unwrap();
     }
 }

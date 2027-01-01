@@ -3,8 +3,8 @@
 Default builds expose `webgl` and `experimental-webgl` on HTML and offscreen
 canvases. Both names select the same context. A canvas with a 2D context
 cannot also create a WebGL context. The `experimental-webgl` Cargo feature
-enables optional GPU acceleration. WebGL 2 is
-outside the scope of [Browser #1817](https://github.com/lucid-softworks/browser/issues/1817).
+enables optional GPU acceleration for WebGL 1 and the
+[experimental WebGL 2 software renderer](webgl2.md).
 
 **Compatibility is incomplete.** Successful context creation does not imply
 that arbitrary GLSL ES 1.00 shaders or applications will run. See the

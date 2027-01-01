@@ -11,6 +11,10 @@ fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
     let a = arg(args, 0);
     if op == "getContext" {
         let kind = ctx.coerce_string(a)?;
+        #[cfg(feature = "experimental-webgl")]
+        if &*kind == "webgl2" {
+            return webgl2::create(ctx, &obj, arg(args, 1));
+        }
         if matches!(&*kind, "webgl" | "experimental-webgl") {
             return webgl::create(ctx, &obj, arg(args, 1), true);
         }
@@ -37,6 +41,8 @@ fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
         let bmp = bitmap::transfer(ctx, rgba, [w as usize, h as usize])?;
         clear(ctx, &c)?;
         webgl::discard(ctx, &gl);
+        #[cfg(feature = "experimental-webgl")]
+        webgl2::reset(ctx, &gl, None);
         return Ok(bmp);
     }
     let blob = encode_blob(ctx, &rgba, w, h);

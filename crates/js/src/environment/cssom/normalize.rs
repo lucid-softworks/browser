@@ -207,6 +207,11 @@ pub(super) fn value(name: &str, v: &str) -> String {
     if wide(&s) || substitutions(&s) {
         return s;
     }
+    if COLOR_LONGHANDS.contains(&name) {
+        if let Some(rgb) = style::serialize_legacy_rgb(&s) {
+            return rgb;
+        }
+    }
     if name == "font-size-adjust" {
         return font_size_adjust(&s).unwrap_or_default();
     }

@@ -126,6 +126,7 @@ pub(crate) fn cascade_document(
     if forced_colors_active() {
         apply_forced_colors(doc, doc.root(), false, (0, 0, 0), false, &mut out);
     }
+    crate::counters::resolve(doc, &mut out);
     (out, root_used_scheme_dark())
 }
 
@@ -327,6 +328,9 @@ pub fn restyle_edits(
             styles.insert(id, next);
             reflow = true;
         }
+    }
+    if reflow {
+        crate::counters::resolve(doc, styles);
     }
     Some(reflow)
 }
@@ -1575,9 +1579,12 @@ impl SelectorBuckets {
             .iter()
             .filter_map(|s| cache.compile(s))
             .collect();
-        if selectors
-            .iter()
-            .any(|c| !crate::selector::valid_pseudos(&c.selector))
+        // A non-forgiving selector list is invalid as a whole. Compile every
+        // entry first so cached selector positions remain stable.
+        if selectors.len() != rule.selectors.len()
+            || selectors
+                .iter()
+                .any(|c| !crate::selector::valid_pseudos(&c.selector))
         {
             return;
         }
@@ -2091,6 +2098,7 @@ pub(crate) fn compute_element_style<'a>(
         visited_link: false,   // not inherited; set by the forced-colors pass
         font_size: parent.font_size,
         font_size_medium: parent.font_size_medium,
+        font_size_keyword: parent.font_size_keyword,
         font_family: parent.font_family.clone(),
         font_weight: parent.font_weight,
         italic: parent.italic,
@@ -2197,13 +2205,15 @@ pub(crate) fn compute_element_style<'a>(
         padding_pct: Edges::default(),
         border: Edges::default(),
         specified_border_widths: Edges::all(3.),
-        hidden_border_edges: 0b1111,
+        border_styles: [BorderStyle::None; 4],
+        border_current: 15,
         border_colors: None,
         border_color: parent.color, // initial border-color is currentColor
         overflow_scrollport: false, // not inherited; initial overflow is `visible`
         // border-collapse / border-spacing inherit (set on the table, read by cells).
         border_collapse: parent.border_collapse,
         border_spacing: parent.border_spacing,
+        border_spacing_y: parent.border_spacing_y,
         flex_direction: FlexDirection::Row,
         flex_wrap: FlexWrap::NoWrap,
         justify_content: JustifyContent::FlexStart,
@@ -2255,6 +2265,7 @@ pub(crate) fn compute_element_style<'a>(
         line_clamp: None, // not inherited
         text_transform: parent.text_transform,
         letter_spacing: parent.letter_spacing,
+        word_spacing: parent.word_spacing,
         text_indent: parent.text_indent,
         white_space: parent.white_space,
         word_break: parent.word_break,
@@ -2282,6 +2293,9 @@ pub(crate) fn compute_element_style<'a>(
         background_position: (BgLen::Pct(0.0), BgLen::Pct(0.0)),
         box_shadows: Vec::new(),
         outline: None,
+        outline_width: 3.,
+        outline_color: None,
+        outline_style: "none",
         outline_offset: 0.,
         text_shadows: parent.text_shadows.clone(),
         transform: None,
@@ -2293,8 +2307,12 @@ pub(crate) fn compute_element_style<'a>(
         mask_gradient: None,
         // `content` only applies to generated pseudo-elements; ordinary elements never carry one.
         content: None,
+        generated_images: Box::default(),
         placeholder_color: None,
         first_line_height: None,
+        first_line_color: None,
+        first_line_background: None,
+        first_line_align: VerticalAlign::Baseline,
         first_letter: None,
         modal_backdrop: None,
         before: None,
@@ -2312,6 +2330,9 @@ pub(crate) fn compute_element_style<'a>(
                 "filter"
                     | "break-inside"
                     | "min-width"
+                    | "table-layout"
+                    | "counter-reset"
+                    | "counter-increment"
                     | "grid-template-columns"
                     | "grid-template-rows"
                     | "height"
@@ -2887,6 +2908,7 @@ pub(crate) fn compute_element_style<'a>(
                     );
                     style.font_size = font.font_size;
                     style.font_size_medium = font.font_size_medium;
+                    style.font_size_keyword = font.font_size_keyword;
                     style.font_family = font.font_family;
                     style.color_scheme = font.color_scheme;
                 }
@@ -3007,18 +3029,19 @@ pub(crate) fn compute_element_style<'a>(
         {
             grid_effects = crate::animations::initial_grid_effects(&style, frames);
         }
-        if style
+        let paused = style
             .extra_properties
             .get("animation-play-state")
-            .is_some_and(|s| s == "paused")
-        {
+            .is_some_and(|s| s == "paused");
+        if paused || style.extra_properties.contains_key("animation-delay") {
             if let Some(frames) = style
                 .extra_properties
                 .get("animation-name")
                 .and_then(|n| index.keyframes.get(n.as_str()))
             {
-                animated = REGISTERED_PROPERTIES
-                    .with(|c| crate::animations::paused_values(&style, frames, &c.borrow()));
+                animated = REGISTERED_PROPERTIES.with(|c| {
+                    crate::animations::initial_values(&style, frames, &c.borrow(), paused)
+                });
                 for (prop, value) in &animated {
                     if prop.starts_with("--") {
                         update_custom_property(&mut vars, prop, Some(value));
@@ -3031,7 +3054,11 @@ pub(crate) fn compute_element_style<'a>(
     // declarations for replay, in cascade order, with their original URL bases.
     let mut important_decls = Vec::new();
     let mut scroll_padding = Vec::new();
-    let mut apply = |prop: &str, val: &str, base: Option<&str>, animated: bool| {
+    let mut apply = |style: &mut ComputedStyle,
+                     prop: &str,
+                     val: &str,
+                     base: Option<&str>,
+                     animated: bool| {
         let sum;
         let val = if animated
             && matches!(
@@ -3085,11 +3112,11 @@ pub(crate) fn compute_element_style<'a>(
             // Logical edges need the final writing mode and direction.
             scroll_padding.push((prop.to_owned(), resolved.into_owned()));
         } else if prop.eq_ignore_ascii_case("font") {
-            crate::declaration::apply_font_shorthand_preserving_size(&mut style, &resolved, parent);
+            crate::declaration::apply_font_shorthand_preserving_size(style, &resolved, parent);
         } else {
             let current_color = style.color;
             apply_declaration(
-                &mut style,
+                style,
                 prop,
                 &resolved,
                 parent,
@@ -3124,13 +3151,22 @@ pub(crate) fn compute_element_style<'a>(
                     m.base,
                 ));
             } else {
-                apply(prop, val, m.base, false);
+                apply(&mut style, prop, val, m.base, false);
             }
+        }
+    }
+    if let Some(frames) = style
+        .extra_properties
+        .get("animation-name")
+        .and_then(|name| index.keyframes.get(name.as_str()))
+    {
+        if let Some(value) = crate::animations::initial_line_height(&style, parent, frames) {
+            apply(&mut style, "line-height", &value, None, true);
         }
     }
     for (prop, value) in &animated {
         if !prop.starts_with("--") {
-            apply(prop, value, None, true);
+            apply(&mut style, prop, value, None, true);
         }
     }
     let effects = doc.keyframe_samples.get(&node_id);
@@ -3142,11 +3178,11 @@ pub(crate) fn compute_element_style<'a>(
     });
     important_decls.sort_by_key(|d| d.0);
     for (_, prop, val, base) in important_decls {
-        apply(prop, val, base, false);
+        apply(&mut style, prop, val, base, false);
     }
     if let Some(samples) = doc.transition_samples.get(&node_id) {
         for (prop, value) in samples {
-            apply(prop, value, None, false);
+            apply(&mut style, prop, value, None, false);
         }
     }
     for (name, sample) in grid_effects
@@ -3174,6 +3210,8 @@ pub(crate) fn compute_element_style<'a>(
             None,
         );
     }
+    resolve_percentage_spacing(&mut style);
+    resolve_border_colors(&mut style);
     for (name, value) in scroll_padding {
         style.set_scroll_padding(&name, &value, parent);
     }
@@ -3344,21 +3382,7 @@ pub(crate) fn compute_element_style<'a>(
 
     // Decorations cross an inline descendant even when it specifies 'none'.
     // Out-of-flow and atomic inline boxes start a separate decoration context.
-    if !matches!(
-        style.display,
-        Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
-    ) && !matches!(style.position, Position::Absolute | Position::Fixed)
-        && style.float == Float::None
-    {
-        style.propagated_underline = if parent.underline {
-            let mut line = parent.underline_style;
-            let (r, g, b) = parent.color;
-            line.color.get_or_insert(Rgba { r, g, b, a: 255 });
-            Some(line)
-        } else {
-            parent.propagated_underline
-        };
-    }
+    style.propagated_underline = propagated_underline(&style, parent);
 
     // Resolve pseudo styles after computing their inherited values.
     if matches!(el.tag.as_str(), "input" | "textarea") && el.attrs.contains_key("placeholder") {
@@ -3382,8 +3406,23 @@ pub(crate) fn compute_element_style<'a>(
         style.display,
         Display::Block | Display::InlineBlock | Display::TableCell
     ) {
-        style.first_line_height =
-            cascade_pseudo(&style, None, &first_line_matches, &vars).and_then(|s| s.line_height);
+        if let Some(line) = cascade_pseudo(&style, None, &first_line_matches, &vars) {
+            style.first_line_height = line.line_height;
+            style.first_line_align = line.vertical_align;
+            style.first_line_background = line.background_color.map(|(r, g, b)| Rgba {
+                r,
+                g,
+                b,
+                a: line.background_alpha,
+            });
+            let (r, g, b) = line.color;
+            style.first_line_color = Some(Rgba {
+                r,
+                g,
+                b,
+                a: line.color_alpha,
+            });
+        }
         style.first_letter = cascade_pseudo(&style, None, &first_letter_matches, &vars);
     }
 
@@ -3413,6 +3452,52 @@ pub(crate) fn compute_element_style<'a>(
     (style, vars)
 }
 
+/// Decoration color belongs to the box that establishes the underline.
+/// Descendants may change their own text color without changing that line.
+fn propagated_underline(style: &ComputedStyle, parent: &ComputedStyle) -> Option<UnderlineStyle> {
+    if matches!(
+        style.display,
+        Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
+    ) || matches!(style.position, Position::Absolute | Position::Fixed)
+        || style.float != Float::None
+    {
+        return None;
+    }
+    if !parent.underline {
+        return parent.propagated_underline;
+    }
+    let mut line = parent.underline_style;
+    line.propagated = true;
+    let (r, g, b) = parent.color;
+    line.color.get_or_insert(Rgba {
+        r,
+        g,
+        b,
+        a: parent.color_alpha,
+    });
+    Some(line)
+}
+
+/// Unlike an em length, percentage spacing inherits as a percentage.
+/// Resolve its used advance against this element's final font size.
+fn resolve_percentage_spacing(style: &mut ComputedStyle) {
+    for (name, advance) in [
+        ("letter-spacing", &mut style.letter_spacing),
+        ("word-spacing", &mut style.word_spacing),
+    ] {
+        if let Some(value) = style
+            .extra_properties
+            .get(name)
+            .and_then(|v| parse_percent(v))
+        {
+            let px = style.font_size * value / 100.;
+            if px.is_finite() {
+                *advance = px;
+            }
+        }
+    }
+}
+
 /// Generated boxes and CSSOM queries inherit the same typography and
 /// custom properties, but must not repaint the originating background.
 fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
@@ -3429,8 +3514,15 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.extra_properties
         .retain(|key, _| !key.starts_with("background-") && !key.starts_with("animation-"));
     ps.mask_image = None;
+    ps.overflow_scrollport = false;
+    ps.extra_properties.remove("overflow-x");
+    ps.extra_properties.remove("overflow-y");
+    ps.clip_rect = None;
     ps.box_shadows = Vec::new();
     ps.outline = None;
+    ps.outline_width = 3.;
+    ps.outline_style = "none";
+    ps.outline_color = None;
     ps.outline_offset = 0.;
     ps.transform = None;
     ps.transform_percent = [0.; 4];
@@ -3441,10 +3533,21 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.padding_pct = Edges::default();
     ps.float = Float::None;
     ps.clear = Clear::None;
+    // Anonymous generated children of table parts start on the baseline,
+    // independent of alignment on the originating row or cell.
+    ps.vertical_align = VerticalAlign::Baseline;
     ps.border = Edges::default();
-    ps.hidden_border_edges = 0b1111;
     ps.specified_border_widths = Edges::all(3.);
+    ps.border_styles = [BorderStyle::None; 4];
+    ps.border_colors = None;
+    ps.border_current = 15;
     ps.border_color = element_style.color;
+    ps.underline = false;
+    ps.underline_style = UnderlineStyle {
+        offset: element_style.underline_style.offset,
+        ..Default::default()
+    };
+    ps.extra_properties.remove("text-decoration-line");
     ps.width = None;
     ps.width_pct = None;
     ps.width_pct_offset = 0.;
@@ -3475,9 +3578,16 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.border_radius = 0.0;
     ps.border_radius_pct = None;
     ps.display = Display::Inline; // generated content is inline by default
+    ps.display_detail = None;
     ps.display_block = false;
     ps.content = None;
     ps.extra_properties.remove("content");
+    ps.extra_properties.remove("counter-reset");
+    ps.extra_properties.remove("counter-increment");
+    ps.first_line_height = None;
+    ps.first_line_color = None;
+    ps.first_line_background = None;
+    ps.first_line_align = VerticalAlign::Baseline;
     ps.first_letter = None;
     ps.before = None;
     ps.after = None;
@@ -3530,25 +3640,23 @@ fn cascade_pseudo(
         }
     }
     if let Some(el) = generated {
-        let content = ps.content.take()?;
-        let resolved = resolve_content_attr(&content, el);
-        if content.starts_with("attr(") {
-            ps.extra_properties.insert(
-                "content".into(),
-                crate::serialize::serialize_css_string(&resolved),
-            );
+        ps.content.as_ref()?;
+        crate::counters::resolve_attrs(&mut ps, el);
+        ps.static_position_block = matches!(
+            ps.display,
+            Display::Block | Display::Flex | Display::Grid | Display::Table
+        );
+        blockify_item(element_style.display, &mut ps);
+        if ps.float != Float::None || matches!(ps.position, Position::Absolute | Position::Fixed) {
+            ps.blockify();
         }
-        ps.content = Some(resolved);
     } else {
         ps.content = None;
         ps.extra_properties.remove("content");
     }
-    // Static positioning uses the outer display before blockification.
-    // A generated block following inline content starts on the next line.
-    ps.static_position_block = matches!(
-        ps.display,
-        Display::Block | Display::Flex | Display::Grid | Display::Table
-    );
+    ps.propagated_underline = propagated_underline(&ps, element_style);
+    resolve_percentage_spacing(&mut ps);
+    resolve_border_colors(&mut ps);
     // Keep derived display flags consistent for downstream readers.
     ps.display_none = ps.display == Display::None;
     ps.display_block = matches!(
@@ -3681,20 +3789,13 @@ pub fn compute_pseudo_style(
         }
     }
 
-    // Resolve `content`'s `attr()` now that we have the element (if any content was set).
-    if let Some(content) = ps.content.take() {
-        let resolved = resolve_content_attr(&content, &el);
-        if content.starts_with("attr(") {
-            ps.extra_properties.insert(
-                "content".into(),
-                crate::serialize::serialize_css_string(&resolved),
-            );
-        }
-        ps.content = Some(resolved);
-    }
+    crate::counters::resolve_attrs(&mut ps, &el);
 
     blockify_item(element_style.display, &mut ps);
 
+    ps.propagated_underline = propagated_underline(&ps, element_style);
+    resolve_percentage_spacing(&mut ps);
+    resolve_border_colors(&mut ps);
     // Keep derived display flags consistent for downstream readers.
     ps.display_none = ps.display == Display::None;
     ps.display_block = matches!(

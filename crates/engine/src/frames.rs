@@ -166,7 +166,8 @@ impl Engine {
     pub(crate) fn has_frame_content(&self) -> bool {
         !self.frame_renderers.is_empty()
             || matches!(&self.state, LoadState::Loaded { doc: Some(doc), .. }
-            if (0..doc.len()).any(|i| matches!(&doc.get(dom::NodeId(i)).data, dom::NodeData::Element(el) if matches!(el.tag.as_str(), "iframe" | "frame"))))
+            if !doc.embedded_documents.is_empty()
+                || (0..doc.len()).any(|i| matches!(&doc.get(dom::NodeId(i)).data, dom::NodeData::Element(el) if matches!(el.tag.as_str(), "iframe" | "frame"))))
     }
 
     pub(crate) fn invalidate_frame_layouts(&mut self) {
@@ -185,11 +186,27 @@ impl Engine {
         } else {
             self.frame_snapshots.take().unwrap_or_default()
         };
+        // A successfully decoded SVG object already paints from its vector
+        // data. Replacing it with the nested viewport bitmap would discard
+        // its intrinsic dimensions and include document scrollbars.
+        let mut snapshots = snapshots;
+        if let LoadState::Loaded { images, .. } = &self.state {
+            snapshots.retain(|snapshot| {
+                !images
+                    .get(&dom::NodeId(snapshot.node_id))
+                    .is_some_and(|image| image.svg_bytes.is_some() || image.vector_size.is_some())
+            });
+        }
         let live: std::collections::HashSet<_> =
             snapshots.iter().map(|s| dom::NodeId(s.node_id)).collect();
         if let LoadState::Loaded { images, .. } = &mut self.state {
             for id in self.frame_renderers.keys() {
-                images.remove(id);
+                if images
+                    .get(id)
+                    .is_some_and(|image| image.svg_bytes.is_none() && image.vector_size.is_none())
+                {
+                    images.remove(id);
+                }
             }
         }
         self.frame_renderers.retain(|id, _| live.contains(id));
@@ -273,7 +290,7 @@ impl Engine {
             let frame = child.render();
             let bitmap = DecodedImage {
                 half: Default::default(),
-                vector_ratio: None,
+                vector_size: None,
                 svg_bytes: None,
                 animation: None,
                 w: frame.width,

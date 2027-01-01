@@ -77,14 +77,7 @@ pub fn position_control_caret(
                     let prefix = char_prefix(text, offset);
                     if prefix.len() < text.len() {
                         let style = &b.style;
-                        let advance = crate::run_width(
-                            measurer,
-                            prefix,
-                            style.font_size,
-                            style.font_weight,
-                            style.letter_spacing,
-                            style.font_family.as_deref(),
-                        );
+                        let advance = crate::run_width(measurer, prefix, style);
                         position = Some((b.dimensions.content.x + advance, b.dimensions.content.y));
                     } else {
                         offset -= text.encode_utf16().count();
@@ -165,7 +158,7 @@ fn collect_top_layer(
 
 /// Effects establish an atomic stacking context even when their visual
 /// result is identity (for example, a zero-radius blur).
-fn effect_context(s: &style::ComputedStyle) -> bool {
+pub(crate) fn effect_context(s: &style::ComputedStyle) -> bool {
     let props = &s.extra_properties;
     s.opacity < 1.
         || s.transform.is_some()
@@ -283,11 +276,15 @@ fn order_subtree(
             && style.is_some_and(|s| {
                 matches!(s.position, Position::Static | Position::Relative) && s.z_index.is_some()
             });
-        let boundary = style.is_some_and(|s| {
-            matches!(s.position, Position::Fixed | Position::Sticky)
-                || ((s.position != Position::Static || item_parent) && s.z_index.is_some())
-                || effect_context(s)
-        });
+        // The document element owns the root stacking context. Its
+        // descendants cannot paint behind its background or borders.
+        let boundary =
+            (is_context && boxx.node.is_none() && matches!(boxx.content, crate::BoxContent::Block))
+                || style.is_some_and(|s| {
+                    matches!(s.position, Position::Fixed | Position::Sticky)
+                        || ((s.position != Position::Static || item_parent) && s.z_index.is_some())
+                        || effect_context(s)
+                });
         // A static scrollport between an absolute box and its containing
         // block must not clip it. Collect such boxes just outside the first
         // intervening clip, preserving any clip on the containing block.
@@ -350,6 +347,9 @@ fn order_subtree(
             clipped.push(boxx.children.remove(index));
             continue;
         }
+        // Nonzero stack levels participate in the nearest stacking context.
+        // A positioned ancestor with z-index:auto does not trap a negative
+        // descendant above its own background.
         if !is_context
             && style.is_some_and(|s| {
                 (s.position == Position::Fixed
@@ -357,7 +357,10 @@ fn order_subtree(
                     || ((matches!(s.position, Position::Sticky | Position::Relative)
                         || child.stacked_item)
                         && !clips.sticky))
-                    && s.z_index.unwrap_or(0) > 0
+                    // Intervening blocks of a split inline stay with
+                    // their originating link's in-flow hit region.
+                    && (s.z_index.unwrap_or(0) > 0
+                        || (s.z_index.unwrap_or(0) < 0 && child.split_inline_parent.is_none()))
             })
         {
             overlays.push(boxx.children.remove(index));
@@ -387,11 +390,18 @@ fn order_subtree(
             }
             // With only static wrappers up to the initial containing block,
             // collect level-zero absolute boxes alongside fixed backdrops.
-            // Keep negative levels behind content in their original branch.
+            // Without a previously lifted fixed sibling, keep the box
+            // beside its positioned siblings and any descendants escaping
+            // intervening overflow clips, preserving tree order at level zero.
             if !is_context
                 && !positioned_parent
                 && !clips.absolute
                 && style.is_some_and(|s| s.z_index.unwrap_or(0) == 0)
+                && overlays.iter().any(|overlay| {
+                    crate::position_of(overlay, styles) == Position::Fixed
+                        && crate::style_of(overlay, styles)
+                            .is_some_and(|s| s.z_index.unwrap_or(0) == 0)
+                })
             {
                 overlays.push(boxx.children.remove(index));
                 continue;
@@ -426,6 +436,8 @@ fn order_subtree(
             extras.horizontal_scroll = (range > 1.).then_some((range, 0.));
         }
     }
+    let phases =
+        !item_parent && boxx.children.len() > 1 && separate_overlapping_foregrounds(boxx, styles);
     // Record this after lifting overlays so it reflects the final paint tree.
     let border = boxx.dimensions.border_box();
     boxx.may_overflow_vertically = boxx.children.iter().any(|child| {
@@ -435,9 +447,43 @@ fn order_subtree(
             || rect.y + rect.height > border.y + border.height
             || crate::is_out_of_flow(child, styles)
     });
+    // A zero-height text wrapper only needs to move above an actual
+    // float. Otherwise consecutive overflowing lines retain tree order,
+    // even when one is nested inside another transparent block.
+    let float_layer = |child: &LayoutBox, cs: &style::ComputedStyle| {
+        cs.float != style::Float::None
+            || (cs.display == Display::Block
+                && child.dimensions.border_box().height == 0.
+                && !child.style.clips_overflow
+                && child
+                    .children
+                    .iter()
+                    .any(|descendant| crate::float_of(descendant, styles) != style::Float::None))
+    };
+    let has_float = !item_parent
+        && boxx.children.len() > 1
+        && boxx
+            .children
+            .iter()
+            .any(|b| crate::style_of(b, styles).is_some_and(|cs| float_layer(b, cs)));
     boxx.children.sort_by_key(|child| {
+        // Generated text keeps its originating element's ID for hit
+        // testing. It paints with the other inline foregrounds even if
+        // that element establishes a block formatting context.
+        if phases
+            && matches!(
+                child.content,
+                crate::BoxContent::Text(_) | crate::BoxContent::Marker(_)
+            )
+        {
+            return (1, 2);
+        }
         let Some(cs) = crate::style_of(child, styles) else {
-            return (1, 0);
+            return if phases && inline_paint(child) {
+                (1, 2)
+            } else {
+                (1, 0)
+            };
         };
         // An explicit stack level applies to flex and grid items even
         // when they are statically positioned.
@@ -446,29 +492,40 @@ fn order_subtree(
             // above ordinary flow. Static non-items still ignore z-index.
             if effect_context(cs) {
                 (2, 0)
-            } else if !item_parent
-                && (cs.float != style::Float::None
-                    || (cs.display == Display::Block
-                        && child.dimensions.border_box().height == 0.
-                        && !child.style.clips_overflow
-                        && child.children.iter().any(|descendant| {
-                            crate::float_of(descendant, styles) != style::Float::None
-                        })))
-            {
+            } else if has_float && float_layer(child, cs) {
                 // A float can protrude from an otherwise empty wrapper.
                 // Keep it above following block backgrounds for hit testing.
                 (1, 1)
-            } else if !item_parent
-                && child.dimensions.border_box().height == 0.
-                && !child.style.clips_overflow
-                && child.children.iter().any(|b| {
-                    matches!(
-                        b.content,
-                        crate::BoxContent::Image(_) | crate::BoxContent::Text(_)
-                    )
-                })
+            } else if phases
+                && child.children.is_empty()
+                && child.style.background_color.is_none()
+                && child
+                    .style
+                    .extras
+                    .as_ref()
+                    .is_some_and(|e| e.outline.is_some())
             {
-                // Inline content overflowing a zero-height block paints after floats.
+                // Outlines may be drawn after inline foregrounds (§E.2).
+                (1, 3)
+            } else if (phases
+                && matches!(
+                    cs.display,
+                    Display::Inline
+                        | Display::InlineBlock
+                        | Display::InlineFlex
+                        | Display::InlineGrid
+                ))
+                || (has_float
+                    && child.dimensions.border_box().height == 0.
+                    && !child.style.clips_overflow
+                    && child.children.iter().any(|b| {
+                        matches!(
+                            b.content,
+                            crate::BoxContent::Image(_) | crate::BoxContent::Text(_)
+                        )
+                    }))
+            {
+                // Inline content paints above the float phase.
                 (1, 2)
             } else {
                 (1, 0)
@@ -478,6 +535,173 @@ fn order_subtree(
             (if z < 0 { 0 } else { 2 }, z)
         }
     });
+}
+
+fn inline_paint(b: &LayoutBox) -> bool {
+    matches!(
+        b.content,
+        crate::BoxContent::Text(_) | crate::BoxContent::Marker(_)
+    ) || b.style.is_iframe
+        || (matches!(b.content, crate::BoxContent::Anonymous) && !b.anonymous_table)
+}
+
+/// In-flow descendants with negative margins can project above a
+/// transparent wrapper, including a wrapper with zero used height.
+fn flow_paint_bounds(
+    child: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> (f32, f32, bool) {
+    let rect = child.dimensions.border_box();
+    let mut top = rect.y;
+    let mut bottom = rect.y + rect.height;
+    let mut paints = crate::style_of(child, styles).is_some_and(|s| {
+        s.float != style::Float::None
+            || (s.display == style::Display::Block
+                && (child.style.background_color.is_some()
+                    || child.dimensions.border != crate::Edges::default()))
+    });
+    if child.may_overflow_vertically && !child.style.clips_overflow {
+        for nested in &child.children {
+            if crate::position_of(nested, styles) == style::Position::Static {
+                let (y, end, ink) = flow_paint_bounds(nested, styles);
+                top = top.min(y);
+                bottom = bottom.max(end);
+                paints |= ink;
+            }
+        }
+    }
+    (top, bottom, paints)
+}
+
+/// CSS 2 Appendix E paints in-flow block backgrounds, then floats, then
+/// inline foregrounds. Preserve the ordinary tree when those phases cannot
+/// overlap. Positions are already absolute at this point.
+fn separate_overlapping_foregrounds(
+    parent: &mut LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> bool {
+    let mut bottom = f32::NEG_INFINITY;
+    let mut paint_bottom = f32::NEG_INFINITY;
+    let overlaps = parent.children.iter().any(|child| {
+        if crate::position_of(child, styles) != style::Position::Static {
+            return false;
+        }
+        let (top, end, paints) = flow_paint_bounds(child, styles);
+        let overlaps = top < paint_bottom || (paints && top < bottom);
+        bottom = bottom.max(end);
+        if paints {
+            paint_bottom = paint_bottom.max(end);
+        }
+        overlaps
+    });
+    if !overlaps {
+        return false;
+    }
+    // Insert lifted foregrounds immediately after their original branch.
+    // The stable phase sort then preserves source order at each stack level.
+    let mut ordered = Vec::with_capacity(parent.children.len());
+    for mut child in parent.children.drain(..) {
+        let mut foreground = Vec::new();
+        collect_foregrounds(&mut child, styles, &mut foreground);
+        ordered.push(child);
+        ordered.append(&mut foreground);
+    }
+    parent.children = ordered;
+    true
+}
+
+fn collect_foregrounds(
+    block: &mut LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    foreground: &mut Vec<LayoutBox>,
+) {
+    use style::{Display, Float, Position};
+    let Some(cs) = crate::style_of(block, styles) else {
+        return;
+    };
+    if cs.display != Display::Block || cs.position != Position::Static || effect_context(cs) {
+        return;
+    }
+    // A block iframe's background and border belong to the block phase.
+    // Its embedded document is foreground ink, restricted to the viewport.
+    if block.style.is_iframe && cs.float == Float::None {
+        if let crate::BoxContent::Image(id) = block.content {
+            let mut viewport = LayoutBox::new(
+                crate::BoxContent::Image(id),
+                crate::PaintStyle {
+                    is_iframe: true,
+                    visible: block.style.visible,
+                    ..Default::default()
+                },
+                None,
+            );
+            viewport.dimensions.content = block.dimensions.content;
+            if block.style.accepts_pointer_events() {
+                viewport.split_inline_parent = Some(id);
+            }
+            block.content = crate::BoxContent::Block;
+            foreground.push(viewport);
+        }
+    }
+    if block.children.is_empty() || (block.style.clips_overflow && cs.float != Float::None) {
+        return;
+    }
+    let first = foreground.len();
+    // A float keeps its ordinary contents together. Positioned descendants
+    // still participate in the surrounding stacking context.
+    let floating = cs.float != Float::None;
+    let mut retained = Vec::with_capacity(block.children.len());
+    for mut child in block.children.drain(..) {
+        let style = crate::style_of(&child, styles);
+        let positioned = style.is_some_and(|s| s.position != Position::Static);
+        if positioned
+            || !floating
+                && (inline_paint(&child)
+                    || style.is_some_and(|s| {
+                        s.float != Float::None
+                            || matches!(
+                                s.display,
+                                Display::Inline
+                                    | Display::InlineBlock
+                                    | Display::InlineFlex
+                                    | Display::InlineGrid
+                            )
+                    }))
+        {
+            foreground.push(child);
+        } else {
+            if !floating {
+                collect_foregrounds(&mut child, styles, foreground);
+            }
+            retained.push(child);
+        }
+    }
+    // Reapply the scrollport clip around this phase's descendants. The
+    // anonymous fragment has no DOM box of its own and scrolls with its owner.
+    if block.style.clips_overflow && foreground.len() > first {
+        let mut extras = crate::PaintExtras {
+            scroll_owner: block.node,
+            ..Default::default()
+        };
+        if let Some(source) = block.style.extras.as_ref() {
+            extras.border_radius = source.border_radius;
+            extras.border_radius_pct = source.border_radius_pct;
+            extras.corner_radii.clone_from(&source.corner_radii);
+        }
+        let mut clip = LayoutBox::new(
+            crate::BoxContent::Anonymous,
+            crate::PaintStyle {
+                clips_overflow: true,
+                extras: Some(Box::new(extras)),
+                ..Default::default()
+            },
+            None,
+        );
+        clip.dimensions.content = block.dimensions.padding_box();
+        clip.children = foreground.split_off(first);
+        foreground.push(clip);
+    }
+    block.children = retained;
 }
 
 /// The viewport can reach visible horizontal overflow, including out-of-flow
@@ -507,8 +731,21 @@ fn overflow_right(
         {
             continue;
         }
-        let rect = b.dimensions.border_box();
-        right = right.max(rect.x + rect.width);
+        // A block synthesized to hold an inline's positioned children,
+        // and its anonymous line containers, fill the available width.
+        // That width isn't the inline's painted extent. In particular a
+        // negative end margin can make it wider than the containing block.
+        // Its actual text and positioned descendants still contribute.
+        let synthetic_inline = match b.content {
+            crate::BoxContent::Block => style,
+            crate::BoxContent::Anonymous => b.line_style_parent.and_then(|id| styles.get(&id)),
+            _ => None,
+        }
+        .is_some_and(|s| s.display == style::Display::Inline && !s.display_block);
+        if !synthetic_inline {
+            let rect = b.dimensions.border_box();
+            right = right.max(rect.x + rect.width);
+        }
         if !b.style.clips_overflow
             && !style.is_some_and(|s| {
                 s.extra_properties

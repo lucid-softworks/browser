@@ -142,7 +142,30 @@ fn render_mask(
             .draw(DrawSettings::hinted(instance, false), &mut path)
             .ok()
     })?;
-    if bold {
+    // Solid full-cell glyphs already fill their advance. Keep adjacent
+    // cells seam-free, including when the run starts between pixels.
+    // Light hinting may stretch a solid rectangle to nearby stem
+    // heights. Fit its original outline directly to the device grid.
+    let solid_cell = if (5..=6).contains(&path.0.len()) {
+        let mut raw = Pen::default();
+        if glyph
+            .draw(
+                DrawSettings::unhinted(Size::new(px), LocationRef::default()),
+                &mut raw,
+            )
+            .is_ok()
+            && fit_solid_cell(&mut raw.0, advance)
+        {
+            path = raw;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let dx = if solid_cell { 0. } else { dx };
+    if bold && !solid_cell {
         // Taper the stroke from 1/24 em for small print to 1/32 em for display sizes.
         let t = ((px - 9.) / 27.).clamp(0., 1.);
         expand_contours(&mut path.0, px * ((1. - t) / 48. + t / 64.));
@@ -156,7 +179,10 @@ fn render_mask(
     if len == 0 || len > 16 * 1024 * 1024 {
         return None;
     }
-    let (coverage, p) = mask.render();
+    let (mut coverage, p) = mask.render();
+    if !bold && !solid_cell {
+        fit_side_bearings(&mut coverage, p.width as usize, p.left, advance, dx);
+    }
     Some(GlyphBitmap {
         coverage,
         width: p.width as usize,
@@ -165,6 +191,78 @@ fn render_mask(
         top: -p.top,
         advance,
     })
+}
+
+/// A single rectangular contour spanning the full advance can be grid
+/// fitted like a filled box. Leave holes, thin stems and curves alone.
+fn fit_solid_cell(path: &mut [Command], advance: f32) -> bool {
+    let [Command::MoveTo(a), Command::LineTo(b), Command::LineTo(c), Command::LineTo(d), tail @ ..] =
+        path
+    else {
+        return false;
+    };
+    if !(matches!(tail, [Command::Close])
+        || matches!(tail, [Command::LineTo(end), Command::Close] if end == a))
+    {
+        return false;
+    }
+    let axis_aligned = (a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y)
+        || (a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x);
+    if !axis_aligned
+        || advance < 1.
+        || a.x.min(c.x).abs() > 0.0625
+        || (a.x.max(c.x) - advance).abs() > 0.0625
+        || (a.y - c.y).abs() < 1.
+    {
+        return false;
+    }
+    for command in path {
+        if let Command::MoveTo(p) | Command::LineTo(p) = command {
+            p.x = p.x.round();
+            p.y = p.y.round();
+        }
+    }
+    true
+}
+
+/// A fractional pen phase can leave a faint sliver of ink beyond
+/// an otherwise flush cell. Fold that coverage into the adjacent
+/// pixel only for a sub-quarter-pixel fringe. Preserve real overhangs.
+fn fit_side_bearings(mask: &mut [u8], width: usize, left: i32, advance: f32, dx: f32) {
+    if width < 3 || advance < 2. {
+        return;
+    }
+    let end = (advance + dx).floor() as i32;
+    for (outside, inside) in [(-1, 0), (end, end - 1)] {
+        let i = (outside - left) as usize;
+        let j = (inside - left) as usize;
+        if i >= width || j >= width || (i != 0 && i != width - 1) {
+            continue;
+        }
+        if mask.chunks_exact(width).all(|row| row[i] <= 63) {
+            for row in mask.chunks_exact_mut(width) {
+                row[j] = row[j].saturating_add(row[i]);
+                row[i] = 0;
+            }
+        }
+    }
+}
+
+#[test]
+fn grid_fitting_preserves_overhangs_and_nonrectangular_outlines() {
+    let mut coverage = [10, 10, 30, 120, 5, 20, 40, 1];
+    fit_side_bearings(&mut coverage, 4, -1, 2., 0.);
+    assert_eq!(coverage, [0, 20, 30, 120, 0, 25, 40, 1]);
+    let mut path = [
+        Command::MoveTo(Point::new(0., -1.2)),
+        Command::LineTo(Point::new(0., 4.8)),
+        Command::LineTo(Point::new(6., 4.8)),
+        Command::LineTo(Point::new(6., -1.2)),
+        Command::Close,
+    ];
+    assert!(!fit_solid_cell(&mut path, 7.));
+    assert!(fit_solid_cell(&mut path, 6.));
+    assert!(matches!(path[0], Command::MoveTo(p) if p.y == -1.));
 }
 
 /// TrueType contours keep ink on the right, including the reversed loops

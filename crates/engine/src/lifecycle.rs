@@ -67,7 +67,8 @@ fn parse_preview(prefix: &[u8], mime: &str) -> Option<dom::Document> {
 fn start_prefix_css(bytes: &[u8], url: &str, mime: &str) -> Option<PendingCss> {
     let doc = preview_document(bytes, mime)?;
     let base = base_url(&doc, url);
-    let sources = collect_style_sources(&doc, &base);
+    let mut css = NavigationCss::default();
+    let sources = css.document_sources(&doc, &base, false);
     if sources.is_empty() {
         return None;
     }
@@ -75,7 +76,6 @@ fn start_prefix_css(bytes: &[u8], url: &str, mime: &str) -> Option<PendingCss> {
     let worker = std::thread::Builder::new()
         .spawn(move || {
             let _guard = observer.enter();
-            let mut css = NavigationCss::default();
             let (sheets, _) = css.collect(sources, &base);
             (css, sheets)
         })
@@ -460,6 +460,7 @@ impl Engine {
             reduced_motion: false,
             contrast: style::ContrastPreference::NoPreference,
             forced_colors: false,
+            last_navigation_was_download: false,
             layout_cache: None,
             skipped_content: HashMap::new(),
             element_scroll_offsets: HashMap::new(),
@@ -752,12 +753,24 @@ impl Engine {
     pub fn load_page(&mut self, url: &str, preview: impl FnMut(Framebuffer)) -> i32 {
         self.load_page_with_body(url, None, preview)
     }
+    /// Returns `true` if the most recent navigation handed off its response to the active
+    /// `net::DownloadHandler` instead of replacing the current document.
+    pub fn last_navigation_was_download(&self) -> bool {
+        self.last_navigation_was_download
+    }
+
     pub fn load_page_with_body(
         &mut self,
         url: &str,
         body: Option<&str>,
         mut preview: impl FnMut(Framebuffer),
     ) -> i32 {
+        // When a download handler is active, preserve the current document and session until the
+        // response commits body chunks so attachment downloads leave the active page intact.
+        if net::has_download_handler() {
+            self.prepare_navigation();
+            return self.load_url_inner(url, false, Some(&mut preview), None, body);
+        }
         // Wait for author code and child realms to stop, but allow one old
         // heap to be released in parallel. Join it by the next load or close.
         self.retiring = self.session.take().map(js::Session::retire);
@@ -808,7 +821,8 @@ impl Engine {
         let (css, styles) = match mode {
             PrefixCss::Cached => next.preview(&doc, &base)?,
             PrefixCss::Fetch => {
-                let (styles, _) = next.collect(collect_style_sources(&doc, &base), &base);
+                let sources = next.document_sources(&doc, &base, false);
+                let (styles, _) = next.collect(sources, &base);
                 (next, styles)
             }
         };
@@ -918,15 +932,7 @@ impl Engine {
         }
     }
 
-    fn load_url_inner(
-        &mut self,
-        url: &str,
-        fetch_icon: bool,
-        mut preview: Option<&mut dyn FnMut(Framebuffer)>,
-        deadline: Option<Instant>,
-        body: Option<&str>,
-    ) -> i32 {
-        let _host = self.js_context.enter();
+    fn reset_for_navigation(&mut self) {
         self.font_faces.clear();
         self.animations = Default::default();
         self.web_font_cache.begin_navigation();
@@ -953,7 +959,7 @@ impl Engine {
         self.frame_snapshots = None;
         self.frame_canvas_lists = None;
         self.frame_scroll_offsets = None;
-        self.session = None; // drop the previous page's runtime (stops its thread)
+        self.retiring = self.session.take().map(js::Session::retire);
         self.selection = None; // a new page starts with nothing selected
         js::set_active_selection(None); // and no programmatic (::selection) selection
         self.js_context.set_pointer_focus(false);
@@ -967,12 +973,27 @@ impl Engine {
         self.verified_ipfs = false;
         self.favicon = None; // and no site icon until this page's loads
         net::clear_network_log(); // devtools Network tab tracks this navigation's requests
+    }
+
+    fn load_url_inner(
+        &mut self,
+        url: &str,
+        fetch_icon: bool,
+        mut preview: Option<&mut dyn FnMut(Framebuffer)>,
+        deadline: Option<Instant>,
+        body: Option<&str>,
+    ) -> i32 {
+        let _host = self.js_context.enter();
+        self.last_navigation_was_download = false;
 
         // URL fixup (shared with every other shell via `net::fixup_url`): a schemeless address-bar
         // entry becomes `https://…`; authority-less schemes (`about:blank`, `data:…`) pass through.
         let fixup = match net::navigation_target(url) {
             Ok(fixup) => fixup,
-            Err(error) => return self.navigation_failed(url.to_owned(), error),
+            Err(error) => {
+                self.reset_for_navigation();
+                return self.navigation_failed(url.to_owned(), error);
+            }
         };
         let streaming = self.frame_cb.is_some();
 
@@ -987,10 +1008,15 @@ impl Engine {
         let mut prefix_styles = None;
         let mut pending_css: Option<PendingCss> = None;
         let navigation_start = Instant::now();
+        let mut reset_done = false;
         let (parser, result) = loop {
             let mut parser = html::StreamParser::new();
             let mut last_paint: Option<Instant> = None;
             let result = net::navigate_with_body(&target, deadline, body, &mut |chunk, hint| {
+                if !reset_done {
+                    self.reset_for_navigation();
+                    reset_done = true;
+                }
                 // Try an early screen of text, then retry at bounded prefix boundaries. The full
                 // parse will check the base URL and stylesheet list again.
                 let before = parser.bytes().len();
@@ -1080,6 +1106,15 @@ impl Engine {
             break (parser, result);
         };
 
+        if let Err(ref e) = result {
+            if e.category == net::DOWNLOAD_HANDOFF_CATEGORY {
+                self.last_navigation_was_download = true;
+                return 0;
+            }
+        }
+        if !reset_done {
+            self.reset_for_navigation();
+        }
         // Small documents can reach EOF before a prefix paint. Give
         // them the same source-validated stylesheet reuse as a preview.
         let next_css = self.take_navigation_css();
@@ -1143,7 +1178,7 @@ impl Engine {
                 } else if is_image {
                     html::parse(&image_viewer_html(&meta.final_url))
                 } else if is_xml {
-                    html::parse_xml(&String::from_utf8_lossy(parser.bytes()))
+                    html::parse_xml_bytes(parser.bytes(), &ct)
                 } else {
                     match &self.state {
                         LoadState::Loaded {
@@ -1156,6 +1191,13 @@ impl Engine {
                         _ => parser.finish_with_content_type(&ct),
                     }
                 };
+                final_doc.content_language = meta
+                    .headers
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("content-language"))
+                    .map(|(_, value)| value.trim())
+                    .filter(|value| !value.is_empty() && !value.contains(','))
+                    .map(Into::into);
                 final_doc.referrer_policy = meta
                     .headers
                     .iter()
@@ -1706,7 +1748,7 @@ impl Engine {
         base: &str,
         navigation_css: &mut NavigationCss,
     ) {
-        let sources = collect_style_sources(doc, base);
+        let sources = navigation_css.document_sources(doc, base, false);
         let has_external = sources
             .iter()
             .any(|s| matches!(s, StyleSource::External(_, _, _)));
@@ -2038,6 +2080,9 @@ impl Engine {
         header_h: f32,
         seed: Option<ComputedCascade>,
     ) -> bool {
+        // Layout can also run before paint, e.g. for a screenshot after
+        // a DOM mutation. Resolve font-relative units against this page.
+        let _host = self.js_context.enter();
         // Feed the real logical viewport + scale to the cascade so @media (width/height/resolution),
         // @container, and vw/vh units evaluate against the true window — and, since this runs on
         // every viewport change, they re-evaluate on resize.
@@ -2213,49 +2258,19 @@ impl Engine {
             self.animations
                 .sample(styles, &mut computed, Instant::now());
             style::apply_embedded_link_colors(d, styles, &mut computed);
-            // Generated content takes part in intrinsic sizing. Load the
-            // sources before layout and share them with the CSS image cache.
-            let mut urls = Vec::new();
-            for (&id, cs) in &computed {
-                // The cascade propagates display:none to descendants.
-                if cs.display_none {
-                    continue;
-                }
-                for (origin, source_style) in [
-                    (layout::BoxOrigin::Element(id), Some(cs)),
-                    (layout::BoxOrigin::Before(id), cs.before.as_deref()),
-                    (layout::BoxOrigin::After(id), cs.after.as_deref()),
-                ] {
-                    if let Some(src) = source_style
-                        .filter(|p| !p.display_none)
-                        .and_then(|p| p.content_image_url())
-                    {
-                        urls.push((origin, src));
-                    }
-                }
-            }
-            let missing: std::collections::HashSet<_> = urls
-                .iter()
-                .map(|(_, src)| src)
-                .filter(|src| !self.bg_sources.contains_key(*src))
-                .collect();
-            load_bg_sources(
-                &missing.into_iter().collect::<Vec<_>>(),
+            let vector_sizes = vector_image_sizes(images);
+            let generated_images = load_generated_images(
+                d,
+                &computed,
                 url,
                 Some(font),
-                &mut self.bg_sources,
                 &self.raster_cache,
+                &mut self.bg_sources,
             );
-            let mut generated_images = GeneratedImages::new();
-            let mut generated_sizes = HashMap::new();
-            for (origin, src) in urls {
-                if let Some(image) = self.bg_sources.get(&src) {
-                    let bitmap = &image.bitmap;
-                    generated_sizes.insert(src.clone(), (bitmap.w as f32, bitmap.h as f32));
-                    generated_images.insert(origin, (src, bitmap.clone()));
-                }
-            }
-            let vector_ratios = vector_image_ratios(images);
+            let generated_sizes = generated_images
+                .iter()
+                .map(|(&origin, (_, img))| (origin, (img.w as f32, img.h as f32)))
+                .collect();
             // The remembered size survives image, script and font reflows.
             // Only layout sees the placeholder. CSSOM still reports auto.
             let saved = visibility::apply_skipped(
@@ -2271,9 +2286,9 @@ impl Engine {
                 vh,
                 measurer,
                 layout::ImageMetrics {
-                    generated: &generated_sizes,
                     sizes: &intrinsic_sizes,
-                    vector_ratios: &vector_ratios,
+                    generated: &generated_sizes,
+                    vector_sizes: &vector_sizes,
                 },
                 self.focused_node,
             );
@@ -2677,32 +2692,26 @@ impl Engine {
             let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
                 return None;
             };
-            let mut node = &cache.root;
-            for _ in 0..3 {
+            let root_area = canvas_boxes(&cache.root, doc)
+                .next()?
+                .dimensions
+                .padding_box();
+            for node in canvas_boxes(&cache.root, doc) {
                 if let Some(nid) = node.node {
-                    if let dom::NodeData::Element(el) = &doc.get(nid).data {
-                        if !matches!(el.tag.as_str(), "html" | "body") {
-                            break;
-                        }
-                    }
                     if targets
                         .iter()
                         .any(|(n, _, _)| *n == layout::BoxOrigin::Element(nid))
                     {
-                        return Some((nid, cache.content_h));
+                        return Some((nid, cache.content_h, root_area));
                     }
                     if node.style.background_color.is_some() && node.style.background_alpha != 0 {
                         break;
                     }
                 }
-                match node.children.first() {
-                    Some(c) => node = c,
-                    None => break,
-                }
             }
             None
         });
-        if let Some((pid, content_h)) = prop {
+        if let Some((pid, content_h, area)) = prop {
             if let Some(pos) = targets
                 .iter()
                 .position(|(n, _, _)| *n == layout::BoxOrigin::Element(pid))
@@ -2754,7 +2763,20 @@ impl Engine {
                     &self.bg_sources,
                     x.unwrap_or(vw),
                     y.unwrap_or(vh),
-                    layout::Edges::default(),
+                    // Propagation extends the painting area to the canvas,
+                    // but positioning still uses the root padding box.
+                    |layer| {
+                        if layer.fixed {
+                            layout::Edges::default()
+                        } else {
+                            layout::Edges {
+                                left: area.x,
+                                top: area.y,
+                                right: x.unwrap_or(vw) as f32 - area.x - area.width,
+                                bottom: y.unwrap_or(vh) as f32 - area.y - area.height,
+                            }
+                        }
+                    },
                     &bg,
                 )
                 .map(|bitmap| CanvasBackground {
@@ -2819,7 +2841,7 @@ impl Engine {
                     continue;
                 }
             }
-            if let Some(bitmap) = compose_layers(&self.bg_sources, w, h, border, &bg) {
+            if let Some(bitmap) = compose_layers(&self.bg_sources, w, h, |_| border, &bg) {
                 next.insert(
                     id,
                     BoxBackground {
@@ -2950,12 +2972,12 @@ impl Engine {
             naturals,
             generated_sizes: cache
                 .generated_images
-                .values()
-                .map(|(url, bitmap)| (url.clone(), (bitmap.w as f32, bitmap.h as f32)))
+                .iter()
+                .map(|(&origin, (_, bitmap))| (origin, (bitmap.w as f32, bitmap.h as f32)))
                 .collect(),
             animation_samples: self.animations.sampled().clone(),
-            vector_ratios: match &self.state {
-                LoadState::Loaded { images, .. } => vector_image_ratios(images),
+            vector_sizes: match &self.state {
+                LoadState::Loaded { images, .. } => vector_image_sizes(images),
                 _ => HashMap::new(),
             },
             insets: inset_list,
@@ -3206,14 +3228,20 @@ impl Engine {
         let mut video = self.videos.capture(self.video_waker.as_ref());
         let mut collector = None;
         let mut fb;
+        let color_owner;
         let mut scroll_y = self.scroll_y;
 
         // A loaded HTML page paints on a real document canvas (white by default, or the html/body
         // background). The splash / non-HTML / error states (no layout tree) keep the chrome gradient.
         match (&self.state, &self.layout_cache) {
-            (LoadState::Loaded { .. }, Some(cache)) => {
-                let background =
-                    page_background(&cache.root, cache.root_scheme_dark, self.transparent_canvas);
+            (LoadState::Loaded { doc, .. }, Some(cache)) => {
+                let background;
+                (background, color_owner) = page_background(
+                    &cache.root,
+                    doc.as_ref(),
+                    cache.root_scheme_dark,
+                    self.transparent_canvas,
+                );
                 fb = Framebuffer::page_reusing(dw, dh, background, pixels, self.gpu_paint);
                 // Then the propagated root/body background image (CSS background propagation), at the
                 // canvas origin, scrolled with the page.
@@ -3247,6 +3275,7 @@ impl Engine {
                 }
             }
             _ => {
+                color_owner = None;
                 fb = Framebuffer::new(dw, dh);
                 paint_gradient(&mut fb);
             }
@@ -3376,7 +3405,10 @@ impl Engine {
                             &self.svg_bitmaps,
                             &self.mask_bitmaps,
                             &self.bg_bitmaps,
-                            self.canvas_bg.as_ref().map(|canvas| canvas.node),
+                            self.canvas_bg
+                                .as_ref()
+                                .map(|canvas| canvas.node)
+                                .or(color_owner),
                             &sel_ranges,
                             &mut run_idx,
                             &sel_styles,
@@ -4044,4 +4076,133 @@ fn desktop_page_paint_matches_headless_across_repaints() {
         .all(|(&a, &b)| a.abs_diff(b) <= 2));
     engine.set_gpu_paint(false);
     assert_eq!(engine.render_reusing(gpu.pixels).pixels, reference.pixels);
+}
+
+#[cfg(test)]
+#[test]
+fn attachment_download_preserves_active_document_and_js_session() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    // Isolate the process-wide proxy and disk cache from other tests.
+    const CHILD: &str = "BROWSER_TEST_CACHED_ATTACHMENT";
+    if std::env::var_os(CHILD).is_none() {
+        let cache = std::env::temp_dir().join(format!("attachment-cache-{}", std::process::id()));
+        std::fs::create_dir(&cache).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .env("NET_CACHE_DIR", &cache)
+            .status();
+        std::fs::remove_dir_all(cache).unwrap();
+        assert!(status.unwrap().success());
+        return;
+    }
+
+    struct CaptureSink {
+        buf: Arc<Mutex<Vec<u8>>>,
+        done: Arc<Mutex<Option<Result<(), String>>>>,
+    }
+    impl net::DownloadSink for CaptureSink {
+        fn write(&mut self, chunk: &[u8]) -> bool {
+            self.buf.lock().unwrap().extend_from_slice(chunk);
+            true
+        }
+        fn finish(self: Box<Self>, result: Result<(), String>) {
+            *self.done.lock().unwrap() = Some(result);
+        }
+    }
+    struct CaptureHandler {
+        starts: AtomicUsize,
+        buf: Arc<Mutex<Vec<u8>>>,
+        done: Arc<Mutex<Option<Result<(), String>>>>,
+    }
+    impl net::DownloadHandler for CaptureHandler {
+        fn start(&self, info: net::DownloadInfo) -> Option<Box<dyn net::DownloadSink>> {
+            self.starts.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(info.suggested_name, "doc.html");
+            Some(Box::new(CaptureSink {
+                buf: Arc::clone(&self.buf),
+                done: Arc::clone(&self.done),
+            }))
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Loopback URLs are deliberately uncacheable. Use the local listener as
+    // an HTTP proxy for a cache-eligible URL without relying on external DNS.
+    net::set_proxy(Some(format!("http://{addr}")), Some("127.0.0.1".into())).unwrap();
+    let file_url = "http://download.test/file";
+    let server = std::thread::spawn(move || {
+        let attachment = "Content-Disposition: attachment; filename=\"doc.html\"\r\n";
+        let page = r#"<!doctype html><p id="status">init</p><script>window.__alive = 41; document.getElementById('status').textContent = 'ready';</script>"#;
+        for (target, disposition, body) in [
+            (file_url, attachment, "cached"),
+            ("/page", "", page),
+            (file_url, attachment, "live"),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+            let request = lines.next().unwrap();
+            assert!(request.starts_with(&format!("GET {target} ")), "{request}");
+            for line in lines.take_while(|line| !line.is_empty()) {
+                assert!(!line.to_ascii_lowercase().starts_with("if-none-match:"));
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{disposition}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ).unwrap();
+        }
+    });
+
+    assert_eq!(net::fetch(file_url).unwrap().body, b"cached");
+    assert_eq!(
+        net::cached_body_with_type(file_url),
+        Some((b"cached".to_vec(), "text/html".into()))
+    );
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let done = Arc::new(Mutex::new(None));
+    let handler = Arc::new(CaptureHandler {
+        starts: AtomicUsize::new(0),
+        buf: Arc::clone(&buf),
+        done: Arc::clone(&done),
+    });
+    let _dl_guard = net::with_thread_download_handler(Some(handler.clone()));
+    // Ordinary subresource requests still use the cached body.
+    assert_eq!(net::fetch(file_url).unwrap().body, b"cached");
+
+    let mut engine = Engine::new();
+    engine.set_viewport(320, 240, 1.0);
+    let page_url = format!("http://{addr}/page");
+
+    assert_eq!(engine.load_page(&page_url, |_| {}), 0);
+    assert!(!engine.last_navigation_was_download());
+    assert_eq!(engine.current_url(), Some(page_url.as_str()));
+    assert_eq!(
+        engine.console_eval("window.__alive += 1; window.__alive + ':' + document.getElementById('status').textContent"),
+        "42:ready"
+    );
+
+    assert_eq!(engine.load_page(file_url, |_| {}), 0);
+    assert!(engine.last_navigation_was_download());
+    assert_eq!(handler.starts.load(Ordering::Relaxed), 1);
+    assert_eq!(buf.lock().unwrap().as_slice(), b"live");
+    let log = net::network_log();
+    let handoff = log
+        .iter()
+        .find(|entry| entry.url == file_url && entry.error == Some(net::DOWNLOAD_HANDOFF_CATEGORY))
+        .unwrap();
+    assert_eq!(handoff.size, 0, "no body bytes sent to the document parser");
+    assert_eq!(done.lock().unwrap().as_ref(), Some(&Ok(())));
+    assert_eq!(engine.current_url(), Some(page_url.as_str()));
+    assert_eq!(
+        engine.console_eval("window.__alive += 1; window.__alive + ':' + document.getElementById('status').textContent"),
+        "43:ready"
+    );
+
+    server.join().unwrap();
 }
