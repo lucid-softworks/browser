@@ -210,7 +210,7 @@ struct HostState {
     /// `layout_rects`. `(natural_width, natural_height)` in CSS px from the decoded bitmap. Read by
     /// the `__naturalSize` primitive backing `img.naturalWidth` / `img.naturalHeight`. Empty until
     /// the first push; a missing/broken image has no entry (reports 0).
-    vector_ratios: RefCell<HashMap<dom::NodeId, f32>>,
+    vector_sizes: RefCell<HashMap<dom::NodeId, layout::VectorSize>>,
     image_natural: RefCell<HashMap<usize, (f32, f32)>>,
     image_readbacks: RefCell<HashMap<usize, ImageReadback>>,
     failed_images: RefCell<std::collections::HashSet<usize>>,
@@ -345,7 +345,7 @@ impl HostState {
             used_insets: RefCell::new(HashMap::new()),
             grid_tracks: RefCell::default(),
             used_margins: RefCell::new(HashMap::new()),
-            vector_ratios: RefCell::default(),
+            vector_sizes: RefCell::default(),
             image_natural: RefCell::new(HashMap::new()),
             image_readbacks: RefCell::default(),
             failed_images: RefCell::default(),

@@ -176,6 +176,7 @@ impl Default for ComputedStyle {
             placeholder_color: None,
             first_line_height: None,
             first_line_color: None,
+            first_line_background: None,
             first_line_align: VerticalAlign::Baseline,
             first_letter: None,
             modal_backdrop: None,
@@ -811,6 +812,7 @@ impl ComputedStyle {
             "vertical-align" => match self.vertical_align {
                 VerticalAlign::Baseline => "baseline",
                 VerticalAlign::Raise(v) => return px(v),
+                VerticalAlign::Percent(v) => return format!("{}%", num(v)),
                 VerticalAlign::Sub => "sub",
                 VerticalAlign::Super => "super",
                 VerticalAlign::TextTop => "text-top",

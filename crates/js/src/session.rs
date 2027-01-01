@@ -69,7 +69,7 @@ pub struct LayoutSnapshot {
     /// `(node_id, natural_width, natural_height)` per decoded `<img>`, CSS px. Backs
     /// `img.naturalWidth`/`naturalHeight`.
     pub naturals: Vec<(usize, f32, f32)>,
-    pub vector_ratios: HashMap<dom::NodeId, f32>,
+    pub vector_sizes: HashMap<dom::NodeId, layout::VectorSize>,
     /// `(node_id, top, right, bottom, left)` per positioned box: the CSSOM *used* inset values
     /// in CSS px. Backs `getComputedStyle(el).top` etc. when the element has a box.
     pub insets: Vec<(usize, f32, f32, f32, f32)>,
@@ -120,7 +120,7 @@ impl LayoutSnapshot {
             }
         }
         {
-            *state.vector_ratios.borrow_mut() = self.vector_ratios;
+            *state.vector_sizes.borrow_mut() = self.vector_sizes;
             let mut nat = state.image_natural.borrow_mut();
             nat.clear();
             for (id, w, h) in self.naturals {

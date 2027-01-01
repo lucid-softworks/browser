@@ -76,9 +76,8 @@ pub struct Favicon {
 /// A decoded raster image ready to blit: straight-alpha RGBA8 pixels plus dimensions.
 #[derive(Clone)]
 struct DecodedImage {
-    /// SVG with a viewBox but neither intrinsic dimension. The sampled
-    /// bitmap size must not become its natural CSS width and height.
-    vector_ratio: Option<f32>,
+    /// Intrinsic geometry when the sample dimensions cannot describe the SVG.
+    vector_size: Option<layout::VectorSize>,
     /// Standalone SVG artwork can be redrawn for layout or WebGL without refetching.
     svg_bytes: Option<std::sync::Arc<[u8]>>,
     animation: Option<gif::Playback>,
@@ -97,10 +96,10 @@ struct CanvasBackground {
 type GeneratedImages = HashMap<layout::BoxOrigin, std::sync::Arc<DecodedImage>>;
 type PageImages = HashMap<dom::NodeId, std::sync::Arc<DecodedImage>>;
 
-fn vector_image_ratios(images: &PageImages) -> HashMap<dom::NodeId, f32> {
+fn vector_image_sizes(images: &PageImages) -> HashMap<dom::NodeId, layout::VectorSize> {
     images
         .iter()
-        .filter_map(|(&id, image)| image.vector_ratio.map(|ratio| (id, ratio)))
+        .filter_map(|(&id, image)| image.vector_size.map(|ratio| (id, ratio)))
         .collect()
 }
 
@@ -5942,10 +5941,11 @@ mod tests {
         for (markup, expected) in [
             ("<header><title>T</title></header><h1>First</h1>", "8"),
             ("<body><b><font> </font></b><h1>First</h1>", "8"),
-            ("<h1 style='margin-top:13px'>First</h1>", "21"),
+            // Author margins collapse with the body's 8px margin.
+            ("<h1 style='margin-top:13px'>First</h1>", "13"),
             (
                 "<style>h1 { margin-block-start: 14px !important }</style><h1>First</h1>",
-                "22",
+                "14",
             ),
             ("<!doctype html><h1>First</h1>", "21"),
             ("<div style='height:10px'></div><h1>Second</h1>", "39"),
@@ -8206,6 +8206,16 @@ mod tests {
     }
 
     #[test]
+    fn propagated_body_color_paints_once_below_negative_stack_levels() {
+        for (root, expected) in [("", (0, 128, 0)), ("html{background:white}", (255, 0, 0))] {
+            let html = format!("<!doctype html><style>{root}body{{margin:0;height:60px;background:red}}div{{position:absolute;width:30px;height:30px;background:green;z-index:-1}}</style><div></div>");
+            let e = load_rendered(&html, "body-propagated-color.html", 80, 80);
+            assert_eq!(px_at(&e, 10, 10), expected);
+            assert_eq!(px_at(&e, 40, 10), (255, 0, 0));
+        }
+    }
+
+    #[test]
     fn generated_background_filters_apply_in_order_over_the_backdrop() {
         let e = load_rendered(
             r#"<style>body{margin:0;background:lime}
@@ -8275,6 +8285,23 @@ mod tests {
             .filter(|&(x, y)| px_at(&e, x, y) == (255, 0, 0))
             .count();
         assert_eq!(red_pixels, 3);
+    }
+
+    #[test]
+    fn fractional_image_bottom_meets_the_next_block() {
+        let red = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let e = load_rendered(
+            &format!(
+                r#"<body style="margin:0;background:white"><div style="height:5.4px"></div>
+                <img style="display:block;width:10px;height:5.4px" src="{red}">
+                <div style="height:5px;background:blue"></div>"#
+            ),
+            "fractional_image_edge.html",
+            32,
+            32,
+        );
+        assert_eq!(px_at(&e, 2, 10), (255, 0, 0));
+        assert_eq!(px_at(&e, 2, 11), (0, 0, 255));
     }
 
     #[test]
@@ -9705,6 +9732,14 @@ mod tests {
         let e = load_rendered(html, "browser-fixed-tile.html", 120, 90);
         assert_eq!(px_at(&e, 35, 15), (0, 255, 0));
         assert_eq!(px_at(&e, 55, 15), (0, 0, 0));
+    }
+
+    #[test]
+    fn html_object_paints_its_child_document_without_any_iframe() {
+        let html = r#"<body style="margin:0"><object type="text/html" width="40" height="40"
+            data="data:text/html,%3Cbody%20style='background:lime'%3E">missing</object>"#;
+        let e = load_rendered(html, "browser-object-html.html", 120, 90);
+        assert_eq!(px_at(&e, 15, 15), (0, 255, 0));
     }
 
     #[test]
@@ -12172,8 +12207,11 @@ mod tests {
             engine.console_eval("getComputedStyle(document.getElementById('cell')).display"),
             "table-cell"
         );
+        // Console evaluation invalidates the cached layout.
+        engine.render();
         let id = engine.node_by_attr_id("cell").unwrap();
-        assert!(engine.node_device_rect(id).unwrap().width < 100.);
+        let width = engine.node_device_rect(id).unwrap().width;
+        assert!(width > 0. && width < 100., "{width}");
     }
 
     #[test]
@@ -13347,6 +13385,23 @@ mod tests {
         let at_50_of_200 = sample_stops(&stops, 0.25, 200.0);
         assert_eq!(at_50_of_100, at_50_of_200);
         assert!(at_50_of_100.r > 100 && at_50_of_100.b > 100);
+    }
+
+    #[test]
+    fn inline_vertical_decorations_exclude_half_leading() {
+        for edges in [
+            "padding:10px 0",
+            "border-top:10px solid blue;border-bottom:10px solid blue",
+        ] {
+            let e = load_rendered(
+                &format!("<!doctype html><body style='margin:0;background:white'><span style='font:40px/80px serif;{edges};color:blue;background:blue'>MMMM</span>"),
+                "browser-inline-decoration-height.html", 180, 100,
+            );
+            assert_eq!(px_at(&e, 5, 9), (255, 255, 255), "{edges}");
+            assert_eq!(px_at(&e, 5, 10), (0, 0, 255), "{edges}");
+            assert_eq!(px_at(&e, 5, 69), (0, 0, 255), "{edges}");
+            assert_eq!(px_at(&e, 5, 70), (255, 255, 255), "{edges}");
+        }
     }
 
     #[test]
@@ -14672,7 +14727,16 @@ mod tests {
             assert_eq!(red(3, 2), if italic { 128 } else { 0 });
             let mut fb = Framebuffer::new(16, 9);
             let end = draw_run(
-                &mut fb, &Stroke, "II", 1.75, 4., 9., Color::WHITE, false, italic, 0.875,
+                &mut fb,
+                &Stroke,
+                "II",
+                1.75,
+                4.,
+                9.,
+                Color::WHITE,
+                false,
+                italic,
+                0.875,
             );
             assert_eq!(end, 15.5);
             for x in [2, 9] {

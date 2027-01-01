@@ -1227,7 +1227,7 @@ impl js::ImagePixels for DecodedImage {
     }
     fn svg_texture_size(&self, [width, height]: [Option<u32>; 2]) -> Option<[u32; 2]> {
         self.svg_bytes.as_ref()?;
-        let size = match (width, height, self.vector_ratio) {
+        let size = match (width, height, self.vector_size.and_then(|s| s.ratio)) {
             (None, None, Some(_)) => [0, 0],
             (Some(w), None, Some(ratio)) => [w, (w as f32 / ratio).round() as u32],
             (None, Some(h), Some(ratio)) => [(h as f32 * ratio).round() as u32, h],
@@ -2363,7 +2363,7 @@ pub(crate) fn decode_image(bytes: &[u8]) -> Option<DecodedImage> {
     }
     let rgba = dynimg.into_rgba8();
     Some(DecodedImage {
-        vector_ratio: None,
+        vector_size: None,
         svg_bytes: None,
         animation: None,
         rgba: rgba.into_raw(),
@@ -2541,8 +2541,12 @@ pub(crate) fn decode_favicon(
 pub(crate) fn decode_any_image(bytes: &[u8], ctype: &str, url: &str) -> Option<DecodedImage> {
     let source = decode_image_source(bytes, ctype, url)?;
     let mut bitmap = std::sync::Arc::unwrap_or_clone(source.bitmap);
-    if source.ratio_only {
-        bitmap.vector_ratio = source.ratio;
+    if source.ratio_only || source.ratio.is_none() {
+        bitmap.vector_size = Some(layout::VectorSize {
+            width: source.natural_size.0,
+            height: source.natural_size.1,
+            ratio: source.ratio,
+        });
     }
     Some(bitmap)
 }
@@ -2749,10 +2753,16 @@ fn decode_svg_object(bytes: &[u8], base: &str) -> Option<DecodedImage> {
     let markup = String::from_utf8_lossy(bytes);
     let doc = html::parse(&markup);
     let svg_id = find_svg_root(&doc, doc.root())?;
-    let (iw, ih) = match &doc.get(svg_id).data {
-        dom::NodeData::Element(e) => crate::svg::intrinsic_size(e),
-        _ => return None,
+    let dom::NodeData::Element(el) = &doc.get(svg_id).data else {
+        return None;
     };
+    let length = |name| layout::svg::attr(el, name).and_then(layout::svg::parse_len);
+    let vector_size = layout::VectorSize {
+        width: length("width"),
+        height: length("height"),
+        ratio: crate::svg::intrinsic_ratio(el),
+    };
+    let (iw, ih) = crate::svg::intrinsic_size(el);
     let (w, h) = svg_bitmap_size(iw, ih);
     let fg = crate::svg::rasterize_svg(&doc, svg_id, w, h, None, None);
 
@@ -2814,7 +2824,7 @@ fn decode_svg_object(bytes: &[u8], base: &str) -> Option<DecodedImage> {
         backdrop[o + 3] = (fa + ba * (255 - fa) / 255).min(255) as u8;
     }
     Some(DecodedImage {
-        vector_ratio: None,
+        vector_size: Some(vector_size),
         svg_bytes: None,
         animation: None,
         rgba: backdrop,
@@ -2934,7 +2944,7 @@ pub(crate) fn decode_jxl(bytes: &[u8]) -> Option<DecodedImage> {
         rgba.extend_from_slice(&[r, g, b, a]);
     }
     Some(DecodedImage {
-        vector_ratio: None,
+        vector_size: None,
         svg_bytes: None,
         animation: None,
         rgba,
@@ -3258,7 +3268,7 @@ mod image_budget_tests {
         let url = "https://example.org/icon";
         let icon = br#"<svg viewBox="0 0 20 10"><rect width="20" height="10" fill="red"/></svg>"#;
         let first = cache.decode(url, icon, true).unwrap();
-        assert_eq!(first.vector_ratio, Some(2.));
+        assert_eq!(first.vector_size.and_then(|s| s.ratio), Some(2.));
         assert!(std::sync::Arc::ptr_eq(
             &first,
             &cache.decode(url, icon, true).unwrap()
@@ -3266,8 +3276,8 @@ mod image_budget_tests {
         let changed = cache
             .decode(url, br#"<svg viewBox="0 0 10 20"/>"#, true)
             .unwrap();
-        assert_eq!(changed.vector_ratio, Some(0.5));
-        assert_eq!(first.vector_ratio, Some(2.));
+        assert_eq!(changed.vector_size.and_then(|s| s.ratio), Some(0.5));
+        assert_eq!(first.vector_size.and_then(|s| s.ratio), Some(2.));
         let mut png = std::io::Cursor::new(Vec::new());
         image::RgbaImage::new(1, 1)
             .write_to(&mut png, image::ImageFormat::Png)
@@ -3478,7 +3488,7 @@ mod image_budget_tests {
             rgba: vec![0; 4],
             w: 1,
             h: 1,
-            vector_ratio: None,
+            vector_size: None,
             svg_bytes: None,
             animation: None,
         });

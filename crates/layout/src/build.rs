@@ -497,13 +497,19 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         is_iframe: false,
         is_svg: false,
         svg_ratio_only: false,
+        independent_image_axes: false,
         auto_image_ratio: None,
         relative_pseudo: None,
         underline: cs.underline,
         underline_style: cs.underline_style,
         line_through: cs.line_through,
         overline: cs.overline,
-        vertical_align: cs.vertical_align,
+        vertical_align: match cs.vertical_align {
+            style::VerticalAlign::Percent(p) => {
+                style::VerticalAlign::Raise(cs.line_height.unwrap_or(cs.font_size * 1.2) * p / 100.)
+            }
+            align => align,
+        },
         white_space: cs.white_space,
         word_break: cs.word_break,
         emergency_wrap: cs
@@ -565,7 +571,10 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             Some(Box::new(PaintExtras {
                 table_captions: None,
                 is_caption: false,
+                table_cell_clips: None,
+                collapsed_corners: None,
                 horizontal_scroll: None,
+                scroll_owner: None,
                 clip_path: clip_path.map(|s| s.as_str().into()),
                 corner_radii,
                 backface_hidden,
@@ -628,7 +637,7 @@ pub(crate) struct BuildCtx<'a> {
     pub(crate) slots: std::cell::RefCell<HashMap<dom::NodeId, Vec<dom::NodeId>>>,
     pub(crate) measurer: &'a dyn TextMeasurer,
     pub(crate) styles: &'a HashMap<dom::NodeId, style::ComputedStyle>,
-    pub(crate) vector_ratios: &'a HashMap<dom::NodeId, f32>,
+    pub(crate) vector_sizes: &'a HashMap<dom::NodeId, VectorSize>,
     pub(crate) intrinsic_sizes: &'a HashMap<dom::NodeId, (f32, f32)>,
     pub(crate) generated_sizes: &'a HashMap<BoxOrigin, (f32, f32)>,
     pub(crate) focused: Option<dom::NodeId>,
@@ -692,7 +701,7 @@ pub(crate) fn build_children(
     let parent_style = styles.get(&parent_id);
     if let Some(cs) = parent_style {
         if let Some(before) = cs.before.as_deref() {
-            if let Some(b) = build_pseudo_box(
+            if let Some(mut b) = build_pseudo_box(
                 doc,
                 styles,
                 parent_id,
@@ -700,6 +709,7 @@ pub(crate) fn build_children(
                 GeneratedPseudo::Before(parent_id),
                 bx.generated_sizes,
             ) {
+                apply_ch_lengths(&mut b, before, bx.measurer);
                 flat.push(b);
             }
         }
@@ -753,7 +763,7 @@ pub(crate) fn build_children(
     }
 
     if let Some(after) = parent_style.and_then(|s| s.after.as_deref()) {
-        if let Some(b) = build_pseudo_box(
+        if let Some(mut b) = build_pseudo_box(
             doc,
             styles,
             parent_id,
@@ -761,6 +771,7 @@ pub(crate) fn build_children(
             GeneratedPseudo::After(parent_id),
             bx.generated_sizes,
         ) {
+            apply_ch_lengths(&mut b, after, bx.measurer);
             flat.push(b);
         }
     }
@@ -875,6 +886,7 @@ pub(crate) fn build_children(
         let mut anon = make_anonymous(run);
         if let Some(parent) = parent_style {
             // Spaces between atomic inlines use the surrounding font.
+            anon.line_style_parent = Some(parent_id);
             anon.style.font_size = parent.font_size;
             anon.style.line_height = parent.line_height;
             anon.style.font_weight = parent.font_weight;
@@ -888,8 +900,73 @@ pub(crate) fn build_children(
     // Mixed: wrap consecutive inline/text runs in anonymous block boxes.
     let mut out: Vec<LayoutBox> = Vec::new();
     let mut run: Vec<LayoutBox> = Vec::new();
-    for b in flat {
+    let nowrap = parent_style.is_some_and(|s| {
+        matches!(
+            s.white_space,
+            style::WhiteSpace::Nowrap | style::WhiteSpace::Pre
+        )
+    });
+    let mut pending = Vec::new();
+    let mut flat = flat.into_iter().peekable();
+    while let Some(b) = flat.next() {
         if is_block_level(&b) {
+            // An out-of-flow box cannot introduce a soft wrap in the
+            // middle of a word. Finish that inline run before placing the
+            // right float against the last available line. A left float
+            // must instead be known when the line's origin is calculated.
+            if !run.is_empty() {
+                let side = float_of(&b, styles);
+                // A positioned box between an atomic inline and other
+                // inline content cannot split their line. Keep its anchor
+                // so its auto insets use the original insertion point.
+                if is_out_of_flow(&b, styles)
+                    && flat.peek().is_some_and(|next| !is_block_level(next))
+                    && style_of(&b, styles).is_some_and(|s| !s.static_position_block)
+                {
+                    if let Some(anchor) = run
+                        .last()
+                        .filter(|item| {
+                            matches!(
+                                display_of(item, styles),
+                                style::Display::InlineBlock
+                                    | style::Display::InlineFlex
+                                    | style::Display::InlineGrid
+                            ) || matches!(
+                                item.content,
+                                BoxContent::Image(_) | BoxContent::Widget(_)
+                            )
+                        })
+                        .and_then(|item| item.node)
+                    {
+                        let mut positioned = b;
+                        positioned.static_after_inline = Some(anchor);
+                        pending.push(positioned);
+                        continue;
+                    }
+                }
+                let positioned = is_out_of_flow(&b, styles)
+                    && style_of(&b, styles).is_some_and(|s| {
+                        (s.left.is_some() || s.right.is_some())
+                            && (s.top.is_some() || s.bottom.is_some())
+                    });
+                let joins = match (run.last(), flat.peek()) {
+                    (Some(left), Some(right)) => continues_text_run(left, right),
+                    _ => false,
+                };
+                if (positioned
+                    || side != style::Float::None && clear_of(&b, styles) == style::Clear::None)
+                    && (nowrap || joins)
+                {
+                    if side == style::Float::Left || run.iter().all(|item| {
+                        matches!(&item.content, BoxContent::Text(text) if text.bytes().all(|c| c.is_ascii_whitespace()))
+                    }) {
+                        out.push(b);
+                    } else {
+                        pending.push(b);
+                    }
+                    continue;
+                }
+            }
             // A right float whose margin box takes no horizontal space
             // does not break the adjacent inline run into separate lines.
             // Place it beside the run so both sides share a line box.
@@ -897,7 +974,8 @@ pub(crate) fn build_children(
                 && style_of(&b, styles).is_some_and(|s| {
                     s.float == style::Float::Right
                         && s.clear == style::Clear::None
-                        && s.width.is_some_and(|w| {
+                        && s.margin.left + s.margin.right <= 0.
+                        && (s.width.is_some_and(|w| {
                             w + s.padding.left
                                 + s.padding.right
                                 + s.border.left
@@ -905,10 +983,17 @@ pub(crate) fn build_children(
                                 + s.margin.left
                                 + s.margin.right
                                 <= 0.
-                        })
+                        }) || (s.width.is_none()
+                            && s.width_pct.is_none()
+                            && s.margin.left + s.margin.right < 0.
+                            && intrinsic_width(&b, styles, bx.measurer)
+                                + s.margin.left
+                                + s.margin.right
+                                <= 0.))
                 });
             if !run.is_empty() && !zero_width_float {
                 out.push(wrap_run(std::mem::take(&mut run)));
+                out.append(&mut pending);
             }
             out.push(b);
         } else {
@@ -918,7 +1003,36 @@ pub(crate) fn build_children(
     if !run.is_empty() {
         out.push(wrap_run(run));
     }
+    out.append(&mut pending);
     out
+}
+
+fn continues_text_run(left: &LayoutBox, right: &LayoutBox) -> bool {
+    // Inline wrappers do not by themselves create line-break opportunities.
+    let mut a = left;
+    let mut b = right;
+    while matches!(a.content, BoxContent::Inline) {
+        let Some(last) = a.children.last() else {
+            return false;
+        };
+        a = last;
+    }
+    while matches!(b.content, BoxContent::Inline) {
+        let Some(first) = b.children.first() else {
+            return false;
+        };
+        b = first;
+    }
+    let (BoxContent::Text(a), BoxContent::Text(b)) = (&a.content, &b.content) else {
+        return false;
+    };
+    let mut chars = a.chars().rev();
+    let (Some(prev), Some(next)) = (chars.next(), b.chars().next()) else {
+        return false;
+    };
+    !prev.is_whitespace()
+        && !next.is_whitespace()
+        && !crate::linebreak::can_break_between(chars.next(), prev, next, right.style.word_break)
 }
 
 /// Wrap inline children in an anonymous block box.
@@ -1023,6 +1137,16 @@ pub(crate) fn build_replaced_or_control(
                 height
             }
         });
+        // Apply definite minimums before deriving the automatic axis.
+        // A zero specified dimension can still produce a visible image.
+        let minimum = |value: Option<f32>, min: Option<style::SizeConstraint>| {
+            value.map(|v| match min {
+                Some(style::SizeConstraint::Px(px)) => v.max(px),
+                _ => v,
+            })
+        };
+        let content_w = minimum(content_w, cs.min_width);
+        let content_h = minimum(content_h, cs.min_height);
         let is_svg = el.tag.eq_ignore_ascii_case("svg");
         let svg_length = |name| crate::svg::attr(el, name).and_then(crate::svg::parse_len);
         let svg_ratio = if is_svg {
@@ -1136,7 +1260,7 @@ pub(crate) fn build_replaced_or_control(
                 _ => None,
             };
         }
-        if el.tag.eq_ignore_ascii_case("img")
+        if (el.tag.eq_ignore_ascii_case("img") || is_canvas)
             && ((css_h.is_none() && cs.width_pct.is_some())
                 || (css_w.is_none() && cs.width_pct.is_none() && cs.height_pct.is_some()))
         {
@@ -1619,9 +1743,12 @@ pub(crate) fn build_box(
                                 child.generated_pseudo.is_none() || !child.children.is_empty()
                             });
                         }
-                        BoxContent::Text(_) if b.style.white_space.preserves_spaces() => {
+                        BoxContent::Text(_)
+                            if b.style.white_space != ws || b.style.background_color.is_some() =>
+                        {
                             // The following indentation belongs to the normal
-                            // parent. Appending it to a pre would preserve it.
+                            // parent. Folding into a different white-space mode
+                            // changes wrapping and may extend a colored inline.
                             out.push(LayoutBox::new(
                                 BoxContent::Text(" ".into()),
                                 nearest_element_style(doc, id, styles),
@@ -1730,14 +1857,28 @@ pub(crate) fn build_box(
                     focused,
                     bx_ctx.measurer,
                 ) {
-                    if el.tag == "img" {
-                        if let Some(&ratio) = bx_ctx.vector_ratios.get(&id) {
-                            produced.style.svg_ratio_only = true;
-                            produced.style.auto_image_ratio = Some(if cs.aspect_ratio_auto {
-                                ratio
-                            } else {
-                                cs.aspect_ratio.unwrap_or(ratio)
-                            });
+                    if let Some(size) = bx_ctx.vector_sizes.get(&id) {
+                        produced.style.svg_ratio_only = size.width.is_none()
+                            && size.height.is_none()
+                            && (size.ratio.is_some()
+                                || matches!(el.tag.as_str(), "object" | "embed"));
+                        let ratio = if cs.aspect_ratio_auto {
+                            size.ratio.or(cs.aspect_ratio)
+                        } else {
+                            cs.aspect_ratio.or(size.ratio)
+                        };
+                        produced.style.auto_image_ratio = ratio;
+                        produced.style.independent_image_axes = ratio.is_none();
+                        // A sampled SVG with no intrinsic aspect ratio cannot
+                        // transfer a specified dimension to the other axis.
+                        if ratio.is_none() {
+                            let rect = &mut produced.dimensions.content;
+                            if cs.width.is_none() && cs.width_ch.is_none() {
+                                rect.width = size.width.unwrap_or(300.);
+                            }
+                            if cs.height.is_none() {
+                                rect.height = size.height.unwrap_or(150.);
+                            }
                         }
                     }
                     if el.tag == "select" {
@@ -1803,6 +1944,7 @@ pub(crate) fn build_box(
             // Build children FIRST (the deep recursion happens here) so this element's large
             // `LayoutBox` is not alive on the stack during descent — keeps the recursive frame small.
             let mut children = grow_stack(|| build_children(doc, id, bx_ctx));
+            let mut trailing_floats = Vec::new();
             // Lift leading floats through plain inline wrappers so the surrounding
             // block can wrap text alongside them, including linked images.
             if cs.display == style::Display::Inline
@@ -1810,9 +1952,6 @@ pub(crate) fn build_box(
                 && cs.position == style::Position::Static
                 && cs.float == style::Float::None
                 && !children.is_empty()
-                && cs.padding == style::Edges::default()
-                && cs.margin == style::Edges::default()
-                && cs.border == style::Edges::default()
                 && cs.opacity == 1.
                 && cs.transform.is_none()
                 && cs.translate.is_none()
@@ -1827,6 +1966,17 @@ pub(crate) fn build_box(
                     )
                 })
             {
+                // The outer block owns the float band. A trailing float
+                // follows the inline and may still share its last line.
+                if children.len() > 1
+                    && matches!(children[0].content, BoxContent::Anonymous)
+                    && children[1..]
+                        .iter()
+                        .all(|c| float_of(c, styles) != style::Float::None)
+                {
+                    trailing_floats = children.split_off(1);
+                    children = children.pop().unwrap().children;
+                }
                 let count = children
                     .iter()
                     .take_while(|child| {
@@ -1837,8 +1987,15 @@ pub(crate) fn build_box(
                     })
                     .count();
                 if count == children.len() {
-                    out.extend(children);
-                    return;
+                    out.append(&mut children);
+                    // Decorations belong to the empty inline itself and
+                    // must not change the float's containing block.
+                    if cs.padding == style::Edges::default()
+                        && cs.margin == style::Edges::default()
+                        && cs.border == style::Edges::default()
+                    {
+                        return;
+                    }
                 }
                 // Undo the anonymous wrapper created by mixing floats and inline text.
                 if count != 0
@@ -1959,7 +2116,7 @@ pub(crate) fn build_box(
                 // Group effects must composite the intervening block too.
                 && !crate::geometry::effect_context(cs)
                 && cs.writing_mode == style::WritingMode::HorizontalTb
-                && cs.position == style::Position::Static
+                && matches!(cs.position, style::Position::Static | style::Position::Relative)
                 && cs.float == style::Float::None
                 && node
                     .parent
@@ -1970,11 +2127,13 @@ pub(crate) fn build_box(
                             style::Display::Block
                                 | style::Display::Inline
                                 | style::Display::InlineBlock
+                                | style::Display::TableCell
+                                | style::Display::TableCaption
                         )
                     })
-                && children.iter().all(|child| {
-                    !is_out_of_flow(child, styles) && float_of(child, styles) == style::Float::None
-                })
+                && children.iter().all(|child| !is_out_of_flow(child, styles))
+                && (cs.position == style::Position::Relative
+                    || children.iter().all(|child| float_of(child, styles) == style::Float::None))
             {
                 split_inline(bx, children, cs.direction, out);
                 return;
@@ -2017,6 +2176,7 @@ pub(crate) fn build_box(
                         _ => break,
                     }
                     first.first_line_color = Some(color);
+                    first.first_line_background = cs.first_line_background;
                     container = first;
                 }
             }
@@ -2063,9 +2223,14 @@ pub(crate) fn build_box(
                     })
                 })
             {
-                collapse_block_edges(&mut bx, cs, styles);
+                let containing_width = node
+                    .parent
+                    .and_then(|p| styles.get(&p))
+                    .and_then(|s| s.width);
+                collapse_block_edges(&mut bx, cs, styles, containing_width);
             }
             out.push(bx);
+            out.append(&mut trailing_floats);
         }
         _ => {
             // Document / Comment nodes contribute nothing themselves, but a Document child
@@ -2097,7 +2262,11 @@ fn split_inline(
                 edges.right = 0.;
             }
         }
-        if !run.is_empty() || d.margin_box().width != 0. || d.border_box().width != 0. {
+        // Collapsible indentation alone before or after the intervening
+        // block cannot create a line or separate adjoining margins.
+        let has_content = run.iter().any(|b| !matches!(&b.content, BoxContent::Text(t)
+            if !b.style.white_space.preserves_spaces() && t.bytes().all(|c| c.is_ascii_whitespace())));
+        if has_content || d.margin_box().width != 0. || d.border_box().width != 0. {
             fragment.children = run;
             out.push(fragment);
         }
@@ -2145,18 +2314,24 @@ fn push_preserved_lines(
     transform: style::TextTransform,
     out: &mut Vec<LayoutBox>,
 ) {
-    let mut lines = text.split('\n').peekable();
-    while let Some(seg) = lines.next() {
-        if !seg.is_empty() {
-            let rendered = apply_text_transform(seg, transform);
+    for segment in text.split_inclusive(['\n', '\u{2028}', '\u{2029}']) {
+        let run = segment.trim_end_matches(['\n', '\u{2028}', '\u{2029}']);
+        if !run.is_empty() {
+            let rendered = apply_text_transform(run, transform);
             out.push(LayoutBox::new(
                 BoxContent::Text(rendered),
                 ps.clone(),
                 Some(id),
             ));
         }
-        if lines.peek().is_some() {
-            out.push(LayoutBox::new(BoxContent::LineBreak, ps.clone(), Some(id)));
+        if run.len() < segment.len() {
+            // U+2028 separates lines within the same bidi paragraph.
+            let content = if segment.ends_with('\u{2028}') {
+                BoxContent::Text("\u{2028}".into())
+            } else {
+                BoxContent::LineBreak
+            };
+            out.push(LayoutBox::new(content, ps.clone(), Some(id)));
         }
     }
 }

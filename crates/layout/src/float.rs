@@ -64,11 +64,25 @@ impl FloatCtx {
     /// The available horizontal band `[left, right]` for content occupying the vertical range
     /// `[y, y + height)`, after subtracting every float that overlaps that range.
     pub(crate) fn band(&self, y: f32, height: f32) -> (f32, f32) {
+        let (left, right) = self.exclusions(y, height);
+        let left = self.left_edge.max(left);
+        (left, self.right_edge.min(right).max(left))
+    }
+
+    /// Whether measuring only at the current top can miss a lower obstruction.
+    pub(crate) fn starts_below(&self, y: f32) -> bool {
+        self.lefts.last().is_some_and(|f| f.top > y)
+            || self.rights.last().is_some_and(|f| f.top > y)
+    }
+
+    /// Unclipped obstacles also constrain a descendant that extends
+    /// outside its own containing block via a negative margin or width.
+    pub(crate) fn exclusions(&self, y: f32, height: f32) -> (f32, f32) {
         let y0 = y;
         let y1 = y + height.max(0.0);
-        let overlaps = |f: &FloatRect| f.top < y1 && f.bottom > y0;
-        let mut left = self.left_edge;
-        let mut right = self.right_edge;
+        let overlaps = |f: &FloatRect| f.right > f.left && f.top < y1 && f.bottom > y0;
+        let mut left = f32::NEG_INFINITY;
+        let mut right = f32::INFINITY;
         for f in &self.lefts {
             if overlaps(f) {
                 left = left.max(f.right);
@@ -79,7 +93,7 @@ impl FloatCtx {
                 right = right.min(f.left);
             }
         }
-        (left, right.max(left))
+        (left, right)
     }
 
     /// The smallest float bottom strictly greater than `y` — the next vertical position where the
@@ -91,6 +105,19 @@ impl FloatCtx {
             .map(|f| f.bottom)
             .filter(|&b| b > y + 0.01)
             .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+    }
+
+    /// Only a float adjoining the parent's top margin would move with
+    /// that margin. Inherited floats have already been placed independently.
+    pub(crate) fn adjoining_clearance(&self, clear: style::Clear, top: f32) -> bool {
+        (matches!(clear, style::Clear::Left | style::Clear::Both)
+            && self.lefts[self.inherited_left..]
+                .iter()
+                .any(|f| f.bottom > top))
+            || (matches!(clear, style::Clear::Right | style::Clear::Both)
+                && self.rights[self.inherited_right..]
+                    .iter()
+                    .any(|f| f.bottom > top))
     }
 
     /// The lowest bottom edge among floats on the cleared side(s), or `min_y` if none — i.e. the y a
@@ -131,7 +158,9 @@ impl FloatCtx {
             .chain(self.rights.last())
             .fold(min_y, |top, other| top.max(other.top));
         let x = loop {
-            let (l, r) = self.band(y, height);
+            // Even a float with a nonpositive margin height must begin
+            // beside earlier floats which occupy this exact line.
+            let (l, r) = self.band(y, height.max(y.next_up() - y));
             let x = if side == style::Float::Right {
                 r - width
             } else {
@@ -148,9 +177,10 @@ impl FloatCtx {
             } else {
                 (&self.lefts, &self.rights)
             };
-            if !same.iter().any(|f| f.bottom > y)
+            if !same.iter().any(|f| f.right > f.left && f.bottom > y)
                 && !opposite.iter().any(|f| {
-                    f.bottom > y
+                    f.right > f.left
+                        && f.bottom > y
                         && if side == style::Float::Right {
                             f.right > x
                         } else {
@@ -186,5 +216,26 @@ impl FloatCtx {
             .chain(self.rights[self.inherited_right..].iter())
             .map(|f| f.bottom)
             .fold(fallback, f32::max)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn oversized_float_respects_real_obstacles_beyond_the_containing_block() {
+        let mut outer = FloatCtx::new(0., 500.);
+        outer.place(50., 100., 0., style::Float::Left);
+        let mut inner = FloatCtx::new(100., 500.);
+        inner.inherit_floats(&outer);
+        assert_eq!(inner.place(425., 10., 0., style::Float::Right), (75., 0.));
+        assert_eq!(inner.place(475., 10., 0., style::Float::Right), (25., 100.));
+    }
+
+    #[test]
+    fn nonpositive_margin_width_does_not_block_an_oversized_float() {
+        let mut floats = FloatCtx::new(0., 200.);
+        floats.place(-20., 20., 0., style::Float::Left);
+        assert_eq!(floats.place(250., 10., 0., style::Float::Left), (0., 0.));
     }
 }

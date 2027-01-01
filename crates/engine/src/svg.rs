@@ -624,7 +624,7 @@ pub(crate) fn rasterize_with_ids(
         }
         _ => {
             return DecodedImage {
-                vector_ratio: None,
+                vector_size: None,
                 svg_bytes: None,
                 animation: None,
                 rgba: surf.px,
@@ -635,7 +635,7 @@ pub(crate) fn rasterize_with_ids(
     };
 
     // Map the root SVG viewport to device pixels.
-    let base = if standalone && attr(el, "viewbox").is_none() {
+    let (base, viewport) = if standalone && attr(el, "viewbox").is_none() {
         // Sampling a large image into a bounded bitmap must preserve the
         // drawing's coordinate space, including percentage geometry.
         let scale = |axis, extent: f32| {
@@ -644,9 +644,10 @@ pub(crate) fn rasterize_with_ids(
                 .filter(|v| *v > 0.)
                 .map_or(1., |v| extent / v)
         };
-        Affine::scale(scale("width", vw), scale("height", vh))
+        let base = Affine::scale(scale("width", vw), scale("height", vh));
+        (base, (vw / base.a, vh / base.d))
     } else {
-        viewbox_affine(el, vw, vh)
+        viewbox_mapping(el, vw, vh)
     };
 
     let root_state = apply_paint(
@@ -658,7 +659,7 @@ pub(crate) fn rasterize_with_ids(
         ids,
         font,
         styles,
-        viewport: (vw / base.a, vh / base.d),
+        viewport,
         active: Vec::new(),
         clipping: false,
         pattern_pixels: MAX_DIM * MAX_DIM,
@@ -667,7 +668,7 @@ pub(crate) fn rasterize_with_ids(
     render_children(doc, svg_id, base, &root_state, &mut surf, &mut context, 0);
 
     DecodedImage {
-        vector_ratio: None,
+        vector_size: None,
         svg_bytes: None,
         animation: None,
         rgba: surf.px,
@@ -680,24 +681,31 @@ fn empty_viewbox(vb: &[f32]) -> bool {
     vb.len() == 4 && (vb[2] == 0. || vb[3] == 0.)
 }
 
-/// The viewBox → viewport affine. Default to xMidYMid meet.
-fn viewbox_affine(el: &dom::ElementData, out_w: f32, out_h: f32) -> Affine {
+/// Map user space to the viewport and return the reference size for
+/// percentage lengths. Letterboxing leaves the viewBox dimensions intact.
+fn viewbox_mapping(el: &dom::ElementData, out_w: f32, out_h: f32) -> (Affine, (f32, f32)) {
     if let Some(vb) = attr(el, "viewbox").map(parse_numbers) {
         if vb.len() == 4 && vb[2] > 0.0 && vb[3] > 0.0 {
             let (minx, miny, vw, vh) = (vb[0], vb[1], vb[2], vb[3]);
             if attr(el, "preserveaspectratio").is_some_and(|v| v.trim() == "none") {
-                return Affine::scale(out_w / vw, out_h / vh).then(Affine::translate(-minx, -miny));
+                return (
+                    Affine::scale(out_w / vw, out_h / vh).then(Affine::translate(-minx, -miny)),
+                    (vw, vh),
+                );
             }
             let scale = (out_w / vw).min(out_h / vh);
             let tx = (out_w - vw * scale) / 2.0;
             let ty = (out_h - vh * scale) / 2.0;
             // translate(tx,ty) ∘ scale(s) ∘ translate(-minx,-miny)
-            return Affine::translate(tx, ty)
-                .then(Affine::scale(scale, scale))
-                .then(Affine::translate(-minx, -miny));
+            return (
+                Affine::translate(tx, ty)
+                    .then(Affine::scale(scale, scale))
+                    .then(Affine::translate(-minx, -miny)),
+                (vw, vh),
+            );
         }
     }
-    Affine::identity()
+    (Affine::identity(), (out_w, out_h))
 }
 
 /// External SVG documents are inert and scoped to one page. Fetch during
@@ -1331,8 +1339,8 @@ fn render_element_body(
                 let h = attr(el, "height").and_then(parse_len).unwrap_or(vh);
                 let outer = context.viewport;
                 let inner = if w > 0.0 && h > 0.0 {
-                    let transform = viewbox_affine(el, w, h);
-                    context.viewport = (w / transform.a, h / transform.d);
+                    let (transform, viewport) = viewbox_mapping(el, w, h);
+                    context.viewport = viewport;
                     child_m.then(Affine::translate(x, y)).then(transform)
                 } else {
                     child_m.then(Affine::translate(x, y))
@@ -1392,8 +1400,8 @@ fn render_element_body(
                             if w <= 0. || h <= 0. {
                                 return;
                             }
-                            let transform = viewbox_affine(symbol, w, h);
-                            nested.viewport = (w / transform.a, h / transform.d);
+                            let (transform, viewport) = viewbox_mapping(symbol, w, h);
+                            nested.viewport = viewport;
                             let state = apply_paint(symbol, None, child_state);
                             render_children(
                                 ids.doc,
@@ -2025,7 +2033,7 @@ fn render_pattern(
     render_children(
         doc,
         node,
-        scale.then(viewbox_affine(el, width, height)),
+        scale.then(viewbox_mapping(el, width, height).0),
         &state,
         &mut tile,
         context,
@@ -2572,6 +2580,18 @@ mod tests {
         // Empty corner is transparent.
         let (.., a) = px(&img, 95, 95);
         assert_eq!(a, 0, "empty area transparent");
+    }
+
+    #[test]
+    fn percentage_lengths_exclude_letterboxing() {
+        let img = render(
+            r#"<svg viewBox="0 0 10 20"><rect x="100%" width="50%" height="100%" fill="red"/></svg>"#,
+            20,
+            20,
+        );
+        assert_eq!(px(&img, 14, 10).3, 0);
+        assert_eq!(px(&img, 15, 10), (255, 0, 0, 255));
+        assert_eq!(px(&img, 19, 10), (255, 0, 0, 255));
     }
 
     #[test]

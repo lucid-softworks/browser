@@ -36,6 +36,23 @@ type Segment = (bool, usize, usize);
 struct Grid(HashMap<Segment, Stroke>);
 
 impl Grid {
+    // At a junction, resolve all four incident segments. In a tie
+    // the cell earlier in row order owns the crossing, independently of
+    // the order in which the painter visits the other three cells.
+    fn junction(&self, row: usize, col: usize) -> Option<Rgba> {
+        [
+            (false, row, col.wrapping_sub(1)),
+            (true, col, row.wrapping_sub(1)),
+            (false, row, col),
+            (true, col, row),
+        ]
+        .iter()
+        .filter_map(|key| self.0.get(key).copied())
+        .filter(|s| s.kind != BorderStyle::Hidden && s.width > 0.)
+        .reduce(|best, next| if next.outranks(best) { next } else { best })
+        .map(|s| s.color)
+    }
+
     fn offer(&mut self, key: Segment, s: Option<&ComputedStyle>, side: usize, origin: u8) {
         let Some(s) = s else { return };
         let b = s.border;
@@ -159,6 +176,19 @@ pub(super) fn resolve(
                     outer[i] = outer[i].max(widths[i]);
                 }
             }
+        }
+        let (top, left) = (cell.row, cell.col);
+        let (bottom, right) = (top + cell.rowspan, left + cell.colspan);
+        let corners = [(top, left), (top, right), (bottom, right), (bottom, left)]
+            .map(|(row, col)| grid.junction(row, col).unwrap_or(transparent));
+        // The painter ordinarily draws top, right, bottom, then left.
+        // Keep metadata only for crossings where that order is wrong.
+        if corners != [colors[3], colors[1], colors[2], colors[3]] {
+            cell.boxx
+                .style
+                .extras
+                .get_or_insert_with(Default::default)
+                .collapsed_corners = Some(corners);
         }
         cell.boxx.style.border_colors = Some(colors);
         cell.boxx.style.is_table_cell = true;

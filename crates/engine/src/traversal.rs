@@ -41,6 +41,15 @@ impl layout::TextMeasurer for FontMeasurer<'_> {
         total
     }
 
+    fn em_baseline(&self, px: f32, family: Option<&str>) -> f32 {
+        Fonts {
+            system: self.font,
+            faces: self.faces,
+        }
+        .family_face(family)
+        .map_or(px * 0.8, |face| face.em_baseline(px))
+    }
+
     fn normal_descent(&self, px: f32, family: Option<&str>) -> f32 {
         Fonts {
             system: self.font,
@@ -171,6 +180,14 @@ impl layout::TextMeasurer for PageMeasurer {
         })
     }
 
+    fn em_baseline(&self, px: f32, family: Option<&str>) -> f32 {
+        FontMeasurer {
+            font: &self.font,
+            faces: &self.faces,
+        }
+        .em_baseline(px, family)
+    }
+
     fn normal_descent(&self, px: f32, family: Option<&str>) -> f32 {
         FontMeasurer {
             font: &self.font,
@@ -259,7 +276,12 @@ pub(crate) fn translate_scroll_descendants(
     dx: f32,
     dy: f32,
 ) -> bool {
-    if b.node == Some(node) {
+    if b.node == Some(node)
+        || b.style
+            .extras
+            .as_ref()
+            .is_some_and(|e| e.scroll_owner == Some(node))
+    {
         if let Some((_, offset)) = b
             .style
             .extras
@@ -273,12 +295,12 @@ pub(crate) fn translate_scroll_descendants(
         }
         return true;
     }
+    // A scrollport can own both block and foreground paint fragments.
+    let mut changed = false;
     for child in &mut b.children {
-        if translate_scroll_descendants(child, node, dx, dy) {
-            return true;
-        }
+        changed |= translate_scroll_descendants(child, node, dx, dy);
     }
-    false
+    changed
 }
 
 /// Use the same ownership boundaries as the DOM collections and layout.
@@ -731,7 +753,7 @@ pub(crate) fn compute_initial_rects(
         .collect();
     collect_canvas_intrinsics(doc, &mut intrinsic_sizes);
     let (computed, _root_scheme_dark) = style::cascade_with_root_scheme(doc, styles, is_dark);
-    let vector_ratios = vector_image_ratios(images);
+    let vector_sizes = vector_image_sizes(images);
     let mut root = layout::layout_document_with_images(
         doc,
         &computed,
@@ -741,7 +763,7 @@ pub(crate) fn compute_initial_rects(
         layout::ImageMetrics {
             sizes: &intrinsic_sizes,
             generated: &HashMap::new(),
-            vector_ratios: &vector_ratios,
+            vector_sizes: &vector_sizes,
         },
         None,
     );
@@ -783,7 +805,7 @@ pub(crate) fn compute_initial_rects(
         rects: rect_list,
         applied_scroll: HashMap::new(),
         naturals,
-        vector_ratios,
+        vector_sizes,
         insets: inset_list,
         margins: margin_list,
         grid_tracks,
@@ -1300,7 +1322,7 @@ pub(crate) fn compose_background(
     let w = box_w.clamp(1, 8192);
     let h = box_h.clamp(1, 8192);
     let mut image = DecodedImage {
-        vector_ratio: None,
+        vector_size: None,
         svg_bytes: None,
         animation: None,
         rgba: vec![0; w as usize * h as usize * 4],
@@ -1496,7 +1518,7 @@ pub(crate) fn rasterize_mask_coverage(
             match svg_id {
                 Some(id) => svg::rasterize_svg(&doc, id, out_w, out_h, font, None),
                 None => DecodedImage {
-                    vector_ratio: None,
+                    vector_size: None,
                     svg_bytes: None,
                     animation: None,
                     rgba: vec![0; (out_w * out_h * 4) as usize],
@@ -1510,7 +1532,7 @@ pub(crate) fn rasterize_mask_coverage(
             let mut rgba = vec![0u8; (out_w * out_h * 4) as usize];
             if img.w == 0 || img.h == 0 {
                 return DecodedImage {
-                    vector_ratio: None,
+                    vector_size: None,
                     svg_bytes: None,
                     animation: None,
                     rgba,
@@ -1552,7 +1574,7 @@ pub(crate) fn rasterize_mask_coverage(
                 }
             }
             DecodedImage {
-                vector_ratio: None,
+                vector_size: None,
                 svg_bytes: None,
                 animation: None,
                 rgba,

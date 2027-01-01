@@ -517,8 +517,10 @@ mod tests {
     #[test]
     fn size_inheritance_keeps_percentages_and_ignores_negative_limits() {
         let doc = html::parse("<div><p></p></div>");
-        let sheet = css::parse("div {width:50%;height:40px;max-height:30px;max-height:-1px}
-            p {width:inherit;height:inherit;max-height:inherit;max-width:-1em}");
+        let sheet = css::parse(
+            "div {width:50%;height:40px;max-height:30px;max-height:-1px}
+            p {width:inherit;height:inherit;max-height:inherit;max-width:-1em}",
+        );
         let map = cascade(&doc, &[sheet]);
         let child = &map[&elem(&doc, |e| e.tag == "p")];
         assert_eq!(child.resolve_width(300.), Some(150.));
@@ -951,6 +953,18 @@ mod tests {
             );
             assert!((s.word_spacing - 96.).abs() < 0.001, "{unit}");
             assert_eq!(s.get_property("word-spacing"), "96px", "{unit}");
+        }
+    }
+
+    #[test]
+    fn spacing_percentages_follow_the_descendant_font_size() {
+        let css = "div{letter-spacing:200%;word-spacing:-50%;font-size:30px}span{font-size:12px}";
+        for (tag, size) in [("div", 30.), ("span", 12.)] {
+            let s = cs_of("<div><span>x</span></div>", css, |e| e.tag == tag);
+            assert_eq!(s.letter_spacing, 2. * size);
+            assert_eq!(s.word_spacing, -0.5 * size);
+            assert_eq!(s.get_property("letter-spacing"), "200%");
+            assert_eq!(s.get_property("word-spacing"), "-50%");
         }
     }
 
@@ -1618,9 +1632,11 @@ mod tests {
     #[test]
     fn inherited_spacing_preserves_computed_lengths_auto_and_percentages() {
         let doc = html::parse("<div><span></span></div>");
-        let sheet = css::parse("div {font-size:20px;margin:1em 10% auto 7px;padding:2em 15%}
+        let sheet = css::parse(
+            "div {font-size:20px;margin:1em 10% auto 7px;padding:2em 15%}
             span {font-size:30px;margin:inherit;margin-left:4px;padding:1px;
-                  padding-top:inherit;padding-right:inherit}");
+                  padding-top:inherit;padding-right:inherit}",
+        );
         let styles = cascade(&doc, &[sheet]);
         let child = &styles[&elem(&doc, |e| e.tag == "span")];
         assert_eq!((child.margin.top, child.margin.left), (20., 4.));
@@ -1986,7 +2002,11 @@ mod tests {
         assert_eq!(map[&a].bottom, Some(5.0));
         assert_eq!(map[&a].z_index, Some(7));
         for (value, expected) in [("inherit", Some(7)), ("unset", None), ("initial", None)] {
-            let style = cs_of("<div><span></span></div>", &format!("div {{z-index:7}} span {{z-index:-1;z-index:{value}}}"), |e| e.tag == "span");
+            let style = cs_of(
+                "<div><span></span></div>",
+                &format!("div {{z-index:7}} span {{z-index:-1;z-index:{value}}}"),
+                |e| e.tag == "span",
+            );
             assert_eq!(style.z_index, expected);
         }
     }
@@ -2792,6 +2812,16 @@ mod tests {
         assert!(!map[&a].line_through);
         assert!(map[&b].line_through);
         assert!(!map[&c].underline && !map[&c].line_through);
+    }
+
+    #[test]
+    fn invalid_decoration_components_preserve_previous_lines() {
+        let style = cs_of("<div>test</div>",
+            "div { text-decoration: underline 2px wavy rgb(1 2 3); text-decoration: overline diagonal; text-decoration-line: line-through red }",
+            |el| el.tag == "div");
+        assert!(style.underline);
+        assert!(!style.overline && !style.line_through);
+        assert_eq!(style.underline_style.thickness, Some(2.));
     }
 
     #[test]
@@ -3859,10 +3889,19 @@ mod tests {
     fn first_line_foreground_resolves_independently_of_block_color() {
         let cs = cs_of(
             "<div>Text</div>",
-            "div { color: red } div:FiRsT-LiNe { color: green }",
+            "div { color: red } div:FiRsT-LiNe { color: green; background: blue }",
             |el| el.tag == "div",
         );
         assert_eq!(cs.color, red());
+        assert_eq!(
+            cs.first_line_background,
+            Some(Rgba {
+                r: 0,
+                g: 0,
+                b: 255,
+                a: 255
+            })
+        );
         assert_eq!(
             cs.first_line_color,
             Some(Rgba {

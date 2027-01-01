@@ -44,6 +44,25 @@ fn control(c: char) -> bool {
     matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+/// An uninterrupted left-to-right run keeps its visual edges in an RTL paragraph.
+pub(crate) fn unbroken_ltr(items: &[InlineItem]) -> bool {
+    items.iter().all(|item| {
+        let InlineItem::Word { text, .. } = item else {
+            return false;
+        };
+        let mut strong = false;
+        for c in text.chars() {
+            match bidi_class(c) {
+                BidiClass::L => strong = true,
+                BidiClass::R | BidiClass::AL | BidiClass::AN => return false,
+                _ if control(c) => return false,
+                _ => {}
+            }
+        }
+        strong
+    })
+}
+
 pub(crate) fn rtl_override(cs: Option<&ComputedStyle>) -> bool {
     cs.is_some_and(|s| {
         s.direction == Direction::Rtl

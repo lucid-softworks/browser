@@ -36,7 +36,7 @@ pub fn rasterize_canvas(
     let font = font.map(|f| f as &dyn paint::GlyphRasterizer);
     let img = paint::canvas::rasterize_canvas(cv, font, sources);
     DecodedImage {
-        vector_ratio: None,
+        vector_size: None,
         svg_bytes: None,
         animation: None,
         rgba: img.rgba,

@@ -36,6 +36,7 @@ pub(crate) fn limit_image_size(
     rect: &mut Rect,
     cs: &style::ComputedStyle,
     max_width: Option<style::SizeConstraint>,
+    independent: bool,
     cb_width: f32,
     cb_height: f32,
 ) {
@@ -44,25 +45,44 @@ pub(crate) fn limit_image_size(
         Some(limit) if basis > 0. => limit.resolve(basis),
         _ => f32::INFINITY,
     };
-    let w = limit(max_width, cb_width);
-    let h = limit(cs.max_height, cb_height);
-    if cs.width.is_none() && cs.height.is_none() && rect.width > 0. && rect.height > 0. {
-        let scale = (w / rect.width).min(h / rect.height).min(1.);
+    let minimum = |size: Option<style::SizeConstraint>, basis: f32| {
+        let value = limit(size, basis);
+        if value.is_finite() {
+            value
+        } else {
+            0.
+        }
+    };
+    let min_w = minimum(cs.min_width, cb_width);
+    let min_h = minimum(cs.min_height, cb_height);
+    let max_w = limit(max_width, cb_width).max(min_w);
+    let max_h = limit(cs.max_height, cb_height).max(min_h);
+    let auto_w = cs.width.is_none() && cs.width_pct.is_none() && cs.width_ch.is_none();
+    let auto_h = cs.height.is_none() && (cs.height_pct.is_none() || cb_height <= 0.);
+    if !independent && rect.width > 0. && rect.height > 0. {
+        // Transfer constraints across an auto axis. With both axes auto
+        // prefer the tighter maximum or larger minimum scale, then clamp
+        // each axis separately if the constraints conflict.
+        let scale = match (auto_w, auto_h) {
+            (true, true) => (max_w / rect.width)
+                .min(max_h / rect.height)
+                .min(1.)
+                .max(min_w / rect.width)
+                .max(min_h / rect.height),
+            (true, false) => rect.height.clamp(min_h, max_h) / rect.height,
+            (false, true) => rect.width.clamp(min_w, max_w) / rect.width,
+            _ => 1.,
+        };
         rect.width *= scale;
         rect.height *= scale;
-    } else {
-        // A specified width can still be reduced by max-width. Resolve
-        // auto height from that used width before applying max-height.
-        if cs.height.is_none() && (cs.height_pct.is_none() || cb_height <= 0.) && rect.width > w {
-            rect.height *= w / rect.width;
-        }
-        rect.width = rect.width.min(w);
-        rect.height = rect.height.min(h);
     }
+    rect.width = rect.width.clamp(min_w, max_w);
+    rect.height = rect.height.clamp(min_h, max_h);
 }
 
 fn image_width_delta(
     child: &LayoutBox,
+    height: f32,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> f32 {
     let mut rect = child.dimensions.content;
@@ -70,8 +90,23 @@ fn image_width_delta(
         return 0.;
     }
     if let Some(cs) = style_of(child, styles) {
-        // Intrinsic sizing has no definite basis for percentage maxima.
-        limit_image_size(&mut rect, cs, child.max_width(cs), 0., 0.);
+        // A definite block size can supply an intrinsic inline size
+        // through a replaced element's natural aspect ratio.
+        if height > 0. && cs.width.is_none() && cs.width_pct.is_none() {
+            if let Some((pct, ratio)) = cs.height_pct.zip(child.style.auto_image_ratio) {
+                rect.height = (pct * height + cs.height_pct_offset).max(0.);
+                rect.width = rect.height * ratio;
+            }
+        }
+        // Intrinsic sizing has no definite basis for percentage width maxima.
+        limit_image_size(
+            &mut rect,
+            cs,
+            child.max_width(cs),
+            child.style.independent_image_axes,
+            0.,
+            height,
+        );
     }
     rect.width - child.dimensions.content.width
 }
@@ -193,7 +228,7 @@ pub(crate) fn intrinsic_width_for(
         }
     }
     if matches!(boxx.content, BoxContent::Image(_)) {
-        return boxx.dimensions.border_box().width + image_width_delta(boxx, styles);
+        return boxx.dimensions.border_box().width + image_width_delta(boxx, 0., styles);
     }
     if matches!(boxx.content, BoxContent::Widget(_)) {
         return boxx.dimensions.border_box().width;
@@ -383,7 +418,10 @@ pub(crate) fn intrinsic_width_for(
     edges
         + boxx
             .children
-            .split(|child| matches!(child.content, BoxContent::LineBreak))
+            .split(|child| {
+                matches!(child.content, BoxContent::LineBreak)
+                    || matches!(&child.content, BoxContent::Text(t) if t == "\u{2028}")
+            })
             .enumerate()
             .map(|(index, line)| {
                 intrinsic_line_width(
@@ -411,6 +449,7 @@ fn intrinsic_line_width(
     // Indentation belongs to the first formatted line. Floats and positioned
     // children alone do not create one.
     let parent = &boxx.style;
+    let height = explicit_height(boxx, styles).unwrap_or(0.);
     let rtl_override = crate::bidi::rtl_override(style_of(boxx, styles));
     let mut pending_indent = indent;
     let mut max_inline = 0.0f32;
@@ -421,7 +460,9 @@ fn intrinsic_line_width(
         );
     let mut max_block = 0.0f32;
     let mut words = Vec::new();
-    let mut pending = vec![children.iter()];
+    let mut pending = vec![(children.iter(), 0.)];
+    let mut opening_edge = 0.;
+    let mut previous = None;
     let mut separator: Option<&PaintStyle> = None;
     let mut has_item = false;
     let mut after_atomic = false;
@@ -458,8 +499,9 @@ fn intrinsic_line_width(
     // Only floats on the first band compete with the unwrapped line.
     // A clearing float starts a later band even if the text follows it.
     let mut first_band = None;
-    while let Some(iter) = pending.last_mut() {
+    while let Some((iter, closing_edge)) = pending.last_mut() {
         let Some(child) = iter.next() else {
+            max_inline += *closing_edge;
             pending.pop();
             continue;
         };
@@ -486,18 +528,44 @@ fn intrinsic_line_width(
                     continue;
                 }
                 max_inline += std::mem::take(&mut pending_indent);
-                if wrap && has_item && (after_atomic || word.leads_space || separator.is_some()) {
+                // Hyphens and ideographs can provide a break within a
+                // source word or across a nested inline boundary.
+                let soft_break = wrap
+                    && previous.is_some_and(|(before, last)| {
+                        text.chars().next().is_some_and(|next| {
+                            crate::linebreak::can_break_between(
+                                before,
+                                last,
+                                next,
+                                word.style.word_break,
+                            )
+                        })
+                    });
+                if wrap
+                    && has_item
+                    && (after_atomic || word.leads_space || separator.is_some() || soft_break)
+                {
                     max_block = max_block.max(max_inline);
                     max_inline = 0.;
                 } else if has_item && (word.leads_space || separator.is_some()) {
-                    let font = if after_atomic {
-                        separator.unwrap_or(&word.style)
-                    } else {
-                        &word.style
-                    };
-                    max_inline += measure(" ", font);
+                    max_inline += measure(" ", separator.unwrap_or(&word.style));
                 }
-                max_inline += measure(&text, &word.style);
+                max_inline += std::mem::take(&mut opening_edge);
+                if wrap {
+                    let mut end = text.chars().rev();
+                    previous = end.next().map(|last| (end.next(), last));
+                }
+                if text.contains('\t') && word.style.white_space.preserves_spaces() {
+                    for part in text.split_inclusive('\t') {
+                        max_inline += measure(part.trim_end_matches('\t'), &word.style);
+                        if part.ends_with('\t') {
+                            max_inline +=
+                                crate::inline::tab_advance(boxx, styles, measurer, max_inline);
+                        }
+                    }
+                } else {
+                    max_inline += measure(&text, &word.style);
+                }
                 has_item = true;
                 after_atomic = false;
                 separator = word.ends_space.then_some(&child.style);
@@ -572,13 +640,16 @@ fn intrinsic_line_width(
             } else if let Some(font) = separator {
                 max_inline += measure(" ", font);
             }
+            max_inline += std::mem::take(&mut opening_edge);
+            previous = None;
             separator = child.trailing_space.then_some(parent);
             has_item = true;
             after_atomic = true;
         }
         match child.content {
             BoxContent::Image(_) => {
-                let width = child.dimensions.margin_box().width + image_width_delta(child, styles);
+                let width =
+                    child.dimensions.margin_box().width + image_width_delta(child, height, styles);
                 if image_is_block(child, styles) {
                     max_block = max_block.max(width);
                 } else {
@@ -604,16 +675,26 @@ fn intrinsic_line_width(
                 let padding = child.dimensions.padding;
                 let margin = child.dimensions.margin;
                 let border = child.dimensions.border;
-                max_inline += padding.left
-                    + padding.right
-                    + margin.left
-                    + margin.right
-                    + border.left
-                    + border.right;
-                pending.push(child.children.iter());
+                let start = padding.left + margin.left + border.left;
+                let end = padding.right + margin.right + border.right;
+                if wrap && !child.children.is_empty() {
+                    // The opening edge joins the first fragment after a
+                    // potential break. The closing edge joins the last one.
+                    opening_edge += start;
+                    pending.push((child.children.iter(), end));
+                } else {
+                    max_inline += start + end;
+                    pending.push((child.children.iter(), 0.));
+                }
             }
             BoxContent::Anonymous => {
-                max_inline += contribution(child);
+                // An anonymous line wrapper does not replace the containing
+                // block for the percentage height of an inline image.
+                max_inline += if height > 0. {
+                    intrinsic_line_width(&child.children, boxx, styles, measurer, 0., minimum)
+                } else {
+                    contribution(child)
+                };
                 has_item = true;
             }
             BoxContent::Block => {

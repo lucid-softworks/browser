@@ -2149,7 +2149,7 @@ impl Engine {
             self.animations
                 .sample(styles, &mut computed, Instant::now());
             style::apply_embedded_link_colors(d, styles, &mut computed);
-            let vector_ratios = vector_image_ratios(images);
+            let vector_sizes = vector_image_sizes(images);
             let generated_images =
                 load_generated_images(d, &computed, url, Some(font), &self.raster_cache);
             let generated_sizes = generated_images
@@ -2165,7 +2165,7 @@ impl Engine {
                 layout::ImageMetrics {
                     sizes: &intrinsic_sizes,
                     generated: &generated_sizes,
-                    vector_ratios: &vector_ratios,
+                    vector_sizes: &vector_sizes,
                 },
                 self.focused_node,
             );
@@ -2800,8 +2800,8 @@ impl Engine {
                 .map(|(id, &(x, y))| (id.0, (x * inv, y * inv)))
                 .collect(),
             naturals,
-            vector_ratios: match &self.state {
-                LoadState::Loaded { images, .. } => vector_image_ratios(images),
+            vector_sizes: match &self.state {
+                LoadState::Loaded { images, .. } => vector_image_sizes(images),
                 _ => HashMap::new(),
             },
             insets: inset_list,
@@ -2990,13 +2990,15 @@ impl Engine {
         let mut video = self.videos.capture(self.video_waker.as_ref());
         let mut collector = None;
         let mut fb;
+        let color_owner;
         let mut scroll_y = self.scroll_y;
 
         // A loaded HTML page paints on a real document canvas (white by default, or the html/body
         // background). The splash / non-HTML / error states (no layout tree) keep the chrome gradient.
         match (&self.state, &self.layout_cache) {
             (LoadState::Loaded { doc, .. }, Some(cache)) => {
-                let background = page_background(
+                let background;
+                (background, color_owner) = page_background(
                     &cache.root,
                     doc.as_ref(),
                     cache.root_scheme_dark,
@@ -3035,6 +3037,7 @@ impl Engine {
                 }
             }
             _ => {
+                color_owner = None;
                 fb = Framebuffer::new(dw, dh);
                 paint_gradient(&mut fb);
             }
@@ -3172,7 +3175,10 @@ impl Engine {
                             &self.svg_bitmaps,
                             &self.mask_bitmaps,
                             &self.bg_bitmaps,
-                            self.canvas_bg.as_ref().map(|canvas| canvas.node),
+                            self.canvas_bg
+                                .as_ref()
+                                .map(|canvas| canvas.node)
+                                .or(color_owner),
                             &sel_ranges,
                             &mut run_idx,
                             &sel_styles,

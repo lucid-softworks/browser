@@ -166,7 +166,8 @@ impl Engine {
     pub(crate) fn has_frame_content(&self) -> bool {
         !self.frame_renderers.is_empty()
             || matches!(&self.state, LoadState::Loaded { doc: Some(doc), .. }
-            if (0..doc.len()).any(|i| matches!(&doc.get(dom::NodeId(i)).data, dom::NodeData::Element(el) if matches!(el.tag.as_str(), "iframe" | "frame"))))
+            if !doc.embedded_documents.is_empty()
+                || (0..doc.len()).any(|i| matches!(&doc.get(dom::NodeId(i)).data, dom::NodeData::Element(el) if matches!(el.tag.as_str(), "iframe" | "frame"))))
     }
 
     pub(crate) fn invalidate_frame_layouts(&mut self) {
@@ -272,7 +273,7 @@ impl Engine {
             child.frame_snapshots = Some(snapshot.children);
             let frame = child.render();
             let bitmap = DecodedImage {
-                vector_ratio: None,
+                vector_size: None,
                 svg_bytes: None,
                 animation: None,
                 w: frame.width,

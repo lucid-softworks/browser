@@ -109,8 +109,10 @@ pub struct PaintStyle {
     /// Iframes have an independent viewport, without an intrinsic aspect ratio.
     pub is_iframe: bool,
     pub is_svg: bool,
-    /// An SVG with an intrinsic ratio but neither intrinsic dimension.
+    /// A scalable SVG or embedded SVG document with neither natural dimension.
     pub svg_ratio_only: bool,
+    /// SVG without a natural aspect ratio.
+    pub independent_image_axes: bool,
     /// Ratio for sizing an image with one percentage dimension and one auto dimension.
     pub auto_image_ratio: Option<f32>,
     /// Draw an underline under text runs (`text-decoration: underline`).
@@ -172,8 +174,15 @@ pub struct PaintExtras {
     /// paints its own border and background inside these extents.
     pub table_captions: Option<(f32, f32)>,
     pub is_caption: bool,
+    /// Cell border boxes relative to a separated table track's background.
+    /// The image tiles across the track, but gaps expose the table below.
+    pub table_cell_clips: Option<Box<[Rect]>>,
+    /// The winning grid strokes at the four cell corners, clockwise from top left.
+    pub collapsed_corners: Option<[style::Rgba; 4]>,
     /// Horizontal scroll range and current offset, in layout pixels.
     pub horizontal_scroll: Option<(f32, f32)>,
+    /// Scroll owner for a separate, clipped foreground paint fragment.
+    pub scroll_owner: Option<dom::NodeId>,
     pub clip_path: Option<Box<str>>,
     pub corner_radii: Option<Box<[String; 4]>>,
     pub backface_hidden: bool,
@@ -241,6 +250,7 @@ impl Default for PaintStyle {
             is_iframe: false,
             is_svg: false,
             svg_ratio_only: false,
+            independent_image_axes: false,
             auto_image_ratio: None,
             relative_pseudo: None,
             underline: false,
@@ -353,14 +363,21 @@ pub struct LayoutBox {
     pub(crate) empty_anchor: bool,
     /// Foreground inherited when this box owns an ancestor's first line.
     pub(crate) first_line_color: Option<style::Rgba>,
+    pub(crate) first_line_background: Option<style::Rgba>,
     /// A collapsed separator after an atomic inline, consumed only if another item follows on the line.
     pub(crate) trailing_space: bool,
+    /// The next hypothetical inline begins on a new line.
+    pub(crate) ends_with_break: bool,
     /// CSS pixels available below a sticky box in its original containing block.
     pub(crate) sticky_travel: f32,
     /// The eligible inline behind pointer-transparent text, or the
     /// inline whose anonymous block contains this in-flow block. Its
     /// margins still hit the inline even though the boxes are laid out as siblings.
     pub(crate) split_inline_parent: Option<dom::NodeId>,
+    /// Formatting style for anonymous line boxes, without assigning them a DOM identity.
+    pub(crate) line_style_parent: Option<dom::NodeId>,
+    /// Atomic inline preceding a positioned box deferred until after the line.
+    pub(crate) static_after_inline: Option<dom::NodeId>,
     /// Fieldsets establish an independent formatting context for their contents.
     pub(crate) is_fieldset: bool,
     /// A missing table parent is synthesized before inline/block grouping.
@@ -371,7 +388,7 @@ pub struct LayoutBox {
     pub(crate) block_margins_resolved: bool,
     /// Keep the negative part separate until preceding sibling margins join.
     pub(crate) collapsed_top_negative: f32,
-    /// Parent and child bottom margins awaiting the used min-height check.
+    /// Parent and child bottom margins awaiting the used height constraints.
     pub(crate) pending_bottom_collapse: Option<(f32, f32)>,
     /// Widest option label plus the dropdown indicator, in CSS pixels.
     pub(crate) select_width: Option<f32>,
@@ -464,9 +481,13 @@ impl LayoutBox {
             stacked_item: false,
             empty_anchor: false,
             first_line_color: None,
+            first_line_background: None,
             trailing_space: false,
+            ends_with_break: false,
             sticky_travel: 0.,
             split_inline_parent: None,
+            line_style_parent: None,
+            static_after_inline: None,
             is_fieldset: false,
             anonymous_table: false,
             children_collapse_through: false,
@@ -523,6 +544,10 @@ pub trait TextMeasurer {
     /// Descent below the alphabetic baseline for line-height: normal.
     fn normal_descent(&self, px: f32, _family: Option<&str>) -> f32 {
         px * 0.2
+    }
+    /// The alphabetic baseline in an em-sized line, before half-leading.
+    fn em_baseline(&self, px: f32, _family: Option<&str>) -> f32 {
+        px * 0.8
     }
     /// The line height (px) for text rendered at `px` size in `family` (see [`Self::text_width`]).
     fn line_height(&self, px: f32, family: Option<&str>) -> f32;

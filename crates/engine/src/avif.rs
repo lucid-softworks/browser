@@ -9,7 +9,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<DecodedImage> {
         .with_max_threads(1);
     let image = heifer::decode_srgb_rgba8(bytes, &options).ok()?;
     Some(DecodedImage {
-        vector_ratio: None,
+        vector_size: None,
         svg_bytes: None,
         animation: None,
         rgba: image.data,

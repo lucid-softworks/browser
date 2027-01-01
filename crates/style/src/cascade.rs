@@ -2212,6 +2212,7 @@ pub(crate) fn compute_element_style<'a>(
         placeholder_color: None,
         first_line_height: None,
         first_line_color: None,
+        first_line_background: None,
         first_line_align: VerticalAlign::Baseline,
         first_letter: None,
         modal_backdrop: None,
@@ -2943,6 +2944,7 @@ pub(crate) fn compute_element_style<'a>(
             apply(&mut style, prop, value, None, false);
         }
     }
+    resolve_percentage_spacing(&mut style);
     resolve_border_colors(&mut style);
     for (name, value) in scroll_padding {
         style.set_scroll_padding(&name, &value, parent);
@@ -3128,6 +3130,12 @@ pub(crate) fn compute_element_style<'a>(
         if let Some(line) = cascade_pseudo(&style, None, &first_line_matches, &vars) {
             style.first_line_height = line.line_height;
             style.first_line_align = line.vertical_align;
+            style.first_line_background = line.background_color.map(|(r, g, b)| Rgba {
+                r,
+                g,
+                b,
+                a: line.background_alpha,
+            });
             let (r, g, b) = line.color;
             style.first_line_color = Some(Rgba {
                 r,
@@ -3184,6 +3192,26 @@ fn propagated_underline(parent: &ComputedStyle) -> UnderlineStyle {
         a: parent.color_alpha,
     });
     line
+}
+
+/// Unlike an em length, percentage spacing inherits as a percentage.
+/// Resolve its used advance against this element's final font size.
+fn resolve_percentage_spacing(style: &mut ComputedStyle) {
+    for (name, advance) in [
+        ("letter-spacing", &mut style.letter_spacing),
+        ("word-spacing", &mut style.word_spacing),
+    ] {
+        if let Some(value) = style
+            .extra_properties
+            .get(name)
+            .and_then(|v| parse_percent(v))
+        {
+            let px = style.font_size * value / 100.;
+            if px.is_finite() {
+                *advance = px;
+            }
+        }
+    }
 }
 
 /// Generated boxes and CSSOM queries inherit the same typography and
@@ -3268,6 +3296,7 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.extra_properties.remove("counter-increment");
     ps.first_line_height = None;
     ps.first_line_color = None;
+    ps.first_line_background = None;
     ps.first_line_align = VerticalAlign::Baseline;
     ps.first_letter = None;
     ps.before = None;
@@ -3335,6 +3364,7 @@ fn cascade_pseudo(
         ps.content = None;
         ps.extra_properties.remove("content");
     }
+    resolve_percentage_spacing(&mut ps);
     resolve_border_colors(&mut ps);
     // Keep derived display flags consistent for downstream readers.
     ps.display_none = ps.display == Display::None;
@@ -3472,6 +3502,7 @@ pub fn compute_pseudo_style(
 
     blockify_item(element_style.display, &mut ps);
 
+    resolve_percentage_spacing(&mut ps);
     resolve_border_colors(&mut ps);
     // Keep derived display flags consistent for downstream readers.
     ps.display_none = ps.display == Display::None;

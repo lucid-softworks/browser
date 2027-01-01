@@ -734,6 +734,7 @@ pub struct ComputedStyle {
     pub first_line_height: Option<f32>,
     /// Applied after line breaking to text inheriting the block foreground.
     pub first_line_color: Option<Rgba>,
+    pub first_line_background: Option<Rgba>,
     pub first_line_align: VerticalAlign,
     /// Present for modal dialogs, including a transparent backdrop.
     pub modal_backdrop: Option<Rgba>,
@@ -860,6 +861,8 @@ pub enum VerticalAlign {
     #[default]
     Baseline,
     Raise(f32),
+    /// Percentage of the element’s own line height.
+    Percent(f32),
     TextTop,
     TextBottom,
     Sub,

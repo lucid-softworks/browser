@@ -664,7 +664,7 @@ fn rgb(frame: Frame, full: bool, hd: bool) -> Option<DecodedImage> {
         }
     }
     Some(DecodedImage {
-        vector_ratio: None,
+        vector_size: None,
         svg_bytes: None,
         animation: None,
         rgba,

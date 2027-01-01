@@ -1,5 +1,46 @@
 use crate::*;
 
+/// An unknown shorthand component invalidates the entire decoration,
+/// including otherwise valid line keywords earlier in the declaration.
+fn valid_decoration(value: &str, shorthand: bool, font_size: f32) -> bool {
+    if text_decoration_line(value).is_some() {
+        return true;
+    }
+    if !shorthand {
+        return false;
+    }
+    let lower = value.to_ascii_lowercase();
+    let mut lines = Vec::new();
+    let mut components = [false; 3];
+    for (_, token) in tokens_with_offsets(&lower) {
+        let category = match token {
+            "underline" | "overline" | "line-through" | "blink" | "none" | "spelling-error"
+            | "grammar-error" => {
+                lines.push(token);
+                continue;
+            }
+            "solid" | "double" | "dotted" | "dashed" | "wavy" => 0,
+            "auto" | "from-font" => 1,
+            _ if parse_percent(token)
+                .or_else(|| parse_length_fs(token, font_size))
+                .is_some_and(|n| n >= 0.) =>
+            {
+                1
+            }
+            _ if parse_rgba_ctx(token, (0, 0, 0), (0, 0, 0)).is_some() => 2,
+            _ => return false,
+        };
+        if std::mem::replace(&mut components[category], true) {
+            return false;
+        }
+    }
+    if lines.is_empty() {
+        components.contains(&true)
+    } else {
+        text_decoration_line(&lines.join(" ")).is_some()
+    }
+}
+
 /// A string is never a sizing keyword. Invalid dimensions must leave the
 /// previous declaration in effect, including when tokens contain spaces.
 fn invalid_size_literal(value: &str, font_size: f32) -> bool {
@@ -1556,6 +1597,15 @@ pub(crate) fn presentational_hints(
         None | Some("http://www.w3.org/1999/xhtml")
     ) {
         dimension_hints(doc, node_id, el, &tag, &mut out);
+        if tag == "br" {
+            if let Some(clear) = attr("clear").map(|s| s.to_ascii_lowercase()) {
+                match clear.as_str() {
+                    "all" => out.push(("clear".into(), "both".into())),
+                    "left" | "right" | "both" => out.push(("clear".into(), clear)),
+                    _ => {}
+                }
+            }
+        }
     }
 
     match tag.as_str() {
@@ -1843,12 +1893,18 @@ fn inherit_spacing(style: &mut ComputedStyle, parent: &ComputedStyle, prop: &str
         style.margin_auto[side] = parent.margin_auto[side];
         style.margin_pct[side] = parent.margin_pct[side];
         style.margin_ch[side] = parent.margin_ch[side];
-        if let Some(source) = parent.margin_math.as_ref().filter(|m| m.values[side].is_some()) {
-            let target = style.margin_math.get_or_insert_with(|| Box::new(math::MarginExpressions {
-                uses_ch: false,
-                metrics: source.metrics,
-                values: Default::default(),
-            }));
+        if let Some(source) = parent
+            .margin_math
+            .as_ref()
+            .filter(|m| m.values[side].is_some())
+        {
+            let target = style.margin_math.get_or_insert_with(|| {
+                Box::new(math::MarginExpressions {
+                    uses_ch: false,
+                    metrics: source.metrics,
+                    values: Default::default(),
+                })
+            });
             target.values[side].clone_from(&source.values[side]);
             target.uses_ch |= source.uses_ch;
         } else if let Some(target) = &mut style.margin_math {
@@ -2978,7 +3034,9 @@ pub(crate) fn apply_declaration(
             "inherit" => style.vertical_align = parent.vertical_align,
             "baseline" | "initial" | "unset" => style.vertical_align = VerticalAlign::Baseline,
             length => {
-                if let Some(px) = parse_length_fs(length, style.font_size) {
+                if let Some(percent) = parse_percent(length).filter(|v| v.is_finite()) {
+                    style.vertical_align = VerticalAlign::Percent(percent);
+                } else if let Some(px) = parse_length_fs(length, style.font_size) {
                     style.vertical_align = VerticalAlign::Raise(px);
                 }
             }
@@ -4428,6 +4486,13 @@ pub(crate) fn apply_declaration(
         }
         // --- text-decoration (underline / line-through) ---
         "text-decoration" | "text-decoration-line" => {
+            if !matches!(
+                val.trim().to_ascii_lowercase().as_str(),
+                "initial" | "inherit" | "unset"
+            ) && !valid_decoration(val, prop == "text-decoration", style.font_size)
+            {
+                return;
+            }
             style.underline_style.propagated = false;
             // An explicit inherit replaces earlier declarations, including the
             // UA underline on links. The offset is separate from the shorthand.

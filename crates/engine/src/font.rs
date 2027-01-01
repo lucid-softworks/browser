@@ -378,6 +378,17 @@ impl SystemFont {
         js::set_parsed_font(self.font.base.clone());
     }
 
+    /// Position of the alphabetic baseline within an em-sized line.
+    /// Share positive or negative extra leading equally between both edges.
+    pub(crate) fn em_baseline(&self, px: f32) -> f32 {
+        self.font
+            .base
+            .horizontal_line_metrics(px)
+            .map(|m| (px + m.ascent + m.descent) * 0.5)
+            .filter(|v| v.is_finite())
+            .unwrap_or(px * 0.8)
+    }
+
     pub(crate) fn normal_descent(&self, px: f32) -> f32 {
         self.font
             .base
