@@ -343,8 +343,12 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         is_svg: false,
         svg_ratio_only: false,
         auto_image_ratio: None,
-        underline: cs.underline,
-        underline_style: cs.underline_style,
+        underline: cs.underline || cs.propagated_underline.is_some(),
+        underline_style: if cs.underline {
+            cs.underline_style
+        } else {
+            cs.propagated_underline.unwrap_or(cs.underline_style)
+        },
         line_through: cs.line_through,
         overline: cs.overline,
         vertical_align: cs.vertical_align,

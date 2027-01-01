@@ -1967,14 +1967,11 @@ pub(crate) fn compute_element_style<'a>(
         word_break: parent.word_break,
         visibility: parent.visibility,
         list_style_type: parent.list_style_type,
-        underline: parent.underline,
-        underline_style: if parent.underline {
-            parent.underline_style
-        } else {
-            UnderlineStyle {
-                offset: parent.underline_style.offset,
-                ..Default::default()
-            }
+        underline: false,
+        propagated_underline: None,
+        underline_style: UnderlineStyle {
+            offset: parent.underline_style.offset,
+            ..Default::default()
         },
         line_through: parent.line_through,
         overline: parent.overline,
@@ -2691,6 +2688,24 @@ pub(crate) fn compute_element_style<'a>(
         style.display,
         Display::Block | Display::Flex | Display::Grid | Display::None
     );
+
+    // Decorations cross an inline descendant even when it specifies 'none'.
+    // Out-of-flow and atomic inline boxes start a separate decoration context.
+    if !matches!(
+        style.display,
+        Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
+    ) && !matches!(style.position, Position::Absolute | Position::Fixed)
+        && style.float == Float::None
+    {
+        style.propagated_underline = if parent.underline {
+            let mut line = parent.underline_style;
+            let (r, g, b) = parent.color;
+            line.color.get_or_insert(Rgba { r, g, b, a: 255 });
+            Some(line)
+        } else {
+            parent.propagated_underline
+        };
+    }
 
     // Resolve pseudo styles after computing their inherited values.
     if matches!(el.tag.as_str(), "input" | "textarea") && el.attrs.contains_key("placeholder") {

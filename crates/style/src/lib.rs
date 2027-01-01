@@ -2652,6 +2652,32 @@ mod tests {
     }
 
     #[test]
+    fn ancestor_underline_propagates_through_inline_resets_only() {
+        let doc = html::parse(
+            r#"<div style="color:red;text-decoration:underline">
+            <span id="plain"><span style="color:blue;text-decoration:none" id="nested">Link</span></span>
+            <span id="atomic" style="display:inline-block">Atomic</span>
+            <span id="abs" style="position:absolute">Positioned</span></div>"#,
+        );
+        let styles = cascade(&doc, &[]);
+        let get = |id| &styles[&elem(&doc, |e| e.id() == Some(id))];
+        for id in ["plain", "nested"] {
+            assert_eq!(get(id).get_property("text-decoration-line"), "none");
+            assert_eq!(
+                get(id).propagated_underline.unwrap().color,
+                Some(Rgba {
+                    r: 255,
+                    g: 0,
+                    b: 0,
+                    a: 255
+                })
+            );
+        }
+        assert!(get("atomic").propagated_underline.is_none());
+        assert!(get("abs").propagated_underline.is_none());
+    }
+
+    #[test]
     fn decoration_inheritance_replaces_link_defaults() {
         let doc = html::parse(
             r#"<a href="/" id="plain">Plain</a>

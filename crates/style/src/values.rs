@@ -651,6 +651,9 @@ pub struct ComputedStyle {
     // --- Paint extras ---
     /// `text-decoration` underline flag. Inherits.
     pub underline: bool,
+    /// Underline established by an ancestor. Propagates through inline content
+    /// independently of this element's computed text-decoration-line.
+    pub propagated_underline: Option<UnderlineStyle>,
     pub underline_style: UnderlineStyle,
     /// `text-decoration` line-through flag. Inherits.
     pub line_through: bool,
