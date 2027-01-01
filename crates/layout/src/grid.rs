@@ -1640,17 +1640,38 @@ pub(crate) fn layout_grid(
                         crate::table::cell_min_content_width(child, styles, measurer)
                     }
                     Some("max-content") => intrinsic_width(child, styles, measurer),
+                    _ if explicit_width(child, styles).is_some() => {
+                        intrinsic_width(child, styles, measurer).max(item_min_width(child, styles))
+                    }
                     _ => item_min_width(child, styles)
                         .max(d.border.left + d.border.right + d.padding.left + d.padding.right),
                 };
-                let mut plan = initial_min[range.clone()].to_vec();
-                distribute_flex_minimum(
-                    tracks,
-                    &mut plan,
-                    min + d.margin.left + d.margin.right - cs.column_gap * gap_count(tracks) as f32,
-                );
-                for (i, value) in range.zip(plan) {
-                    minima[i] = minima[i].max(value);
+                let any_lane = column_lanes
+                    && placement_to_cell(
+                        style_of(child, styles).and_then(x_placement),
+                        explicit_cols,
+                    )
+                    .0
+                    .is_none();
+                let starts = if any_lane {
+                    0..=num_cols - p.col_span
+                } else {
+                    p.col..=p.col
+                };
+                let mut plan = vec![0.; p.col_span];
+                for start in starts {
+                    let range = start..start + p.col_span;
+                    let tracks = &col_tracks[range.clone()];
+                    plan.copy_from_slice(&initial_min[range.clone()]);
+                    distribute_flex_minimum(
+                        tracks,
+                        &mut plan,
+                        min + d.margin.left + d.margin.right
+                            - cs.column_gap * gap_count(tracks) as f32,
+                    );
+                    for (i, &value) in range.zip(&plan) {
+                        minima[i] = minima[i].max(value);
+                    }
                 }
                 continue;
             }
@@ -3791,13 +3812,41 @@ pub(crate) fn resolve_row_heights(
                     )
                 })
             {
-                let minimum =
-                    clamp_height(child, 0., 0., styles) + v_edges - gap * (span - 1) as f32;
-                distribute_flex_minimum(
-                    &tracks[r..r + span],
-                    &mut content_rows[r..r + span],
-                    minimum,
-                );
+                let minimum = clamp_height(
+                    child,
+                    explicit_height(child, styles).unwrap_or_default(),
+                    0.,
+                    styles,
+                ) + v_edges
+                    - gap * (span - 1) as f32;
+                let any_lane = lane_rows.is_some_and(|grid| {
+                    let placement = style_of(child, styles).and_then(|s| {
+                        if grid.writing_mode == style::WritingMode::HorizontalTb {
+                            s.grid_row
+                        } else {
+                            s.grid_column
+                        }
+                    });
+                    placement_to_cell(placement, num).0.is_none()
+                });
+                if any_lane && minimum > 0. {
+                    let initial = content_rows.clone();
+                    let mut plan = vec![0.; span];
+                    for start in 0..=num - span {
+                        let range = start..start + span;
+                        plan.copy_from_slice(&initial[range.clone()]);
+                        distribute_flex_minimum(&tracks[range.clone()], &mut plan, minimum);
+                        for (i, &value) in range.zip(&plan) {
+                            content_rows[i] = content_rows[i].max(value);
+                        }
+                    }
+                } else {
+                    distribute_flex_minimum(
+                        &tracks[r..r + span],
+                        &mut content_rows[r..r + span],
+                        minimum,
+                    );
+                }
             } else if span > 1 {
                 spanning.push((span, r, h));
             } else {
