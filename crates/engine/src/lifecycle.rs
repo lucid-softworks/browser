@@ -118,7 +118,9 @@ fn fetch_independent_fonts(
                 let url = url.clone();
                 scope.spawn(move || {
                     let _guard = observer.enter();
-                    net::fetch(&url).ok().map(|resp| cache.prepare(resp.body))
+                    net::fetch_page_resource(&url)
+                        .ok()
+                        .map(|resp| cache.prepare(resp.body))
                 })
             });
         }
@@ -1284,11 +1286,18 @@ impl Engine {
                             if let Some(tx) = css_done {
                                 let _ = tx.send(());
                             }
-                            let prefix_cascade = if painted_prefix && !sheets_changed {
-                                self.preview_cascade(&final_doc)
-                            } else {
-                                None
-                            };
+                            let defer_geometry = painted_prefix
+                                && !static_page
+                                && !needs_eager_frame_geometry(&final_doc);
+                            // Validate before replacing the prefix document. Keep a
+                            // matching cascade for the post-script check, but never
+                            // pass prefix geometry to a different document.
+                            if sheets_changed
+                                || !painted_prefix
+                                || !self.preview_matches(&final_doc)
+                            {
+                                self.layout_cache = None;
+                            }
                             // A cold stylesheet miss prevented the streaming frame.
                             // Show styled text with fallback faces while web fonts load,
                             // then measure with the actual faces before starting scripts.
@@ -1325,15 +1334,10 @@ impl Engine {
                                 unreachable!()
                             };
                             *styles = sheets;
-                            if painted_prefix
-                                && !static_page
-                                && prefix_cascade.is_none()
-                                && !needs_eager_frame_geometry(&final_doc)
-                            {
+                            if defer_geometry {
                                 // The prefix is already on screen. Avoid a second paint
                                 // and a full layout that author scripts may invalidate.
                                 preview = None;
-                                self.layout_cache = None;
                                 let mut seed = js::LayoutSnapshot::default();
                                 navigation_css.seed_links(&mut seed);
                                 Some(seed)
@@ -1342,11 +1346,13 @@ impl Engine {
                                 // read geometry, the final layout can seed the live JS
                                 // session. Only a full fallback tree can supply early
                                 // backgrounds, since a prefix may omit later rules.
-                                if painted_prefix {
-                                    self.layout_cache = None;
-                                }
                                 None
                             } else {
+                                let prefix_cascade = if painted_prefix {
+                                    self.preview_cascade(&final_doc)
+                                } else {
+                                    None
+                                };
                                 self.layout_cache = None;
                                 let dw = ((self.vp_w as f32) * self.scale).round().max(1.) as u32;
                                 let dh = ((self.vp_h as f32) * self.scale).round().max(1.) as u32;
@@ -1801,7 +1807,7 @@ impl Engine {
                             .entry(url)
                             .or_insert_with_key(|url| {
                                 let body = bodies.remove(url).unwrap_or_else(|| {
-                                    net::fetch(url)
+                                    net::fetch_page_resource(url)
                                         .ok()
                                         .map(|resp| web_font_cache.prepare(resp.body))
                                 });
@@ -1967,16 +1973,19 @@ impl Engine {
 
     // Navigation keeps the viewport and theme fixed. Reuse only computed
     // properties, never geometry: fonts and decoded images may now be ready.
-    fn preview_cascade(&mut self, next: &dom::Document) -> Option<ComputedCascade> {
+    fn preview_matches(&self, next: &dom::Document) -> bool {
         let LoadState::Loaded { doc: Some(old), .. } = &self.state else {
-            return None;
+            return false;
         };
-        if !self.animations.is_empty()
-            || self.js_context.focus_id().is_some()
-            || self.focused_node.is_some()
-            || self.hovered_node.is_some()
-            || next.connected_changes(old, 0).is_none()
-        {
+        self.animations.is_empty()
+            && self.js_context.focus_id().is_none()
+            && self.focused_node.is_none()
+            && self.hovered_node.is_none()
+            && next.connected_changes(old, 0).is_some()
+    }
+
+    fn preview_cascade(&mut self, next: &dom::Document) -> Option<ComputedCascade> {
+        if !self.preview_matches(next) {
             return None;
         }
         let cache = self.layout_cache.take()?;
@@ -3650,6 +3659,43 @@ fn preview_cascade_requires_unchanged_connected_content() {
         .unwrap()
         .0
         .contains_key(&id));
+}
+
+#[test]
+#[cfg(test)]
+fn complete_scripted_preview_paints_once_and_measures_live_styles() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let html = format!(
+        r#"<!doctype html><style>div {{ width: 71px }}</style>
+        <div>Visible</div><script>
+        const box = document.querySelector('div');
+        window.beforeWidth = box.offsetWidth;
+        box.style.width = '92px';
+        window.afterWidth = box.getBoundingClientRect().width;
+        </script><!--{}-->"#,
+        " ".repeat(14 * 1024)
+    );
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        for line in BufReader::new(&stream).lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len()).unwrap();
+    });
+    let mut engine = Engine::new();
+    engine.set_viewport(200, 100, 1.);
+    let mut paints = 0;
+    assert_eq!(engine.load_page(&url, |_| paints += 1), 0);
+    server.join().unwrap();
+    assert_eq!(paints, 1);
+    assert_eq!(
+        engine.console_eval("window.beforeWidth + ',' + window.afterWidth"),
+        "71,92"
+    );
 }
 
 #[test]

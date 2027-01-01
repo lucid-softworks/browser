@@ -26,9 +26,9 @@ moxcms = "0.8"
 # Preserve four ink channels for ICC-tagged CMYK JPEGs.
 zune-jpeg = "0.5"
 # Kept behind this crate's runtime and DOM boundary.
-lumen = { git = "https://github.com/lucid-softworks/lumen", tag = "v0.2.0", features = ["embed"] }
-lumen-host = { git = "https://github.com/lucid-softworks/lumen", tag = "v0.2.0" }
-lumen-web = { git = "https://github.com/lucid-softworks/lumen", tag = "v0.2.0" }
+lumen = { git = "https://github.com/lucid-softworks/lumen", tag = "v0.2.1", features = ["embed"] }
+lumen-host = { git = "https://github.com/lucid-softworks/lumen", tag = "v0.2.1" }
+lumen-web = { git = "https://github.com/lucid-softworks/lumen", tag = "v0.2.1" }
 # The real DOM, so page scripts can read and mutate the live document tree.
 dom = { path = "../dom" }
 # The cascade + CSS parser, so `getComputedStyle` can compute real values in-Session (the JS runs

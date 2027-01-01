@@ -261,6 +261,7 @@ pub(crate) fn layout_block(
         BlockBasis {
             width: containing.width,
             definite_height: containing.height > 0.,
+            fit_button: false,
         },
     );
 }
@@ -270,6 +271,9 @@ pub(crate) fn layout_block(
 struct BlockBasis {
     width: f32,
     definite_height: bool,
+    // Only normal block flow sizes the control here. Flex and grid
+    // item layout already assigned a width before calling layout_block.
+    fit_button: bool,
 }
 
 fn layout_block_beside_floats(
@@ -337,6 +341,21 @@ fn layout_block_beside_floats(
                 (intrinsic_width_for(boxx, styles, measurer, cs.width_min_content) - pb_h).max(0.)
             })
             .or_else(|| boxx.textarea_width(measurer))
+            .or_else(|| {
+                basis.fit_button.then(|| {
+                    // Fit between the unbreakable content and the preferred
+                    // width. Both intrinsic measurements include the edges.
+                    let preferred = intrinsic_width(boxx, styles, measurer);
+                    let available = containing.width - margin.left - margin.right;
+                    let used = if preferred > available {
+                        let minimum = crate::table::cell_min_content_width(boxx, styles, measurer);
+                        preferred.min(available.max(minimum))
+                    } else {
+                        preferred
+                    };
+                    (used - pb_h).max(0.)
+                })
+            })
             .unwrap_or_else(|| (containing.width - horizontal).max(0.0)),
     };
     // Clamp the used width to min-width / max-width (resolved against the containing block).
@@ -350,6 +369,7 @@ fn layout_block_beside_floats(
         containing.width,
         content_width,
         explicit_w.is_some()
+            || basis.fit_button
             || boxx.textarea_grid.is_some()
             || style_of(boxx, styles).is_some_and(|s| s.width_fit_content)
             || content_width != tentative_width,
@@ -886,6 +906,7 @@ fn layout_block_children_with_floats(
                 let basis = BlockBasis {
                     width: containing.width,
                     definite_height: definite_cb_height,
+                    fit_button: child.style.is_button && (block || flex_or_grid),
                 };
                 let mut containing = containing;
                 if (flex_or_grid || (block && independent)) && !floats.is_empty() {

@@ -41,6 +41,7 @@ struct HostData {
     font_loader: Option<FontLoader>,
     execution: crate::ExecutionControl,
     spare: Option<crate::session::Spare>,
+    classics: std::collections::VecDeque<(Box<str>, Arc<lumen::embed::PreparedScript>)>,
     shutdown: bool,
     defer_startup_tasks: bool,
     metrics: (u32, u32, f32),
@@ -74,6 +75,7 @@ impl Default for HostContext {
             script_prompt: None,
             execution: crate::ExecutionControl::default(),
             spare: None,
+            classics: Default::default(),
             shutdown: false,
             defer_startup_tasks: false,
             metrics: (1200, 780, 2.0),
@@ -303,6 +305,45 @@ fn with_data<R>(f: impl FnOnce(&mut HostData) -> R) -> R {
     let context = HostContext::current();
     let mut data = context.0.lock().unwrap_or_else(|e| e.into_inner());
     f(&mut data)
+}
+
+/// Only parser output is shared across navigations of this browser. The
+/// loader still fetches the resource and supplies the exact decoded source.
+/// Prepare outside the host lock so cancellation can still reach the worker.
+pub(crate) fn prepared_classic(source: &str) -> Option<Arc<lumen::embed::PreparedScript>> {
+    const BUDGET: usize = 8 * 1024 * 1024;
+    if !(64 * 1024..BUDGET).contains(&source.len()) {
+        return None;
+    }
+    if let Some(hit) = with_data(|d| {
+        let i = d
+            .classics
+            .iter()
+            .position(|(text, _)| text.as_ref() == source)?;
+        let entry = d.classics.remove(i)?;
+        let script = entry.1.clone();
+        d.classics.push_front(entry);
+        Some(script)
+    }) {
+        return Some(hit);
+    }
+    let script =
+        Arc::new(lumen::embed::PreparedScript::prepare(source, BUDGET - source.len()).ok()??);
+    with_data(|d| {
+        let size = |(text, parsed): &(Box<str>, Arc<lumen::embed::PreparedScript>)| {
+            text.len() + parsed.encoded_len()
+        };
+        let mut used =
+            source.len() + script.encoded_len() + d.classics.iter().map(size).sum::<usize>();
+        while used > BUDGET {
+            let Some(old) = d.classics.pop_back() else {
+                break;
+            };
+            used -= size(&old);
+        }
+        d.classics.push_front((source.into(), script.clone()));
+    });
+    Some(script)
 }
 
 pub fn set_response_body_size(bytes: usize) {

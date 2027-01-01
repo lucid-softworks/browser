@@ -8,7 +8,7 @@ license.workspace = true
 browser-identity = { path = "../identity" }
 browser-ipfs = { path = "../ipfs" }
 cid = "0.11.3"
-ureq = "2"
+ureq = { version = "2", features = ["brotli"] }
 # Share rustls's default AWS-LC provider and TLS versions with ureq and tungstenite.
 rustls = "0.23.41"
 rustls-pemfile = "2"

@@ -316,6 +316,10 @@ impl Framebuffer {
         let right_cx = (rect.x + rect.w) as f32 - r;
         let top_cy = rect.y as f32 + r;
         let bottom_cy = (rect.y + rect.h) as f32 - r;
+        // Beyond both the corner radius and the stroke width, the inner
+        // shape fully covers the outer one. Round outwards so even the
+        // first skipped pixel center is at least half a pixel inside.
+        let band = stroke.map(|width| width.max(r).ceil() as i32);
         for y in y0..y1 {
             let py = y as f32 + 0.5;
             // Only the end caps need per-pixel coverage for a solid fill.
@@ -332,7 +336,15 @@ impl Framebuffer {
                 continue;
             }
             let row = (y as u32 * self.stride) as usize;
-            for x in x0..x1 {
+            let (left_end, right_start) = match band {
+                Some(b) if y - rect.y >= b && rect.y + rect.h - y > b => {
+                    let left = rect.x.saturating_add(b).clamp(x0, x1);
+                    let right = (rect.x + rect.w).saturating_sub(b).clamp(left, x1);
+                    (left, right)
+                }
+                _ => (x1, x1),
+            };
+            for x in (x0..left_end).chain(right_start..x1) {
                 let px = x as f32 + 0.5;
                 // Determine which corner region (if any) this pixel is in.
                 let cx = if px < left_cx {
@@ -884,6 +896,54 @@ mod tests {
         assert_eq!(px(0, 0), &[0, 0, 0, 255]);
         // Center: fully red.
         assert_eq!(px(8, 8), &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn clipped_round_strokes_keep_fractional_edges_and_blend_once() {
+        let mut fb = Framebuffer::new(24, 16);
+        fb.clear(Color::BLACK);
+        let ink = Color {
+            a: 128,
+            ..Color::WHITE
+        };
+        let rect = Rect {
+            x: -1,
+            y: 0,
+            w: 24,
+            h: 16,
+        };
+        fb.clip = Some(Rect {
+            x: 0,
+            y: 4,
+            w: 23,
+            h: 8,
+        });
+        fb.stroke_round_rect(rect, 3.5, 1.5, ink);
+        let red = |x: usize, y: usize| fb.pixels[y * fb.stride as usize + x * 4];
+        assert_eq!(red(0, 8), 63);
+        assert_eq!(red(1, 8), 0);
+        assert_eq!(red(20, 8), 0);
+        assert_eq!(red(21, 8), 63);
+        assert_eq!(red(22, 8), 128);
+        assert_eq!(red(22, 12), 0);
+
+        // Overlapping side bands must never composite a translucent pixel twice.
+        let mut narrow = Framebuffer::new(5, 16);
+        narrow.clear(Color::BLACK);
+        narrow.stroke_round_rect(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 5,
+                h: 16,
+            },
+            1.0,
+            3.0,
+            ink,
+        );
+        for x in 0..5 {
+            assert_eq!(narrow.pixels[8 * narrow.stride as usize + x * 4], 128);
+        }
     }
 
     #[test]

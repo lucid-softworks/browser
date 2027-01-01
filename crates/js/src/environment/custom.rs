@@ -5,7 +5,12 @@ use collections::{reflect, root};
 use dom::NodeId;
 use std::collections::HashSet;
 #[derive(Default)]
-struct Definitions(RefCell<HashMap<String, Definition>>);
+struct Definitions {
+    by_name: RefCell<HashMap<String, Definition>>,
+    // custom.ctors roots every registered constructor for the realm's
+    // lifetime. Definitions cannot be removed or replaced.
+    by_constructor: RefCell<HashMap<usize, String>>,
+}
 struct Definition {
     local: String,
     observed: HashSet<String>,
@@ -35,7 +40,7 @@ fn element_name(ctx: &mut Ctx, el: &Value) -> Js<Option<String>> {
         return Ok(None);
     };
     Ok(defs(ctx)
-        .0
+        .by_name
         .borrow()
         .get(name)
         .filter(|d| d.local == tag)
@@ -52,22 +57,23 @@ fn defs(ctx: &Ctx) -> Rc<Definitions> {
     ctx.realm_resource_for_host::<Definitions>(&ctx.global_this())
         .unwrap()
 }
-fn name_for(ctx: &mut Ctx, ctor: &Value) -> Js {
-    let table = root(ctx, "custom.ctors");
-    for name in keys(ctx, &table)? {
-        let value = ctx.member_get(&table, &name)?;
-        if ctx.values_strict_equal(ctor, &value) {
-            return Ok(Value::str(name));
-        }
-    }
-    Ok(Null)
+fn name_for(ctx: &Ctx, ctor: &Value) -> Value {
+    ctx.object_addr(ctor)
+        .and_then(|key| {
+            defs(ctx)
+                .by_constructor
+                .borrow()
+                .get(&key)
+                .map(|s| Value::str(s.as_str()))
+        })
+        .unwrap_or(Null)
 }
 fn construct(ctx: &mut Ctx, interface: &str, args: &[Value]) -> Js {
     let ctor = arg(args, 2);
-    let Value::Str(name) = name_for(ctx, ctor)? else {
+    let Value::Str(name) = name_for(ctx, ctor) else {
         return Err(ctx.make_error("TypeError", "Illegal constructor"));
     };
-    let local = defs(ctx).0.borrow()[name.as_ref()].local.clone();
+    let local = defs(ctx).by_name.borrow()[name.as_ref()].local.clone();
     if wrappers::html_interface(&local) != interface {
         return Err(ctx.make_error("TypeError", "Wrong HTML element constructor"));
     }
@@ -140,7 +146,7 @@ fn attribute(ctx: &mut Ctx, el: &Value, key: &Value, old: Value, new: Value) -> 
     };
     let key = ctx.coerce_string(key)?;
     if defs(ctx)
-        .0
+        .by_name
         .borrow()
         .get(&name)
         .is_some_and(|d| d.observed.contains(key.as_ref()))
@@ -200,7 +206,7 @@ fn upgrade(ctx: &mut Ctx, el: &Value) -> Js<()> {
         return Ok(());
     }
     if defs(ctx)
-        .0
+        .by_name
         .borrow()
         .get(&name)
         .is_some_and(|d| !d.observed.is_empty())
@@ -230,11 +236,11 @@ fn connect(ctx: &mut Ctx, el: &Value) -> Js<()> {
     }
     Ok(())
 }
-fn candidates(ctx: &mut Ctx, id: NodeId, insert: bool) -> Vec<NodeId> {
+fn candidates(ctx: &mut Ctx, id: NodeId, insert: bool, only: Option<&str>) -> Vec<NodeId> {
     let Some(defs) = ctx.realm_resource_for_host::<Definitions>(&ctx.global_this()) else {
         return vec![];
     };
-    let defs = defs.0.borrow();
+    let defs = defs.by_name.borrow();
     if defs.is_empty() {
         return vec![];
     }
@@ -259,9 +265,10 @@ fn candidates(ctx: &mut Ctx, id: NodeId, insert: bool) -> Vec<NodeId> {
         let node = doc.get(id);
         if let dom::NodeData::Element(e) = &node.data {
             if e.namespace.is_none() {
-                if identity(node)
-                    .is_some_and(|(name, tag)| defs.get(name).is_some_and(|d| d.local == tag))
-                {
+                if identity(node).is_some_and(|(name, tag)| {
+                    only.is_none_or(|target| target == name)
+                        && defs.get(name).is_some_and(|d| d.local == tag)
+                }) {
                     out.push(id)
                 }
                 if e.tag == "template" {
@@ -276,7 +283,7 @@ fn candidates(ctx: &mut Ctx, id: NodeId, insert: bool) -> Vec<NodeId> {
 /// Upgrade customized descendants even if the fragment is still detached.
 pub(crate) fn upgrade_builtins(ctx: &mut Ctx, id: NodeId) -> Js<()> {
     let state = host_state(ctx);
-    for n in candidates(ctx, id, false) {
+    for n in candidates(ctx, id, false, None) {
         if state.doc.borrow().get(n).is_value.is_some() {
             let el = creation::document::wrap(ctx, n)?;
             connect(ctx, &el)?;
@@ -285,7 +292,7 @@ pub(crate) fn upgrade_builtins(ctx: &mut Ctx, id: NodeId) -> Js<()> {
     Ok(())
 }
 pub(crate) fn disconnect(ctx: &mut Ctx, id: NodeId) {
-    for n in candidates(ctx, id, false) {
+    for n in candidates(ctx, id, false, None) {
         if let Ok(el) = call(ctx, "__cachedNode", &[Num(n.0 as f64)]) {
             if el.as_obj().is_some() && flag(ctx, &el, "__ceConnectedFired").unwrap_or(false) {
                 let _ = hidden(ctx, &el, "__ceConnectedFired", Bool(false));
@@ -296,7 +303,7 @@ pub(crate) fn disconnect(ctx: &mut Ctx, id: NodeId) {
 }
 fn walk(ctx: &mut Ctx, value: &Value, insert: bool) -> Js {
     if let Some(id) = wrappers::node_id(ctx, value) {
-        for n in candidates(ctx, id, insert) {
+        for n in candidates(ctx, id, insert, None) {
             let el = creation::document::wrap(ctx, n)?;
             connect(ctx, &el)?;
         }
@@ -306,7 +313,7 @@ fn walk(ctx: &mut Ctx, value: &Value, insert: bool) -> Js {
 fn registry(ctx: &mut Ctx, _: Value, op: &'static str, args: &[Value]) -> Js {
     let input = arg(args, 0);
     if op == "getName" {
-        return name_for(ctx, input);
+        return Ok(name_for(ctx, input));
     }
     if op == "upgrade" {
         let id = ctx.member_get(input, "__node")?;
@@ -348,7 +355,9 @@ fn registry(ctx: &mut Ctx, _: Value, op: &'static str, args: &[Value]) -> Js {
     if !ctor.is_callable() {
         return Err(ctx.make_error("TypeError", "Expected a custom element constructor"));
     }
-    if current.is_callable() {
+    let key = ctx.object_addr(ctor).expect("callable object");
+    let registry = defs(ctx);
+    if current.is_callable() || registry.by_constructor.borrow().contains_key(&key) {
         return Err(exception(
             ctx,
             "NotSupportedError",
@@ -382,20 +391,32 @@ fn registry(ctx: &mut Ctx, _: Value, op: &'static str, args: &[Value]) -> Js {
             }
         }
     }
+    // Reading extends and observedAttributes can reenter define().
+    if registry.by_name.borrow().contains_key(name.as_ref())
+        || registry.by_constructor.borrow().contains_key(&key)
+    {
+        return Err(exception(
+            ctx,
+            "NotSupportedError",
+            "Custom element already defined",
+        ));
+    }
     ctx.member_set(&table, &name, ctor.clone())?;
-    defs(ctx)
-        .0
+    registry
+        .by_constructor
+        .borrow_mut()
+        .insert(key, name.to_string());
+    registry
+        .by_name
         .borrow_mut()
         .insert(name.to_string(), Definition { local, observed });
     // Upgrade shadow-including descendants too. Public document queries
     // intentionally hide elements inside both open and closed roots.
     let state = host_state(ctx);
     let root = state.doc.borrow().root();
-    for id in candidates(ctx, root, true) {
-        if identity(state.doc.borrow().get(id)).is_some_and(|(n, _)| n == name.as_ref()) {
-            let el = creation::document::wrap(ctx, id)?;
-            connect(ctx, &el)?;
-        }
+    for id in candidates(ctx, root, true, Some(&name)) {
+        let el = creation::document::wrap(ctx, id)?;
+        connect(ctx, &el)?;
     }
     if entry.as_obj().is_some() {
         invoke(ctx, &entry, "resolve", std::slice::from_ref(ctor))?;
@@ -438,7 +459,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
                         set_is(ctx, &el, name.to_string())?;
                     }
                 }
-                if !defs(ctx).0.borrow().is_empty()
+                if !defs(ctx).by_name.borrow().is_empty()
                     && field(ctx, &el, "namespaceURI")?.as_ref() == "http://www.w3.org/1999/xhtml"
                 {
                     upgrade(ctx, &el)?;

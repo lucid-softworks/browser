@@ -1064,6 +1064,41 @@ mod tests {
     }
 
     #[test]
+    fn block_buttons_fit_their_contents_without_losing_width_constraints() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, parent, "style", "width:300px");
+        let mut button = |extra: &str| {
+            let node = doc.append_element(parent, "button");
+            set_attr(
+                &mut doc,
+                node,
+                "style",
+                &format!("display:block; font-size:10px; padding:0 4px; border:1px solid; {extra}"),
+            );
+            doc.append_child(node, dom::NodeData::Text("Close".into()));
+            node
+        };
+        let centered = button("margin:0 auto");
+        let full = button("width:100%");
+        let minimum = button("min-width:70px");
+        let capped = button("max-width:34px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        let close = rect_of(&tree, centered);
+        assert_eq!((close.width, close.x), (40., 130.));
+        assert_eq!(rect_of(&tree, full).width, 300.);
+        assert_eq!(rect_of(&tree, minimum).width, 70.);
+        assert_eq!(rect_of(&tree, capped).width, 34.);
+
+        set_attr(&mut doc, parent, "style", "width:25px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, centered).width, 40.);
+        assert_eq!(rect_of(&tree, full).width, 25.);
+    }
+
+    #[test]
     fn generated_icon_stays_inside_an_absolute_button() {
         let mut doc = dom::Document::new();
         let parent = doc.append_element(doc.root(), "div");

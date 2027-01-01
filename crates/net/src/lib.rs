@@ -1139,7 +1139,7 @@ pub fn request_ext(
     buffered_request(method, url, body, headers, RequestKind::Resource, opts)
 }
 
-/// Fetch blocking stylesheets and page images in the document pool.
+/// Fetch stylesheets, CSS fonts and page images in the document pool.
 /// Conditional GETs require explicit redirects, so using this pool on
 /// the initial request also leaves its connection available to validators.
 pub fn fetch_page_resource(url: &str) -> Result<Response, String> {
@@ -3121,6 +3121,35 @@ mod tests {
         assert_eq!(start.id, end.id);
         assert_eq!(end.entry.size, body.len());
         assert_eq!(end.body, body[..16 * 1024]);
+    }
+
+    #[test]
+    fn fetch_negotiates_and_decodes_brotli_scripts() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/module.js", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut advertised = false;
+            for line in BufReader::new(&stream).lines() {
+                let line = line.unwrap();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    advertised |= name.eq_ignore_ascii_case("accept-encoding")
+                        && value.split(',').any(|s| s.trim() == "br");
+                }
+            }
+            // Brotli-compressed "window.ready=true;".
+            let body = b"\x1b\x11\x00\x00\xa4\x76\x7a\x52\x91\x42\x06\xa9\x4b\x1b\xf4\x17\x03";
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Encoding: br\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            stream.write_all(body).unwrap();
+            advertised
+        });
+        let response = fetch(&url).unwrap();
+        assert!(server.join().unwrap());
+        assert_eq!(response.body, b"window.ready=true;");
     }
 
     #[test]
