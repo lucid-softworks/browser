@@ -1203,28 +1203,11 @@ pub(crate) fn build_replaced_or_control(
             ));
         }
         if caret {
-            // A thin vertical bar ≈ the cap height of the control's text, in the foreground color.
-            // It flows inline (atomically) so it sits right after the value text (or at the start
-            // of an empty field). Vertically centered on the line via a top margin.
-            let fs = if ps.font_size > 0.0 {
-                ps.font_size
-            } else {
-                16.0
-            };
-            let cps = ps;
-            let mut cbx = LayoutBox::new(BoxContent::Caret, cps.clone(), Some(id));
-            let caret_h = (fs * 0.8).round().max(1.0); // ≈ cap height
-            cbx.dimensions.content.width = 2.0;
-            cbx.dimensions.content.height = caret_h;
-            // Center the bar on the text line: the line advance is ~font line-height; split the
-            // slack above/below. Use a top margin so the atomic placement drops the bar down.
-            let line_h = cps.line_height.unwrap_or(fs * 1.2);
-            let top = ((line_h - caret_h) / 2.0).max(0.0);
-            cbx.dimensions.margin.top = top;
-            cbx.dimensions.margin.bottom = (line_h - caret_h - top).max(0.0);
+            // The insertion point paints over the line without advancing it.
+            let mut cbx = LayoutBox::new(BoxContent::Caret, ps, Some(id));
+            cbx.dimensions.content.width = 1.0;
+            cbx.dimensions.margin.right = -cbx.dimensions.content.width;
             if hint && !bx.children.is_empty() {
-                // Start at the hint's leading edge without advancing the text.
-                cbx.dimensions.margin.right = -cbx.dimensions.content.width;
                 bx.children.insert(0, cbx);
             } else {
                 bx.children.push(cbx);

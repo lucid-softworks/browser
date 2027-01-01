@@ -11973,6 +11973,34 @@ mod tests {
     }
 
     #[test]
+    fn textarea_caret_spans_the_font_box_with_symmetric_leading() {
+        let mut e = load_rendered(
+            r#"<span style="font:16px/24px sans-serif">X</span><textarea autofocus style="position:absolute;top:24px;left:40px;margin:0;border:0;padding:0;font:16px/24px sans-serif"></textarea>"#,
+            "textarea_caret.html",
+            320,
+            180,
+        );
+        let height: f32 = e
+            .console_eval("document.querySelector('span').getBoundingClientRect().height")
+            .parse()
+            .unwrap();
+        e.render();
+        let mut boxes = vec![&e.layout_cache.as_ref().unwrap().root];
+        while let Some(b) = boxes.pop() {
+            if matches!(b.content, layout::BoxContent::Caret) {
+                let rect = b.dimensions.content;
+                assert_eq!(
+                    (rect.x, rect.y.round(), rect.width, rect.height),
+                    (40., (36. - height * 0.5).round(), 1., height)
+                );
+                return;
+            }
+            boxes.extend(&b.children);
+        }
+        panic!("missing caret in focused textarea");
+    }
+
+    #[test]
     fn focused_input_caret_tracks_selection_without_moving_value_text() {
         fn geometry(e: &mut Engine, start: usize, end: usize, direction: &str) -> (f32, f32, f32) {
             e.console_eval(&format!(

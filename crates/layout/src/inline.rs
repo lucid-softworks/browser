@@ -1631,9 +1631,18 @@ fn collect_inline_items(
                 out.push(InlineItem::Atomic(Box::new(child)));
             }
             BoxContent::Caret => {
-                // The focused-field caret: an atomic, pre-sized thin bar. Like an image, give it a
-                // well-formed margin box at a tentative origin, then flow it inline so it sits
-                // right after the value text (its top margin centers it on the line).
+                // The caret spans the font box. Split even negative leading
+                // between the margins so it does not change the line advance.
+                let fs = child.style.font_size;
+                let family = child.style.font_family.as_deref();
+                let line = child
+                    .style
+                    .line_height
+                    .unwrap_or_else(|| measurer.line_height(fs, family));
+                let height = measurer.font_box_height(fs, family).unwrap_or(fs).max(1.);
+                child.dimensions.content.height = height;
+                child.dimensions.margin.top = (line - height) * 0.5;
+                child.dimensions.margin.bottom = child.dimensions.margin.top;
                 let containing = Rect {
                     x: 0.0,
                     y: 0.0,

@@ -8666,7 +8666,8 @@ mod tests {
         );
         let blurred = layout_document(&doc, &styles, 800.0, 600.0, &Stub, &HashMap::new(), None);
         let caret = find_box(&focused, &|b| matches!(b.content, BoxContent::Caret)).unwrap();
-        assert_eq!(caret.dimensions.content.width, 2.0);
+        assert_eq!(caret.dimensions.content.width, 1.0);
+        assert_eq!(caret.dimensions.margin_box().width, 0.0);
         let focused_rect = node_rects(&focused, &doc, &styles)[&input.0];
         assert_eq!(focused_rect, node_rects(&blurred, &doc, &styles)[&input.0]);
         assert_eq!(focused_rect.width, 300.0);
