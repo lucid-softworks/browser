@@ -396,25 +396,8 @@ pub(crate) fn join_url(base: &str, href: &str) -> String {
 
 /// The document's base URL: the first `<base href>` resolved against the page URL, else the page URL.
 pub(crate) fn document_base_url(doc: &dom::Document, page_url: &str) -> String {
-    fn find(doc: &dom::Document, id: dom::NodeId) -> Option<String> {
-        if let dom::NodeData::Element(e) = &doc.get(id).data {
-            if e.tag.eq_ignore_ascii_case("base") {
-                if let Some(h) = e.attrs.get("href") {
-                    if !h.trim().is_empty() {
-                        return Some(h.trim().to_string());
-                    }
-                }
-            }
-        }
-        for &c in &doc.get(id).children {
-            if let Some(h) = find(doc, c) {
-                return Some(h);
-            }
-        }
-        None
-    }
-    match find(doc, doc.root()) {
-        Some(href) if !page_url.is_empty() => join_url(page_url, &href),
+    match doc.base_href() {
+        Some(href) if !page_url.is_empty() => join_url(page_url, href),
         _ => page_url.to_string(),
     }
 }

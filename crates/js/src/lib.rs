@@ -7648,6 +7648,42 @@ mod tests {
     }
 
     #[test]
+    fn reflected_urls_follow_only_the_first_document_base_href() {
+        let doc = html::parse("<!doctype html><html><head></head><body><div></div><a href='card'>card</a></body></html>");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const link=document.querySelector('a');
+            const shadow=document.querySelector('div').attachShadow({mode:'open'});
+            const hidden=document.createElement('base');
+            hidden.href='https://example.org/private/';
+            shadow.appendChild(hidden);
+            const result=[link.href];
+            const first=document.createElement('base');
+            first.href='';
+            document.body.appendChild(first);
+            const second=document.createElement('base');
+            second.href='/world/';
+            document.body.appendChild(second);
+            result.push(link.href);
+            first.remove();
+            result.push(link.href);
+            second.href='/news/';
+            result.push(link.href);
+            second.remove();
+            result.push(link.href);
+            result.join('|')
+        "#
+            .into()],
+            "https://example.com/home/index.html",
+        );
+        assert_eq!(out[0].value.as_deref(), Some(concat!(
+            "https://example.com/home/card|https://example.com/home/card|",
+            "https://example.com/world/card|https://example.com/news/card|https://example.com/home/card"
+        )));
+    }
+
+    #[test]
     fn node_base_uri_tracks_the_document_base_url() {
         let (doc, _body) = doc_with_body("");
         let (_doc, out) = run_with_dom(

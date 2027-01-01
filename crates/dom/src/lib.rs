@@ -262,6 +262,9 @@ pub struct Document {
     /// Native window support and the selected video for this document.
     pub picture_in_picture_enabled: bool,
     pub picture_in_picture: Option<(NodeId, u64)>,
+    // The first href and target can come from different base elements.
+    // Store node IDs, not resolved URLs: history can change the document URL.
+    base_nodes: std::sync::OnceLock<[Option<NodeId>; 2]>,
     pages: Vec<Arc<Vec<Node>>>,
     len: usize,
 }
@@ -276,6 +279,59 @@ impl Document {
     /// The document root, always [`NodeId`]`(0)`.
     pub fn root(&self) -> NodeId {
         NodeId(0)
+    }
+
+    /// HTML base elements affect only their own document tree. Reflected
+    /// link and image URLs often ask for this many times between mutations.
+    fn base_nodes(&self) -> &[Option<NodeId>; 2] {
+        self.base_nodes.get_or_init(|| {
+            let mut found = [None; 2];
+            let mut pending = vec![self.root()];
+            while let Some(id) = pending.pop() {
+                let node = self.get(id);
+                if node.is_shadow_root {
+                    continue;
+                }
+                if let NodeData::Element(el) = &node.data {
+                    if el
+                        .namespace
+                        .as_deref()
+                        .is_none_or(|ns| ns == "http://www.w3.org/1999/xhtml")
+                    {
+                        if el.tag == "template" {
+                            continue;
+                        }
+                        if el.tag == "base" {
+                            for (slot, name) in found.iter_mut().zip(["href", "target"]) {
+                                if slot.is_none() && el.attrs.contains_key(name) {
+                                    *slot = Some(id);
+                                }
+                            }
+                            if found.iter().all(Option::is_some) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                pending.extend(node.children.iter().rev().copied());
+            }
+            found
+        })
+    }
+
+    pub fn base_href(&self) -> Option<&str> {
+        self.base_value(self.base_nodes()[0]?, "href")
+    }
+
+    pub fn base_target(&self) -> Option<&str> {
+        self.base_value(self.base_nodes()[1]?, "target")
+    }
+
+    fn base_value(&self, id: NodeId, name: &str) -> Option<&str> {
+        let NodeData::Element(el) = &self.get(id).data else {
+            return None;
+        };
+        el.attrs.get(name).map(String::as_str)
     }
 
     /// A matching ID anywhere in the document wins over the first
@@ -433,6 +489,7 @@ impl Document {
     }
 
     pub fn get_mut(&mut self, id: NodeId) -> &mut Node {
+        self.base_nodes.take();
         &mut Arc::make_mut(&mut self.pages[id.0 / PAGE_SIZE])[id.0 % PAGE_SIZE]
     }
 

@@ -453,27 +453,10 @@ fn refresh_target(content: &str, base: &str) -> Option<String> {
     resolve_url(base, raw).filter(|url| url.starts_with("https://") || url.starts_with("http://"))
 }
 
-/// Each base attribute uses the first element that specifies it in document order.
-pub(crate) fn base_attribute<'a>(doc: &'a dom::Document, name: &str) -> Option<&'a str> {
-    let mut nodes = vec![doc.root()];
-    while let Some(id) = nodes.pop() {
-        let node = doc.get(id);
-        if let dom::NodeData::Element(e) = &node.data {
-            if e.tag == "base" {
-                if let Some(value) = e.attrs.get(name) {
-                    return Some(value);
-                }
-            }
-        }
-        nodes.extend(node.children.iter().rev().copied());
-    }
-    None
-}
-
 /// Determine the page's base URL: the response's `final_url`, overridden by the `href` of the
 /// first `<base href>` element (resolved against `final_url`) if one is present.
 pub fn base_url(doc: &dom::Document, final_url: &str) -> String {
-    match base_attribute(doc, "href") {
+    match doc.base_href() {
         Some(href) => resolve_url(final_url, href).unwrap_or_else(|| final_url.to_string()),
         None => final_url.to_string(),
     }

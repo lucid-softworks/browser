@@ -211,7 +211,7 @@ impl Engine {
             .attrs
             .get("target")
             .map(String::as_str)
-            .or_else(|| base_attribute(doc, "target"))
+            .or_else(|| doc.base_target())
             .unwrap_or_default();
         if !(if new_tab {
             target.eq_ignore_ascii_case("_blank")
