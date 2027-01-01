@@ -905,10 +905,29 @@ pub(crate) fn layout_grid(
     let row_lanes = cs.grid_lanes
         && if direction == "normal" {
             // With both templates specified, normal uses the logical columns.
+            // A subgrid that establishes an independent formatting
+            // context retains its declared axis even without shared sizes.
+            let subgrid_template = |name: &str| {
+                cs.extra_properties
+                    .get(name)
+                    .is_some_and(|v| v.split_whitespace().next() == Some("subgrid"))
+            };
+            let rows = !explicit_rows.is_empty()
+                || subgrid_template(if vertical {
+                    "grid-template-columns"
+                } else {
+                    "grid-template-rows"
+                });
+            let columns = !cs.grid_template_columns.is_empty()
+                || subgrid_template(if vertical {
+                    "grid-template-rows"
+                } else {
+                    "grid-template-columns"
+                });
             if vertical {
-                !explicit_rows.is_empty() || cs.grid_template_columns.is_empty()
+                rows || !columns
             } else {
-                !explicit_rows.is_empty() && cs.grid_template_columns.is_empty()
+                rows && !columns
             }
         } else {
             direction.starts_with("row") ^ vertical
