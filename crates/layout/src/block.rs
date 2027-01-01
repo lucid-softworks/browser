@@ -483,8 +483,7 @@ fn layout_block_beside_floats(
                 explicit_w?;
             }
             ratio_content_height(cs, content_width, pb_h, pb_v)
-        })
-        .or_else(|| (repeat_min_h > 0.).then_some(repeat_min_h));
+        });
     boxx.dimensions.content = Rect {
         x,
         y,
@@ -559,6 +558,7 @@ fn layout_block_beside_floats(
                     measurer,
                     available,
                     containing.height,
+                    repeat_min_h,
                 )
             }
             style::Display::Table => {
@@ -2637,7 +2637,7 @@ fn layout_position_candidate(
                 // Fractional tracks share the used content height, after
                 // border-box conversion and min/max constraints.
                 let available = explicit_h.map(|h| clamp_height(boxx, h, cb.height, styles));
-                layout_grid(boxx, child_ctx, styles, measurer, available, cb.height)
+                layout_grid(boxx, child_ctx, styles, measurer, available, cb.height, 0.)
             }
             // The insets and origin have already been resolved here, so do
             // not apply the normal-flow table's auto-margin adjustment.

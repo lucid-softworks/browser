@@ -7435,6 +7435,24 @@ mod tests {
     }
 
     #[test]
+    fn implicit_rows_contribute_after_auto_repeat_counting() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc,grid,"style","display:grid;grid-template-rows:repeat(auto-fill,30px);grid-auto-rows:50px;row-gap:20px;max-height:90px");
+        for _ in 0..3 {
+            doc.append_element(grid, "div");
+        }
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let grid = find_box(&root, &|b| b.node == Some(grid)).unwrap();
+        assert_eq!(grid.dimensions.content.height, 90.);
+        assert_eq!(
+            grid.children[2].dimensions.content.y - grid.dimensions.content.y,
+            100.
+        );
+    }
+
+    #[test]
     fn flexible_grid_rows_respect_percentage_max_height() {
         let mut doc = dom::Document::new();
         let parent = doc.append_element(doc.root(), "div");

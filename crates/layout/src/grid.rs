@@ -1056,6 +1056,7 @@ pub(crate) fn layout_grid(
     measurer: &dyn TextMeasurer,
     assigned_height: Option<f32>,
     containing_height: f32,
+    repeat_height: f32,
 ) -> f32 {
     let mut cs = style_of(boxx, styles).cloned().unwrap_or_default();
     if let Some(original) = style_of(boxx, styles) {
@@ -1357,7 +1358,9 @@ pub(crate) fn layout_grid(
     let (mut explicit_rows, rows_fit, row_count) = expand_pattern(
         &cs.grid_template_rows,
         cs.grid_patterns[1].as_deref(),
-        container_h.unwrap_or_default(),
+        // The repeat extent determines the count only. Implicit rows
+        // still contribute to an auto height before min/max clamping.
+        container_h.unwrap_or(repeat_height),
         cs.row_gap,
         || {
             items
