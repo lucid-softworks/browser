@@ -5778,6 +5778,48 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_selection_extends_from_anchor_and_deletes_words() {
+        let mut e = load_rendered(
+            r#"<body><textarea id="q">rust lang</textarea><script>
+            document.addEventListener('input', e => window.kind = e.inputType);
+            </script>"#,
+            "query-keyboard-selection.html",
+            400,
+            200,
+        );
+        e.console_eval("q.focus(); q.setSelectionRange(9,9)");
+        let press = |e: &mut Engine, key: &str, shift, ctrl| {
+            e.dispatch_key_input(
+                key,
+                key,
+                KeyInput {
+                    shift,
+                    ctrl,
+                    ..Default::default()
+                },
+            );
+            e.console_eval("[q.selectionStart,q.selectionEnd,q.selectionDirection].join()")
+        };
+        assert_eq!(press(&mut e, "ArrowLeft", true, false), "8,9,backward");
+        assert_eq!(press(&mut e, "ArrowLeft", true, false), "7,9,backward");
+        assert_eq!(press(&mut e, "ArrowRight", false, false), "9,9,forward");
+        assert_eq!(press(&mut e, "ArrowLeft", false, true), "5,5,forward");
+        assert_eq!(press(&mut e, "Home", true, false), "0,5,backward");
+        assert_eq!(press(&mut e, "End", true, false), "5,9,forward");
+        assert_eq!(press(&mut e, "a", false, true), "0,9,forward");
+        press(&mut e, "ArrowRight", false, false);
+        assert_eq!(press(&mut e, "Backspace", false, true), "5,5,forward");
+        assert_eq!(
+            e.console_eval("[q.value,kind].join()"),
+            "rust ,deleteWordBackward"
+        );
+        e.console_eval("q.value='a👩‍💻b'; q.setSelectionRange(1,1)");
+        assert_eq!(press(&mut e, "ArrowRight", true, false), "1,6,forward");
+        press(&mut e, "Delete", false, false);
+        assert_eq!(e.console_eval("q.value"), "ab");
+    }
+
+    #[test]
     fn text_edits_follow_the_caret_and_replace_selected_ranges() {
         let mut e = load_rendered(
             r#"<body><input id="query" type="search"><textarea id="area"></textarea>
