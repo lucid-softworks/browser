@@ -1499,56 +1499,68 @@ pub(crate) fn layout_grid(
         .filter(|p| p.col_span > 1 && p.lane.is_none())
         .collect();
     spanning.sort_by_key(|p| p.col_span);
-    for p in spanning {
-        use style::TrackSize::*;
-        let range = p.col..p.col + p.col_span;
-        let tracks = &col_tracks[range.clone()];
-        if tracks
-            .iter()
-            .any(|t| matches!(t, Fr(_) | MinFr(..) | MaxContentFr(_)))
-            || !tracks.iter().any(|t| {
-                matches!(
-                    t,
-                    Auto | MinContent
-                        | MaxContent
-                        | MinContentCapped(_)
-                        | MaxContentCapped(_)
-                        | FitContent(_)
-                        | MaxIntrinsic(_)
-                        | MinIntrinsic(_)
-                        | MinAuto(_)
-                )
-            })
-        {
-            continue;
+    // All items with an equal span see the same starting sizes. Apply
+    // the largest planned increase per track after the group is complete.
+    for group in spanning.chunk_by(|a, b| a.col_span == b.col_span) {
+        let initial_min = minima.clone();
+        let initial_max = maxima.clone();
+        for p in group {
+            use style::TrackSize::*;
+            let range = p.col..p.col + p.col_span;
+            let tracks = &col_tracks[range.clone()];
+            if tracks
+                .iter()
+                .any(|t| matches!(t, Fr(_) | MinFr(..) | MaxContentFr(_)))
+                || !tracks.iter().any(|t| {
+                    matches!(
+                        t,
+                        Auto | MinContent
+                            | MaxContent
+                            | MinContentCapped(_)
+                            | MaxContentCapped(_)
+                            | FitContent(_)
+                            | MaxIntrinsic(_)
+                            | MinIntrinsic(_)
+                            | MinAuto(_)
+                    )
+                })
+            {
+                continue;
+            }
+            let child = &boxx.children[p.idx];
+            let s = style_of(child, styles);
+            if s.is_some_and(|c| {
+                c.extra_properties
+                    .get("grid-template-columns")
+                    .is_some_and(|v| v.starts_with("subgrid"))
+            }) {
+                continue;
+            }
+            let m = child.dimensions.margin;
+            let edges = m.left + m.right - cs.column_gap * gap_count(tracks) as f32;
+            let max = intrinsic_width(child, styles, measurer) + edges;
+            let min = if explicit_width(child, styles).is_some() {
+                max
+            } else if s.is_some_and(|s| s.overflow_scrollport) {
+                item_min_width(child, styles) + edges
+            } else {
+                crate::table::cell_min_content_width(child, styles, measurer) + edges
+            };
+            let mut planned_min = initial_min[range.clone()].to_vec();
+            let mut planned_max = initial_max[range.clone()].to_vec();
+            distribute_column_span(
+                tracks,
+                &mut planned_min,
+                &mut planned_max,
+                content.width,
+                min,
+                max,
+            );
+            for (local, i) in range.enumerate() {
+                minima[i] = minima[i].max(planned_min[local]);
+                maxima[i] = maxima[i].max(planned_max[local]);
+            }
         }
-        let child = &boxx.children[p.idx];
-        let s = style_of(child, styles);
-        if s.is_some_and(|c| {
-            c.extra_properties
-                .get("grid-template-columns")
-                .is_some_and(|v| v.starts_with("subgrid"))
-        }) {
-            continue;
-        }
-        let m = child.dimensions.margin;
-        let edges = m.left + m.right - cs.column_gap * gap_count(tracks) as f32;
-        let max = intrinsic_width(child, styles, measurer) + edges;
-        let min = if explicit_width(child, styles).is_some() {
-            max
-        } else if s.is_some_and(|s| s.overflow_scrollport) {
-            item_min_width(child, styles) + edges
-        } else {
-            crate::table::cell_min_content_width(child, styles, measurer) + edges
-        };
-        distribute_column_span(
-            tracks,
-            &mut minima[range.clone()],
-            &mut maxima[range],
-            content.width,
-            min,
-            max,
-        );
     }
     if shared_columns
         && cs.display == style::Display::InlineGrid
@@ -3133,6 +3145,13 @@ fn distribute_column_span(
                 })
                 .collect();
             if grow.is_empty() {
+                // Beyond a fixed cap, prefer eligible tracks whose
+                // growth function is itself intrinsic.
+                grow.extend(room.iter().filter_map(|&(i, _)| {
+                    matches!(tracks[i], Auto | MinContent | MaxContent | FitContent(_)).then_some(i)
+                }));
+            }
+            if grow.is_empty() {
                 grow.extend(room.iter().map(|&(i, _)| i));
             }
             let share = rest / grow.len() as f32;
@@ -3167,6 +3186,9 @@ fn distribute_column_span(
         };
     }
     if deficit > 0. && !grow.is_empty() {
+        if grow.iter().any(|&i| limits[i].is_infinite()) {
+            grow.retain(|&i| limits[i].is_infinite());
+        }
         let share = deficit / grow.len() as f32;
         for i in grow {
             maxima[i] += share;

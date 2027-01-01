@@ -1118,6 +1118,27 @@ pub fn serialize_grid_auto_tracks(value: &str, font_size: Option<f32>) -> Option
         if intrinsic && matches!(t, "auto" | "min-content" | "max-content") {
             return Some(t.into());
         }
+        // CSSOM orders the percentage before an absolute length in a
+        // specified calc sum. Keep relative units unresolved until cascade.
+        if font_size.is_none() {
+            if let Some((length, percent)) = t
+                .strip_prefix("calc(")
+                .and_then(|v| v.strip_suffix(')'))
+                .and_then(|v| v.split_once(" + "))
+            {
+                if let (Some(px), Some(pct)) = (
+                    length
+                        .trim()
+                        .strip_suffix("px")
+                        .and_then(|v| v.parse::<f32>().ok()),
+                    parse_percent(percent.trim()),
+                ) {
+                    if px.is_finite() && pct.is_finite() {
+                        return Some(InsetValue::Calc { pct, px }.serialize_specified());
+                    }
+                }
+            }
+        }
         let quantity = math::parse(t, math::Metrics::current(font_size.unwrap_or(16.)))?;
         let calculated = t.contains('(');
         let computed = match quantity {
@@ -4710,6 +4731,10 @@ mod grid_template_tests {
             let track = parse_track_size(text).unwrap();
             assert_eq!(crate::serialize::track_str(track), text);
         }
+        assert_eq!(
+            serialize_grid_auto_tracks("calc(25px + 40%)", None).as_deref(),
+            Some("calc(40% + 25px)")
+        );
         assert!(parse_track_size("minmax(1fr, 3fr)").is_none());
         assert!(crate::serialize_grid_template_tracks("none auto", Some(16.)).is_none());
     }
