@@ -192,7 +192,7 @@ pub(crate) fn collapse_block_edges(
     {
         // After layout a chain of empty blocks or anonymous runs can
         // expose another adjoining margin behind the last child.
-        parent.collapse_trailing_margin = cs.min_height.is_none() && d.margin.bottom >= 0.;
+        parent.collapse_trailing_margin = d.margin.bottom >= 0.;
         if let Some(child) = parent
             .children
             .iter_mut()
@@ -1060,7 +1060,14 @@ fn layout_block_children_with_floats(
     // Keep the empty siblings at their laid-out positions, but let the
     // adjoining gap escape through this block and any auto-height parents.
     if boxx.collapse_trailing_margin && !at_start && pending_margin.value() > 0. {
-        boxx.dimensions.margin.bottom = boxx.dimensions.margin.bottom.max(pending_margin.value());
+        // A minimum height separates the edges only when it actually
+        // increases the used height. Use the same check as a margin found
+        // during box construction, before a child had been laid out.
+        let (outer, inner) = boxx
+            .pending_bottom_collapse
+            .get_or_insert((boxx.dimensions.margin.bottom, 0.));
+        *inner = inner.max(pending_margin.value());
+        boxx.dimensions.margin.bottom = *outer;
         cursor_y -= pending_margin.value();
     }
     // Only a formatting context root grows to enclose its floats. In a

@@ -6193,6 +6193,44 @@ mod tests {
     }
 
     #[test]
+    fn slotted_margin_escapes_only_when_the_minimum_height_is_not_binding() {
+        for (minimum, height, outer_height) in [
+            (0, 100., 157.),
+            (60, 100., 157.),
+            (110, 110., 134.),
+            (180, 180., 204.),
+        ] {
+            let mut doc = dom::Document::new();
+            doc.quirks_mode = false;
+            let outer = doc.append_element(doc.root(), "main");
+            set_attr(&mut doc, outer, "style", "padding:12px");
+            let provider = doc.append_element(outer, "div");
+            set_attr(
+                &mut doc,
+                provider,
+                "style",
+                &format!("min-height:{minimum}px"),
+            );
+            let host = doc.append_element(provider, "x-host");
+            let root = doc.append_element(provider, "shadow-root");
+            doc.get_mut(root).is_shadow_root = true;
+            let slot = doc.append_element(root, "slot");
+            set_attr(&mut doc, slot, "style", "display:contents");
+            let shadow = doc.append_element(host, "shadow-root");
+            doc.get_mut(shadow).is_shadow_root = true;
+            let holder = doc.append_element(shadow, "div");
+            let row = doc.append_element(holder, "div");
+            set_attr(&mut doc, row, "style", "height:100px;margin-bottom:33px");
+            doc.append_element(holder, "div");
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 400., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, holder).height, 100.);
+            assert_eq!(rect_of(&tree, provider).height, height);
+            assert_eq!(rect_of(&tree, outer).height, outer_height);
+        }
+    }
+
+    #[test]
     fn bottom_margin_escapes_a_block_inside_an_inline_shadow_host() {
         for trailing in [false, true] {
             let mut doc = dom::Document::new();
