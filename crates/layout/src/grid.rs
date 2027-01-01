@@ -3505,6 +3505,14 @@ fn named_placement(
         } else {
             anchor
         };
+        // Only implicit lines on the side we are searching toward
+        // acquire the requested name. Skip implicit lines on the other
+        // side before checking the explicit grid.
+        line = if step > 0 {
+            line.max(0)
+        } else {
+            line.min(line_count as i32 + 1)
+        };
         while left > 0 {
             line = line.saturating_add(step);
             if line < 1 || line > line_count as i32 {

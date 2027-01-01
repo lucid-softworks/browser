@@ -8749,6 +8749,19 @@ mod tests {
     }
 
     #[test]
+    fn named_spans_skip_implicit_lines_on_the_opposite_side() {
+        let rects = grid_item_rects(
+            "display:grid;grid-template-columns:50px [middle] 100px;grid-auto-columns:10px",
+            &[
+                ("grid-column:span middle / 6", ""),
+                ("grid-column:-2 missing / span missing", ""),
+            ],
+        );
+        assert_eq!(rects[0].width, 130.);
+        assert_eq!(rects[1].width, 180.);
+    }
+
+    #[test]
     fn grid_placement_counts_named_lines_between_auto_repeats() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");
