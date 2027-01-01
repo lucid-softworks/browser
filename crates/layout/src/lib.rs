@@ -2271,6 +2271,56 @@ mod tests {
     }
 
     #[test]
+    fn centered_percentage_item_fills_stretched_inline_flex() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "section");
+        set_attr(
+            &mut doc,
+            row,
+            "style",
+            "display:flex;font-size:10px;line-height:20px",
+        );
+        let view = doc.append_element(row, "div");
+        set_attr(&mut doc, view, "style", "overflow:auto;padding-bottom:10px");
+        let strip = doc.append_element(view, "i");
+        set_attr(
+            &mut doc,
+            strip,
+            "style",
+            "display:inline-flex;align-items:center;height:100%",
+        );
+        let card = doc.append_element(strip, "b");
+        set_attr(&mut doc, card, "style", "width:200px;height:246px");
+        let last = doc.append_element(strip, "span");
+        set_attr(&mut doc, last, "style", "width:240px;height:100%");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        // The stub baseline is 13px into the 20px strut.
+        assert_eq!(rect_of(&tree, row).height, 263.);
+        assert_eq!(rect_of(&tree, last).height, 253.);
+        assert_eq!(rect_of(&tree, card).y - rect_of(&tree, last).y, 3.5);
+    }
+
+    #[test]
+    fn intrinsic_column_grid_includes_control_minimum_width() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:inline-grid;grid-auto-flow:column;column-gap:8px",
+        );
+        let label = doc.append_element(grid, "div");
+        set_attr(&mut doc, label, "style", "width:60px");
+        let control = doc.append_element(grid, "div");
+        set_attr(&mut doc, control, "style", "min-width:32px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, grid).width, 100.);
+    }
+
+    #[test]
     fn column_auto_flow_fills_rows_then_creates_implicit_columns() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");

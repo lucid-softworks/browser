@@ -1184,7 +1184,10 @@ pub(crate) fn layout_flex_with_height(
             // Re-lay out contents at the final position so descendant boxes are correctly placed.
             // A definite flex main size, or stretch into a definite cross size, becomes the
             // nested flex container's available height. Do not replace it with intrinsic content.
-            let child_height = if (main_horizontal && explicit_height(child, styles).is_some())
+            let child_height = if (main_horizontal
+                && (explicit_height(child, styles).is_some()
+                    || (definite_height.is_some()
+                        && style_of(child, styles).is_some_and(|s| s.height_pct.is_some()))))
                 || (!main_horizontal
                     && (main_avail.is_finite() || (meta.grow > 0. && cs.min_height.is_some())))
                 || (main_horizontal
@@ -1265,7 +1268,7 @@ pub(crate) fn order_of(
 /// which is the synthesized baseline of a box with no in-flow line. This yields the exact values the
 /// flex-baseline reftests expect (e.g. an `inline-block; height:1em` span contributes a `1em`
 /// baseline, and a nested flex container contributes its first/last item's baseline).
-fn flex_item_baseline(
+pub(crate) fn flex_item_baseline(
     item: &LayoutBox,
     last: bool,
     container_vertical: bool,
@@ -1284,7 +1287,8 @@ fn flex_item_baseline(
         // A fieldset `<legend>` is laid out in the border, and a table `<caption>` is outside the
         // table grid — neither contributes to the box's baseline (a table's baseline is its rows').
         let skip = |c: &&LayoutBox| -> bool {
-            c.style.is_legend
+            is_out_of_flow(c, styles)
+                || c.style.is_legend
                 || matches!(
                     style_of(c, styles).map(|s| s.display),
                     Some(style::Display::TableCaption)
@@ -1652,7 +1656,13 @@ fn flex_outer_height(
         margins + edges
     };
     let mut height = if use_specified {
-        cs.height.unwrap_or(outer - outside)
+        cs.height
+            .or_else(|| {
+                cs.height_pct
+                    .zip(basis)
+                    .map(|(pct, h)| (pct * h + cs.height_pct_offset).max(0.))
+            })
+            .unwrap_or(outer - outside)
     } else {
         outer - outside
     };

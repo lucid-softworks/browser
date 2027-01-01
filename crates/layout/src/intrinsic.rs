@@ -302,6 +302,7 @@ pub(crate) fn intrinsic_width_for(
                 } else {
                     intrinsic_width(item, styles, measurer)
                 };
+                let size = size.max(crate::grid::item_min_width(item, styles));
                 let col = if column_flow { i / rows } else { i % count };
                 widths[col] = widths[col].max(size + m.left + m.right);
             }

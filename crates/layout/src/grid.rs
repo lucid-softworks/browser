@@ -2,7 +2,7 @@ use crate::*;
 use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------------------------
-// Grid layout (basic explicit-track, row-major placement)
+// Grid layout (explicit tracks and auto-placement)
 // ---------------------------------------------------------------------------------------------
 
 // Ancestor grids can measure the same item repeatedly. Only share the
@@ -422,17 +422,7 @@ pub(crate) fn layout_grid(
         };
         // A definite minimum can exceed the intrinsic width of the icon
         // inside a control. Reserve its border box before sharing free space.
-        let floor = match style_of(child, styles).and_then(|s| s.min_width) {
-            Some(style::SizeConstraint::Px(_)) => {
-                let d = &child.dimensions;
-                clamp_width(child, 0., 0., styles)
-                    + d.padding.left
-                    + d.padding.right
-                    + d.border.left
-                    + d.border.right
-            }
-            _ => 0.,
-        };
+        let floor = item_min_width(child, styles);
         let min = min.max(floor);
         minima[p.col] = minima[p.col].max(min + edges);
         if matches!(
@@ -1483,5 +1473,23 @@ mod track_tests {
             resolve_tracks(&tracks, 420., 10., &[0.; 3]),
             [300., 50., 50.]
         );
+    }
+}
+
+/// Intrinsic grid and track measurements must use the same border-box floor.
+pub(crate) fn item_min_width(
+    child: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> f32 {
+    match style_of(child, styles).and_then(|s| s.min_width) {
+        Some(style::SizeConstraint::Px(_)) => {
+            let d = &child.dimensions;
+            clamp_width(child, 0., 0., styles)
+                + d.padding.left
+                + d.padding.right
+                + d.border.left
+                + d.border.right
+        }
+        _ => 0.,
     }
 }

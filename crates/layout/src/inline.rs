@@ -775,7 +775,10 @@ fn align_inline_blocks(
             style::VerticalAlign::Raise(_)
                 | style::VerticalAlign::TextTop
                 | style::VerticalAlign::TextBottom
-        ) || (inline_block(b) && !b.children.is_empty())
+        ) || (display_of(b, styles) == style::Display::InlineFlex
+            && b.style.vertical_align == style::VerticalAlign::Baseline
+            && !matches!(b.content, BoxContent::Text(_)))
+            || (inline_block(b) && !b.children.is_empty())
             || (matches!(b.content, BoxContent::Image(_))
                 && (mixed
                     || (!parent.style.quirks_body
@@ -815,7 +818,12 @@ fn align_inline_blocks(
     for b in line {
         let mb = b.dimensions.margin_box();
         let own_baseline = || {
-            if inline_block(b) && !b.style.clips_overflow {
+            if display_of(b, styles) == style::Display::InlineFlex
+                && !matches!(b.content, BoxContent::Text(_))
+            {
+                // Inline flex containers export their first flex baseline.
+                crate::flex::flex_item_baseline(b, false, false, styles)
+            } else if inline_block(b) && !b.style.clips_overflow {
                 b.middle_baseline
                     .map(|v| v + b.dimensions.content.y - mb.y)
                     .or_else(|| {
