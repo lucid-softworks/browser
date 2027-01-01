@@ -222,6 +222,21 @@ pub fn write_rgba_pages_pdf(
     title: &str,
     out: &mut impl Write,
 ) -> io::Result<()> {
+    if pages.is_empty()
+        || pages.iter().any(|&(width, height, pixels)| {
+            width == 0
+                || height == 0
+                || (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    != Some(pixels.len())
+        })
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected non-empty RGBA8 pages matching their dimensions",
+        ));
+    }
     struct Counter<W> {
         inner: W,
         written: usize,
@@ -283,8 +298,8 @@ pub fn write_rgba_pages_pdf(
         let content_id = page_id + 1;
         let image_id = page_id + 2;
 
-        let width_pt = (pw.max(1) as f64) * 72.0 / 96.0;
-        let height_pt = (ph.max(1) as f64) * 72.0 / 96.0;
+        let width_pt = f64::from(pw) * 72.0 / 96.0;
+        let height_pt = f64::from(ph) * 72.0 / 96.0;
 
         let mut rgb = Vec::with_capacity((pw as usize) * (ph as usize) * 3);
         for px in rgba.as_chunks::<4>().0 {
@@ -366,6 +381,17 @@ mod tests {
             "abc"
         );
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_malformed_pages_before_writing() {
+        for (w, h) in [(0, 0), (2, 1), (u32::MAX, u32::MAX)] {
+            let mut bytes = Vec::new();
+            let err = write_rgba_pages_pdf(&[(1, 1, &[0; 4]), (w, h, &[0; 4])], "", &mut bytes)
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(bytes.is_empty());
+        }
     }
 
     #[test]
