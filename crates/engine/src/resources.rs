@@ -1151,8 +1151,97 @@ pub(crate) fn collect_images(
     images
 }
 
+impl js::ImagePixels for DecodedImage {
+    fn rgba(&self) -> (&[u8], u32, u32) {
+        (&self.rgba, self.w, self.h)
+    }
+    fn svg_texture_size(&self, [width, height]: [Option<u32>; 2]) -> Option<[u32; 2]> {
+        self.svg_bytes.as_ref()?;
+        let size = match (width, height, self.vector_ratio) {
+            (None, None, Some(_)) => [0, 0],
+            (Some(w), None, Some(ratio)) => [w, (w as f32 / ratio).round() as u32],
+            (None, Some(h), Some(ratio)) => [(h as f32 * ratio).round() as u32, h],
+            _ => [width.unwrap_or(self.w), height.unwrap_or(self.h)],
+        };
+        Some(size)
+    }
+    fn rasterize_svg(&self, width: u32, height: u32) -> Option<Vec<u8>> {
+        let image = decode_svg_sized(self.svg_bytes.as_ref()?, width, height, None)?;
+        ((image.w, image.h) == (width, height)).then_some(image.rgba)
+    }
+}
+
+// Keep response permissions local to this document and request. Identical
+// decoded pixels may be reused by the raster cache across different origins.
+#[derive(Default)]
+struct ImageRequest {
+    // None for no-cors, Some(false) for anonymous, Some(true) for credentials.
+    cors: Option<bool>,
+    read_origin: std::sync::OnceLock<String>,
+}
+type ImageRequests = HashMap<dom::NodeId, std::sync::Arc<ImageRequest>>;
+
+pub(crate) fn http_origin(url: &str) -> Option<String> {
+    let u = wurl::Url::parse(url).ok()?;
+    matches!(u.scheme(), "http" | "https").then(|| u.origin())
+}
+
+impl ImageRequest {
+    fn cors_fetch(&self, url: &str, origin: Option<&str>) -> Option<Result<net::Response, String>> {
+        let credentials = self.cors?;
+        let origin = origin?;
+        if http_origin(url)? == origin {
+            return None;
+        }
+        Some(net::request_ext(
+            "GET",
+            url,
+            None,
+            &[("Origin".into(), origin.to_owned())],
+            net::RequestOpts {
+                credentials,
+                follow_redirects: false,
+                ..Default::default()
+            },
+        ))
+    }
+
+    fn record(&self, url: &str, response: &net::Response, document: Option<&str>) {
+        // The image fetcher does not retain intermediate redirect permissions.
+        // Never infer read access from the requested URL alone.
+        if response.final_url != url || !(200..300).contains(&response.status) {
+            return;
+        }
+        let Some(origin) = http_origin(url) else {
+            return;
+        };
+        let header = |name: &str| {
+            response
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.trim())
+        };
+        if let (Some(credentials), Some(page)) = (self.cors, document) {
+            if origin != page {
+                let allowed = header("access-control-allow-origin");
+                if (allowed == Some(page)
+                    && (!credentials || header("access-control-allow-credentials") == Some("true")))
+                    || (!credentials && allowed == Some("*"))
+                {
+                    let _ = self.read_origin.set(page.to_owned());
+                }
+                return;
+            }
+        }
+        let _ = self.read_origin.set(origin);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ImageSources {
+    requests: ImageRequests,
+    document_origin: Option<String>,
     pub(crate) sprites: crate::svg::SpriteSheets,
     active: HashMap<dom::NodeId, (String, bool)>,
     lazy: Option<LazyImages>,
@@ -1180,6 +1269,21 @@ struct LazyDownloads {
 impl LazyDownloads {
     fn start(batch: &ImageBatch, images: &PageImages) -> Option<Self> {
         use std::sync::{mpsc, Arc, Mutex};
+        // CORS requests carry per-element credentials and must go through
+        // the normal request path instead of the URL-only lazy queue.
+        if batch
+            .targets
+            .iter()
+            .any(|(id, _, _)| batch.requests.get(id).is_some_and(|r| r.cors.is_some()))
+        {
+            return None;
+        }
+        let requests: HashMap<_, _> = batch
+            .targets
+            .iter()
+            .filter_map(|(id, url, _)| Some((url.clone(), batch.requests.get(id)?.clone())))
+            .collect();
+        let requests = Arc::new(requests);
         let urls: Vec<_> = batch
             .targets
             .iter()
@@ -1195,6 +1299,7 @@ impl LazyDownloads {
             let queue = Arc::downgrade(&queue);
             let send = send.clone();
             let budget = budget.clone();
+            let requests = requests.clone();
             let observer = net::NetworkObserver::current();
             let worker = std::thread::Builder::new()
                 .name("lazy-image".into())
@@ -1203,6 +1308,9 @@ impl LazyDownloads {
                     while let Some(url) = queue.upgrade().and_then(|q| q.lock().ok()?.next()) {
                         let result = net::fetch(&url)
                             .and_then(|response| {
+                                if let Some(req) = requests.get(&url) {
+                                    req.record(&url, &response, None);
+                                }
                                 decode_any_image(&response.body, &response.content_type, &url)
                                     .ok_or_else(|| "decode failed".to_owned())
                             })
@@ -1249,6 +1357,48 @@ impl LazyImages {
 }
 
 impl ImageSources {
+    pub(crate) fn for_document(url: &str) -> Self {
+        Self {
+            document_origin: http_origin(url),
+            ..Self::for_viewport()
+        }
+    }
+
+    pub(crate) fn readbacks(
+        &self,
+        page: &str,
+        doc: &dom::Document,
+        images: &PageImages,
+    ) -> HashMap<usize, js::ImageReadback> {
+        let origin = http_origin(page);
+        self.active
+            .iter()
+            .filter_map(|(&id, (url, object))| {
+                let image = images.get(&id)?;
+                let dom::NodeData::Element(el) = &doc.get(id).data else {
+                    return None;
+                };
+                if *object || el.tag != "img" {
+                    return None;
+                }
+                let clean = url.starts_with("data:")
+                    || self
+                        .requests
+                        .get(&id)
+                        .and_then(|r| r.read_origin.get())
+                        .is_some_and(|granted| Some(granted) == origin.as_ref());
+                Some((
+                    id.0,
+                    if clean {
+                        js::ImageReadback::Clean(image.clone())
+                    } else {
+                        js::ImageReadback::Restricted
+                    },
+                ))
+            })
+            .collect()
+    }
+
     // The active table retains failed requests as well as decoded images.
     // Offscreen candidates are absent and nearby ones can still be in flight.
     pub(crate) fn failed_images(&self, images: &PageImages) -> std::collections::HashSet<usize> {
@@ -1431,6 +1581,8 @@ fn stylesheet_wait(navigation: std::time::Duration) -> std::time::Duration {
 
 #[derive(Default)]
 pub(crate) struct ImageBatch {
+    requests: ImageRequests,
+    document_origin: Option<String>,
     pub(crate) after_css: Option<(std::sync::mpsc::Receiver<()>, std::time::Duration)>,
     pub(crate) prefetched: HashMap<String, Result<net::Response, String>>,
     targets: Vec<(dom::NodeId, String, bool)>,
@@ -1624,6 +1776,15 @@ pub(crate) fn prepare_images(
     // Within each priority, keep unchanged decoded requests ahead of new ones.
     // Otherwise inserting images earlier in the DOM can erase visible bitmaps.
     // Stable sorting preserves document order among equally ranked requests.
+    let requests = &mut sources.requests;
+    let document_origin = sources.document_origin.clone();
+    let mode = |id: dom::NodeId| match &doc.get(id).data {
+        dom::NodeData::Element(el) if el.tag == "img" => el
+            .attrs
+            .get("crossorigin")
+            .map(|v| v.eq_ignore_ascii_case("use-credentials")),
+        _ => None,
+    };
     let sources = &mut sources.active;
     if targets.len() > MAX_IMAGES {
         targets.sort_by_key(|(id, url, object)| {
@@ -1642,13 +1803,41 @@ pub(crate) fn prepare_images(
             (priority, !loaded)
         });
     }
-    // Multiple img elements can share one external resource, even when a
-    // duplicate occurs after the budget fills. Inline data and embedded
-    // document contexts retain their independent decode slots.
+    // Repeated raster data URLs (for example, texture atlas tiles) share
+    // a decode and a budget slot. SVG and embedded documents keep their
+    // independent contexts. Include request mode in both alias keys.
+    let inline_raster = |url: &str| {
+        url.strip_prefix("data:")
+            .and_then(|data| data.split([';', ',']).next())
+            .is_some_and(|mime| {
+                [
+                    "image/png",
+                    "image/jpeg",
+                    "image/webp",
+                    "image/gif",
+                    "image/avif",
+                    "image/bmp",
+                ]
+                .iter()
+                .any(|m| mime.eq_ignore_ascii_case(m))
+            })
+    };
     let mut slots = 0;
-    targets.retain(|(_, url, object)| {
-        if !object && !url.starts_with("data:") {
-            return true;
+    let mut admitted = std::collections::HashSet::new();
+    targets.retain(|(id, url, object)| {
+        if !object {
+            if !url.starts_with("data:") {
+                return true;
+            }
+            if inline_raster(url) {
+                let key = (url.clone(), mode(*id));
+                if admitted.contains(&key) {
+                    return true;
+                }
+                if slots < MAX_IMAGES {
+                    admitted.insert(key);
+                }
+            }
         }
         if slots == MAX_IMAGES {
             if sources.is_empty() {
@@ -1666,6 +1855,7 @@ pub(crate) fn prepare_images(
             sources
                 .get(id)
                 .is_some_and(|(old, kind)| old == url && kind == object)
+                && requests.get(id).is_some_and(|r| r.cors == mode(*id))
         })
     {
         return ImageBatch::default();
@@ -1676,8 +1866,11 @@ pub(crate) fn prepare_images(
         .iter()
         .map(|(id, url, object)| (*id, (url.clone(), *object)))
         .collect();
-    for (id, old) in sources.iter() {
-        if next.get(id) != Some(old) {
+    requests.retain(|id, req| {
+        next.contains_key(id) && next.get(id) == sources.get(id) && req.cors == mode(*id)
+    });
+    for id in sources.keys() {
+        if !requests.contains_key(id) {
             images.remove(id);
         }
     }
@@ -1685,28 +1878,42 @@ pub(crate) fn prepare_images(
     // failed attempt. Otherwise the first requester performs the fetch.
     let mut owners = HashMap::new();
     targets.retain(|(id, url, object)| {
-        if sources.get(id) != next.get(id) {
+        if !requests.contains_key(id) {
             return true;
         }
-        if !object && !url.starts_with("data:") {
-            owners.insert(url.clone(), *id);
+        if !object && (!url.starts_with("data:") || inline_raster(url)) {
+            owners.insert((url.clone(), mode(*id)), *id);
         }
         false
     });
     let mut aliases = Vec::new();
     targets.retain(|(id, url, object)| {
-        if *object || url.starts_with("data:") {
+        if *object || (url.starts_with("data:") && !inline_raster(url)) {
             return true;
         }
-        let owner = *owners.entry(url.clone()).or_insert(*id);
+        let owner = *owners.entry((url.clone(), mode(*id))).or_insert(*id);
         if owner == *id {
             return true;
         }
         aliases.push((*id, owner));
         false
     });
+    let mut batch_requests = ImageRequests::new();
+    for (id, _, _) in &targets {
+        let req = std::sync::Arc::new(ImageRequest {
+            cors: mode(*id),
+            ..Default::default()
+        });
+        requests.insert(*id, req.clone());
+        batch_requests.insert(*id, req);
+    }
+    for (id, owner) in &aliases {
+        requests.insert(*id, requests[owner].clone());
+    }
     *sources = next;
     ImageBatch {
+        requests: batch_requests,
+        document_origin,
         targets,
         aliases,
         ..Default::default()
@@ -1871,6 +2078,8 @@ pub(crate) fn load_images_cached(
     ImageBatch {
         targets,
         aliases,
+        requests,
+        document_origin,
         mut after_css,
         mut prefetched,
     }: ImageBatch,
@@ -1947,6 +2156,8 @@ pub(crate) fn load_images_cached(
             let handles: Vec<_> = (0..n_threads)
                 .map(|_| {
                     let (queue, budget) = (&queue, &budget);
+                    let requests = &requests;
+                    let origin = document_origin.as_deref();
                     let observer = net::NetworkObserver::current();
                     s.spawn(move || {
                         let _scope = observer.enter();
@@ -1966,18 +2177,27 @@ pub(crate) fn load_images_cached(
                                 } else {
                                     net::fetch_page_resource
                                 };
-                                let r = response.unwrap_or_else(|| fetch(&url)).and_then(|resp| {
-                                    decode_src(
-                                        &resp.body,
-                                        &resp.content_type,
-                                        &url,
-                                        is_object,
-                                        base,
-                                        cache
-                                            .filter(|_| RasterCache::eligible(&url, &resp.headers)),
-                                    )
-                                    .ok_or_else(|| "decode failed".to_string())
-                                });
+                                let request = requests.get(&node);
+                                let r = request
+                                    .and_then(|req| req.cors_fetch(&url, origin))
+                                    .or(response)
+                                    .unwrap_or_else(|| fetch(&url))
+                                    .and_then(|resp| {
+                                        if let Some(req) = request {
+                                            req.record(&url, &resp, origin);
+                                        }
+                                        decode_src(
+                                            &resp.body,
+                                            &resp.content_type,
+                                            &url,
+                                            is_object,
+                                            base,
+                                            cache.filter(|_| {
+                                                RasterCache::eligible(&url, &resp.headers)
+                                            }),
+                                        )
+                                        .ok_or_else(|| "decode failed".to_string())
+                                    });
                                 (node, url, r.and_then(|image| budget.retain(image)))
                             })
                             .collect::<Vec<_>>()
@@ -2049,7 +2269,22 @@ pub(crate) fn decode_image(bytes: &[u8]) -> Option<DecodedImage> {
     let dynimg = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         decode_png(bytes)?
     } else {
-        image::load_from_memory(bytes).ok()?
+        use image::ImageDecoder;
+        let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?
+            .into_decoder()
+            .ok()?;
+        let (w, h) = decoder.dimensions();
+        if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
+            return None;
+        }
+        let orientation = decoder.orientation().ok();
+        let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+        if let Some(orientation) = orientation {
+            image.apply_orientation(orientation);
+        }
+        image
     };
     let w = dynimg.width();
     let h = dynimg.height();
@@ -2411,7 +2646,7 @@ fn decode_svg_image(
                 .is_none()
         });
     let mut bitmap = crate::svg::rasterize_svg(&doc, svg_id, w, h, font, None);
-    if retain_svg && layout::svg::attr(el, "viewbox").is_some() && w.max(h) < SVG_SAMPLE_EDGE {
+    if retain_svg && w.max(h) < SVG_SAMPLE_EDGE {
         bitmap.svg_bytes = Some(bytes.into());
     }
     // Keep the vector geometry when the bounded sample lost detail.
@@ -3096,6 +3331,32 @@ mod image_budget_tests {
         assert_eq!(entries.len(), 256);
         assert!(entries.iter().any(|e| e.url == "0"));
         assert!(!entries.iter().any(|e| e.url == "1"));
+    }
+
+    #[test]
+    fn webgl_inline_raster_sources_share_a_decode_across_the_image_limit() {
+        let red = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let doc = html::parse(&format!(
+            "<body>{}",
+            format!("<img src='{red}'>").repeat(MAX_IMAGES + 8)
+        ));
+        let mut log = vec![];
+        let mut images = PageImages::new();
+        let batch = prepare_images(
+            &doc,
+            "https://example.org/",
+            &mut log,
+            &mut ImageSources::new(),
+            &mut images,
+        );
+        assert_eq!(batch.targets.len(), 1);
+        assert_eq!(batch.aliases.len(), MAX_IMAGES + 7);
+        load_images(batch, "https://example.org/", &mut log, &mut images);
+        assert_eq!(images.len(), MAX_IMAGES + 8);
+        assert!(images
+            .values()
+            .all(|image| std::sync::Arc::ptr_eq(image, images.values().next().unwrap())));
+        assert!(log.is_empty());
     }
 
     #[test]

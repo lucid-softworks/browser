@@ -48,6 +48,7 @@ impl Source {
 }
 
 struct Player {
+    direct: bool,
     live: Option<Box<Live>>,
     url: Arc<str>,
     frames: Vec<Picture>,
@@ -57,6 +58,67 @@ struct Player {
 }
 
 impl crate::Engine {
+    pub(super) fn publish_video_frames(&self) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let crate::LoadState::Loaded {
+            doc: Some(doc),
+            url,
+            ..
+        } = &self.state
+        else {
+            return;
+        };
+        if doc.media_playing.is_empty() {
+            return;
+        }
+        let page = crate::resources::http_origin(url);
+        let videos = &self.videos;
+        let mut frames = HashMap::new();
+        for &id in doc.media_playing.keys() {
+            if doc.media_streams.contains_key(&id)
+                || videos.worker.as_ref().is_some_and(|w| w.pending(id))
+            {
+                continue;
+            }
+            if !matches!(&doc.get(id).data,NodeData::Element(el) if el.tag=="video") {
+                continue;
+            }
+            let value = videos
+                .frames()
+                .find(|(node, _)| *node == id)
+                .map(|(_, image)| {
+                    let source = if let Some(worker) = &videos.worker {
+                        worker.direct_url(id)
+                    } else {
+                        videos
+                            .local
+                            .0
+                            .get(&id)
+                            .filter(|p| p.direct)
+                            .map(|p| p.url.as_ref())
+                    };
+                    // A redirect or a cross-origin response without a proven
+                    // grant can be displayed but must never expose frame bytes.
+                    let clean = source.is_some_and(|src| {
+                        src.starts_with("data:")
+                            || (page.is_some() && page == crate::resources::http_origin(src))
+                    });
+                    let pixels = if clean {
+                        js::ImageReadback::Clean(image.clone())
+                    } else {
+                        js::ImageReadback::Restricted
+                    };
+                    (pixels, image.w, image.h)
+                });
+            frames.insert(id, value);
+        }
+        if !frames.is_empty() {
+            session.set_video_frames(frames);
+        }
+    }
+
     /// Keep fetch, codec and audio work off interactive hosts' page threads.
     /// Headless navigation retains the synchronous, host-driven media clock.
     pub fn enable_background_media(&mut self) {
@@ -116,7 +178,8 @@ impl Videos {
             while let Some(parent) = doc.get(root).parent {
                 root = parent;
             }
-            if root != doc.root() {
+            // A detached playing video is still a canvas texture source.
+            if root != doc.root() && el.tag != "video" {
                 continue;
             }
             let stream = doc.media_streams.get(&id);
@@ -128,6 +191,26 @@ impl Videos {
             let Some(src) = audio_src
                 .as_deref()
                 .or_else(|| el.attrs.get("src").map(String::as_str))
+                .or_else(|| {
+                    doc.get(id).children.iter().find_map(|&child| {
+                        let NodeData::Element(source) = &doc.get(child).data else {
+                            return None;
+                        };
+                        if source.tag != "source"
+                            || el.tag != "video"
+                            || source.attrs.get("type").is_some_and(|ty| {
+                                !ty.split(';')
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim()
+                                    .eq_ignore_ascii_case("video/mp4")
+                            })
+                        {
+                            return None;
+                        }
+                        source.attrs.get("src").map(String::as_str)
+                    })
+                })
                 .map(str::trim)
                 .filter(|s| s.len() <= MAX_BYTES * 2)
             else {
@@ -197,6 +280,7 @@ impl Players {
                     && match (&p.live, stream) {
                         (Some(live), Some(stream)) => Arc::ptr_eq(&live.stream, stream),
                         (None, None) => true,
+                        (Some(live), None) => live.progressive(),
                         _ => false,
                     }
             }) {
@@ -210,12 +294,20 @@ impl Players {
                     }
                     live
                 });
-                let frames = if live.is_some() {
-                    Vec::new()
+                let Clip {
+                    frames,
+                    direct,
+                    live,
+                } = if live.is_some() {
+                    Clip {
+                        live,
+                        ..Default::default()
+                    }
                 } else {
                     load(&url, remaining).unwrap_or_default()
                 };
                 Player {
+                    direct,
                     live,
                     url,
                     frames,
@@ -232,7 +324,13 @@ impl Players {
                 }
             }
             if let Some((_, f)) = player.frames.first() {
-                let pixels = u64::from(f.w) * u64::from(f.h) * player.frames.len() as u64;
+                let pixels = u64::from(f.w)
+                    * u64::from(f.h)
+                    * if player.live.as_ref().is_some_and(|l| l.progressive()) {
+                        6
+                    } else {
+                        player.frames.len() as u64
+                    };
                 let Some(rest) = remaining.checked_sub(pixels) else {
                     continue;
                 };
@@ -303,9 +401,23 @@ fn media_bytes(url: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn load(url: &str, budget: u64) -> Option<Vec<Picture>> {
-    let bytes = media_bytes(url)?;
-    std::panic::catch_unwind(|| decode(&bytes, budget)).ok()?
+#[derive(Default)]
+struct Clip {
+    frames: Vec<Picture>,
+    live: Option<Box<Live>>,
+    direct: bool,
+}
+
+fn load(url: &str, budget: u64) -> Option<Clip> {
+    let (bytes, direct) = if url.starts_with("data:") {
+        (media_bytes(url)?, true)
+    } else {
+        let response = net::fetch_bounded_http_response(url, MAX_BYTES)?;
+        (response.body, response.final_url == url)
+    };
+    let mut clip = std::panic::catch_unwind(|| decode(&bytes, budget)).ok()??;
+    clip.direct = direct;
+    Some(clip)
 }
 
 fn configure(
@@ -345,7 +457,11 @@ pub(crate) mod audio;
 mod live;
 use live::Live;
 
-fn decode(bytes: &[u8], budget: u64) -> Option<Vec<Picture>> {
+fn decode(bytes: &[u8], budget: u64) -> Option<Clip> {
+    decode_clip(bytes, budget, 600)
+}
+
+fn decode_clip(bytes: &[u8], budget: u64, preload_limit: u64) -> Option<Clip> {
     let mp4 = re_mp4::Mp4::read_bytes(bytes).ok()?;
     if mp4.is_truncated {
         return None;
@@ -354,11 +470,60 @@ fn decode(bytes: &[u8], budget: u64) -> Option<Vec<Picture>> {
         .tracks()
         .values()
         .find(|t| t.codec_string(&mp4).is_some_and(|s| s.starts_with("avc1.")))?;
-    if track.samples.is_empty() || track.samples.len() > 600 || track.timescale == 0 {
+    if track.samples.is_empty() || track.samples.len() > 65536 || track.timescale == 0 {
         return None;
     }
     let config = track.raw_codec_config(&mp4)?;
-    let (mut decoder, info, length_size) = configure(&config, track.samples.len() as u64, budget)?;
+    let matrix = &track.trak(&mp4).tkhd.matrix;
+    let rotation = match (matrix.a, matrix.b, matrix.c, matrix.d) {
+        (0, 65536, -65536, 0) => 1,
+        (-65536, 0, 0, -65536) => 2,
+        (0, -65536, 65536, 0) => 3,
+        _ => 0,
+    };
+    // Reuse the bounded streaming decoder for long clips. Reserve room
+    // for the displayed frame and the entire reorder queue.
+    let count = track.samples.len() as u64;
+    let (mut decoder, info, length_size) = configure(&config, count.min(6), budget)?;
+    if count > preload_limit
+        || count * u64::from(info.coded_width) * u64::from(info.coded_height) > budget
+    {
+        use dom::stream::{Sample, Stream};
+        let mut stream = Stream::default();
+        let config: Arc<[u8]> = Arc::from(config.as_ref());
+        let start = track
+            .samples
+            .iter()
+            .map(|s| s.composition_timestamp)
+            .min()? as f64;
+        let scale = track.timescale as f64;
+        let mut total = 0;
+        let mut end = 0f64;
+        for sample in &track.samples {
+            total = sample.size.checked_add(total)?;
+            if total > MAX_BYTES as u64 || sample.size > 512 * 1024 || sample.duration == 0 {
+                return None;
+            }
+            let pts = (sample.composition_timestamp as f64 - start) / scale;
+            let duration = sample.duration as f64 / scale;
+            end = end.max(pts + duration);
+            stream.samples.push_back(Sample {
+                config: config.clone(),
+                data: bytes.get(sample.byte_range())?.into(),
+                pts,
+                duration,
+                sync: sample.is_sync,
+            });
+        }
+        stream.ranges.push((0., end));
+        stream.ended = true;
+        let mut live = Box::new(Live::new(Arc::new(std::sync::Mutex::new(stream)), None));
+        live.rotation = Some(rotation);
+        return Some(Clip {
+            live: Some(live),
+            ..Default::default()
+        });
+    }
     let mut frames = Vec::new();
     let mut total = 0;
     for sample in &track.samples {
@@ -394,7 +559,10 @@ fn decode(bytes: &[u8], budget: u64) -> Option<Vec<Picture>> {
         }
         pictures.push((
             sample.composition_timestamp as f64 / track.timescale as f64,
-            Arc::new(rgb(frame, info.full_range, info.matrix == 1)?),
+            Arc::new(orient(
+                rgb(frame, info.full_range, info.matrix == 1)?,
+                rotation,
+            )),
         ));
     }
     pictures.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -402,7 +570,34 @@ fn decode(bytes: &[u8], budget: u64) -> Option<Vec<Picture>> {
     for (time, _) in &mut pictures {
         *time -= start;
     }
-    Some(pictures)
+    Some(Clip {
+        frames: pictures,
+        ..Default::default()
+    })
+}
+
+// Apply display rotation once so paint, video dimensions and texture
+// uploads all see the same row order and aspect ratio.
+fn orient(mut image: DecodedImage, turns: u8) -> DecodedImage {
+    if turns == 0 {
+        return image;
+    }
+    let (w, h) = (image.w as usize, image.h as usize);
+    let mut out = vec![0; image.rgba.len()];
+    for (i, pixel) in image.rgba.as_chunks::<4>().0.iter().enumerate() {
+        let (x, y) = (i % w, i / w);
+        let dest = match turns {
+            1 => x * h + h - 1 - y,
+            2 => w * h - 1 - i,
+            _ => (w - 1 - x) * h + y,
+        };
+        out[4 * dest..4 * dest + 4].copy_from_slice(pixel);
+    }
+    if turns != 2 {
+        std::mem::swap(&mut image.w, &mut image.h);
+    }
+    image.rgba = out;
+    image
 }
 
 // 8-bit planar YUV 4:2:0, using the SPS range and BT.709 or BT.601 coefficients.
@@ -614,10 +809,56 @@ mod tests {
     }
 
     #[test]
+    fn webgl_video_display_rotation_preserves_pixel_order() {
+        let mut image = (*decode(include_bytes!("../tests/fixtures/red-blue.mp4"), 512)
+            .unwrap()
+            .frames[0]
+            .1)
+            .clone();
+        image.w = 3;
+        image.h = 2;
+        image.rgba = (1..=6).flat_map(|i| [i, 0, 0, 255]).collect();
+        for (turns, size, expected) in [
+            (0, (3, 2), [1, 2, 3, 4, 5, 6]),
+            (1, (2, 3), [4, 1, 5, 2, 6, 3]),
+            (2, (3, 2), [6, 5, 4, 3, 2, 1]),
+            (3, (2, 3), [3, 6, 2, 5, 1, 4]),
+        ] {
+            let frame = orient(image.clone(), turns);
+            assert_eq!((frame.w, frame.h), size);
+            assert_eq!(
+                frame
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|p| p[0])
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn webgl_incremental_video_preserves_references_and_displays_only_due_frames() {
+        let bytes = include_bytes!("../tests/fixtures/red-blue.mp4");
+        let mut live = decode_clip(bytes, PAGE_PIXELS, 1).unwrap().live.unwrap();
+        let mut frames = vec![];
+        assert!(live.advance(0., &mut frames));
+        assert!(frames[0].1.rgba[0] > 245);
+        assert!(!live.advance(0.1, &mut frames));
+        assert!(live.running());
+        assert!(live.advance(1., &mut frames));
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].1.rgba[2] > 245);
+        assert!(!live.running());
+    }
+
+    #[test]
     fn clip_budget_includes_all_frames() {
         let bytes = include_bytes!("../tests/fixtures/red-blue.mp4");
         assert!(decode(bytes, 511).is_none());
-        assert_eq!(decode(bytes, 512).unwrap().len(), 2);
+        assert_eq!(decode(bytes, 512).unwrap().frames.len(), 2);
         assert!(decode(&bytes[..bytes.len() - 10], PAGE_PIXELS).is_none());
     }
 }

@@ -10,7 +10,11 @@ fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
     let c = ctx.member_get(&obj, "__ctx2d")?;
     let a = arg(args, 0);
     if op == "getContext" {
-        if &*ctx.coerce_string(a)? != "2d" {
+        let kind = ctx.coerce_string(a)?;
+        if matches!(&*kind, "webgl" | "experimental-webgl") {
+            return webgl::create(ctx, &obj, arg(args, 1), true);
+        }
+        if &*kind != "2d" || flag(ctx, &obj, "__webgl")? {
             return Ok(Null);
         }
         if c.boolean_value(ctx) {
@@ -20,36 +24,22 @@ fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
     }
     let w = int(number(ctx, &obj, "width")?);
     let h = int(number(ctx, &obj, "height")?);
-    let rgba = pixels::bitmap(ctx, &c, w, h)?;
+    let gl = ctx.member_get(&obj, "__webgl")?;
+    let rgba = canvas_pixels(ctx, &obj, w, h)?;
     if op == "transferToImageBitmap" {
-        let ctor = global(ctx, "ImageBitmap")?;
-        let p = ctx.member_get(&ctor, "prototype")?;
-        let bmp = ctx.new_object_with_proto(&p);
-        for (k, n) in [("width", w), ("height", h)] {
-            let desc = object(
+        if !gl.boolean_value(ctx) && !c.boolean_value(ctx) || rgba.is_empty() {
+            return Err(exception(
                 ctx,
-                &[
-                    ("value", Num(n.into())),
-                    ("enumerable", Bool(true)),
-                    ("configurable", Bool(true)),
-                ],
-            )?;
-            collections::reflect(ctx, "defineProperty", &[bmp.clone(), Value::str(k), desc])?;
+                "InvalidStateError",
+                "Offscreen canvas has no image",
+            ));
         }
-        ctx.member_set(&bmp, "__rgba", rgba)?;
-        hidden(ctx, &bmp, "close", collections::root(ctx, "window.noop"))?;
+        let bmp = bitmap::transfer(ctx, rgba, [w as usize, h as usize])?;
         clear(ctx, &c)?;
+        webgl::discard(ctx, &gl);
         return Ok(bmp);
     }
-    let mime = if a.boolean_value(ctx) && flag(ctx, a, "type")? {
-        Value::str(field(ctx, a, "type")?)
-    } else {
-        Value::str("image/png")
-    };
-    let options = object(ctx, &[("type", mime)])?;
-    let parts = ctx.make_array(vec![rgba]);
-    let ctor = global(ctx, "Blob")?;
-    let blob = ctx.construct_value(ctor, &[parts, options]);
+    let blob = encode_blob(ctx, &rgba, w, h);
     promise(ctx, blob)
 }
 fn init(ctx: &mut Ctx, obj: &Value, args: &[Value]) -> Js {
@@ -57,6 +47,7 @@ fn init(ctx: &mut Ctx, obj: &Value, args: &[Value]) -> Js {
         return Err(ctx.make_error("TypeError", "OffscreenCanvas requires width and height"));
     }
     events::handlers::target(ctx, obj)?;
+    webgl::lifetime::mark(ctx, obj, "OffscreenCanvas");
     for (i, k) in ["width", "height"].into_iter().enumerate() {
         let n = Rc::new(Cell::new(int(ctx.coerce_number(&args[i])?) as u32));
         let read = n.clone();
@@ -65,9 +56,11 @@ fn init(ctx: &mut Ctx, obj: &Value, args: &[Value]) -> Js {
             k,
             1,
             Rc::new(move |ctx, obj, args| {
-                n.set(int(ctx.coerce_number(arg(args, 0))?) as u32);
+                let value = int(ctx.coerce_number(arg(args, 0))?) as u32;
+                let resized = n.replace(value) != value;
                 let c = ctx.member_get(&obj, "__ctx2d")?;
                 clear(ctx, &c)?;
+                reset_bitmap(ctx, &obj, resized)?;
                 Ok(Undefined)
             }),
         );

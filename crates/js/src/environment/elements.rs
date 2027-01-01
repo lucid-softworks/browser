@@ -267,6 +267,12 @@ fn media(ctx: &mut Ctx, el: &Value, op: &str, v: &Value) -> Js {
                     call(ctx, "__mediaPlaying", &[raw, Bool(!playing)])?;
                     mse::playback_changed(ctx, el, !playing)?;
                 }
+                if video
+                    && op == "play"
+                    && !host_state(ctx).doc.borrow().media_streams.contains_key(&id)
+                {
+                    return super::media::play(ctx, el, id);
+                }
             }
             if op == "play" {
                 promise(ctx, Ok(Undefined))

@@ -996,11 +996,12 @@ pub(crate) fn prim_computed_style_names(scope: &mut Ctx, args: NativeArgs, rv: &
     rv.set(arr);
 }
 
-fn update_image_request(state: &HostState, n: dom::NodeId, name: &str) {
+pub(crate) fn update_image_request(state: &HostState, n: dom::NodeId, name: &str) {
     if !matches!(name, "src" | "srcset" | "sizes") {
         return;
     }
     state.image_natural.borrow_mut().remove(&n.0);
+    state.image_readbacks.borrow_mut().remove(&n.0);
     state.failed_images.borrow_mut().remove(&n.0);
     state.frame_image_loads.borrow_mut().retain(|&id| id != n.0);
     if state.doc.borrow().constructed_images.contains_key(&n) {

@@ -29,7 +29,6 @@ README status section, not in this file. See `docs/CSS-TODO.md` for CSS-specific
 - [ ] **Media playback** — real `<video>` and `<audio>` loading, controls, timing, and playback.
 - [ ] **Embedded content** — render `<embed>` and `<object>` resources.
 - [ ] **Image maps** — hit-test `<map>`/`<area>` regions.
-- [ ] **WebGL** — context creation and rendering.
 
 ## P2 — networking and browser UX
 

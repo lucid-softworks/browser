@@ -738,6 +738,7 @@ pub(crate) fn compute_initial_rects(
         .map(|(&id, v)| (id, v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv))
         .collect();
     Some(js::LayoutSnapshot {
+        image_readbacks: Default::default(),
         failed_images: Default::default(),
         linked_styles: Vec::new(),
         inline_fragments: geometry.fragments,

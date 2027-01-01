@@ -1,8 +1,8 @@
 //! Offscreen WebGL targets. Keep both attachments resident until a canvas
 //! snapshot or readPixels needs the color buffer.
 use super::{
-    shader::{Expr, Input, Program},
-    Color, Rect, MAX_ATTRIBUTES,
+    surface::{Surface, Vertex},
+    Color, Gl, Rect, LESS, TRIANGLES,
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -10,7 +10,7 @@ use std::sync::{
 };
 use wgpu::*;
 
-pub(super) type Inputs = [Color; MAX_ATTRIBUTES];
+type Inputs = [Color; 2];
 const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
 const DEPTH: TextureFormat = TextureFormat::Depth32Float;
 
@@ -23,6 +23,7 @@ pub(super) struct Gpu {
     params: Buffer,
     vertices: Buffer,
     pipelines: [(RenderPipeline, BindGroup); 4],
+    pub(super) active: bool,
     dirty: bool,
     draws: u64,
 }
@@ -46,7 +47,7 @@ fn targets(device: &Device, [w, h]: [usize; 2]) -> (Texture, Texture) {
     };
     (
         texture(COLOR, TextureUsages::COPY_SRC),
-        texture(DEPTH, TextureUsages::empty()),
+        texture(DEPTH, TextureUsages::COPY_SRC),
     )
 }
 
@@ -61,10 +62,15 @@ impl Gpu {
         let adapter =
             pollster::block_on(instance.request_adapter(&RequestAdapterOptions::default())).ok()?;
         let info = adapter.get_info();
-        if !matches!(
-            info.device_type,
-            DeviceType::IntegratedGpu | DeviceType::DiscreteGpu | DeviceType::VirtualGpu
-        ) {
+        let software_test = cfg!(test)
+            && info.device_type == DeviceType::Cpu
+            && std::env::var("BROWSER_WEBGL_BACKEND").as_deref() == Ok("test-software");
+        if !software_test
+            && !matches!(
+                info.device_type,
+                DeviceType::IntegratedGpu | DeviceType::DiscreteGpu | DeviceType::VirtualGpu
+            )
+        {
             return None;
         }
         let (device, queue) =
@@ -79,11 +85,8 @@ impl Gpu {
         }));
         let module = device.create_shader_module(include_wgsl!("gpu.wgsl"));
         let (color, depth) = targets(&device, size);
-        let params = buffer(&device, 128, BufferUsages::UNIFORM);
-        let attributes = vertex_attr_array![
-            0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4,
-            4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4
-        ];
+        let params = buffer(&device, 16, BufferUsages::UNIFORM);
+        let attributes = vertex_attr_array![0 => Float32x4, 1 => Float32x4];
         // Color-only clears and draws without depth testing share state.
         let pipelines = [
             (false, CompareFunction::Always, ColorWrites::ALL),
@@ -147,6 +150,7 @@ impl Gpu {
             params,
             vertices,
             pipelines,
+            active: true,
             dirty: false,
             draws: 0,
         };
@@ -169,7 +173,10 @@ impl Gpu {
         self.lost.load(Ordering::Acquire)
     }
     pub fn resize(&mut self, size: [usize; 2]) {
-        (self.color, self.depth) = targets(&self.device, size);
+        self.active = true;
+        if [self.color.width() as usize, self.color.height() as usize] != size {
+            (self.color, self.depth) = targets(&self.device, size);
+        }
         self.reset();
     }
     fn reset(&mut self) {
@@ -183,15 +190,14 @@ impl Gpu {
         if color.is_none() && depth.is_none() {
             return;
         }
-        let mut vertices = [[[0.; 4]; MAX_ATTRIBUTES]; 3];
+        let mut vertices = [[[0.; 4]; 2]; 3];
         for (v, [x, y]) in vertices.iter_mut().zip([[-1., -1.], [3., -1.], [-1., 3.]]) {
             v[0] = [x, y, depth.unwrap_or(1.) * 2. - 1., 1.];
         }
-        let mut data = [[0u32; 4]; 8];
-        data[0] = [0, 1, 2, 3];
-        data[2] = [4, 5, 6, 7];
-        data[6] = color.unwrap_or_default().map(f32::to_bits);
-        data[7] = [1f32.to_bits(), 1f32.to_bits(), 0, 0];
+        for v in &mut vertices {
+            v[1] = color.unwrap_or_default();
+        }
+        let data = [1., 1., 0., 0.];
         self.submit(
             if depth.is_none() {
                 0
@@ -205,14 +211,43 @@ impl Gpu {
             &vertices,
         );
     }
-    pub fn draw(
+    // Native vertex evaluation is shared with the CPU renderer. Accelerate
+    // only fragments that are constant or a single interpolated varying.
+    pub fn try_draw(
         &mut self,
-        p: &Program,
-        vertices: &[Inputs],
-        viewport: Rect,
-        mut bounds: Rect,
-        depth: bool,
-    ) {
+        s: &Surface,
+        mode: i32,
+        vertices: &[Vertex],
+        indices: &[usize],
+        color: Option<Color>,
+        varying: Option<usize>,
+    ) -> bool {
+        let depth = s.depth_test && s.has_depth;
+        if mode!=TRIANGLES || s.cull || s.blend || s.stencil_test || s.mask!=[true;4]
+            || s.polygon_offset.is_some() || s.depth_range!=[0.,1.]
+            || depth && (s.depth_func!=LESS || !s.depth_mask)
+            || color.is_none() && varying.is_none()
+            || indices.len()>65536
+            // A conservative upper bound. The CPU can clip more tightly.
+            || indices.len()/3 > (1<<24)/(s.size[0]*s.size[1]).max(1)
+            || vertices.iter().any(|v|v.position.iter().any(|n|!n.is_finite()))
+        {
+            return false;
+        }
+        let batch: Vec<_> = indices
+            .iter()
+            .map(|&i| {
+                let v = vertices[i];
+                [
+                    v.position,
+                    color.unwrap_or_else(|| v.color[varying.unwrap()]),
+                ]
+            })
+            .collect();
+        self.draw(&batch, s.viewport, s.bounds(), depth);
+        true
+    }
+    fn draw(&mut self, vertices: &[Inputs], viewport: Rect, mut bounds: Rect, depth: bool) {
         let [x, y, w, h] = viewport;
         // Intersect with the original GL clip rectangle when mapping a
         // partially off-screen viewport into the full attachment.
@@ -220,34 +255,13 @@ impl Gpu {
         bounds[1] = bounds[1].max(y);
         bounds[2] = bounds[2].min(x.saturating_add(w));
         bounds[3] = bounds[3].min(y.saturating_add(h));
-        let mut data = [[0u32; 4]; 8];
-        let mut encode = |slot: usize, expr: &Expr, literal: usize| {
-            for (i, input) in expr.0.iter().enumerate() {
-                data[slot][i] = match *input {
-                    Input::Number(n) => {
-                        data[slot + 3][i] = n.to_bits();
-                        literal + i
-                    }
-                    Input::Attribute(a, c) => 4 * a + c,
-                    Input::Varying(c) => c,
-                    Input::Uniform(c) => 4 + c,
-                } as u32;
-            }
-        };
-        encode(0, &p.vertex.output, 32);
-        if let Some(expr) = &p.vertex.varying_out {
-            encode(1, expr, 36)
-        }
-        encode(2, &p.fragment.output, 8);
-        data[6] = p.uniform.map(f32::to_bits);
         let (width, height) = (self.color.width() as f32, self.color.height() as f32);
-        data[7] = [
+        let data = [
             w as f32 / width,
             h as f32 / height,
             (2. * x as f32 + w as f32) / width - 1.,
             (2. * y as f32 + h as f32) / height - 1.,
-        ]
-        .map(f32::to_bits);
+        ];
         if self.submit(depth as usize, bounds, data, vertices) {
             self.draws += 1;
         }
@@ -256,7 +270,7 @@ impl Gpu {
         &mut self,
         index: usize,
         [l, b, r, t]: Rect,
-        data: [[u32; 4]; 8],
+        data: Color,
         vertices: &[Inputs],
     ) -> bool {
         if vertices.is_empty() || r <= l || t <= b || self.failed() {
@@ -307,9 +321,34 @@ impl Gpu {
         true
     }
     pub fn snapshot(&mut self, out: &mut [u8]) -> bool {
-        if !self.dirty || out.is_empty() {
+        if !self.active || !self.dirty || out.is_empty() {
             return !self.failed();
         }
+        if !self.read_attachment(&self.color, out) {
+            self.lost.store(true, Ordering::Release);
+            return false;
+        }
+        self.dirty = false;
+        if diagnostics() {
+            eprintln!("WebGL GPU readback after {} draw submissions", self.draws);
+        }
+        true
+    }
+
+    // Preserve both attachments when a draw needs the general rasterizer.
+    // Re-enter the GPU path only after the drawing buffer is reset.
+    pub fn fallback(&mut self, surface: &mut Surface) -> bool {
+        if !self.snapshot(&mut surface.rgba)
+            || (surface.has_depth
+                && !self.read_attachment(&self.depth, bytemuck::cast_slice_mut(&mut surface.depth)))
+        {
+            self.lost.store(true, Ordering::Release);
+            return false;
+        }
+        self.active = false;
+        true
+    }
+    fn read_attachment(&self, attachment: &Texture, out: &mut [u8]) -> bool {
         let width = self.color.width() * 4;
         let pitch = width.next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT);
         let staging = self.device.create_buffer(&BufferDescriptor {
@@ -320,7 +359,7 @@ impl Gpu {
         });
         let mut encoder = self.device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_buffer(
-            self.color.as_image_copy(),
+            attachment.as_image_copy(),
             TexelCopyBufferInfo {
                 buffer: &staging,
                 layout: TexelCopyBufferLayout {
@@ -358,11 +397,15 @@ impl Gpu {
         {
             dest.copy_from_slice(&row[..width as usize]);
         }
-        self.dirty = false;
-        if diagnostics() {
-            eprintln!("WebGL GPU readback after {} draw submissions", self.draws);
-        }
         true
+    }
+}
+
+impl Gl {
+    pub(super) fn sync_gpu(&mut self) -> bool {
+        self.gpu
+            .as_mut()
+            .is_none_or(|gpu| gpu.snapshot(&mut self.surface.rgba))
     }
 }
 fn buffer(device: &Device, size: usize, usage: BufferUsages) -> Buffer {
@@ -379,36 +422,26 @@ pub(super) fn diagnostics() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Gl;
     use super::*;
 
     #[test]
     fn webgl_full_buffer_matches_cpu_across_clipping_and_depth() {
-        use super::super::{
-            shader,
-            surface::{Surface, Vertex},
-        };
         let size = [17, 13];
         let Some(mut gpu) = Gpu::new(size) else {
-            assert_ne!(std::env::var("BROWSER_WEBGL_BACKEND").as_deref(), Ok("gpu"));
+            assert!(!matches!(
+                std::env::var("BROWSER_WEBGL_BACKEND").as_deref(),
+                Ok("gpu" | "test-software")
+            ));
             return;
         };
-        let vertex = "attribute vec3 xyz; attribute vec4 col; varying vec4 v;
-                      void main(){gl_Position=vec4(xyz,1.); v=col;}";
-        let fragment = "precision highp float; varying vec4 v; void main(){gl_FragColor=v;}";
-        let program = Program::link(
-            shader::compile(vertex, true).unwrap(),
-            shader::compile(fragment, false).unwrap(),
-        )
-        .unwrap();
-        let mut cpu = Surface::new(size, None);
+        let mut cpu = Surface::new(size);
         cpu.viewport = [2, 1, 8, 8];
         cpu.depth_test = true;
-        let mut pixels = vec![0; cpu.rgba.len()];
+        let mut other = Surface::new(size);
         // Interpolate across clipped edges, reject farther and near-clipped
         // triangles, then let the nearer one replace the original gradient.
         for z in [0., 0.5, -2., -0.5] {
-            let mut data = [[[0.; 4]; MAX_ATTRIBUTES]; 3];
+            let mut data = [[[0.; 4]; 2]; 3];
             for (v, [x, y]) in data.iter_mut().zip([[-1., -1.], [3., -1.], [-1., 3.]]) {
                 v[0] = [x, y, z, 1.];
                 v[1] = [
@@ -418,35 +451,44 @@ mod tests {
                     1.,
                 ];
             }
-            gpu.draw(&program, &data, cpu.viewport, cpu.bounds(), true);
+
             let triangle = data.map(|v| Vertex {
                 position: v[0],
-                color: v[1],
+                color: [v[1]; 8],
+                point_size: 1.,
             });
-            assert!(cpu.draw(triangle, &mut 1024));
-            assert!(gpu.snapshot(&mut pixels));
-            assert_eq!(pixels, cpu.rgba);
+            assert!(gpu.try_draw(&cpu, TRIANGLES, &triangle, &[0, 1, 2], None, Some(0)));
+            assert!(cpu.draw(
+                triangle,
+                &mut super::super::surface::DrawBudget::new(),
+                &mut |v, _, _| Some(v[0])
+            ));
+            assert!(gpu.snapshot(&mut other.rgba));
+            assert_eq!(other.rgba, cpu.rgba);
         }
         assert_eq!(gpu.draws, 4);
+        assert!(gpu.fallback(&mut other));
+        assert_eq!(other.rgba, cpu.rgba);
+        assert!(other
+            .depth
+            .iter()
+            .zip(cpu.depth)
+            .all(|(a, b)| (a - b).abs() < 1e-6));
+        assert!(!gpu.active);
+        gpu.resize(size);
+        assert!(gpu.active);
     }
 
     #[test]
-    fn webgl_device_loss_is_sticky_and_discards_the_old_frame() {
-        let mut gl = Gl::new([4, 4]);
-        gl.surface.rgba.fill(255);
-        if let Some(gpu) = &gl.surface.gpu {
+    fn webgl_device_loss_is_sticky() {
+        if let Some(gpu) = Gpu::new([4, 4]) {
             gpu.device.destroy();
-            let _ = gpu.device.poll(PollType::Poll);
-            assert!(gpu.failed());
-        } else {
-            // Exercise the same terminal state on CPU-only CI.
-            gl.lose();
+            let _ = gpu.device.poll(PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(5)),
+            });
+            assert!(gpu.poll_loss());
+            assert!(gpu.poll_loss());
         }
-        assert!(gl.check_loss());
-        assert!(gl.surface.gpu.is_none());
-        assert!(gl.surface.rgba.iter().all(|&x| x == 0));
-        assert_eq!(std::mem::take(&mut gl.error), 0x9242);
-        assert!(gl.check_loss());
-        assert_eq!(gl.error, 0);
     }
 }

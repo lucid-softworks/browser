@@ -1000,8 +1000,8 @@ fn read_dash(cmd: &Json) -> Vec<f32> {
 
 /// Blit a `drawImage` source into the destination quad. The source is the decoded `<img>` /
 /// previous-frame canvas pixels keyed by `src` node id. Samples the `(sx,sy,sw,sh)` sub-rect with
-/// nearest-neighbor, mapping into the (axis-aligned bounding box of the) device-space dest quad and
-/// honoring globalAlpha + the active clip. Rotation/skew is approximated by the dest quad's AABB.
+/// nearest-neighbor, mapping through the inverse destination transform and
+/// honoring globalAlpha and the active clip.
 fn draw_image(
     cnv: &mut Canvas,
     cmd: &Json,
@@ -1049,22 +1049,27 @@ fn draw_image(
     if dx1 <= dx0 || dy1 <= dy0 {
         return;
     }
-    let dw = (dx1 - dx0) as f32;
-    let dh = (dy1 - dy0) as f32;
+    // Clipping limits iteration only. Sampling stays relative to the
+    // original quad, even after a translation, reflection or rotation.
+    let [(ox, oy), (x1, y1), _, (x3, y3)] = quad;
+    let (ux, uy, vx, vy) = (x1 - ox, y1 - oy, x3 - ox, y3 - oy);
+    let det = ux * vy - uy * vx;
+    if det == 0. || !det.is_finite() {
+        return;
+    }
     let a = alpha.clamp(0.0, 1.0);
     for y in dy0..dy1 {
-        // Fractional vertical position within the dest box → source row.
-        let fy = (y - dy0) as f32 + 0.5;
-        let srcy = sy + (fy / dh) * sh;
-        let iy = srcy.floor() as i32;
-        if iy < 0 || iy >= sh_img as i32 {
-            continue;
-        }
+        let fy = y as f32 + 0.5 - oy;
         for x in dx0..dx1 {
-            let fx = (x - dx0) as f32 + 0.5;
-            let srcx = sx + (fx / dw) * sw;
-            let ix = srcx.floor() as i32;
-            if ix < 0 || ix >= sw_img as i32 {
+            let fx = x as f32 + 0.5 - ox;
+            let u = (fx * vy - fy * vx) / det;
+            let v = (fy * ux - fx * uy) / det;
+            if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+                continue;
+            }
+            let ix = (sx + u * sw).floor() as i32;
+            let iy = (sy + v * sh).floor() as i32;
+            if ix < 0 || ix >= sw_img as i32 || iy < 0 || iy >= sh_img as i32 {
                 continue;
             }
             let si = ((iy as usize) * (sw_img as usize) + (ix as usize)) * 4;

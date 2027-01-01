@@ -264,6 +264,11 @@ fn get(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, class: &str) -> 
                     return Ok(unsigned(0., 0));
                 }
             }
+            // A viewBox-only SVG supplies an aspect ratio, not a natural
+            // pixel size. The engine's internal raster is a layout sample.
+            if state.vector_ratios.borrow().contains_key(&id) {
+                return Ok(Num(0.));
+            }
             let (w, h) = state
                 .image_natural
                 .borrow()
@@ -453,6 +458,9 @@ fn set(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, class: &str, v: 
             &[Value::str(attr), Value::from_string(value)],
         );
     }
+    let resized = matches!(kind, Canvas(_))
+        && get(ctx, obj.clone(), Attr(name, attr, kind), class)?.as_num_opt()
+            != value.parse::<f64>().ok();
     style_query::set_dom_attribute(&state, id, attr.into(), value);
     if matches!(kind, FrameUrl | FrameDoc)
         || (attr == "loading"
@@ -470,6 +478,7 @@ fn set(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, class: &str, v: 
             }
         }
     } else if matches!(kind, Canvas(_)) {
+        crate::environment::canvas::reset_bitmap(ctx, &obj, resized)?;
         let canvas = ctx.member_get(&obj, "__ctx2d")?;
         if canvas.as_obj().is_some() {
             let list = ctx.member_get(&canvas, "__list")?;

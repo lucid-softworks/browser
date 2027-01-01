@@ -8,8 +8,22 @@ mod offscreen;
 mod paint_ops;
 mod path2d;
 mod pixels;
-#[cfg(feature = "experimental-webgl")]
 mod webgl;
+
+pub(crate) fn reset_bitmap(ctx: &mut Ctx, canvas: &Value, resized: bool) -> Js<()> {
+    // Reassigning the same dimension resets Canvas 2D. WebGL keeps its
+    // color, depth and stencil attachments until the size actually changes.
+    if resized {
+        let gl = ctx.member_get(canvas, "__webgl")?;
+        webgl::discard(ctx, &gl);
+    }
+    let drawing = ctx.member_get(canvas, "__ctx2d")?;
+    if drawing.as_obj().is_some() {
+        pixels::reset_access(ctx, &drawing);
+        pixels::discard(ctx, &drawing)?;
+    }
+    Ok(())
+}
 pub(crate) use pixels::Readbacks;
 
 #[derive(Clone)]
@@ -413,14 +427,30 @@ fn lists(ctx: &mut Ctx, _: Value, _: &[Value]) -> Js {
                 continue;
             }
             let el = ctx.member_get(&c, "canvas")?;
-            let [w, h] = dimensions(ctx, &el)?;
-            // A GL buffer that rejected a resize must not be expanded to
-            // the oversized element dimensions by the 2D canvas compositor.
-            #[cfg(feature = "experimental-webgl")]
-            if webgl::bounded_size([w, h]).is_none() && flag(ctx, &el, "__webgl")? {
-                continue;
+            // Detached canvases are texture sources, not part of this
+            // composite. Their drawing buffers must survive a page paint.
+            let gl = flag(ctx, &el, "__webgl")?;
+            if gl {
+                // Transferred canvases present through their HTML placeholder.
+                let node = id.as_num_opt().unwrap() as usize;
+                if node >= host_state(ctx).doc.borrow().len()
+                    || !crate::node_properties::connected(ctx, dom::NodeId(node))?
+                        .boolean_value(ctx)
+                {
+                    continue;
+                }
             }
             let commands = ctx.member_get(&c, "__list")?;
+            // Use the actual submitted dimensions. The element's CSS box
+            // scales this bounded image during paint.
+            let [w, h] = if gl {
+                let Some(size) = webgl::submitted_size(ctx, &c) else {
+                    continue;
+                };
+                size.map(|n| n as i32)
+            } else {
+                dimensions(ctx, &el)?
+            };
             let count = number(ctx, &commands, "length")? as usize;
             if let Some(id) = id.as_num_opt() {
                 host_state(ctx)
@@ -442,26 +472,77 @@ fn lists(ctx: &mut Ctx, _: Value, _: &[Value]) -> Js {
     }
     Ok(ctx.make_array(out))
 }
+fn canvas_pixels(ctx: &mut Ctx, el: &Value, w: i32, h: i32) -> Js<Vec<u8>> {
+    if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > 8192 * 8192 {
+        return Ok(Vec::new());
+    }
+    if let Some(bytes) = webgl::snapshot(ctx, el)? {
+        if bytes.len() != w as usize * h as usize * 4 {
+            return Ok(Vec::new());
+        }
+        return Ok(bytes);
+    }
+    let context = ctx.member_get(el, "__ctx2d")?;
+    let view = pixels::bitmap(ctx, &context, w, h)?;
+    Ok(ctx.typed_array_bytes(&view).unwrap_or_default())
+}
+
+fn encode_png(ctx: &mut Ctx, rgba: &[u8], w: i32, h: i32) -> Js<Vec<u8>> {
+    use image::ImageEncoder;
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes)
+        .write_image(rgba, w as u32, h as u32, image::ExtendedColorType::Rgba8)
+        .map_err(|_| ctx.make_error("EncodingError", "Could not encode canvas"))?;
+    Ok(bytes)
+}
+
+fn encode_blob(ctx: &mut Ctx, rgba: &[u8], w: i32, h: i32) -> Js {
+    if rgba.is_empty() {
+        return Err(exception(ctx, "IndexSizeError", "Canvas is empty"));
+    }
+    let bytes = encode_png(ctx, rgba, w, h)?;
+    let ctor = global(ctx, "Blob")?;
+    let data = ctx.make_uint8array(&bytes)?;
+    let parts = ctx.make_array(vec![data]);
+    let opts = object(ctx, &[("type", Value::str("image/png"))])?;
+    ctx.construct_value(ctor, &[parts, opts])
+}
+
 fn canvas(ctx: &mut Ctx, el: Value, op: &str, args: &[Value]) -> Js {
     match op {
-        "toDataURL" => Ok(Value::str("data:,")),
-        "toBlob" => {
-            let cb = arg(args, 0);
-            if cb.is_callable() {
-                ctx.invoke(cb.clone(), Undefined, &[Null])?;
+        "toDataURL" | "toBlob" => {
+            let w = int(number(ctx, &el, "width")?);
+            let h = int(number(ctx, &el, "height")?);
+            let rgba = canvas_pixels(ctx, &el, w, h)?;
+            if op == "toDataURL" {
+                if rgba.is_empty() {
+                    return Ok(Value::str("data:,"));
+                }
+                let bytes = encode_png(ctx, &rgba, w, h)?;
+                return Ok(Value::str(format!(
+                    "data:image/png;base64,{}",
+                    primitives::base64_encode(&bytes)
+                )));
             }
+            let cb = arg(args, 0);
+            if !cb.is_callable() {
+                return Err(ctx.make_error("TypeError", "Expected a callback"));
+            }
+            let blob = if rgba.is_empty() {
+                Null
+            } else {
+                encode_blob(ctx, &rgba, w, h)?
+            };
+            let callback = bind(ctx, cb.clone(), &[Undefined, blob])?;
+            crate::timers::queue_task(ctx, callback)?;
             Ok(Undefined)
         }
         "getContext" => {
-            #[cfg(feature = "experimental-webgl")]
-            {
-                if matches!(arg(args,0),Value::Str(s) if matches!(&**s,"webgl"|"experimental-webgl"))
-                {
-                    return webgl::create(ctx, &el);
-                }
-                if flag(ctx, &el, "__webgl")? {
-                    return Ok(Null);
-                }
+            if matches!(arg(args,0),Value::Str(s) if matches!(&**s,"webgl"|"experimental-webgl")) {
+                return webgl::create(ctx, &el, arg(args, 1), false);
+            }
+            if flag(ctx, &el, "__webgl")? {
+                return Ok(Null);
             }
             if !matches!(arg(args,0),Value::Str(s) if &**s=="2d") {
                 return Ok(Null);
@@ -475,7 +556,7 @@ fn canvas(ctx: &mut Ctx, el: Value, op: &str, args: &[Value]) -> Js {
         _ => {
             if flag(ctx, &el, "__ctx2d")?
                 || flag(ctx, &el, "__transferred")?
-                || (cfg!(feature = "experimental-webgl") && flag(ctx, &el, "__webgl")?)
+                || flag(ctx, &el, "__webgl")?
             {
                 return Err(exception(
                     ctx,
@@ -498,7 +579,6 @@ fn canvas(ctx: &mut Ctx, el: Value, op: &str, args: &[Value]) -> Js {
 }
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     path2d::install(ctx)?;
-    #[cfg(feature = "experimental-webgl")]
     webgl::install(ctx)?;
     let ctor = global(ctx, "HTMLCanvasElement")?;
     let proto = ctx.member_get(&ctor, "prototype")?;

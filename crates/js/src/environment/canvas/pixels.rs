@@ -7,6 +7,7 @@ pub(crate) struct Readbacks {
     // The list may grow between submission and delivery of the frame.
     pub(super) submitted: HashMap<usize, usize>,
     rendered: HashMap<usize, (usize, RasterImage)>,
+    restricted: Vec<lumen::embed::WeakObject>,
 }
 
 impl Readbacks {
@@ -19,6 +20,51 @@ impl Readbacks {
             }
         }
     }
+}
+
+// Origin cleanliness belongs to the bitmap, not to the mutable display list.
+// A clearRect must not restore it. Replacing the canvas bitmap does.
+fn restricted(ctx: &mut Ctx, obj: &Value) -> bool {
+    host_state(ctx)
+        .canvas_pixels
+        .borrow()
+        .restricted
+        .iter()
+        .any(|weak| {
+            weak.upgrade()
+                .is_some_and(|v| ctx.values_strict_equal(&v, obj))
+        })
+}
+pub(super) fn reset_access(ctx: &mut Ctx, obj: &Value) {
+    host_state(ctx)
+        .canvas_pixels
+        .borrow_mut()
+        .restricted
+        .retain(|w| {
+            w.upgrade()
+                .is_some_and(|v| !ctx.values_strict_equal(&v, obj))
+        });
+}
+pub(super) fn inherit_access(ctx: &mut Ctx, dest: &Value, src: &Value) -> Js<()> {
+    let node = ctx.member_get(src, "__node")?;
+    let context = ctx.member_get(src, "__ctx2d")?;
+    let source_restricted = wrappers::node_id(ctx, &node).is_some_and(|id| {
+        matches!(
+            host_state(ctx).image_readbacks.borrow().get(&id.0),
+            Some(crate::ImageReadback::Restricted)
+        )
+    });
+    if source_restricted || restricted(ctx, &context) {
+        reset_access(ctx, dest);
+        if let Some(weak) = lumen::embed::WeakObject::new(dest) {
+            host_state(ctx)
+                .canvas_pixels
+                .borrow_mut()
+                .restricted
+                .push(weak);
+        }
+    }
+    Ok(())
 }
 
 // A full clear starts a new list. A pending frame from the old list must
@@ -88,6 +134,13 @@ fn read_into(
     if !obj.boolean_value(ctx) {
         return Ok(());
     }
+    if restricted(ctx, obj) {
+        return Err(exception(
+            ctx,
+            "SecurityError",
+            "Canvas is not origin-clean",
+        ));
+    }
     let el = ctx.member_get(obj, "canvas")?;
     let [w, h] = dimensions(ctx, &el)?;
     let commands = ctx.member_get(obj, "__list")?;
@@ -132,7 +185,21 @@ fn read_into(
     let cache = state.canvas_pixels.borrow();
     let prefix = node.and_then(|id| cache.rendered.get(&id));
     if let Some(cv) = lists.first() {
-        let img = paint::canvas::rasterize_canvas_from(cv, None, &HashMap::new(), prefix);
+        let images = state.image_readbacks.borrow();
+        let sources = images
+            .iter()
+            .filter_map(|(&id, image)| match image {
+                crate::ImageReadback::Clean(frame) => Some((id, frame.rgba())),
+                crate::ImageReadback::Restricted => None,
+            })
+            .collect();
+        let font = crate::host_context::canvas_font();
+        let img = paint::canvas::rasterize_canvas_from(
+            cv,
+            font.as_deref().map(|f| f as &dyn paint::GlyphRasterizer),
+            &sources,
+            prefix,
+        );
         crop(
             out,
             size,
@@ -143,6 +210,24 @@ fn read_into(
     }
     Ok(())
 }
+// A canvas used by drawImage can be detached or change before the next
+// paint. Resolve its current bitmap while recording the command. Restricted
+// canvases keep the existing node-backed path and never expose bytes to JS.
+pub(super) fn snapshot(ctx: &mut Ctx, source: &Value) -> Js<Option<Vec<u8>>> {
+    let context = ctx.member_get(source, "__ctx2d")?;
+    if !context.boolean_value(ctx) || restricted(ctx, &context) {
+        return Ok(None);
+    }
+    let [w, h] = dimensions(ctx, source)?;
+    if w <= 0 || h <= 0 {
+        return Ok(None);
+    }
+    let size = [w as usize, h as usize];
+    let mut out = buffer(ctx, size[0], size[1])?;
+    read_into(ctx, &context, None, &mut out, size, [0, 0])?;
+    Ok(Some(out))
+}
+
 pub(super) fn bitmap(ctx: &mut Ctx, obj: &Value, w: i32, h: i32) -> Js {
     let size = [w.max(1) as usize, h.max(1) as usize];
     let mut out = buffer(ctx, size[0], size[1])?;
@@ -150,6 +235,7 @@ pub(super) fn bitmap(ctx: &mut Ctx, obj: &Value, w: i32, h: i32) -> Js {
     typed(ctx, &out)
 }
 fn image(ctx: &mut Ctx, obj: &Value, w: i32, h: i32, data: Value) -> Js {
+    webgl::lifetime::mark(ctx, obj, "ImageData");
     for (k, v) in [
         ("width", Num(w.max(1) as f64)),
         ("height", Num(h.max(1) as f64)),
@@ -277,7 +363,7 @@ pub(super) fn run(ctx: &mut Ctx, obj: &Value, d: &Shared, op: &str, args: &[Valu
         bitmap::convert(&mut out, &source, dest);
     }
     let data = typed(ctx, &out)?;
-    let result = Value::Obj(ctx.new_object());
+    let result = instance(ctx, "ImageData")?;
     image(ctx, &result, w, h, data)?;
     ctx.member_set(&result, "colorSpace", Value::str(dest))?;
     Ok(result)
