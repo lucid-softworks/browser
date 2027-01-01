@@ -6973,6 +6973,32 @@ mod tests {
     }
 
     #[test]
+    fn row_lanes_advance_by_image_width_after_percentage_height_resolves() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid-lanes;width:400px;grid-template-rows:50px;gap:10px",
+        );
+        let canvas = doc.append_element(grid, "canvas");
+        set_attr(&mut doc, canvas, "style", "height:100%;width:auto");
+        let next = doc.append_element(grid, "div");
+        set_attr(&mut doc, next, "style", "width:20px");
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let rect = |id| {
+            find_box(&root, &|b| b.node == Some(id))
+                .unwrap()
+                .dimensions
+                .content
+        };
+        assert_eq!(rect(canvas).width, 100.);
+        assert_eq!(rect(next).x - rect(canvas).x, 110.);
+    }
+
+    #[test]
     fn automatic_grid_canvas_transfers_percentage_constraints_across_axes() {
         for (constraint, expected) in [
             ("max-width:50%", (150., 75.)),

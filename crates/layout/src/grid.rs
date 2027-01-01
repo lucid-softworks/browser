@@ -204,6 +204,58 @@ fn orthogonal_contribution(
 
 /// Resolve a specified width or a non-stretching fit-content width into a content
 /// width. Use the same conversion for row measurement and final placement.
+fn transferred_image_width(
+    child: &LayoutBox,
+    ccs: &style::ComputedStyle,
+    cs: &style::ComputedStyle,
+    w: f32,
+    h: f32,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> Option<f32> {
+    // Explicit stretch on one axis of a replaced item transfers its
+    // definite size through the natural ratio to an automatic other axis.
+    if matches!(child.content, BoxContent::Image(_))
+        && (!child.style.svg_no_ratio || child.style.auto_image_ratio.is_some())
+        && ccs.width.is_none()
+        && ccs.width_pct.is_none()
+        && item_alignment(ccs, cs, true) != "stretch"
+        && child.dimensions.content.height > 0.
+    {
+        let d = &child.dimensions;
+        let edges_v = d.margin.top
+            + d.margin.bottom
+            + d.border.top
+            + d.border.bottom
+            + d.padding.top
+            + d.padding.bottom;
+        let ratio = child
+            .style
+            .auto_image_ratio
+            .unwrap_or(child.dimensions.content.width / child.dimensions.content.height);
+        let height = ccs
+            .height_pct
+            .map(|pct| pct * h + ccs.height_pct_offset)
+            .or_else(|| {
+                (ccs.height.is_none()
+                    && item_alignment(ccs, cs, false) == "stretch"
+                    && !ccs.margin_auto[0]
+                    && !ccs.margin_auto[2])
+                    .then_some(h - edges_v)
+            })
+            .or_else(|| {
+                // A block-axis constraint can also change the natural
+                // width of an auto-sized replaced element.
+                let natural = child.dimensions.content.height;
+                let clamped = clamp_height(child, natural, h, styles);
+                (ccs.height.is_none() && clamped != natural).then_some(clamped)
+            });
+        let height = clamp_height(child, height?.max(0.), h, styles);
+        Some(clamp_width(child, height * ratio, w, styles))
+    } else {
+        None
+    }
+}
+
 fn grid_item_width(
     child: &mut LayoutBox,
     cs: &style::ComputedStyle,
@@ -3008,6 +3060,17 @@ pub(crate) fn layout_grid(
                 track_reverse,
             );
             let d = &child.dimensions;
+            // A percentage block size is now definite. Advance by the
+            // transferred width that the image will actually occupy.
+            let width = if matches!(child.content, BoxContent::Image(_)) {
+                let h = row_heights[row..row + p.row_span].iter().sum::<f32>()
+                    + cs.row_gap * (p.row_span - 1) as f32;
+                style_of(child, styles)
+                    .and_then(|s| transferred_image_width(child, s, &cs, content.width, h, styles))
+                    .unwrap_or(width)
+            } else {
+                width
+            };
             let outer = width
                 + d.margin.left
                 + d.margin.right
@@ -3295,42 +3358,10 @@ pub(crate) fn layout_grid(
                 cw = clamp_width(child, width.max(0.), w, styles);
             }
         }
-        // Explicit stretch on one axis of a replaced item transfers its
-        // definite size through the natural ratio to an automatic other axis.
-        if matches!(child.content, BoxContent::Image(_))
-            && (!child.style.svg_no_ratio || child.style.auto_image_ratio.is_some())
-            && ccs.width.is_none()
-            && ccs.width_pct.is_none()
-            && item_alignment(&ccs, &cs, true) != "stretch"
-            && child.dimensions.content.height > 0.
-        {
-            let ratio = child
-                .style
-                .auto_image_ratio
-                .unwrap_or(child.dimensions.content.width / child.dimensions.content.height);
-            let height = ccs
-                .height_pct
-                .map(|pct| pct * h + ccs.height_pct_offset)
-                .or_else(|| {
-                    (ccs.height.is_none()
-                        && item_alignment(&ccs, &cs, false) == "stretch"
-                        && !ccs.margin_auto[0]
-                        && !ccs.margin_auto[2])
-                        .then_some(h - edges_v)
-                })
-                .or_else(|| {
-                    // A block-axis constraint can also change the natural
-                    // width of an auto-sized replaced element.
-                    let natural = child.dimensions.content.height;
-                    let clamped = clamp_height(child, natural, h, styles);
-                    (ccs.height.is_none() && clamped != natural).then_some(clamped)
-                });
-            if let Some(height) = height {
-                let height = clamp_height(child, height.max(0.), h, styles);
-                cw = clamp_width(child, height * ratio, w, styles);
-                if ccs.margin_auto[1] || ccs.margin_auto[3] {
-                    resolve_block_margins(child, styles, w, cw, true);
-                }
+        if let Some(width) = transferred_image_width(child, &ccs, &cs, w, h, styles) {
+            cw = width;
+            if ccs.margin_auto[1] || ccs.margin_auto[3] {
+                resolve_block_margins(child, styles, w, cw, true);
             }
         }
         let m = child.dimensions.margin;
