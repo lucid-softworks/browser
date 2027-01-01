@@ -1184,6 +1184,7 @@ pub(crate) fn compose_background(
     let w = box_w.clamp(1, 8192);
     let h = box_h.clamp(1, 8192);
     let mut image = DecodedImage {
+        half: Default::default(),
         vector_ratio: None,
         svg_bytes: None,
         animation: None,
@@ -1254,6 +1255,74 @@ fn filtered_pixel(src: &DecodedImage, x: Sample, y: Sample) -> [u8; 4] {
     [channel(0), channel(1), channel(2), alpha as u8]
 }
 
+impl DecodedImage {
+    // Select the largest power-of-two reduction that leaves at least one
+    // source texel per destination pixel along both axes. Only immutable
+    // rasters share the reduction chain across paints.
+    fn mip_for(&self, width: f32, height: f32) -> &Self {
+        if self.animation.is_some() || self.svg_bytes.is_some() || width <= 0. || height <= 0. {
+            return self;
+        }
+        let mut image = self;
+        while image.w >= 2
+            && image.h >= 2
+            && (image.w / 2) as f32 >= width
+            && (image.h / 2) as f32 >= height
+        {
+            image = image
+                .half
+                .get_or_init(|| std::sync::Arc::new(image.reduce_half()));
+        }
+        image
+    }
+
+    fn reduce_half(&self) -> Self {
+        let (w, h) = (self.w / 2, self.h / 2);
+        let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+        // Odd dimensions use an overlapping 1:2:1 kernel to include both
+        // edge texels without shifting the center of the image.
+        let kernel = |n: u32| -> &[u32] {
+            if n.is_multiple_of(2) {
+                &[1, 1]
+            } else {
+                &[1, 2, 1]
+            }
+        };
+        let (kx, ky) = (kernel(self.w), kernel(self.h));
+        let weight = kx.iter().sum::<u32>() * ky.iter().sum::<u32>();
+        let stride = self.w as usize * 4;
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let offset = y * 2 * stride + x * 8;
+                let mut sum = [0u32; 4];
+                for (j, &wy) in ky.iter().enumerate() {
+                    for (i, &wx) in kx.iter().enumerate() {
+                        let pos = offset + j * stride + i * 4;
+                        let alpha = u32::from(self.rgba[pos + 3]) * wx * wy;
+                        for (acc, &channel) in sum[..3].iter_mut().zip(&self.rgba[pos..pos + 3]) {
+                            *acc += alpha * u32::from(channel);
+                        }
+                        sum[3] += alpha;
+                    }
+                }
+                for c in &sum[..3] {
+                    rgba.push((c / sum[3].max(1)) as u8);
+                }
+                rgba.push((sum[3] / weight) as u8);
+            }
+        }
+        Self {
+            w,
+            h,
+            rgba,
+            half: Default::default(),
+            animation: None,
+            svg_bytes: None,
+            vector_ratio: None,
+        }
+    }
+}
+
 /// Filter only the visible part of the destination. The full-size target may
 /// be a sprite sheet or extend well beyond the viewport with object-fit:cover.
 pub(crate) fn scaled_pixels(
@@ -1265,6 +1334,7 @@ pub(crate) fn scaled_pixels(
     if visible.w <= 0 || visible.h <= 0 {
         return Vec::new();
     }
+    let src = src.mip_for(target.w as f32, target.h as f32);
     let scale_x = src.w as f32 / target.w as f32;
     let scale_y = src.h as f32 / target.h as f32;
     // A cover crop defines a source subrectangle. Extend its edge texels
@@ -1375,6 +1445,11 @@ fn paint_background_layer(
     }
     // Compute scale once. At natural size the ratio must be exactly one,
     // otherwise dividing before multiplying can sample the preceding row.
+    let src = if source.is_svg {
+        src.as_ref()
+    } else {
+        src.mip_for(tw, th)
+    };
     let scale_x = src.w as f32 / tw;
     let scale_y = src.h as f32 / th;
     let filter = !source.is_svg && (scale_x != 1. || scale_y != 1.);
@@ -1485,6 +1560,7 @@ pub(crate) fn rasterize_mask_coverage(
             match svg_id {
                 Some(id) => svg::rasterize_svg(&doc, id, out_w, out_h, font, None),
                 None => DecodedImage {
+                    half: Default::default(),
                     vector_ratio: None,
                     svg_bytes: None,
                     animation: None,
@@ -1499,6 +1575,7 @@ pub(crate) fn rasterize_mask_coverage(
             let mut rgba = vec![0u8; (out_w * out_h * 4) as usize];
             if img.w == 0 || img.h == 0 {
                 return DecodedImage {
+                    half: Default::default(),
                     vector_ratio: None,
                     svg_bytes: None,
                     animation: None,
@@ -1541,6 +1618,7 @@ pub(crate) fn rasterize_mask_coverage(
                 }
             }
             DecodedImage {
+                half: Default::default(),
                 vector_ratio: None,
                 svg_bytes: None,
                 animation: None,
@@ -1767,6 +1845,37 @@ mod background_tests {
     use super::*;
     use style::{BgImage, BgLen, BgRepeat, BgSize};
     #[test]
+    fn thumbnail_filter_averages_stripes_and_preserves_odd_edges() {
+        let mut image = DecodedImage {
+            half: Default::default(),
+            vector_ratio: None,
+            svg_bytes: None,
+            animation: None,
+            w: 8,
+            h: 8,
+            rgba: [255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255].repeat(16),
+        };
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 2,
+            h: 2,
+        };
+        assert_eq!(
+            scaled_pixels(&image, rect, rect, rect),
+            [63, 0, 0, 255].repeat(4)
+        );
+        assert!(std::ptr::eq(image.mip_for(2., 2.), image.mip_for(2., 2.)));
+        assert!(std::ptr::eq(image.mip_for(5., 2.), &image));
+        image.half.take();
+        image.w = 3;
+        image.h = 3;
+        image.rgba = [0, 255, 0, 0].repeat(9);
+        image.rgba[32..].copy_from_slice(&[255, 0, 0, 255]);
+        assert_eq!(image.mip_for(1., 1.).rgba, [255, 0, 0, 15]);
+    }
+
+    #[test]
     fn scaled_raster_background_filters_at_pixel_centers_in_premultiplied_alpha() {
         let source = ImageSource {
             is_svg: false,
@@ -1774,6 +1883,7 @@ mod background_tests {
             vector: None,
             ratio: Some(1.),
             bitmap: std::sync::Arc::new(DecodedImage {
+                half: Default::default(),
                 vector_ratio: None,
                 svg_bytes: None,
                 animation: None,

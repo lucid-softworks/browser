@@ -76,6 +76,8 @@ pub struct Favicon {
 /// A decoded raster image ready to blit: straight-alpha RGBA8 pixels plus dimensions.
 #[derive(Clone)]
 struct DecodedImage {
+    /// Lazily filtered half-size raster, shared across paints.
+    half: std::sync::OnceLock<std::sync::Arc<DecodedImage>>,
     /// SVG with a viewBox but neither intrinsic dimension. The sampled
     /// bitmap size must not become its natural CSS width and height.
     vector_ratio: Option<f32>,
@@ -11132,6 +11134,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fractional_image_widths_snap_both_fitted_edges() {
+        let e = load_rendered(
+            r#"<style>body{background:white;margin:0}
+            img{position:absolute;top:0;left:15.5px;width:12.5px;height:12.5px;object-fit:cover}
+            </style><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8'%3E%3Crect width='8' height='8' fill='blue'/%3E%3C/svg%3E">"#,
+            "fractional-image-width.html",
+            60,
+            40,
+        );
+        assert_eq!(px_at(&e, 15, 6), (255, 255, 255));
+        assert_eq!(px_at(&e, 16, 6), (0, 0, 255));
+        assert_eq!(px_at(&e, 27, 6), (0, 0, 255));
+        assert_eq!(px_at(&e, 28, 6), (255, 255, 255));
     }
 
     #[test]

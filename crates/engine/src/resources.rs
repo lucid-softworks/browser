@@ -2058,6 +2058,7 @@ pub(crate) fn decode_image(bytes: &[u8]) -> Option<DecodedImage> {
     }
     let rgba = dynimg.into_rgba8();
     Some(DecodedImage {
+        half: Default::default(),
         vector_ratio: None,
         svg_bytes: None,
         animation: None,
@@ -2505,6 +2506,7 @@ fn decode_svg_object(bytes: &[u8], base: &str) -> Option<DecodedImage> {
         backdrop[o + 3] = (fa + ba * (255 - fa) / 255).min(255) as u8;
     }
     Some(DecodedImage {
+        half: Default::default(),
         vector_ratio: None,
         svg_bytes: None,
         animation: None,
@@ -2625,6 +2627,7 @@ pub(crate) fn decode_jxl(bytes: &[u8]) -> Option<DecodedImage> {
         rgba.extend_from_slice(&[r, g, b, a]);
     }
     Some(DecodedImage {
+        half: Default::default(),
         vector_ratio: None,
         svg_bytes: None,
         animation: None,
@@ -3128,6 +3131,7 @@ mod image_budget_tests {
             rgba: vec![0; 4],
             w: 1,
             h: 1,
+            half: Default::default(),
             vector_ratio: None,
             svg_bytes: None,
             animation: None,

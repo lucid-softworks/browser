@@ -11,6 +11,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<DecodedImage> {
         return truncated_still(bytes);
     };
     Some(DecodedImage {
+        half: Default::default(),
         vector_ratio: None,
         svg_bytes: None,
         animation: None,
@@ -58,6 +59,7 @@ fn truncated_still(bytes: &[u8]) -> Option<DecodedImage> {
         return None;
     }
     Some(DecodedImage {
+        half: Default::default(),
         vector_ratio: None,
         svg_bytes: None,
         animation: None,

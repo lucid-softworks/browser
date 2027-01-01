@@ -129,6 +129,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<DecodedImage> {
     stream.draw()?;
     if stream.at_end {
         return Some(DecodedImage {
+            half: Default::default(),
             vector_ratio: None,
             svg_bytes: None,
             animation: None,
@@ -145,6 +146,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<DecodedImage> {
         start: Instant::now(),
     });
     Some(DecodedImage {
+        half: Default::default(),
         vector_ratio: None,
         svg_bytes: None,
         animation,

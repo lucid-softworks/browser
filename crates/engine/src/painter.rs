@@ -262,6 +262,21 @@ pub(crate) fn xf_rect(xf: &Affine, x: f32, y: f32, w: f32, h: f32) -> Rect {
     }
 }
 
+// Replaced content snaps the fitted edges, not the size in isolation. Adjacent
+// images with a fractional width must agree on the same shared device pixel.
+fn image_rect(xf: &Affine, x: f32, y: f32, w: f32, h: f32) -> Rect {
+    let (left, top) = xf.apply(x, y);
+    let (right, bottom) = xf.apply(x + w, y + h);
+    let x = left.round() as i32;
+    let y = top.round() as i32;
+    Rect {
+        x,
+        y,
+        w: (right.round() as i32).saturating_sub(x),
+        h: (bottom.round() as i32).saturating_sub(y),
+    }
+}
+
 fn filter_rgb(mut rgb: [f32; 3], filters: &[style::ColorMatrix]) -> [f32; 3] {
     for m in filters {
         rgb = m.map(|[r, g, b, k]| (r * rgb[0] + g * rgb[1] + b * rgb[2] + k).clamp(0., 1.));
@@ -1287,7 +1302,7 @@ pub(crate) fn paint_box_opacity(
 
         // (d) Replaced image content: blit the decoded pixels into the content rect, scaled.
         if let layout::BoxContent::Image(node) = &b.content {
-            let dst = xf_rect(xf, content.x, content.y, content.width, content.height);
+            let dst = image_rect(xf, content.x, content.y, content.width, content.height);
             let transformed = !axis || xf.a < 0. || xf.d < 0.;
             if transformed || dst.y < clip_bottom as i32 {
                 // A <canvas> resolves to its rasterized display-list bitmap, an inline <svg> to its
@@ -1323,11 +1338,8 @@ pub(crate) fn paint_box_opacity(
                         };
                         let mut target = dst;
                         if b.style.image_fit.is_some() && dst.w > 0 && dst.h > 0 {
-                            let (x, y, w, h) = image_target(b, img, dst.w as f32, dst.h as f32);
-                            target.w = w.round() as i32;
-                            target.h = h.round() as i32;
-                            target.x += x.round() as i32;
-                            target.y += y.round() as i32;
+                            let (x, y, w, h) = image_target(b, img, content.width, content.height);
+                            target = image_rect(xf, content.x + x, content.y + y, w, h);
                             fb.clip = Some(intersect_clip(saved, dst));
                         }
                         let plain = opacity >= 0.999 && b.style.image_filters.is_none();

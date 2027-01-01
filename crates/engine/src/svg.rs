@@ -639,6 +639,7 @@ pub(crate) fn rasterize_with_ids(
         }
         _ => {
             return DecodedImage {
+                half: Default::default(),
                 vector_ratio: None,
                 svg_bytes: None,
                 animation: None,
@@ -703,6 +704,7 @@ pub(crate) fn rasterize_with_ids(
     }
 
     DecodedImage {
+        half: Default::default(),
         vector_ratio: None,
         svg_bytes: None,
         animation: None,
