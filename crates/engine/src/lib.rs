@@ -1166,6 +1166,41 @@ mod tests {
     }
 
     #[test]
+    fn cssom_accepts_clamp_for_sizes() {
+        let mut e = load_rendered(
+            "<main style='width:300px'><div style='width:clamp(10px, 50%, 200px)'></div></main>",
+            "clamp-size.html",
+            320,
+            200,
+        );
+        // Writing another property must not drop the parsed width.
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const el=document.querySelector('div'),out=[];
+            el.style.color='red';
+            out.push(el.style.width,el.getBoundingClientRect().width);
+            el.style.width='clamp(10px, 50%, 100px)';
+            out.push(el.style.width,el.getBoundingClientRect().width);
+            for(const p of ['width','min-height','max-width','padding-left','border-top-width','flex-basis']){
+                el.style.setProperty(p,'');
+                el.style.setProperty(p,'clamp(1px, 2px, 3px)');
+                out.push(el.style.getPropertyValue(p));
+            }
+            el.style.width='clamp(none, 2em, 3rem)';
+            out.push(el.style.width);
+            for(const bad of ['clamp(1px, 2px)','clamp(1px, 2, 3px)','clamp(1s, 2s, 3s)','clamp(1px, none, 3px)']){
+                el.style.width=bad;
+                out.push(el.style.width,CSS.supports('width',bad));
+            }
+            return out.join('|');
+        })()"#
+            ),
+            "clamp(10px, 50%, 200px)|150|clamp(10px, 50%, 100px)|100|calc(2px)|calc(2px)|calc(2px)|calc(2px)|calc(2px)|calc(2px)|clamp(none, 2em, 3rem)|clamp(none, 2em, 3rem)|false|clamp(none, 2em, 3rem)|false|clamp(none, 2em, 3rem)|false|clamp(none, 2em, 3rem)|false"
+        );
+    }
+
+    #[test]
     fn progress_folds_constants_and_defers_relative_lengths() {
         let mut e = load_rendered("<div></div>", "css-progress.html", 320, 200);
         assert_eq!(
