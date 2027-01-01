@@ -1822,7 +1822,11 @@ pub(crate) fn layout_grid(
         // minimum and preferred sizes can still exceed that maximum.
         let min = match track {
             Auto | AutoCapped(_) if cyclic_image => floor,
-            AutoCapped(limit) if !definite => min.min(limit).max(floor),
+            AutoCapped(limit) if !definite => {
+                let d = &child.dimensions;
+                let decoration = d.padding.left + d.padding.right + d.border.left + d.border.right;
+                min.min(limit).max(floor).max(decoration)
+            }
             _ => min,
         };
         minima[p.col] = minima[p.col].max(min + edges);
