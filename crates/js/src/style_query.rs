@@ -860,6 +860,30 @@ pub(crate) fn resolved_property(
                         cs.display,
                         style::Display::Grid | style::Display::InlineGrid
                     ) {
+                        // Intrinsic auto-repeat is restricted to grid lanes.
+                        let tracks = if columns {
+                            &cs.grid_template_columns
+                        } else {
+                            &cs.grid_template_rows
+                        };
+                        if cs.grid_patterns[usize::from(!columns)]
+                            .as_ref()
+                            .and_then(|p| p.repeat.as_ref())
+                            .and_then(|(range, _)| tracks.get(range.clone()))
+                            .is_some_and(|body| {
+                                body.iter().any(|t| {
+                                    matches!(
+                                        t,
+                                        style::TrackSize::Auto
+                                            | style::TrackSize::MinContent
+                                            | style::TrackSize::MaxContent
+                                            | style::TrackSize::FitContent(_)
+                                    )
+                                })
+                            })
+                        {
+                            return "none".into();
+                        }
                         return cs.get_property(&name);
                     }
                     if let Some(grid) = state.grid_tracks.borrow().get(&n.0) {

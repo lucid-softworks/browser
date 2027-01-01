@@ -417,6 +417,25 @@ pub(crate) fn layout_grid(
         .map(|(i, _)| i)
         .collect();
 
+    // A definite placement before the first explicit line contributes
+    // to implicit tracks only, even during the initial repeat estimate.
+    let participates = |i: usize, columns: bool| {
+        let placement = style_of(&boxx.children[i], styles).and_then(|s| {
+            if columns {
+                s.grid_column
+            } else {
+                s.grid_row
+            }
+        });
+        !matches!(
+            placement,
+            Some(style::GridPlacement {
+                start: None,
+                end: style::GridEnd::Line(1),
+                ..
+            })
+        )
+    };
     // Column tracks: default to a single auto track if unspecified.
     let (mut col_tracks, cols_fit, col_count) = expand_pattern(
         &cs.grid_template_columns,
@@ -426,6 +445,7 @@ pub(crate) fn layout_grid(
         || {
             items
                 .iter()
+                .filter(|&&i| participates(i, !vertical))
                 .map(|&i| intrinsic_width(&boxx.children[i], styles, measurer))
                 .fold(0., f32::max)
         },
@@ -468,6 +488,7 @@ pub(crate) fn layout_grid(
         || {
             items
                 .iter()
+                .filter(|&&i| participates(i, vertical))
                 .map(|&i| crate::flex::intrinsic_cross_height(&boxx.children[i], styles, measurer))
                 .fold(0., f32::max)
         },
@@ -2062,6 +2083,9 @@ fn expand_pattern(
     let mut expanded = tracks[..range.start].to_vec();
     for _ in 0..count {
         expanded.extend(tracks[range.clone()].iter().map(|t| match t {
+            // An auto-placed lane item can occupy any repeated track.
+            // Use its contribution as a floor, then stretch the remaining space.
+            Auto if contribution > 0. => MinAuto(contribution),
             MinContent | MaxContent | FitContent(_) => Px(breadth(t)),
             _ => *t,
         }));
