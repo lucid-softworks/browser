@@ -7464,6 +7464,19 @@ mod tests {
     }
 
     #[test]
+    fn fit_content_grid_includes_gaps_between_implicit_columns() {
+        let rects = grid_item_rects(
+            "display:grid;width:fit-content;column-gap:15px",
+            &[
+                ("grid-column:1;width:30px", ""),
+                ("grid-column:2;width:50px", ""),
+                ("grid-column:1 / 3;grid-row:2", ""),
+            ],
+        );
+        assert_eq!(rects[2].width, 95.);
+    }
+
+    #[test]
     fn implicit_column_adds_to_inline_grid_flex_fraction() {
         let rects = grid_item_rects(
             "display:inline-grid;grid-template-columns:minmax(0,1fr)",

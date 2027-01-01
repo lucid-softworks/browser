@@ -674,7 +674,34 @@ pub(crate) fn intrinsic_columns(
     minimum: bool,
 ) -> Option<f32> {
     use style::TrackSize::*;
-    let tracks = &cs.grid_template_columns;
+    // Definite item positions can establish implicit columns before
+    // fit-content sizing. Include the gutters between those columns.
+    let implicit;
+    let tracks = if cs.width_fit_content
+        && !cs.grid_lanes
+        && cs.grid_template_columns.is_empty()
+        && cs.grid_auto_columns.iter().all(|t| matches!(t, Auto))
+        && !shares_grid_axis(cs, true)
+    {
+        let count = grid
+            .children
+            .iter()
+            .filter(|c| !is_out_of_flow(c, styles))
+            .map(|item| {
+                let (start, span) =
+                    placement_to_cell(style_of(item, styles).and_then(|s| s.grid_column), 0);
+                start.unwrap_or(0) + span
+            })
+            .max()
+            .unwrap_or(0);
+        if !(2..=style::MAX_GRID_TRACKS).contains(&count) {
+            return None;
+        }
+        implicit = vec![Auto; count];
+        &implicit
+    } else {
+        &cs.grid_template_columns
+    };
     let count = tracks.len();
     if cs.grid_lanes
         && count == 0
@@ -2090,7 +2117,7 @@ pub(crate) fn layout_grid(
     // shrink-to-fit estimate. Include the max-content flex fraction
     // before distributing space between explicit and implicit tracks.
     let implicit_flex = flexible
-        && !cs.grid_lanes
+        && !row_lanes
         && !vertical
         && (before_cols > 0 || num_cols > col_start)
         && cs.display == style::Display::InlineGrid

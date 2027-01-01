@@ -320,7 +320,8 @@ pub(crate) fn intrinsic_width_for(
                     .extra_properties
                     .get("grid-auto-flow")
                     .is_some_and(|v| v.starts_with("column")))
-            || (cs.display == style::Display::InlineGrid
+            || ((cs.display == style::Display::InlineGrid
+                || (cs.display == style::Display::Grid && cs.width_fit_content))
                 && boxx
                     .children
                     .iter()
