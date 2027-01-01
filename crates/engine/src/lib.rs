@@ -10046,6 +10046,46 @@ mod tests {
     }
 
     #[test]
+    fn labels_share_the_inline_line_box_by_default() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}label{margin:0 4px}</style>
+            <div>Link<label>•</label>More</div>"#,
+            "browser_inline_label.html",
+            320,
+            120,
+        );
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('label')).display"),
+            "inline"
+        );
+    }
+
+    #[test]
+    fn place_content_centers_a_narrow_flex_child_and_accepts_two_qualified_axes() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}div{display:flex;width:24px;place-content:center}
+            i{width:17px;height:24px}</style><div><i></i></div>"#,
+            "browser_place_content.html",
+            120,
+            80,
+        );
+        let read="(()=>{let e=document.querySelector('div'),s=getComputedStyle(e);return [s.placeContent,s.alignContent,s.justifyContent,e.firstChild.getBoundingClientRect().x].join('|')})()";
+        assert_eq!(e.console_eval(read), "center|center|center|3.5");
+        e.console_eval("document.querySelector('div').style.placeContent='safe center unsafe end'");
+        assert_eq!(
+            e.console_eval(read),
+            "safe center unsafe end|safe center|unsafe end|7"
+        );
+        e.console_eval("document.querySelector('div').style.placeContent='center invalid'");
+        assert_eq!(
+            e.console_eval(read),
+            "safe center unsafe end|safe center|unsafe end|7"
+        );
+        e.console_eval("document.querySelector('div').style.placeContent='baseline'");
+        assert_eq!(e.console_eval(read), "baseline start|baseline|start|0");
+    }
+
+    #[test]
     fn svg_cascaded_paints_retain_alpha_over_presentation_attributes() {
         let mut e = load_rendered(
             r##"<!DOCTYPE html><style>body{margin:0}svg{display:block}

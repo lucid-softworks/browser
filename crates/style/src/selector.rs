@@ -2895,7 +2895,6 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          input::placeholder, textarea::placeholder { color: #757575 }
          input[type=submit], input[type=reset], input[type=button], button { background-color: #efefef; padding: 2px 8px }
          input[type=file] { background-color: #efefef; padding: 1px 2px }
-         input[type=checkbox], input[type=radio], input[type=range], input[type=color], progress, meter { border: 0; padding: 0; background-color: transparent }
-         label { display: inline-block }";
+         input[type=checkbox], input[type=radio], input[type=range], input[type=color], progress, meter { border: 0; padding: 0; background-color: transparent }";
     css::parse(&sheet.replace("{TEXT}", &text))
 }

@@ -63,6 +63,29 @@ fn parse_content_value(val: &str, justify: bool) -> Option<String> {
     None
 }
 
+/// Parse both axes together so an invalid second position cannot change
+/// the first longhand. A safety qualifier belongs to the following position.
+pub fn parse_place_content(value: &str) -> Option<[String; 2]> {
+    let value = value.trim();
+    let lower = value.to_ascii_lowercase();
+    if matches!(lower.as_str(), "initial" | "inherit" | "unset") {
+        return Some([lower.clone(), lower]);
+    }
+    if let Some(align) = parse_content_value(value, false) {
+        let justify = if align == "baseline" {
+            "start".to_string()
+        } else {
+            parse_content_value(value, true)?
+        };
+        return Some([align, justify]);
+    }
+    value.match_indices(char::is_whitespace).find_map(|(i, _)| {
+        let align = parse_content_value(&value[..i], false)?;
+        let justify = parse_content_value(&value[i..], true)?;
+        Some([align, justify])
+    })
+}
+
 fn content_layout_value(value: &str) -> Option<JustifyContent> {
     let position = value.split_whitespace().last().unwrap_or("normal");
     match value {
@@ -3060,6 +3083,21 @@ pub(crate) fn apply_declaration(
                 }
             }
         }
+        "place-content" => {
+            if let Some([align, justify]) = parse_place_content(val) {
+                for (property, value) in [("align-content", align), ("justify-content", justify)] {
+                    apply_declaration(
+                        style,
+                        property,
+                        &value,
+                        parent,
+                        current_color,
+                        inherited_color,
+                        base,
+                    );
+                }
+            }
+        }
         "justify-content" => {
             let lower = val.trim().to_ascii_lowercase();
             let computed = match lower.as_str() {
@@ -3068,9 +3106,8 @@ pub(crate) fn apply_declaration(
                 _ => parse_content_value(val, true),
             };
             if let Some(computed) = computed {
-                if let Some(j) = content_layout_value(&computed) {
-                    style.justify_content = j;
-                }
+                style.justify_content =
+                    content_layout_value(&computed).unwrap_or(JustifyContent::FlexStart);
                 style.justify_content_css = computed;
             }
         }

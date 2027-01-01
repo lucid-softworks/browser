@@ -866,6 +866,8 @@ impl ComputedStyle {
                 self.get_property("flex-direction"),
                 self.get_property("flex-wrap")
             ),
+            "place-content" if self.align_content_css==self.justify_content_css=>self.align_content_css.clone(),
+            "place-content"=>format!("{} {}",self.align_content_css,self.justify_content_css),
             "justify-content" => self.justify_content_css.clone(),
             "align-items" => self.align_items_css.clone(),
             "justify-items" => self.justify_items.clone(),
