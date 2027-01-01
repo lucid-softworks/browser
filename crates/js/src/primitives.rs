@@ -1241,12 +1241,14 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
     let state = host_state(scope);
     crate::forced_layout::ensure_layout_fresh(&state);
     let rect = node.and_then(|n| state.layout_rects.borrow().get(&n.0).copied());
+    let overflow = !matches!(args.get(1), Value::Bool(false));
+    let path = if overflow { None } else { node };
     // Client box uses the laid-out padding box, including automatic and flex sizes.
     // `clientWidth`/`clientHeight` exclude borders/scrollbars, so they cannot reuse the border-box
     // `ow`/`oh`.
     let client_box = node.and_then(|n| {
         rect.map(|(_, _, w, h)| {
-            with_cascade_map(&state, |_doc, map| {
+            crate::style_query::with_metric_styles(&state, path, |_doc, map| {
                 map.get(&n).map_or((w, h, 0., 0.), |cs| {
                     (
                         (w - cs.border.left - cs.border.right).max(0.0).round(),
@@ -1264,7 +1266,7 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
             // No laid-out box yet (the engine hasn't re-laid-out since the style change). Synthesize
             // a border box from the cascade so reads like `clientHeight` reflect explicit sizes.
             match node.and_then(|n| {
-                with_cascade_map(&state, |_doc, map| {
+                crate::style_query::with_metric_styles(&state, path, |_doc, map| {
                     // Hidden elements generate no boxes, regardless of padding and borders.
                     map.get(&n).filter(|cs| !cs.display_none).map(|cs| {
                         let bw = cs.width.unwrap_or(0.0)
@@ -1310,7 +1312,6 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
         });
     // Offset and client getters never need a walk of the composed subtree.
     // Preserve the full result for callers that request all metrics.
-    let overflow = !matches!(args.get(1), Value::Bool(false));
     let revision = state.dom_version.get();
     let cached = node.and_then(|id| state.scroll_extents.borrow().get(&id).copied());
     let (sw, sh) = if !overflow {
@@ -1337,7 +1338,7 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                 .get(&owner.0)
                 .copied()
                 .unwrap_or_default();
-            with_cascade_map(&state, |doc, map| {
+            crate::style_query::with_metric_styles(&state, path, |doc, map| {
                 let container = map.get(&owner);
                 let ((leftward, upward), (placed_right, placed_bottom)) =
                     container.map(reversed_scroll_axes).unwrap_or_default();
@@ -1495,7 +1496,7 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
     let mut offset_parent = None;
     let (ol, ot) = {
         let rects = state.layout_rects.borrow();
-        with_cascade_map(&state, |doc, map| {
+        crate::style_query::with_metric_styles(&state, path, |doc, map| {
             let position = node.and_then(|n| map.get(&n)).map(|cs| cs.position);
             let mut cur = node
                 .filter(|_| rect.is_some() && !is_root)

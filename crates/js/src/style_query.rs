@@ -302,7 +302,20 @@ pub(crate) fn with_cascade_map<R>(
     state: &HostState,
     f: impl FnOnce(&dom::Document, &HashMap<dom::NodeId, style::ComputedStyle>) -> R,
 ) -> R {
-    ensure_cascade(state, CascadeScope::Document);
+    with_metric_styles(state, None, f)
+}
+
+/// Offset and client geometry only inspect the element and its ancestors.
+/// Overflow measurements also walk descendants and need the document map.
+pub(crate) fn with_metric_styles<R>(
+    state: &HostState,
+    path: Option<dom::NodeId>,
+    f: impl FnOnce(&dom::Document, &HashMap<dom::NodeId, style::ComputedStyle>) -> R,
+) -> R {
+    ensure_cascade(
+        state,
+        path.map_or(CascadeScope::Document, CascadeScope::Element),
+    );
     let cache = state.computed_cache.borrow();
     let map = cache
         .as_ref()
@@ -1480,6 +1493,50 @@ mod cascade_tests {
                 Some("label observer")
             )
         });
+    }
+
+    #[test]
+    fn fresh_dimensions_use_snapshot_and_only_style_positioned_ancestors() {
+        use crate::*;
+        let mut engine = lumen::Engine::new();
+        let ctx = engine.ctx();
+        let doc = html::parse(&format!(
+            r#"<!doctype html><html><body><section style="position:relative;border:2px solid"><div id="box" style="width:30px;height:20px;border:1px solid"></div></section>{}</body></html>"#,
+            "<aside></aside>".repeat(1100)
+        ));
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        install_host_state(ctx, state.clone());
+        install_browser_environment(ctx, "https://example.test/").unwrap();
+        let read = |ctx: &mut Ctx, src: &str| eval_source(ctx, src, "<test>").value.unwrap();
+        read(
+            ctx,
+            "const box=document.getElementById('box');box.getBoundingClientRect().width",
+        );
+        // Simulate a frame supplied by the engine without a script-side cascade.
+        state.computed_cache.borrow_mut().take();
+        assert_eq!(
+            read(
+                ctx,
+                "[box.offsetWidth,box.offsetHeight,document.documentElement.scrollHeight>0].join()"
+            ),
+            "32,22,true"
+        );
+        assert!(state.computed_cache.borrow().is_none());
+        assert_eq!(
+            read(
+                ctx,
+                "[box.clientWidth,box.clientTop,box.offsetParent===box.parentNode].join()"
+            ),
+            "30,1,true"
+        );
+        assert!(state.computed_cache.borrow().as_ref().unwrap().styles.len() < 10);
+        assert_eq!(
+            read(
+                ctx,
+                "box.style.width='56px';[box.offsetWidth,box.clientWidth].join()"
+            ),
+            "58,56"
+        );
     }
 
     #[test]

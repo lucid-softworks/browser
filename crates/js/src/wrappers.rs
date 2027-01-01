@@ -848,13 +848,37 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
                     let (width, height, _) = device_metrics();
                     return Ok(Value::Num(if field == "cw" { width } else { height }));
                 }
-                if matches!(field, "ow" | "oh") {
+                if matches!(field, "ow" | "oh" | "sw" | "sh") {
                     let _host = environment::enter_host(ctx);
-                    if let Some((width, height)) = node_id(ctx, &id)
-                        .and_then(|n| crate::forced_layout::isolated_size(&host_state(ctx), n))
-                    {
-                        let size = if field == "ow" { width } else { height };
-                        return Ok(Value::Num(size.round() as f64));
+                    let state = host_state(ctx);
+                    if let Some(n) = node_id(ctx, &id) {
+                        let offset = matches!(field, "ow" | "oh");
+                        if offset {
+                            if let Some((width, height)) =
+                                crate::forced_layout::isolated_size(&state, n)
+                            {
+                                let size = if field == "ow" { width } else { height };
+                                return Ok(Value::Num(size.round() as f64));
+                            }
+                        }
+                        // Border-box sizes and viewport overflow are already in
+                        // the layout snapshot. Neither needs offsetParent styles.
+                        if offset || environment::scroll::viewport_owner(ctx, n) {
+                            crate::forced_layout::ensure_layout_fresh(&state);
+                            if let Some(&(_, _, w, h)) = state.layout_rects.borrow().get(&n.0) {
+                                let size = match field {
+                                    "ow" => w,
+                                    "oh" => h,
+                                    "sw" => state.doc_width.get().max(w),
+                                    _ => state.doc_height.get().max(h),
+                                }
+                                .round();
+                                // Keep the existing document/body fallback for zero sizes.
+                                if size != 0. {
+                                    return Ok(Value::Num(size as f64));
+                                }
+                            }
+                        }
                     }
                 }
                 let metrics = host_get(ctx, "__elemMetrics");
