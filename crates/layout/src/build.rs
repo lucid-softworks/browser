@@ -315,6 +315,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
     }
     let drop_shadow = cs.opaque_drop_shadow();
     PaintStyle {
+        fixed: cs.position == style::Position::Fixed,
         color: cs.color,
         color_alpha: cs.color_alpha,
         text_shadows: cs.text_shadows.clone(),

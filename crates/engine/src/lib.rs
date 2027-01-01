@@ -2084,6 +2084,37 @@ mod tests {
     }
 
     #[test]
+    fn fixed_gradient_composites_over_scrolling_background() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0;background:#7289fc;height:2000px}
+            section{position:fixed;inset:0;overflow:hidden}
+            article{height:256px;background:linear-gradient(transparent,rgba(0,0,0,.6))}
+            </style><section><article></article></section>"#,
+            "fixed-gradient.html",
+            100,
+            300,
+        );
+        let fb = e.render();
+        // Each row of the transparent surface has one 8-bit alpha value.
+        // Check a full dither period, including rows near stop boundaries.
+        for (y, rgb) in [
+            (4, [112, 135, 249]),
+            (7, [112, 134, 248]),
+            (10, [111, 133, 246]),
+            (70, [95, 114, 210]),
+            (129, [79, 95, 176]),
+            (255, [45, 55, 101]),
+            (270, [114, 137, 252]),
+        ] {
+            for x in 0..8 {
+                let i = y * fb.stride as usize + 4 * x;
+                assert_eq!(&fb.pixels[i..i + 3], &rgb, "at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
     fn gradient_layers_keep_their_individual_painting_areas() {
         let mut e = load_rendered(
             r#"<!doctype html><style>body{margin:0}

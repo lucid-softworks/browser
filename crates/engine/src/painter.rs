@@ -629,7 +629,22 @@ pub(crate) fn paint_box_opacity(
     let filters = extras
         .and_then(|e| e.group_filters.as_deref())
         .unwrap_or_default();
-    let layer = if !filters.is_empty() {
+    // A fixed, clipped stacking context with a fade can paint into its own
+    // transparent surface. Quantize coverage there before compositing it
+    // with the scrolling backdrop, as in the layered renderer.
+    fn contains_gradient(b: &layout::LayoutBox) -> bool {
+        b.style
+            .extras
+            .as_deref()
+            .is_some_and(|e| e.background_gradient.is_some())
+            || b.children.iter().any(contains_gradient)
+    }
+    let isolate = !surface_root
+        && b.style.fixed
+        && b.style.clips_overflow
+        && contains_gradient(b)
+        && !surfaces::reads_backdrop(b);
+    let layer = if !filters.is_empty() || isolate {
         let viewport = Rect {
             x: 0,
             y: 0,
@@ -1811,6 +1826,17 @@ impl Backdrop {
                 let alpha = pixel[3];
                 if alpha == 0 {
                     pixel.copy_from_slice(old);
+                    continue;
+                }
+                if filters.is_empty() {
+                    if alpha != 255 {
+                        // Match the 8-bit source-over scale used for solid fills.
+                        let scale = 256 - u16::from(alpha);
+                        for i in 0..4 {
+                            pixel[i] =
+                                pixel[i].saturating_add(((u16::from(old[i]) * scale) >> 8) as u8);
+                        }
+                    }
                     continue;
                 }
                 // Unpremultiply before applying offsets and clamping each

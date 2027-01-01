@@ -69,6 +69,7 @@ pub enum ImageFit {
 /// painter never has to re-consult the style map.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaintStyle {
+    pub fixed: bool,
     pub color: (u8, u8, u8),
     pub color_alpha: u8,
     pub text_fill: Option<style::Rgba>,
@@ -220,6 +221,7 @@ pub struct PaintExtras {
 impl Default for PaintStyle {
     fn default() -> Self {
         PaintStyle {
+            fixed: false,
             color: (0, 0, 0),
             color_alpha: 255,
             text_fill: None,
