@@ -100,9 +100,21 @@ impl Source {
                 ctx,
                 src,
                 "__bitmapSnapshot",
-                &[Value::str(dest.unwrap_or("none")), Bool(true)],
+                &[Value::str(dest.unwrap_or("none"))],
             )?;
-            primitives::base64_decode(&encoded.to_rust_string_lossy(ctx)).unwrap_or_default()
+            let mut pixels =
+                primitives::base64_decode(&encoded.to_rust_string_lossy(ctx)).unwrap_or_default();
+            // Canvas snapshots are straight RGBA. ImageBitmap selects its alpha
+            // representation at creation, independently of WebGL unpack flags.
+            if flag(ctx, src, "__bitmapPremultiplied")? {
+                for pixel in pixels.chunks_exact_mut(4) {
+                    let alpha = u16::from(pixel[3]);
+                    for channel in &mut pixel[..3] {
+                        *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+                    }
+                }
+            }
+            pixels
         } else if bitmap {
             if ctx
                 .typed_array_raw(&transferred)

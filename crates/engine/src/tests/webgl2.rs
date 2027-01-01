@@ -4502,3 +4502,34 @@ fn webgl2_context_modes_and_invalid_operations() {
         "true"
     );
 }
+
+#[test]
+fn webgl2_image_bitmap_alpha_uses_creation_options_for_both_unpack_modes() {
+    let (mut e, _) = canvas_render_px(
+        r#"<canvas width="1" height="1"></canvas><script>
+        const g=document.querySelector('canvas').getContext('webgl2');
+        const image=new ImageData(new Uint8ClampedArray([200,100,50,128]),1,1);
+        const pixels=[];
+        g.bindFramebuffer(g.FRAMEBUFFER,g.createFramebuffer());
+        g.bindTexture(g.TEXTURE_2D,g.createTexture());
+        for(const mode of ['none','premultiply','default']){
+            createImageBitmap(image,{premultiplyAlpha:mode}).then(bitmap=>{
+                for(const flag of [false,true]){
+                    g.pixelStorei(g.UNPACK_PREMULTIPLY_ALPHA_WEBGL,flag);
+                    g.texImage2D(g.TEXTURE_2D,0,g.RGBA8,g.RGBA,g.UNSIGNED_BYTE,bitmap);
+                    g.framebufferTexture2D(g.FRAMEBUFFER,g.COLOR_ATTACHMENT0,g.TEXTURE_2D,g.getParameter(g.TEXTURE_BINDING_2D),0);
+                    const px=new Uint8Array(4);
+                    g.readPixels(0,0,1,1,g.RGBA,g.UNSIGNED_BYTE,px);
+                    pixels.push(px.join());
+                }
+            });
+        }
+        </script>"#,
+        "browser_webgl2_bitmap_alpha.html",
+    );
+    assert_eq!(
+        e.console_eval("pixels.join('|')"),
+        "200,100,50,128|200,100,50,128|100,50,25,128|100,50,25,128|100,50,25,128|100,50,25,128"
+    );
+    assert_eq!(e.console_eval("g.getError()"), "0");
+}
