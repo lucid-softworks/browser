@@ -7472,6 +7472,20 @@ mod tests {
     }
 
     #[test]
+    fn vertical_grid_resolves_padding_against_capped_inline_tracks() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, grid, "style", "display:grid;writing-mode:vertical-lr;grid-template-columns:minmax(auto,100px) 50px;height:500px");
+        let item = doc.append_element(grid, "div");
+        set_attr(&mut doc, item, "style", "width:10px;padding-left:50%");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 600., &Stub, &HashMap::new(), None);
+        let grid = find_box(&tree, &|b| b.node == Some(grid)).unwrap();
+        assert_eq!(grid.dimensions.content.width, 60.);
+        assert_eq!(grid.children[0].dimensions.padding.left, 50.);
+    }
+
+    #[test]
     fn grid_vertical_tracks_use_logical_lines_and_physical_sizes() {
         for (mode, direction, x, y) in [
             ("vertical-lr", "ltr", 45., 33.),

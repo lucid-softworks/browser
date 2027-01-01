@@ -1437,23 +1437,46 @@ pub(crate) fn layout_grid(
     // In vertical writing modes the physical width is the block axis.
     // Its automatic size follows the tracks rather than the parent's width.
     let auto_block_width = vertical && cs.width.is_none() && cs.width_pct.is_none() && !subgrid[1];
+    // If every inline track can reach its fixed growth limit, percentages
+    // can use the resulting area even during block-axis measurement.
+    let inline_limit = |track: &style::TrackSize, capped: bool| {
+        use style::TrackSize::*;
+        match *track {
+            Px(v) => Some(v),
+            Pct(pct) => container_h.map(|h| h * pct / 100.),
+            AutoCapped(v) | MinContentCapped(v) | MaxContentCapped(v) | FixedRange(_, v)
+                if capped =>
+            {
+                Some(v)
+            }
+            Collapsed => Some(0.),
+            _ => None,
+        }
+    };
+    let at_limits = vertical
+        && container_h.is_some_and(|h| {
+            row_tmpl
+                .iter()
+                .map(|track| inline_limit(track, true))
+                .sum::<Option<f32>>()
+                .is_some_and(|sum| sum + cs.row_gap * gap_count(&row_tmpl) as f32 <= h)
+        });
+    let inline_basis = |start: usize, span: usize| {
+        let end = (start + span).min(row_tmpl.len());
+        let basis = row_tmpl
+            .get(start..end)?
+            .iter()
+            .map(|track| inline_limit(track, at_limits))
+            .sum::<Option<f32>>()?;
+        Some(basis + cs.row_gap * gap_count(&row_tmpl[start..end]) as f32)
+    };
     if vertical {
         for item in &placed {
             let child = &mut boxx.children[item.idx];
             let Some(style) = style_of(child, styles) else {
                 continue;
             };
-            let end = (item.row + item.row_span).min(row_tmpl.len());
-            let basis = row_tmpl[item.row..end]
-                .iter()
-                .map(|track| match track {
-                    style::TrackSize::Px(v) => Some(*v),
-                    style::TrackSize::Pct(pct) => container_h.map(|h| h * pct / 100.),
-                    _ => None,
-                })
-                .sum::<Option<f32>>();
-            if let Some(size) = basis {
-                let size = size + cs.row_gap * (end - item.row).saturating_sub(1) as f32;
+            if let Some(size) = inline_basis(item.row, item.row_span) {
                 crate::block::resolve_margin_percentages(child, style, size, measurer);
                 crate::block::resolve_padding(child, style, size);
             }
@@ -2266,10 +2289,9 @@ pub(crate) fn layout_grid(
         let item = &mut boxx.children[p.idx];
         if let Some(s) = style_of(item, styles) {
             let basis = if vertical {
-                match row_tmpl.get(p.row) {
-                    Some(style::TrackSize::Px(height)) => *height,
-                    _ => container_h.unwrap_or_default(),
-                }
+                inline_basis(p.row, p.row_span)
+                    .or(container_h)
+                    .unwrap_or_default()
             } else {
                 w
             };
