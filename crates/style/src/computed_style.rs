@@ -818,7 +818,7 @@ impl ComputedStyle {
             "width" if self.width_fit_content => "fit-content".into(),
             "width" => size_value(self.width, self.width_pct, self.width_pct_offset),
             "height" => size_value(self.height, self.height_pct, self.height_pct_offset),
-            "min-width" => self.min_width.map(size_constraint_str).unwrap_or_else(|| "auto".to_string()),
+            "min-width" => self.extra_properties.get("min-width").cloned().or_else(|| self.min_width.map(size_constraint_str)).unwrap_or_else(|| "auto".to_string()),
             "min-height" => self.min_height.map(size_constraint_str).unwrap_or_else(|| "auto".to_string()),
             "max-width" => self.max_width_ch
                 .and_then(|n| shapes::font_unit(self, "ch").map(|advance| px(n * advance)))

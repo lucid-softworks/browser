@@ -494,6 +494,18 @@ pub(crate) fn layout_inline_children(
             if style.writing_mode == style::WritingMode::HorizontalTb {
                 return b.dimensions.margin.left;
             }
+            if style.display == style::Display::InlineGrid {
+                if let Some(item) = b.children.iter().find(|c| {
+                    !is_out_of_flow(c, styles)
+                        && style_of(c, styles).is_some_and(|s| {
+                            s.align_self == style::AlignSelf::Baseline
+                                || s.align_self == style::AlignSelf::Auto
+                                    && style.align_items == style::AlignItems::Baseline
+                        })
+                }) {
+                    return item.dimensions.margin_box().x - rect.x + atomic_baseline(item, styles);
+                }
+            }
             if let Some(line) = b.children.iter().rev().find(|c| !is_out_of_flow(c, styles)) {
                 let d = &line.dimensions;
                 if matches!(line.content, BoxContent::Text(_)) {
@@ -509,6 +521,13 @@ pub(crate) fn layout_inline_children(
                     return d.content.x - rect.x + distance;
                 }
                 return d.margin_box().x - rect.x + atomic_baseline(line, styles);
+            }
+            if style
+                .extra_properties
+                .get("text-orientation")
+                .is_some_and(|v| v == "sideways")
+            {
+                return b.dimensions.margin.left;
             }
             rect.width * 0.5
         }
@@ -967,8 +986,10 @@ fn align_inline_blocks(
             style::VerticalAlign::Raise(_)
                 | style::VerticalAlign::TextTop
                 | style::VerticalAlign::TextBottom
-        ) || (display_of(b, styles) == style::Display::InlineFlex
-            && b.style.vertical_align == style::VerticalAlign::Baseline
+        ) || (matches!(
+            display_of(b, styles),
+            style::Display::InlineFlex | style::Display::InlineGrid
+        ) && b.style.vertical_align == style::VerticalAlign::Baseline
             && !matches!(b.content, BoxContent::Text(_)))
             || (inline_block(b) && !b.children.is_empty())
             || (matches!(b.content, BoxContent::Image(_))
@@ -1022,10 +1043,12 @@ fn align_inline_blocks(
     for b in line {
         let mb = b.dimensions.margin_box();
         let own_baseline = || {
-            if display_of(b, styles) == style::Display::InlineFlex
-                && !matches!(b.content, BoxContent::Text(_))
+            if matches!(
+                display_of(b, styles),
+                style::Display::InlineFlex | style::Display::InlineGrid
+            ) && !matches!(b.content, BoxContent::Text(_))
             {
-                // Inline flex containers export their first flex baseline.
+                // Inline flex and grid containers export their first flex baseline.
                 crate::flex::flex_item_baseline(b, false, false, styles, &line_baseline)
             } else if inline_block(b) && !b.style.clips_overflow {
                 b.middle_baseline

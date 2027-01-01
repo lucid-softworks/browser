@@ -1271,12 +1271,13 @@ pub(crate) fn layout_grid(
     let flexible = col_tracks.iter().any(
         |track| matches!(track, style::TrackSize::Fr(f) | style::TrackSize::MinFr(_, f) | style::TrackSize::MaxContentFr(f) if *f > 0.),
     );
-    let stretch = !flexible && matches!(cs.justify_content_css.as_str(), "normal" | "stretch");
+    let stretch = matches!(cs.justify_content_css.as_str(), "normal" | "stretch");
     // Auto maxima grow to content before any remaining space stretches
     // them. Keep fixed minima independent of the item's min-content size.
-    let sized_auto = col_tracks
-        .iter()
-        .any(|t| matches!(t, style::TrackSize::MinAuto(_)));
+    let sized_auto = flexible
+        || col_tracks
+            .iter()
+            .any(|t| matches!(t, style::TrackSize::MinAuto(_)));
     let mut stretch_cols = Vec::new();
     // Auto-placed items can land in any lane. Collect the largest
     // contributions once, independently of the provisional packing order.
@@ -1316,13 +1317,7 @@ pub(crate) fn layout_grid(
             } else {
                 rtl
             }) ^ last;
-            // Baseline compatibility follows the item's writing mode,
-            // while first/last fallback alignment follows the grid axis.
-            let align_right = if child.children.is_empty() {
-                from_right
-            } else {
-                rtl ^ last
-            };
+            let align_right = from_right;
             let d = &child.dimensions;
             let margin = if align_right {
                 d.margin.right
@@ -1628,20 +1623,44 @@ pub(crate) fn layout_grid(
             if tracks
                 .iter()
                 .any(|t| matches!(t, Fr(_) | MinFr(..) | MaxContentFr(_)))
-                || !tracks.iter().any(|t| {
-                    matches!(
-                        t,
-                        Auto | MinContent
-                            | MaxContent
-                            | MinContentCapped(_)
-                            | MaxContentCapped(_)
-                            | FitContent(_)
-                            | MaxIntrinsic(_)
-                            | MinIntrinsic(_)
-                            | MinAuto(_)
-                    )
-                })
             {
+                let child = &boxx.children[p.idx];
+                let d = &child.dimensions;
+                let min = match style_of(child, styles)
+                    .and_then(|s| s.extra_properties.get("min-width"))
+                    .map(String::as_str)
+                {
+                    Some("min-content") => {
+                        crate::table::cell_min_content_width(child, styles, measurer)
+                    }
+                    Some("max-content") => intrinsic_width(child, styles, measurer),
+                    _ => item_min_width(child, styles)
+                        .max(d.border.left + d.border.right + d.padding.left + d.padding.right),
+                };
+                let mut plan = initial_min[range.clone()].to_vec();
+                distribute_flex_minimum(
+                    tracks,
+                    &mut plan,
+                    min + d.margin.left + d.margin.right - cs.column_gap * gap_count(tracks) as f32,
+                );
+                for (i, value) in range.zip(plan) {
+                    minima[i] = minima[i].max(value);
+                }
+                continue;
+            }
+            if !tracks.iter().any(|t| {
+                matches!(
+                    t,
+                    Auto | MinContent
+                        | MaxContent
+                        | MinContentCapped(_)
+                        | MaxContentCapped(_)
+                        | FitContent(_)
+                        | MaxIntrinsic(_)
+                        | MinIntrinsic(_)
+                        | MinAuto(_)
+                )
+            }) {
                 continue;
             }
             let child = &boxx.children[p.idx];
@@ -1742,7 +1761,28 @@ pub(crate) fn layout_grid(
             }
         }
     }
-    let available = if min_constraint { 0. } else { content.width };
+    let baseline_sized = cs.float != style::Float::None
+        && cs.width.is_none()
+        && cs.width_pct.is_none()
+        && x_baselines.iter().any(Option::is_some);
+    let available = if min_constraint {
+        0.
+    } else if baseline_sized && !flexible && !stretch {
+        // A shrink-to-fit float's preferred size includes the baseline
+        // adjustment, even when the sizing function has a zero floor.
+        content.width.max(
+            col_tracks
+                .iter()
+                .map(|t| match t {
+                    style::TrackSize::FixedRange(_, cap) | style::TrackSize::Px(cap) => *cap,
+                    _ => 0.,
+                })
+                .sum::<f32>()
+                + cs.column_gap * gap_count(&col_tracks) as f32,
+        )
+    } else {
+        content.width
+    };
     let mut col_widths = resolve_tracks(&col_tracks, available, cs.column_gap, &minima);
     if !min_constraint && !stretch_cols.is_empty() {
         let spare = (content.width
@@ -1761,10 +1801,6 @@ pub(crate) fn layout_grid(
 
     let natural_width =
         col_widths.iter().sum::<f32>() + cs.column_gap * gap_count(&col_tracks) as f32;
-    let baseline_sized = cs.float != style::Float::None
-        && cs.width.is_none()
-        && cs.width_pct.is_none()
-        && x_baselines.iter().any(Option::is_some);
     if (cs.width_max_content || cs.width_min_content || auto_block_width || baseline_sized)
         && !row_lanes
     {
@@ -3212,6 +3248,49 @@ fn track_offsets(tracks: &[style::TrackSize], sizes: &[f32], gap: f32, lead: f32
     offsets
 }
 
+/// A multi-track item crossing a flexible track has no automatic content
+/// minimum. Share its explicit minimum among flexible tracks with intrinsic
+/// minima, reserving other tracks' bases first. Zero factors share equally
+/// when no eligible track has a positive factor.
+fn distribute_flex_minimum(tracks: &[style::TrackSize], bases: &mut [f32], minimum: f32) {
+    use style::TrackSize::*;
+    if minimum <= 0. {
+        return;
+    }
+    let mut remaining = minimum;
+    let mut sum = 0.;
+    let mut count = 0;
+    for (t, base) in tracks.iter().zip(bases.iter()) {
+        remaining -= match *t {
+            Px(v)
+            | MinFr(v, _)
+            | FixedRange(v, _)
+            | MinIntrinsic(v)
+            | MaxIntrinsic(v)
+            | MinAuto(v) => v,
+            Fr(f) | MaxContentFr(f) => {
+                sum += f;
+                count += 1;
+                *base
+            }
+            _ => *base,
+        };
+    }
+    if remaining <= 0. || count == 0 {
+        return;
+    }
+    for (t, base) in tracks.iter().zip(bases) {
+        if let Fr(f) | MaxContentFr(f) = t {
+            *base += remaining
+                * if sum > 0. {
+                    *f / sum
+                } else {
+                    1. / count as f32
+                };
+        }
+    }
+}
+
 fn distribute_column_span(
     tracks: &[style::TrackSize],
     minima: &mut [f32],
@@ -3663,7 +3742,8 @@ pub(crate) fn resolve_row_heights(
             // contribution and edges. Scrollable overflow removes the
             // content-based automatic minimum used by ordinary grid items.
             let contribution = if span == 1
-                && matches!(tracks[r], style::TrackSize::Fr(0.))
+                && (matches!(tracks[r], style::TrackSize::Fr(0.))
+                    || (container_h.is_some() && matches!(tracks[r], style::TrackSize::Fr(_))))
                 && style_of(child, styles).is_some_and(|cs| {
                     cs.height.is_none() && (cs.min_height.is_some() || cs.overflow_scrollport)
                 }) {
@@ -3694,7 +3774,25 @@ pub(crate) fn resolve_row_heights(
             {
                 auto_lane_height = auto_lane_height.max(h);
             }
-            if span > 1 {
+            if span > 1
+                && container_h.is_some()
+                && tracks[r..r + span].iter().any(|t| {
+                    matches!(
+                        t,
+                        style::TrackSize::Fr(_)
+                            | style::TrackSize::MinFr(..)
+                            | style::TrackSize::MaxContentFr(_)
+                    )
+                })
+            {
+                let minimum =
+                    clamp_height(child, 0., 0., styles) + v_edges - gap * (span - 1) as f32;
+                distribute_flex_minimum(
+                    &tracks[r..r + span],
+                    &mut content_rows[r..r + span],
+                    minimum,
+                );
+            } else if span > 1 {
                 spanning.push((span, r, h));
             } else {
                 content_rows[r] = content_rows[r].max(h);
@@ -3763,6 +3861,7 @@ pub(crate) fn resolve_row_heights(
                 style::TrackSize::Auto | style::TrackSize::Fr(0.) => {
                     style::TrackSize::Px(content_rows[i])
                 }
+                style::TrackSize::Fr(f) => style::TrackSize::MinFr(content_rows[i], *f),
                 // Percentages use the full content box, before subtracting gaps.
                 style::TrackSize::Pct(p) => style::TrackSize::Px(ch * p / 100.),
                 other => measured_track(*other, content_rows[i], content_rows[i]),
@@ -3782,6 +3881,7 @@ pub(crate) fn resolve_row_heights(
                 | style::TrackSize::FitContentPct(_)
                 | style::TrackSize::Pct(_) => content_rows[i],
                 style::TrackSize::Fr(_) | style::TrackSize::MaxContentFr(_) => content_rows[i],
+                style::TrackSize::MinFr(min, 0.) => *min,
                 style::TrackSize::MinFr(min, _) => min.max(content_rows[i]),
                 style::TrackSize::Capped(limit)
                 | style::TrackSize::AutoCapped(limit)

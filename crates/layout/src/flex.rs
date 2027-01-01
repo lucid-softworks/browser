@@ -1591,9 +1591,15 @@ fn grid_baseline(
         ) {
             continue;
         }
-        if let Some(bl) = nth_line_baseline(c, 1, styles) {
-            rows.push((c.dimensions.border_box().y, bl));
-        }
+        let border = c.dimensions.border_box();
+        let baseline = if style_of(c, styles)
+            .is_some_and(|s| s.writing_mode != style::WritingMode::HorizontalTb)
+        {
+            None
+        } else {
+            nth_line_baseline(c, if last { u32::MAX } else { 1 }, styles)
+        };
+        rows.push((border.y, baseline.unwrap_or(border.y + border.height)));
     }
     let row_top = if last {
         rows.iter().map(|r| r.0).fold(f32::MIN, f32::max)

@@ -1254,7 +1254,6 @@ pub(crate) fn parse_track_size_fs(tok: &str, font_size: f32) -> Option<TrackSize
             (B::Length(Absolute(a)), B::MinContent) => TrackSize::MinIntrinsic(a),
             (B::Length(Absolute(0.)), B::Length(Absolute(b))) => TrackSize::Capped(b),
             (B::Length(Absolute(a)), B::Length(Absolute(b))) => TrackSize::FixedRange(a, b.max(a)),
-            (B::Length(Absolute(a)), B::Flex(0.)) => TrackSize::Px(a),
             (B::Length(Absolute(a)), B::Flex(f)) => TrackSize::MinFr(a, f),
             _ => TrackSize::MinMax(lo, hi),
         });
@@ -4262,7 +4261,14 @@ pub(crate) fn apply_declaration(
         }
 
         // --- Sizing constraints (min/max) ---
-        "min-width" => style.min_width = parse_size_constraint(val, style.font_size),
+        "min-width" => {
+            if matches!(val, "min-content" | "max-content") {
+                style.extra_properties.insert(prop.into(), val.into());
+            } else {
+                style.extra_properties.remove(prop);
+            }
+            style.min_width = parse_size_constraint(val, style.font_size);
+        }
         "max-width" => {
             style.max_width_ch = ch_count(val).filter(|v| *v >= 0.);
             style.max_width = parse_size_constraint(val, style.font_size);
