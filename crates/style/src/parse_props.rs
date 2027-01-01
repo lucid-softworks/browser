@@ -1479,65 +1479,35 @@ pub(crate) fn transform_functions(s: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Parse `transform-origin` into (x, y) fractions of the box size. Supports keywords
-/// (`left`/`right`/`top`/`bottom`/`center`) and percentages; px values are approximated as a
-/// fraction of an assumed 200px box (best-effort). Default (0.5, 0.5).
-pub(crate) fn parse_transform_origin(val: &str) -> (f32, f32) {
-    let toks: Vec<String> = val
-        .split_whitespace()
-        .map(|t| t.to_ascii_lowercase())
-        .collect();
-    let mut x = 0.5;
-    let mut y = 0.5;
-    let resolve = |t: &str, _horizontal: bool| -> Option<f32> {
-        match t {
-            "left" | "top" => Some(0.0),
-            "right" | "bottom" => Some(1.0),
-            "center" => Some(0.5),
-            _ => {
-                if let Some(p) = t.strip_suffix('%') {
-                    p.trim().parse::<f32>().ok().map(|v| v / 100.0)
-                } else {
-                    parse_length(t).map(|px| px / 200.0)
-                }
+/// Keep lengths separate from percentages until the reference box is known.
+pub(crate) fn parse_transform_origin(val: &str, font_size: f32) -> TransformOrigin {
+    let value = val.to_ascii_lowercase();
+    let mut tokens = value.split_whitespace();
+    let mut x = tokens.next().unwrap_or("center");
+    let mut y = tokens.next().unwrap_or("center");
+    if (matches!(x, "top" | "bottom") && matches!(y, "left" | "right" | "center"))
+        || (x == "center" && matches!(y, "left" | "right"))
+    {
+        std::mem::swap(&mut x, &mut y);
+    }
+    let resolve = |token: &str| match token {
+        "left" | "top" => (0., 0.),
+        "right" | "bottom" => (1., 0.),
+        "center" => (0.5, 0.),
+        _ => {
+            if let Some(p) = parse_percent(token) {
+                (p / 100., 0.)
+            } else if let Some(px) = parse_length_fs(token, font_size) {
+                (0., px)
+            } else {
+                (0.5, 0.)
             }
         }
     };
-    // Keywords can appear in either order; handle the common 1-2 token forms positionally,
-    // promoting vertical keywords to y.
-    match toks.len() {
-        1 => {
-            let t = &toks[0];
-            if t == "top" || t == "bottom" {
-                if let Some(v) = resolve(t, false) {
-                    y = v;
-                }
-            } else if let Some(v) = resolve(t, true) {
-                x = v;
-            }
-        }
-        n if n >= 2 => {
-            // Detect swapped order (e.g. "top left").
-            let (a, b) = (&toks[0], &toks[1]);
-            let a_vert = a == "top" || a == "bottom";
-            let b_horiz = b == "left" || b == "right";
-            if (a_vert && (b_horiz || b == "center")) || (a == "center" && b_horiz) {
-                if let Some(v) = resolve(a, false) {
-                    y = v;
-                }
-                if let Some(v) = resolve(b, true) {
-                    x = v;
-                }
-            } else {
-                if let Some(v) = resolve(a, true) {
-                    x = v;
-                }
-                if let Some(v) = resolve(b, false) {
-                    y = v;
-                }
-            }
-        }
-        _ => {}
+    let (fx, dx) = resolve(x);
+    let (fy, dy) = resolve(y);
+    TransformOrigin {
+        fraction: (fx, fy),
+        offset: (dx, dy),
     }
-    (x, y)
 }

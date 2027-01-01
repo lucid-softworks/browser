@@ -155,7 +155,7 @@ impl Default for ComputedStyle {
             transform: None,
             transform_percent: [0.; 4],
             translate: None,
-            transform_origin: (0.5, 0.5),
+            transform_origin: TransformOrigin::default(),
             mask_image: None,
             mask_gradient: None,
             content: None,

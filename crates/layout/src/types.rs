@@ -181,8 +181,7 @@ pub struct PaintExtras {
     pub transform: Option<[f32; 6]>,
     /// Contributions of border-box width and height to (dx, dy), in column-major order.
     pub transform_percent: [f32; 4],
-    /// `transform-origin` as fractions of the box's own size (x, y); default (0.5, 0.5).
-    pub transform_origin: (f32, f32),
+    pub transform_origin: style::TransformOrigin,
     /// Uniform corner radius (px) for the background/border (0 = square). Lives here (rather than on
     /// the hot `PaintStyle`) to keep the per-box paint style small for deeply nested layouts.
     pub border_radius: f32,

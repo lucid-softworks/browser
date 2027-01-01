@@ -1889,7 +1889,7 @@ pub(crate) fn compute_element_style<'a>(
         transform: None,
         transform_percent: [0.; 4],
         translate: None,
-        transform_origin: (0.5, 0.5),
+        transform_origin: TransformOrigin::default(),
         // `mask-image` is not inherited; each box starts unmasked.
         mask_image: None,
         mask_gradient: None,
@@ -2604,7 +2604,7 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.transform = None;
     ps.transform_percent = [0.; 4];
     ps.translate = None;
-    ps.transform_origin = (0.5, 0.5);
+    ps.transform_origin = TransformOrigin::default();
     ps.margin = Edges::default();
     ps.padding = Edges::default();
     ps.padding_pct = Edges::default();

@@ -183,8 +183,8 @@ impl Affine {
         let m = extras.transform?;
         let origin = extras.transform_origin;
         let border = b.dimensions.border_box();
-        let ox = border.x + origin.0 * border.width;
-        let oy = border.y + origin.1 * border.height;
+        let ox = border.x + origin.fraction.0 * border.width + origin.offset.0;
+        let oy = border.y + origin.fraction.1 * border.height + origin.offset.1;
         // Layout already shifted this subtree by the resolved translation.
         // Apply the remaining transform around its shifted origin.
         let pivot = Affine {

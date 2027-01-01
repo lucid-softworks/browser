@@ -2618,7 +2618,7 @@ pub(crate) fn apply_declaration(
             }
         }
         "transform-origin" => {
-            style.transform_origin = parse_transform_origin(val);
+            style.transform_origin = parse_transform_origin(val, style.font_size);
         }
         "font" => apply_font_shorthand(style, val, parent),
         "font-size" => {

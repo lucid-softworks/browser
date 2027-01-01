@@ -354,6 +354,10 @@ mod tests {
 
     #[test]
     fn transform_origin_keyword_order() {
+        let origin = parse_transform_origin("-48px 2em", 12.);
+        assert_eq!(origin.offset, (-48., 24.));
+        assert_eq!(origin.fraction, (0., 0.));
+        let parse_transform_origin = |s: &str| parse_transform_origin(s, 16.).fraction;
         assert_eq!(parse_transform_origin("top center"), (0.5, 0.0));
         assert_eq!(parse_transform_origin("bottom center"), (0.5, 1.0));
         assert_eq!(parse_transform_origin("center left"), (0.0, 0.5));

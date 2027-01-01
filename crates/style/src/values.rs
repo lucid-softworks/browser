@@ -691,9 +691,8 @@ pub struct ComputedStyle {
     pub transform_percent: [f32; 4],
     /// Individual 2D translation, x/y pixels followed by border-box fractions.
     pub translate: Option<[f32; 4]>,
-    /// `transform-origin` as fractions of the box's own size (x, y); default (0.5, 0.5). Used to
-    /// pivot the `transform`. Not inherited.
-    pub transform_origin: (f32, f32),
+    /// Pivot for the transform, resolved against the border box.
+    pub transform_origin: TransformOrigin,
 
     /// A `mask-image` / `mask` / `-webkit-mask` source (the icon technique), if any. `None` = no
     /// mask. When set, the painter composites the box's background/content only through the mask's
@@ -1151,6 +1150,22 @@ impl SizeConstraint {
                 }
                 .max(0.)
             }
+        }
+    }
+}
+
+/// Fixed offsets are independent of the size of the transform reference box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransformOrigin {
+    pub fraction: (f32, f32),
+    pub offset: (f32, f32),
+}
+
+impl Default for TransformOrigin {
+    fn default() -> Self {
+        Self {
+            fraction: (0.5, 0.5),
+            offset: (0., 0.),
         }
     }
 }
