@@ -118,7 +118,9 @@ fn fetch_independent_fonts(
                 let url = url.clone();
                 scope.spawn(move || {
                     let _guard = observer.enter();
-                    net::fetch(&url).ok().map(|resp| cache.prepare(resp.body))
+                    net::fetch_page_resource(&url)
+                        .ok()
+                        .map(|resp| cache.prepare(resp.body))
                 })
             });
         }
@@ -1764,7 +1766,7 @@ impl Engine {
                             .entry(url)
                             .or_insert_with_key(|url| {
                                 let body = bodies.remove(url).unwrap_or_else(|| {
-                                    net::fetch(url)
+                                    net::fetch_page_resource(url)
                                         .ok()
                                         .map(|resp| web_font_cache.prepare(resp.body))
                                 });
