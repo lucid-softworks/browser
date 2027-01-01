@@ -892,8 +892,12 @@ pub(crate) fn layout_grid(
         .map_or("normal", String::as_str);
     let row_lanes = cs.grid_lanes
         && if direction == "normal" {
-            !explicit_rows.is_empty() && cs.grid_template_columns.is_empty()
-                || vertical && explicit_rows.is_empty() && cs.grid_template_columns.is_empty()
+            // With both templates specified, normal uses the logical columns.
+            if vertical {
+                !explicit_rows.is_empty() || cs.grid_template_columns.is_empty()
+            } else {
+                !explicit_rows.is_empty() && cs.grid_template_columns.is_empty()
+            }
         } else {
             direction.starts_with("row") ^ vertical
         };
@@ -1672,6 +1676,26 @@ pub(crate) fn layout_grid(
                     for (i, &value) in range.zip(&plan) {
                         minima[i] = minima[i].max(value);
                     }
+                }
+                continue;
+            }
+            if tracks.iter().all(|t| matches!(t, AutoCapped(_))) {
+                let child = &boxx.children[p.idx];
+                let d = &child.dimensions;
+                let preferred = if explicit_width(child, styles).is_some() {
+                    intrinsic_width(child, styles, measurer)
+                } else {
+                    d.border.left + d.border.right + d.padding.left + d.padding.right
+                };
+                let mut plan = initial_min[range.clone()].to_vec();
+                distribute_capped_minimum(
+                    tracks,
+                    &mut plan,
+                    preferred.max(item_min_width(child, styles)) + d.margin.left + d.margin.right
+                        - cs.column_gap * gap_count(tracks) as f32,
+                );
+                for (i, value) in range.zip(plan) {
+                    minima[i] = minima[i].max(value);
                 }
                 continue;
             }
@@ -3322,6 +3346,38 @@ fn track_offsets(tracks: &[style::TrackSize], sizes: &[f32], gap: f32, lead: f32
     offsets
 }
 
+/// Fixed growth limits clamp an automatic content minimum but cannot
+/// erase the margin, border, padding, or definite size of the item.
+fn distribute_capped_minimum(tracks: &[style::TrackSize], sizes: &mut [f32], preferred: f32) {
+    let deficit = preferred - sizes.iter().sum::<f32>();
+    if deficit <= 0. {
+        return;
+    }
+    let mut capacities = tracks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            let style::TrackSize::AutoCapped(cap) = *t else {
+                return None;
+            };
+            Some((i, (cap - sizes[i]).max(0.)))
+        })
+        .collect::<Vec<_>>();
+    capacities.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut rest = deficit;
+    for (j, &(i, cap)) in capacities.iter().enumerate() {
+        let increase = cap.min(rest / (capacities.len() - j) as f32);
+        sizes[i] += increase;
+        rest -= increase;
+    }
+    if rest > 0. {
+        let extra = rest / sizes.len() as f32;
+        for v in sizes {
+            *v += extra;
+        }
+    }
+}
+
 /// A multi-track item crossing a flexible track has no automatic content
 /// minimum. Share its explicit minimum among flexible tracks with intrinsic
 /// minima, reserving other tracks' bases first. Zero factors share equally
@@ -3833,6 +3889,26 @@ pub(crate) fn resolve_row_heights(
                 }
                 _ => contribution,
             };
+            if span > 1
+                && tracks[r..r + span]
+                    .iter()
+                    .all(|t| matches!(t, style::TrackSize::AutoCapped(_)))
+            {
+                let specified = explicit_height(child, styles).unwrap_or_default();
+                let content = if box_sizing_of(child, styles) == style::BoxSizing::BorderBox {
+                    (specified - b.top - b.bottom - p.top - p.bottom).max(0.)
+                } else {
+                    specified
+                };
+                let minimum =
+                    clamp_height(child, content, 0., styles) + v_edges - gap * (span - 1) as f32;
+                distribute_capped_minimum(
+                    &tracks[r..r + span],
+                    &mut content_rows[r..r + span],
+                    minimum,
+                );
+                continue;
+            }
             let h = clamp_height(child, contribution, 0., styles) + v_edges;
             if span == 1
                 && lane_rows.is_some_and(|grid| {
@@ -4279,6 +4355,16 @@ pub(crate) fn item_min_width(
 mod track_tests {
     use super::resolve_tracks;
     use style::TrackSize::{AutoCapped, Capped, Fr};
+
+    #[test]
+    fn spanning_outer_size_uses_capacity_before_exceeding_caps() {
+        let tracks = [AutoCapped(10.), AutoCapped(30.)];
+        let mut bases = [0., 0.];
+        super::distribute_capped_minimum(&tracks, &mut bases, 36.);
+        assert_eq!(bases, [10., 26.]);
+        super::distribute_capped_minimum(&tracks, &mut bases, 48.);
+        assert_eq!(bases, [14., 34.]);
+    }
 
     #[test]
     fn spanning_flex_minimum_reserves_fixed_floors_and_shares_zero_factors() {
