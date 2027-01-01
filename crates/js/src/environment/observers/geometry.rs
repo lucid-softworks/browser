@@ -3,6 +3,41 @@ pub(super) struct Observation {
     intersection: bool,
     targets: BTreeMap<usize, Option<(bool, usize)>>,
 }
+// IntersectionObserver accepts one to four absolute pixel or percentage
+// margins. Preserve percentages until the observer root has a used size.
+fn root_margin(value: &str) -> Option<[String; 4]> {
+    let sides = value
+        .split_ascii_whitespace()
+        .map(|token| {
+            let token = token.to_ascii_lowercase();
+            let unit = if token.ends_with('%') { "%" } else { "px" };
+            let number = token.strip_suffix(unit)?.parse::<f64>().ok()?;
+            number.is_finite().then(|| format!("{number}{unit}"))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(match sides.as_slice() {
+        [] => std::array::from_fn(|_| "0px".into()),
+        [a] => [a.clone(), a.clone(), a.clone(), a.clone()],
+        [a, b] => [a.clone(), b.clone(), a.clone(), b.clone()],
+        [a, b, c] => [a.clone(), b.clone(), c.clone(), b.clone()],
+        [a, b, c, d] => [a.clone(), b.clone(), c.clone(), d.clone()],
+        _ => return None,
+    })
+}
+
+fn margins(ctx: &mut Ctx, obj: &Value, width: f64) -> Js<[f64; 4]> {
+    let value = field(ctx, obj, "rootMargin")?;
+    let mut edges = [0.; 4];
+    for (edge, token) in edges.iter_mut().zip(value.split_ascii_whitespace()) {
+        *edge = if let Some(p) = token.strip_suffix('%') {
+            p.parse::<f64>().unwrap_or_default() * width / 100.
+        } else {
+            token.trim_end_matches("px").parse().unwrap_or_default()
+        };
+    }
+    Ok(edges)
+}
+
 pub(super) fn init(ctx: &mut Ctx, obj: &Value, opts: &Value) -> Js<()> {
     for (key, default) in [
         ("root", Null),
@@ -18,7 +53,25 @@ pub(super) fn init(ctx: &mut Ctx, obj: &Value, opts: &Value) -> Js<()> {
         if key == "threshold" {
             let a = ctx.make_array(vec![]);
             let values = invoke(ctx, &a, "concat", &[v])?;
-            ctx.member_set(obj, "thresholds", values)?;
+            let mut levels = Vec::new();
+            for value in items(ctx, &values)? {
+                let threshold = ctx.coerce_number(&value)?;
+                if !(0.0..=1.0).contains(&threshold) {
+                    return Err(ctx.make_error("RangeError", "Threshold must be between 0 and 1"));
+                }
+                levels.push(threshold);
+            }
+            if levels.is_empty() {
+                levels.push(0.);
+            }
+            levels.sort_by(f64::total_cmp);
+            let thresholds = ctx.make_array(levels.into_iter().map(Num).collect());
+            ctx.member_set(obj, "thresholds", thresholds)?;
+        } else if key == "rootMargin" {
+            let value = ctx.coerce_string(&v)?;
+            let sides = root_margin(&value)
+                .ok_or_else(|| ctx.make_error("SyntaxError", "Invalid root margin"))?;
+            ctx.member_set(obj, key, Value::str(sides.join(" ")))?;
         } else {
             ctx.member_set(obj, key, v)?;
         }
@@ -82,15 +135,30 @@ fn targets(ctx: &mut Ctx, frames: bool) -> Vec<(bool, usize, NodeId)> {
 }
 fn observed(ctx: &mut Ctx, _: Value, _: &[Value]) -> Js {
     let mut list = vec![];
+    let mut options = BTreeMap::new();
     for (io, id, n) in targets(ctx, false) {
-        list.push(object(
-            ctx,
-            &[
-                ("kind", Value::str(if io { "io" } else { "ro" })),
-                ("observerId", Num(id as f64)),
-                ("nodeId", Num(n.0 as f64)),
-            ],
-        )?);
+        let mut fields = vec![
+            ("kind", Value::str(if io { "io" } else { "ro" })),
+            ("observerId", Num(id as f64)),
+            ("nodeId", Num(n.0 as f64)),
+        ];
+        if io {
+            if let std::collections::btree_map::Entry::Vacant(entry) = options.entry(id) {
+                let obj = observer(ctx, id)?;
+                let width = number(ctx, &ctx.global_this(), "innerWidth")?;
+                let edges = margins(ctx, &obj, width)?;
+                let thresholds = ctx.member_get(&obj, "thresholds")?;
+                entry.insert((edges, thresholds));
+            }
+            let (edges, thresholds) = &options[&id];
+            fields.extend(
+                ["mt", "mr", "mb", "ml"]
+                    .into_iter()
+                    .zip(edges.iter().copied().map(Num)),
+            );
+            fields.push(("thresholds", thresholds.clone()));
+        }
+        list.push(object(ctx, &fields)?);
     }
     Ok(ctx.make_array(list))
 }
@@ -224,7 +292,14 @@ fn deliver(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
             let root = Rect {
                 w: number(ctx, &item, "rootW")?,
                 h: number(ctx, &item, "rootH")?,
-                ..Default::default()
+                x: ctx
+                    .member_get(&item, "rootX")?
+                    .as_num_opt()
+                    .unwrap_or_default(),
+                y: ctx
+                    .member_get(&item, "rootY")?
+                    .as_num_opt()
+                    .unwrap_or_default(),
             };
             let clip = if flag(ctx, &item, "isIntersecting")? {
                 Some(Rect::read(ctx, &item, ["ix", "iy", "iw", "ih"])?)
@@ -261,10 +336,17 @@ fn frame(ctx: &mut Ctx, _: Value, _: &[Value]) -> Js {
         let el = wrap(ctx, n)?;
         let bounds = invoke(ctx, &el, "getBoundingClientRect", &[])?;
         let b = Rect::read(ctx, &bounds, KEYS)?;
-        let x = b.x.max(0.);
-        let y = b.y.max(0.);
-        let w = root.w.min(b.x + b.w) - x;
-        let h = root.h.min(b.y + b.h) - y;
+        let [top, right, bottom, left] = margins(ctx, &obj, root.w)?;
+        let root = Rect {
+            x: -left,
+            y: -top,
+            w: root.w + left + right,
+            h: root.h + top + bottom,
+        };
+        let x = b.x.max(root.x);
+        let y = b.y.max(root.y);
+        let w = (root.x + root.w).min(b.x + b.w) - x;
+        let h = (root.y + root.h).min(b.y + b.h) - y;
         let visible = w >= 0. && h >= 0. && flag(ctx, &el, "isConnected")?;
         let ratio = if !visible {
             0.

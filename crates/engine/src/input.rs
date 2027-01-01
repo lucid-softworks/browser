@@ -1152,10 +1152,11 @@ impl Engine {
                     let ey0 = rect.y;
                     let ex1 = rect.x + rect.width;
                     let ey1 = rect.y + rect.height;
-                    let ix0 = ex0.max(view_left);
-                    let iy0 = ey0.max(view_top);
-                    let ix1 = ex1.min(view_right);
-                    let iy1 = ey1.min(view_bottom);
+                    let [top, right, bottom, left] = t.margin;
+                    let ix0 = ex0.max(view_left - left);
+                    let iy0 = ey0.max(view_top - top);
+                    let ix1 = ex1.min(view_right + right);
+                    let iy1 = ey1.min(view_bottom + bottom);
                     let iw = (ix1 - ix0).max(0.0);
                     let ih = (iy1 - iy0).max(0.0);
                     let overlap = iw * ih;
@@ -1170,22 +1171,21 @@ impl Engine {
                         0.0
                     };
                     let key = (t.observer_id, t.node_id);
-                    let changed = match self.prev_intersecting.get(&key) {
-                        Some(&prev) => prev != is_intersecting,
-                        None => true, // initial observation always fires
-                    };
-                    self.prev_intersecting.insert(key, is_intersecting);
-                    if !changed {
+                    let level = t
+                        .thresholds
+                        .partition_point(|&threshold| ratio >= threshold);
+                    let current = (is_intersecting, level);
+                    if self.prev_intersecting.insert(key, current) == Some(current) {
                         continue;
                     }
                     // Report the element rect relative to the viewport (clientRect-style: subtract
                     // the scroll offset) so JS sees usual top/left semantics.
                     items.push(format!(
-                        "{{\"kind\":\"io\",\"observerId\":{},\"nodeId\":{},\"isIntersecting\":{},\"intersectionRatio\":{},\"x\":{},\"y\":{},\"width\":{},\"height\":{},\"ix\":{},\"iy\":{},\"iw\":{},\"ih\":{},\"rootW\":{},\"rootH\":{}}}",
+                        "{{\"kind\":\"io\",\"observerId\":{},\"nodeId\":{},\"isIntersecting\":{},\"intersectionRatio\":{},\"x\":{},\"y\":{},\"width\":{},\"height\":{},\"ix\":{},\"iy\":{},\"iw\":{},\"ih\":{},\"rootX\":{},\"rootY\":{},\"rootW\":{},\"rootH\":{}}}",
                         t.observer_id, t.node_id, is_intersecting, ratio,
                         fnum(rect.x - view_left), fnum(rect.y - view_top), fnum(rect.width), fnum(rect.height),
                         fnum(ix0 - view_left), fnum(iy0 - view_top), fnum(iw), fnum(ih),
-                        fnum(root_w), fnum(root_h),
+                        fnum(-left), fnum(-top), fnum(root_w+left+right), fnum(root_h+top+bottom),
                     ));
                 }
                 ObsKind::Ro => {

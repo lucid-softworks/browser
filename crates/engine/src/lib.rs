@@ -289,10 +289,8 @@ pub struct Engine {
     /// The node currently under the pointer (most recent `dispatch_move` hit). Used so hover events
     /// (mouseover/out, mouseenter/leave) fire only on transitions. Cleared on navigation.
     hovered_node: Option<dom::NodeId>,
-    /// IntersectionObserver change-tracking: last `isIntersecting` flag per (observerId, nodeId).
-    /// An IO callback fires only on the initial observation and whenever this flips. Cleared on
-    /// navigation.
-    prev_intersecting: HashMap<(u64, usize), bool>,
+    /// Observations fire on first delivery, intersection changes and ratio threshold crossings.
+    prev_intersecting: HashMap<(u64, usize), (bool, usize)>,
     /// ResizeObserver change-tracking: last reported (width, height) per (observerId, nodeId). A RO
     /// callback fires on the initial observation and whenever the size changes. Cleared on navigation.
     prev_size: HashMap<(u64, usize), (f32, f32)>,
@@ -7663,6 +7661,30 @@ mod tests {
             300,
         );
         assert_eq!(e.console_eval("var a=document.querySelectorAll('a');[a[0].offsetWidth,a[0].offsetHeight,...Array.from(a,e=>getComputedStyle(e).display)].join('|')"),"28|28|flex|grid|inline");
+    }
+
+    #[test]
+    fn point_queries_retarget_nested_shadow_hits_but_preserve_light_children() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}x-outer{display:block}</style>
+            <x-outer id=outer><template shadowrootmode=open>
+              <x-inner style="display:block" id=inner><template shadowrootmode=open>
+                <div style="height:50px" id=leaf></div>
+              </template></x-inner><slot></slot>
+            </template><div style="height:50px" id=light></div></x-outer>"#,
+            "nested_point_queries.html",
+            300,
+            200,
+        );
+        assert_eq!(e.console_eval(r#"(() => {
+            const a = document.querySelector('x-outer').shadowRoot;
+            const b = a.querySelector('x-inner').shadowRoot;
+            return [document,a,b].map(root => [
+                root.elementFromPoint(10,20).id,
+                root.elementsFromPoint(10,20).map(e => e.id || e.tagName).join(),
+                root.elementFromPoint(10,70).id
+            ].join(':')).join('|');
+        })()"#), "outer:outer,BODY,HTML:light|inner:inner,outer,BODY,HTML:light|leaf:leaf,inner,outer,BODY,HTML:light");
     }
 
     #[test]
@@ -15980,6 +16002,31 @@ mod tests {
             "40,30"
         );
     }
+    #[test]
+    fn intersection_observer_reports_margin_and_threshold_crossings() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0;height:500px}
+              #watch{position:absolute;top:125px;width:50px;height:50px}</style>
+              <div id=watch></div><script>
+              window.changes=[];
+              let io=new IntersectionObserver(([e])=>changes.push([
+                io.rootMargin,e.isIntersecting,e.intersectionRatio,e.rootBounds.bottom,e.intersectionRect.height
+              ].join('/')),{rootMargin:'0px 0px 50px',threshold:[0,.75]});
+              io.observe(document.getElementById('watch'))</script>"#,
+            "observer_margin.html",
+            300,
+            100,
+        );
+        e.tick();
+        e.scroll_by(25.);
+        e.render();
+        e.tick();
+        assert_eq!(
+            e.console_eval("changes.join('|')"),
+            "0px 0px 50px 0px/true/0.5/150/25|0px 0px 50px 0px/true/1/150/50"
+        );
+    }
+
     #[test]
     fn intersection_observer_counts_zero_area_and_touching_edges() {
         let path = std::env::temp_dir().join("browser_io_sentinels.html");

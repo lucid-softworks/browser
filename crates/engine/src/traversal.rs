@@ -341,6 +341,8 @@ pub(crate) struct ObservedTarget {
     pub(crate) kind: ObsKind,
     pub(crate) observer_id: u64,
     pub(crate) node_id: usize,
+    pub(crate) margin: [f32; 4],
+    pub(crate) thresholds: Vec<f32>,
 }
 
 /// Parse the `[{kind,observerId,nodeId}, ...]` JSON produced by `__observedTargets()`. Hand-rolled
@@ -366,10 +368,18 @@ pub(crate) fn parse_observed_targets(json: &str) -> Option<Vec<ObservedTarget>> 
         };
         let observer_id = json_number_field(obj, "observerId")? as u64;
         let node_id = json_number_field(obj, "nodeId")? as usize;
+        let thresholds = obj
+            .split_once(r#""thresholds":["#)
+            .and_then(|(_, list)| list.split_once(']'))
+            .map(|(list, _)| list.split(',').filter_map(|n| n.parse().ok()).collect())
+            .unwrap_or_default();
         out.push(ObservedTarget {
             kind,
             observer_id,
             node_id,
+            margin: ["mt", "mr", "mb", "ml"]
+                .map(|key| json_number_field(obj, key).unwrap_or_default() as f32),
+            thresholds,
         });
         i = end + 1;
     }
