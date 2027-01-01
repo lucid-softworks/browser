@@ -806,7 +806,32 @@ pub(crate) fn layout_grid(
     // Under a max-content constraint, auto tracks grow to each column’s
     // max-content contribution, including implicit columns. Sharing the
     // viewport width would wrap each card before its scroller could overflow.
-    if cs.width_max_content && !row_lanes {
+    // In vertical writing modes the physical width is the block axis.
+    // Its automatic size follows the tracks rather than the parent's width.
+    let auto_block_width = vertical && cs.width.is_none() && cs.width_pct.is_none() && !subgrid[1];
+    if vertical {
+        for item in &placed {
+            let child = &mut boxx.children[item.idx];
+            let Some(style) = style_of(child, styles) else {
+                continue;
+            };
+            let end = (item.row + item.row_span).min(row_tmpl.len());
+            let basis = row_tmpl[item.row..end]
+                .iter()
+                .map(|track| match track {
+                    style::TrackSize::Px(v) => Some(*v),
+                    style::TrackSize::Pct(pct) => container_h.map(|h| h * pct / 100.),
+                    _ => None,
+                })
+                .sum::<Option<f32>>();
+            if let Some(size) = basis {
+                let size = size + cs.row_gap * (end - item.row).saturating_sub(1) as f32;
+                crate::block::resolve_margin_percentages(child, style, size, measurer);
+                crate::block::resolve_padding(child, style, size);
+            }
+        }
+    }
+    if (cs.width_max_content || auto_block_width) && !row_lanes {
         for track in &mut col_tracks {
             if *track == style::TrackSize::Auto {
                 *track = style::TrackSize::MaxContent;
@@ -952,7 +977,7 @@ pub(crate) fn layout_grid(
 
     let natural_width =
         col_widths.iter().sum::<f32>() + cs.column_gap * gap_count(&col_tracks) as f32;
-    if (cs.width_max_content || cs.width_min_content) && !row_lanes {
+    if (cs.width_max_content || cs.width_min_content || auto_block_width) && !row_lanes {
         content.width = clamp_width(boxx, natural_width, content.width, styles);
         boxx.dimensions.content.width = content.width;
     }
