@@ -1187,7 +1187,7 @@ pub(crate) fn layout_grid(
                 | MaxContentCapped(_)
                 | MinAuto(_)
                 | FitContent(_)
-        ) || track == Auto && (!stretch || sized_auto)
+        ) || track == Auto
         {
             let max = if definite {
                 minimum
@@ -2849,10 +2849,21 @@ fn distribute_column_span(
     min: f32,
     max: f32,
 ) {
-    use style::TrackSize::*;
-    // First grow intrinsic minimums. When all such tracks are capped
-    // the minimum contribution can exceed the caps.
-    let eligible = |t: &style::TrackSize| {
+    use style::{TrackSize, TrackSize::*};
+    // A single-track item establishes a growth limit before spanning
+    // items are considered. Freeze finite limits in increasing order of
+    // remaining capacity so a narrow column never takes another's share.
+    let mut bases: Vec<_> = tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| match *t {
+            Px(v) | MinAuto(v) | FixedRange(v, _) | MinIntrinsic(v) | MaxIntrinsic(v) => v,
+            Pct(p) => basis * p / 100.,
+            MaxContent | MaxContentCapped(_) => maxima[i].max(minima[i]),
+            _ => minima[i],
+        })
+        .collect();
+    let intrinsic = |t: TrackSize| {
         matches!(
             t,
             Auto | MinContent
@@ -2860,67 +2871,99 @@ fn distribute_column_span(
                 | MinContentCapped(_)
                 | MaxContentCapped(_)
                 | FitContent(_)
+                | AutoCapped(_)
         )
     };
-    let mut needed = min;
-    for (i, t) in tracks.iter().enumerate() {
-        needed -= match *t {
-            Px(v) | MinAuto(v) | FixedRange(v, _) | MinIntrinsic(v) | MaxIntrinsic(v) => v,
-            Pct(p) => basis * p / 100.,
-            _ => minima[i],
-        };
-    }
-    let count = tracks.iter().filter(|t| eligible(t)).count();
-    if count > 0 && needed > 0. {
-        let mut remaining = needed;
-        for (i, t) in tracks.iter().enumerate().filter(|(_, t)| eligible(t)) {
-            let share = needed / count as f32;
-            let inc = match t {
-                MinContentCapped(v) | MaxContentCapped(v) => share.min((v - minima[i]).max(0.)),
-                _ => share,
-            };
-            remaining -= inc;
-            minima[i] += inc;
+    let max_min = |t: TrackSize| matches!(t, MaxContent | MaxContentCapped(_));
+    let limits: Vec<_> = tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| match *t {
+            MinContentCapped(v) | MaxContentCapped(v) | AutoCapped(v) => v,
+            FitContent(v) if maxima[i] == 0. => v,
+            MinContent if minima[i] != 0. => minima[i],
+            _ if maxima[i] > 0. => maxima[i],
+            _ => f32::INFINITY,
+        })
+        .collect();
+    for (target, eligible) in [(min, intrinsic as fn(_) -> _), (max, max_min)] {
+        if !tracks.iter().copied().any(eligible) {
+            continue;
         }
-        let uncapped = tracks
+        let need = target - bases.iter().sum::<f32>();
+        if need <= 0. {
+            continue;
+        }
+        let mut room: Vec<_> = tracks
             .iter()
-            .filter(|t| eligible(t) && !matches!(t, MinContentCapped(_) | MaxContentCapped(_)))
-            .count();
-        for (i, t) in tracks.iter().enumerate().filter(|(_, t)| eligible(t)) {
-            if uncapped == 0 || !matches!(t, MinContentCapped(_) | MaxContentCapped(_)) {
-                minima[i] +=
-                    remaining.max(0.) / if uncapped == 0 { count } else { uncapped } as f32;
+            .enumerate()
+            .filter(|(_, t)| eligible(**t))
+            .map(|(i, _)| (i, (limits[i] - bases[i]).max(0.)))
+            .collect();
+        room.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut rest = need;
+        for (j, &(i, cap)) in room.iter().enumerate() {
+            let inc = cap.min(rest / (room.len() - j) as f32);
+            bases[i] += inc;
+            rest -= inc;
+        }
+        if rest > 0. {
+            // If all affected tracks were frozen, prefer intrinsic
+            // growth functions for the beyond-limit portion.
+            let mut grow: Vec<_> = tracks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| {
+                    (matches!(
+                        t,
+                        Auto | MinContent
+                            | MaxContent
+                            | FitContent(_)
+                            | MinIntrinsic(_)
+                            | MaxIntrinsic(_)
+                            | MinAuto(_)
+                    ) && limits[i] > bases[i])
+                        .then_some(i)
+                })
+                .collect();
+            if grow.is_empty() {
+                grow.extend(room.iter().map(|&(i, _)| i));
+            }
+            let share = rest / grow.len() as f32;
+            for i in grow {
+                bases[i] += share;
             }
         }
     }
-    // Growth limits are based on max-content after the minima are known.
-    let grows = |t: &style::TrackSize| {
-        matches!(
-            t,
-            Auto | MaxContent | MaxIntrinsic(_) | MinAuto(_) | FitContent(_)
-        )
-    };
+    // The growth-limit pass uses fixed maxima even when their minimum
+    // has not reached that size. Preserve intrinsic bases separately.
     let mut deficit = max;
+    let mut grow = Vec::new();
     for (i, t) in tracks.iter().enumerate() {
-        let size = match *t {
-            Px(v) | Capped(v) | FixedRange(_, v) => v,
-            Pct(p) => basis * p / 100.,
-            MinContentCapped(v) | MaxContentCapped(v) | AutoCapped(v) => v.max(minima[i]),
-            MinAuto(v) | MaxIntrinsic(v) => v.max(maxima[i]),
-            _ if grows(t) => maxima[i].max(minima[i]),
-            _ => minima[i],
-        };
-        deficit -= size;
-        if grows(t) {
-            maxima[i] = size;
+        if intrinsic(*t) || matches!(t, MinIntrinsic(_)) {
+            minima[i] = bases[i];
         }
-    }
-    let n = tracks.iter().filter(|t| grows(t)).count();
-    if n > 0 && deficit > 0. {
-        for (i, t) in tracks.iter().enumerate() {
-            if grows(t) {
-                maxima[i] += deficit / n as f32;
+        if max_min(*t) {
+            maxima[i] = bases[i];
+        }
+        deficit -= match *t {
+            Capped(v)
+            | FixedRange(_, v)
+            | MinContentCapped(v)
+            | MaxContentCapped(v)
+            | AutoCapped(v) => v.max(bases[i]),
+            Auto | MaxContent | MaxIntrinsic(_) | MinAuto(_) | FitContent(_) => {
+                maxima[i] = maxima[i].max(bases[i]);
+                grow.push(i);
+                maxima[i]
             }
+            _ => bases[i],
+        };
+    }
+    if deficit > 0. && !grow.is_empty() {
+        let share = deficit / grow.len() as f32;
+        for i in grow {
+            maxima[i] += share;
         }
     }
 }
@@ -3613,6 +3656,21 @@ pub(crate) fn item_min_width(
 mod track_tests {
     use super::resolve_tracks;
     use style::TrackSize::{AutoCapped, Capped, Fr};
+
+    #[test]
+    fn spanning_tracks_respect_existing_limits_and_max_content_minima() {
+        use style::TrackSize::*;
+        for (tracks, baseline, expected) in [
+            ([Auto, Auto], [0., 30.], [10., 30.]),
+            ([Auto, MaxContent], [0., 0.], [20., 70.]),
+            ([MinContent, MaxContentCapped(30.)], [0., 0.], [60., 30.]),
+        ] {
+            let mut min = baseline;
+            let mut max = baseline;
+            super::distribute_column_span(&tracks, &mut min, &mut max, 100., 40., 90.);
+            assert_eq!(min, expected);
+        }
+    }
 
     #[test]
     fn percentage_bounds_use_the_content_box_before_gutters() {
