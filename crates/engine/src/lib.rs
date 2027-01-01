@@ -15098,8 +15098,11 @@ mod tests {
                 let tail = if mime == "text/html" { padding } else { 0 };
                 let body = if mime == "text/html" && head > 0 {
                     body.replace("<div>", &format!("<!--{}--><div>", " ".repeat(head)))
+                } else if tail > 0 {
+                    // The complete document has visible content beyond the prefix.
+                    format!("{body}{}<p>After preview</p>", " ".repeat(tail))
                 } else {
-                    format!("{body}{}", " ".repeat(tail))
+                    body.to_owned()
                 };
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
             }
@@ -15108,7 +15111,12 @@ mod tests {
         engine.set_viewport(50, 50, 1.);
         let mut first = None;
         assert_eq!(
-            engine.load_page(&format!("http://{addr}/"), |frame| first = Some(frame)),
+            engine.load_page(&format!("http://{addr}/"), |frame| {
+                if padding > 0 {
+                    assert!(first.is_none(), "redundant pre-script paint");
+                }
+                first = Some(frame);
+            }),
             0
         );
         server.join().unwrap();

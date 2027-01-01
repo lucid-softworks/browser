@@ -19,6 +19,22 @@ struct PendingCss {
     worker: std::thread::JoinHandle<PrefixStyles>,
 }
 
+// The session can measure text with the published web fonts on a script
+// geometry read. Only eager child contexts need geometry before intersection.
+fn needs_eager_frame_geometry(doc: &dom::Document) -> bool {
+    (0..doc.len()).any(|i| {
+        let dom::NodeData::Element(el) = &doc.get(dom::NodeId(i)).data else {
+            return false;
+        };
+        el.tag == "frame"
+            || (el.tag == "iframe"
+                && !el
+                    .attrs
+                    .get("loading")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("lazy")))
+    })
+}
+
 fn preview_document(bytes: &[u8], mime: &str) -> Option<dom::Document> {
     let prefix = &bytes[..bytes.len().min(PREVIEW_PREFIX_BYTES)];
     // Only extend a head-only prefix. Once a body is available the CSS
@@ -1244,11 +1260,23 @@ impl Engine {
                                 unreachable!()
                             };
                             *styles = sheets;
-                            // With a frame already visible and no author code to
-                            // read geometry, the final layout can seed the live JS
-                            // session. Only a full fallback tree can supply early
-                            // backgrounds, since a prefix may omit later rules.
-                            if static_page && (painted_prefix || painted_fallback) {
+                            if painted_prefix
+                                && !static_page
+                                && prefix_cascade.is_none()
+                                && !needs_eager_frame_geometry(&final_doc)
+                            {
+                                // The prefix is already on screen. Avoid a second paint
+                                // and a full layout that author scripts may invalidate.
+                                preview = None;
+                                self.layout_cache = None;
+                                let mut seed = js::LayoutSnapshot::default();
+                                navigation_css.seed_links(&mut seed);
+                                Some(seed)
+                            } else if static_page && (painted_prefix || painted_fallback) {
+                                // With a frame already visible and no author code to
+                                // read geometry, the final layout can seed the live JS
+                                // session. Only a full fallback tree can supply early
+                                // backgrounds, since a prefix may omit later rules.
                                 if painted_prefix {
                                     self.layout_cache = None;
                                 }
@@ -1286,23 +1314,7 @@ impl Engine {
                                 &mut console,
                             );
                             self.load_web_fonts(&early_styles, &base, &final_doc);
-                            // load_web_fonts publishes the page measurer to the session,
-                            // so even custom faces can be measured on the first script read.
-                            // Only eager child contexts need geometry before intersection.
-                            let needs_geometry = (0..final_doc.len()).any(|i| {
-                                let dom::NodeData::Element(el) =
-                                    &final_doc.get(dom::NodeId(i)).data
-                                else {
-                                    return false;
-                                };
-                                el.tag == "frame"
-                                    || (el.tag == "iframe"
-                                        && !el
-                                            .attrs
-                                            .get("loading")
-                                            .is_some_and(|v| v.eq_ignore_ascii_case("lazy")))
-                            });
-                            let mut seed = if needs_geometry {
+                            let mut seed = if needs_eager_frame_geometry(&final_doc) {
                                 compute_initial_rects(
                                     &final_doc,
                                     &early_styles,
