@@ -1733,7 +1733,13 @@ pub(crate) fn layout_grid(
                 let max = intrinsic_width(child, styles, measurer) + edges;
                 let min = if explicit_width(child, styles).is_some() {
                     max
-                } else if s.is_some_and(|s| s.overflow_scrollport) {
+                } else if s.is_some_and(|s| {
+                    s.overflow_scrollport
+                        || (s.min_width.is_some()
+                            && tracks.iter().all(|t| {
+                                matches!(t, Auto | AutoCapped(_) | Px(_) | FixedRange(..))
+                            }))
+                }) {
                     item_min_width(child, styles) + edges
                 } else {
                     crate::table::cell_min_content_width(child, styles, measurer) + edges

@@ -286,7 +286,7 @@ pub(crate) fn intrinsic_width_for(
         style_of(boxx, styles).map(|cs| cs.writing_mode),
         Some(mode) if mode != style::WritingMode::HorizontalTb
     ) {
-        return edges + vertical_block_size(boxx, measurer);
+        return edges + vertical_block_size(boxx, styles, measurer);
     }
 
     // An auto-sized grid contributes the widest item
@@ -634,15 +634,34 @@ fn intrinsic_line_width(
 /// lines split only by forced breaks (max-content, no wrapping). Mirrors the per-line `line.height`
 /// summed by the vertical branch of [`inline::layout_inline_children`], so intrinsic sizing and the
 /// laid-out box agree on a vertical box's physical width.
-fn vertical_block_size(boxx: &LayoutBox, measurer: &dyn TextMeasurer) -> f32 {
+fn vertical_block_size(
+    boxx: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> f32 {
     fn lh_of(b: &LayoutBox, measurer: &dyn TextMeasurer) -> f32 {
         b.style.line_height.unwrap_or_else(|| {
             measurer.line_height(b.style.font_size, b.style.font_family.as_deref())
         })
     }
-    fn walk(children: &[LayoutBox], lines: &mut Vec<f32>, measurer: &dyn TextMeasurer) {
+    fn walk(
+        children: &[LayoutBox],
+        styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+        lines: &mut Vec<f32>,
+        measurer: &dyn TextMeasurer,
+    ) {
         for c in children {
+            if is_out_of_flow(c, styles) {
+                continue;
+            }
             match &c.content {
+                // Block children stack along physical x. Their width is
+                // independent of whether they contain any text runs.
+                BoxContent::Block => {
+                    let m = c.dimensions.margin;
+                    lines.push(intrinsic_width(c, styles, measurer) + m.left + m.right);
+                    lines.push(0.);
+                }
                 BoxContent::LineBreak => {
                     let cur = lines.last_mut().expect("at least one line");
                     *cur = cur.max(lh_of(c, measurer));
@@ -653,11 +672,11 @@ fn vertical_block_size(boxx: &LayoutBox, measurer: &dyn TextMeasurer) -> f32 {
                     *cur = cur.max(lh_of(c, measurer));
                 }
                 // Recurse through inline wrappers (spans) so their text contributes to the line.
-                _ => walk(&c.children, lines, measurer),
+                _ => walk(&c.children, styles, lines, measurer),
             }
         }
     }
     let mut lines = vec![0.0f32];
-    walk(&boxx.children, &mut lines, measurer);
+    walk(&boxx.children, styles, &mut lines, measurer);
     lines.iter().filter(|&&h| h > 0.0).sum()
 }
