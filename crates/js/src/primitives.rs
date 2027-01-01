@@ -1294,7 +1294,7 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                     let propagated = doc.get(n).parent == Some(doc.root()) ||
                         matches!(&doc.get(n).data,dom::NodeData::Element(el) if el.tag=="body" &&
                             doc.get(n).parent.and_then(|id|map.get(&id)).is_some_and(|s|s.get_property("overflow")=="visible"));
-                    let gutter = if propagated {style::Edges::default()} else {cs.scrollbar_gutters(false)};
+                    let gutter = if propagated {style::Edges::default()} else {cs.scrollbar_gutters(false,state.flow_ends.borrow().get(&n.0).is_some_and(|end|end.2))};
                     (
                         (w - cs.border.left - cs.border.right-gutter.left-gutter.right).max(0.0).round(),
                         (h - cs.border.top - cs.border.bottom-gutter.top-gutter.bottom).max(0.0).round(),
@@ -1383,6 +1383,10 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                 .get(&owner.0)
                 .copied()
                 .unwrap_or_default();
+            if let Some(&(end_x, end_y, _)) = state.flow_ends.borrow().get(&owner.0) {
+                width = width.max(end_x + dx);
+                height = height.max(end_y + dy);
+            }
             crate::style_query::with_metric_styles(&state, path, |doc, map| {
                 let container = map.get(&owner);
                 let ((leftward, upward), (placed_right, placed_bottom)) =

@@ -153,74 +153,114 @@ fn layout_flow(
     // Snapshot every table cell's colspan/rowspan from the DOM so `layout_table` (which only sees
     // the box tree + styles) can honor them without a new threaded parameter.
     capture_table_spans(doc);
-    let mut root = LayoutBox::new(BoxContent::Block, PaintStyle::default(), None);
-    let bx_ctx = BuildCtx {
-        slots: Default::default(),
-        measurer,
-        styles,
-        intrinsic_sizes: images.sizes,
-        generated_sizes: images.generated,
-        vector_sizes: images.vector_sizes,
-        focused,
-    };
-    if let Some(block) = branch {
-        build_box(
-            doc,
-            block,
-            doc.get(block).parent,
-            &bx_ctx,
-            &mut root.children,
-        );
-    } else {
-        root.children = build_children(doc, doc.root(), Some(doc.root()), &bx_ctx);
-    }
+    // Measure auto scrollports with their full inline size first. Reserve
+    // tracks together in one bounded second pass, including nested scrollers.
+    let layout = |auto_scrollbars: &std::collections::HashSet<dom::NodeId>| {
+        let mut root = LayoutBox::new(BoxContent::Block, PaintStyle::default(), None);
+        let bx_ctx = BuildCtx {
+            auto_scrollbars,
+            slots: Default::default(),
+            measurer,
+            styles,
+            intrinsic_sizes: images.sizes,
+            generated_sizes: images.generated,
+            vector_sizes: images.vector_sizes,
+            focused,
+        };
+        if let Some(block) = branch {
+            build_box(
+                doc,
+                block,
+                doc.get(block).parent,
+                &bx_ctx,
+                &mut root.children,
+            );
+        } else {
+            root.children = build_children(doc, doc.root(), Some(doc.root()), &bx_ctx);
+        }
 
-    // 2. The root is the viewport block. Lay it out against a containing block that is the
-    //    viewport: origin (0,0), width = viewport_width.
-    let gutter = root
-        .children
-        .iter()
-        .find_map(|b| b.node)
-        .filter(|&id| doc.get(id).parent == Some(doc.root()))
-        .and_then(|id| styles.get(&id))
-        .map(|cs| cs.scrollbar_gutters(true))
-        .unwrap_or_default();
-    let viewport = Rect {
-        x: gutter.left,
-        y: gutter.top,
-        width: (viewport_width - gutter.left - gutter.right).max(0.),
-        height: (viewport_height - gutter.top - gutter.bottom).max(0.),
+        // 2. The root is the viewport block. Lay it out against a containing block that is the
+        //    viewport: origin (0,0), width = viewport_width.
+        let gutter = root
+            .children
+            .iter()
+            .find_map(|b| b.node)
+            .filter(|&id| doc.get(id).parent == Some(doc.root()))
+            .and_then(|id| styles.get(&id))
+            .map(|cs| cs.scrollbar_gutters(true, false))
+            .unwrap_or_default();
+        let viewport = Rect {
+            x: gutter.left,
+            y: gutter.top,
+            width: (viewport_width - gutter.left - gutter.right).max(0.),
+            height: (viewport_height - gutter.top - gutter.bottom).max(0.),
+        };
+        let containing = Rect {
+            height: 0.,
+            ..viewport
+        };
+        let root_rtl = root
+            .children
+            .iter()
+            .find_map(|b| style_of(b, styles))
+            .is_some_and(|s| s.direction == style::Direction::Rtl);
+        // The initial containing block (for absolutes with no positioned ancestor) is the viewport.
+        let ctx = Ctx {
+            grid_probes: &Default::default(),
+            table_probes: &Default::default(),
+            flex_probes: &Default::default(),
+            measuring_flex: false,
+            parent_flow: (style::WritingMode::HorizontalTb, style::Direction::Ltr),
+            clamp: None,
+            positioned: viewport,
+            positioned_rtl: root_rtl,
+            fixed_rtl: root_rtl,
+            fixed: viewport,
+            defer_stretch: false,
+            query_height: viewport.height,
+            quirks_table_basis: None,
+            viewport,
+            // Sticky offsets use the viewport until a scrolling ancestor replaces it.
+            scrollport: Some(viewport),
+        };
+        layout_block(&mut root, containing, ctx, styles, measurer);
+        root
     };
-    let containing = Rect {
-        height: 0.,
-        ..viewport
-    };
-    let root_rtl = root
-        .children
-        .iter()
-        .find_map(|b| style_of(b, styles))
-        .is_some_and(|s| s.direction == style::Direction::Rtl);
-    // The initial containing block (for absolutes with no positioned ancestor) is the viewport.
-    let ctx = Ctx {
-        grid_probes: &Default::default(),
-        table_probes: &Default::default(),
-        flex_probes: &Default::default(),
-        measuring_flex: false,
-        parent_flow: (style::WritingMode::HorizontalTb, style::Direction::Ltr),
-        clamp: None,
-        positioned: viewport,
-        positioned_rtl: root_rtl,
-        fixed_rtl: root_rtl,
-        fixed: viewport,
-        defer_stretch: false,
-        query_height: viewport.height,
-        quirks_table_basis: None,
-        viewport,
-        // Sticky offsets use the viewport until a scrolling ancestor replaces it.
-        scrollport: Some(viewport),
-    };
-    layout_block(&mut root, containing, ctx, styles, measurer);
-    root
+    let mut auto = std::collections::HashSet::new();
+    let root = layout(&auto);
+    let mut pending = vec![&root];
+    while let Some(b) = pending.pop() {
+        pending.extend(b.children.iter());
+        if !b.style.clips_overflow || b.children.is_empty() {
+            continue;
+        }
+        let Some((id, cs)) = b.node.and_then(|id| styles.get(&id).map(|s| (id, s))) else {
+            continue;
+        };
+        if !cs.overflow_scrollport
+            || cs.scrollbar_gutters(false, false) == cs.scrollbar_gutters(false, true)
+        {
+            continue;
+        }
+        let horizontal = cs.writing_mode == style::WritingMode::HorizontalTb;
+        let port = b.dimensions.content;
+        if b.children.iter().any(|c| {
+            let edge = c.dimensions.margin_box();
+            if horizontal {
+                edge.y + edge.height > port.y + port.height + 0.01
+            } else {
+                edge.x + edge.width > port.x + port.width + 0.01 || edge.x < port.x - 0.01
+            }
+        }) {
+            auto.insert(id);
+        }
+    }
+    if auto.is_empty() {
+        root
+    } else {
+        drop(root);
+        layout(&auto)
+    }
 }
 
 #[cfg(test)]

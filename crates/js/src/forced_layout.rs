@@ -374,6 +374,7 @@ pub(crate) fn ensure_layout_fresh(state: &HostState) {
             .map(|(id, [t, r, b, l])| (id, (t, r, b, l)))
             .collect();
         let geometry = layout::client_rects(&root, doc, styles, 1.0);
+        *state.flow_ends.borrow_mut() = geometry.flow_ends;
         *state.inline_fragments.borrow_mut() = geometry.fragments;
         rects.extend(
             geometry

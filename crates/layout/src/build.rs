@@ -564,6 +564,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                         .any(|axis| cs.get_property(axis) == "hidden"))),
         clip_axes: ["overflow-x", "overflow-y"]
             .map(|axis| cs.extra_properties.get(axis).is_some_and(|v| v == "clip")),
+        auto_scrollbar: false,
         text_ellipsis: cs
             .extra_properties
             .get("text-overflow")
@@ -685,6 +686,7 @@ pub(crate) fn edges_of(e: style::Edges) -> Edges {
 /// one reference keeps the recursive `build_box`/`build_children` stack frames small (deep DOM
 /// nesting recurses here), and gives the caret/checkbox code access to the focused node id.
 pub(crate) struct BuildCtx<'a> {
+    pub(crate) auto_scrollbars: &'a std::collections::HashSet<dom::NodeId>,
     pub(crate) slots: std::cell::RefCell<HashMap<dom::NodeId, Vec<dom::NodeId>>>,
     pub(crate) measurer: &'a dyn TextMeasurer,
     pub(crate) styles: &'a HashMap<dom::NodeId, style::ComputedStyle>,
@@ -2226,6 +2228,7 @@ pub(crate) fn build_box(
             };
             // Assemble this element's box after recursion unwinds.
             let mut ps = paint_style_of(cs);
+            ps.auto_scrollbar = bx_ctx.auto_scrollbars.contains(&id);
             // CSS Overflow §3.3: the viewport already clips the rendered page. Applying
             // propagated overflow again at a short root/body would cut off overlays
             // and exclude them from pointer hit testing.

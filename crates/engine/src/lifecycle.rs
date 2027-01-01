@@ -2925,6 +2925,7 @@ impl Engine {
             },
             linked_styles: Vec::new(),
             inline_fragments: geometry.fragments,
+            flow_ends: geometry.flow_ends,
             image_requests,
             rects: list,
             applied_scroll: self

@@ -63,6 +63,7 @@ pub struct LayoutSnapshot {
     pub hit_regions: layout::HitRegions,
     /// Element translations already applied to descendant rects, in CSS pixels.
     pub applied_scroll: HashMap<usize, (f32, f32)>,
+    pub flow_ends: HashMap<usize, (f32, f32, bool)>,
     pub inline_fragments: HashMap<usize, Vec<layout::Rect>>,
     /// `(node_id, x, y, width, height)` per laid-out node, CSS px, document-absolute.
     pub rects: Vec<(usize, f32, f32, f32, f32)>,
@@ -96,6 +97,7 @@ impl LayoutSnapshot {
         self.seed_links(state);
         *state.image_readbacks.borrow_mut() = self.image_readbacks;
         *state.failed_images.borrow_mut() = self.failed_images;
+        *state.flow_ends.borrow_mut() = self.flow_ends;
         *state.inline_fragments.borrow_mut() = self.inline_fragments;
         *state.grid_tracks.borrow_mut() = self.grid_tracks;
         *state.hit_regions.borrow_mut() = self.hit_regions;
@@ -927,6 +929,27 @@ impl Session {
         })
     }
 
+    pub fn hover_scroll_control(
+        &self,
+        control: Option<dom::ScrollControl>,
+    ) -> (dom::Document, Vec<String>) {
+        self.interact(move |ctx| {
+            let state = host_state(ctx);
+            state.doc.borrow_mut().hovered_scroll_control = control;
+            state.bump_dom_version();
+            Ok(Value::Undefined)
+        })
+    }
+
+    /// Run the default action only after listeners have had an opportunity
+    /// to cancel the click or remove its originating element.
+    pub fn activate_scroll_control(
+        &self,
+        origin: layout::BoxOrigin,
+    ) -> (dom::Document, Vec<String>) {
+        self.interact(move |ctx| environment::scroll::activate(ctx, origin))
+    }
+
     /// Try the hit element and its scrollable ancestors in order, retaining scroll listener edits.
     pub fn scroll_elements(
         &self,
@@ -1645,6 +1668,7 @@ pub(crate) fn session_thread_main(
                 scroll_y_css,
             } => {
                 let state = host_state(engine.ctx());
+                *state.flow_ends.borrow_mut() = geometry.flow_ends;
                 *state.inline_fragments.borrow_mut() = geometry.fragments;
                 *state.hit_regions.borrow_mut() = hit_regions;
                 state.scroll_extents.borrow_mut().clear();

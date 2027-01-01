@@ -162,6 +162,7 @@ pub struct PaintStyle {
     pub clips_overflow: bool,
     /// Non-scrollable overflow:clip can apply to just one physical axis.
     pub clip_axes: [bool; 2],
+    pub auto_scrollbar: bool,
     pub text_ellipsis: Option<std::sync::Arc<str>>,
     /// Extra px advance added per character (`letter-spacing`). Painter uses it to space glyphs.
     pub letter_spacing: f32,
@@ -307,6 +308,7 @@ impl Default for PaintStyle {
             display_block: false,
             clips_overflow: false,
             clip_axes: [false; 2],
+            auto_scrollbar: false,
             text_ellipsis: None,
             kerning: true,
             letter_spacing: 0.0,

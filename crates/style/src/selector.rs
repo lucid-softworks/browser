@@ -959,7 +959,9 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
                             after_pe = n;
                             Some(PseudoElement::Other(key))
                         }
-                        "scroll-button" | "scroll-marker" if double_colon => {
+                        "scroll-button" | "scroll-marker" | "scroll-marker-group"
+                            if double_colon =>
+                        {
                             let mut key = pseudo_element_key(&pe_name_l, pe_arg.as_deref())?;
                             let state = chars[after_pe..]
                                 .iter()

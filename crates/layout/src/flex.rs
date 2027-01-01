@@ -2015,7 +2015,7 @@ pub(crate) fn layout_item_contents_with_height(
     let outer = boxx.dimensions.content;
     let gutter = style_of(boxx, styles)
         .filter(|_| boxx.style.clips_overflow)
-        .map(|cs| cs.scrollbar_gutters(false))
+        .map(|cs| cs.scrollbar_gutters(false, boxx.style.auto_scrollbar))
         .unwrap_or_default();
     crate::block::inset_scrollport(&mut boxx.dimensions.content, gutter);
     let ctx = ctx.for_children(boxx, styles);

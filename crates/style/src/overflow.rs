@@ -153,7 +153,7 @@ fn overflow_values() {
 impl crate::ComputedStyle {
     /// Space occupied at the inline edges by a classic scrollbar or a stable
     /// gutter. The viewport accepts the root's gutter even for visible overflow.
-    pub fn scrollbar_gutters(&self, viewport: bool) -> crate::Edges {
+    pub fn scrollbar_gutters(&self, viewport: bool, overflows: bool) -> crate::Edges {
         let mut edges = crate::Edges::default();
         if !viewport && !self.overflow_scrollport {
             return edges;
@@ -164,6 +164,7 @@ impl crate::ComputedStyle {
             .map_or("auto", String::as_str);
         let overflow = self.get_property(physical_axis("overflow-block", self.writing_mode));
         if overflow != "scroll"
+            && !(overflow == "auto" && overflows)
             && (mode == "auto" || (!viewport && matches!(overflow.as_str(), "visible" | "clip")))
         {
             return edges;
@@ -268,6 +269,46 @@ pub fn scroll_button(argument: &str) -> Option<String> {
             | "block-end"
     )
     .then(|| format!("scroll-button({value})"))
+}
+
+pub(crate) const BUTTONS: [&str; 4] = [
+    "scroll-button(block-start)",
+    "scroll-button(inline-start)",
+    "scroll-button(inline-end)",
+    "scroll-button(block-end)",
+];
+
+pub(crate) fn control_state(
+    doc: &dom::Document,
+    id: dom::NodeId,
+    style: &crate::ComputedStyle,
+    key: &str,
+) -> bool {
+    let Some((selector, state)) = key.split_once(':') else {
+        return false;
+    };
+    let control = match state {
+        "hover" => doc.hovered_scroll_control,
+        "focus" | "focus-within" | "focus-visible" => doc.focused_scroll_control,
+        _ => None,
+    };
+    use dom::ScrollControl::*;
+    match control {
+        Some(Button { owner, index }) => {
+            owner == id
+                && BUTTONS
+                    .get(index)
+                    .is_some_and(|direction| same_pseudo(style, selector, direction))
+        }
+        Some(Marker { owner, target }) => {
+            (selector == "scroll-marker" && target == id)
+                || (selector == "scroll-marker-group"
+                    && owner == id
+                    && matches!(state, "hover" | "focus-within"))
+        }
+        Some(Group(owner)) => owner == id && selector == "scroll-marker-group",
+        None => false,
+    }
 }
 
 pub(crate) fn same_pseudo(style: &crate::ComputedStyle, selector: &str, requested: &str) -> bool {

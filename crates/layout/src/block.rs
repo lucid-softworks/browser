@@ -593,7 +593,7 @@ fn layout_block_beside_floats(
     // dimensions intact, including when flex sizing measures a box again.
     let gutter = style_of(boxx, styles)
         .filter(|_| boxx.style.clips_overflow)
-        .map(|cs| cs.scrollbar_gutters(false))
+        .map(|cs| cs.scrollbar_gutters(false, boxx.style.auto_scrollbar))
         .unwrap_or_default();
     inset_scrollport(&mut boxx.dimensions.content, gutter);
 
@@ -2117,7 +2117,10 @@ fn inline_containing_block(
 ) -> Rect {
     let mut area = parent.dimensions.padding_box();
     if let Some(cs) = style_of(parent, styles).filter(|_| parent.style.clips_overflow) {
-        inset_scrollport(&mut area, cs.scrollbar_gutters(false));
+        inset_scrollport(
+            &mut area,
+            cs.scrollbar_gutters(false, parent.style.auto_scrollbar),
+        );
     }
     if display_of(parent, styles) != style::Display::Inline
         || !matches!(parent.content, BoxContent::Block)
@@ -3279,7 +3282,7 @@ fn layout_position_candidate(
     let outer = boxx.dimensions.content;
     let gutter = style_of(boxx, styles)
         .filter(|_| boxx.style.clips_overflow && !replaced)
-        .map(|cs| cs.scrollbar_gutters(false))
+        .map(|cs| cs.scrollbar_gutters(false, boxx.style.auto_scrollbar))
         .unwrap_or_default();
     inset_scrollport(&mut boxx.dimensions.content, gutter);
     // This box is itself positioned, so it's the containing block for its abs descendants.

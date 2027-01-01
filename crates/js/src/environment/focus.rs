@@ -16,7 +16,7 @@ fn fire(ctx: &mut Ctx, target: &Value, kind: &str, related: &Value) -> Js<()> {
     invoke(ctx, target, "dispatchEvent", &[e])?;
     Ok(())
 }
-fn change(ctx: &mut Ctx, next: &Value) -> Js<()> {
+pub(super) fn change(ctx: &mut Ctx, next: &Value) -> Js<()> {
     let old = if let Some(id) = focused_node() {
         call(ctx, "__nodeFor", &[Num(id as f64)])?
     } else {
@@ -26,6 +26,16 @@ fn change(ctx: &mut Ctx, next: &Value) -> Js<()> {
         return Ok(());
     }
     if old.boolean_value(ctx) {
+        let state = host_state(ctx);
+        if state
+            .doc
+            .borrow_mut()
+            .focused_scroll_control
+            .take()
+            .is_some()
+        {
+            state.bump_dom_version();
+        }
         set_script_focus(None);
         fire(ctx, &old, "blur", next)?;
         fire(ctx, &old, "focusout", next)?;

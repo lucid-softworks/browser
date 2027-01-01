@@ -364,6 +364,98 @@ fn wheel(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     }
     Ok(Bool(false))
 }
+/// Resolve the nearest owning scroller in the current document. Markers
+/// scroll only their own group, even when nested inside another scrollport.
+pub(crate) fn activate(ctx: &mut Ctx, origin: layout::BoxOrigin) -> Js {
+    let state = host_state(ctx);
+    let (target, button) = match origin {
+        layout::BoxOrigin::ScrollMarker(id, _) => (id, None),
+        layout::BoxOrigin::ScrollButton(id, index) => (id, Some(index)),
+        _ => return Ok(Undefined),
+    };
+    let action = crate::style_query::with_metric_styles(&state, None, |doc, styles| {
+        let style = styles.get(&target)?;
+        if let Some(index) = button {
+            style.scroll_buttons.as_deref()?.get(index)?.as_ref()?;
+            let (block, inline) = style.writing_mode.start_edges(style.direction);
+            let start = if matches!(index, 0 | 3) {
+                block
+            } else {
+                inline
+            };
+            let horizontal = matches!(start, style::EdgeSide::Left | style::EdgeSide::Right);
+            let backwards =
+                matches!(start, style::EdgeSide::Right | style::EdgeSide::Bottom) ^ (index < 2);
+            return Some((target, Some((horizontal, backwards))));
+        }
+        let mut node = doc.get(target).parent;
+        while let Some(id) = node {
+            if styles
+                .get(&id)
+                .is_some_and(|s| s.overflow_scrollport && s.marker_group.is_some())
+            {
+                return Some((id, None));
+            }
+            node = doc.get(id).parent;
+        }
+        None
+    });
+    let Some((owner, direction)) = action else {
+        return Ok(Undefined);
+    };
+    let port = call(ctx, "__nodeFor", &[Num(owner.0 as f64)])?;
+    let tabs = crate::style_query::with_metric_styles(&state, None, |_, styles| {
+        styles
+            .get(&owner)
+            .and_then(|s| s.extra_properties.get("scroll-marker-group"))
+            .is_some_and(|v| v.ends_with("tabs"))
+    });
+    if button.is_some() || tabs {
+        super::focus::change(ctx, &port)?;
+        if focused_node() == Some(owner.0) {
+            state.doc.borrow_mut().focused_scroll_control = Some(match button {
+                Some(index) => dom::ScrollControl::Button { owner, index },
+                None => dom::ScrollControl::Marker { owner, target },
+            });
+            state.bump_dom_version();
+        }
+    }
+    let (dx, dy) = if let Some((horizontal, backwards)) = direction {
+        let extent = metric(
+            ctx,
+            &port,
+            if horizontal {
+                "clientWidth"
+            } else {
+                "clientHeight"
+            },
+        );
+        let delta = (extent * 0.85).round() * if backwards { -1. } else { 1. };
+        if horizontal {
+            (delta, 0.)
+        } else {
+            (0., delta)
+        }
+    } else {
+        let el = call(ctx, "__nodeFor", &[Num(target.0 as f64)])?;
+        let r = invoke(ctx, &el, "getBoundingClientRect", &[])?;
+        let p = invoke(ctx, &port, "getBoundingClientRect", &[])?;
+        (
+            metric(ctx, &r, "left") - metric(ctx, &p, "left") - metric(ctx, &port, "clientLeft"),
+            metric(ctx, &r, "top") - metric(ctx, &p, "top") - metric(ctx, &port, "clientTop"),
+        )
+    };
+    scroll(ctx, port, "scrollBy", &[Num(dx), Num(dy)])?;
+    if button.is_none() {
+        let mut doc = state.doc.borrow_mut();
+        if doc.scroll_marker_targets.get(&owner) != Some(&target) {
+            std::sync::Arc::make_mut(&mut doc.scroll_marker_targets).insert(owner, target);
+            state.bump_dom_version();
+        }
+    }
+    Ok(Undefined)
+}
+
 fn offsets(ctx: &mut Ctx, _: Value, _: &[Value]) -> Js {
     let ids = scrolled(ctx);
     let mut out = vec![];

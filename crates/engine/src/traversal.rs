@@ -328,7 +328,17 @@ pub(crate) fn deepest_box_at(b: &layout::LayoutBox, x: f32, y: f32) -> Option<&l
     // matching DOM elementFromPoint and allowing an overlapping button to receive its click.
     for c in b.children.iter().rev() {
         if let Some(n) = deepest_box_at(c, x, y) {
-            return Some(n);
+            // Text and images inside a generated control activate that control.
+            return Some(
+                if matches!(
+                    b.origin(),
+                    Some(layout::BoxOrigin::ScrollButton(..) | layout::BoxOrigin::ScrollMarker(..))
+                ) {
+                    b
+                } else {
+                    n
+                },
+            );
         }
         // The modal backdrop intercepts clicks outside the panel.
         if c.style
@@ -903,6 +913,7 @@ pub(crate) fn compute_initial_rects(
         failed_images: Default::default(),
         linked_styles: Vec::new(),
         inline_fragments: geometry.fragments,
+        flow_ends: geometry.flow_ends,
         image_requests: Vec::new(),
         rects: rect_list,
         applied_scroll: HashMap::new(),

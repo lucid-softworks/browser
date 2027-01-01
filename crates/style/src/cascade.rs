@@ -2497,6 +2497,18 @@ pub(crate) fn compute_element_style<'a>(
             Some(PseudoElement::Other(key)) if key.starts_with("scroll-button(") => {
                 button_matches.push((key.clone(), rule));
             }
+            Some(PseudoElement::Other(key))
+                if key.starts_with("scroll-marker-group:")
+                    && crate::overflow::control_state(doc, node_id, &style, key) =>
+            {
+                group_matches.push(rule)
+            }
+            Some(PseudoElement::Other(key))
+                if key.starts_with("scroll-marker:")
+                    && crate::overflow::control_state(doc, node_id, &style, key) =>
+            {
+                marker_matches.push(rule)
+            }
             Some(PseudoElement::Other(key)) if key == "scroll-marker-group" => {
                 group_matches.push(rule)
             }
@@ -3461,13 +3473,7 @@ pub(crate) fn compute_element_style<'a>(
                 .map(|(k, v)| (k.to_owned(), v.to_owned()))
                 .collect()
             });
-        let directions = [
-            "scroll-button(block-start)",
-            "scroll-button(inline-start)",
-            "scroll-button(inline-end)",
-            "scroll-button(block-end)",
-        ];
-        let buttons = directions.map(|direction| {
+        let buttons = crate::overflow::BUTTONS.map(|direction| {
             let mut matches = vec![(0, 0, 0, DEFAULTS.as_slice(), None)];
             for (key, rule) in &button_matches {
                 let (selector, state) = key.split_once(':').unwrap_or((key.as_str(), ""));
@@ -3475,7 +3481,10 @@ pub(crate) fn compute_element_style<'a>(
                     continue;
                 }
                 let enabled = style.overflow_scrollport && direction.ends_with("-end)");
-                if state.is_empty() || state == if enabled { "enabled" } else { "disabled" } {
+                if state.is_empty()
+                    || crate::overflow::control_state(doc, node_id, &style, key)
+                    || state == if enabled { "enabled" } else { "disabled" }
+                {
                     matches.push(*rule);
                 }
             }
@@ -3814,8 +3823,12 @@ pub fn compute_pseudo_style(
     // equals the requested key. Mirror `cascade_node`'s bucketed lookup.
     let mut matches: Vec<(u8, u32, usize, &[(String, String)], Option<&str>)> = Vec::new();
     for entry in candidate_entries(&index, &el) {
-        if !matches!(&entry.compiled.pseudo_element, Some(pe) if crate::overflow::same_pseudo(element_style,&pe.key(),pseudo_key))
-        {
+        if !matches!(&entry.compiled.pseudo_element, Some(pe) if {
+            let key=pe.key();
+            crate::overflow::same_pseudo(element_style,&key,pseudo_key) ||
+               (crate::overflow::control_state(doc,node_id,element_style,&key) &&
+                crate::overflow::same_pseudo(element_style,key.split(':').next().unwrap_or_default(),pseudo_key))
+        }) {
             continue;
         }
         if !index.matches(doc, node_id, entry) {

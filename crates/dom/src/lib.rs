@@ -230,10 +230,21 @@ const PAGE_SIZE: usize = 128;
 mod select;
 pub mod stream;
 
+/// A generated scroll control has an originating element but no DOM node
+/// of its own. Marker groups and their children share a scroll container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollControl {
+    Group(NodeId),
+    Marker { owner: NodeId, target: NodeId },
+    Button { owner: NodeId, index: usize },
+}
+
 /// An arena of nodes. Node 0 is always the [`NodeData::Document`] root.
 #[derive(Debug, Clone, Default)]
 pub struct Document {
     /// The selected originating element of each scroller's marker group.
+    pub focused_scroll_control: Option<ScrollControl>,
+    pub hovered_scroll_control: Option<ScrollControl>,
     pub scroll_marker_targets: Arc<IndexMap<NodeId, NodeId>>,
     /// Current CSS transition samples, separate from author declarations.
     pub transition_samples: Arc<IndexMap<NodeId, IndexMap<String, String>>>,
@@ -522,6 +533,8 @@ impl Document {
 
     fn same_document_state(&self, other: &Self) -> bool {
         self.fragment_target == other.fragment_target
+            && self.hovered_scroll_control == other.hovered_scroll_control
+            && self.focused_scroll_control == other.focused_scroll_control
             && Arc::ptr_eq(&self.scroll_marker_targets, &other.scroll_marker_targets)
             && Arc::ptr_eq(&self.registered_properties, &other.registered_properties)
             && Arc::ptr_eq(&self.disabled_stylesheets, &other.disabled_stylesheets)

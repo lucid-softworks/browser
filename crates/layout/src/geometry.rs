@@ -679,6 +679,7 @@ fn collect_foregrounds(
             crate::PaintStyle {
                 clips_overflow: block.style.clips_overflow,
                 clip_axes: block.style.clip_axes,
+                auto_scrollbar: block.style.auto_scrollbar,
                 // Preserve the border geometry for clipping without repainting it.
                 border_colors: Some(
                     [style::Rgba {
@@ -815,6 +816,9 @@ pub fn node_rects(
 pub struct ClientRects {
     pub bounds: HashMap<usize, Rect>,
     pub fragments: HashMap<usize, Vec<Rect>>,
+    /// In-flow end edges relative to the scrollport, including anonymous
+    /// lines and generated content that have no DOM client rectangle.
+    pub flow_ends: HashMap<usize, (f32, f32, bool)>,
 }
 
 /// Stationary rectangles for one layout tree and scale. Discard on any
@@ -860,6 +864,7 @@ impl FixedScrollGeometry {
             }
             result.bounds.extend(moving.bounds);
             result.fragments.extend(moving.fragments);
+            result.flow_ends.extend(moving.flow_ends);
         }
         result
     }
@@ -891,7 +896,60 @@ fn scaled_rects(
             r.height *= to_css;
         }
     }
-    ClientRects { bounds, fragments }
+    let mut flow_ends = HashMap::new();
+    let mut pending = vec![root];
+    while let Some(b) = pending.pop() {
+        pending.extend(b.children.iter());
+        if !b.style.clips_overflow || b.children.is_empty() {
+            continue;
+        }
+        let Some(owner) = b.node.or_else(|| b.style.extras.as_deref()?.scroll_owner) else {
+            continue;
+        };
+        let Some(cs) = styles.get(&owner) else {
+            continue;
+        };
+        if !cs.overflow_scrollport && b.textarea_grid.is_none() {
+            continue;
+        }
+        let port = b.dimensions.padding_box();
+        let gutter = cs.scrollbar_gutters(false, b.style.auto_scrollbar);
+        let end = flow_ends.entry(owner.0).or_insert((0f32, 0f32, false));
+        end.2 |= b.style.auto_scrollbar;
+        for child in &b.children {
+            if crate::is_out_of_flow(child, styles) {
+                continue;
+            }
+            let rect = child.dimensions.margin_box();
+            let mut x = rect.x + rect.width;
+            let mut y = rect.y + rect.height;
+            // Alignment bounds use the in-flow position. Positioned ink is
+            // separately included by the CSSOM overflow walk.
+            if let Some(child_cs) =
+                crate::style_of(child, styles).filter(|c| c.position == style::Position::Relative)
+            {
+                x -= child_cs
+                    .left
+                    .or_else(|| child_cs.right.map(|v| -v))
+                    .unwrap_or(0.);
+                y -= child_cs
+                    .top
+                    .or_else(|| child_cs.bottom.map(|v| -v))
+                    .unwrap_or(0.);
+            }
+            end.0 = end
+                .0
+                .max((x - port.x - gutter.left + b.dimensions.padding.right) * to_css);
+            end.1 = end
+                .1
+                .max((y - port.y - gutter.top + b.dimensions.padding.bottom) * to_css);
+        }
+    }
+    ClientRects {
+        bounds,
+        fragments,
+        flow_ends,
+    }
 }
 
 /// Layout already applied translations to boxes and their descendants.
