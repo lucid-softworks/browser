@@ -8,6 +8,7 @@ mod embedding;
 mod environment;
 mod events;
 mod execution;
+pub mod passkeys;
 pub(crate) use embedding::*;
 use execution::{
     controlled_engine, execution_budget, ExecutionControl, EXECUTION_BUDGET, EXECUTION_STOPPED,
@@ -8191,6 +8192,67 @@ mod tests {
         );
         assert_eq!(out.error, None, "{out:?}");
         assert_eq!(out.console, ["AbortError,cancelled,x"]);
+    }
+
+    #[test]
+    fn webauthn_passkey_ceremonies() {
+        let open = |url| {
+            let (session, _, _) = Session::new(
+                html::parse("<body>"),
+                vec![],
+                Vec::new(),
+                HashMap::new(),
+                url,
+                no_fetch(),
+                no_request(),
+                no_ws(),
+                noop_cookie_get(),
+                noop_cookie_set(),
+                None,
+            );
+            session
+        };
+        assert_eq!(
+            open("http://passkeys.test/")
+                .repl_eval("typeof navigator.credentials")
+                .0,
+            "undefined"
+        );
+        let s = open("https://login.passkeys.test:8443/path");
+        assert_eq!(s.repl_eval(r#"
+            var input={challenge:"-_8",user:{id:"Bw"},excludeCredentials:[{type:"public-key",id:"AQ"}]};
+            var parsed=PublicKeyCredential.parseCreationOptionsFromJSON(input);
+            [input.user.id, new Uint8Array(parsed.user.id)[0],new Uint8Array(parsed.challenge)[1],
+             new Uint8Array(parsed.excludeCredentials[0].id)[0]].join("|")
+        "#).0,"Bw|7|255|1");
+        assert_eq!(s.repl_eval(r#"
+            var results=[], challenge=new Uint8Array([0,251,255]).subarray(1);
+            navigator.credentials.get({publicKey:{rpId:"evil.test",challenge}}).catch(e=>results.push(e.name));
+            navigator.credentials.get({signal:{aborted:true,reason:"aborted"},publicKey:{challenge}}).catch(e=>results.push(e));
+            navigator.credentials.create({publicKey:{
+              rp:{id:"passkeys.test",name:"Test"},challenge,
+              user:{id:new Uint8Array([7]),name:"a",displayName:"A"},
+              pubKeyCredParams:[{type:"public-key",alg:-7}],authenticatorSelection:{residentKey:"required"}
+            }}).then(key=>{
+              const data=JSON.parse(new TextDecoder().decode(key.response.clientDataJSON));
+              results.push(key instanceof Credential,key instanceof PublicKeyCredential,
+                key.response instanceof AuthenticatorAttestationResponse,data.origin,data.type,data.challenge,
+                key.id,key.toJSON().response.attestationObject,new Uint8Array(key.response.clientDataJSON).at(-1));
+              return navigator.credentials.get({publicKey:{challenge,rpId:"passkeys.test",allowCredentials:[{type:key.type,id:key.rawId}]}});
+            }).then(key=>{
+              const json=JSON.parse(JSON.stringify(key));
+              results.push(key.response instanceof AuthenticatorAssertionResponse,json.response.signature,json.response.userHandle,"done")
+            }).catch(e=>results.push(String(e),"done"));
+            navigator.credentials instanceof CredentialsContainer
+        "#).0,"true");
+        for _ in 0..100 {
+            s.tick();
+            if s.repl_eval("results.includes('done')").0 == "true" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(s.repl_eval("results.join('|')").0,"SecurityError|aborted|true|true|true|https://login.passkeys.test:8443|webauthn.create|-_8|-_8|AQI|32|true|BA|Bw|done");
     }
 
     #[test]

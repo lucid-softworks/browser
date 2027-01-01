@@ -49,6 +49,7 @@ pub(super) mod socket;
 pub(super) mod streams;
 pub(super) mod template;
 mod viewport;
+pub(super) mod webauthn;
 pub(super) mod xml;
 type Js<T = Value> = Result<T, Value>;
 // A native method can be called through another window's proxy. Route
