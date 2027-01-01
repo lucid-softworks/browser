@@ -3975,6 +3975,7 @@ pub(crate) fn apply_declaration(
         }
 
         // --- opacity ---
+        "animation" => crate::animations::apply_shorthand(style, val),
         "animation-name"
         | "animation-duration"
         | "animation-delay"

@@ -17,6 +17,77 @@ fn seconds(value: &str) -> Option<f32> {
     n.is_finite().then_some(n)
 }
 
+/// Expand the single-animation form supported by the sampler. Parse into
+/// temporary slots so malformed shorthands cannot partially reset a rule.
+pub(crate) fn apply_shorthand(style: &mut ComputedStyle, value: &str) {
+    let mut name = None;
+    let mut duration = None;
+    let mut delay = None;
+    let mut timing = None;
+    let mut fill = None;
+    let mut direction = None;
+    let mut iterations = None;
+    let mut play = None;
+    if value.trim().is_empty() || css::split_top_level(value, ',').len() != 1 {
+        return;
+    }
+    for token in crate::tokenize_paren_aware(value) {
+        let lower = token.to_ascii_lowercase();
+        if let Some(time) = seconds(&lower) {
+            if duration.is_none() && time >= 0. {
+                duration = Some(format!("{time}s"));
+            } else if duration.is_some() && delay.is_none() {
+                delay = Some(format!("{time}s"));
+            } else {
+                return;
+            }
+            continue;
+        }
+        match lower.as_str() {
+            "ease" | "ease-in" | "ease-out" | "ease-in-out" | "linear" | "step-start"
+            | "step-end"
+                if timing.is_none() =>
+            {
+                timing = Some(lower)
+            }
+            "forwards" | "backwards" | "both" | "none" if fill.is_none() => fill = Some(lower),
+            "normal" | "reverse" | "alternate" | "alternate-reverse" if direction.is_none() => {
+                direction = Some(lower)
+            }
+            "running" | "paused" if play.is_none() => play = Some(lower),
+            "infinite" if iterations.is_none() => iterations = Some(lower),
+            _ if iterations.is_none()
+                && lower.parse::<f32>().is_ok_and(|n| n.is_finite() && n >= 0.) =>
+            {
+                iterations = Some(lower)
+            }
+            _ if name.is_none()
+                && !token.starts_with(|c: char| c.is_ascii_digit())
+                && token
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '-' || c == '_') =>
+            {
+                name = Some(token)
+            }
+            _ => return,
+        }
+    }
+    for (key, value, default) in [
+        ("animation-name", name, "none"),
+        ("animation-duration", duration, "0s"),
+        ("animation-delay", delay, "0s"),
+        ("animation-timing-function", timing, "ease"),
+        ("animation-fill-mode", fill, "none"),
+        ("animation-direction", direction, "normal"),
+        ("animation-iteration-count", iterations, "1"),
+        ("animation-play-state", play, "running"),
+    ] {
+        style
+            .extra_properties
+            .insert(key.into(), value.unwrap_or_else(|| default.into()));
+    }
+}
+
 fn ease(x: f32, name: &str) -> f32 {
     let (x1, y1, x2, y2) = match name {
         "linear" => return x,
@@ -157,6 +228,34 @@ impl Animations {
             }
         }
     }
+}
+
+#[test]
+fn shorthand_fade_resets_delay_and_holds_the_last_frame() {
+    let doc = html::parse("<div></div>");
+    let sheet = css::parse(
+        "@keyframes coverFade { from { opacity:1 } to { opacity:0 } }
+        div { animation-delay:5s; animation:coverFade 180ms ease-out both }",
+    );
+    let sheets = [sheet];
+    let mut styles = crate::cascade(&doc, &sheets);
+    let mut animations = Animations::default();
+    let start = Instant::now();
+    animations.sample(&sheets, &mut styles, start);
+    assert!(animations.running());
+    animations.sample(
+        &sheets,
+        &mut styles,
+        start + std::time::Duration::from_millis(200),
+    );
+    let cover = styles
+        .values()
+        .find(|s| s.extra_properties.contains_key("animation-name"))
+        .unwrap();
+    assert_eq!(cover.extra_properties["animation-name"], "coverFade");
+    assert_eq!(cover.extra_properties["animation-duration"], "0.18s");
+    assert_eq!(cover.opacity, 0.);
+    assert!(!animations.running());
 }
 
 #[test]
