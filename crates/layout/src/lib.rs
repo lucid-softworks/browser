@@ -8816,6 +8816,37 @@ mod tests {
     }
 
     #[test]
+    fn subgrid_named_lines_place_contributions_before_track_sizing() {
+        for (axis, placement, index) in [("columns", "column", 0), ("rows", "row", 1)] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc,grid,"style",&format!("display:grid;width:200px;height:200px;grid-template-{axis}:1fr [start] auto [end]"));
+            let sub = doc.append_element(grid, "div");
+            set_attr(
+                &mut doc,
+                sub,
+                "style",
+                &format!("display:grid;grid-{placement}:1/-1;grid-template-{axis}:subgrid"),
+            );
+            let item = doc.append_element(sub, "div");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("width:50px;height:50px;border:5px solid;grid-{placement}:start/end"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let grid = find_box(&root, &|b| b.node == Some(grid)).unwrap();
+            assert_eq!(
+                grid.grid_geometry.as_ref().unwrap().tracks[index],
+                [140., 60.],
+                "{axis}"
+            );
+        }
+    }
+
+    #[test]
     fn subgrid_line_spans_are_local_to_the_inherited_slice() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");

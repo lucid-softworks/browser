@@ -260,11 +260,13 @@ fn grid_item_width(
 fn subgrid_column_sizes(
     sub: &LayoutBox,
     s: &style::ComputedStyle,
-    count: usize,
+    mut names: Vec<Vec<String>>,
     parent_gap: f32,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) -> Vec<(f32, f32)> {
+    let count = names.len() - 1;
+    add_local_names(&mut names, s, true);
     let d = &sub.dimensions;
     let gap = if s.column_gap_normal {
         parent_gap
@@ -293,7 +295,13 @@ fn subgrid_column_sizes(
     let mut auto = (0f32, 0f32);
     for child in sub.children.iter().filter(|c| !is_out_of_flow(c, styles)) {
         let style = style_of(child, styles);
-        let (start, span) = placement_to_cell(style.and_then(|c| c.grid_column), count);
+        let (start, span) = placement_to_cell(
+            constrain_subgrid(
+                style.and_then(|c| named_placement(c, true, &names, count + 1)),
+                Some(count),
+            ),
+            count,
+        );
         let span = span.min(count);
         let local = start
             .unwrap_or_else(|| if cursor + span > count { 0 } else { cursor })
@@ -303,9 +311,14 @@ fn subgrid_column_sizes(
         }
         let any_lane = start.is_none() && s.grid_lanes;
         if let Some(nested) = style.filter(|c| shares_grid_axis(c, true)) {
+            let reverse = reversed_axis(nested, true) != reversed_axis(s, true);
+            let mut inherited = names[local..=local + span].to_vec();
+            if reverse {
+                inherited.reverse();
+            }
             let mut contributions =
-                subgrid_column_sizes(child, nested, span, gap, styles, measurer);
-            if reversed_axis(nested, true) != reversed_axis(s, true) {
+                subgrid_column_sizes(child, nested, inherited, gap, styles, measurer);
+            if reverse {
                 contributions.reverse();
             }
             for (offset, (min, max)) in contributions.into_iter().enumerate() {
@@ -979,7 +992,7 @@ pub(crate) fn layout_grid(
                 style_of(child, styles)
                     .filter(|s| shares_grid_axis(s, true))
                     .map_or(size, |s| {
-                        subgrid_column_sizes(child, s, 1, gap, styles, measurer)[0].1
+                        subgrid_column_sizes(child, s, vec![vec![]; 2], gap, styles, measurer)[0].1
                     })
             } else {
                 single_shared_row_height(child, styles, measurer).unwrap_or(size)
@@ -2020,11 +2033,23 @@ pub(crate) fn layout_grid(
         }
         shared_columns = true;
         let reverse = reversed_axis(s, true) != reversed_axis(&cs, true);
-        let contributions =
-            subgrid_column_sizes(sub, s, p.col_span, cs.column_gap, styles, measurer);
+        let ambiguous =
+            column_lanes && placement_to_cell(x_placement(s), explicit_cols).0.is_none();
+        let mut names = inherited_names(
+            &x_names,
+            cs.grid_areas.as_deref(),
+            !vertical,
+            before_cols,
+            p.col..p.col + p.col_span,
+            ambiguous,
+        );
+        if reverse {
+            names.reverse();
+        }
+        let contributions = subgrid_column_sizes(sub, s, names, cs.column_gap, styles, measurer);
         // Before packing, an auto-placed subgrid can contribute its
         // largest edge requirement to any lane, including an empty lane.
-        if column_lanes && placement_to_cell(x_placement(s), explicit_cols).0.is_none() {
+        if ambiguous {
             let (min, max) = contributions
                 .iter()
                 .fold((0f32, 0f32), |(a, b), &(lo, hi)| (a.max(lo), b.max(hi)));
@@ -2781,6 +2806,23 @@ pub(crate) fn layout_grid(
             styles,
             measurer,
             &measured_h,
+            |sub, range| {
+                let ambiguous =
+                    row_lanes && placement_to_cell(y_placement(sub), num_rows).0.is_none();
+                let mut names = inherited_names(
+                    &y_names,
+                    cs.grid_areas.as_deref(),
+                    vertical,
+                    before_rows,
+                    range,
+                    ambiguous,
+                );
+                if reversed_axis(sub, false) != reversed_axis(&cs, false) {
+                    names.reverse();
+                }
+                add_local_names(&mut names, sub, false);
+                names
+            },
         )
     };
 
@@ -4482,6 +4524,7 @@ pub(crate) fn resolve_row_heights(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
     measured_h: &[f32], // per-child laid-out content height (0 if not measured)
+    row_names: impl Fn(&style::ComputedStyle, std::ops::Range<usize>) -> Vec<Vec<String>>,
 ) -> Vec<f32> {
     // Establish track sizes from single-row contributions first. Use the
     // greater of the single-line intrinsic estimate and the actually-laid-out height (which
@@ -4542,10 +4585,15 @@ pub(crate) fn resolve_row_heights(
                         *height = height.max(edge);
                     }
                 }
+                let names = row_names(sub, r..r + span);
                 let mut lane_minimum = 0f32;
                 let mut cursor = 0;
                 for item in child.children.iter().filter(|c| !is_out_of_flow(c, styles)) {
-                    let placement = style_of(item, styles).and_then(|s| s.grid_row);
+                    let placement = constrain_subgrid(
+                        style_of(item, styles)
+                            .and_then(|s| named_placement(s, false, &names, span + 1)),
+                        Some(span),
+                    );
                     let (start, n) = placement_to_cell(placement, span);
                     let n = n.min(span);
                     let local = start
