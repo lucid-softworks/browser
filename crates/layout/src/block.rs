@@ -1702,6 +1702,11 @@ fn inline_end_position(
     flow: (style::WritingMode, style::Direction),
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<(f32, f32)> {
+    if matches!(b.content, BoxContent::Anonymous) && flow.0 == style::WritingMode::HorizontalTb {
+        if let Some((x, y)) = b.last_line_end {
+            return Some((b.dimensions.content.x + x, b.dimensions.content.y + y));
+        }
+    }
     if matches!(b.content, BoxContent::Anonymous) && flow.0 != style::WritingMode::HorizontalTb {
         // Vertical strips are emitted in logical order. Use the last column's
         // block-start edge and its inline end, even when it is shorter.

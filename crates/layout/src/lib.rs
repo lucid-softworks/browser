@@ -5974,6 +5974,32 @@ mod tests {
     }
 
     #[test]
+    fn absolute_inline_uses_line_top_after_vertically_aligned_image() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, row, "style", "position:relative;line-height:30px");
+        let image = doc.append_element(row, "img");
+        set_attr(
+            &mut doc,
+            image,
+            "style",
+            "width:16px;height:16px;vertical-align:middle",
+        );
+        doc.append_child(row, dom::NodeData::Text("Label".into()));
+        let preview = doc.append_element(row, "img");
+        set_attr(
+            &mut doc,
+            preview,
+            "style",
+            "position:absolute;right:0;width:40px;height:30px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 280., 200., &Stub, &HashMap::new(), None);
+        assert!(rect_of(&tree, image).y > 0.);
+        assert_eq!(rect_of(&tree, preview).y, 0.);
+    }
+
+    #[test]
     fn absolute_inline_starts_after_empty_atomic_margin_box() {
         let mut doc = dom::Document::new();
         let row = doc.append_element(doc.root(), "div");

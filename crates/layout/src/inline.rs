@@ -28,6 +28,7 @@ pub(crate) fn layout_inline_children(
     floats: Option<&FloatCtx>,
 ) -> f32 {
     let content = boxx.dimensions.content;
+    boxx.last_line_end = None;
     // Vertical writing modes (geometry only): the inline axis runs top-to-bottom and the block axis
     // (line stacking) runs horizontally — so the inline/block extents map to the physical height/width
     // *swapped* from horizontal text. We reuse the same line breaking, then map the result to physical
@@ -542,6 +543,9 @@ pub(crate) fn layout_inline_children(
             TextAlignLocal::Right => start + indent + (line_avail - line.width).max(0.0),
         };
 
+        if !line.items.is_empty() {
+            boxx.last_line_end = Some((line_x + line.width - content.x, y - content.y));
+        }
         // Keep the source node for hit testing and split runs when a pseudo-element
         // changes the paint style within one text node. The first word's offset
         // already includes any preceding space.
