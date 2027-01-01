@@ -347,8 +347,21 @@ pub(crate) fn layout_grid(
     if vertical {
         subgrid.swap(0, 1);
     }
+    let mut inherited_x = Vec::new();
+    let mut inherited_y = Vec::new();
     if let Some(area) = boxx.subgrid_rows.take() {
-        let (mut heights, gap) = *area;
+        let SubgridAxis {
+            sizes: mut heights,
+            gap,
+            mut names,
+            reversed,
+        } = *area;
+        if reversed != reversed_axis(&cs, false) {
+            heights.reverse();
+            names.reverse();
+        }
+        inherited_y = names;
+        add_local_names(&mut inherited_y, &cs, vertical);
         let d = &boxx.dimensions;
         if let Some(first) = heights.first_mut() {
             *first = (*first - d.padding.top - d.border.top - d.margin.top).max(0.);
@@ -365,7 +378,18 @@ pub(crate) fn layout_grid(
         cs.grid_template_rows = heights.into_iter().map(style::TrackSize::Px).collect();
     }
     if let Some(area) = boxx.subgrid_columns.take() {
-        let (mut widths, gap) = *area;
+        let SubgridAxis {
+            sizes: mut widths,
+            gap,
+            mut names,
+            reversed,
+        } = *area;
+        if reversed != reversed_axis(&cs, true) {
+            widths.reverse();
+            names.reverse();
+        }
+        inherited_x = names;
+        add_local_names(&mut inherited_x, &cs, !vertical);
         // The outer lines coincide with the parent's. Consume the item's
         // padding, borders and margins at the two outside edges only.
         let d = &boxx.dimensions;
@@ -417,7 +441,7 @@ pub(crate) fn layout_grid(
     let x_names = cs.grid_patterns[0]
         .as_ref()
         .map(|p| p.expanded_names(col_count))
-        .unwrap_or_default();
+        .unwrap_or(inherited_x);
     let x_placement = |s: &style::ComputedStyle| {
         named_placement(s, !vertical, &x_names, cs.grid_areas.as_deref())
     };
@@ -459,7 +483,7 @@ pub(crate) fn layout_grid(
     let y_names = cs.grid_patterns[1]
         .as_ref()
         .map(|p| p.expanded_names(row_count))
-        .unwrap_or_default();
+        .unwrap_or(inherited_y);
     let y_placement =
         |s: &style::ComputedStyle| named_placement(s, vertical, &y_names, cs.grid_areas.as_deref());
     let before_rows = prepend_implicit_tracks(
@@ -1065,7 +1089,19 @@ pub(crate) fn layout_grid(
             })
         {
             let end = (p.col + p.col_span).min(num_cols);
-            item.subgrid_columns = Some(Box::new((col_widths[p.col..end].to_vec(), cs.column_gap)));
+            item.subgrid_columns = Some(Box::new(SubgridAxis {
+                sizes: col_widths[p.col..end].to_vec(),
+                gap: cs.column_gap,
+                names: (p.col..=end)
+                    .map(|line| {
+                        line.checked_sub(before_cols)
+                            .and_then(|index| x_names.get(index))
+                            .cloned()
+                            .unwrap_or_default()
+                    })
+                    .collect(),
+                reversed: reversed_axis(&cs, true),
+            }));
         }
         let align = resolved_align[p.idx];
         let key = item.node.filter(|_| {
@@ -1665,7 +1701,19 @@ pub(crate) fn layout_grid(
                 })
                 .is_some_and(|v| v.split_whitespace().next() == Some("subgrid"))
         {
-            child.subgrid_rows = Some(Box::new((row_heights[p.row..end_row].to_vec(), cs.row_gap)));
+            child.subgrid_rows = Some(Box::new(SubgridAxis {
+                sizes: row_heights[p.row..end_row].to_vec(),
+                gap: cs.row_gap,
+                names: (p.row..=end_row)
+                    .map(|line| {
+                        line.checked_sub(before_rows)
+                            .and_then(|index| y_names.get(index))
+                            .cloned()
+                            .unwrap_or_default()
+                    })
+                    .collect(),
+                reversed: reversed_axis(&cs, false),
+            }));
         }
         // Only the final pass knows the stretched grid area.
         let assigned = definite.is_some() || stretch_height;
@@ -1700,6 +1748,27 @@ pub(crate) fn layout_grid(
     boxx.grid_geometry = Some(geometry);
 
     total_h
+}
+
+fn add_local_names(lines: &mut [Vec<String>], style: &style::ComputedStyle, columns: bool) {
+    let key = if columns {
+        "grid-template-columns"
+    } else {
+        "grid-template-rows"
+    };
+    let Some(value) = style.extra_properties.get(key) else {
+        return;
+    };
+    let expanded = style::resolved_subgrid(value, lines.len().saturating_sub(1));
+    for (line, names) in lines.iter_mut().zip(expanded.split('[').skip(1)) {
+        line.extend(
+            names
+                .trim_end()
+                .trim_end_matches(']')
+                .split_whitespace()
+                .map(str::to_owned),
+        );
+    }
 }
 
 /// Resolve an occurrence against the expanded list, keeping the identifier
@@ -1753,8 +1822,44 @@ fn named_placement(
         let line = lines.len() as i32 + distance;
         Some(if n < 0 { -line } else { line })
     };
-    let a = resolve(start);
-    let b = resolve(end);
+    let span = |key: &str, anchor: i32, step: i32| -> Option<i32> {
+        let mut fields = item
+            .extra_properties
+            .get(key)?
+            .strip_prefix("span ")?
+            .split_whitespace();
+        let first = fields.next()?;
+        let (mut left, name) = match first.parse::<usize>() {
+            Ok(n) => (n, fields.next()?),
+            Err(_) => (1, first),
+        };
+        let mut line = if anchor < 0 {
+            lines.len() as i32 + 1 + anchor
+        } else {
+            anchor
+        };
+        while left > 0 {
+            line = line.saturating_add(step);
+            if line < 1 || line > lines.len() as i32 {
+                return Some(line.clamp(1, lines.len() as i32));
+            }
+            if lines[line as usize - 1].iter().any(|n| n == name) {
+                left -= 1;
+            }
+        }
+        Some(line)
+    };
+    let mut a = resolve(start);
+    let mut b = resolve(end);
+    if let Some(line) = a.or(placement.and_then(|p| p.start)) {
+        b = b.or_else(|| span(end, line, 1));
+    }
+    if let Some(line) = b.or(placement.and_then(|p| match p.end {
+        style::GridEnd::Line(v) => Some(v),
+        _ => None,
+    })) {
+        a = a.or_else(|| span(start, line, -1));
+    }
     if a.is_none() && b.is_none() {
         return placement;
     }

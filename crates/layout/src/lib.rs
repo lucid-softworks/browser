@@ -8097,6 +8097,34 @@ mod tests {
     }
 
     #[test]
+    fn subgrid_line_spans_are_local_to_the_inherited_slice() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;grid-template-columns:10px [a] 20px 30px [a] 40px 50px [a] 60px",
+        );
+        let sub = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            sub,
+            "style",
+            "display:grid;grid-template-columns:subgrid;grid-column:2 / span 4",
+        );
+        let first = doc.append_element(sub, "div");
+        let second = doc.append_element(sub, "div");
+        set_attr(&mut doc, first, "style", "grid-column:a / span a");
+        set_attr(&mut doc, second, "style", "grid-column:span a / -1 a");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 500., 400., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, first).width, 50.);
+        assert_eq!(rect_of(&tree, second).x, 60.);
+        assert_eq!(rect_of(&tree, second).width, 90.);
+    }
+
+    #[test]
     fn grid_item_edges_use_the_area_inline_size() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");

@@ -433,8 +433,8 @@ pub struct LayoutBox {
     /// Resolved grid line positions for grid containers, used by abspos grid children.
     pub grid_geometry: Option<GridGeometry>,
     /// Resolved tracks and gutter of the parent area spanned by a column subgrid.
-    pub(crate) subgrid_rows: Option<Box<(Vec<f32>, f32)>>,
-    pub(crate) subgrid_columns: Option<Box<(Vec<f32>, f32)>>,
+    pub(crate) subgrid_rows: Option<Box<SubgridAxis>>,
+    pub(crate) subgrid_columns: Option<Box<SubgridAxis>>,
     /// Keep generated boxes out of DOM geometry while retaining their computed style.
     pub(crate) generated_pseudo: Option<GeneratedPseudo>,
 }
@@ -570,4 +570,13 @@ pub trait TextMeasurer {
     }
     /// The line height (px) for text rendered at `px` size in `family` (see [`Self::text_width`]).
     fn line_height(&self, px: f32, family: Option<&str>) -> f32;
+}
+
+/// One inherited slice in the parent grid's track order.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SubgridAxis {
+    pub sizes: Vec<f32>,
+    pub gap: f32,
+    pub names: Vec<Vec<String>>,
+    pub reversed: bool,
 }
