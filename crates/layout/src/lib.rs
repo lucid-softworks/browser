@@ -8842,6 +8842,44 @@ mod tests {
     }
 
     #[test]
+    fn subgrid_transfers_shared_height_to_intrinsic_column() {
+        for rule in ["align-self:stretch", "height:100%"] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                grid,
+                "style",
+                "display:grid;grid-template-columns:auto auto;justify-content:start",
+            );
+            let sub = doc.append_element(grid, "div");
+            set_attr(
+                &mut doc,
+                sub,
+                "style",
+                "display:grid;grid-template:subgrid / subgrid",
+            );
+            let item = doc.append_element(sub, "div");
+            set_attr(&mut doc, item, "style", &format!("aspect-ratio:2;{rule}"));
+            let sibling = doc.append_element(grid, "div");
+            set_attr(
+                &mut doc,
+                sibling,
+                "style",
+                "width:10px;height:60px;grid-column:2",
+            );
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let grid = find_box(&root, &|b| b.node == Some(grid)).unwrap();
+            assert_eq!(
+                grid.grid_geometry.as_ref().unwrap().tracks[0],
+                [120., 10.],
+                "{rule}"
+            );
+        }
+    }
+
+    #[test]
     fn subgrid_named_lines_place_contributions_before_track_sizing() {
         for (axis, placement, index) in [("columns", "column", 0), ("rows", "row", 1)] {
             let mut doc = dom::Document::new();
