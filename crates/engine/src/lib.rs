@@ -10339,6 +10339,33 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
     }
 
     #[test]
+    fn sideways_lines_rotate_glyph_coverage_around_the_line_box() {
+        let render = |mode: &str| {
+            let page = format!(
+                r#"<!doctype html><style>body{{margin:0}}div{{width:60px;height:60px;font:24px/60px sans-serif;writing-mode:{mode}}}</style><div>F</div>"#
+            );
+            load_rendered_with_inter(&page, &format!("sideways-{mode}.html"), 80, 80)
+        };
+        let horizontal = render("horizontal-tb");
+        let clockwise = render("sideways-rl");
+        let counterclockwise = render("sideways-lr");
+        let mut ink = 0;
+        for y in 0..60 {
+            for x in 0..60 {
+                let pixel = px_at(&horizontal, x, y);
+                ink += usize::from(pixel != (255, 255, 255));
+                assert_eq!(px_at(&clockwise, 59 - y, x), pixel, "clockwise ({x},{y})");
+                assert_eq!(
+                    px_at(&counterclockwise, y, 59 - x),
+                    pixel,
+                    "counterclockwise ({x},{y})"
+                );
+            }
+        }
+        assert!(ink > 20);
+    }
+
+    #[test]
     fn css_rotation_turns_the_pixels_of_inline_svg_indicators() {
         for (angle, upper, lower) in [(90, true, false), (-90, false, true)] {
             let html = format!(

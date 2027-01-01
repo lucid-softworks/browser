@@ -10,6 +10,8 @@ impl Default for ComputedStyle {
             // root inherits this, so every box gets themed default text unless author CSS overrides.
             direction: Direction::Ltr,
             writing_mode: WritingMode::HorizontalTb,
+            text_orientation: TextOrientation::Mixed,
+            text_combine_upright: TextCombineUpright::None,
             color: ua_default_text_color(),
             background_color: None,
             background_alpha: 255,
@@ -59,6 +61,9 @@ impl Default for ComputedStyle {
             width_pct_offset: 0.,
             width_math: None,
             width_ch: None,
+            height_ch: None,
+            min_height_ch: None,
+            max_height_ch: None,
             max_width_ch: None,
             margin_ch: [0.; 4],
             margin_pct: [None; 4],
@@ -311,6 +316,18 @@ impl ComputedStyle {
     /// Binary fallback for renderers without a variable font.
     pub fn is_bold(&self) -> bool {
         self.font_weight >= 600.
+    }
+
+    /// Physical edge indices (top, right, bottom, left) in logical order.
+    pub(crate) fn logical_pair(&self, inline: bool) -> &'static [usize; 2] {
+        let (block_start, inline_start) = self.writing_mode.start_edges(self.direction);
+        match if inline { inline_start } else { block_start } {
+            EdgeSide::Top => &[0, 2],
+            EdgeSide::Right => &[1, 3],
+            EdgeSide::Bottom => &[2, 0],
+            EdgeSide::Left => &[3, 1],
+            EdgeSide::All => unreachable!("a logical axis has one start edge"),
+        }
     }
 
     /// Return the *computed* value of CSS property `name` (kebab-case) as the string
@@ -725,6 +742,16 @@ impl ComputedStyle {
             "direction" => match self.direction {
                 Direction::Ltr => "ltr".to_string(),
                 Direction::Rtl => "rtl".to_string(),
+            },
+            "text-orientation" => match self.text_orientation {
+                TextOrientation::Mixed => "mixed",
+                TextOrientation::Upright => "upright",
+                TextOrientation::Sideways => "sideways",
+            }.to_string(),
+            "text-combine-upright" => match self.text_combine_upright {
+                TextCombineUpright::None => "none".to_string(),
+                TextCombineUpright::All => "all".to_string(),
+                TextCombineUpright::Digits(n) => format!("digits {n}"),
             },
             "writing-mode" => match self.writing_mode {
                 WritingMode::HorizontalTb => "horizontal-tb".to_string(),

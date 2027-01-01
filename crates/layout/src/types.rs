@@ -165,6 +165,11 @@ pub struct PaintStyle {
     pub text_ellipsis: bool,
     /// Extra px advance added per character (`letter-spacing`). Painter uses it to space glyphs.
     pub letter_spacing: f32,
+    /// Only vertical (not sideways) lines can mix upright and rotated glyphs.
+    pub text_orientation: Option<style::TextOrientation>,
+    pub vertical_flow: bool,
+    pub inline_reversed: bool,
+    pub text_combine_upright: style::TextCombineUpright,
     pub word_spacing: f32,
     /// Resolved `line-height` in px (`None` = use the font metric). Drives inline line advance.
     pub line_height: Option<f32>,
@@ -298,6 +303,10 @@ impl Default for PaintStyle {
             text_ellipsis: false,
             kerning: true,
             letter_spacing: 0.0,
+            text_orientation: None,
+            vertical_flow: false,
+            inline_reversed: false,
+            text_combine_upright: style::TextCombineUpright::None,
             word_spacing: 0.0,
             line_height: None,
             font_family: None,
@@ -375,17 +384,32 @@ pub enum BoxContent {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WidgetKind {
     /// `<input type=checkbox>`: a small square; `checked` → a filled check mark.
-    Checkbox { checked: bool },
+    Checkbox {
+        checked: bool,
+    },
+    Switch {
+        checked: bool,
+    },
     /// `<input type=radio>`: a small circle; `checked` → a filled inner dot.
-    Radio { checked: bool },
+    Radio {
+        checked: bool,
+    },
     /// `<input type=range>`: a horizontal track with a thumb at `fraction` (0..=1) along it.
-    Range { fraction: f32 },
+    Range {
+        fraction: f32,
+    },
     /// `<input type=color>`: a swatch filled with `rgb`, thin border.
-    Color { rgb: (u8, u8, u8) },
+    Color {
+        rgb: (u8, u8, u8),
+    },
     /// `<progress>`: a track with a fill = `fraction` (0..=1); `None` = indeterminate (full fill).
-    Progress { fraction: Option<f32> },
+    Progress {
+        fraction: Option<f32>,
+    },
     /// `<meter>`: a track with a greenish fill = `fraction` (0..=1).
-    Meter { fraction: f32 },
+    Meter {
+        fraction: f32,
+    },
 }
 
 /// A node in the layout tree: geometry + paint info + children.
@@ -399,6 +423,8 @@ pub struct LayoutBox {
     pub children: Vec<LayoutBox>,
     /// A descendant may extend above or below this box, including during scrolling.
     pub may_overflow_vertically: bool,
+    /// Rotation from the shaped horizontal run to the physical line.
+    pub glyph_rotation: GlyphRotation,
     /// Preserve flex/grid item stack levels when moved to an ancestor paint context.
     pub(crate) stacked_item: bool,
     pub(crate) empty_anchor: bool,
@@ -460,6 +486,7 @@ pub struct LayoutBox {
     pub used_margins: Option<[f32; 4]>,
     /// Width in CSS pixels for an explicit ch length.
     pub measured_ch_width: Option<f32>,
+    pub(crate) ch_advance: Option<f32>,
     /// The selected face's measured limit overrides the cascade's half-em estimate.
     pub(crate) measured_ch_max_width: Option<f32>,
     /// Resolved grid line positions for grid containers, used by abspos grid children.
@@ -482,6 +509,13 @@ pub enum BoxOrigin {
     Marker(dom::NodeId),
     BeforeImage(dom::NodeId, usize),
     AfterImage(dom::NodeId, usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlyphRotation {
+    None,
+    Clockwise,
+    Counterclockwise,
 }
 
 impl LayoutBox {
@@ -530,6 +564,7 @@ impl LayoutBox {
             style,
             children: Vec::new(),
             may_overflow_vertically: false,
+            glyph_rotation: GlyphRotation::None,
             stacked_item: false,
             empty_anchor: false,
             first_line_color: None,
@@ -556,6 +591,7 @@ impl LayoutBox {
             used_insets: None,
             used_margins: None,
             measured_ch_width: None,
+            ch_advance: None,
             measured_ch_max_width: None,
             grid_geometry: None,
             subgrid_rows: None,

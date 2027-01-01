@@ -284,6 +284,11 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
             .split(',')
             .all(|s| matches!(s.trim(), "normal" | "allow-discrete")),
         "transition-property" => super::normalize::transition_property(value).is_some(),
+        "direction" => one("ltr rtl", v),
+        "unicode-bidi" => one("normal embed isolate bidi-override isolate-override plaintext", v),
+        "writing-mode" => one("horizontal-tb vertical-rl vertical-lr sideways-rl sideways-lr lr lr-tb rl rl-tb tb tb-rl", v),
+        "text-orientation" => one("mixed upright sideways sideways-right", v),
+        "text-combine-upright" => style::TextCombineUpright::parse(v).is_some(),
         "flex-direction" => one("row row-reverse column column-reverse", v),
         "flex-wrap" => one("nowrap wrap wrap-reverse", v),
         "flex-flow" => groups(

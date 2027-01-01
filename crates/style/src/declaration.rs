@@ -1923,8 +1923,7 @@ fn inherit_spacing(style: &mut ComputedStyle, parent: &ComputedStyle, prop: &str
         "right" | "inline-end" => &[1],
         "bottom" | "block-end" => &[2],
         "left" | "inline-start" => &[3],
-        "block" => &[0, 2],
-        "inline" => &[1, 3],
+        "block" | "inline" => style.logical_pair(edge == "inline"),
         _ => return false,
     };
     for &side in sides {
@@ -3209,9 +3208,26 @@ pub(crate) fn apply_declaration(
             };
             style.extra_properties.insert(prop.to_string(), value);
         }
+        "text-orientation" => {
+            style.text_orientation = match val.trim().to_ascii_lowercase().as_str() {
+                "inherit" | "unset" => parent.text_orientation,
+                "mixed" | "initial" => TextOrientation::Mixed,
+                "upright" => TextOrientation::Upright,
+                "sideways" | "sideways-right" => TextOrientation::Sideways,
+                _ => return,
+            };
+        }
+        "text-combine-upright" => {
+            style.text_combine_upright = match val.trim().to_ascii_lowercase().as_str() {
+                "inherit" | "unset" => parent.text_combine_upright,
+                "initial" => TextCombineUpright::None,
+                value => TextCombineUpright::parse(value).unwrap_or(style.text_combine_upright),
+            };
+        }
         "writing-mode" => {
             match val.trim().to_ascii_lowercase().as_str() {
-                "horizontal-tb" | "lr" | "lr-tb" | "rl" => {
+                "inherit" | "unset" => style.writing_mode = parent.writing_mode,
+                "initial" | "horizontal-tb" | "lr" | "lr-tb" | "rl" | "rl-tb" => {
                     style.writing_mode = WritingMode::HorizontalTb
                 }
                 "vertical-rl" | "tb" | "tb-rl" => style.writing_mode = WritingMode::VerticalRl,
@@ -4137,12 +4153,19 @@ pub(crate) fn apply_declaration(
         "height" if val.eq_ignore_ascii_case("inherit") => {
             style.height_authored = true;
             style.height = parent.height;
+            style.height_ch = parent.height_ch;
             style.height_pct = parent.height_pct;
             style.height_pct_offset = parent.height_pct_offset;
         }
-        "min-height" if val.eq_ignore_ascii_case("inherit") => style.min_height = parent.min_height,
+        "min-height" if val.eq_ignore_ascii_case("inherit") => {
+            style.min_height = parent.min_height;
+            style.min_height_ch = parent.min_height_ch;
+        }
         "min-width" if val.eq_ignore_ascii_case("inherit") => style.min_width = parent.min_width,
-        "max-height" if val.eq_ignore_ascii_case("inherit") => style.max_height = parent.max_height,
+        "max-height" if val.eq_ignore_ascii_case("inherit") => {
+            style.max_height = parent.max_height;
+            style.max_height_ch = parent.max_height_ch;
+        }
         "max-width" if val.eq_ignore_ascii_case("inherit") => {
             style.max_width = parent.max_width;
             style.max_width_ch = parent.max_width_ch;
@@ -4206,6 +4229,7 @@ pub(crate) fn apply_declaration(
         "height" if val.eq_ignore_ascii_case("inherit") => {
             style.height_authored = true;
             style.height = parent.height;
+            style.height_ch = parent.height_ch;
             style.height_pct = parent.height_pct;
             style.height_pct_offset = parent.height_pct_offset;
         }
@@ -4214,6 +4238,7 @@ pub(crate) fn apply_declaration(
                 return;
             }
             style.height_authored = true;
+            style.height_ch = ch_count(val).filter(|v| *v >= 0.);
             // Percentage heights depend on the containing block, not the viewport width.
             if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(val, style.font_size) {
                 style.height = None;
@@ -4252,8 +4277,14 @@ pub(crate) fn apply_declaration(
             style.max_width_ch = ch_count(val).filter(|v| *v >= 0.);
             style.max_width = parse_size_constraint(val, style.font_size);
         }
-        "min-height" => style.min_height = parse_size_constraint(val, style.font_size),
-        "max-height" => style.max_height = parse_size_constraint(val, style.font_size),
+        "min-height" => {
+            style.min_height_ch = ch_count(val).filter(|v| *v >= 0.);
+            style.min_height = parse_size_constraint(val, style.font_size);
+        }
+        "max-height" => {
+            style.max_height_ch = ch_count(val).filter(|v| *v >= 0.);
+            style.max_height = parse_size_constraint(val, style.font_size);
+        }
 
         // --- Logical / shorthand insets ---
         "inset" => {
@@ -4328,17 +4359,24 @@ pub(crate) fn apply_declaration(
             };
             if !parts.iter().all(|v| {
                 v.eq_ignore_ascii_case("auto")
+                    || parse_percent(v).is_some()
                     || ch_count(v).is_some()
                     || parse_length_fs(v, style.font_size).is_some()
             }) {
                 return;
             }
-            if prop == "margin-inline" {
-                set_margin_side(style, EdgeSide::Left, 3, start);
-                set_margin_side(style, EdgeSide::Right, 1, end);
-            } else {
-                set_margin_side(style, EdgeSide::Top, 0, start);
-                set_margin_side(style, EdgeSide::Bottom, 2, end);
+            let edges = [
+                EdgeSide::Top,
+                EdgeSide::Right,
+                EdgeSide::Bottom,
+                EdgeSide::Left,
+            ];
+            for (&index, value) in style
+                .logical_pair(prop == "margin-inline")
+                .iter()
+                .zip([start, end])
+            {
+                set_margin_side(style, edges[index], index, value);
             }
         }
         // --- Typography extras ---

@@ -3028,7 +3028,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          h4 { font-size: 1em; font-weight: bold; display: block; margin: 1.33em 0 }
          h5 { font-size: 0.83em; font-weight: bold; display: block; margin: 1.67em 0 }
          h6 { font-size: 0.67em; font-weight: bold; display: block; margin: 2.33em 0 }
-         p { display: block; margin: 1em 0 }
+         p { display: block; margin-block: 1em }
          img, canvas, video { overflow: clip }
          svg { forced-color-adjust: none }
          div { display: block }
@@ -3101,7 +3101,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          sup { vertical-align: super }
          q::before { content: open-quote }
          q::after { content: close-quote }
-         input, textarea, select, button { display: inline-block; border: 1px solid #767676; color: #000000; background-color: #ffffff; padding: 1px 2px }
+         input, textarea, select, button { display: inline-block; border: 1px solid #767676; color: #000000; background-color: #ffffff; padding-block: 1px; padding-inline: 2px }
          input, textarea, select { text-align: start }
          button { box-sizing: border-box }
          button, select { font-size: 13.3333px; font-family: Arial; line-height: normal }

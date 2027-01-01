@@ -1850,7 +1850,7 @@ pub(crate) fn intrinsic_cross_height(
     if matches!(boxx.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
         return boxx.dimensions.content.height;
     }
-    if let Some(h) = explicit_height(boxx, styles).or_else(|| boxx.textarea_height(measurer)) {
+    if let Some(h) = explicit_height(boxx, styles).or_else(|| boxx.editor_height(measurer)) {
         return h;
     }
     if let Some(cs) = style_of(boxx, styles).filter(|cs| cs.contain_height) {
@@ -2058,5 +2058,5 @@ pub(crate) fn layout_item_contents_with_height(
     };
     resolve_out_of_flow(boxx, child_ctx, styles, measurer);
     // Wrapped text scrolls inside the editor rather than enlarging the flex line.
-    boxx.textarea_height(measurer).unwrap_or(laid_out)
+    boxx.editor_height(measurer).unwrap_or(laid_out)
 }

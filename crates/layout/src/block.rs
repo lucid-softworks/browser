@@ -142,7 +142,6 @@ pub(crate) fn collapse_block_edges(
     containing_width: Option<f32>,
 ) {
     if cs.display != style::Display::Block
-        || cs.writing_mode != style::WritingMode::HorizontalTb
         || cs.overflow_scrollport
         || matches!(cs.display_detail, Some("flow-root" | "flow-root list-item"))
         || cs.column_count.is_some()
@@ -175,6 +174,38 @@ pub(crate) fn collapse_block_edges(
             *inner = 0.;
         }
     };
+    if cs.writing_mode != style::WritingMode::HorizontalTb {
+        // Margins adjoin on the physical left and right in vertical flow.
+        // Fold the start edge before the parent is positioned by its own parent.
+        let rl = cs.writing_mode.block_reversed();
+        let d = &mut parent.dimensions;
+        for start in [true, false] {
+            if !start && (cs.width.is_some() || cs.width_pct.is_some() || cs.min_width.is_some()) {
+                continue;
+            }
+            let right = start == rl;
+            let mut children = parent.children.iter_mut().filter(in_flow);
+            let child = if start {
+                children.next()
+            } else {
+                children.next_back()
+            };
+            let Some(child) = child.filter(adjoining) else {
+                continue;
+            };
+            if right && d.border.right == 0. && d.padding.right == 0. && cs.padding_pct.right == 0.
+            {
+                fold(&mut d.margin.right, &mut child.dimensions.margin.right);
+            } else if !right
+                && d.border.left == 0.
+                && d.padding.left == 0.
+                && cs.padding_pct.left == 0.
+            {
+                fold(&mut d.margin.left, &mut child.dimensions.margin.left);
+            }
+        }
+        return;
+    }
     // Determine empty chains bottom-up, before positioning. Floats and
     // absolutely positioned descendants do not generate a separating line.
     let through = |child: &LayoutBox| {
@@ -393,8 +424,8 @@ pub(crate) fn resolve_margin_percentages(
     }
 }
 
-/// All four percentages use the containing block's width, including top
-/// and bottom. Start from computed values on every measurement pass.
+/// All four percentages use the containing block's inline size.
+/// Start from computed values on every measurement pass.
 pub(crate) fn resolve_padding(boxx: &mut LayoutBox, cs: &style::ComputedStyle, width: f32) {
     let pct = cs.padding_pct;
     if pct != style::Edges::default() && !crate::table::ignores_padding(cs) {
@@ -499,10 +530,17 @@ fn layout_block_beside_floats(
             ))
             && (cs.width_min_content || cs.width_max_content)
     });
+    let orthogonal_horizontal = ctx.parent_flow.0 != style::WritingMode::HorizontalTb
+        && boxx.node != ctx.document_element
+        && style_of(boxx, styles).is_some_and(|s| {
+            s.writing_mode == style::WritingMode::HorizontalTb && s.display == style::Display::Block
+        });
     let tentative_width = match explicit_w {
         Some(w) if border_box => (w - pb_h).max(0.0),
         Some(w) => w,
-        None if style_of(boxx, styles).is_some_and(|s| s.width_fit_content) => {
+        None if orthogonal_horizontal
+            || style_of(boxx, styles).is_some_and(|s| s.width_fit_content) =>
+        {
             let min = crate::table::cell_min_content_width(boxx, styles, measurer);
             let max = intrinsic_width(boxx, styles, measurer);
             let available = containing.width - margin.left - margin.right;
@@ -517,7 +555,7 @@ fn layout_block_beside_floats(
                 };
                 (width - pb_h).max(0.)
             })
-            .or_else(|| boxx.textarea_width(measurer))
+            .or_else(|| boxx.editor_width(measurer))
             .or_else(|| {
                 basis.fit_button.then(|| {
                     // Fit between the unbreakable content and the preferred
@@ -564,6 +602,18 @@ fn layout_block_beside_floats(
     let definite_content_h = explicit_h
         .map(|h| if border_box { (h - pb_v).max(0.0) } else { h })
         .or_else(|| {
+            // An in-flow block parallel to a vertical containing block fills
+            // the available inline extent, just as horizontal blocks fill width.
+            let cs = style_of(boxx, styles)?;
+            (ctx.parent_flow.0 != style::WritingMode::HorizontalTb
+                && (cs.writing_mode != style::WritingMode::HorizontalTb
+                    || boxx.node == ctx.document_element)
+                && cs.display == style::Display::Block
+                && cs.float == style::Float::None
+                && containing.height > 0.)
+                .then(|| (containing.height - margin.top - margin.bottom - pb_v).max(0.))
+        })
+        .or_else(|| {
             let cs = style_of(boxx, styles)?;
             explicit_w?;
             ratio_content_height(cs, content_width, pb_h, pb_v)
@@ -595,6 +645,22 @@ fn layout_block_beside_floats(
     // block for its absolutely-positioned descendants. Update the context's `positioned` rect to
     // this box's padding box for children.
     let mut child_ctx = ctx.for_children(boxx, styles);
+    if child_ctx.parent_flow.0 != style::WritingMode::HorizontalTb
+        && ctx.parent_flow.0 == style::WritingMode::HorizontalTb
+        && definite_content_h.is_none()
+    {
+        let basis = if containing.height > 0. {
+            containing.height
+        } else {
+            ctx.orthogonal_height
+        };
+        child_ctx.orthogonal_height = clamp_height(
+            boxx,
+            (basis - margin.top - margin.bottom - pb_v).max(0.),
+            containing.height,
+            styles,
+        );
+    }
     if boxx.style.quirks_body {
         // Quirks tables and floats can use the viewport minus the body's own vertical
         // edges. Do not make the auto body definite for other descendants.
@@ -618,6 +684,11 @@ fn layout_block_beside_floats(
     }
     if style_of(boxx, styles).is_some_and(|cs| cs.overflow_scrollport) {
         child_ctx.scrollport = Some(boxx.dimensions.content);
+        if child_ctx.parent_flow.0 == style::WritingMode::HorizontalTb {
+            child_ctx.orthogonal_height = definite_content_h.unwrap_or_else(|| {
+                clamp_height(boxx, ctx.viewport.height, containing.height, styles)
+            });
+        }
     }
 
     // An inline table is atomic in its parent's line, but establishes
@@ -720,7 +791,7 @@ fn layout_block_beside_floats(
 
     // A definite height (explicit px or resolved percentage, box-sizing already applied) wins over the
     // content-derived height.
-    let used_height = definite_content_h.or_else(|| boxx.textarea_height(measurer));
+    let used_height = definite_content_h.or_else(|| boxx.editor_height(measurer));
     let final_height = used_height.unwrap_or_else(|| {
         if boxx.style.quirks_body
             && !is_out_of_flow(boxx, styles)
@@ -821,22 +892,22 @@ fn layout_block_beside_floats(
 }
 
 #[derive(Default)]
-struct CollapsingMargin {
+pub(crate) struct CollapsingMargin {
     largest_positive: f32,
     smallest_negative: f32,
 }
 
 impl CollapsingMargin {
-    fn add(&mut self, margin: f32) {
+    pub(crate) fn add(&mut self, margin: f32) {
         self.largest_positive = self.largest_positive.max(margin);
         self.smallest_negative = self.smallest_negative.min(margin);
     }
 
-    fn value(&self) -> f32 {
+    pub(crate) fn value(&self) -> f32 {
         self.largest_positive + self.smallest_negative
     }
 
-    fn replace(&mut self, margin: f32) {
+    pub(crate) fn replace(&mut self, margin: f32) {
         *self = Self::default();
         self.add(margin);
     }
@@ -945,27 +1016,150 @@ fn vertical_block_children(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) -> Option<f32> {
-    let cs = style_of(parent, styles)?;
-    if cs.writing_mode == style::WritingMode::HorizontalTb
+    let (mode, direction) = ctx.parent_flow;
+    if mode == style::WritingMode::HorizontalTb
         || parent.children.iter().any(|child| {
             !is_out_of_flow(child, styles)
-                && (!matches!(child.content, BoxContent::Block)
-                    || float_of(child, styles) != style::Float::None
-                    || child_is_inline_level(child, styles))
+                && float_of(child, styles) == style::Float::None
+                && (!matches!(
+                    child.content,
+                    BoxContent::Block
+                        | BoxContent::Anonymous
+                        | BoxContent::Image(_)
+                        | BoxContent::Widget(_)
+                ) || child_is_inline_level(child, styles))
         })
     {
         return None;
     }
-    let rl = cs.writing_mode.block_reversed();
-    let rtl = cs.writing_mode.inline_reversed(cs.direction);
+    let rl = mode.block_reversed();
+    let rtl = mode.inline_reversed(direction);
     let mut pending = CollapsingMargin::default();
     let mut cursor = 0.;
     let mut height = 0f32;
+    let auto_width =
+        style_of(parent, styles).is_some_and(|s| s.width.is_none() && s.width_pct.is_none());
+    // FloatCtx works in inline/block coordinates. In vertical flow its
+    // band is measured down the page, and its clearance advances across it.
+    let extent = if content.height > 0. {
+        content.height
+    } else {
+        ctx.orthogonal_height
+    };
+    let mut floats = FloatCtx::new(0., extent);
+    let align = text_align_of(parent.node, styles);
+    let mut indent = text_indent_of(parent, styles);
+    let mut last_line = None;
     for child in &mut parent.children {
         if is_out_of_flow(child, styles) {
             continue;
         }
-        grow_stack(|| layout_block(child, content, ctx, styles, measurer));
+        if let Some(child_style) = style_of(child, styles) {
+            // Resolve cyclic padding against the intrinsic inline size
+            // measured with percentage padding provisionally set to zero.
+            let mut basis = content.height;
+            if basis == 0.
+                && !ctx.measuring_cyclic_padding
+                && child_style.padding_pct != style::Edges::default()
+            {
+                let mut probe = child.clone();
+                resolve_padding(&mut probe, child_style, 0.);
+                grow_stack(|| {
+                    layout_block(
+                        &mut probe,
+                        content,
+                        Ctx {
+                            measuring_cyclic_padding: true,
+                            ..ctx
+                        },
+                        styles,
+                        measurer,
+                    )
+                });
+                basis = probe.dimensions.margin_box().height;
+            }
+            resolve_margin_percentages(child, child_style, basis, measurer);
+            resolve_padding(child, child_style, basis);
+        }
+        let mut containing = content;
+        let side = float_of(child, styles);
+        let clear = clear_of(child, styles);
+        if side != style::Float::None {
+            if resolved_width(child, styles, content.width).is_none() {
+                let m = child.dimensions.margin;
+                containing.width = intrinsic_width(child, styles, measurer) + m.left + m.right;
+            }
+            grow_stack(|| layout_block(child, containing, ctx, styles, measurer));
+            let mb = child.dimensions.margin_box();
+            // A float after text can share its last line if both fit.
+            let mut start = cursor + pending.value();
+            if let Some((column, advance)) = last_line {
+                let (top, bottom) = floats.band(column, mb.width.max(1.));
+                if clear == style::Clear::None && mb.height + advance <= bottom - top {
+                    start = column;
+                }
+            }
+            let start = floats.clear_to(clear, start);
+            let (inline, block) = floats.place(mb.height, mb.width, start, side);
+            let x = if rl {
+                content.width - block - mb.width
+            } else {
+                block
+            };
+            shift_in_flow_box(child, x, inline, false, styles);
+            height = height.max(inline + mb.height);
+            continue;
+        }
+        last_line = None;
+        cursor = floats.clear_to(clear, cursor);
+        if matches!(child.content, BoxContent::Anonymous) {
+            cursor += pending.value();
+            pending = CollapsingMargin::default();
+            let (mut top, mut bottom) = floats.band(cursor, 1.);
+            while bottom <= top {
+                let Some(next) = floats.next_bottom_below(cursor) else {
+                    break;
+                };
+                cursor = next;
+                (top, bottom) = floats.band(cursor, 1.);
+            }
+            containing.y += top;
+            if content.height > 0. || !floats.is_empty() {
+                containing.height = bottom - top;
+            }
+            layout_anonymous(
+                child, containing, &floats, align, indent, ctx, styles, measurer,
+            );
+            indent = 0.;
+            let size = child.dimensions.content;
+            let x = if rl {
+                content.width - cursor - size.width
+            } else {
+                cursor
+            };
+            shift_in_flow_box(child, x, 0., false, styles);
+            cursor += size.width;
+            if let Some(last) = child.children.last() {
+                let r = last.dimensions.margin_box();
+                let advance = if rtl {
+                    content.y + bottom - r.y
+                } else {
+                    r.y + r.height - content.y - top
+                };
+                last_line = Some((cursor - r.width, advance));
+            }
+            height = height.max(top + size.height);
+            continue;
+        }
+        // In an indefinite horizontal block axis, an orthogonal child
+        // takes its inline constraint from the initial containing block.
+        if style_of(child, styles)
+            .is_some_and(|s| s.writing_mode == style::WritingMode::HorizontalTb)
+            && auto_width
+        {
+            containing.width = ctx.viewport.width;
+        }
+        grow_stack(|| layout_block(child, containing, ctx, styles, measurer));
         let margin = child.dimensions.margin;
         let border = child.dimensions.border_box();
         let (start, end) = if rl {
@@ -986,10 +1180,35 @@ fn vertical_block_children(
             margin.top
         };
         // Preserve any relative positioning already applied inside layout_block.
-        shift_subtree(child, x - margin.left, y - margin.top);
+        shift_in_flow_box(child, x - margin.left, y - margin.top, false, styles);
         height = height.max(child.dimensions.margin_box().height);
         cursor += border.width;
         pending.replace(end);
+    }
+    if parent.node.is_some()
+        && style_of(parent, styles).is_some_and(|s| {
+            s.width.is_none()
+                && s.width_pct.is_none()
+                && matches!(
+                    s.display,
+                    style::Display::Block | style::Display::InlineBlock
+                )
+        })
+    {
+        // Auto block size encloses the stacked columns. When stacking from
+        // the right, relocate their provisional origins to the used edge.
+        let used = clamp_width(
+            parent,
+            floats.max_bottom(cursor + pending.value()).max(0.),
+            content.width,
+            styles,
+        );
+        if rl && used != content.width {
+            for child in &mut parent.children {
+                shift_in_flow_box(child, used - content.width, 0., false, styles);
+            }
+        }
+        parent.dimensions.content.width = used;
     }
     Some(height)
 }
@@ -2142,7 +2361,7 @@ fn avoid_floats(
 /// Whether an in-flow child is inline-level — so it flows beside floats (within the float band)
 /// rather than spanning the container's full content width. Anonymous boxes hold inline content;
 /// `inline-block`/`inline-flex`/`inline-grid` are inline-level atomic boxes.
-fn child_is_inline_level(
+pub(crate) fn child_is_inline_level(
     child: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> bool {
@@ -2938,7 +3157,7 @@ fn layout_position_candidate(
                     .max(0.0),
             )
         })
-        .or_else(|| boxx.textarea_height(measurer))
+        .or_else(|| boxx.editor_height(measurer))
         .map(|h| clamp_height(boxx, h, cb.height, styles));
 
     // Content width:
@@ -2958,7 +3177,7 @@ fn layout_position_candidate(
     {
         (cb.width - horizontal).max(0.)
     } else if let Some(width) = boxx
-        .textarea_width(measurer)
+        .editor_width(measurer)
         .filter(|_| inset_left.is_none() || inset_right.is_none())
     {
         width
@@ -3008,11 +3227,20 @@ fn layout_position_candidate(
             .map(|height| clamp_height(boxx, height, cb.height, styles))
     });
 
-    let cb_rtl = if cs.position == style::Position::Fixed {
-        ctx.fixed_rtl
+    // The containing block's logical start wins when opposing insets
+    // overconstrain an axis, independently of the positioned child's flow.
+    let (cb_mode, cb_direction) = if cs.position == style::Position::Fixed {
+        ctx.fixed_flow
     } else {
-        ctx.positioned_rtl
+        ctx.positioned_flow
     };
+    let cb_vertical = cb_mode != style::WritingMode::HorizontalTb;
+    let right_start = if cb_vertical {
+        cb_mode.block_reversed()
+    } else {
+        cb_direction == style::Direction::Rtl
+    };
+    let bottom_start = cb_vertical && cb_mode.inline_reversed(cb_direction);
     // Opposing insets and a width constraint can leave free space even
     // when width is auto. Resolve margins after clamping (CSS 2.2 §10.4).
     if let (Some(l), Some(r)) = (inset_left, inset_right) {
@@ -3029,9 +3257,9 @@ fn layout_position_candidate(
             // auto, only the inline-end margin may absorb a deficit.
             match (cs.margin_auto[3], cs.margin_auto[1]) {
                 (true, true) => {
-                    margin.left = if free >= 0. {
+                    margin.left = if free >= 0. || cb_vertical {
                         free / 2.
-                    } else if cb_rtl {
+                    } else if right_start {
                         free
                     } else {
                         0.
@@ -3053,37 +3281,38 @@ fn layout_position_candidate(
     let margin_box_w = content_width + own_h_edges + margin.left + margin.right;
     let (writing_mode, direction) = ctx.parent_flow;
     let vertical_static = writing_mode != style::WritingMode::HorizontalTb && flex_align.is_none();
-    let margin_left_x = if let Some(l) = inset_left.filter(|_| !cb_rtl || inset_right.is_none()) {
-        cb.x + l
-    } else if let Some(r) = inset_right {
-        cb.x + cb.width - r - margin_box_w
-    } else if let Some((is_row, reverse, justify, align)) = flex_align {
-        // Flex static position (horizontal axis = main for a row container, cross for a column).
-        // Center and end alignment distribute negative free space too.
-        let free = parent_content.width - margin_box_w;
-        let off = if is_row {
-            flex_justify_offset(justify, free, reverse)
+    let margin_left_x =
+        if let Some(l) = inset_left.filter(|_| !right_start || inset_right.is_none()) {
+            cb.x + l
+        } else if let Some(r) = inset_right {
+            cb.x + cb.width - r - margin_box_w
+        } else if let Some((is_row, reverse, justify, align)) = flex_align {
+            // Flex static position (horizontal axis = main for a row container, cross for a column).
+            // Center and end alignment distribute negative free space too.
+            let free = parent_content.width - margin_box_w;
+            let off = if is_row {
+                flex_justify_offset(justify, free, reverse)
+            } else {
+                flex_align_offset(align, free)
+            };
+            parent_content.x + off
+        } else if writing_mode.block_reversed() {
+            inline_static
+                .map(|(x, _)| x)
+                .unwrap_or(parent_content.x + parent_content.width)
+                - margin_box_w
+        } else if vertical_static {
+            inline_static.map(|(x, _)| x).unwrap_or(parent_content.x)
+        } else if direction == style::Direction::Rtl {
+            let right = inline_static
+                .map(|(x, _)| x)
+                .filter(|&x| x != parent_content.x)
+                .unwrap_or(parent_content.x + parent_content.width);
+            right - margin_box_w
         } else {
-            flex_align_offset(align, free)
+            // Both horizontal insets auto → static position: after preceding inline content if any.
+            inline_static.map(|(x, _)| x).unwrap_or(cb.x)
         };
-        parent_content.x + off
-    } else if writing_mode.block_reversed() {
-        inline_static
-            .map(|(x, _)| x)
-            .unwrap_or(parent_content.x + parent_content.width)
-            - margin_box_w
-    } else if vertical_static {
-        inline_static.map(|(x, _)| x).unwrap_or(parent_content.x)
-    } else if direction == style::Direction::Rtl {
-        let right = inline_static
-            .map(|(x, _)| x)
-            .filter(|&x| x != parent_content.x)
-            .unwrap_or(parent_content.x + parent_content.width);
-        right - margin_box_w
-    } else {
-        // Both horizontal insets auto → static position: after preceding inline content if any.
-        inline_static.map(|(x, _)| x).unwrap_or(cb.x)
-    };
     let border_top_y = if let Some(t) = inset_top {
         cb.y + t
     } else if let Some(b) = inset_bottom {
@@ -3183,8 +3412,15 @@ fn layout_position_candidate(
         if cs.margin_auto[0] || cs.margin_auto[2] {
             let free =
                 cb.height - top - bottom - own_v_edges - final_height - margin.top - margin.bottom;
-            // Opposing auto margins also split negative vertical space.
+            // Only the inline-end margin absorbs a negative inline remainder.
             let above = match (cs.margin_auto[0], cs.margin_auto[2]) {
+                (true, true) if cb_vertical && free < 0. => {
+                    if bottom_start {
+                        free
+                    } else {
+                        0.
+                    }
+                }
                 (true, true) => free / 2.,
                 (true, false) => free,
                 _ => 0.,
@@ -3197,8 +3433,8 @@ fn layout_position_candidate(
         }
     }
 
-    // If positioned by `bottom` (no `top`), re-anchor now that height is known.
-    if inset_top.is_none() {
+    // Re-anchor to the bottom edge after solving height and auto margins.
+    if inset_top.is_none() || bottom_start {
         if let Some(b) = inset_bottom {
             let new_border_top = cb.y + cb.height
                 - b

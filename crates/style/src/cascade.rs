@@ -2077,7 +2077,9 @@ pub(crate) fn compute_element_style<'a>(
         extra_properties: parent.extra_properties.clone(),
         position_tries: None,
         custom_props: empty_vars(),
-        direction: parent.direction,       // inherited
+        direction: parent.direction, // inherited
+        text_orientation: parent.text_orientation,
+        text_combine_upright: parent.text_combine_upright,
         writing_mode: parent.writing_mode, // inherited
         color: parent.color,
         color_alpha: parent.color_alpha,
@@ -2136,6 +2138,9 @@ pub(crate) fn compute_element_style<'a>(
         width_pct_offset: 0.,
         width_math: None,
         width_ch: None,
+        height_ch: None,
+        min_height_ch: None,
+        max_height_ch: None,
         max_width_ch: None,
         margin_ch: [0.; 4],
         margin_pct: [None; 4],
@@ -3282,6 +3287,11 @@ pub(crate) fn compute_element_style<'a>(
         style.display,
         Display::Block | Display::Flex | Display::Grid | Display::Table
     );
+    // A change of writing mode establishes an independent formatting
+    // context even when the element participates in its parent's line.
+    if style.display == Display::Inline && style.writing_mode != parent.writing_mode {
+        style.display = Display::InlineBlock;
+    }
     blockify_item(style.box_parent_display, &mut style);
     if style.float != Float::None || matches!(style.position, Position::Absolute | Position::Fixed)
     {
@@ -3490,6 +3500,9 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.width_pct_offset = 0.;
     ps.width_math = None;
     ps.width_ch = None;
+    ps.height_ch = None;
+    ps.min_height_ch = None;
+    ps.max_height_ch = None;
     ps.max_width_ch = None;
     ps.margin_ch = [0.; 4];
     ps.margin_pct = [None; 4];

@@ -833,11 +833,6 @@ pub(crate) fn resolved_property(
             };
             // width/height report the CSSOM *used* (content-box px) value when the element has a box
             // and the property applies — e.g. a percentage width the cascade couldn't resolve.
-            let size_is_width = match name.as_str() {
-                "width" => Some(true),
-                "height" => Some(false),
-                _ => None,
-            };
             // min-width / min-height: auto resolves to 0px, except a box with a preferred aspect
             // ratio or a flex/grid item keeps `auto`; a box-less element (no layout box) is 0px.
             if name == "transform-origin" && !raw {
@@ -934,7 +929,10 @@ pub(crate) fn resolved_property(
                         "0px".to_string()
                     }
                 })
-            } else if let Some(is_width) = size_is_width {
+            } else if matches!(
+                name.as_str(),
+                "width" | "height" | "inline-size" | "block-size"
+            ) {
                 // Most feature-detection probes read explicit sizes. These and
                 // fixed margins can use an ancestor cascade without laying out
                 // the whole document. Release the style borrow before reflow.
@@ -942,14 +940,40 @@ pub(crate) fn resolved_property(
                     let Some(cs) = cs else {
                         return (String::new(), None);
                     };
+                    let horizontal = cs.writing_mode == style::WritingMode::HorizontalTb;
+                    let is_width = match name.as_str() {
+                        "inline-size" => horizontal,
+                        "block-size" => !horizontal,
+                        "width" => true,
+                        _ => false,
+                    };
                     let computed = cs.get_property(&name);
-                    if (computed != "auto" && !computed.ends_with('%'))
-                        || cs.display_none
+                    if cs.display_none
                         || (cs.display == style::Display::Inline
                             && !matches!(&state.doc.borrow().get(n).data, dom::NodeData::Element(e)
-                                if matches!(e.tag.as_str(), "img" | "video" | "canvas" | "iframe" | "embed" | "object" | "svg")))
+                                if matches!(e.tag.as_str(), "img" | "video" | "canvas" | "iframe" | "embed" | "object" | "svg" | "input" | "textarea" | "button" | "select" | "meter" | "progress")))
                     {
                         return (computed, None);
+                    }
+                    let (size, min, max) = if is_width {
+                        (cs.width, cs.min_width, cs.max_width)
+                    } else {
+                        (cs.height, cs.min_height, cs.max_height)
+                    };
+                    // Absolute constraints can be applied without a layout flush.
+                    if let (
+                        Some(mut px),
+                        None | Some(style::SizeConstraint::Px(_)),
+                        None | Some(style::SizeConstraint::Px(_)),
+                    ) = (size, min, max)
+                    {
+                        if let Some(style::SizeConstraint::Px(limit)) = max {
+                            px = px.min(limit);
+                        }
+                        if let Some(style::SizeConstraint::Px(limit)) = min {
+                            px = px.max(limit);
+                        }
+                        return (style::serialize_px(px), None);
                     }
                     let edges = if cs.box_sizing == style::BoxSizing::BorderBox {
                         (0., 0., 0., 0.)
@@ -968,9 +992,9 @@ pub(crate) fn resolved_property(
                             cs.padding.bottom,
                         )
                     };
-                    (computed, Some(edges))
+                    (computed, Some((is_width, edges)))
                 });
-                if let Some((b0, b1, p0, p1)) = edges {
+                if let Some((is_width, (b0, b1, p0, p1))) = edges {
                     crate::forced_layout::ensure_layout_fresh(&state);
                     state
                         .layout_rects
@@ -1737,6 +1761,25 @@ mod cascade_tests {
         assert_eq!(read(a), "a");
         assert_eq!(cached(), footer);
         assert_eq!(read(d), "d");
+    }
+
+    #[test]
+    fn logical_size_queries_resolve_used_axes_and_constraints() {
+        let mut engine = lumen::Engine::new();
+        let ctx = engine.ctx();
+        let doc=html::parse("<main style='width:300px'><div style='width:50%;writing-mode:vertical-rl;inline-size:12px;max-inline-size:8px'></div></main>");
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        install_host_state(ctx, state);
+        install_browser_environment(ctx, "https://example.test/").unwrap();
+        let out = eval_source(
+            ctx,
+            r#"
+            const cs=getComputedStyle(document.querySelector('div'));
+            [cs.width,cs.blockSize,cs.height,cs.inlineSize].join('|')
+        "#,
+            "<test>",
+        );
+        assert_eq!(out.value.as_deref(), Some("150px|150px|8px|8px"));
     }
 
     #[test]

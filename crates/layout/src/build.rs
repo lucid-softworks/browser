@@ -259,6 +259,13 @@ pub(crate) fn size_widget_box(
     default_w: f32,
     default_h: f32,
 ) {
+    // The natural dimensions of a native widget are inline and block
+    // sizes. Author-specified width and height remain physical.
+    let (default_w, default_h) = if cs.writing_mode == style::WritingMode::HorizontalTb {
+        (default_w, default_h)
+    } else {
+        (default_h, default_w)
+    };
     let p = bx.dimensions.padding;
     let b = bx.dimensions.border;
     let size = |specified: Option<f32>, fallback: f32, edges: f32| match specified {
@@ -550,6 +557,14 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             _ => cs.font_size >= 20.,
         },
         letter_spacing: cs.letter_spacing,
+        vertical_flow: cs.writing_mode != style::WritingMode::HorizontalTb,
+        inline_reversed: cs.writing_mode.inline_reversed(cs.direction),
+        text_orientation: matches!(
+            cs.writing_mode,
+            style::WritingMode::VerticalLr | style::WritingMode::VerticalRl
+        )
+        .then_some(cs.text_orientation),
+        text_combine_upright: cs.text_combine_upright,
         word_spacing: cs.word_spacing,
         line_height: cs.line_height,
         font_family: cs.font_family.as_deref().map(Box::from),
@@ -1363,12 +1378,15 @@ pub(crate) fn build_replaced_or_control(
     // painter (the ☑/☐/●/○ code points aren't in the bundled font), keeping the existing toggle.
     if is_input && (input_ty == "checkbox" || input_ty == "radio") {
         let checked = doc.input_checked(id);
-        let kind = if input_ty == "checkbox" {
+        let switch = input_ty == "checkbox" && el.attrs.contains_key("switch");
+        let kind = if switch {
+            WidgetKind::Switch { checked }
+        } else if input_ty == "checkbox" {
             WidgetKind::Checkbox { checked }
         } else {
             WidgetKind::Radio { checked }
         };
-        size_widget_box(&mut bx, cs, 13.0, 13.0);
+        size_widget_box(&mut bx, cs, if switch { 26. } else { 13. }, 13.);
         bx.content = BoxContent::Widget(kind);
         return Some(bx);
     }
@@ -1471,7 +1489,7 @@ pub(crate) fn build_replaced_or_control(
             ps.white_space = style::WhiteSpace::Pre;
             bx.style.clips_overflow = true;
             bx.style.is_single_line_input = true;
-            if text_field && input_ty != "number" {
+            if text_field && (input_ty != "number" || bx.style.vertical_flow) {
                 bx.input_size = Some((control_count(el, "size", 20), input_ty == "search"));
             }
         }
@@ -1650,6 +1668,13 @@ pub(crate) fn build_pseudo_box(
 /// Resolve character lengths after font selection, including controls that
 /// return before the ordinary element box is built.
 fn ch_advance(cs: &style::ComputedStyle, measurer: &dyn TextMeasurer) -> f32 {
+    if matches!(
+        cs.writing_mode,
+        style::WritingMode::VerticalRl | style::WritingMode::VerticalLr
+    ) && cs.text_orientation == style::TextOrientation::Upright
+    {
+        return cs.font_size;
+    }
     let advance = measurer.text_width("0", cs.font_size, cs.font_weight, cs.font_family.as_deref());
     if advance > 0. {
         advance
@@ -1659,8 +1684,15 @@ fn ch_advance(cs: &style::ComputedStyle, measurer: &dyn TextMeasurer) -> f32 {
 }
 
 fn apply_ch_lengths(bx: &mut LayoutBox, cs: &style::ComputedStyle, measurer: &dyn TextMeasurer) {
-    if cs.width_ch.is_some() || cs.max_width_ch.is_some() || cs.margin_ch != [0.; 4] {
+    if cs.height_ch.is_some()
+        || cs.min_height_ch.is_some()
+        || cs.max_height_ch.is_some()
+        || cs.width_ch.is_some()
+        || cs.max_width_ch.is_some()
+        || cs.margin_ch != [0.; 4]
+    {
         let ch = ch_advance(cs, measurer);
+        bx.ch_advance = Some(ch);
         bx.measured_ch_width = cs.width_ch.map(|n| n * ch);
         bx.measured_ch_max_width = cs.max_width_ch.map(|n| n * ch);
         let [t, r, b, l] = cs.margin_ch;
@@ -2287,14 +2319,18 @@ pub(crate) fn build_box(
             if (!doc.quirks_mode || collapse_body)
                 && layout_parent.is_some_and(|parent| {
                     styles.get(&parent).is_some_and(|s| {
-                        matches!(
-                            s.display,
-                            style::Display::Block
-                                | style::Display::Inline
-                                | style::Display::InlineBlock
-                                | style::Display::TableCell
-                                | style::Display::TableCaption
-                        ) && s.display_detail != Some("inline-table")
+                        // A different writing mode establishes an independent
+                        // formatting context even for parallel block axes.
+                        (s.writing_mode == cs.writing_mode || el.tag == "body")
+                            && matches!(
+                                s.display,
+                                style::Display::Block
+                                    | style::Display::Inline
+                                    | style::Display::InlineBlock
+                                    | style::Display::TableCell
+                                    | style::Display::TableCaption
+                            )
+                            && s.display_detail != Some("inline-table")
                     })
                 })
             {
