@@ -15475,6 +15475,20 @@ mod tests {
     }
 
     #[test]
+    fn inline_client_rects_exclude_leading_and_keep_tight_lines_separate() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0;font-size:16px}div{line-height:40px}p{margin:0;line-height:8px;width:3em}</style>
+            <div><span>wide</span></div><p><span>tight lines</span></p>"#,
+            "browser_inline_fragment_leading.html",
+            320,
+            120,
+        );
+        assert_eq!(e.console_eval(r#"(()=>{let [a,b]=document.querySelectorAll('span'),r=a.getBoundingClientRect(),parts=b.getClientRects();
+        return r.height<40 && r.top===Math.floor((40-r.height)/2) && parts.length===2 &&
+            parts[0].height===r.height && parts[1].top-parts[0].top===8})()"#),"true");
+    }
+
+    #[test]
     fn normal_line_height_uses_font_metrics() {
         use layout::TextMeasurer;
         let font = SystemFont::from_bytes(
@@ -15487,7 +15501,7 @@ mod tests {
             font: &system,
             faces: &faces,
         };
-        assert_eq!(m.line_height(16., Some("Inter")), 19.);
+        assert_eq!(m.line_height(16., Some("Inter")), 20.);
         for px in [16., 32.] {
             assert_eq!(
                 m.line_height(px, Some("missing, 'Inter'")),

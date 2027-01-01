@@ -394,7 +394,11 @@ impl SystemFont {
         self.font
             .base
             .horizontal_line_metrics(px)
-            .map(|metrics| metrics.new_line_size)
+            // Align the alphabetic baseline and the bottom of the font
+            // independently, as in text_baseline during painting.
+            .map(|metrics| {
+                metrics.ascent.round() - metrics.descent.round() + metrics.line_gap.round()
+            })
             .filter(|height| height.is_finite() && *height > 0.)
             .map(|height| height.round().max(1.))
             .unwrap_or(px * 1.3)

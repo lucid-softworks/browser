@@ -375,6 +375,9 @@ pub struct LayoutBox {
     /// Baseline of the last middle-aligned line relative to the content top.
     /// Its children may all be atomic, leaving no text leaf to measure.
     pub(crate) middle_baseline: Option<f32>,
+    /// Offset and height of a text fragment inside its line, excluding leading.
+    /// Inline ancestor client rects follow the font, even on tight lines.
+    pub inline_font_box: Option<(f32, f32)>,
     /// CSS pixels available below a sticky box in its original containing block.
     pub(crate) sticky_travel: f32,
     /// The eligible inline behind pointer-transparent text, or the
@@ -483,6 +486,7 @@ impl LayoutBox {
             trailing_space: false,
             last_line_end: None,
             middle_baseline: None,
+            inline_font_box: None,
             sticky_travel: 0.,
             split_inline_parent: None,
             is_fieldset: false,
@@ -533,6 +537,10 @@ pub trait TextMeasurer {
     /// Distance from baseline to the top of x, or CSS's half-em fallback.
     fn x_height(&self, px: f32, _weight: f32, _family: Option<&str>) -> f32 {
         px * 0.5
+    }
+    /// Pixel-aligned ascent and descent, independent of CSS leading.
+    fn font_box_height(&self, _px: f32, _family: Option<&str>) -> Option<f32> {
+        None
     }
     /// The line height (px) for text rendered at `px` size in `family` (see [`Self::text_width`]).
     fn line_height(&self, px: f32, family: Option<&str>) -> f32;

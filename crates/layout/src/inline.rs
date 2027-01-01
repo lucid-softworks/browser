@@ -630,6 +630,9 @@ pub(crate) fn layout_inline_children(
                 let mut tb =
                     LayoutBox::new(BoxContent::Text(text), Rc::unwrap_or_clone(r.style), r.node);
                 tb.style.underline_leading = r.underline_leading;
+                tb.inline_font_box = measurer
+                    .font_box_height(run_fs, tb.style.font_family.as_deref())
+                    .map(|height| (((text_lh - height) * 0.5).floor(), height));
                 tb.dimensions.content = Rect {
                     x: line_x + r.start_off,
                     y: y + text_offset + voff,

@@ -41,6 +41,17 @@ impl layout::TextMeasurer for FontMeasurer<'_> {
         total
     }
 
+    fn font_box_height(&self, px: f32, family: Option<&str>) -> Option<f32> {
+        let font = Fonts {
+            system: self.font,
+            faces: self.faces,
+        }
+        .family_face(family)
+        .unwrap_or(self.font);
+        let (ascent, descent) = font.line_extents(px)?;
+        Some(ascent.round() + descent.round())
+    }
+
     fn line_height(&self, px: f32, family: Option<&str>) -> f32 {
         Fonts {
             system: self.font,
@@ -159,6 +170,14 @@ impl layout::TextMeasurer for PageMeasurer {
             }
             .text_width(text, px, weight, family)
         })
+    }
+
+    fn font_box_height(&self, px: f32, family: Option<&str>) -> Option<f32> {
+        FontMeasurer {
+            font: &self.font,
+            faces: &self.faces,
+        }
+        .font_box_height(px, family)
     }
 
     fn line_height(&self, px: f32, family: Option<&str>) -> f32 {
@@ -610,6 +629,10 @@ pub(crate) fn scale_layout_tree(b: &mut layout::LayoutBox, s: f32) {
     scale_edges(&mut d.border, s);
     scale_edges(&mut d.margin, s);
 
+    if let Some((offset, height)) = &mut b.inline_font_box {
+        *offset *= s;
+        *height *= s;
+    }
     b.style.font_size *= s;
     b.style.letter_spacing *= s;
     if let Some(lh) = b.style.line_height.as_mut() {

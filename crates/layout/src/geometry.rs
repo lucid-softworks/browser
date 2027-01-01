@@ -643,8 +643,15 @@ fn collect_rects(
                 // Text runs on one line share a client rect. Until the second
                 // line, the accumulated bounds already represent the first line.
                 if let Some(lines) = fragments {
-                    let same_line =
-                        |r: &Rect| rect.y < r.y + r.height && r.y < rect.y + rect.height;
+                    // Consecutive lines of equal-size text may overlap if
+                    // line-height is smaller than the font's own bounds.
+                    let same_line = |r: &Rect| {
+                        if rect.height == r.height {
+                            rect.y == r.y
+                        } else {
+                            rect.y < r.y + r.height && r.y < rect.y + rect.height
+                        }
+                    };
                     if let Some(parts) = lines.get_mut(&node.0) {
                         if let Some(last) = parts.last_mut().filter(|r| same_line(r)) {
                             extend(last, rect);
@@ -715,6 +722,16 @@ fn collect_rects(
             if !inline_wrapper {
                 add(out, &mut None, node, rect);
             }
+            // Text retains its full line advance for layout and painting.
+            // Only the inline element's fragments exclude half-leading.
+            let rect = match boxx.inline_font_box {
+                Some((offset, height)) => Rect {
+                    y: rect.y + offset,
+                    height,
+                    ..rect
+                },
+                None => rect,
+            };
             // Positioned descendants have their own boxes, not fragments of an inline ancestor.
             let mut parent = if out_of_flow(node) {
                 None
