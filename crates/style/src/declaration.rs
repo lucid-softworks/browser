@@ -1210,7 +1210,11 @@ pub(crate) fn parse_track_size_fs(tok: &str, font_size: f32) -> Option<TrackSize
         .and_then(|v| v.strip_suffix(')'))
     {
         if let Some(p) = parse_percent(inner.trim()) {
-            return (p >= 0. && p.is_finite()).then_some(TrackSize::FitContentPct(p));
+            return (p >= 0. && p.is_finite())
+                .then_some(TrackSize::FitContentPct { pct: p, offset: 0. });
+        }
+        if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(inner.trim(), font_size) {
+            return Some(TrackSize::FitContentPct { pct, offset: px });
         }
         return length(inner.trim()).map(TrackSize::FitContent);
     }

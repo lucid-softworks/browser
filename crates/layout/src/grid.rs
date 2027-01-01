@@ -3109,7 +3109,9 @@ fn resolve_relative_track(track: style::TrackSize, basis: Option<f32>) -> style:
                 _ => Auto,
             }
         }
-        FitContentPct(p) => basis.map_or(MaxContent, |size| FitContent(size * p / 100.)),
+        FitContentPct { pct, offset } => basis.map_or(MaxContent, |size| {
+            FitContent((size * pct / 100. + offset).max(0.))
+        }),
         _ => track,
     }
 }
@@ -3668,7 +3670,7 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
             style::TrackSize::Ch { .. }
             | style::TrackSize::MinMax(..)
             | style::TrackSize::Calc { .. }
-            | style::TrackSize::FitContentPct(_)
+            | style::TrackSize::FitContentPct { .. }
             | style::TrackSize::FitContent(_)
             | style::TrackSize::MinContent
             | style::TrackSize::MaxContent
@@ -3729,7 +3731,7 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
             style::TrackSize::Ch { .. }
             | style::TrackSize::MinMax(..)
             | style::TrackSize::Calc { .. }
-            | style::TrackSize::FitContentPct(_)
+            | style::TrackSize::FitContentPct { .. }
             | style::TrackSize::FitContent(_)
             | style::TrackSize::MinContent
             | style::TrackSize::MaxContent
@@ -4076,7 +4078,7 @@ pub(crate) fn resolve_row_heights(
                 style::TrackSize::Ch { .. }
                 | style::TrackSize::MinMax(..)
                 | style::TrackSize::Calc { .. }
-                | style::TrackSize::FitContentPct(_)
+                | style::TrackSize::FitContentPct { .. }
                 | style::TrackSize::Pct(_) => content_rows[i],
                 style::TrackSize::Fr(_) | style::TrackSize::MaxContentFr(_) => content_rows[i],
                 style::TrackSize::MinFr(min, 0.) => *min,

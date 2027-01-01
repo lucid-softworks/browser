@@ -7786,6 +7786,40 @@ mod tests {
     }
 
     #[test]
+    fn grid_fit_content_wraps_floated_generated_boxes() {
+        for (cap, width, height) in [
+            ("0%", 50., 100.),
+            ("calc(50% + 25px)", 75., 100.),
+            ("100%", 100., 50.),
+        ] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                grid,
+                "style",
+                &format!("display:inline-grid;grid-template-columns:fit-content({cap})"),
+            );
+            let item = doc.append_element(grid, "div");
+            let mut styles = style::cascade(&doc, &[]);
+            let mut float = pseudo_style("");
+            float.float = style::Float::Left;
+            float.width = Some(50.);
+            float.height = Some(50.);
+            let s = styles.get_mut(&item).unwrap();
+            s.before = Some(Box::new(float.clone()));
+            s.after = Some(Box::new(float));
+            let root = layout_document(&doc, &styles, 200., 600., &Stub, &HashMap::new(), None);
+            let r = rect_of(&root, item);
+            assert_eq!(
+                (r.width, r.height, rect_of(&root, grid).width),
+                (width, height, 100.),
+                "{cap}"
+            );
+        }
+    }
+
+    #[test]
     fn grid_transfers_percentage_height_to_nonstretching_ratio_item() {
         for (align, width, height) in [
             ("start", 16., 32.),

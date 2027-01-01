@@ -1398,7 +1398,8 @@ pub(crate) fn build_pseudo_box(
         cs.position,
         style::Position::Absolute | style::Position::Fixed
     );
-    let content = if block_display || positioned {
+    // Floated pseudo-elements are blockified even with empty content.
+    let content = if block_display || positioned || cs.float != style::Float::None {
         BoxContent::Block
     } else {
         BoxContent::Inline

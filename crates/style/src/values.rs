@@ -311,7 +311,10 @@ pub enum TrackSize {
         pct: f32,
         offset: f32,
     },
-    FitContentPct(f32),
+    FitContentPct {
+        pct: f32,
+        offset: f32,
+    },
     /// Bounds awaiting a percentage basis or intrinsic measurement.
     MinMax(TrackBound, TrackBound),
     /// minmax(<length>, <length>) with a nonzero minimum.

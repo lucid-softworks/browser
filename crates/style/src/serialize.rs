@@ -219,7 +219,11 @@ pub(crate) fn track_str(t: TrackSize) -> String {
             if offset < 0. { "-" } else { "+" },
             px(offset.abs())
         ),
-        TrackSize::FitContentPct(p) => format!("fit-content({}%)", num(p)),
+        TrackSize::FitContentPct { pct, offset: 0. } => format!("fit-content({}%)", num(pct)),
+        TrackSize::FitContentPct { pct, offset } => format!(
+            "fit-content({})",
+            track_str(TrackSize::Calc { pct, offset })
+        ),
         TrackSize::MaxIntrinsic(min) => format!("minmax({}, max-content)", px(min)),
         TrackSize::MinContentCapped(v) => format!("minmax(min-content, {})", px(v)),
         TrackSize::MaxContentCapped(v) => format!("minmax(max-content, {})", px(v)),
