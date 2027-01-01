@@ -3919,7 +3919,10 @@ fn cascade_pseudo(
     matches: &[(u8, u32, usize, &[(String, String)], Option<&str>)],
     vars: &HashMap<String, String>,
 ) -> Option<Box<ComputedStyle>> {
-    if matches.is_empty() {
+    // Resets such as `*, ::before, ::after { box-sizing: border-box }` match every element. Without
+    // a `content` declaration there is no box, so do not style one only to discard it.
+    let sets_content = |decls: &[(String, String)]| decls.iter().any(|(prop, _)| prop == "content");
+    if matches.is_empty() || generated.is_some() && !matches.iter().any(|m| sets_content(m.3)) {
         return None;
     }
     let mut ps = initial_pseudo_style(element_style);
