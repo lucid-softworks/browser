@@ -238,7 +238,42 @@ pub(crate) fn declarations(ctx: &mut Ctx, root: dom::NodeId) -> Js<()> {
     Ok(())
 }
 
+fn assigned(ctx: &mut Ctx, this: Value, args: &[Value], elements_only: bool) -> Js {
+    let raw = ctx.member_get(&this, "__node")?;
+    let state = host_state(ctx);
+    let slot = wrappers::node_id(ctx, &raw).filter(|id| {
+        matches!(&state.doc.borrow().get(*id).data, dom::NodeData::Element(el) if el.tag=="slot" && el.namespace.is_none())
+    }).ok_or_else(|| ctx.make_error("TypeError","Expected an HTMLSlotElement"))?;
+    let flatten = match arg(args, 0) {
+        Undefined | Null => false,
+        v if v.as_obj().is_some() => ctx.member_get(v, "flatten")?.boolean_value(ctx),
+        _ => return Err(ctx.make_error("TypeError", "Expected AssignedNodesOptions")),
+    };
+    let ids = {
+        let doc = state.doc.borrow();
+        let mut ids = doc.assigned_nodes(slot, flatten);
+        if elements_only {
+            ids.retain(|id| matches!(doc.get(*id).data, dom::NodeData::Element(_)));
+        }
+        ids
+    };
+    let nodes = ids
+        .into_iter()
+        .map(|id| creation::document::wrap(ctx, id))
+        .collect::<Js<Vec<_>>>()?;
+    Ok(ctx.make_array(nodes))
+}
+
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
+    let slot = prototype(ctx, "HTMLSlotElement")?;
+    for name in ["assignedNodes", "assignedElements"] {
+        let f = ctx.new_native_fn(
+            name,
+            0,
+            Rc::new(move |ctx, this, args| assigned(ctx, this, args, name == "assignedElements")),
+        );
+        hidden(ctx, &slot, name, f)?;
+    }
     let doc = global(ctx, "document")?;
     adopted::install(ctx, &doc)?;
     for name in ["Document", "ShadowRoot"] {

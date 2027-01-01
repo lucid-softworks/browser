@@ -294,6 +294,98 @@ impl Document {
             .or_else(|| self.containing_shadow_root(id))
     }
 
+    /// Assign light children in source order to the first slot of each name.
+    /// A nested shadow tree owns its own slots. Its host's light children may
+    /// themselves be slots that forward content from the current tree.
+    pub fn assign_slots(
+        &self,
+        root: NodeId,
+        slots: &mut std::collections::HashMap<NodeId, Vec<NodeId>>,
+    ) {
+        let Some(host) = self.get(root).parent else {
+            return;
+        };
+        let children = &self.get(host).children;
+        let mut first = std::collections::HashMap::new();
+        let mut pending: Vec<_> = self.get(root).children.iter().rev().copied().collect();
+        while let Some(id) = pending.pop() {
+            if id.0 >= self.len() {
+                continue;
+            }
+            let node = self.get(id);
+            if node.is_shadow_root {
+                continue;
+            }
+            if let NodeData::Element(el) = &node.data {
+                if el.tag == "template" {
+                    continue;
+                }
+                if el.tag == "slot" && el.namespace.is_none() {
+                    first
+                        .entry(el.attrs.get("name").map_or("", String::as_str))
+                        .or_insert(id);
+                }
+            }
+            pending.extend(node.children.iter().rev().copied());
+        }
+        if first.is_empty() {
+            return;
+        }
+        for &id in children {
+            if id.0 >= self.len() || self.get(id).is_shadow_root {
+                continue;
+            }
+            let name = match &self.get(id).data {
+                NodeData::Element(el) => el.attrs.get("slot").map_or("", String::as_str),
+                NodeData::Text(_) | NodeData::Cdata(_) => "",
+                _ => continue,
+            };
+            if let Some(&slot) = first.get(name) {
+                slots.entry(slot).or_default().push(id);
+            }
+        }
+    }
+
+    /// Return a snapshot in tree order. Flattening follows forwarded slots
+    /// and substitutes fallback slottables only inside a shadow tree.
+    pub fn assigned_nodes(&self, slot: NodeId, flatten: bool) -> Vec<NodeId> {
+        let Some(root) = self.containing_shadow_root(slot) else {
+            return vec![];
+        };
+        let mut slots = std::collections::HashMap::new();
+        self.assign_slots(root, &mut slots);
+        if !flatten {
+            return slots.remove(&slot).unwrap_or_default();
+        }
+        let mut roots = std::collections::HashSet::from([root]);
+        let mut pending = vec![slot];
+        let mut result = vec![];
+        while let Some(id) = pending.pop() {
+            let node = self.get(id);
+            if node.is_shadow_root {
+                continue;
+            }
+            if matches!(&node.data,NodeData::Element(el) if el.tag=="slot" && el.namespace.is_none())
+            {
+                if let Some(root) = self.containing_shadow_root(id) {
+                    if roots.insert(root) {
+                        self.assign_slots(root, &mut slots);
+                    }
+                    let children = slots.get(&id).unwrap_or(&node.children);
+                    pending.extend(children.iter().rev().copied());
+                    continue;
+                }
+            }
+            if matches!(
+                node.data,
+                NodeData::Element(_) | NodeData::Text(_) | NodeData::Cdata(_)
+            ) {
+                result.push(id);
+            }
+        }
+        result
+    }
+
     pub fn containing_shadow_root(&self, mut id: NodeId) -> Option<NodeId> {
         loop {
             let node = self.get(id);

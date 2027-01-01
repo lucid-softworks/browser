@@ -1249,6 +1249,33 @@ mod tests {
     }
 
     #[test]
+    fn slots_return_live_assignments_and_flatten_forwarded_fallback() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const host=document.createElement('div');
+            host.innerHTML='text<!--omit--><b slot="item">named</b>';
+            const root=host.attachShadow({mode:'open'});
+            root.innerHTML='<section><slot name="item"><i>fallback</i></slot></section><slot></slot><slot name="item"></slot>';
+            const [named,def,duplicate]=root.querySelectorAll('slot');
+            const child=root.querySelector('section').attachShadow({mode:'open'});
+            child.innerHTML='<slot></slot>';
+            const forward=child.querySelector('slot');
+            const old=named.assignedNodes();
+            const result=[old[0]===host.querySelector('b'),def.assignedNodes()[0].nodeType,def.assignedElements().length,duplicate.assignedNodes().length,forward.assignedNodes()[0]===named,forward.assignedElements({flatten:true})[0].textContent];
+            old[0].removeAttribute('slot');
+            result.push(named.assignedNodes().length,old.length,forward.assignedNodes({flatten:true})[0].textContent,def.assignedElements().length);
+            result.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|3|0|0|true|named|0|1|fallback|1"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn late_definition_upgrades_hosts_in_closed_shadow_roots() {
         let out = env_eval(
             "https://example.com/",

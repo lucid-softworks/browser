@@ -463,48 +463,6 @@ pub(crate) struct BuildCtx<'a> {
     pub(crate) focused: Option<dom::NodeId>,
 }
 
-/// Assign light children in source order to the first slot of each name.
-/// A nested shadow tree owns its own slots. Its host's light children may
-/// themselves be slots that forward content from the current tree.
-fn assign_slots(doc: &dom::Document, root: dom::NodeId, children: &[dom::NodeId], bx: &BuildCtx) {
-    let mut first = HashMap::new();
-    let mut pending: Vec<_> = doc.get(root).children.iter().rev().copied().collect();
-    while let Some(id) = pending.pop() {
-        if id.0 >= doc.len() {
-            continue;
-        }
-        let node = doc.get(id);
-        if node.is_shadow_root {
-            continue;
-        }
-        if let dom::NodeData::Element(el) = &node.data {
-            if el.tag == "slot" {
-                first
-                    .entry(el.attrs.get("name").map_or("", String::as_str))
-                    .or_insert(id);
-            }
-        }
-        pending.extend(node.children.iter().rev().copied());
-    }
-    if first.is_empty() {
-        return;
-    }
-    let mut slots = bx.slots.borrow_mut();
-    for &id in children {
-        if id.0 >= doc.len() || doc.get(id).is_shadow_root {
-            continue;
-        }
-        let name = match &doc.get(id).data {
-            dom::NodeData::Element(el) => el.attrs.get("slot").map_or("", String::as_str),
-            dom::NodeData::Text(_) => "",
-            _ => continue,
-        };
-        if let Some(&slot) = first.get(name) {
-            slots.entry(slot).or_default().push(id);
-        }
-    }
-}
-
 /// Build the child boxes for `parent_id`'s children, wrapping runs of inline children in
 /// anonymous blocks when the parent also contains block children.
 pub(crate) fn build_children(
@@ -547,7 +505,7 @@ pub(crate) fn build_children(
         .find(|id| id.0 < doc.len() && doc.get(*id).is_shadow_root);
     let assigned;
     let children = if let Some(root) = shadow {
-        assign_slots(doc, root, children, bx);
+        doc.assign_slots(root, &mut bx.slots.borrow_mut());
         &doc.get(root).children
     } else if matches!(&doc.get(parent_id).data,dom::NodeData::Element(el) if el.tag=="slot") {
         assigned = bx.slots.borrow_mut().remove(&parent_id);
