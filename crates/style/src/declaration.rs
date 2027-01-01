@@ -1106,6 +1106,38 @@ pub fn serialize_grid_auto_flow(value: &str) -> Option<&'static str> {
     }
 }
 
+// Distribute a scalar divisor over a simple sum of dimensions. Preserve
+// relative units until the element's font metrics are available.
+fn divided_track_sum(value: &str) -> Option<String> {
+    let (sum, suffix) = value
+        .strip_prefix("calc((")?
+        .strip_suffix(')')?
+        .split_once(')')?;
+    let divisor = suffix.trim_start().strip_prefix('/')?;
+    let divisor = divisor.trim().parse::<f32>().ok()?;
+    if !divisor.is_finite() || divisor <= 0. {
+        return None;
+    }
+    let mut fields = Vec::new();
+    for (i, field) in sum.split_ascii_whitespace().enumerate() {
+        if i % 2 == 1 {
+            if !matches!(field, "+" | "-") {
+                return None;
+            }
+            fields.push(field.to_owned());
+            continue;
+        }
+        let number = field.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+        let unit = &field[number.len()..];
+        let scaled = number.parse::<f32>().ok()? / divisor;
+        if unit.is_empty() || !scaled.is_finite() {
+            return None;
+        }
+        fields.push(format!("{}{unit}", num(scaled)));
+    }
+    (fields.len() >= 3).then(|| format!("calc({})", fields.join(" ")))
+}
+
 /// Preserve relative dimensions at specified-value time. At computed-value
 /// time resolve lengths while retaining percentages and the minmax grammar.
 pub fn serialize_grid_auto_tracks(value: &str, font_size: Option<f32>) -> Option<String> {
@@ -1162,7 +1194,7 @@ pub fn serialize_grid_auto_tracks(value: &str, font_size: Option<f32>) -> Option
         Some(if font_size.is_some() {
             computed
         } else {
-            t.into()
+            divided_track_sum(t).unwrap_or_else(|| t.into())
         })
     };
     let mut result = Vec::new();
@@ -2276,6 +2308,13 @@ pub(crate) fn apply_declaration(
     if prop.starts_with("grid-") && !crate::grid_lines::remember(style, parent, prop, val) {
         return;
     }
+    // Layout and CSSOM must share the computed integer, including
+    // math functions whose arguments depend on the element's font.
+    let line_value = (val.contains('(')
+        && (matches!(prop, "grid-column" | "grid-row" | "grid-area")
+            || crate::grid_lines::AREA_LINES.contains(&prop)))
+    .then(|| style.get_property(prop));
+    let val = line_value.as_deref().unwrap_or(val);
     match prop {
         "contain-intrinsic-width" => {
             let value = contain_intrinsic_cascade_value(val, parent, "contain-intrinsic-width");
@@ -3732,7 +3771,15 @@ pub(crate) fn apply_declaration(
             }
         }
         "grid-template-areas" => {
-            if val.trim().eq_ignore_ascii_case("none") {
+            if val.trim().eq_ignore_ascii_case("inherit") {
+                style.grid_areas = parent.grid_areas.clone();
+                style
+                    .extra_properties
+                    .insert(prop.into(), parent.get_property(prop));
+            } else if matches!(
+                val.trim().to_ascii_lowercase().as_str(),
+                "none" | "unset" | "initial" | "revert" | "revert-layer"
+            ) {
                 style.grid_areas = None;
                 style.extra_properties.remove(prop);
             } else if let Some((areas, _)) = template_areas(val, false) {

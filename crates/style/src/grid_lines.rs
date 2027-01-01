@@ -27,7 +27,7 @@ fn omitted(start: &str) -> &str {
     }
 }
 
-fn computed_line(value: &str) -> Option<String> {
+fn computed_line(value: &str, font_size: f32) -> Option<String> {
     let value = value.trim();
     if value.eq_ignore_ascii_case("auto") {
         return Some("auto".into());
@@ -43,7 +43,7 @@ fn computed_line(value: &str) -> Option<String> {
         if word.eq_ignore_ascii_case("span") {
             continue;
         }
-        if let Some(n) = math::number(word) {
+        if let Some(n) = math::Metrics::current(font_size).number(word, None) {
             let n = if word.contains('(') {
                 (n + 0.5).floor()
             } else if n.fract() == 0. {
@@ -114,7 +114,7 @@ pub(crate) fn remember(
     }
     let Some(mut fields) = value
         .split('/')
-        .map(computed_line)
+        .map(|word| computed_line(word, style.font_size))
         .collect::<Option<Vec<_>>>()
     else {
         return false;
@@ -154,6 +154,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn grid_track_division_preserves_relative_units() {
+        assert_eq!(
+            super::serialize_grid_template_tracks("calc((60% - 9em) / 3)", None).as_deref(),
+            Some("calc(20% - 3em)")
+        );
+    }
+
+    #[test]
     fn grid_lines_omit_only_implied_endpoints() {
         let parent = ComputedStyle::default();
         for (name, value, expected) in [
@@ -162,6 +170,7 @@ mod tests {
                 "auto / header / auto / header",
                 "auto / header",
             ),
+            ("grid-column", "calc(3 - sign(100em - 1px))", "2"),
             ("grid-column", "header / header", "header"),
             ("grid-row", "2 foo / auto", "2 foo"),
             ("grid-row", "span 1 foo / auto", "span foo"),
