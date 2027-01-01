@@ -87,6 +87,101 @@ fn dimension(s: &str) -> Option<(f64, &str)> {
     let n = s.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
     Some((n.parse().ok()?, &s[n.len()..]))
 }
+/// Keep transition samples out of the author's inline declaration block.
+fn sample_transition(ctx: &mut Ctx, el: &Value, name: &str, value: Option<String>) -> Js<()> {
+    let raw = ctx.member_get(el, "__node")?;
+    let Some(id) = wrappers::node_id(ctx, &raw) else {
+        return Ok(());
+    };
+    let state = host_state(ctx);
+    let mut doc = state.doc.borrow_mut();
+    let samples = std::sync::Arc::make_mut(&mut doc.transition_samples);
+    if let Some(value) = value {
+        samples
+            .entry(id)
+            .or_default()
+            .insert(name.to_owned(), value);
+    } else if let Some(values) = samples.get_mut(&id) {
+        values.shift_remove(name);
+        if values.is_empty() {
+            samples.shift_remove(&id);
+        }
+    }
+    state.bump_dom_version();
+    Ok(())
+}
+
+pub(super) fn start_transition(
+    ctx: &mut Ctx,
+    id: Value,
+    name: &str,
+    from: &str,
+    to: &str,
+    (duration, delay, easing): (f64, f64, String),
+) -> Js<()> {
+    if style::interpolate_css(name, from, to, 0., 16.).is_none() {
+        return Ok(());
+    }
+    let target = wrappers::wrap(ctx, Undefined, &[id, Undefined])?;
+    if !flag(ctx, &target, "isConnected")? {
+        return Ok(());
+    }
+    let active = root(ctx, "animation.active");
+    for old in items(ctx, &active)? {
+        if field(ctx, &old, "transitionProperty")?.as_ref() == name {
+            let effect = ctx.member_get(&old, "effect")?;
+            let el = ctx.member_get(&effect, "target")?;
+            if ctx.values_strict_equal(&el, &target) {
+                control(ctx, old, "cancel", &[])?;
+            }
+        }
+    }
+    let a = object(ctx, &[(name, Value::str(from))])?;
+    let b = object(ctx, &[(name, Value::str(to))])?;
+    let frames = ctx.make_array(vec![a, b]);
+    let opts = object(
+        ctx,
+        &[
+            ("duration", Num(duration)),
+            ("delay", Num(delay)),
+            ("easing", Value::str(easing)),
+        ],
+    )?;
+    let anim = create_animation(ctx, target, &[frames, opts], Some(name))?;
+    apply(ctx, &anim)
+}
+
+// Keep a single pending frame per transition. A seek replaces the local time,
+// and pause leaves that value in the cascade until play resumes.
+fn queue_transition_frame(ctx: &mut Ctx, anim: &Value) -> Js<()> {
+    if flag(ctx, anim, "__framePending")? {
+        return Ok(());
+    }
+    hidden(ctx, anim, "__framePending", Bool(true))?;
+    let now = timers::timeline_ms(ctx);
+    let callback = ctx.new_native_fn(
+        "",
+        1,
+        Rc::new(move |ctx, anim, _| {
+            hidden(ctx, &anim, "__framePending", Bool(false))?;
+            if field(ctx, &anim, "playState")?.as_ref() != "running" {
+                return Ok(Undefined);
+            }
+            let time = number(ctx, &anim, "__time")?
+                + (timers::timeline_ms(ctx) - now).max(0.) * number(ctx, &anim, "playbackRate")?;
+            if time >= number(ctx, &anim, "__end")? {
+                return control(ctx, anim, "finish", &[]);
+            }
+            ctx.member_set(&anim, "currentTime", Num(time))?;
+            queue_transition_frame(ctx, &anim)?;
+            Ok(Undefined)
+        }),
+    );
+    let callback = bind(ctx, callback, std::slice::from_ref(anim))?;
+    call(ctx, "requestAnimationFrame", &[callback])?;
+    Ok(())
+}
+
 fn apply(ctx: &mut Ctx, anim: &Value) -> Js<()> {
     let effect = ctx.member_get(anim, "effect")?;
     let el = ctx.member_get(&effect, "target")?;
@@ -101,10 +196,18 @@ fn apply(ctx: &mut Ctx, anim: &Value) -> Js<()> {
     }
     let a = ctx.member_get(&list, "0")?;
     let b = ctx.member_get(&list, &(n - 1).to_string())?;
-    let p = ease(
-        &field(ctx, &effect, "easing")?,
-        progress(ctx, anim, &effect)?,
-    );
+    let transition = matches!(ctx.member_get(anim, "transitionProperty")?, Value::Str(_));
+    let p = if transition {
+        style::animation_ease(
+            progress(ctx, anim, &effect)?.clamp(0., 1.) as f32,
+            &field(ctx, &effect, "easing")?,
+        ) as f64
+    } else {
+        ease(
+            &field(ctx, &effect, "easing")?,
+            progress(ctx, anim, &effect)?,
+        )
+    };
     let mut props = indexmap::IndexSet::new();
     props.extend(keys(ctx, &a)?);
     props.extend(keys(ctx, &b)?);
@@ -122,6 +225,15 @@ fn apply(ctx: &mut Ctx, anim: &Value) -> Js<()> {
         let to = endpoint(ctx, &b)?;
         let av = ctx.coerce_string(&from)?;
         let bv = ctx.coerce_string(&to)?;
+        if transition {
+            let value = if flag(ctx, anim, "__done")? {
+                None
+            } else {
+                style::interpolate_css(&k, &av, &bv, p as f32, 16.)
+            };
+            sample_transition(ctx, &el, &k, value)?;
+            continue;
+        }
         let value = match (dimension(&av), dimension(&bv)) {
             (Some((x, unit)), Some((y, u))) if unit == u => {
                 Value::str(format!("{}{unit}", x + (y - x) * p))
@@ -148,6 +260,9 @@ fn control(ctx: &mut Ctx, anim: Value, op: &str, _: &[Value]) -> Js {
         hidden(ctx, &anim, "__done", Bool(true))?;
     }
     ctx.member_set(&anim, "playState", Value::str(state))?;
+    if op == "play" && matches!(ctx.member_get(&anim, "transitionProperty")?, Value::Str(_)) {
+        queue_transition_frame(ctx, &anim)?;
+    }
     if complete {
         let t = if op == "finish" {
             ctx.member_get(&anim, "__end")?
@@ -167,6 +282,9 @@ fn control(ctx: &mut Ctx, anim: Value, op: &str, _: &[Value]) -> Js {
     Ok(Undefined)
 }
 fn animate(ctx: &mut Ctx, target: Value, args: &[Value]) -> Js {
+    create_animation(ctx, target, args, None)
+}
+fn create_animation(ctx: &mut Ctx, target: Value, args: &[Value], property: Option<&str>) -> Js {
     let opts = arg(args, 1);
     let time = |ctx: &mut Ctx, key: &str| -> Js<f64> {
         let n = if opts.as_obj().is_some() {
@@ -176,7 +294,15 @@ fn animate(ctx: &mut Ctx, target: Value, args: &[Value]) -> Js {
         } else {
             0.
         };
-        Ok(if n.is_finite() { n.max(0.) } else { 0. })
+        Ok(if n.is_finite() {
+            if key == "delay" {
+                n
+            } else {
+                n.max(0.)
+            }
+        } else {
+            0.
+        })
     };
     let dur = time(ctx, "duration")?;
     let delay = time(ctx, "delay")?;
@@ -265,7 +391,22 @@ fn animate(ctx: &mut Ctx, target: Value, args: &[Value]) -> Js {
     )?;
     let list = root(ctx, "animation.active");
     invoke(ctx, &list, "push", std::slice::from_ref(&anim))?;
-    let f = ctx.member_get(&anim, "finish")?;
+    if let Some(name) = property {
+        hidden(ctx, &anim, "transitionProperty", Value::str(name))?;
+        queue_transition_frame(ctx, &anim)?;
+        return Ok(anim);
+    }
+    let f = ctx.new_native_fn(
+        "",
+        0,
+        Rc::new(|ctx, anim, _| {
+            if field(ctx, &anim, "playState")?.as_ref() == "running" {
+                control(ctx, anim, "finish", &[])
+            } else {
+                Ok(Undefined)
+            }
+        }),
+    );
     let f = bind(ctx, f, std::slice::from_ref(&anim))?;
     call(ctx, "setTimeout", &[f, end])?;
     Ok(anim)

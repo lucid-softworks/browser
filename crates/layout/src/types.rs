@@ -177,6 +177,9 @@ pub enum BackgroundBox {
 pub struct PaintExtras {
     /// Horizontal scroll range and current offset, in layout pixels.
     pub horizontal_scroll: Option<(f32, f32)>,
+    pub clip_path: Option<Box<str>>,
+    pub hit_corner_radii: Option<Box<[String; 4]>>,
+    pub backface_hidden: bool,
     pub modal_backdrop: Option<style::Rgba>,
     pub clip_rect: Option<[Option<f32>; 4]>,
     /// Position of fitted image content within the content box. Defaults to center.
@@ -417,6 +420,7 @@ pub struct LayoutBox {
     /// Resolved grid line positions for grid containers, used by abspos grid children.
     pub grid_geometry: Option<GridGeometry>,
     /// Resolved tracks and gutter of the parent area spanned by a column subgrid.
+    pub(crate) subgrid_rows: Option<Box<(Vec<f32>, f32)>>,
     pub(crate) subgrid_columns: Option<Box<(Vec<f32>, f32)>>,
     /// Keep generated boxes out of DOM geometry while retaining their computed style.
     pub(crate) generated_pseudo: Option<GeneratedPseudo>,
@@ -505,6 +509,7 @@ impl LayoutBox {
             measured_ch_width: None,
             measured_ch_max_width: None,
             grid_geometry: None,
+            subgrid_rows: None,
             subgrid_columns: None,
             generated_pseudo: None,
         }

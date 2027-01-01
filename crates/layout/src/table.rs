@@ -836,9 +836,16 @@ pub(crate) fn layout_table(
             .filter(|&c| !fixed[c])
             .map(|c| col_pref[c])
             .sum();
+        let autos = fixed.iter().filter(|&&v| !v).count();
         let extra = target - sum_pref;
         for c in 0..col_count {
-            let share = if auto_pref == 0.0 {
+            let share = if autos > 0 && auto_pref == 0. {
+                if fixed[c] {
+                    0.
+                } else {
+                    1. / autos as f32
+                }
+            } else if auto_pref == 0.0 {
                 col_pref[c] / sum_pref
             } else if fixed[c] {
                 0.0

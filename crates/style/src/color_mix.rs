@@ -1,4 +1,4 @@
-//! CSS Color interpolation in HSL and OKLCH. Preserve missing channels until the colors
+//! CSS Color interpolation. Preserve missing channels until the colors
 //! are paired, and postpone conversion to paint bytes until after mixing.
 use crate::*;
 
@@ -17,6 +17,14 @@ struct Polar {
 enum Space {
     Hsl,
     Oklch,
+}
+
+pub(crate) fn linear_channel(x: f32) -> f32 {
+    if x.abs() <= 0.04045 {
+        x / 12.92
+    } else {
+        x.signum() * ((x.abs() + 0.055) / 1.055).powf(2.4)
+    }
 }
 
 impl Polar {
@@ -78,13 +86,7 @@ impl Polar {
         }
         // Extended sRGB → linear RGB → OKLab. Retain floating-point
         // channels until the final paint conversion, including gamut excess.
-        let [r, g, b] = self.rgb().map(|x| {
-            if x.abs() <= 0.04045 {
-                x / 12.92
-            } else {
-                x.signum() * ((x.abs() + 0.055) / 1.055).powf(2.4)
-            }
-        });
+        let [r, g, b] = self.rgb().map(linear_channel);
         let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
         let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
         let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
@@ -235,6 +237,7 @@ fn parse_oklch(body: &str) -> Option<Polar> {
 }
 
 struct Stop {
+    missing_rgb: [bool; 3],
     color: Polar,
     text: String,
     weight: Option<f32>,
@@ -367,7 +370,8 @@ fn stop(raw: &str, current: Rgb, depth: usize) -> Option<Stop> {
         }
         _ => return None,
     };
-    let (color, text) = if let Some([r, g, b, a]) = crate::relative_rgb::rgb_origin(value) {
+    let rgb = crate::relative_rgb::rgb_origin(value);
+    let (color, text) = if let Some([r, g, b, a]) = rgb {
         let channels = [r, g, b];
         let mut c = Polar::from_srgb(channels.map(|v| v.unwrap_or_default() / 255.), a);
         if channels.iter().all(Option::is_none) {
@@ -395,7 +399,35 @@ fn stop(raw: &str, current: Rgb, depth: usize) -> Option<Stop> {
     } else if let Some(body) = value.strip_prefix("hwb(").and_then(|v| v.strip_suffix(')')) {
         // HWB uses the same hue and alpha syntax. In the achromatic
         // region, the sum of whiteness and blackness normalizes to one.
-        let c = parse_hsl(body)?;
+        let c = if body.trim_start().starts_with("from ") {
+            if depth >= 16 {
+                return None;
+            }
+            let parsed = crate::relative_rgb::parse_body(body)?;
+            let origin = stop(&parsed.origin, current, depth + 1)?
+                .color
+                .in_space(Space::Hsl);
+            let [r, g, b] = origin.rgb();
+            let [h, w, k, a] = parsed.substitute(
+                [
+                    origin.h,
+                    Some(100. * r.min(g).min(b)),
+                    Some(100. * (1. - r.max(g).max(b))),
+                    origin.a,
+                ],
+                ["h", "w", "b", "alpha"],
+                [360., 100., 100., 1.],
+            )?;
+            Polar {
+                space: Space::Hsl,
+                h,
+                c: w.map(|n| n / 100.),
+                l: k.map(|n| n / 100.),
+                a,
+            }
+        } else {
+            parse_hsl(body)?
+        };
         let white = c.c.unwrap_or_default();
         let black = c.l.unwrap_or_default();
         let mut hsl = if white + black >= 1. {
@@ -426,7 +458,11 @@ fn stop(raw: &str, current: Rgb, depth: usize) -> Option<Stop> {
         .strip_prefix("oklch(")
         .and_then(|v| v.strip_suffix(')'))
     {
-        let c = parse_oklch(body)?;
+        let c = if body.trim_start().starts_with("from ") {
+            relative_oklch(body, current, depth + 1)?
+        } else {
+            parse_oklch(body)?
+        };
         (c, c.serialize(false))
     } else if let Some(wide) = wide_stop(value) {
         wide
@@ -445,6 +481,7 @@ fn stop(raw: &str, current: Rgb, depth: usize) -> Option<Stop> {
         (Polar::from_rgb(rgba), text)
     };
     Some(Stop {
+        missing_rgb: rgb.map_or([false; 3], |[r, g, b, _]| [r, g, b].map(|c| c.is_none())),
         color,
         text,
         weight,
@@ -464,7 +501,70 @@ fn hue_delta(delta: f32, mode: &str) -> f32 {
     }
 }
 
+// Rectangular spaces interpolate all three coordinates with the same
+// premultiplied weights. In particular, OKLab a and b are Cartesian,
+// so no hue arc is involved.
+fn rectangular_mix(name: &str, stops: &[Stop], share: f32, total: f32) -> (Polar, [f32; 3]) {
+    let mut sums = [0.; 3];
+    let mut alpha = 0.;
+    let fallback = stops.iter().find_map(|s| s.color.a);
+    // Carry analogous missing channels forward from the other stop before premultiplication.
+    let mut replacement = [0.; 3];
+    if name != "oklab" && stops.iter().any(|s| s.missing_rgb.contains(&true)) {
+        for (i, v) in replacement.iter_mut().enumerate() {
+            if let Some(other) = stops.iter().find(|s| !s.missing_rgb[i]) {
+                *v = other.color.rgb()[i];
+            }
+        }
+    }
+    for stop in stops {
+        let rgb = || {
+            let mut rgb = stop.color.rgb();
+            for (i, missing) in stop.missing_rgb.iter().enumerate() {
+                if *missing {
+                    rgb[i] = replacement[i];
+                }
+            }
+            rgb
+        };
+        let weight = stop.weight.unwrap_or(share) * stop.color.a.or(fallback).unwrap_or(1.);
+        let coords = match name {
+            "oklab" => {
+                let color = stop.color.in_space(Space::Oklch);
+                let h = color.h.unwrap_or_default().to_radians();
+                let c = color.c.unwrap_or_default();
+                [color.l.unwrap_or_default(), c * h.cos(), c * h.sin()]
+            }
+            "srgb-linear" => rgb().map(linear_channel),
+            _ => rgb(),
+        };
+        for (sum, channel) in sums.iter_mut().zip(coords) {
+            *sum += weight * channel;
+        }
+        alpha += weight;
+    }
+    let [x, y, z] = sums.map(|n| if alpha > 0. { n / alpha } else { 0. });
+    let rgb = match name {
+        "oklab" => oklab_to_linear(x, y, z).map(srgb_transfer),
+        "srgb-linear" => [x, y, z].map(srgb_transfer),
+        _ => [x, y, z],
+    };
+    (
+        Polar::from_srgb(rgb, fallback.map(|_| alpha / total.max(100.))),
+        [x, y, z],
+    )
+}
+
 fn mix(value: &str, current: Rgb, depth: usize) -> Option<(Polar, String)> {
+    mix_serialized(value, current, depth, false)
+}
+
+fn mix_serialized(
+    value: &str,
+    current: Rgb,
+    depth: usize,
+    computed: bool,
+) -> Option<(Polar, String)> {
     if depth >= 16 {
         return None;
     }
@@ -476,14 +576,18 @@ fn mix(value: &str, current: Rgb, depth: usize) -> Option<(Polar, String)> {
     if method.next()? != "in" {
         return None;
     }
-    let space = match method.next()? {
-        "hsl" => Space::Hsl,
-        "oklch" => Space::Oklch,
+    let name = method.next()?;
+    let polar = match name {
+        "hsl" => Some(Space::Hsl),
+        "oklch" => Some(Space::Oklch),
+        "srgb" | "srgb-linear" | "oklab" => None,
         _ => return None,
     };
     let mode = match (method.next(), method.next(), method.next()) {
         (None, None, None) => "shorter",
-        (Some(mode @ ("shorter" | "longer" | "increasing" | "decreasing")), Some("hue"), None) => {
+        (Some(mode @ ("shorter" | "longer" | "increasing" | "decreasing")), Some("hue"), None)
+            if polar.is_some() =>
+        {
             mode
         }
         _ => return None,
@@ -499,7 +603,9 @@ fn mix(value: &str, current: Rgb, depth: usize) -> Option<(Polar, String)> {
     let omitted = stops.iter().filter(|s| s.weight.is_none()).count();
     let share = (100. - explicit).max(0.) / omitted.max(1) as f32;
     let total = explicit + share * omitted as f32;
-    let name = if space == Space::Hsl { "hsl" } else { "oklch" };
+    if total == 0. {
+        return None;
+    }
     let method = if mode == "shorter" {
         format!("in {name}")
     } else {
@@ -510,7 +616,7 @@ fn mix(value: &str, current: Rgb, depth: usize) -> Option<(Polar, String)> {
     let equal = stops
         .iter()
         .all(|s| s.weight.unwrap_or(share) == 100. / stops.len() as f32);
-    let mut result = stops[0].color.in_space(space);
+    let mut result = polar.map(|space| stops[0].color.in_space(space));
     let mut used = 0.;
     for (i, stop) in stops.iter().enumerate() {
         let p = stop.weight.unwrap_or(share);
@@ -523,18 +629,40 @@ fn mix(value: &str, current: Rgb, depth: usize) -> Option<(Polar, String)> {
             text.push_str(&format!(" {}%", num(p)));
         }
         used += p;
-        if i > 0 {
+        if let Some(previous) = result.filter(|_| i > 0) {
             let t = if used == 0. {
                 1. / (i + 1) as f32
             } else {
                 p / used
             };
-            result = interpolate(result, stop.color.in_space(space), t, mode);
+            result = Some(interpolate(
+                previous,
+                stop.color.in_space(previous.space),
+                t,
+                mode,
+            ));
         }
     }
-    result.a = result.a.map(|a| a * (total / 100.).min(1.));
     text.push(')');
-    Some((result, text))
+    if let Some(mut c) = result {
+        c.a = c.a.map(|a| a * (total / 100.).min(1.));
+        return Some((c, if computed { c.serialize(true) } else { text }));
+    }
+    let (color, coordinates) = rectangular_mix(name, &stops, share, total);
+    if computed {
+        let [x, y, z] = coordinates.map(num);
+        let alpha = match color.a {
+            None => " / none".to_owned(),
+            Some(1.) => String::new(),
+            Some(a) => format!(" / {}", num(a)),
+        };
+        text = if name == "oklab" {
+            format!("oklab({x} {y} {z}{alpha})")
+        } else {
+            format!("color({name} {x} {y} {z}{alpha})")
+        };
+    }
+    Some((color, text))
 }
 
 fn interpolate(a: Polar, b: Polar, t: f32, mode: &str) -> Polar {
@@ -565,7 +693,7 @@ fn interpolate(a: Polar, b: Polar, t: f32, mode: &str) -> Polar {
     }
 }
 
-/// Validate and serialize a specified polar color mix for CSSOM.
+/// Validate and serialize a specified color mix for CSSOM.
 pub fn serialize_color_mix(value: &str) -> Option<String> {
     mix(&value.trim().to_ascii_lowercase(), (0, 0, 0), 0).map(|(_, s)| s)
 }
@@ -595,7 +723,108 @@ fn relative_hsl(body: &str, current: Rgb, depth: usize) -> Option<Polar> {
     })
 }
 
+fn relative_oklch(body: &str, current: Rgb, depth: usize) -> Option<Polar> {
+    if depth >= 16 {
+        return None;
+    }
+    let parsed = crate::relative_rgb::parse_body(body)?;
+    let origin = stop(&parsed.origin, current, depth)?
+        .color
+        .in_space(Space::Oklch);
+    let [l, c, h, a] = parsed.substitute(
+        [origin.l, origin.c, origin.h, origin.a],
+        ["l", "c", "h", "alpha"],
+        [1., 0.4, 360., 1.],
+    )?;
+    Some(Polar {
+        space: Space::Oklch,
+        l: l.map(|n| n.clamp(0., 1.)),
+        c: c.map(|n| n.max(0.)),
+        h: h.map(|n| n.rem_euclid(360.)),
+        a,
+    })
+}
+
+// Convert the origin to Cartesian Lab coordinates before channel substitution.
+// CIE Lab uses a D50 white point, while OKLab shares OKLCH's D65 conversion.
+fn relative_lab(space: &str, body: &str, current: Rgb) -> Option<(Rgba, String)> {
+    let parsed = crate::relative_rgb::parse_body(body)?;
+    let origin = stop(&parsed.origin, current, 0)?.color;
+    let (channels, scales) = if space == "oklab" {
+        let ok = origin.in_space(Space::Oklch);
+        let h = ok.h.unwrap_or_default().to_radians();
+        (
+            [
+                ok.l,
+                ok.c.map(|c| c * h.cos()),
+                ok.c.map(|c| c * h.sin()),
+                ok.a,
+            ],
+            [1., 0.4, 0.4, 1.],
+        )
+    } else {
+        let [r, g, b] = origin.rgb().map(linear_channel);
+        let f = |x: f32| {
+            if x > 216. / 24389. {
+                x.cbrt()
+            } else {
+                (24389. / 27. * x + 16.) / 116.
+            }
+        };
+        let x = f((0.436066 * r + 0.385151 * g + 0.143078 * b) * 0.3585 / 0.3457);
+        let y = f(0.222493 * r + 0.716887 * g + 0.06062 * b);
+        let z = f((0.013924 * r + 0.097081 * g + 0.7141 * b) * 0.3585 / 0.2958);
+        (
+            [
+                Some(116. * y - 16.),
+                Some(500. * (x - y)),
+                Some(200. * (y - z)),
+                origin.a,
+            ],
+            [100., 125., 125., 1.],
+        )
+    };
+    let [l, a, b, alpha] = parsed.substitute(channels, ["l", "a", "b", "alpha"], scales)?;
+    let light = l.unwrap_or_default().clamp(0., scales[0]);
+    let alpha = alpha.unwrap_or_default();
+    let suffix = if alpha == 1. {
+        String::new()
+    } else {
+        format!(" / {}", num(alpha))
+    };
+    let text = format!(
+        "{space}({} {} {}{suffix})",
+        num(light),
+        num(a.unwrap_or_default()),
+        num(b.unwrap_or_default())
+    );
+    Some((parse_rgba_ctx(&text, current, current)?, text))
+}
+
 pub(crate) fn compute(value: &str, current: Rgb) -> Option<(Rgba, String)> {
+    if let Some((space @ ("lab" | "oklab"), body)) =
+        value.strip_suffix(')').and_then(|s| s.split_once('('))
+    {
+        if body.trim_start().starts_with("from ") && body.matches('(').take(32).count() < 32 {
+            return relative_lab(space, body, current);
+        }
+    }
+    if let Some(body) = value
+        .strip_prefix("oklch(")
+        .and_then(|v| v.strip_suffix(')'))
+        .filter(|s| s.trim_start().starts_with("from ") || s.contains("none"))
+    {
+        let c = if body.trim_start().starts_with("from ") {
+            relative_oklch(body, current, 0)?
+        } else {
+            parse_oklch(body)?
+        };
+        return Some((c.paint(), c.serialize(true)));
+    }
+    if value.starts_with("hwb(") && value.ends_with(')') {
+        let c = stop(value, current, 0)?.color.paint();
+        return Some((c, rgba_str((c.r, c.g, c.b), c.a)));
+    }
     if let Some(body) = value
         .strip_prefix("hsl(")
         .and_then(|s| s.strip_suffix(')'))
@@ -608,13 +837,54 @@ pub(crate) fn compute(value: &str, current: Rgb) -> Option<(Rgba, String)> {
         };
         return Some((c.paint(), c.serialize(true)));
     }
-    let (c, _) = mix(value, current, 0)?;
-    Some((c.paint(), c.serialize(true)))
+    let (c, text) = mix_serialized(value, current, 0, true)?;
+    Some((c.paint(), text))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn computed_color_round_trips_through_srgb_paint() {
+        for (input, expected) in [
+            ("hwb(120 20% 20%)", [51, 204, 51, 255]),
+            ("hwb(90 80% 80% / 0.5)", [128, 128, 128, 128]),
+            ("lch(50% 0 1turn)", [119, 119, 119, 255]),
+            ("color(srgb-linear 0.5 0 1)", [188, 0, 255, 255]),
+            ("color-mix(in srgb, red 25%, blue)", [64, 0, 191, 255]),
+            (
+                "color-mix(in srgb-linear, black, white)",
+                [188, 188, 188, 255],
+            ),
+            ("color-mix(in oklab, black, white)", [99, 99, 99, 255]),
+            ("color-mix(in srgb, red, transparent)", [255, 0, 0, 128]),
+            ("color-mix(in hsl longer hue, red, blue)", [0, 255, 0, 255]),
+            ("contrast-color(black)", [255, 255, 255, 255]),
+            ("contrast-color(white)", [0, 0, 0, 255]),
+            ("oklch(from white .5 c h)", [99, 99, 99, 255]),
+            ("hsl(from red calc(h + 120) s l)", [0, 255, 0, 255]),
+            ("rgb(from #123456 b g r)", [86, 52, 18, 255]),
+        ] {
+            let doc = html::parse(&format!("<div style='color:{input}'></div>"));
+            let map = cascade(&doc, &[]);
+            let color = &map[&find_element(&doc, "div").unwrap()];
+            let text = color.get_property("color");
+            let paint = parse_rgba_ctx(&text, (0, 0, 0), (0, 0, 0)).unwrap();
+            for (channel, target) in [paint.r, paint.g, paint.b, paint.a]
+                .into_iter()
+                .zip(expected)
+            {
+                assert!(
+                    channel.abs_diff(target) <= 1,
+                    "{input} => {text} => {paint:?}"
+                );
+            }
+        }
+        assert!(serialize_color_mix("color-mix(in srgb longer hue, red, blue)").is_none());
+        assert!(serialize_color_mix("color-mix(in oklab, red 0%, blue 0%)").is_none());
+    }
+
     #[test]
     fn oklch_mix_keeps_accent_hue_and_scales_lightness_against_black() {
         for (weight, lightness) in [(28, 0.2408), (55, 0.473), (80, 0.688)] {
@@ -650,5 +920,23 @@ mod tests {
             Some("color-mix(in hsl, red calc(20%), blue)")
         );
         assert!(serialize_color_mix("color-mix(in hsl, red 42% 1%, blue)").is_none());
+    }
+}
+
+#[test]
+fn rectangular_missing_channels_and_relative_color_math() {
+    for (value, expected) in [
+        (
+            "color-mix(in srgb, rgb(20 none 80), rgb(40 60 100))",
+            [30, 60, 90],
+        ),
+        ("rgb(calc(100 / 2) 0 calc(3 * 15))", [50, 0, 45]),
+        ("hwb(from blue calc(h + 120) w b)", [255, 0, 0]),
+        ("oklab(from white .75 a b)", [174, 174, 174]),
+        ("lab(from black 75 a b)", [185, 185, 185]),
+        ("lab(from red l a b)", [255, 0, 0]),
+    ] {
+        let c = parse_rgba_ctx(value, (0, 0, 0), (0, 0, 0)).unwrap();
+        assert_eq!([c.r, c.g, c.b], expected, "{value}");
     }
 }

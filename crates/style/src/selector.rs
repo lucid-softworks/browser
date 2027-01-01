@@ -77,6 +77,11 @@ impl NonlocalSelectors {
             }
             for pseudo in &compound.pseudos {
                 match pseudo {
+                    Pseudo::FilteredNth(_, _, list) => {
+                        for nested in list {
+                            self.record(nested, true);
+                        }
+                    }
                     Pseudo::Has(list) => {
                         // Keep the simple tests on the anchor so unrelated
                         // tags and classes never require a descendant scan.
@@ -167,26 +172,44 @@ pub struct ClassDependencies {
     attributes: Vec<AttrSel>,
 }
 
+pub(crate) fn valid_pseudos(selector: &ComplexSelector) -> bool {
+    selector.parts.iter().all(|(_, c)| {
+        c.pseudos.iter().all(|p| match p {
+            Pseudo::Unknown => false,
+            Pseudo::Not(args) | Pseudo::Has(args) | Pseudo::FilteredNth(_, _, args) => {
+                args.iter().all(valid_pseudos)
+            }
+            _ => true,
+        })
+    })
+}
 impl ClassDependencies {
     pub(crate) fn record(&mut self, selector: &ComplexSelector) {
         for (_, compound) in &selector.parts {
-            self.names.extend(compound.classes.iter().cloned());
-            self.attributes.extend(
-                compound
-                    .attrs
-                    .iter()
-                    .filter(|a| a.name.eq_ignore_ascii_case("class"))
-                    .cloned(),
-            );
-            for pseudo in &compound.pseudos {
-                if let Pseudo::Has(list)
-                | Pseudo::Not(list)
-                | Pseudo::Is(list)
-                | Pseudo::Where(list) = pseudo
-                {
-                    for nested in list {
-                        self.record(nested);
-                    }
+            self.record_compound(compound);
+        }
+    }
+
+    fn record_compound(&mut self, compound: &Compound) {
+        self.names.extend(compound.classes.iter().cloned());
+        self.attributes.extend(
+            compound
+                .attrs
+                .iter()
+                .filter(|a| a.name.eq_ignore_ascii_case("class"))
+                .cloned(),
+        );
+        for pseudo in &compound.pseudos {
+            if let Pseudo::Host(Some(filter)) = pseudo {
+                self.record_compound(filter);
+            } else if let Pseudo::Has(list)
+            | Pseudo::Not(list)
+            | Pseudo::Is(list)
+            | Pseudo::FilteredNth(_, _, list)
+            | Pseudo::Where(list) = pseudo
+            {
+                for nested in list {
+                    self.record(nested);
                 }
             }
         }
@@ -251,12 +274,16 @@ pub(crate) enum Pseudo {
     Heading(Option<Vec<i32>>),
     NthChild(NthArg),
     NthLastChild(NthArg),
+    FilteredNth(NthArg, bool, Vec<ComplexSelector>),
+    Dir(bool),
+    ControlState(String),
     NthOfType(NthArg),
     NthLastOfType(NthArg),
     Root,
     Empty,
     // State (attribute-derived)
     Checked,
+    Indeterminate,
     Disabled,
     Enabled,
     Required,
@@ -1451,6 +1478,7 @@ pub(crate) fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<(Pseudo, Spe
         "root" => Pseudo::Root,
         "empty" => Pseudo::Empty,
         "checked" => Pseudo::Checked,
+        "indeterminate" => Pseudo::Indeterminate,
         "disabled" => Pseudo::Disabled,
         "enabled" => Pseudo::Enabled,
         "required" => Pseudo::Required,
@@ -1479,9 +1507,14 @@ pub(crate) fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<(Pseudo, Spe
             }
             Pseudo::Host(None)
         }
-        "defined" | "dir" | "host-context" | "default" | "placeholder-shown" | "read-only"
-        | "read-write" | "in-range" | "out-of-range" | "valid" | "invalid" | "indeterminate"
-        | "autofill" => Pseudo::NeverMatch,
+        "dir" => Pseudo::Dir(match arg?.trim().to_ascii_lowercase().as_str() {
+            "rtl" => true,
+            "ltr" => false,
+            _ => return None,
+        }),
+        "default" | "placeholder-shown" | "read-only" | "read-write" | "in-range"
+        | "out-of-range" | "valid" | "invalid" => Pseudo::ControlState(name.into()),
+        "defined" | "host-context" | "autofill" => Pseudo::NeverMatch,
         "lang" => {
             let a = arg?.trim().trim_matches(|c| c == '"' || c == '\'').trim();
             if a.is_empty() {
@@ -1493,8 +1526,33 @@ pub(crate) fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<(Pseudo, Spe
             Some(s) => Some(heading_levels(s)?),
             None => None,
         }),
-        "nth-child" => Pseudo::NthChild(parse_nth(arg?)?),
-        "nth-last-child" => Pseudo::NthLastChild(parse_nth(arg?)?),
+        "nth-child" | "nth-last-child" => {
+            let arg = arg?;
+            let last = name == "nth-last-child";
+            if let Some(i) = arg.as_bytes().windows(4).position(|w| {
+                w[0].is_ascii_whitespace()
+                    && w[1..3].eq_ignore_ascii_case(b"of")
+                    && w[3].is_ascii_whitespace()
+            }) {
+                let selectors = parse_selector_list(arg[i + 4..].trim())?;
+                if selectors.iter().any(|s| s.pseudo_element.is_some()) {
+                    return None;
+                }
+                let mut spec = selectors.iter().fold(Spec::default(), |acc, s| {
+                    acc.max_with(unpack_spec(s.specificity))
+                });
+                spec.add(class_spec);
+                return Some((
+                    Pseudo::FilteredNth(parse_nth(arg[..i].trim())?, last, selectors),
+                    spec,
+                ));
+            }
+            if last {
+                Pseudo::NthLastChild(parse_nth(arg)?)
+            } else {
+                Pseudo::NthChild(parse_nth(arg)?)
+            }
+        }
         "nth-of-type" => Pseudo::NthOfType(parse_nth(arg?)?),
         "nth-last-of-type" => Pseudo::NthLastOfType(parse_nth(arg?)?),
         "has" => {
@@ -1752,7 +1810,7 @@ pub(crate) fn prev_element_siblings(doc: &dom::Document, id: dom::NodeId) -> Vec
 
 /// ParentNode has no namespace resolver. Reject undeclared prefixes and
 /// unknown pseudos even inside nested selectors, before visiting any node.
-fn prepare_query(
+pub(crate) fn prepare_query(
     selector: &mut ComplexSelector,
     target: Option<dom::NodeId>,
     scope: Option<dom::NodeId>,
@@ -1770,7 +1828,7 @@ fn prepare_query(
                 Pseudo::Scope(node) => *node = scope,
                 // DOM queries must never reveal a link's visited state.
                 Pseudo::Visited => *pseudo = Pseudo::NeverMatch,
-                Pseudo::Not(args) | Pseudo::Has(args) => {
+                Pseudo::Not(args) | Pseudo::Has(args) | Pseudo::FilteredNth(_, _, args) => {
                     if !args.iter_mut().all(|arg| prepare_query(arg, target, scope)) {
                         return false;
                     }
@@ -2534,6 +2592,75 @@ fn heading_level(doc: &dom::Document, id: dom::NodeId, el: &dom::ElementData) ->
     Some(level)
 }
 
+fn control_state(doc: &dom::Document, id: dom::NodeId, el: &dom::ElementData, state: &str) -> bool {
+    let input = el.tag == "input";
+    let kind = el
+        .attrs
+        .get("type")
+        .map_or("text", String::as_str)
+        .to_ascii_lowercase();
+    let text = el.tag == "textarea"
+        || input
+            && matches!(
+                kind.as_str(),
+                "text" | "email" | "tel" | "search" | "url" | "password" | "number"
+            );
+    let editable = text && !doc.control_disabled(id) && !has_attr(el, "readonly");
+    let value = el.current_value().unwrap_or_default();
+    match state {
+        "read-only" | "read-write" => {
+            let writable = editable
+                || el
+                    .attrs
+                    .get("contenteditable")
+                    .is_some_and(|v| matches!(v.as_str(), "" | "true" | "plaintext-only"));
+            return writable == (state == "read-write");
+        }
+        "placeholder-shown" => return text && value.is_empty() && has_attr(el, "placeholder"),
+        "default" => {
+            return (input
+                && matches!(kind.as_str(), "checkbox" | "radio")
+                && has_attr(el, "checked"))
+                || (el.tag == "option" && has_attr(el, "selected"))
+        }
+        _ => {}
+    }
+    if !matches!(el.tag.as_str(), "input" | "select" | "textarea")
+        || doc.control_disabled(id)
+        || has_attr(el, "readonly")
+        || input && matches!(kind.as_str(), "hidden" | "button" | "reset")
+    {
+        return false;
+    }
+    let number = |s: &str| s.parse::<f64>().ok().filter(|v| v.is_finite());
+    let min = el.attrs.get("min").and_then(|v| number(v));
+    let max = el.attrs.get("max").and_then(|v| number(v));
+    let numeric = input && matches!(kind.as_str(), "number" | "range");
+    let out = numeric
+        && number(value).is_some_and(|n| min.is_some_and(|m| n < m) || max.is_some_and(|m| n > m));
+    if matches!(state, "in-range" | "out-of-range") {
+        return numeric
+            && (min.is_some() || max.is_some() || kind == "range")
+            && out == (state == "out-of-range");
+    }
+    let missing = has_attr(el, "required")
+        && if input && matches!(kind.as_str(), "checkbox" | "radio") {
+            !doc.input_checked(id)
+        } else {
+            value.is_empty()
+        };
+    let mismatch = input
+        && !value.is_empty()
+        && match kind.as_str() {
+            "email" => !value
+                .split_once('@')
+                .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('@')),
+            "url" => !value.contains(':'),
+            _ => false,
+        };
+    (missing || out || mismatch) == (state == "invalid")
+}
+
 /// Match a pseudo-class against an element node.
 fn pseudo_matches(
     doc: &dom::Document,
@@ -2582,6 +2709,42 @@ fn pseudo_matches(
             .map(|(i, t)| n.matches((t - i) as i32))
             .unwrap_or(false),
         Pseudo::Empty => is_empty_element(doc, id),
+        Pseudo::FilteredNth(n, last, selectors) => {
+            let Some(parent) = doc.get(id).parent else {
+                return n.matches(1) && selectors.iter().any(|s| match_selector(doc, id, s, cache));
+            };
+            let mut count = 0;
+            let mut index = None;
+            for &sibling in &doc.get(parent).children {
+                if el_of(doc, sibling).is_some()
+                    && selectors
+                        .iter()
+                        .any(|s| match_selector(doc, sibling, s, cache))
+                {
+                    count += 1;
+                    if sibling == id {
+                        index = Some(count);
+                    }
+                }
+            }
+            index.is_some_and(|i| n.matches(if *last { count - i + 1 } else { i }))
+        }
+        Pseudo::Dir(rtl) => {
+            let mut node = Some(id);
+            while let Some(n) = node {
+                if let Some(dir) = el_of(doc, n).and_then(|e| e.attrs.get("dir")) {
+                    if dir.eq_ignore_ascii_case("rtl") {
+                        return *rtl;
+                    }
+                    if dir.eq_ignore_ascii_case("ltr") {
+                        return !*rtl;
+                    }
+                }
+                node = doc.get(n).parent;
+            }
+            !*rtl
+        }
+        Pseudo::ControlState(state) => control_state(doc, id, el, state),
         Pseudo::Checked => {
             (el.tag.eq_ignore_ascii_case("input")
                 && el.attrs.get("type").is_some_and(|ty| {
@@ -2590,6 +2753,7 @@ fn pseudo_matches(
                 && doc.input_checked(id))
                 || (el.tag.eq_ignore_ascii_case("option") && doc.option_selected(id))
         }
+        Pseudo::Indeterminate => el.tag == "input" && doc.get(id).indeterminate,
         Pseudo::Disabled => is_form_control(&el.tag) && doc.control_disabled(id),
         Pseudo::Enabled => is_form_control(&el.tag) && !doc.control_disabled(id),
         Pseudo::Required => is_form_control(&el.tag) && has_attr(el, "required"),
@@ -2805,6 +2969,8 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          pre, search, section, summary, xmp, table, caption, colgroup, col, thead, tbody, tfoot,
          tr, td, th, dir, dd, dl, dt, menu, ol, ul, li, bdi, output,
          [dir=ltr i], [dir=rtl i], [dir=auto i] { unicode-bidi: isolate }
+         [dir=ltr i] { direction: ltr }
+         [dir=rtl i] { direction: rtl }
          bdo, bdo[dir] { unicode-bidi: isolate-override }
          pre[dir=auto i], textarea[dir=auto i],
          input[type=search i][dir=auto i], input[type=tel i][dir=auto i],

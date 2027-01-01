@@ -15,12 +15,8 @@ pub(crate) fn parse_color_ctx(
     let v = val.trim();
     let lower = v.to_ascii_lowercase();
 
-    if lower.starts_with("color-mix(") {
-        let (c, _) = crate::color_mix::compute(&lower, current)?;
-        return Some((c.r, c.g, c.b));
-    }
-    if lower.starts_with("lab(") {
-        let (c, _) = crate::absolute_color::compute(&lower, crate::cascade::root_em())?;
+    if lower.contains('(') {
+        let c = parse_rgba_ctx(&lower, current, inherited)?;
         return Some((c.r, c.g, c.b));
     }
     // Keywords.
@@ -33,15 +29,6 @@ pub(crate) fn parse_color_ctx(
 
     if let Some(hex) = v.strip_prefix('#') {
         return parse_hex(hex);
-    }
-
-    // Functional color: name( args ).
-    if let Some(open) = v.find('(') {
-        if v.ends_with(')') {
-            let func = v[..open].trim().to_ascii_lowercase();
-            let inner = &v[open + 1..v.len() - 1];
-            return parse_color_function(&func, inner);
-        }
     }
 
     parse_named_color(&lower)
@@ -61,10 +48,47 @@ pub(crate) fn parse_color(val: &str) -> Option<(u8, u8, u8)> {
 pub fn parse_rgba_ctx(val: &str, current: (u8, u8, u8), inherited: (u8, u8, u8)) -> Option<Rgba> {
     let v = val.trim();
     let lower = v.to_ascii_lowercase();
-    if lower.starts_with("color-mix(") {
+    if let Some(inner) = lower
+        .strip_prefix("contrast-color(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        if inner.matches('(').take(32).count() >= 32 {
+            return None;
+        }
+        let c = parse_rgba_ctx(inner, current, inherited)?;
+        let [r, g, b] = [c.r, c.g, c.b].map(|n| crate::color_mix::linear_channel(n as f32 / 255.));
+        // Compare the WCAG contrast ratios of black and white against this color.
+        let lightness = 0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05;
+        let v = if 1.05 / lightness >= lightness / 0.05 {
+            255
+        } else {
+            0
+        };
+        return Some(Rgba {
+            r: v,
+            g: v,
+            b: v,
+            a: 255,
+        });
+    }
+    if lower.starts_with("rgb") && lower.contains("calc(") && !lower.contains("from ") {
+        let [r, g, b, a] = crate::relative_rgb::rgb_origin(&lower)?.map(Option::unwrap_or_default);
+        return Some(Rgba {
+            r: r.round() as u8,
+            g: g.round() as u8,
+            b: b.round() as u8,
+            a: (a * 255.).round() as u8,
+        });
+    }
+    if lower.starts_with("color-mix(")
+        || ((lower.starts_with("lab(") || lower.starts_with("oklab(")) && lower.contains("from "))
+        || lower.starts_with("hwb(")
+        || ((lower.starts_with("oklch(") || lower.starts_with("hsl("))
+            && (lower.contains("none") || lower.contains("from ")))
+    {
         return crate::color_mix::compute(&lower, current).map(|(c, _)| c);
     }
-    if lower.starts_with("lab(") {
+    if lower.starts_with("color(") || lower.starts_with("lab(") || lower.starts_with("lch(") {
         return crate::absolute_color::compute(&lower, crate::cascade::root_em()).map(|(c, _)| c);
     }
     match lower.as_str() {

@@ -76,6 +76,8 @@ impl Default for ComputedStyle {
             contain_intrinsic_width: None,
             contain_intrinsic_height: None,
             contain_width: false,
+            query_size: (None, None),
+            query_containers: None,
             contain_height: false,
             min_width: None,
             max_width: None,
@@ -117,6 +119,7 @@ impl Default for ComputedStyle {
             column_gap_normal: true,
             row_gap: 0.0,
             column_gap: 0.0,
+            gap_fractions: [None; 2],
             column_width: None,
             column_count: None,
             break_before_column: false,
@@ -126,6 +129,8 @@ impl Default for ComputedStyle {
             grid_lanes: false,
             grid_template_columns: Vec::new(),
             grid_template_rows: Vec::new(),
+            grid_auto_columns: Vec::new(),
+            grid_auto_rows: Vec::new(),
             grid_areas: None,
             grid_column: None,
             grid_row: None,
@@ -166,6 +171,7 @@ impl Default for ComputedStyle {
             mask_gradient: None,
             content: None,
             placeholder_color: None,
+            first_line_height: None,
             first_letter: None,
             modal_backdrop: None,
             before: None,
@@ -412,7 +418,10 @@ impl ComputedStyle {
     }
 
     pub fn object_position(&self) -> Option<(BgLen, BgLen)> {
-        parse_position(self.extra_properties.get("object-position")?)
+        parse_position(
+            self.extra_properties.get("object-position")?,
+            self.font_size,
+        )
     }
 
     pub fn get_property(&self, name: &str) -> String {
@@ -433,8 +442,9 @@ impl ComputedStyle {
                 .get("overflow-y")
                 .map_or("visible", String::as_str);
             let resolve = |value, other| match (value, other) {
+                // Only visible is promoted. A single-axis scroller keeps
+                // the clipped axis non-scrollable (CSS Overflow 3 §3.1).
                 ("visible", "hidden" | "scroll" | "auto") => "auto",
-                ("clip", "hidden" | "scroll" | "auto") => "hidden",
                 _ => value,
             };
             let (x, y) = (resolve(x, y), resolve(y, x));
@@ -515,7 +525,18 @@ impl ComputedStyle {
             "white-space-collapse" => Some("collapse"),
             "tab-size" => Some("8"),
             "text-align-all" => Some("start"),
-            "shape-outside" => Some("none"),
+            "shape-outside" | "clip-path" | "scroll-snap-type" | "perspective" => Some("none"),
+            "mask-size" => Some("auto"),
+            "background-clip" => Some("border-box"),
+            "transform-origin" => Some("50% 50%"),
+            "transition-duration" => Some("0s"),
+            "transition-behavior" => Some("normal"),
+            "outline-offset"
+            | "shape-margin"
+            | "border-top-left-radius"
+            | "border-top-right-radius"
+            | "border-bottom-left-radius"
+            | "border-bottom-right-radius" => Some("0px"),
             "object-fit" => Some("fill"),
             "object-position" => Some("50% 50%"),
             "text-overflow" => Some("clip"),
@@ -526,6 +547,9 @@ impl ComputedStyle {
             | "contain-intrinsic-inline-size"
             | "contain-intrinsic-block-size"
             | "contain-intrinsic-size" => Some("none"),
+            "isolation" | "will-change" => Some("auto"),
+            "backface-visibility" => Some("visible"),
+            "mix-blend-mode" => Some("normal"),
             "contain" => Some("none"),
             "content-visibility" => Some("visible"),
             "pointer-events" => Some("auto"),
@@ -660,6 +684,8 @@ impl ComputedStyle {
             "translate" => self.translate.map_or_else(|| "none".into(), serialize_translate),
             "transform" => self.transform.map_or_else(String::new, |m| format!("matrix({})", m.map(num).join(", "))),
             "opacity" => num(self.opacity),
+            "background-size" => crate::effects::size(&self.background_size),
+            "background-position" => crate::effects::position(self.background_position),
             "border-radius" => match self.corner_radii {
                 Some([a, b, c, d]) if b != d => format!("{} {} {} {}", px(a), px(b), px(c), px(d)),
                 Some([a, b, c, _]) if a != c => format!("{} {} {}", px(a), px(b), px(c)),
@@ -684,6 +710,8 @@ impl ComputedStyle {
                 WritingMode::HorizontalTb => "horizontal-tb".to_string(),
                 WritingMode::VerticalRl => "vertical-rl".to_string(),
                 WritingMode::VerticalLr => "vertical-lr".to_string(),
+                WritingMode::SidewaysRl => "sideways-rl".to_string(),
+                WritingMode::SidewaysLr => "sideways-lr".to_string(),
             },
             "text-align" => match self.text_align {
                 TextAlign::Start => "start",
@@ -892,14 +920,18 @@ impl ComputedStyle {
             // --- gaps ---
             "row-gap" if self.row_gap_normal => "normal".into(),
             "column-gap" if self.column_gap_normal => "normal".into(),
-            "row-gap" => px(self.row_gap),
-            "column-gap" => px(self.column_gap),
+            "row-gap" | "column-gap" => {
+                let column = name == "column-gap";
+                match self.gap_fractions[usize::from(column)] {
+                    Some(p) if p != 0. => size_constraint_str(SizeConstraint::Pct(p)),
+                    _ => px(if column { self.column_gap } else { self.row_gap }),
+                }
+            }
             "gap" => {
                 let row = self.get_property("row-gap");
                 let column = self.get_property("column-gap");
                 if row == column { row } else { format!("{row} {column}") }
             }
-
             // --- grid ---
             "grid-auto-flow" => "row".into(),
             "grid-template-columns" => tracks_str(&self.grid_template_columns),
@@ -1063,6 +1095,22 @@ impl ComputedStyle {
             "word-spacing",
             "text-indent",
             "shape-outside",
+            "shape-margin",
+            "outline-offset",
+            "background-size",
+            "background-position",
+            "background-clip",
+            "transform-origin",
+            "perspective",
+            "mask-size",
+            "clip-path",
+            "transition-duration",
+            "transition-behavior",
+            "scroll-snap-type",
+            "border-top-left-radius",
+            "border-top-right-radius",
+            "border-bottom-left-radius",
+            "border-bottom-right-radius",
             "object-fit",
             "object-position",
             "text-overflow",
@@ -1094,6 +1142,8 @@ impl ComputedStyle {
             "white-space",
             "list-style-type",
             "text-decoration",
+            "text-underline-offset",
+            "text-decoration-thickness",
             "text-decoration-line",
             "vertical-align",
             "width",

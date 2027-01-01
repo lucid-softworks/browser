@@ -145,22 +145,26 @@ fn unused_web_font(styles: &[css::Stylesheet], doc: &dom::Document, family: &str
     // without ever consuming them. Keep indirect and escaped uses eager.
     let referenced = |property: &str| {
         let uses = |value: &str| value.contains(property) || value.contains('\\');
-        styles.iter().flat_map(|sheet| &sheet.rules).any(|rule| {
-            rule.declarations.iter().any(|(name, value)| {
-                (matches!(name.as_str(), "font" | "font-family") || name.starts_with("--"))
-                    && uses(value)
+        styles
+            .iter()
+            .flat_map(|sheet| sheet.rules.iter())
+            .any(|rule| {
+                rule.declarations.iter().any(|(name, value)| {
+                    (matches!(name.as_str(), "font" | "font-family") || name.starts_with("--"))
+                        && uses(value)
+                })
             })
-        }) || (0..doc.len()).any(|i| {
-            let dom::NodeData::Element(el) = &doc.get(dom::NodeId(i)).data else {
-                return false;
-            };
-            ["style", "font-family"]
-                .iter()
-                .any(|attr| el.attrs.get(*attr).is_some_and(|v| uses(v)))
-        })
+            || (0..doc.len()).any(|i| {
+                let dom::NodeData::Element(el) = &doc.get(dom::NodeId(i)).data else {
+                    return false;
+                };
+                ["style", "font-family"]
+                    .iter()
+                    .any(|attr| el.attrs.get(*attr).is_some_and(|v| uses(v)))
+            })
     };
     let mut classes = Vec::new();
-    for rule in styles.iter().flat_map(|sheet| &sheet.rules) {
+    for rule in styles.iter().flat_map(|sheet| sheet.rules.iter()) {
         if !rule.declarations.iter().any(|(name, value)| {
             if !matches!(name.as_str(), "font" | "font-family") && !name.starts_with("--") {
                 return false;
@@ -1341,7 +1345,7 @@ impl Engine {
                                 // and a full layout that author scripts may invalidate.
                                 preview = None;
                                 let mut seed = js::LayoutSnapshot::default();
-                                navigation_css.seed_links(&mut seed);
+                                navigation_css.seed_links(&mut seed, styles);
                                 Some(seed)
                             } else if static_page && (painted_prefix || painted_fallback) {
                                 // With a frame already visible and no author code to
@@ -1371,8 +1375,10 @@ impl Engine {
                                     }
                                 }
                                 let mut snapshot = self.layout_snapshot();
-                                if let Some(layout) = &mut snapshot {
-                                    navigation_css.seed_links(layout);
+                                if let (Some(layout), LoadState::Loaded { styles, .. }) =
+                                    (&mut snapshot, &self.state)
+                                {
+                                    navigation_css.seed_links(layout, styles);
                                 }
                                 snapshot
                             }
@@ -1403,7 +1409,7 @@ impl Engine {
                             } else {
                                 js::LayoutSnapshot::default()
                             };
-                            navigation_css.seed_links(&mut seed);
+                            navigation_css.seed_links(&mut seed, &early_styles);
                             Some(seed)
                         } else {
                             navigation_css.recycle(&mut early_styles);

@@ -244,7 +244,7 @@ pub(crate) fn intrinsic_width_for(
     // the flex cross size and the laid-out box agree.
     if matches!(
         style_of(boxx, styles).map(|cs| cs.writing_mode),
-        Some(style::WritingMode::VerticalRl | style::WritingMode::VerticalLr)
+        Some(mode) if mode != style::WritingMode::HorizontalTb
     ) {
         return edges + vertical_block_size(boxx, measurer);
     }

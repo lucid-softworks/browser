@@ -75,6 +75,7 @@ pub(crate) enum Quantity {
     Angle(f64),
     Time(f64),
     Resolution(f64),
+    Frequency(f64),
     Flex(f64),
     Length(f64, f64),
 }
@@ -95,6 +96,7 @@ impl Quantity {
             (Angle(a), Angle(b)) => Angle(choose(a, b)),
             (Time(a), Time(b)) => Time(choose(a, b)),
             (Resolution(a), Resolution(b)) => Resolution(choose(a, b)),
+            (Frequency(a), Frequency(b)) => Frequency(choose(a, b)),
             (Flex(a), Flex(b)) => Flex(choose(a, b)),
             (Length(a, 0.), Length(b, 0.)) => Length(choose(a, b), 0.),
             (Length(0., a), Length(0., b)) => Length(0., choose(a, b)),
@@ -104,17 +106,27 @@ impl Quantity {
     fn scale(self, n: f64) -> Self {
         match self {
             Self::Resolution(x) => Self::Resolution(x * n),
+            Self::Frequency(x) => Self::Frequency(x * n),
             Self::Flex(x) => Self::Flex(x * n),
             Self::Time(x) => Self::Time(x * n),
             Self::Angle(x) => Self::Angle(x * n),
             Self::Scalar(x) => Self::Scalar(x * n),
-            Self::Length(x, p) => Self::Length(x * n, p * n),
+            Self::Length(x, p) => Self::Length(
+                if x == 0. && p != 0. { 0. } else { x * n },
+                if p == 0. { 0. } else { p * n },
+            ),
         }
     }
     fn sign_function(self, abs: bool) -> Option<Self> {
         use Quantity::*;
         let n = match self {
-            Scalar(n) | Time(n) | Angle(n) | Resolution(n) | Flex(n) | Length(n, 0.) => n,
+            Scalar(n)
+            | Time(n)
+            | Angle(n)
+            | Frequency(n)
+            | Resolution(n)
+            | Flex(n)
+            | Length(n, 0.) => n,
             Length(0., p) => p,
             Length(_, _) => return None,
         };
@@ -141,6 +153,7 @@ impl Quantity {
             (Angle(x), Angle(y)) => Angle(norm(x, y)),
             (Time(x), Time(y)) => Time(norm(x, y)),
             (Resolution(x), Resolution(y)) => Resolution(norm(x, y)),
+            (Frequency(x), Frequency(y)) => Frequency(norm(x, y)),
             (Flex(x), Flex(y)) => Flex(norm(x, y)),
             (Length(x, 0.), Length(y, 0.)) => Length(norm(x, y), 0.),
             (Length(0., x), Length(0., y)) => Length(0., norm(x, y)),
@@ -152,10 +165,17 @@ impl Quantity {
         match (self, op, rhs) {
             (a, b'*', Scalar(n)) | (Scalar(n), b'*', a) => Some(a.scale(n)),
             (a, b'/', Scalar(n)) => Some(a.scale(1. / n)),
+            (Angle(a), b'/', Angle(b))
+            | (Time(a), b'/', Time(b))
+            | (Frequency(a), b'/', Frequency(b))
+            | (Resolution(a), b'/', Resolution(b))
+            | (Length(a, 0.), b'/', Length(b, 0.)) => Some(Scalar(a / b)),
             (Scalar(a), b'+', Scalar(b)) => Some(Scalar(a + b)),
             (Scalar(a), b'-', Scalar(b)) => Some(Scalar(a - b)),
             (Resolution(a), b'+', Resolution(b)) => Some(Resolution(a + b)),
+            (Frequency(a), b'+', Frequency(b)) => Some(Frequency(a + b)),
             (Resolution(a), b'-', Resolution(b)) => Some(Resolution(a - b)),
+            (Frequency(a), b'-', Frequency(b)) => Some(Frequency(a - b)),
             (Flex(a), b'+', Flex(b)) => Some(Flex(a + b)),
             (Flex(a), b'-', Flex(b)) => Some(Flex(a - b)),
             (Time(a), b'+', Time(b)) => Some(Time(a + b)),
@@ -305,6 +325,7 @@ impl Parser<'_> {
             | (Angle(a), Angle(b))
             | (Time(a), Time(b))
             | (Resolution(a), Resolution(b))
+            | (Frequency(a), Frequency(b))
             | (Flex(a), Flex(b))
             | (Length(a, 0.), Length(b, 0.))
             | (Length(0., a), Length(0., b)) => (a, b),
@@ -416,6 +437,7 @@ impl Parser<'_> {
                 | (Angle(y), Angle(x))
                 | (Time(y), Time(x))
                 | (Resolution(y), Resolution(x))
+                | (Frequency(y), Frequency(x))
                 | (Flex(y), Flex(x))
                 | (Length(y, 0.), Length(x, 0.))
                 | (Length(0., y), Length(0., x)) => y.atan2(x),
@@ -497,6 +519,8 @@ impl Parser<'_> {
             self.rest = rest;
             match unit {
                 "" => Quantity::Scalar(n),
+                u if u.eq_ignore_ascii_case("hz") => Quantity::Frequency(n),
+                u if u.eq_ignore_ascii_case("khz") => Quantity::Frequency(n * 1000.),
                 "dpi" => Quantity::Resolution(n / 96.),
                 "dppx" | "x" => Quantity::Resolution(n),
                 "dpcm" => Quantity::Resolution(n * 2.54 / 96.),
@@ -530,6 +554,12 @@ impl Parser<'_> {
             };
             if prec < min {
                 break;
+            }
+            // CSS requires whitespace on both sides of binary + and -.
+            // Unary signs and exponents were already consumed by numeric().
+            if prec == 1 && (self.rest.len() == s.len() || !s[1..].starts_with(char::is_whitespace))
+            {
+                return None;
             }
             self.rest = &s[1..];
             lhs = lhs.combine(op, self.expr(prec + 1, depth + 1)?)?;
@@ -709,9 +739,11 @@ impl Metrics {
 }
 pub fn compute(s: &str, metrics: Metrics) -> Option<String> {
     let (x, p) = match parse(s, metrics)? {
-        Quantity::Time(_) | Quantity::Angle(_) | Quantity::Flex(_) | Quantity::Resolution(_) => {
-            return None
-        }
+        Quantity::Frequency(_)
+        | Quantity::Time(_)
+        | Quantity::Angle(_)
+        | Quantity::Flex(_)
+        | Quantity::Resolution(_) => return None,
         Quantity::Scalar(n) => (n, 0.),
         Quantity::Length(x, p) => (x, p),
     };
@@ -880,6 +912,19 @@ fn stepped_values() {
     assert!(number("round(1px,2)").is_none());
     assert!(number("mod(1,1s)").is_none());
 }
+#[test]
+fn typed_division_requires_compatible_dimensions() {
+    for expression in [
+        "calc(1turn / 180deg)",
+        "calc(1s / 500ms)",
+        "calc(2dppx / 96dpi)",
+        "calc(1kHz / 500Hz)",
+    ] {
+        assert_eq!(number(expression), Some(2.), "{expression}");
+    }
+    assert_eq!(number("calc(1s / 1hz)"), None);
+}
+
 #[test]
 fn units_and_precedence() {
     let m = Metrics {

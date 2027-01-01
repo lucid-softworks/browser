@@ -416,15 +416,21 @@ pub(crate) struct LinkedCss {
     sources: Vec<SheetSource>,
     data_names: std::cell::OnceCell<Option<std::collections::HashSet<String>>>,
     parsed: Rc<[css::Stylesheet]>,
+    // Consumed by the first cascade, after link and import resolution.
+    seeded: HashMap<String, (Rc<str>, css::Stylesheet)>,
     // Cache completed MIME rejections without letting them select a style set.
     links: HashMap<dom::NodeId, (String, Option<Rc<str>>)>,
     imports: HashMap<String, Rc<str>>,
 }
 
 impl LinkedCss {
-    pub(crate) fn seed_link(&mut self, node: dom::NodeId, url: String, mime: &str, text: &str) {
-        self.links
-            .insert(node, (url, css_mime(mime).then(|| Rc::from(text))));
+    pub(crate) fn seed_link(&mut self, link: LinkedStyle) {
+        let text = css_mime(&link.mime).then(|| Rc::<str>::from(link.text.as_ref()));
+        if let (Some(source), Some(sheet)) = (&text, link.parsed) {
+            self.seeded
+                .insert(link.url.clone(), (source.clone(), sheet));
+        }
+        self.links.insert(link.node, (link.url, text));
     }
 
     /// Index possible references once per parsed sheet set. Overcounting is
@@ -449,7 +455,7 @@ impl LinkedCss {
                 Some(())
             };
             for sheet in self.parsed.iter() {
-                for rule in &sheet.rules {
+                for rule in sheet.rules.iter() {
                     for selector in &rule.selectors {
                         for attr in selector.split('[').skip(1) {
                             record(attr.split(['=', ']']).next().unwrap_or_default())?;
@@ -669,7 +675,15 @@ pub(crate) fn collect_author_sheets(
             .sources
             .iter()
             .map(|source| {
-                let mut sheet = if source.base.is_empty() {
+                // Only the exact body retained for this link can reuse its parse.
+                // Owner metadata comes from the live DOM below.
+                let seed = previous
+                    .seeded
+                    .remove(&source.base)
+                    .filter(|(text, _)| Rc::ptr_eq(text, &source.css));
+                let mut sheet = if let Some((_, sheet)) = seed {
+                    sheet
+                } else if source.base.is_empty() {
                     css::parse(&source.css)
                 } else {
                     css::parse_with_base(&source.css, &source.base)
@@ -1068,6 +1082,43 @@ pub(crate) fn prim_rect(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn
                 parent = doc.get(p).parent;
             }
         }
+        if let Some(id) = node {
+            let sticky = crate::style_query::with_computed_style(&state, id, |s| {
+                s.is_some_and(|s| s.position == style::Position::Sticky)
+            });
+            if sticky {
+                crate::style_query::with_cascade_map(&state, |doc, styles| {
+                    let Some(cs) = styles.get(&id) else { return };
+                    let mut parent = doc.get(id).parent;
+                    let rects = state.layout_rects.borrow();
+                    while let Some(p) = parent {
+                        if let Some(port) = styles.get(&p).filter(|s| s.overflow_scrollport) {
+                            if let Some(&(x, y, pw, ph)) = rects.get(&p.0) {
+                                if let Some(t) = cs.top {
+                                    top = top.max(y - scroll_y + port.border.top + t);
+                                } else if let Some(b) = cs.bottom {
+                                    top = top.min(y - scroll_y + ph - port.border.bottom - b - h);
+                                }
+                                if let Some(l) = cs.left {
+                                    left = left.max(
+                                        x - state.viewport_scroll_x.get() + port.border.left + l,
+                                    );
+                                } else if let Some(r) = cs.right {
+                                    left = left.min(
+                                        x - state.viewport_scroll_x.get() + pw
+                                            - port.border.right
+                                            - r
+                                            - w,
+                                    );
+                                }
+                            }
+                            break;
+                        }
+                        parent = doc.get(p).parent;
+                    }
+                });
+            }
+        }
     }
     let obj = Value::Obj(scope.new_object());
     let mut put = |k: &str, v: f32| {
@@ -1325,14 +1376,13 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                 let container = map.get(&owner);
                 let ((leftward, upward), (placed_right, placed_bottom)) =
                     container.map(reversed_scroll_axes).unwrap_or_default();
-                // Vertical block layout already positions block children from the
-                // appropriate physical edges. Projecting again counts margins twice.
-                let vertical_blocks = container.is_some_and(|s| {
-                    s.writing_mode != style::WritingMode::HorizontalTb
-                        && matches!(
-                            s.display,
-                            style::Display::Block | style::Display::InlineBlock
-                        )
+                // Block layout already positions children from the physical
+                // start edge in RTL and vertical flows. Do not mirror them twice.
+                let physical_blocks = container.is_some_and(|s| {
+                    matches!(
+                        s.display,
+                        style::Display::Block | style::Display::InlineBlock
+                    )
                 });
                 let padding = container.map(|s| s.padding).unwrap_or_default();
                 // Walk the same composed children as layout. A slotted
@@ -1400,7 +1450,13 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                             // Positioned boxes already have physical offsets.
                             if parent == owner && (leftward || upward) {
                                 if let Some(child_style) = map.get(&child).filter(|s| {
-                                    !(vertical_blocks && s.display == style::Display::Block)
+                                    !(physical_blocks
+                                        && matches!(
+                                            s.display,
+                                            style::Display::Block
+                                                | style::Display::Flex
+                                                | style::Display::Grid
+                                        ))
                                         && !matches!(
                                             s.position,
                                             style::Position::Absolute | style::Position::Fixed

@@ -280,6 +280,9 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
         "flex-grow" | "flex-shrink" => {
             function(v, "calc") || !v.starts_with('-') && number(v).is_some()
         }
+        "transition-behavior" => v
+            .split(',')
+            .all(|s| matches!(s.trim(), "normal" | "allow-discrete")),
         "transition-property" => super::normalize::transition_property(value).is_some(),
         "flex-direction" => one("row row-reverse column column-reverse", v),
         "flex-wrap" => one("nowrap wrap wrap-reverse", v),

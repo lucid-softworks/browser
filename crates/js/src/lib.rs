@@ -1354,6 +1354,26 @@ mod tests {
     }
 
     #[test]
+    fn assigned_elements_track_slot_variables_and_host_classes() {
+        let doc = html::parse("<body><div><section></section></div></body>");
+        let (_,out)=run_with_dom(doc,vec![r#"
+            const host=document.querySelector("div");
+            const light=host.firstElementChild;
+            const root=host.attachShadow({mode:"open"});
+            root.innerHTML="<style>slot{--size:17px}::slotted(*){width:var(--size)}:host(.active) ::slotted(.wide){width:66px}</style><slot></slot>";
+            const widths=[light.offsetWidth];
+            root.querySelector("slot").style.setProperty("--size","26px");
+            widths.push(light.offsetWidth);
+            host.className="active";
+            light.className="wide";
+            widths.push(light.offsetWidth);
+            widths.join(",")
+        "#.into()],"https://example.com/");
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("17,26,66"));
+    }
+
+    #[test]
     fn shadow_sheets_stay_live_and_validate_adoption_atomically() {
         let out = env_eval(
             "https://example.com/",
@@ -5697,6 +5717,52 @@ mod tests {
     }
 
     #[test]
+    fn linked_parse_reuses_navigation_rules_with_live_owner_metadata() {
+        let base = "https://example.test/";
+        let url = "https://example.test/site.css";
+        let text = "p{width:12px}";
+        let mut sheet = css::parse_with_base(text, url);
+        sheet.owner_media = Some("print".into());
+        sheet.import_media.push("not all".into());
+        sheet.shadow_root = Some(42);
+        let rules = sheet.rules.clone();
+        let doc = html::parse("<link rel=stylesheet href=site.css media=screen><p>Hello</p>");
+        let node = (0..doc.len())
+            .map(dom::NodeId)
+            .find(|&id| matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.tag == "link"))
+            .unwrap();
+        let seed = |cache: &mut LinkedCss, mime: &str| {
+            cache.seed_link(LinkedStyle {
+                node,
+                url: url.into(),
+                mime: mime.into(),
+                text: text.into(),
+                parsed: Some(sheet.clone()),
+            })
+        };
+        let fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>> = Rc::new(|url| {
+            assert_eq!(url, "https://example.test/other.css");
+            Some(("p{width:24px}".into(), "text/css".into()))
+        });
+        let mut cache = LinkedCss::default();
+        seed(&mut cache, "text/css");
+        let active = collect_author_sheets(&doc, &fetcher, base, &mut cache);
+        assert!(std::sync::Arc::ptr_eq(&active[0].rules, &rules));
+        assert_eq!(active[0].owner_media.as_deref(), Some("screen"));
+        assert!(active[0].import_media.is_empty());
+        assert_eq!(active[0].shadow_root, None);
+
+        let mut rejected = LinkedCss::default();
+        seed(&mut rejected, "text/html");
+        assert!(collect_author_sheets(&doc, &fetcher, base, &mut rejected).is_empty());
+        let mut changed = LinkedCss::default();
+        seed(&mut changed, "text/css");
+        let other = html::parse("<link rel=stylesheet href=other.css>");
+        let fresh = collect_author_sheets(&other, &fetcher, base, &mut changed);
+        assert_eq!(fresh[0].rules[0].declarations[0].1, "24px");
+    }
+
+    #[test]
     fn author_sheets_reuse_only_matching_ordered_parse_inputs() {
         let fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>> = Rc::new(|_| None);
         let mut cache = LinkedCss::default();
@@ -6923,6 +6989,28 @@ mod tests {
         assert!(
             all.iter().any(|l| l == "finished:finished"),
             "animation finished promise did not resolve: {all:?}"
+        );
+    }
+
+    #[test]
+    fn inline_css_transitions_can_be_sought_without_rewriting_the_destination() {
+        let doc = html::parse("<style>div{transition: width 1s linear, transform 2s linear; width:10px; transform:translateX(4px)}</style><body><div></div></body>");
+        let (_,out)=run_with_dom(doc,vec![r#"
+            const el=document.querySelector('div');
+            void el.offsetWidth;
+            el.style.width='50px';
+            el.style.transform='translateX(44px)';
+            const list=el.getAnimations();
+            for(const a of list){a.pause();a.currentTime=500}
+            const answer=[list.length,el.style.width,getComputedStyle(el).width,getComputedStyle(el).transform];
+            list[0].cancel();
+            answer.push(getComputedStyle(el).width);
+            answer.join('|')
+        "#.into()],"https://example.com/");
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("2|50px|30px|matrix(1, 0, 0, 1, 14, 0)|50px")
         );
     }
 

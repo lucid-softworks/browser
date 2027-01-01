@@ -3602,6 +3602,65 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
     }
 
     #[test]
+    fn live_query_units_sticky_offsets_and_scroll_progress() {
+        let mut e = load_rendered(
+            r#"<style>
+            #port { width:200px;height:100px;overflow:auto;container-type:size }
+            #content { height:300px;width:50cqw;animation:fade linear both;animation-timeline:scroll() }
+            @container (width < 170px) { #content { width:25cqw } }
+            @keyframes fade { from { opacity:0 } to { opacity:1 } }
+            </style><div id="port"><div id="content"><div style="height:44px"></div><div id="pin" style="height:10px;position:sticky;top:6px"></div></div></div>"#,
+            "live_container_scroll.html",
+            500,
+            400,
+        );
+        assert_eq!(
+            e.console_eval("content.getBoundingClientRect().width"),
+            "100"
+        );
+        assert_eq!(
+            e.console_eval("port.style.width='160px';content.getBoundingClientRect().width"),
+            "40"
+        );
+        assert_eq!(e.console_eval("port.scrollTop=100;pin.getBoundingClientRect().top-port.getBoundingClientRect().top"),"6");
+        assert_eq!(e.console_eval("getComputedStyle(content).opacity"), "0.5");
+    }
+
+    #[test]
+    fn shadow_boundary_rules_observe_encapsulation_order() {
+        let mut e = load_rendered(
+            r#"<style>#host { width:78px!important } #host::part(icon) {width:26px}</style>
+            <div id="host"><div id="light" slot="label"></div></div>
+            <script>
+            const root=document.getElementById('host').attachShadow({mode:'open'});
+            root.innerHTML='<style>:host{width:90px!important}::slotted(#light){width:36px}</style><div part="icon"></div><slot name="label"></slot>';
+            </script>"#,
+            "shadow_boundary_rules.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval("[host,host.shadowRoot.querySelector('div'),light].map(x=>x.getBoundingClientRect().width).join()"),"90,26,36");
+    }
+
+    #[test]
+    fn grid_implicit_tracks_and_logical_flow() {
+        let mut e = load_rendered(
+            r#"<div id="grid" style="display:grid;grid-auto-flow:column;grid-auto-columns:31px 43px;gap:4px"><div></div><div></div><div id="last"></div></div>
+            <div id="parent" dir="rtl" style="width:200px"><div id="item" style="width:50px;margin-inline-start:15px"></div></div>
+            <div id="vert" style="inline-size:71px;writing-mode:vertical-lr"></div>"#,
+            "grid_implicit_flow.html",
+            400,
+            300,
+        );
+        assert_eq!(
+            e.console_eval("last.getBoundingClientRect().left-grid.getBoundingClientRect().left"),
+            "82"
+        );
+        assert_eq!(e.console_eval("item.getBoundingClientRect().left-document.getElementById('parent').getBoundingClientRect().left"),"135");
+        assert_eq!(e.console_eval("vert.getBoundingClientRect().height"), "71");
+    }
+
+    #[test]
     fn element_scroll_ranges_survive_repeated_writes_and_paint() {
         let mut e = load_rendered(
             r#"<body style="margin:0">

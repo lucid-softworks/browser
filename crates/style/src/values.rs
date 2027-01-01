@@ -2,6 +2,17 @@ use crate::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Definite dimensions and inherited values of an ancestor query container.
+/// Descendants share the chain until another eligible container is encountered.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryContainer {
+    pub names: String,
+    pub size: (Option<f32>, Option<f32>),
+    pub font_size: f32,
+    pub variables: Arc<HashMap<String, String>>,
+    pub outer: Option<Arc<QueryContainer>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct GridAreas {
     pub rows: usize,
@@ -278,6 +289,8 @@ pub enum TrackSize {
     FixedRange(f32, f32),
     /// minmax(auto, <length>)
     AutoCapped(f32),
+    /// fit-content(<length>), capped by the item's max-content contribution.
+    FitContent(f32),
     Px(f32),
     Fr(f32),
     /// minmax(<length>, <flex>)
@@ -334,29 +347,38 @@ pub enum Direction {
     Rtl,
 }
 
-/// CSS `writing-mode` (block flow direction). Inherited. We don't lay vertical modes out, but the
-/// value is tracked so the CSSOM resolved value of insets (static position) maps logical→physical.
+/// Inherited CSS writing mode. Logical alignment and edges use the same axis directions.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WritingMode {
     HorizontalTb,
     VerticalRl,
     VerticalLr,
+    SidewaysLr,
+    SidewaysRl,
 }
 
 impl WritingMode {
+    pub fn block_reversed(self) -> bool {
+        matches!(self, Self::VerticalRl | Self::SidewaysRl)
+    }
+
+    pub fn inline_reversed(self, dir: Direction) -> bool {
+        (dir == Direction::Rtl) ^ (self == Self::SidewaysLr)
+    }
+
     /// The physical edges (block-start, inline-start) for this writing mode + `direction`.
     pub fn start_edges(self, dir: Direction) -> (EdgeSide, EdgeSide) {
-        let rtl = dir == Direction::Rtl;
+        let rtl = self.inline_reversed(dir);
         match self {
             WritingMode::HorizontalTb => (
                 EdgeSide::Top,
                 if rtl { EdgeSide::Right } else { EdgeSide::Left },
             ),
-            WritingMode::VerticalLr => (
+            WritingMode::VerticalLr | WritingMode::SidewaysLr => (
                 EdgeSide::Left,
                 if rtl { EdgeSide::Bottom } else { EdgeSide::Top },
             ),
-            WritingMode::VerticalRl => (
+            WritingMode::VerticalRl | WritingMode::SidewaysRl => (
                 EdgeSide::Right,
                 if rtl { EdgeSide::Bottom } else { EdgeSide::Top },
             ),
@@ -513,6 +535,9 @@ pub struct ComputedStyle {
     /// Whether `contain` applies physical width/height size containment. `content-visibility:
     /// hidden` also suppresses both axes and uses the same substitutes.
     pub contain_width: bool,
+    /// Nearest definite size query container, in physical CSS pixels.
+    pub query_size: (Option<f32>, Option<f32>),
+    pub query_containers: Option<Arc<QueryContainer>>,
     pub contain_height: bool,
     /// Whether `aspect-ratio` specifies a ratio (not just `auto`). Used for the CSSOM resolved value
     /// of `min-width`/`min-height: auto`, which stays `auto` when a box has a preferred aspect ratio.
@@ -606,6 +631,8 @@ pub struct ComputedStyle {
     pub column_gap_normal: bool,
     pub row_gap: f32,
     pub column_gap: f32,
+    /// Row and column gap fractions. None distinguishes normal from an explicit zero on subgrids.
+    pub gap_fractions: [Option<f32>; 2],
 
     // --- Multi-column layout ---
     /// `column-count` (from `column-count` or the `columns` shorthand). `None` = `auto`.
@@ -626,6 +653,8 @@ pub struct ComputedStyle {
     pub grid_template_columns: Vec<TrackSize>,
     pub grid_areas: Option<Arc<GridAreas>>,
     pub grid_template_rows: Vec<TrackSize>,
+    pub grid_auto_rows: Vec<TrackSize>,
+    pub grid_auto_columns: Vec<TrackSize>,
 
     // --- Grid item placement ---
     pub grid_column: Option<GridPlacement>,
@@ -719,6 +748,7 @@ pub struct ComputedStyle {
     pub placeholder_color: Option<Rgba>,
     /// Style for the first typographic letter, applied when building inline runs.
     pub first_letter: Option<Box<ComputedStyle>>,
+    pub first_line_height: Option<f32>,
     /// Present for modal dialogs, including a transparent backdrop.
     pub modal_backdrop: Option<Rgba>,
     /// Computed style of the `::before` pseudo-element, set only when a matching `::before` rule
