@@ -880,6 +880,12 @@ pub enum Gradient {
         angle_deg: f32,
         stops: Vec<GradientStop>,
     },
+    /// Corner keywords require the painted box aspect ratio to resolve the axis.
+    LinearCorner {
+        right: bool,
+        bottom: bool,
+        stops: Vec<GradientStop>,
+    },
     /// Clockwise turns from the upward ray through the box center.
     Conic { from: f32, stops: Vec<GradientStop> },
     /// Fractions of box width and height for the radii and center, respectively.

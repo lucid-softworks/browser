@@ -2353,6 +2353,19 @@ fn single_gradient(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> st
             half_len = 1.;
             (stops, false)
         }
+        style::Gradient::LinearCorner {
+            right,
+            bottom,
+            stops,
+        } => {
+            // The line between the other two corners is perpendicular to the
+            // gradient axis. Both of those corners therefore sample 50%.
+            let diagonal = dw.hypot(dh);
+            dirx = if *right { dh } else { -dh } / diagonal;
+            diry = if *bottom { dw } else { -dw } / diagonal;
+            half_len = dw * dh / diagonal;
+            (stops, false)
+        }
         style::Gradient::Linear { angle_deg, stops } => {
             let a = angle_deg.to_radians();
             // Direction the gradient progresses (toward 100%).
@@ -2623,7 +2636,8 @@ pub(crate) fn sample_stops(stops: &[style::GradientStop], t: f32, line_len: f32)
             s.pos
         }
     };
-    if t <= resolved(&stops[0]) {
+    // At coincident stops the last color owns the boundary.
+    if t < resolved(&stops[0]) {
         return stops[0].color;
     }
     let last = stops.len() - 1;
@@ -2635,7 +2649,7 @@ pub(crate) fn sample_stops(stops: &[style::GradientStop], t: f32, line_len: f32)
         let b = stops[i + 1];
         let ap = resolved(&a);
         let bp = resolved(&b).max(ap);
-        if t >= ap && t <= bp {
+        if t >= ap && t < bp {
             let span = (bp - ap).max(1e-6);
             let f = (t - ap) / span;
             // Interpolate premultiplied colors so transparent stops don't

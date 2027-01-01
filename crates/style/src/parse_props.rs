@@ -908,7 +908,7 @@ pub(crate) fn parse_gradient(
 
     // The first part may be a direction/angle (linear) or a shape/size/position prelude (radial)
     // rather than a color stop. Detect by checking whether it parses as a color stop.
-    let mut angle_deg = 180.0_f32; // default: to bottom
+    let mut direction = LinearDirection::Angle(180.0); // default: to bottom
     let first_lower = parts[0].to_ascii_lowercase();
     let ellipse = percentage_ellipse(&first_lower);
     let mut from = 0.;
@@ -932,8 +932,8 @@ pub(crate) fn parse_gradient(
         first_lower.starts_with("to ") || parse_angle_deg(&first_lower).is_some()
     };
     if first_is_prelude {
-        if !is_radial {
-            angle_deg = parse_linear_direction(&first_lower).unwrap_or(180.0);
+        if !is_radial && conic.is_none() {
+            direction = parse_linear_direction(&first_lower)?;
         }
         parts.remove(0);
     }
@@ -1018,7 +1018,14 @@ pub(crate) fn parse_gradient(
     } else if is_radial {
         Some(Gradient::Radial { stops, ellipse })
     } else {
-        Some(Gradient::Linear { angle_deg, stops })
+        Some(match direction {
+            LinearDirection::Angle(angle_deg) => Gradient::Linear { angle_deg, stops },
+            LinearDirection::Corner { right, bottom } => Gradient::LinearCorner {
+                right,
+                bottom,
+                stops,
+            },
+        })
     }
 }
 
@@ -1033,38 +1040,29 @@ pub(crate) fn strip_func<'a>(lower: &str, v: &'a str, name: &str) -> Option<&'a 
     }
 }
 
-/// Parse a linear-gradient direction (`to right`, `to top left`, or an angle) into degrees in the
-/// CSS convention (0=to top, 90=to right, 180=to bottom, 270=to left).
-pub(crate) fn parse_linear_direction(s: &str) -> Option<f32> {
-    let s = s.trim();
-    if let Some(rest) = s.strip_prefix("to ") {
-        let mut to_top = false;
-        let mut to_bottom = false;
-        let mut to_left = false;
-        let mut to_right = false;
-        for kw in rest.split_whitespace() {
-            match kw {
-                "top" => to_top = true,
-                "bottom" => to_bottom = true,
-                "left" => to_left = true,
-                "right" => to_right = true,
-                _ => {}
-            }
+enum LinearDirection {
+    Angle(f32),
+    Corner { right: bool, bottom: bool },
+}
+
+fn parse_linear_direction(s: &str) -> Option<LinearDirection> {
+    let Some(rest) = s.trim().strip_prefix("to ") else {
+        return parse_angle_deg(s.trim()).map(LinearDirection::Angle);
+    };
+    let (mut right, mut bottom) = (None, None);
+    for word in rest.split_whitespace() {
+        match word {
+            "left" | "right" if right.is_none() => right = Some(word == "right"),
+            "top" | "bottom" if bottom.is_none() => bottom = Some(word == "bottom"),
+            _ => return None,
         }
-        let deg = match (to_top, to_bottom, to_left, to_right) {
-            (true, _, false, false) => 0.0,
-            (false, true, false, false) => 180.0,
-            (false, false, true, false) => 270.0,
-            (false, false, false, true) => 90.0,
-            (true, _, false, true) => 45.0,
-            (true, _, true, false) => 315.0,
-            (false, true, false, true) => 135.0,
-            (false, true, true, false) => 225.0,
-            _ => 180.0,
-        };
-        return Some(deg);
     }
-    parse_angle_deg(s)
+    Some(match (right, bottom) {
+        (Some(right), Some(bottom)) => LinearDirection::Corner { right, bottom },
+        (Some(right), None) => LinearDirection::Angle(if right { 90. } else { 270. }),
+        (None, Some(bottom)) => LinearDirection::Angle(if bottom { 180. } else { 0. }),
+        _ => return None,
+    })
 }
 
 /// Remove one trailing gradient position, keeping percentages and pixels

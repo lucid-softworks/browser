@@ -11187,6 +11187,25 @@ mod tests {
     }
 
     #[test]
+    fn corner_gradients_resolve_against_the_painted_aspect_ratio() {
+        let e = load_rendered(
+            r#"<style>body{margin:0}div{width:160px;height:40px}
+            .corner{background:linear-gradient(to right bottom,black 50%,white 50%)}
+            .angle{background:linear-gradient(135deg,black 50%,white 50%)}
+            .left{background:linear-gradient(to bottom left,black 50%,white 50%)}</style>
+            <div class="corner"></div><div class="angle"></div><div class="left"></div>"#,
+            "linear-gradient-corners.html",
+            160,
+            120,
+        );
+        assert_eq!(px_at(&e, 104, 8), (0, 0, 0));
+        assert_eq!(px_at(&e, 104, 48), (255, 255, 255));
+        assert_eq!(px_at(&e, 91, 48), (255, 255, 255));
+        assert_eq!(px_at(&e, 55, 88), (0, 0, 0));
+        assert_eq!(px_at(&e, 55, 112), (255, 255, 255));
+    }
+
+    #[test]
     fn fractional_image_widths_snap_both_fitted_edges() {
         let e = load_rendered(
             r#"<style>body{background:white;margin:0}
