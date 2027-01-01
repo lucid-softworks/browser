@@ -583,7 +583,10 @@ pub(crate) fn intrinsic_columns(
         let m = child.dimensions.margin;
         let edges = m.left + m.right;
         let floor = item_min_width(child, styles);
-        let max = intrinsic_width(child, styles, measurer).max(floor) + edges;
+        let max = intrinsic_width(child, styles, measurer)
+            .min(item_max_width(child, styles))
+            .max(floor)
+            + edges;
         let min = if explicit_width(child, styles).is_some() {
             max
         } else {
@@ -1618,6 +1621,8 @@ pub(crate) fn layout_grid(
         } else {
             crate::table::cell_min_content_width(child, styles, measurer)
         };
+        let ceiling = item_max_width(child, styles);
+        let min = min.min(ceiling);
         // A definite minimum can exceed the intrinsic width of the icon
         // inside a control. Reserve its border box before sharing free space.
         let floor = item_min_width(child, styles);
@@ -1655,7 +1660,7 @@ pub(crate) fn layout_grid(
             } else {
                 intrinsic_width(child, styles, measurer)
             };
-            lane_max = lane_max.max(max.max(floor) + edges);
+            lane_max = lane_max.max(max.min(ceiling).max(floor) + edges);
             continue;
         }
         let minimum = if matches!(track, Auto | AutoCapped(_))
@@ -1701,7 +1706,7 @@ pub(crate) fn layout_grid(
             } else {
                 intrinsic_width(child, styles, measurer)
             };
-            maxima[p.col] = maxima[p.col].max(max.max(floor) + edges);
+            maxima[p.col] = maxima[p.col].max(max.min(ceiling).max(floor) + edges);
         }
     }
     if intrinsic_lane {
@@ -4243,33 +4248,29 @@ pub(crate) fn resolve_row_heights(
             } else {
                 est.max(measured)
             };
-            let contribution = match tracks[r] {
+            // The specified size replaces overflowing content. Convert
+            // border-box dimensions before adding outer edges below.
+            let specified = explicit_height(child, styles).map(|height| {
+                if box_sizing_of(child, styles) == style::BoxSizing::BorderBox {
+                    (height - b.top - b.bottom - p.top - p.bottom).max(0.)
+                } else {
+                    height
+                }
+            });
+            let contribution = specified.unwrap_or_else(|| match tracks[r] {
                 style::TrackSize::AutoCapped(limit) if span == 1 => {
-                    if let Some(height) = explicit_height(child, styles) {
-                        if box_sizing_of(child, styles) == style::BoxSizing::BorderBox {
-                            (height - b.top - b.bottom - p.top - p.bottom).max(0.)
-                        } else {
-                            height
-                        }
-                    } else {
-                        contribution.min((limit - v_edges).max(0.))
-                    }
+                    contribution.min((limit - v_edges).max(0.))
                 }
                 _ => contribution,
-            };
+            });
             if span > 1
                 && tracks[r..r + span]
                     .iter()
                     .all(|t| matches!(t, style::TrackSize::AutoCapped(_)))
             {
-                let specified = explicit_height(child, styles).unwrap_or_default();
-                let content = if box_sizing_of(child, styles) == style::BoxSizing::BorderBox {
-                    (specified - b.top - b.bottom - p.top - p.bottom).max(0.)
-                } else {
-                    specified
-                };
-                let minimum =
-                    clamp_height(child, content, 0., styles) + v_edges - gap * (span - 1) as f32;
+                let minimum = clamp_height(child, specified.unwrap_or_default(), 0., styles)
+                    + v_edges
+                    - gap * (span - 1) as f32;
                 distribute_capped_minimum(
                     &tracks[r..r + span],
                     &mut content_rows[r..r + span],
@@ -4715,6 +4716,24 @@ pub(crate) fn abspos_grid_containing_block(
         width: (right - left).max(0.0),
         height: (bottom - top).max(0.0),
     })
+}
+
+/// Definite max-width constrains the intrinsic contribution before the
+/// track grows. A percentage maximum needs the final grid area first.
+fn item_max_width(child: &LayoutBox, styles: &HashMap<dom::NodeId, style::ComputedStyle>) -> f32 {
+    let Some(cs) = style_of(child, styles) else {
+        return f32::INFINITY;
+    };
+    let Some(style::SizeConstraint::Px(limit)) = child.max_width(cs) else {
+        return f32::INFINITY;
+    };
+    let d = &child.dimensions;
+    let edges = d.padding.left + d.padding.right + d.border.left + d.border.right;
+    if cs.box_sizing == style::BoxSizing::BorderBox {
+        limit.max(edges)
+    } else {
+        limit + edges
+    }
 }
 
 /// Intrinsic grid and track measurements must use the same border-box floor.
