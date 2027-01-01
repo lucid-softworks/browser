@@ -195,8 +195,8 @@ fn order_subtree(
     // A positioned clip contains absolute descendants. Collect overlays here
     // so they can stack across siblings without escaping the padding box.
     // Static clips may sit between an absolute box and its containing block.
-    let collect_here = is_context || (positioned_parent && boxx.style.clips_overflow);
-    let sticky = clips.sticky || boxx.style.clips_overflow;
+    let collect_here = is_context || (positioned_parent && boxx.style.has_overflow_clip());
+    let sticky = clips.sticky || boxx.style.has_overflow_clip();
     let clips = OverflowClips {
         sticky,
         absolute: clips.absolute || (sticky && positioned_parent),
@@ -241,7 +241,7 @@ fn order_subtree(
             None
         } else if escape.is_some() {
             escape.as_deref_mut()
-        } else if child.style.clips_overflow || positioned_parent {
+        } else if child.style.has_overflow_clip() || positioned_parent {
             Some(&mut escaped)
         } else {
             None
@@ -258,7 +258,7 @@ fn order_subtree(
             descendant_clips,
             (
                 if collect_here { &mut lifted } else { overlays },
-                if boxx.style.clips_overflow || is_context {
+                if boxx.style.has_overflow_clip() || is_context {
                     &mut local
                 } else {
                     clipped
@@ -762,23 +762,46 @@ pub struct HitRegions(Vec<(dom::NodeId, Rect)>);
 impl HitRegions {
     /// Convert layout coordinates to document CSS pixels at the snapshot boundary.
     pub fn from_layout(root: &LayoutBox, to_css: f32) -> Self {
-        fn clipped(mut r: Rect, clip: Option<Rect>) -> Rect {
-            if let Some(c) = clip {
-                let right = (r.x + r.width).min(c.x + c.width);
-                let bottom = (r.y + r.height).min(c.y + c.height);
-                r.x = r.x.max(c.x);
-                r.y = r.y.max(c.y);
-                r.width = right - r.x;
-                r.height = bottom - r.y;
-            }
-            r
+        // Keep endpoints so an unconstrained axis can remain infinite
+        // without subtracting infinities when nesting perpendicular clips.
+        fn intersect([x, y, right, bottom]: [f32; 4], r: Rect, axes: [bool; 2]) -> [f32; 4] {
+            [
+                if axes[0] { x.max(r.x) } else { x },
+                if axes[1] { y.max(r.y) } else { y },
+                if axes[0] {
+                    right.min(r.x + r.width)
+                } else {
+                    right
+                },
+                if axes[1] {
+                    bottom.min(r.y + r.height)
+                } else {
+                    bottom
+                },
+            ]
         }
         let mut regions = Vec::new();
-        let mut pending = vec![(root, None)];
-        while let Some((b, clip)) = pending.pop() {
-            let clip = b.clip_rect().map(|r| clipped(r, clip)).or(clip);
+        let mut pending = vec![(
+            root,
+            [
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+                f32::INFINITY,
+            ],
+        )];
+        while let Some((b, mut clip)) = pending.pop() {
+            if let Some(rect) = b.clip_rect() {
+                clip = intersect(clip, rect, [true; 2]);
+            }
             let mut add = |id, rect| {
-                let r = clipped(rect, clip);
+                let [x, y, right, bottom] = intersect(clip, rect, [true; 2]);
+                let r = Rect {
+                    x,
+                    y,
+                    width: right - x,
+                    height: bottom - y,
+                };
                 if r.width > 0. && r.height > 0. {
                     regions.push((
                         id,
@@ -798,15 +821,16 @@ impl HitRegions {
             if let Some(id) = b.node.filter(|_| b.style.accepts_pointer_events()) {
                 add(id, b.dimensions.border_box());
             }
-            let clip = if b.style.clips_overflow {
-                let r = clipped(b.dimensions.padding_box(), clip);
-                if r.width <= 0. || r.height <= 0. {
+            if b.style.has_overflow_clip() {
+                clip = intersect(
+                    clip,
+                    b.dimensions.padding_box(),
+                    b.style.overflow_clip_axes(),
+                );
+                if clip[2] <= clip[0] || clip[3] <= clip[1] {
                     continue;
                 }
-                Some(r)
-            } else {
-                clip
-            };
+            }
             pending.extend(b.children.iter().rev().map(|child| (child, clip)));
         }
         Self(regions)

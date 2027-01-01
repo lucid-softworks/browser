@@ -1452,13 +1452,26 @@ pub(crate) fn paint_box_opacity(
     let saved_clip = fb.clip;
     let mut corners = false;
     let swaps_axes = xf.a.abs() < 1e-4 && xf.d.abs() < 1e-4;
-    if b.style.clips_overflow && (axis || swaps_axes) {
+    if b.style.has_overflow_clip() && (axis || swaps_axes) {
         let pb = b.dimensions.padding_box();
-        let r = xf_rect(xf, pb.x, pb.y, pb.width, pb.height);
+        let mut r = xf_rect(xf, pb.x, pb.y, pb.width, pb.height);
+        let mut axes = b.style.overflow_clip_axes();
+        if swaps_axes {
+            axes.swap(0, 1);
+        }
+        if !axes[0] {
+            r.x = 0;
+            r.w = fb.width as i32;
+        }
+        if !axes[1] {
+            r.y = 0;
+            r.h = fb.height as i32;
+        }
         fb.clip = Some(intersect_clip(saved_clip, r));
+        let round_clip = axes == [true; 2] && !b.children.is_empty();
         if let Some(radii) = extras
             .and_then(|e| e.corner_radii)
-            .filter(|_| axis && !b.children.is_empty())
+            .filter(|_| axis && round_clip)
         {
             let e = b.dimensions.border;
             let edges = [
@@ -1471,7 +1484,7 @@ pub(crate) fn paint_box_opacity(
                 r,
                 std::array::from_fn(|i| (radii[i] - edges[i]).max(0.) * xf.a.abs()),
             );
-        } else if radius > 0. && !b.children.is_empty() {
+        } else if radius > 0. && round_clip {
             let edges = b.dimensions.border;
             let inset = edges.top.max(edges.bottom).max(edges.left).max(edges.right);
             let scale = if axis { xf.a.abs() } else { xf.c.abs() };
@@ -1499,7 +1512,7 @@ pub(crate) fn paint_box_opacity(
             sel_ranges,
             run_idx,
             line_x,
-            if b.style.clips_overflow && b.style.text_ellipsis && xf.is_axis_aligned() {
+            if b.style.overflow_clip_axes()[0] && b.style.text_ellipsis && xf.is_axis_aligned() {
                 Some(xf.apply(content.x + content.width, content.y).0)
             } else if matches!(
                 b.content,

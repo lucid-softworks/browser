@@ -376,6 +376,8 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         visited_link: cs.visited_link,
         display_block: cs.display_block,
         clips_overflow: cs.overflow_scrollport || crate::contains_paint(cs),
+        clip_axes: ["overflow-x", "overflow-y"]
+            .map(|axis| cs.extra_properties.get(axis).is_some_and(|v| v == "clip")),
         text_ellipsis: cs
             .extra_properties
             .get("text-overflow")
@@ -1891,6 +1893,7 @@ pub(crate) fn clear_box_effects(run: &mut PaintStyle) {
     run.extras = None;
     run.opacity = 1.;
     run.clips_overflow = false;
+    run.clip_axes = [false; 2];
 }
 
 /// The `white-space` of the nearest element ancestor of node `id` (defaults to Normal). Resolved at

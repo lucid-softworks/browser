@@ -6761,6 +6761,22 @@ mod tests {
     }
 
     #[test]
+    fn clip_overflow_limits_paint_and_hit_testing_on_only_the_specified_axis() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0}main{position:relative;width:40px;height:30px;overflow:visible clip}
+            #wide{position:relative;width:90px;height:70px;background:lime}
+            </style><main><div id="wide"></div></main>"#,
+            "browser_overflow_clip.html",
+            120,
+            100,
+        );
+        assert_eq!(px_at(&e, 65, 15), (0, 255, 0));
+        assert_eq!(px_at(&e, 15, 45), (255, 255, 255));
+        assert_eq!(e.console_eval("[document.elementFromPoint(65,15)===wide,document.elementFromPoint(15,45)===wide].join()"), "true,false");
+    }
+
+    #[test]
     fn generated_overlays_leave_flex_and_inline_siblings_in_flow() {
         let mut e = load_rendered(
             r#"<!doctype html><style>

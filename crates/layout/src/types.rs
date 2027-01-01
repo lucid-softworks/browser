@@ -148,6 +148,8 @@ pub struct PaintStyle {
     /// `overflow` is not `visible` (hidden/clip/scroll/auto): the painter clips this box's
     /// descendants to its padding box. Drives CSS `overflow` clipping (and hides `sr-only` content).
     pub clips_overflow: bool,
+    /// Non-scrollable overflow:clip can apply to just one physical axis.
+    pub clip_axes: [bool; 2],
     pub text_ellipsis: bool,
     /// Extra px advance added per character (`letter-spacing`). Painter uses it to space glyphs.
     pub letter_spacing: f32,
@@ -250,6 +252,7 @@ impl Default for PaintStyle {
             visited_link: false,
             display_block: false,
             clips_overflow: false,
+            clip_axes: [false; 2],
             text_ellipsis: false,
             letter_spacing: 0.0,
             line_height: None,
@@ -260,6 +263,18 @@ impl Default for PaintStyle {
 }
 
 impl PaintStyle {
+    pub fn overflow_clip_axes(&self) -> [bool; 2] {
+        if self.clips_overflow {
+            [true; 2]
+        } else {
+            self.clip_axes
+        }
+    }
+
+    pub fn has_overflow_clip(&self) -> bool {
+        self.clips_overflow || self.clip_axes != [false; 2]
+    }
+
     /// Test this box only. A descendant can override either inherited property.
     pub fn accepts_pointer_events(&self) -> bool {
         self.visible && !self.pointer_events_none
