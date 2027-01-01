@@ -1743,25 +1743,7 @@ pub(crate) fn cascade_node(
         // through another host. Borrow each computed style outside the map
         // while inserting its assigned children's styles.
         cascade_node(doc, root, ancestors, computed, vars, hidden, index, out);
-        let mut slots = HashMap::new();
-        doc.assign_slots(root, &mut slots);
-        for (slot, children) in slots {
-            if let Some(style) = out.remove(&slot) {
-                for child in children {
-                    cascade_node(
-                        doc,
-                        child,
-                        ancestors,
-                        &style,
-                        &style.custom_props,
-                        hidden || style.display_none,
-                        index,
-                        out,
-                    );
-                }
-                out.insert(slot, style);
-            }
-        }
+        cascade_assigned(doc, root, ancestors, hidden, index, out);
         for &child in &node.children {
             if child.0 < doc.len() && child != root && !out.contains_key(&child) {
                 cascade_node(doc, child, ancestors, computed, vars, hidden, index, out);
@@ -1776,6 +1758,36 @@ pub(crate) fn cascade_node(
     }
     if let Some((style, _)) = resolved {
         out.insert(id, style);
+    }
+}
+
+// Keep the temporarily owned slot style out of ordinary recursion frames.
+fn cascade_assigned(
+    doc: &dom::Document,
+    root: dom::NodeId,
+    ancestors: PathFilter,
+    hidden: bool,
+    index: &SelectorIndex,
+    out: &mut HashMap<dom::NodeId, ComputedStyle>,
+) {
+    let mut slots = HashMap::new();
+    doc.assign_slots(root, &mut slots);
+    for (slot, children) in slots {
+        if let Some(style) = out.remove(&slot) {
+            for child in children {
+                cascade_node(
+                    doc,
+                    child,
+                    ancestors,
+                    &style,
+                    &style.custom_props,
+                    hidden || style.display_none,
+                    index,
+                    out,
+                );
+            }
+            out.insert(slot, style);
+        }
     }
 }
 
