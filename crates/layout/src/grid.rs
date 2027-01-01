@@ -4118,7 +4118,28 @@ pub(crate) fn layout_grid(
                 {
                     None
                 } else {
-                    crate::flex::nth_line_baseline(child, if i == 0 { 1 } else { u32::MAX }, styles)
+                    // Match the rounded line metrics used by inline grid
+                    // containers when exporting their first or last line.
+                    crate::flex::measured_line_baseline(
+                        child,
+                        if i == 0 { 1 } else { u32::MAX },
+                        styles,
+                        &|run| {
+                            let s = &run.style;
+                            let family = s.font_family.as_deref();
+                            let Some(m) = measurer
+                                .text_metrics("", s.font_size, s.font_weight, family)
+                                .filter(|m| m.ascent > 0.)
+                            else {
+                                return crate::flex::text_baseline(run);
+                            };
+                            let height = s
+                                .line_height
+                                .unwrap_or_else(|| measurer.line_height(s.font_size, family));
+                            let ascent = m.ascent.round();
+                            ascent + ((height - ascent - m.descent.round()) * 0.5).floor()
+                        },
+                    )
                 };
                 let offset = line.unwrap_or(border.y + border.height) - content.y;
                 let target = if line.is_some() {
