@@ -981,6 +981,14 @@ fn align_inline_blocks(
     let mixed = line
         .iter()
         .any(|b| matches!(b.content, BoxContent::Text(_)) && b.style.font_size > 0.);
+    // A fallback grid baseline only needs alignment when there is
+    // another inline subject on the line. Preserve the line's existing
+    // height for a solitary atomic box without a shared baseline.
+    let multiple = line
+        .iter()
+        .filter(|b| !matches!(b.content, BoxContent::Text(_)))
+        .nth(1)
+        .is_some();
     if !line.iter().any(|b| {
         matches!(
             b.style.vertical_align,
@@ -989,7 +997,9 @@ fn align_inline_blocks(
                 | style::VerticalAlign::TextBottom
         ) || ((display_of(b, styles) == style::Display::InlineFlex
             || (display_of(b, styles) == style::Display::InlineGrid
-                && (mixed || crate::flex::grid_baseline(b, false, styles).is_some())))
+                && (mixed
+                    || multiple
+                    || crate::flex::shared_grid_baseline(b, false, styles).is_some())))
             && b.style.vertical_align == style::VerticalAlign::Baseline
             && !matches!(b.content, BoxContent::Text(_)))
             || (inline_block(b)

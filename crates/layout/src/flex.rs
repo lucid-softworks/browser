@@ -1659,6 +1659,14 @@ pub(crate) fn grid_baseline(
                 .unwrap_or(border.y + border.height),
         );
     }
+    shared_grid_baseline(item, last, styles)
+}
+
+pub(crate) fn shared_grid_baseline(
+    item: &LayoutBox,
+    last: bool,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> Option<f32> {
     let parent_align = style_of(item, styles)
         .map(|cs| cs.align_items)
         .unwrap_or(style::AlignItems::Stretch);
