@@ -11176,6 +11176,22 @@ mod tests {
     }
 
     #[test]
+    fn grid_image_uses_the_clamped_preferred_height_for_auto_width() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, grid, "style", "display:grid;width:min-content");
+        let img = doc.append_element(grid, "img");
+        set_attr(&mut doc, img, "style", "height:25px;max-height:10px");
+        let styles = style::cascade(&doc, &[]);
+        let sizes = HashMap::from([(img, (100., 50.))]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &sizes, None);
+        for node in [img, grid] {
+            let rect = rect_of(&tree, node);
+            assert_eq!((rect.width, rect.height), (20., 10.));
+        }
+    }
+
+    #[test]
     fn grid_percentage_image_sizes_the_row_from_its_used_width() {
         for (extra, expected) in [
             ("", 180.),

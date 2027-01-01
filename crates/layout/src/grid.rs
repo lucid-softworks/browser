@@ -305,7 +305,7 @@ fn transferred_image_width(
                 // width of an auto-sized replaced element.
                 let natural = child.dimensions.content.height;
                 let clamped = clamp_height(child, natural, h, styles);
-                (ccs.height.is_none() && clamped != natural).then_some(clamped)
+                (clamped != natural).then_some(clamped)
             });
         let height = clamp_height(child, height?.max(0.), h, styles);
         Some(clamp_width(child, height * ratio, w, styles))
