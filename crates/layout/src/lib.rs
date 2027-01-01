@@ -6773,6 +6773,40 @@ mod tests {
     }
 
     #[test]
+    fn vertical_inline_blocks_keep_descendants_and_advance_by_height() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            parent,
+            "style",
+            "writing-mode:vertical-lr;width:100px;height:150px",
+        );
+        let items = [30, 40].map(|height| {
+            let item = doc.append_element(parent, "span");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("display:inline-block;width:25px;height:{height}px"),
+            );
+            let nested = doc.append_element(item, "span");
+            set_attr(
+                &mut doc,
+                nested,
+                "style",
+                "display:inline-block;width:5px;height:10px",
+            );
+            (item, nested)
+        });
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 500., 300., &Stub, &HashMap::new(), None);
+        let [(first, _), (second, nested)] = items;
+        assert_eq!(rect_of(&root, second).y - rect_of(&root, first).y, 30.);
+        assert_eq!(rect_of(&root, nested).height, 10.);
+    }
+
+    #[test]
     fn inline_block_sits_inline_with_intrinsic_width() {
         // body > p > [ "ab", inline-block span("XY"), "cd" ]
         let mut doc = dom::Document::new();

@@ -223,7 +223,10 @@ pub(crate) fn layout_inline_children(
             line_h = 0.0;
             continue;
         }
-        let (mut w, fs, h, leads_space) = item.metrics(measurer);
+        let (mut w, fs, mut h, leads_space) = item.metrics(measurer);
+        if vertical && matches!(&item, InlineItem::Atomic(_)) {
+            std::mem::swap(&mut w, &mut h);
+        }
         let mut offset = 0.;
         if let InlineItem::Word {
             leading, trailing, ..
@@ -477,6 +480,51 @@ pub(crate) fn layout_inline_children(
                 )
             }
         };
+        // Vertical atomic inlines keep their complete laid-out subtree.
+        // Measure the shared baseline from the physical left edge so
+        // children with opposite block directions can share a line.
+        fn atomic_baseline(
+            b: &LayoutBox,
+            styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+        ) -> f32 {
+            let rect = b.dimensions.margin_box();
+            let Some(style) = style_of(b, styles) else {
+                return rect.width * 0.5;
+            };
+            if style.writing_mode == style::WritingMode::HorizontalTb {
+                return b.dimensions.margin.left;
+            }
+            if let Some(line) = b.children.iter().rev().find(|c| !is_out_of_flow(c, styles)) {
+                let d = &line.dimensions;
+                if matches!(line.content, BoxContent::Text(_)) {
+                    let distance = if style
+                        .extra_properties
+                        .get("text-orientation")
+                        .is_some_and(|v| v == "sideways")
+                    {
+                        (d.content.width - line.style.font_size) * 0.5 + line.style.font_size * 0.2
+                    } else {
+                        d.content.width * 0.5
+                    };
+                    return d.content.x - rect.x + distance;
+                }
+                return d.margin_box().x - rect.x + atomic_baseline(line, styles);
+            }
+            rect.width * 0.5
+        }
+        let mut offsets = Vec::with_capacity(lines.len());
+        for line in &mut lines {
+            let (mut left, mut right) = (0f32, 0f32);
+            for (item, _) in &line.items {
+                if let InlineItem::Atomic(b) = item {
+                    let base = atomic_baseline(b, styles);
+                    left = left.max(base);
+                    right = right.max(b.dimensions.margin_box().width - base);
+                }
+            }
+            line.height = line.height.max(left + right);
+            offsets.push(left);
+        }
         let block_size: f32 = lines.iter().map(line_h).sum();
         let inline_size: f32 = lines.iter().map(|l| l.width).fold(0.0, f32::max);
         // Opposing insets already resolved the physical block size, even
@@ -494,14 +542,59 @@ pub(crate) fn layout_inline_children(
         }
         let rl = writing_mode.block_reversed();
         let mut block_cursor = 0.0f32; // distance from the block-start edge
-        for line in &lines {
-            let lh = line_h(line);
+        for (line, baseline) in lines.into_iter().zip(offsets) {
+            let lh = line_h(&line);
             // Physical x of this line's strip (its block-start edge).
             let line_x = if rl {
                 content.x + boxx.dimensions.content.width - block_cursor - lh
             } else {
                 content.x + block_cursor
             };
+            if line
+                .items
+                .iter()
+                .any(|(item, _)| matches!(item, InlineItem::Atomic(_)))
+            {
+                for (item, offset) in line.items {
+                    let (advance, _, _, _) = item.metrics(measurer);
+                    let y = if writing_mode.inline_reversed(direction) && content.height > 0. {
+                        content.y + content.height - offset - advance
+                    } else {
+                        content.y + offset
+                    };
+                    match item {
+                        InlineItem::Atomic(mut b) => {
+                            let rect = b.dimensions.margin_box();
+                            let dx = line_x + baseline - atomic_baseline(&b, styles) - rect.x;
+                            shift_in_flow_box(&mut b, dx, y - rect.y, false, styles);
+                            apply_relative_offset(
+                                &mut b,
+                                content,
+                                ctx.scrollport,
+                                styles,
+                                content.height > 0. || explicit_height(boxx, styles).is_some(),
+                            );
+                            new_children.push(*b);
+                        }
+                        InlineItem::Word {
+                            text, style, node, ..
+                        } => {
+                            let mut tb =
+                                LayoutBox::new(BoxContent::Text(text), (*style).clone(), node);
+                            tb.dimensions.content = Rect {
+                                x: line_x,
+                                y,
+                                width: lh,
+                                height: advance,
+                            };
+                            new_children.push(tb);
+                        }
+                        InlineItem::Break { .. } => {}
+                    }
+                }
+                block_cursor += lh;
+                continue;
+            }
             let style = line
                 .items
                 .iter()

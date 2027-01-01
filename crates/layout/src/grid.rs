@@ -99,6 +99,9 @@ fn orthogonal_contribution(
 ) -> Option<f32> {
     let s = style_of(child, styles)?;
     if s.writing_mode != style::WritingMode::HorizontalTb {
+        if child.children.is_empty() || explicit_width(child, styles).is_some() {
+            return None;
+        }
         let height = explicit_height(child, styles).or(inherited_height)?;
         if !child
             .children
