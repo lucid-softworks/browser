@@ -1287,6 +1287,88 @@ pub(crate) fn layout_grid(
                 style::TrackSize::Px(_) | style::TrackSize::Pct(_) | style::TrackSize::Collapsed
             )
         });
+    // Share baselines along the physical x axis. Opposite block
+    // directions share a group when one requests the last baseline and
+    // the other the first. Measure distances from the common edge.
+    let rtl = reversed_axis(&cs, true);
+    let inline_baselines = |placed: &[Placed], boxx: &LayoutBox, cs: &style::ComputedStyle| {
+        let mut x_baselines = vec![None; boxx.children.len()];
+        let mut x_groups = vec![[0f32; 2]; num_cols];
+        for p in placed {
+            let child = &boxx.children[p.idx];
+            let Some(s) = style_of(child, styles) else {
+                continue;
+            };
+            let last = match item_alignment(s, cs, true) {
+                "baseline" | "first baseline" => false,
+                "last baseline" => true,
+                _ => continue,
+            };
+            if s.margin_auto[1] || s.margin_auto[3] || p.lane.is_some() {
+                continue;
+            }
+            let parallel = s.writing_mode != style::WritingMode::HorizontalTb;
+            let from_right = (if parallel {
+                s.writing_mode.block_reversed()
+            } else {
+                rtl
+            }) ^ last;
+            // Baseline compatibility follows the item's writing mode,
+            // while first/last fallback alignment follows the grid axis.
+            let align_right = if child.children.is_empty() {
+                from_right
+            } else {
+                rtl ^ last
+            };
+            let d = &child.dimensions;
+            let margin = if align_right {
+                d.margin.right
+            } else {
+                d.margin.left
+            };
+            let border = if align_right {
+                d.border.right
+            } else {
+                d.border.left
+            };
+            let padding = if align_right {
+                d.padding.right
+            } else {
+                d.padding.left
+            };
+            let sideways = s
+                .extra_properties
+                .get("text-orientation")
+                .is_some_and(|v| v == "sideways");
+            let offset = if parallel && !child.children.is_empty() {
+                let line = s
+                    .line_height
+                    .unwrap_or_else(|| measurer.line_height(s.font_size, s.font_family.as_deref()));
+                let distance = if sideways {
+                    (line - s.font_size) * 0.5 + s.font_size * if align_right { 0.8 } else { 0.2 }
+                } else {
+                    line * 0.5
+                };
+                margin + border + padding + distance
+            } else if !vertical && !align_right {
+                margin
+            } else {
+                intrinsic_width(child, styles, measurer) + margin
+            };
+            let column = if from_right ^ rtl {
+                p.col + p.col_span - 1
+            } else {
+                p.col
+            };
+            let direction = usize::from(from_right);
+            x_groups[column][direction] = x_groups[column][direction].max(offset);
+            x_baselines[p.idx] = Some((column, direction, offset, align_right));
+        }
+
+        (x_baselines, x_groups)
+    };
+    let (mut x_baselines, mut x_groups) = inline_baselines(&placed, boxx, &cs);
+
     // Collect each item's contribution once, after placement has created
     // implicit tracks. An intrinsic minimum may exceed a fixed maximum.
     for p in placed
@@ -1322,14 +1404,30 @@ pub(crate) fn layout_grid(
         }
         let child = &boxx.children[p.idx];
         let margin = child.dimensions.margin;
-        let edges = margin.left + margin.right;
+        // A baseline shim participates in track sizing like an extra
+        // margin on the alignment side of the item.
+        let shim = x_baselines[p.idx]
+            .filter(|_| !column_lanes)
+            .map_or(0., |(col, side, offset, _)| x_groups[col][side] - offset);
+        let edges = margin.left + margin.right + shim;
         // A text field scrolls its value internally. Use its size attribute
         // for intrinsic track sizing, not the length of the current value.
         let definite = child.input_size.is_some()
             || explicit_width(child, styles).is_some()
             || matches!(child.content, BoxContent::Image(_) | BoxContent::Widget(_))
             || style_of(child, styles).is_some_and(|s| s.width_max_content);
-        let min = if let Some(width) = orthogonal_contribution(child, None, ctx, styles, measurer) {
+        let row_height = if p.row_span == 1 {
+            match row_tmpl.get(p.row) {
+                Some(Px(v)) => Some(*v),
+                Some(Pct(p)) => container_h.map(|h| h * p / 100.),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let min = if let Some(width) =
+            orthogonal_contribution(child, row_height, ctx, styles, measurer)
+        {
             width
         } else if definite
             || (style_of(child, styles)
@@ -1660,11 +1758,16 @@ pub(crate) fn layout_grid(
 
     let natural_width =
         col_widths.iter().sum::<f32>() + cs.column_gap * gap_count(&col_tracks) as f32;
-    if (cs.width_max_content || cs.width_min_content || auto_block_width) && !row_lanes {
+    let baseline_sized = cs.float != style::Float::None
+        && cs.width.is_none()
+        && cs.width_pct.is_none()
+        && x_baselines.iter().any(Option::is_some);
+    if (cs.width_max_content || cs.width_min_content || auto_block_width || baseline_sized)
+        && !row_lanes
+    {
         content.width = clamp_width(boxx, natural_width, content.width, styles);
         boxx.dimensions.content.width = content.width;
     }
-    let rtl = reversed_axis(&cs, true);
     let reverse_y = reversed_axis(&cs, false);
     let (lead, distributed) = if row_lanes {
         (0., 0.)
@@ -1712,6 +1815,13 @@ pub(crate) fn layout_grid(
                 return style::AlignSelf::FlexStart;
             }
             if cs.writing_mode != style::WritingMode::HorizontalTb {
+                if let Some(value) = item.map(|s| item_alignment(s, &cs, false)) {
+                    match value {
+                        "baseline" | "first baseline" => return style::AlignSelf::Baseline,
+                        "last baseline" => return style::AlignSelf::LastBaseline,
+                        _ => {}
+                    }
+                }
                 return match item
                     .and_then(|s| {
                         item_alignment(s, &cs, false)
@@ -2060,6 +2170,10 @@ pub(crate) fn layout_grid(
                 style::TrackSize::Auto
                     | style::TrackSize::MinContent
                     | style::TrackSize::MaxContent
+                    | style::TrackSize::MinAuto(_)
+                    | style::TrackSize::MinIntrinsic(_)
+                    | style::TrackSize::MaxIntrinsic(_)
+                    | style::TrackSize::FitContent(_)
             ) {
                 for [above, below] in pair {
                     *height = height.max(above + below);
@@ -2201,68 +2315,9 @@ pub(crate) fn layout_grid(
         }
     }
 
-    // Share baselines along the physical x axis. Opposite block
-    // directions share a group when one requests the last baseline and
-    // the other the first. Measure distances from the common edge.
-    let mut x_baselines = vec![None; boxx.children.len()];
-    let mut x_groups = vec![[0f32; 2]; num_cols];
-    for p in &placed {
-        let child = &boxx.children[p.idx];
-        let Some(s) = style_of(child, styles) else {
-            continue;
-        };
-        let last = match item_alignment(s, &cs, true) {
-            "baseline" | "first baseline" => false,
-            "last baseline" => true,
-            _ => continue,
-        };
-        if s.margin_auto[1] || s.margin_auto[3] || p.lane.is_some() {
-            continue;
-        }
-        let parallel = s.writing_mode != style::WritingMode::HorizontalTb;
-        let from_right = (if parallel {
-            s.writing_mode.block_reversed()
-        } else {
-            rtl
-        }) ^ last;
-        let d = &child.dimensions;
-        let edge = if from_right {
-            d.margin.right + d.border.right + d.padding.right
-        } else {
-            d.margin.left + d.border.left + d.padding.left
-        };
-        let width = intrinsic_width(child, styles, measurer);
-        let offset = if parallel && !child.children.is_empty() {
-            let line = s
-                .line_height
-                .unwrap_or_else(|| measurer.line_height(s.font_size, s.font_family.as_deref()));
-            let central = vertical
-                && !s
-                    .extra_properties
-                    .get("text-orientation")
-                    .is_some_and(|v| v == "sideways");
-            let distance = if central {
-                line / 2.
-            } else {
-                (line - s.font_size) * 0.5 + s.font_size * if from_right ^ last { 0.8 } else { 0.2 }
-            };
-            edge + distance
-        } else {
-            width
-                + if from_right {
-                    d.margin.right
-                } else {
-                    d.margin.left
-                }
-        };
-        let column = if from_right ^ rtl {
-            p.col + p.col_span - 1
-        } else {
-            p.col
-        };
-        let direction = usize::from(from_right);
-        x_groups[column][direction] = x_groups[column][direction].max(offset);
-        x_baselines[p.idx] = Some((column, direction, offset));
+    // Lane placement can change after the items' heights are known.
+    if column_lanes {
+        (x_baselines, x_groups) = inline_baselines(&placed, boxx, &cs);
     }
 
     let positioned = cs.position != style::Position::Static || crate::sizing::captures_fixed(&cs);
@@ -2444,9 +2499,10 @@ pub(crate) fn layout_grid(
             }
         }
         let m = child.dimensions.margin;
-        let inline_off = if let Some((column, direction, offset)) = x_baselines[p.idx] {
+        let inline_off = if let Some((column, direction, offset, align_right)) = x_baselines[p.idx]
+        {
             let shift = x_groups[column][direction] - offset;
-            if direction == 1 {
+            if align_right {
                 w - edges_h - cw - shift
             } else {
                 shift
