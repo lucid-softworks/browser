@@ -1593,6 +1593,43 @@ mod tests {
     }
 
     #[test]
+    fn blob_module_imports_resolve_through_the_live_object_url_store() {
+        let (session, _, outputs) = Session::new(
+            html::parse("<body></body>"),
+            vec![r##"
+                var events = [];
+                function moduleUrl(source, type = 'text/javascript') {
+                    return URL.createObjectURL(new Blob([source], {type}));
+                }
+                const dep = moduleUrl('export const answer = 42');
+                const entry = document.createElement('script');
+                entry.type = 'module';
+                entry.src = moduleUrl("import {answer} from '" + dep + "#v'; events.push(answer)");
+                document.head.appendChild(entry);
+                const revoked = moduleUrl('export default 1');
+                URL.revokeObjectURL(revoked);
+                import(revoked).catch(() => events.push('revoked'));
+                import(moduleUrl('export default 1', '')).catch(() => events.push('mime'));
+                import(moduleUrl('export default 7')).then(m => events.push(m.default));
+            "##.into()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.com/",
+            Box::new(|url| panic!("object URL reached network fetcher: {url}")),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(outputs.iter().all(|o| o.error.is_none()), "{outputs:?}");
+        assert_eq!(
+            session.repl_eval("events.sort().join('|')").0,
+            "42|7|mime|revoked"
+        );
+    }
+
+    #[test]
     fn dynamic_blob_scripts_capture_source_before_revocation() {
         let (session, _, outputs) = Session::new(
             html::parse("<body></body>"),
