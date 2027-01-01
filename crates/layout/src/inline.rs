@@ -2342,7 +2342,19 @@ fn collect_inline_items(
             } else {
                 ctx
             };
-            layout_block(&mut child, containing, atomic_ctx, styles, measurer);
+            let basis_width = if display_of(&child, styles) == style::Display::InlineGrid {
+                cb_width
+            } else {
+                width
+            };
+            crate::block::layout_block_with_basis(
+                &mut child,
+                containing,
+                basis_width,
+                atomic_ctx,
+                styles,
+                measurer,
+            );
             // CSS 2.2 §10.3.9–10.3.10: inline-level auto margins are zero.
             // Undo block centering before measuring the line. Placement below
             // translates the whole subtree from its resulting margin box.

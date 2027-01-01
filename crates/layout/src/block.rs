@@ -416,6 +416,18 @@ pub(crate) fn layout_block(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) {
+    layout_block_with_basis(boxx, containing, containing.width, ctx, styles, measurer);
+}
+
+/// Shrink-to-fit changes available space but preserves the percentage basis.
+pub(crate) fn layout_block_with_basis(
+    boxx: &mut LayoutBox,
+    containing: Rect,
+    basis_width: f32,
+    ctx: Ctx,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) {
     layout_block_beside_floats(
         boxx,
         containing,
@@ -424,7 +436,7 @@ pub(crate) fn layout_block(
         measurer,
         None,
         BlockBasis {
-            width: containing.width,
+            width: basis_width,
             definite_height: containing.height > 0.,
             fit_button: false,
             vertical_block: false,
