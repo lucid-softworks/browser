@@ -895,12 +895,14 @@ pub(crate) fn layout_grid(
             false,
         )
     });
+    let x_line_count = col_tracks.len() + 1;
     let x_placement = |s: &style::ComputedStyle| {
         constrain_subgrid(
             named_placement(
                 s,
                 !vertical,
                 x_placement_names.as_deref().unwrap_or(&x_names),
+                x_line_count,
             ),
             shared_x,
         )
@@ -967,12 +969,14 @@ pub(crate) fn layout_grid(
             false,
         )
     });
+    let y_line_count = explicit_rows.len() + 1;
     let y_placement = |s: &style::ComputedStyle| {
         constrain_subgrid(
             named_placement(
                 s,
                 vertical,
                 y_placement_names.as_deref().unwrap_or(&y_names),
+                y_line_count,
             ),
             shared_y,
         )
@@ -2028,7 +2032,22 @@ pub(crate) fn layout_grid(
         .grid_template_columns
         .iter()
         .any(|t| matches!(t, style::TrackSize::Pct(_)));
-    if (cs.width_max_content || cs.width_min_content || auto_block_width || baseline_sized)
+    // Placement can create fixed implicit columns after shrink-to-fit
+    // measurement. Include those columns in the used intrinsic width.
+    let implicit_fixed = (before_cols > 0 || num_cols > col_start)
+        && cs.width.is_none()
+        && cs.width_pct.is_none()
+        && (cs.float != style::Float::None
+            || cs.display == style::Display::InlineGrid
+            || (is_out_of_flow(boxx, styles) && (cs.left.is_none() || cs.right.is_none())))
+        && col_tracks
+            .iter()
+            .all(|t| matches!(t, style::TrackSize::Px(_) | style::TrackSize::Collapsed));
+    if (cs.width_max_content
+        || cs.width_min_content
+        || auto_block_width
+        || baseline_sized
+        || implicit_fixed)
         && !cyclic_columns
         && !constrained_repeat
         && !cs.contain_width
@@ -3241,15 +3260,13 @@ fn named_placement(
     item: &style::ComputedStyle,
     columns: bool,
     lines: &[Vec<String>],
+    line_count: usize,
 ) -> Option<style::GridPlacement> {
     let (placement, start, end) = if columns {
         (item.grid_column, "grid-column-start", "grid-column-end")
     } else {
         (item.grid_row, "grid-row-start", "grid-row-end")
     };
-    if lines.is_empty() {
-        return placement;
-    }
     let resolve = |key: &str| -> Option<i32> {
         let field = item.extra_properties.get(key)?;
         let mut words = field.split_whitespace();
@@ -3282,7 +3299,7 @@ fn named_placement(
             }
         }
         let distance = left.min(style::MAX_GRID_TRACKS as u32) as i32;
-        let line = lines.len() as i32 + distance;
+        let line = line_count as i32 + distance;
         Some(if n < 0 { -line } else { line })
     };
     let span = |key: &str, anchor: i32, step: i32| -> Option<i32> {
@@ -3297,23 +3314,26 @@ fn named_placement(
             Err(_) => (1, first),
         };
         let mut line = if anchor < 0 {
-            lines.len() as i32 + 1 + anchor
+            line_count as i32 + 1 + anchor
         } else {
             anchor
         };
         while left > 0 {
             line = line.saturating_add(step);
-            if line < 1 || line > lines.len() as i32 {
+            if line < 1 || line > line_count as i32 {
                 // Every implicit line in the search direction matches the name.
                 let remaining = (left - 1).min(style::MAX_GRID_TRACKS) as i32;
                 let target = line.saturating_add(step * remaining);
                 return Some(if target < 1 {
-                    target.saturating_sub(lines.len() as i32 + 1)
+                    target.saturating_sub(line_count as i32 + 1)
                 } else {
                     target
                 });
             }
-            if lines[line as usize - 1].iter().any(|n| n == name) {
+            if lines
+                .get(line as usize - 1)
+                .is_some_and(|labels| labels.iter().any(|n| n == name))
+            {
                 left -= 1;
             }
         }
@@ -4640,7 +4660,7 @@ pub(crate) fn abspos_grid_containing_block(
         } else {
             lines
         };
-        named_placement(cs, columns, &lines)
+        named_placement(cs, columns, &lines, geometry.explicit_tracks[axis] + 1)
     };
     let (left, right) = grid_axis_edges(
         placement(!vertical),
