@@ -9359,6 +9359,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn grid_automatic_minimum_tracks_the_scrollable_axis() {
+        let rects = grid_item_rects(
+            "display:grid;width:0;grid-template-columns:auto auto",
+            &[
+                ("overflow:hidden clip", "wide"),
+                ("overflow:clip hidden", "wide"),
+            ],
+        );
+        assert_eq!(rects[0].width, 0.);
+        assert!(rects[1].width > 0.);
+    }
+
     fn grid_item_rects(container: &str, items: &[(&str, &str)]) -> Vec<Rect> {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");

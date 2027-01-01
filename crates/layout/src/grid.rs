@@ -5,6 +5,12 @@ use std::collections::HashMap;
 // Grid layout (explicit tracks and auto-placement)
 // ---------------------------------------------------------------------------------------------
 
+// Visible computes to auto alongside a scrollable axis, but clip
+// retains a content-based automatic minimum on its own axis.
+fn scrollable_axis(s: &style::ComputedStyle, axis: &str) -> bool {
+    s.overflow_scrollport && !s.extra_properties.get(axis).is_some_and(|v| v == "clip")
+}
+
 // Ancestor grids can measure the same item repeatedly. Only share the
 // natural height, never the flattened fragments or final coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2379,7 +2385,7 @@ pub(crate) fn layout_grid(
             let auto = if cyclic_image
                 || !definite
                     && style_of(child, styles)
-                        .is_some_and(|s| s.overflow_scrollport || s.min_width.is_some())
+                        .is_some_and(|s| scrollable_axis(s, "overflow-x") || s.min_width.is_some())
             {
                 floor
             } else {
@@ -2407,7 +2413,7 @@ pub(crate) fn layout_grid(
         let minimum = if matches!(track, Auto | AutoCapped(_))
             && !definite
             && style_of(child, styles)
-                .is_some_and(|s| s.overflow_scrollport || s.min_width.is_some())
+                .is_some_and(|s| scrollable_axis(s, "overflow-x") || s.min_width.is_some())
         {
             let d = &child.dimensions;
             floor.max(d.padding.left + d.padding.right + d.border.left + d.border.right)
@@ -2417,7 +2423,7 @@ pub(crate) fn layout_grid(
         let min = if (matches!(track, Fr(_)) || (matches!(track, FitContent(_)) && !definite))
             && style_of(child, styles).is_some_and(|s| {
                 s.min_width.is_some()
-                    || s.overflow_scrollport
+                    || scrollable_axis(s, "overflow-x")
                     || (s.width_pct.is_some() && matches!(child.content, BoxContent::Image(_)))
             }) {
             floor
@@ -2765,7 +2771,7 @@ pub(crate) fn layout_grid(
                 let min = if explicit_width(child, styles).is_some() {
                     max
                 } else if s.is_some_and(|s| {
-                    s.overflow_scrollport
+                    scrollable_axis(s, "overflow-x")
                         || (s.min_width.is_some()
                             && tracks.iter().all(|t| {
                                 matches!(t, Auto | AutoCapped(_) | Px(_) | FixedRange(..))
@@ -5527,7 +5533,8 @@ pub(crate) fn resolve_row_heights(
                 && (matches!(tracks[r], style::TrackSize::Fr(0.))
                     || (container_h.is_some() && matches!(tracks[r], style::TrackSize::Fr(_))))
                 && style_of(child, styles).is_some_and(|cs| {
-                    cs.height.is_none() && (cs.min_height.is_some() || cs.overflow_scrollport)
+                    cs.height.is_none()
+                        && (cs.min_height.is_some() || scrollable_axis(cs, "overflow-y"))
                 }) {
                 0.
             } else if span == 1
@@ -5585,7 +5592,7 @@ pub(crate) fn resolve_row_heights(
             // the contribution to the sum of the track limits.
             let contribution = if specified.is_none()
                 && style_of(child, styles)
-                    .is_some_and(|s| s.min_height.is_some() || s.overflow_scrollport)
+                    .is_some_and(|s| s.min_height.is_some() || scrollable_axis(s, "overflow-y"))
             {
                 let limit = tracks[r..r + span]
                     .iter()
@@ -5629,7 +5636,8 @@ pub(crate) fn resolve_row_heights(
                 && tracks[r] == style::TrackSize::Auto
                 && specified.is_none()
                 && style_of(child, styles).is_some_and(|s| {
-                    (s.min_height.is_some() || s.overflow_scrollport) && !shares_grid_axis(s, false)
+                    (s.min_height.is_some() || scrollable_axis(s, "overflow-y"))
+                        && !shares_grid_axis(s, false)
                 }) {
                 growth_limits[r] = growth_limits[r].max(limit);
                 clamp_height(child, 0., 0., styles) + v_edges
