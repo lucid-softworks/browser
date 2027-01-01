@@ -162,6 +162,7 @@ pub(super) const SERIALIZE_SHORTHANDS: &[&str] = &[
     "border-left",
     "border-image",
     "grid",
+    "grid-lanes",
     "grid-template",
     "grid-area",
     "grid-row",
@@ -420,6 +421,7 @@ pub(super) const KNOWN_PROPERTIES: &[&str] = &[
     "grid-column",
     "grid-column-end",
     "grid-column-start",
+    "grid-lanes",
     "grid-lanes-direction",
     "grid-lanes-pack",
     "grid-row",
@@ -933,6 +935,7 @@ pub(super) fn shorthand(name: &str) -> &'static [&'static str] {
             "padding-bottom",
             "padding-left",
         ],
+        "grid-lanes" => &style::LANE_KEYS,
         "grid" => &style::GRID_KEYS,
         "grid-template" => &style::GRID_KEYS[..3],
         "grid-area" => &[

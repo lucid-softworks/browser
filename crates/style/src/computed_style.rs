@@ -941,6 +941,10 @@ impl ComputedStyle {
                 Some(InsetValue::Auto) => "normal".into(),
                 Some(value) => value.serialize_specified(),
             },
+            "grid-lanes" => {
+                let values = crate::LANE_KEYS.map(|key|self.get_property(key));
+                crate::serialize_lanes(&values.each_ref().map(String::as_str))
+            }
             "grid" | "grid-template" => {
                 let count = if name == "grid" {6} else {3};
                 let values=crate::GRID_KEYS[..count].iter().map(|k|self.get_property(k)).collect::<Vec<_>>();

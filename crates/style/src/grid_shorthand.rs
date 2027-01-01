@@ -228,3 +228,89 @@ fn canonical_grid_shorthands() {
         assert!(expand_grid("grid", invalid).is_none(), "{invalid}");
     }
 }
+
+pub const LANE_KEYS: [&str; 4] = [
+    "grid-template-rows",
+    "grid-template-columns",
+    "grid-template-areas",
+    "grid-lanes-direction",
+];
+
+pub fn expand_lanes(input: &str) -> Option<Vec<String>> {
+    let mut area = None;
+    let mut tracks = Vec::new();
+    let mut direction = Vec::new();
+    for part in parts(input)? {
+        if part.starts_with(['"', '\'']) {
+            if area.replace(serialize_grid_areas(part)?).is_some() {
+                return None;
+            }
+        } else if matches!(
+            part,
+            "normal" | "column" | "row" | "fill-reverse" | "track-reverse"
+        ) {
+            direction.push(part);
+        } else {
+            tracks.push(part);
+        }
+    }
+    if direction.is_empty() {
+        direction.push("column");
+    }
+    let direction = direction.join(" ");
+    crate::parse_grid_lanes_direction(&direction)?;
+    let row = direction.starts_with("row");
+    let mut areas = area.unwrap_or_else(|| "none".into());
+    if row && areas != "none" {
+        areas = areas
+            .trim_matches('"')
+            .split_whitespace()
+            .map(|word| format!("\"{word}\""))
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    let mut values = vec!["none".to_string(), "none".to_string(), areas, direction];
+    if !tracks.is_empty() {
+        values[usize::from(!row)] = serialize_grid_template_tracks(&tracks.join(" "), None)?;
+    }
+    Some(values)
+}
+
+pub fn serialize_lanes(values: &[&str]) -> String {
+    let &[rows, columns, areas, direction] = values else {
+        return String::new();
+    };
+    let row = direction.starts_with("row");
+    let tracks = if row { rows } else { columns };
+    let mut parts = Vec::new();
+    if areas != "none" {
+        if row {
+            parts.push(format!(
+                "\"{}\"",
+                areas
+                    .split_whitespace()
+                    .map(|a| a.trim_matches('"'))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
+        } else {
+            parts.push(areas.to_owned());
+        }
+    }
+    if tracks != "none" {
+        parts.push(tracks.to_owned());
+    }
+    parts.push(direction.to_owned());
+    parts.join(" ")
+}
+
+#[test]
+fn lane_shorthand_maps_area_names_to_the_track_axis() {
+    let v = expand_lanes(r#"row track-reverse "a b" 1fr 2fr"#).unwrap();
+    assert_eq!(v, ["1fr 2fr", "none", r#""a" "b""#, "row track-reverse"]);
+    assert_eq!(
+        serialize_lanes(&v.iter().map(String::as_str).collect::<Vec<_>>()),
+        r#""a b" 1fr 2fr row track-reverse"#
+    );
+    assert!(expand_lanes(r#""a" "b" row"#).is_none());
+}

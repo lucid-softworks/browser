@@ -26,7 +26,9 @@ mod grid_lines;
 mod grid_shorthand;
 pub use filters::{serialize_filter, ColorMatrix};
 pub use grid_lines::{resolved_subgrid, serialize_grid_template_tracks, GridPattern};
-pub use grid_shorthand::{expand_grid, serialize_grid, GRID_KEYS};
+pub use grid_shorthand::{
+    expand_grid, expand_lanes, serialize_grid, serialize_lanes, GRID_KEYS, LANE_KEYS,
+};
 mod font_face;
 pub use font_face::font_face_range;
 mod gradient;

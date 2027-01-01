@@ -3688,6 +3688,21 @@ pub(crate) fn apply_declaration(
             }
             style.extra_properties.insert(prop.into(), computed);
         }
+        "grid-lanes" => {
+            if let Some(fields) = crate::expand_lanes(val) {
+                for (key, field) in crate::LANE_KEYS.iter().zip(fields) {
+                    apply_declaration(
+                        style,
+                        key,
+                        &field,
+                        parent,
+                        current_color,
+                        inherited_color,
+                        base,
+                    );
+                }
+            }
+        }
         "grid-template" | "grid" => {
             if let Some(fields) = crate::expand_grid(prop, val) {
                 for (key, field) in crate::GRID_KEYS.iter().zip(fields) {
@@ -3805,7 +3820,7 @@ pub(crate) fn apply_declaration(
             if !tracks.is_empty() {
                 style.grid_patterns[axis] = data;
                 style.extra_properties.remove(prop);
-                if input.contains('[') || input.contains("repeat(") {
+                if input.contains('[') || input.contains('(') {
                     if let Some(s) =
                         crate::serialize_grid_template_tracks(input, Some(style.font_size))
                     {
