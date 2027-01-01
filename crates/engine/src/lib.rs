@@ -7308,6 +7308,26 @@ mod tests {
     }
 
     #[test]
+    fn shadow_parts_match_the_host_in_the_enclosing_tree() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>x-card::part(Panel){width:210px!important}</style><section></section><script>
+            const root=document.querySelector('section').attachShadow({mode:'open'});
+            root.innerHTML='<x-card style="--size:92px"></x-card>';
+            const card=root.querySelector('x-card');
+            const inner=card.attachShadow({mode:'open'});
+            inner.innerHTML='<div part="body Panel" style="width:33px;height:40px!important"></div><div part="panel" style="width:30px"></div>';
+            const sheet=new CSSStyleSheet();
+            sheet.replaceSync('x-card::part(Panel){width:var(--size);height:85px!important}');
+            root.adoptedStyleSheets=[sheet];
+            </script>"#,
+            "shadow_part.html",
+            400,
+            400,
+        );
+        assert_eq!(e.console_eval("Array.from(inner.querySelectorAll('div'), x=>[x.offsetWidth,x.offsetHeight].join('/')).join('|')"), "92/40|30/0");
+    }
+
+    #[test]
     fn host_child_selectors_skip_the_shadow_fragment() {
         let mut e = load_rendered(
             r#"<!doctype html><section></section><script>

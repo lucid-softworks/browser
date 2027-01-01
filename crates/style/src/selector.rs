@@ -1073,6 +1073,7 @@ pub(crate) fn pseudo_element_key(name: &str, arg: Option<&str>) -> Option<String
     //   ::highlight(<ident>), ::view-transition-*(<ident>|*), ::picker(<ident>)
     let functional: &[&str] = &[
         "highlight",
+        "part",
         "view-transition-group",
         "view-transition-image-pair",
         "view-transition-old",
@@ -1108,6 +1109,9 @@ pub(crate) fn pseudo_element_key(name: &str, arg: Option<&str>) -> Option<String
             // `::picker(...)` only accepts the literal `select` keyword as its argument.
             if name == "picker" && !ident.eq_ignore_ascii_case("select") {
                 return None;
+            }
+            if name == "part" {
+                return Some(format!("part({ident})"));
             }
             Some(format!("{name}({})", ident.to_lowercase()))
         }

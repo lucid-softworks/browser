@@ -269,6 +269,7 @@ pub fn restyle_edits(
             .chain(index.by_id.values())
             .chain(index.by_type.values())
             .chain(index.by_attr.values())
+            .chain(index.by_part.values())
             .flatten()
             .chain(&index.universal)
         {
@@ -905,6 +906,7 @@ pub(crate) struct SelectorBuckets {
     pub(crate) by_class: HashMap<String, Vec<Entry>>,
     pub(crate) by_type: HashMap<String, Vec<Entry>>,
     by_attr: HashMap<String, Vec<Entry>>,
+    by_part: HashMap<String, Vec<Entry>>,
     pub(crate) universal: Vec<Entry>,
 }
 
@@ -945,6 +947,7 @@ impl SelectorBuckets {
                     .chain(self.by_id.values())
                     .chain(self.by_type.values())
                     .chain(self.by_attr.values())
+                    .chain(self.by_part.values())
                     .flatten()
                     .chain(&self.universal)
                 {
@@ -1316,6 +1319,22 @@ impl SelectorBuckets {
             let Some(compiled) = cache.compile(sel) else {
                 continue; // unsupported selector (e.g. pseudo-element) — drop it
             };
+            // The selector subject names the host, but declarations apply
+            // to the element exposing this name in its shadow tree.
+            if let Some(PseudoElement::Other(key)) = &compiled.pseudo_element {
+                if let Some(name) = key.strip_prefix("part(").and_then(|s| s.strip_suffix(')')) {
+                    self.by_part
+                        .entry(name.to_owned())
+                        .or_default()
+                        .push(Entry {
+                            origin,
+                            order,
+                            required: compiled.required,
+                            compiled,
+                        });
+                    continue;
+                }
+            }
             // Bucket under the rightmost (subject) compound's most-selective simple part.
             match compiled.bucket_key().clone() {
                 BucketKey::Id(id) => self.by_id.entry(id).or_default(),
@@ -1997,7 +2016,7 @@ pub(crate) fn compute_element_style<'a>(
     // origins. We process origins lowest-precedence-first and rely on a stable sort that puts
     // later, higher-specificity entries last so they win when applied in order.
     struct MatchEntry<'a> {
-        origin: u8, // 0 = UA, 1 = presentational hints, 2 = author, 3 = inline
+        origin: u8, // 0 = UA, 1 = presentational hints, 2 = author, 3 = inline, 4 = outer ::part
         specificity: u32,
         order: usize,
         decls: &'a [(String, String)],
@@ -2056,7 +2075,7 @@ pub(crate) fn compute_element_style<'a>(
                     .entry(entry.order)
                     .and_modify(|(_, spec, _, _)| *spec = (*spec).max(entry.compiled.specificity))
                     .or_insert((
-                        entry.origin,
+                        if entry.origin == 0 { 0 } else { 2 },
                         entry.compiled.specificity,
                         index.rules[entry.order].declarations.as_slice(),
                         index.rules[entry.order].base_url.as_deref(),
@@ -2102,16 +2121,40 @@ pub(crate) fn compute_element_style<'a>(
         consider(e);
     }
 
-    // Cascade-origin levels (sorted ascending, winner last): 0 = UA, 1 = presentational hints,
-    // 2 = author, 3 = inline. The selector index tags UA entries 0 and author entries 1; remap
-    // author to level 2 here so presentational hints (level 1) slot strictly between UA and author —
-    // regardless of selector specificity (a UA `td { padding: 1px }` has specificity 1, but a hint
-    // must still beat it for `cellpadding` to work, so origin level — not specificity — separates
-    // them).
+    // Match in the host's tree scope. Do not cross a second shadow
+    // boundary implicitly or expose elements with a light-DOM part attribute.
+    if let Some(names) = el.attrs.get("part") {
+        if let Some(host) = doc
+            .containing_shadow_root(node_id)
+            .and_then(|r| doc.get(r).parent)
+        {
+            for entry in names
+                .split_ascii_whitespace()
+                .filter_map(|name| index.by_part.get(name))
+                .flatten()
+            {
+                if index.matches(doc, host, entry) {
+                    best_by_order
+                        .entry(entry.order)
+                        .and_modify(|(_, spec, _, _)| {
+                            *spec = (*spec).max(entry.compiled.specificity)
+                        })
+                        .or_insert((
+                            if entry.origin == 0 { 0 } else { 4 },
+                            entry.compiled.specificity,
+                            index.rules[entry.order].declarations.as_slice(),
+                            index.rules[entry.order].base_url.as_deref(),
+                        ));
+                }
+            }
+        }
+    }
+
+    // Level 1 sits between UA and author rules regardless of specificity.
+    // Outer author rules on exposed parts outrank inner inline styles.
     for (order, (origin, specificity, decls, base)) in best_by_order {
-        let level = if origin == 0 { 0 } else { 2 };
         matches.push(MatchEntry {
-            origin: level,
+            origin,
             specificity,
             order,
             decls,
@@ -2180,6 +2223,14 @@ pub(crate) fn compute_element_style<'a>(
             .then(a.order.cmp(&b.order))
     });
 
+    // Encapsulation order reverses for important declarations. Keep
+    // specificity and source order intact within each tree scope.
+    let outer_start = matches.partition_point(|m| m.origin < 4);
+    let ordered = |important: bool| {
+        let split = if important { outer_start } else { 0 };
+        matches[split..].iter().chain(&matches[..split])
+    };
+
     // Build this element's custom-property environment: inherit the ancestors' vars, then
     // override with any `--name: value` declared on this element (in cascade order, so the
     // winning declaration applies last).
@@ -2231,7 +2282,7 @@ pub(crate) fn compute_element_style<'a>(
     // (insets, line-height, edges…) compute against *this element's* font size regardless of
     // declaration order. Likewise light-dark() needs the final color-scheme.
     for important_pass in [false, true] {
-        for m in &matches {
+        for m in ordered(important_pass) {
             for (prop, val) in m.decls {
                 if prop.eq_ignore_ascii_case("color-scheme")
                     || prop.eq_ignore_ascii_case("font-family")
@@ -2360,6 +2411,7 @@ pub(crate) fn compute_element_style<'a>(
             );
         }
     };
+    let mut outer_important = Vec::new();
     for m in &matches {
         for (prop, val) in m.decls {
             if prop.starts_with("--")
@@ -2369,14 +2421,16 @@ pub(crate) fn compute_element_style<'a>(
                 continue;
             }
             let (val, important) = split_importance(val);
-            if important {
+            if important && m.origin == 4 {
+                outer_important.push((prop, val, m.base));
+            } else if important {
                 important_decls.push((prop, val, m.base));
             } else {
                 apply(prop, val, m.base);
             }
         }
     }
-    for (prop, val, base) in important_decls {
+    for (prop, val, base) in outer_important.into_iter().chain(important_decls) {
         apply(prop, val, base);
     }
     for (name, value) in scroll_padding {
