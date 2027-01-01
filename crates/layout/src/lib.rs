@@ -7749,6 +7749,35 @@ mod tests {
     }
 
     #[test]
+    fn grid_transfers_percentage_height_to_nonstretching_ratio_item() {
+        for (align, width, height) in [
+            ("start", 16., 32.),
+            ("center", 16., 32.),
+            ("stretch", 24., 48.),
+        ] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                grid,
+                "style",
+                "display:inline-grid;width:24px;height:32px",
+            );
+            let item = doc.append_element(grid, "div");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("aspect-ratio:1/2;height:100%;justify-self:{align}"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let rect = rect_of(&root, item);
+            assert_eq!((rect.width, rect.height), (width, height), "{align}");
+        }
+    }
+
+    #[test]
     fn grid_auto_minimum_allows_percentage_images_to_shrink() {
         for align in ["start", "normal"] {
             let mut doc = dom::Document::new();

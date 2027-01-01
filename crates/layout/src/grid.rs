@@ -2082,8 +2082,17 @@ pub(crate) fn layout_grid(
                 // A cyclic percentage height behaves as auto while its
                 // intrinsic row is sized, then resolves against the final row.
                 let preferred = if ccs.height.is_none()
-                    && (ccs.height_pct.is_none() || container_h.is_none())
-                {
+                    && (ccs.height_pct.is_none()
+                        || container_h.is_none()
+                        || (!column_lanes
+                            && row_tmpl.get(p.row).is_some_and(|t| {
+                                matches!(
+                                    t,
+                                    style::TrackSize::Auto
+                                        | style::TrackSize::MinContent
+                                        | style::TrackSize::MaxContent
+                                )
+                            }))) {
                     ratio_content_height(
                         &ccs,
                         cw,
@@ -2533,6 +2542,44 @@ pub(crate) fn layout_grid(
         let edges_v = m.top + m.bottom + b.top + b.bottom + pad.top + pad.bottom;
         let available = (w - edges_h).max(0.);
         let mut cw = item_width.unwrap_or_else(|| clamp_width(child, available, w, styles));
+        // A non-stretching grid item with an automatic width transfers
+        // its resolved block size through the preferred aspect ratio.
+        if ccs.width.is_none()
+            && ccs.width_pct.is_none()
+            && p.lane.is_none()
+            && !matches!(
+                item_alignment(&ccs, &cs, true),
+                "normal" | "stretch" | "legacy"
+            )
+            && !matches!(child.content, BoxContent::Image(_))
+        {
+            let height = explicit_height(child, styles).or_else(|| {
+                let basis = if column_lanes { container_h? } else { h };
+                ccs.height_pct
+                    .map(|pct| pct * basis + ccs.height_pct_offset)
+            });
+            if let (Some(ratio), Some(height)) = (ccs.aspect_ratio, height) {
+                let border_box = ccs.box_sizing == style::BoxSizing::BorderBox;
+                let block_edges = edges_v - m.top - m.bottom;
+                let inline_edges = edges_h - m.left - m.right;
+                let block = clamp_height(
+                    child,
+                    if border_box {
+                        height - block_edges
+                    } else {
+                        height
+                    },
+                    h,
+                    styles,
+                );
+                let width = if border_box && !ccs.aspect_ratio_auto {
+                    (block + block_edges) * ratio - inline_edges
+                } else {
+                    block * ratio
+                };
+                cw = clamp_width(child, width.max(0.), w, styles);
+            }
+        }
         // Explicit stretch on one axis of a replaced item transfers its
         // definite size through the natural ratio to an automatic other axis.
         if matches!(child.content, BoxContent::Image(_))
