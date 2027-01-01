@@ -1990,10 +1990,6 @@ pub(crate) fn layout_grid(
     let stretch = matches!(cs.justify_content_css.as_str(), "normal" | "stretch");
     // Auto maxima grow to content before any remaining space stretches
     // them. Keep fixed minima independent of the item's min-content size.
-    let sized_auto = flexible
-        || col_tracks
-            .iter()
-            .any(|t| matches!(t, style::TrackSize::MinAuto(_)));
     let mut stretch_cols = Vec::new();
     // Auto-placed items can land in any lane. Collect the largest
     // contributions once, independently of the provisional packing order.
@@ -2740,14 +2736,11 @@ pub(crate) fn layout_grid(
         }
     }
     for (i, track) in col_tracks.iter_mut().enumerate() {
-        if sized_auto
-            && stretch
-            && matches!(track, style::TrackSize::Auto | style::TrackSize::MinAuto(_))
-        {
+        if stretch && matches!(track, style::TrackSize::Auto | style::TrackSize::MinAuto(_)) {
             stretch_cols.push(i);
         }
         *track = match *track {
-            style::TrackSize::Auto if !stretch || sized_auto => {
+            style::TrackSize::Auto => {
                 style::TrackSize::FixedRange(minima[i], maxima[i].max(minima[i]))
             }
             style::TrackSize::MinIntrinsic(floor) => style::TrackSize::FixedRange(

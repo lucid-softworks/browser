@@ -7464,6 +7464,16 @@ mod tests {
     }
 
     #[test]
+    fn grid_auto_columns_grow_to_max_content_before_stretching() {
+        let rects = grid_item_rects(
+            "display:grid;width:300px;grid-template-columns:auto auto",
+            &[("", "XX"), ("", "XX XX")],
+        );
+        assert!(rects[1].width > rects[0].width);
+        assert_eq!(rects[0].width + rects[1].width, 300.);
+    }
+
+    #[test]
     fn fit_content_grid_includes_gaps_between_implicit_columns() {
         let rects = grid_item_rects(
             "display:grid;width:fit-content;column-gap:15px",
