@@ -54,13 +54,23 @@ pub(crate) use sizing::*;
 pub(crate) use table::*;
 pub use types::*;
 
-/// Sample dimensions and the natural ratios of dimensionless SVG images.
+/// Natural sizing information that a sampled SVG bitmap cannot represent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VectorSizing {
+    RatioOnly(f32),
+    NoRatio {
+        width: Option<f32>,
+        height: Option<f32>,
+    },
+}
+
+/// Sample dimensions and natural SVG sizing information.
 pub struct ImageMetrics<'a> {
     /// Natural sizes keyed by the computed CSS content URL. Style changes can
     /// replace an image on the same element between render opportunities.
     pub generated: &'a HashMap<String, (f32, f32)>,
     pub sizes: &'a HashMap<dom::NodeId, (f32, f32)>,
-    pub vector_ratios: &'a HashMap<dom::NodeId, f32>,
+    pub vector_ratios: &'a HashMap<dom::NodeId, crate::VectorSizing>,
 }
 
 /// Lay out `doc` (with its computed `styles`) into a tree of positioned boxes that fits a

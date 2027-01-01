@@ -217,7 +217,7 @@ struct HostState {
     /// the first push; a missing/broken image has no entry (reports 0).
     generated_sizes: RefCell<HashMap<String, (f32, f32)>>,
     animation_samples: RefCell<HashMap<style::AnimationTarget, style::AnimationSample>>,
-    vector_ratios: RefCell<HashMap<dom::NodeId, f32>>,
+    vector_ratios: RefCell<HashMap<dom::NodeId, layout::VectorSizing>>,
     image_natural: RefCell<HashMap<usize, (f32, f32)>>,
     image_readbacks: RefCell<HashMap<usize, ImageReadback>>,
     failed_images: RefCell<std::collections::HashSet<usize>>,

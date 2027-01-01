@@ -487,6 +487,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         is_iframe: false,
         is_svg: false,
         svg_ratio_only: false,
+        svg_no_ratio: false,
         auto_image_ratio: None,
         underline: cs.underline || cs.propagated_underline.is_some(),
         skip_ink: cs
@@ -624,7 +625,7 @@ pub(crate) struct BuildCtx<'a> {
     pub(crate) slots: std::cell::RefCell<HashMap<dom::NodeId, Vec<dom::NodeId>>>,
     pub(crate) measurer: &'a dyn TextMeasurer,
     pub(crate) styles: &'a HashMap<dom::NodeId, style::ComputedStyle>,
-    pub(crate) vector_ratios: &'a HashMap<dom::NodeId, f32>,
+    pub(crate) vector_ratios: &'a HashMap<dom::NodeId, crate::VectorSizing>,
     pub(crate) intrinsic_sizes: &'a HashMap<dom::NodeId, (f32, f32)>,
     pub(crate) focused: Option<dom::NodeId>,
 }
@@ -1591,13 +1592,28 @@ pub(crate) fn build_box(
                     replacement,
                 ) {
                     if el.tag == "img" {
-                        if let Some(&ratio) = bx_ctx.vector_ratios.get(&id) {
-                            produced.style.svg_ratio_only = true;
-                            produced.style.auto_image_ratio = Some(if cs.aspect_ratio_auto {
-                                ratio
-                            } else {
-                                cs.aspect_ratio.unwrap_or(ratio)
-                            });
+                        if let Some(&sizing) = bx_ctx.vector_ratios.get(&id) {
+                            match sizing {
+                                crate::VectorSizing::NoRatio { width, height } => {
+                                    produced.style.svg_no_ratio = true;
+                                    produced.style.auto_image_ratio = cs.aspect_ratio;
+                                    if cs.width.is_none() && cs.width_pct.is_none() {
+                                        produced.dimensions.content.width = width.unwrap_or(300.);
+                                    }
+                                    if cs.height.is_none() && cs.height_pct.is_none() {
+                                        produced.dimensions.content.height = height.unwrap_or(150.);
+                                    }
+                                }
+                                crate::VectorSizing::RatioOnly(ratio) => {
+                                    produced.style.svg_ratio_only = true;
+                                    produced.style.auto_image_ratio =
+                                        Some(if cs.aspect_ratio_auto {
+                                            ratio
+                                        } else {
+                                            cs.aspect_ratio.unwrap_or(ratio)
+                                        });
+                                }
+                            }
                         }
                     }
                     if el.tag == "select" {

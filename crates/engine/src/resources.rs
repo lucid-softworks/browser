@@ -1150,7 +1150,14 @@ impl js::ImagePixels for DecodedImage {
     }
     fn svg_texture_size(&self, [width, height]: [Option<u32>; 2]) -> Option<[u32; 2]> {
         self.svg_bytes.as_ref()?;
-        let size = match (width, height, self.vector_ratio) {
+        let size = match (
+            width,
+            height,
+            self.vector_ratio.and_then(|s| match s {
+                layout::VectorSizing::RatioOnly(r) => Some(r),
+                _ => None,
+            }),
+        ) {
             (None, None, Some(_)) => [0, 0],
             (Some(w), None, Some(ratio)) => [w, (w as f32 / ratio).round() as u32],
             (None, Some(h), Some(ratio)) => [(h as f32 * ratio).round() as u32, h],
@@ -2472,7 +2479,7 @@ pub(crate) fn decode_any_image(bytes: &[u8], ctype: &str, url: &str) -> Option<D
     let source = decode_image_source(bytes, ctype, url)?;
     let mut bitmap = std::sync::Arc::unwrap_or_clone(source.bitmap);
     if source.ratio_only {
-        bitmap.vector_ratio = source.ratio;
+        bitmap.vector_ratio = source.ratio.map(layout::VectorSizing::RatioOnly);
     }
     Some(bitmap)
 }
@@ -2649,6 +2656,13 @@ fn decode_svg_image(
                 .is_none()
         });
     let mut bitmap = crate::svg::rasterize_svg(&doc, svg_id, w, h, font, None);
+    if ratio.is_none() {
+        let length = |name| layout::svg::attr(el, name).and_then(layout::svg::parse_len);
+        bitmap.vector_ratio = Some(layout::VectorSizing::NoRatio {
+            width: length("width"),
+            height: length("height"),
+        });
+    }
     if retain_svg && w.max(h) < SVG_SAMPLE_EDGE {
         bitmap.svg_bytes = Some(bytes.into());
     }
@@ -3160,12 +3174,27 @@ mod image_budget_tests {
     }
 
     #[test]
+    fn sampled_svg_preserves_zero_and_missing_dimensions() {
+        let image = decode_any_image(br#"<svg width="0px"/>"#, "image/svg+xml", "").unwrap();
+        assert_eq!(
+            image.vector_ratio,
+            Some(layout::VectorSizing::NoRatio {
+                width: Some(0.),
+                height: None
+            })
+        );
+    }
+
+    #[test]
     fn standalone_svg_cache_preserves_ratio_and_checks_decoder_and_content() {
         let cache = RasterCache::default();
         let url = "https://example.org/icon";
         let icon = br#"<svg viewBox="0 0 20 10"><rect width="20" height="10" fill="red"/></svg>"#;
         let first = cache.decode(url, icon, true).unwrap();
-        assert_eq!(first.vector_ratio, Some(2.));
+        assert_eq!(
+            first.vector_ratio,
+            Some(layout::VectorSizing::RatioOnly(2.))
+        );
         assert!(std::sync::Arc::ptr_eq(
             &first,
             &cache.decode(url, icon, true).unwrap()
@@ -3173,8 +3202,14 @@ mod image_budget_tests {
         let changed = cache
             .decode(url, br#"<svg viewBox="0 0 10 20"/>"#, true)
             .unwrap();
-        assert_eq!(changed.vector_ratio, Some(0.5));
-        assert_eq!(first.vector_ratio, Some(2.));
+        assert_eq!(
+            changed.vector_ratio,
+            Some(layout::VectorSizing::RatioOnly(0.5))
+        );
+        assert_eq!(
+            first.vector_ratio,
+            Some(layout::VectorSizing::RatioOnly(2.))
+        );
         let mut png = std::io::Cursor::new(Vec::new());
         image::RgbaImage::new(1, 1)
             .write_to(&mut png, image::ImageFormat::Png)

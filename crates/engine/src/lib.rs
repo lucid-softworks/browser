@@ -78,9 +78,8 @@ pub struct Favicon {
 struct DecodedImage {
     /// Lazily filtered half-size raster, shared across paints.
     half: std::sync::OnceLock<std::sync::Arc<DecodedImage>>,
-    /// SVG with a viewBox but neither intrinsic dimension. The sampled
-    /// bitmap size must not become its natural CSS width and height.
-    vector_ratio: Option<f32>,
+    /// Natural SVG dimensions or ratio independent of raster sampling.
+    vector_ratio: Option<layout::VectorSizing>,
     /// Standalone SVG artwork can be redrawn for layout or WebGL without refetching.
     svg_bytes: Option<std::sync::Arc<[u8]>>,
     animation: Option<gif::Playback>,
@@ -106,7 +105,7 @@ struct CanvasBackground {
 type GeneratedImages = HashMap<layout::BoxOrigin, (String, std::sync::Arc<DecodedImage>)>;
 type PageImages = HashMap<dom::NodeId, std::sync::Arc<DecodedImage>>;
 
-fn vector_image_ratios(images: &PageImages) -> HashMap<dom::NodeId, f32> {
+fn vector_image_ratios(images: &PageImages) -> HashMap<dom::NodeId, layout::VectorSizing> {
     images
         .iter()
         .filter_map(|(&id, image)| image.vector_ratio.map(|ratio| (id, ratio)))

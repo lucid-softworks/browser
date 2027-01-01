@@ -72,7 +72,7 @@ pub struct LayoutSnapshot {
     pub naturals: Vec<(usize, f32, f32)>,
     pub generated_sizes: HashMap<String, (f32, f32)>,
     pub animation_samples: HashMap<style::AnimationTarget, style::AnimationSample>,
-    pub vector_ratios: HashMap<dom::NodeId, f32>,
+    pub vector_ratios: HashMap<dom::NodeId, layout::VectorSizing>,
     /// `(node_id, top, right, bottom, left)` per positioned box: the CSSOM *used* inset values
     /// in CSS px. Backs `getComputedStyle(el).top` etc. when the element has a box.
     pub insets: Vec<(usize, f32, f32, f32, f32)>,

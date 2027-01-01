@@ -266,8 +266,21 @@ fn get(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, class: &str) -> 
             }
             // A viewBox-only SVG supplies an aspect ratio, not a natural
             // pixel size. The engine's internal raster is a layout sample.
-            if state.vector_ratios.borrow().contains_key(&id) {
-                return Ok(Num(0.));
+            if let Some(sizing) = state.vector_ratios.borrow().get(&id) {
+                let px = match *sizing {
+                    layout::VectorSizing::RatioOnly(_) => None,
+                    layout::VectorSizing::NoRatio {
+                        width: w,
+                        height: h,
+                    } => {
+                        if width {
+                            w
+                        } else {
+                            h
+                        }
+                    }
+                };
+                return Ok(Num(px.unwrap_or_default() as f64));
             }
             let (w, h) = state
                 .image_natural

@@ -122,6 +122,8 @@ pub struct PaintStyle {
     pub is_svg: bool,
     /// An SVG with an intrinsic ratio but neither intrinsic dimension.
     pub svg_ratio_only: bool,
+    /// A sampled vector image whose raster proportions have no CSS meaning.
+    pub svg_no_ratio: bool,
     /// Ratio for sizing an image with one percentage dimension and one auto dimension.
     pub auto_image_ratio: Option<f32>,
     /// Draw an underline under text runs (`text-decoration: underline`).
@@ -262,6 +264,7 @@ impl Default for PaintStyle {
             is_iframe: false,
             is_svg: false,
             svg_ratio_only: false,
+            svg_no_ratio: false,
             auto_image_ratio: None,
             underline: false,
             underline_style: Default::default(),
