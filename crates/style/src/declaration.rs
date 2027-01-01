@@ -1063,6 +1063,108 @@ fn template_areas(mut input: &str, allow_sizes: bool) -> Option<(GridAreas, Vec<
     Some((areas, tracks))
 }
 
+/// Normalize a standalone list of area strings, preserving name case.
+pub fn serialize_grid_areas(value: &str) -> Option<String> {
+    if value.trim().eq_ignore_ascii_case("none") {
+        return Some("none".into());
+    }
+    template_areas(value, false)?;
+    let mut rows = Vec::new();
+    let mut rest = value.trim();
+    while !rest.is_empty() {
+        let (body, tail) = rest[1..].split_once(rest.chars().next()?)?;
+        let cells = body
+            .split_whitespace()
+            .map(|name| {
+                if name.bytes().all(|b| b == b'.') {
+                    "."
+                } else {
+                    name
+                }
+            })
+            .collect::<Vec<_>>();
+        rows.push(format!("\"{}\"", cells.join(" ")));
+        rest = tail.trim_start();
+    }
+    Some(rows.join(" "))
+}
+
+pub fn serialize_grid_auto_flow(value: &str) -> Option<&'static str> {
+    match value
+        .to_ascii_lowercase()
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["row"] => Some("row"),
+        ["column"] => Some("column"),
+        ["dense"] | ["row", "dense"] | ["dense", "row"] => Some("dense"),
+        ["column", "dense"] | ["dense", "column"] => Some("column dense"),
+        _ => None,
+    }
+}
+
+/// Preserve relative dimensions at specified-value time. At computed-value
+/// time resolve lengths while retaining percentages and the minmax grammar.
+pub fn serialize_grid_auto_tracks(value: &str, font_size: Option<f32>) -> Option<String> {
+    let tokens = tokenize_paren_aware(&value.to_ascii_lowercase());
+    if tokens.is_empty() {
+        return None;
+    }
+    let breadth = |token: &str, flex: bool, intrinsic: bool| -> Option<String> {
+        let t = token.trim();
+        if intrinsic && matches!(t, "auto" | "min-content" | "max-content") {
+            return Some(t.into());
+        }
+        let quantity = math::parse(t, math::Metrics::current(font_size.unwrap_or(16.)))?;
+        let calculated = t.contains('(');
+        let computed = match quantity {
+            math::Quantity::Length(length, pct) if calculated || (length >= 0. && pct >= 0.) => {
+                if pct == 0. && !t.contains('%') {
+                    px(length.max(0.) as f32)
+                } else if length == 0. {
+                    format!("{}%", num(pct.max(0.) as f32))
+                } else {
+                    InsetValue::Calc {
+                        pct: pct as f32,
+                        px: length as f32,
+                    }
+                    .serialize_specified()
+                }
+            }
+            math::Quantity::Flex(f) if flex && f >= 0. => format!("{}fr", num(f as f32)),
+            math::Quantity::Scalar(0.) if !calculated => return Some("0px".into()),
+            _ => return None,
+        };
+        Some(if font_size.is_some() {
+            computed
+        } else {
+            t.into()
+        })
+    };
+    let mut result = Vec::new();
+    for t in &tokens {
+        let normalized =
+            if let Some(body) = t.strip_prefix("minmax(").and_then(|s| s.strip_suffix(')')) {
+                let (min, max) = split_first_comma(body);
+                format!(
+                    "minmax({}, {})",
+                    breadth(min, false, true)?,
+                    breadth(max?, true, true)?
+                )
+            } else if let Some(body) = t
+                .strip_prefix("fit-content(")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                format!("fit-content({})", breadth(body, false, false)?)
+            } else {
+                breadth(t, true, true)?
+            };
+        result.push(normalized);
+    }
+    Some(result.join(" "))
+}
+
 /// Parse a single grid track size token.
 pub(crate) fn parse_track_size(tok: &str) -> Option<TrackSize> {
     parse_track_size_fs(tok, 16.)
@@ -2157,6 +2259,9 @@ pub(crate) fn apply_declaration(
                 .insert(alias.to_string(), computed.clone());
         }
         style.extra_properties.insert(prop.to_string(), computed);
+    }
+    if prop.starts_with("grid-") {
+        crate::grid_lines::remember(style, parent, prop, val);
     }
     match prop {
         "contain-intrinsic-width" => {
@@ -3564,8 +3669,25 @@ pub(crate) fn apply_declaration(
         "caption-side" => style.caption_side_bottom = val.trim().eq_ignore_ascii_case("bottom"),
 
         // --- Grid ---
-        "grid-auto-rows" => style.grid_auto_rows = parse_track_list_fs(val, style.font_size),
-        "grid-auto-columns" => style.grid_auto_columns = parse_track_list_fs(val, style.font_size),
+        "grid-auto-rows" | "grid-auto-columns" => {
+            let computed = match val.trim() {
+                "inherit" => parent.get_property(prop),
+                "initial" | "unset" | "revert" | "revert-layer" => "auto".into(),
+                _ => {
+                    let Some(value) = serialize_grid_auto_tracks(val, Some(style.font_size)) else {
+                        return;
+                    };
+                    value
+                }
+            };
+            let tracks = parse_track_list_fs(&computed, style.font_size);
+            if prop == "grid-auto-columns" {
+                style.grid_auto_columns = tracks;
+            } else {
+                style.grid_auto_rows = tracks;
+            }
+            style.extra_properties.insert(prop.into(), computed);
+        }
         "grid-template" | "grid" => {
             if let Some((rows, cols)) = val.split_once('/') {
                 let c = parse_track_list_fs(cols, style.font_size);
@@ -3594,8 +3716,12 @@ pub(crate) fn apply_declaration(
         "grid-template-areas" => {
             if val.trim().eq_ignore_ascii_case("none") {
                 style.grid_areas = None;
+                style.extra_properties.remove(prop);
             } else if let Some((areas, _)) = template_areas(val, false) {
                 style.grid_areas = Some(areas.into());
+                if let Some(value) = serialize_grid_areas(val) {
+                    style.extra_properties.insert(prop.into(), value);
+                }
             }
         }
         "grid-lanes-direction" | "grid-lanes-pack" => {
@@ -3640,14 +3766,15 @@ pub(crate) fn apply_declaration(
         }
         "grid-auto-flow" => {
             let value = val.trim().to_ascii_lowercase();
-            let fields = value.split_ascii_whitespace().collect::<Vec<_>>();
-            let flow = match fields.as_slice() {
-                ["inherit"] => parent.get_property(prop),
-                ["row" | "initial" | "unset" | "revert" | "revert-layer"] => "row".into(),
-                ["column"] => "column".into(),
-                ["dense"] | ["row", "dense"] | ["dense", "row"] => "dense".into(),
-                ["column", "dense"] | ["dense", "column"] => "column dense".into(),
-                _ => return,
+            let flow = match value.as_str() {
+                "inherit" => parent.get_property(prop),
+                "initial" | "unset" | "revert" | "revert-layer" => "row".into(),
+                _ => {
+                    let Some(flow) = serialize_grid_auto_flow(&value) else {
+                        return;
+                    };
+                    flow.into()
+                }
             };
             style.extra_properties.insert(prop.into(), flow);
         }

@@ -22,6 +22,7 @@ mod display;
 mod effects;
 pub use display::display_value;
 mod filters;
+mod grid_lines;
 pub use filters::{serialize_filter, ColorMatrix};
 mod font_face;
 pub use font_face::font_face_range;
@@ -57,7 +58,8 @@ pub use colors::system_color;
 pub use computed_style::*;
 pub use declaration::{
     canvas_font, parse_font_shorthand, parse_grid_lanes_direction, parse_place_content,
-    selected_image_source, FontShorthand, MAX_GRID_TRACKS,
+    selected_image_source, serialize_grid_areas, serialize_grid_auto_flow,
+    serialize_grid_auto_tracks, FontShorthand, MAX_GRID_TRACKS,
 };
 pub use lengths::*;
 pub use parse_props::serialize_box_shadow;
@@ -4262,6 +4264,34 @@ mod tests {
         );
         assert_eq!(cs.get_property("flex-basis"), "min-content");
         assert_eq!(cs.get_property("flex-flow"), "column wrap-reverse");
+    }
+
+    #[test]
+    fn grid_auto_tracks_preserve_percentages_and_compute_relative_lengths() {
+        let tracks = "1fr minmax(2em, 4%) fit-content(calc(2em - 60px))";
+        assert_eq!(
+            serialize_grid_auto_tracks(tracks, None).as_deref(),
+            Some(tracks)
+        );
+        assert_eq!(
+            serialize_grid_auto_tracks(tracks, Some(20.)).as_deref(),
+            Some("1fr minmax(40px, 4%) fit-content(0px)")
+        );
+        for invalid in [
+            "none",
+            "-1px",
+            "minmax(2fr, 1px)",
+            "fit-content(auto)",
+            "repeat(3, 10px)",
+            "1px [a]",
+        ] {
+            assert_eq!(serialize_grid_auto_tracks(invalid, None), None, "{invalid}");
+        }
+        assert_eq!(
+            serialize_grid_areas("'A  ...' 'B   C'").as_deref(),
+            Some(r#""A ." "B C""#)
+        );
+        assert_eq!(serialize_grid_auto_flow("dense row"), Some("dense"));
     }
 
     #[test]

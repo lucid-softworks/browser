@@ -2298,7 +2298,8 @@ pub(crate) fn compute_element_style<'a>(
     // These CSSOM-only entries are non-inherited; `extra_properties` otherwise begins as the
     // inherited text-property set.
     style.extra_properties.retain(|name, _| {
-        !name.starts_with("animation-")
+        !crate::grid_lines::AREA_LINES.contains(&name.as_str())
+            && !name.starts_with("animation-")
             && !matches!(
                 name.as_str(),
                 "filter"
@@ -2306,6 +2307,9 @@ pub(crate) fn compute_element_style<'a>(
                     | "grid-template-rows"
                     | "height"
                     | "grid-auto-flow"
+                    | "grid-auto-rows"
+                    | "grid-auto-columns"
+                    | "grid-template-areas"
                     | "grid-lanes-direction"
                     | "grid-lanes-pack"
                     | "background-origin"

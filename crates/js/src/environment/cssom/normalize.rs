@@ -137,6 +137,20 @@ pub(super) fn font_size_adjust(value: &str) -> Option<String> {
 }
 
 pub(super) fn value(name: &str, v: &str) -> String {
+    if !wide(v) && !substitutions(v) {
+        match name {
+            "grid-auto-rows" | "grid-auto-columns" => {
+                return style::serialize_grid_auto_tracks(v, None).unwrap_or_default()
+            }
+            "grid-auto-flow" => {
+                return style::serialize_grid_auto_flow(v)
+                    .unwrap_or_default()
+                    .into()
+            }
+            "grid-template-areas" => return style::serialize_grid_areas(v).unwrap_or_default(),
+            _ => {}
+        }
+    }
     if v.to_ascii_lowercase().starts_with("calc-size(") && !substitutions(v) {
         return size::serialize(name, &v.to_ascii_lowercase()).unwrap_or_default();
     }

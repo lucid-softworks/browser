@@ -941,6 +941,10 @@ impl ComputedStyle {
                 Some(value) => value.serialize_specified(),
             },
             "grid-auto-flow" => "row".into(),
+            "grid-area" | "grid-row" | "grid-column" => crate::grid_lines::shorthand(self,&name),
+            "grid-row-start" | "grid-row-end" | "grid-column-start" | "grid-column-end" => "auto".into(),
+            "grid-auto-rows" | "grid-auto-columns" => "auto".into(),
+            "grid-template-areas" => "none".into(),
             "grid-template-columns" => tracks_str(&self.grid_template_columns),
             "grid-template-rows" => tracks_str(&self.grid_template_rows),
 
