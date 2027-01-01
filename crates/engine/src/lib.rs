@@ -289,6 +289,9 @@ pub struct Engine {
     /// The node currently under the pointer (most recent `dispatch_move` hit). Used so hover events
     /// (mouseover/out, mouseenter/leave) fire only on transitions. Cleared on navigation.
     hovered_node: Option<dom::NodeId>,
+    /// Last pointer location in viewport pixels and the scroll offset used for its hit test.
+    pointer_position: Option<(f32, f32)>,
+    pointer_scroll: (f32, f32),
     /// Observations fire on first delivery, intersection changes and ratio threshold crossings.
     prev_intersecting: HashMap<(u64, usize), (bool, usize)>,
     /// ResizeObserver change-tracking: last reported (width, height) per (observerId, nodeId). A RO
@@ -3141,6 +3144,33 @@ mod tests {
                 if tag == "BODY" { "true" } else { "false" }
             );
         }
+    }
+
+    #[test]
+    fn stationary_pointer_changes_hover_after_scrolling_without_a_mousemove() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}div{height:200px}div:hover{background:lime}</style>
+            <div id=a></div><div id=b></div><script>
+            window.events=[];
+            for(const name of ['mouseenter','mouseleave','mousemove'])
+              for(const item of document.querySelectorAll('div'))
+                item.addEventListener(name,()=>events.push(item.id+name));
+            </script>"#,
+            "scroll_hover.html",
+            300,
+            200,
+        );
+        e.dispatch_move(10., 20.);
+        e.render();
+        e.scroll_at(10., 20., 200.);
+        e.render();
+        assert_eq!(px_at(&e, 10, 20), (0, 255, 0));
+        assert_eq!(
+            e.console_eval("events.join()"),
+            "amouseenter,amousemove,amouseleave,bmouseenter"
+        );
+        e.render();
+        assert_eq!(e.console_eval("events.length"), "4");
     }
 
     #[test]

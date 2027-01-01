@@ -416,6 +416,8 @@ impl Engine {
             focused_node: None,
             focus_value: None,
             hovered_node: None,
+            pointer_position: None,
+            pointer_scroll: (0., 0.),
             prev_intersecting: HashMap::new(),
             prev_size: HashMap::new(),
             frame_cb: None,
@@ -888,6 +890,7 @@ impl Engine {
         self.focused_node = None; // a new page has no focused field
         self.focus_value = None;
         self.hovered_node = None; // and nothing is hovered
+        self.pointer_position = None;
         self.prev_intersecting.clear(); // observer change-tracking is per-page
         self.prev_size.clear();
         self.frame_renderers.clear();
@@ -2870,16 +2873,7 @@ impl Engine {
         (base, layers)
     }
 
-    fn paint_frame(&mut self, pixels: Vec<u8>, mut layers: Option<&mut PageLayers>) -> Framebuffer {
-        self.poll_lazy_images();
-        self.framebuffer = None;
-        let _host = self.js_context.enter();
-        let _style_prefs = StylePreferenceGuard::enter(self);
-        let dw = ((self.vp_w as f32) * self.scale).round().max(1.0) as u32;
-        let dh = ((self.vp_h as f32) * self.scale).round().max(1.0) as u32;
-        // No engine inset: page paints flush at (0,0); margin/padding come from CSS.
-        let header_h = 0.0;
-
+    fn prepare_paint_layout(&mut self, dw: u32, dh: u32, header_h: f32) -> (bool, bool) {
         // Expensive: cascade + layout (cached across scrolls / repeated renders at this size).
         // When the layout was actually (re)built (first paint, viewport resize, or a DOM mutation
         // invalidated the cache), push the fresh rects to the JS Session so element-geometry reads
@@ -2891,6 +2885,7 @@ impl Engine {
             self.scroll_x = cache.clamp_scroll_x(self.scroll_x);
             let dx = self.scroll_x - cache.fixed_scroll_x;
             let y = cache.clamp_scroll_y(self.scroll_y);
+            self.scroll_y = y;
             let dy = y - cache.fixed_scroll_y;
             if dx == 0. && dy == 0. {
                 return false;
@@ -2937,6 +2932,36 @@ impl Engine {
                     layout::HitRegions::from_layout(&cache.root, inv),
                     cache.script_scroll_y,
                 );
+            }
+        }
+
+        (layout_changed, element_scroll_changed)
+    }
+
+    fn paint_frame(&mut self, pixels: Vec<u8>, mut layers: Option<&mut PageLayers>) -> Framebuffer {
+        self.poll_lazy_images();
+        self.framebuffer = None;
+        let _host = self.js_context.enter();
+        let _style_prefs = StylePreferenceGuard::enter(self);
+        let dw = ((self.vp_w as f32) * self.scale).round().max(1.0) as u32;
+        let dh = ((self.vp_h as f32) * self.scale).round().max(1.0) as u32;
+        // No engine inset: page paints flush at (0,0); margin/padding come from CSS.
+        let header_h = 0.0;
+
+        let (mut layout_changed, element_scrolled) = self.prepare_paint_layout(dw, dh, header_h);
+        // Scroll moves content under a stationary pointer. Re-hit-test after
+        // clamping and translating fixed, sticky and scrollable descendants.
+        // A boundary event can change style or DOM, so refresh geometry once.
+        if let Some((x, y)) = self.pointer_position {
+            let scroll = (self.scroll_x, self.scroll_y);
+            if element_scrolled || scroll != self.pointer_scroll {
+                self.pointer_scroll = scroll;
+                if let Some(session) = &self.session {
+                    session.set_viewport_scroll(scroll.0 / self.scale, scroll.1 / self.scale);
+                }
+                if self.update_hover(x, y, false) {
+                    layout_changed |= self.prepare_paint_layout(dw, dh, header_h).0;
+                }
             }
         }
 

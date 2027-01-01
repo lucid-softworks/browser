@@ -760,6 +760,12 @@ impl Engine {
         if let Some((generation, node, cx, cy)) = self.frame_mouse_target(x, y) {
             return self.send_mouse("mousemove", Some(generation), node, cx, cy);
         }
+        self.pointer_position = Some((x, y));
+        self.pointer_scroll = (self.scroll_x, self.scroll_y);
+        self.update_hover(x, y, true)
+    }
+
+    pub(crate) fn update_hover(&mut self, x: f32, y: f32, moved: bool) -> bool {
         self.sync_script_focus();
         let _host = self.js_context.enter();
         // Text runs belong to their enclosing element. Non-bubbling enter
@@ -801,7 +807,9 @@ impl Engine {
         if let Some(n) = node {
             run(session, n.0, "mouseover", true);
             run(session, n.0, "mouseenter", false);
-            run(session, n.0, "mousemove", true);
+            if moved {
+                run(session, n.0, "mousemove", true);
+            }
         }
 
         self.hovered_node = node;
