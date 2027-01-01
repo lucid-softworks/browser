@@ -285,6 +285,33 @@ impl Engine {
         }
     }
 
+    /// Dispatch both axes as one cancelable wheel event before the default
+    /// action. Shell input is in device pixels, DOM deltas are CSS pixels.
+    pub fn wheel_at(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+        if self.layout_cache.is_none() && self.session.is_some() {
+            self.render();
+        }
+        let css = |v: f32| f64::from(v / self.scale);
+        let target = self
+            .frame_mouse_target(x, y)
+            .map(|(frame, node, cx, cy)| (Some(frame), node, (cx, cy)))
+            .or_else(|| {
+                self.mouse_target(x, y)
+                    .map(|node| (None, node, (css(x), css(y))))
+            });
+        if let (Some(session), Some((frame, node, position))) = (&self.session, target) {
+            let (mut snapshot, lines, allowed) =
+                session.dispatch_wheel(frame, node.0, position, (css(dx), css(dy)));
+            snapshot.prune_invalid();
+            self.adopt_frame_snapshot(snapshot, lines);
+            if !allowed {
+                return;
+            }
+        }
+        self.scroll_horizontal_at(x, y, dx);
+        self.scroll_at(x, y, dy);
+    }
+
     /// Scroll the innermost movable container under the pointer, chaining to the
     /// viewport at its limits. Coordinates and delta are in device pixels.
     pub fn scroll_at(&mut self, x: f32, y: f32, dy: f32) {

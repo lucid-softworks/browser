@@ -3435,6 +3435,34 @@ mod tests {
     }
 
     #[test]
+    fn wheel_dispatches_both_axes_before_default_scroll() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0;height:5000px}div{height:500px}</style><div id="target"></div><script>
+window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefault();seen.push([e.type,e.constructor.name,e.clientX,e.clientY,e.deltaX,e.deltaY,e.deltaMode,e.cancelable,e.defaultPrevented,e.isTrusted,e.target.id].join('|'))},{passive:false});
+</script>"#,
+            "wheel-default.html",
+            300,
+            200,
+        );
+        e.set_viewport(300, 200, 2.);
+        e.render();
+        e.wheel_at(40., 60., 14., 320.);
+        e.render();
+        assert_eq!(
+            e.console_eval("seen[0]"),
+            "wheel|WheelEvent|20|30|7|160|0|true|true|true|target"
+        );
+        assert_eq!(e.scroll_y, 0.);
+        e.wheel_at(40., 60., 14., 320.);
+        e.render();
+        assert_eq!(
+            e.console_eval("seen[1]"),
+            "wheel|WheelEvent|20|30|7|160|0|true|false|true|target"
+        );
+        assert_eq!(e.scroll_y, 320.);
+    }
+
+    #[test]
     fn wheel_scroll_chains_at_container_limits() {
         let mut e = load_rendered(
             r#"<html><body style="margin:0">

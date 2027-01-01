@@ -1324,6 +1324,10 @@ fn perform_actions(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult
         // Current pointer position in CSS px (viewport-relative); shared across pointer sources.
         let mut px = 0f64;
         let mut py = 0f64;
+        let wheel_only = ticks
+            .iter()
+            .flatten()
+            .all(|a| matches!(a, Action::Wheel { .. }));
         for tick in ticks {
             for action in tick {
                 let item = match action {
@@ -1355,9 +1359,8 @@ fn perform_actions(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult
                                 "Scroll origin outside viewport",
                             ));
                         }
-                        s.engine.scroll_at(x * s.scale, y * s.scale, dy * s.scale);
                         s.engine
-                            .scroll_horizontal_at(x * s.scale, y * s.scale, dx * s.scale);
+                            .wheel_at(x * s.scale, y * s.scale, dx * s.scale, dy * s.scale);
                         // Commit the clamped viewport offset before the next tick.
                         s.engine.render();
                         continue;
@@ -1407,8 +1410,9 @@ fn perform_actions(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult
                 }
             }
         }
-        // Let event handlers' microtasks/timers settle so the test observes the result.
-        for _ in 0..5 {
+        // A wheel already commits the viewport above. Yield to the driver
+        // after one rendering opportunity instead of running extra frames.
+        for _ in 0..if wheel_only { 1 } else { 5 } {
             s.engine.tick();
         }
         Ok(Json::Null)

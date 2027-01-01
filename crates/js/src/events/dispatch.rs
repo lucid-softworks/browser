@@ -326,6 +326,24 @@ pub(crate) fn message(ctx: &mut Ctx, target: &Value, init: &Value) -> Js {
     dispatch_with_trust(ctx, target, &event, true)
 }
 
+pub(crate) fn wheel(ctx: &mut Ctx, target: &Value, (x, y): (f64, f64), (dx, dy): (f64, f64)) -> Js {
+    let init = crate::environment::object(
+        ctx,
+        &[
+            ("bubbles", Bool(true)),
+            ("cancelable", Bool(true)),
+            ("composed", Bool(true)),
+            ("clientX", Num(x)),
+            ("clientY", Num(y)),
+            ("deltaX", Num(dx)),
+            ("deltaY", Num(dy)),
+            ("deltaMode", Num(0.)),
+        ],
+    )?;
+    let event = construct(ctx, "WheelEvent", "wheel", &init)?;
+    dispatch_with_trust(ctx, target, &event, true)
+}
+
 pub(crate) fn animation(ctx: &mut Ctx, target: &Value, change: &style::AnimationEvent) -> Js {
     let init = crate::environment::object(
         ctx,
