@@ -265,7 +265,11 @@ pub fn ease(x: f32, name: &str) -> f32 {
     let (mut lo, mut hi) = (0., 1.);
     for _ in 0..16 {
         let t = (lo + hi) * 0.5;
-        if cubic(x1, x2, t) < x {
+        let point = cubic(x1, x2, t);
+        if point == x {
+            return cubic(y1, y2, t);
+        }
+        if point < x {
             lo = t;
         } else {
             hi = t;

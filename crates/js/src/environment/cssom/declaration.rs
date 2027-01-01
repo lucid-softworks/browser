@@ -2,11 +2,19 @@ use super::*;
 use block::{Block, Kind};
 
 /// CSS Transitions matches the last applicable property and repeats the other lists.
-fn transition_timing(before: &style::ComputedStyle, name: &str) -> Option<(f64, f64, String)> {
+fn transition_timing(
+    before: &style::ComputedStyle,
+    block: &Block,
+    name: &str,
+) -> Option<(f64, f64, String, bool)> {
     let get = |key: &str, default: &str| {
-        before
-            .extra_properties
+        // Timing comes from the after-change style. Inline transition
+        // controls can change between the last style flush and this write.
+        block
+            .entries
             .get(key)
+            .map(|(v, _)| v)
+            .or_else(|| before.extra_properties.get(key))
             .cloned()
             .unwrap_or_else(|| default.to_string())
     };
@@ -30,8 +38,14 @@ fn transition_timing(before: &style::ComputedStyle, name: &str) -> Option<(f64, 
             .map(|n| n * 1000.)
     };
     let (duration, delay) = (ms("transition-duration")?, ms("transition-delay")?);
-    (duration > 0. && duration + delay > 0.)
-        .then(|| (duration, delay, pick("transition-timing-function", "ease")))
+    (duration > 0. && duration + delay > 0.).then(|| {
+        (
+            duration,
+            delay,
+            pick("transition-timing-function", "ease"),
+            pick("transition-behavior", "normal") == "allow-discrete",
+        )
+    })
 }
 
 struct Declaration {
@@ -82,7 +96,9 @@ impl Declaration {
             let mut transitions = Vec::new();
             if let Some(node) = wrappers::node_id(ctx, &id) {
                 before_change_style(&host_state(ctx), node, |before| {
-                    if !before.extra_properties.contains_key("transition-duration") {
+                    if !before.extra_properties.contains_key("transition-duration")
+                        && !block.entries.contains_key("transition-duration")
+                    {
                         return;
                     }
                     let previous = self.cache.borrow();
@@ -95,7 +111,7 @@ impl Declaration {
                         {
                             continue;
                         }
-                        if let Some(timing) = transition_timing(before, name) {
+                        if let Some(timing) = transition_timing(before, &block, name) {
                             let from = before.get_property(name);
                             if !from.is_empty() && &from != to {
                                 transitions.push((name, from, to, timing));
