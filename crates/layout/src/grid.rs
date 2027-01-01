@@ -1630,6 +1630,18 @@ pub(crate) fn layout_grid(
         let reverse = reversed_axis(s, true) != reversed_axis(&cs, true);
         let contributions =
             subgrid_column_sizes(sub, s, p.col_span, cs.column_gap, styles, measurer);
+        // Before packing, an auto-placed subgrid can contribute its
+        // largest edge requirement to any lane, including an empty lane.
+        if column_lanes && placement_to_cell(x_placement(s), explicit_cols).0.is_none() {
+            let (min, max) = contributions
+                .iter()
+                .fold((0f32, 0f32), |(a, b), &(lo, hi)| (a.max(lo), b.max(hi)));
+            for (lo, hi) in minima.iter_mut().zip(&mut maxima) {
+                *lo = lo.max(min);
+                *hi = hi.max(max);
+            }
+            continue;
+        }
         for (local, (min, max)) in contributions.into_iter().enumerate() {
             let index = p.col
                 + if reverse {
@@ -3970,6 +3982,20 @@ pub(crate) fn resolve_row_heights(
                         first + last
                     })
                     .fold(f32::NEG_INFINITY, f32::max);
+                if lane_rows.is_some_and(|grid| {
+                    let placement = if grid.writing_mode == style::WritingMode::HorizontalTb {
+                        sub.grid_row
+                    } else {
+                        sub.grid_column
+                    };
+                    placement_to_cell(placement, num).0.is_none()
+                }) {
+                    auto_lane_height = auto_lane_height.max(largest_extra);
+                } else {
+                    content_rows[r] = content_rows[r].max(m.top + p.top + b.top + half);
+                    content_rows[r + span - 1] =
+                        content_rows[r + span - 1].max(m.bottom + p.bottom + b.bottom + half);
+                }
                 let mut lane_minimum = 0f32;
                 let mut cursor = 0;
                 for item in child.children.iter().filter(|c| !is_out_of_flow(c, styles)) {
