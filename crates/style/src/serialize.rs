@@ -192,22 +192,24 @@ pub(crate) fn size_constraint_str(c: SizeConstraint) -> String {
     }
 }
 
-/// Serialize four edges the way `getComputedStyle` returns the shorthand: collapsed when sides are
-/// equal, otherwise the full `top right bottom left` form.
+/// Serialize four edges the way `getComputedStyle` returns the shorthand.
 pub(crate) fn edges_str(e: Edges) -> String {
-    if e.top == e.right && e.right == e.bottom && e.bottom == e.left {
-        px(e.top)
-    } else if e.top == e.bottom && e.left == e.right {
-        format!("{} {}", px(e.top), px(e.right))
+    sides_str([e.top, e.right, e.bottom, e.left].map(px))
+}
+
+/// Serialize top, right, bottom and left values, omitting those the shorthand implies.
+pub(crate) fn sides_str(sides: [String; 4]) -> String {
+    let [top, right, bottom, left] = &sides;
+    let count = if left != right {
+        4
+    } else if bottom != top {
+        3
+    } else if right != top {
+        2
     } else {
-        format!(
-            "{} {} {} {}",
-            px(e.top),
-            px(e.right),
-            px(e.bottom),
-            px(e.left)
-        )
-    }
+        1
+    };
+    sides[..count].join(" ")
 }
 
 pub(crate) fn track_str(t: TrackSize) -> String {
