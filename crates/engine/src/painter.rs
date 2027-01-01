@@ -257,8 +257,10 @@ pub(crate) fn xf_rect(xf: &Affine, x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect {
         x: lx.round() as i32,
         y: ty.round() as i32,
-        w: (rx - lx).round() as i32,
-        h: (by - ty).round() as i32,
+        // Adjacent grid areas must snap their shared edge to the same
+        // pixel, including when the track width is fractional.
+        w: (rx.round() as i32).saturating_sub(lx.round() as i32),
+        h: (by.round() as i32).saturating_sub(ty.round() as i32),
     }
 }
 
@@ -3643,4 +3645,17 @@ fn baseline_splits_leading_around_rounded_font_metrics() {
     assert_eq!(text_baseline(&Font, 16., None), 15.);
     assert_eq!(text_baseline(&Font, 16., Some(23.)), 17.);
     assert_eq!(text_baseline(&Font, 16., Some(15.)), 13.);
+}
+
+#[test]
+fn fractional_grid_rectangles_share_device_pixel_edges() {
+    let transform = Affine::translate(8., 0.);
+    let third = 100. / 3.;
+    let mut edge = 8;
+    for i in 0..3 {
+        let rect = xf_rect(&transform, i as f32 * third, 0., third, 100.);
+        assert_eq!(rect.x, edge);
+        edge += rect.w;
+    }
+    assert_eq!(edge, 108);
 }
