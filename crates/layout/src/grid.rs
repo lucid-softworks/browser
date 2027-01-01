@@ -2171,12 +2171,8 @@ pub(crate) fn layout_grid(
     }
     // Min-content sizing has no free space to distribute to tracks.
     // Percentages still refer to the grid's content box.
-    let min_constraint = !vertical
-        && cs.width_min_content
-        && !row_lanes
-        && !subgrid[0]
-        && !constrained_repeat
-        && clamp_width(boxx, 0., content.width, styles) == 0.;
+    let min_constraint =
+        !vertical && cs.width_min_content && !row_lanes && !subgrid[0] && !constrained_repeat;
     if min_constraint {
         for track in &mut col_tracks {
             if let style::TrackSize::Pct(p) = *track {
@@ -2189,7 +2185,9 @@ pub(crate) fn layout_grid(
         && cs.width_pct.is_none()
         && x_baselines.iter().any(Option::is_some);
     let available = if min_constraint {
-        0.
+        // The minimum constraint provides a definite lower bound on
+        // available space even when preferred width is min-content.
+        clamp_width(boxx, 0., content.width, styles)
     } else if baseline_sized && !flexible && !stretch {
         // A shrink-to-fit float's preferred size includes the baseline
         // adjustment, even when the sizing function has a zero floor.
