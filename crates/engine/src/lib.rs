@@ -1978,6 +1978,26 @@ mod tests {
     }
 
     #[test]
+    fn blurred_text_shadow_spreads_glyph_coverage_and_respects_clipping() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0;background:white;color:white}
+            div{width:40px;overflow:hidden;font:32px/50px sans-serif;text-shadow:16px 0 6px red}
+            </style><div>M</div>"#,
+            "blurred_text_shadow.html",
+            100,
+            60,
+        );
+        let frame = e.render();
+        let pixels = frame.pixels.chunks_exact(4);
+        assert!(pixels
+            .clone()
+            .any(|p| p[0] == 255 && p[1] < 220 && p[1] == p[2]));
+        assert!(pixels
+            .enumerate()
+            .all(|(i, p)| i % 100 < 40 || p[..3] == [255; 3]));
+    }
+
+    #[test]
     fn gradient_layers_keep_their_individual_painting_areas() {
         let mut e = load_rendered(
             r#"<!doctype html><style>body{margin:0}

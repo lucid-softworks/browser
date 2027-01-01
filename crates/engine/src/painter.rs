@@ -1142,30 +1142,45 @@ pub(crate) fn paint_box_opacity(
                 let shortened = ellipsis_end
                     .filter(|end| dx + content.width * sx > *end)
                     .map(|end| ellipsize(s, end - dx, &font, fs, b.style.letter_spacing * scale));
-                // Hard-edged shadows share the run's glyphs and advances.
-                // Blurred layers require a separate mask compositor.
                 if let Some(layers) = &b.style.text_shadows {
-                    for shadow in layers.iter().rev().filter(|s| s.blur == 0.) {
+                    for shadow in layers.iter().rev() {
                         let c = shadow.color;
-                        draw_run_with_fill(
-                            fb,
-                            &font,
-                            shortened.as_deref().unwrap_or(s),
-                            x + shadow.dx * scale,
-                            baseline + shadow.dy * scale,
-                            fs,
-                            Color {
-                                r: c.r,
-                                g: c.g,
-                                b: c.b,
-                                a: scale_alpha(c.a, opacity),
-                            },
-                            font.synthetic_bold(),
-                            b.style.italic,
-                            b.style.letter_spacing * scale,
-                            None,
-                            None,
-                        );
+                        let tint = Color {
+                            r: c.r,
+                            g: c.g,
+                            b: c.b,
+                            a: scale_alpha(c.a, opacity),
+                        };
+                        let left = x + shadow.dx * scale;
+                        let base = baseline + shadow.dy * scale;
+                        let draw = |fb: &mut Framebuffer, x, y, color| {
+                            draw_run_with_fill(
+                                fb,
+                                &font,
+                                shortened.as_deref().unwrap_or(s),
+                                x,
+                                y,
+                                fs,
+                                color,
+                                font.synthetic_bold(),
+                                b.style.italic,
+                                b.style.letter_spacing * scale,
+                                None,
+                                None,
+                            );
+                        };
+                        if shadow.blur > 0. {
+                            paint_blurred_text(
+                                fb,
+                                (left, base),
+                                (content.width * sx, fs),
+                                shadow.blur * scale * 0.5,
+                                tint,
+                                draw,
+                            );
+                        } else {
+                            draw(fb, left, base, tint);
+                        }
                     }
                 }
                 let mut underline = b
@@ -1594,6 +1609,49 @@ pub(crate) fn paint_box_opacity(
     }
     if let Some((mask, gradient, dst)) = mask {
         mask.composite_mask(fb, gradient, dst);
+    }
+}
+
+// Blur glyph coverage before tinting. Include a halo outside the clip
+// so a clipped glyph can still cast a shadow into the visible region.
+fn paint_blurred_text(
+    fb: &mut Framebuffer,
+    (left, baseline): (f32, f32),
+    (advance, em): (f32, f32),
+    sigma: f32,
+    color: Color,
+    draw: impl FnOnce(&mut Framebuffer, f32, f32, Color),
+) {
+    if color.a == 0 || sigma <= 0. {
+        return;
+    }
+    let sigma = sigma.min(128.);
+    let halo = (3. * sigma).ceil();
+    let x = (left - em - halo).floor().max(-halo);
+    let y = (baseline - 1.5 * em - halo).floor().max(-halo);
+    let right = (left + advance + em + halo)
+        .ceil()
+        .min(fb.width as f32 + halo);
+    let bottom = (baseline + em + halo).ceil().min(fb.height as f32 + halo);
+    let (w, h) = ((right - x) as u32, (bottom - y) as u32);
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 16 * 1024 * 1024 {
+        return;
+    }
+    let mut mask = Framebuffer::new(w, h);
+    draw(&mut mask, left - x, baseline - y, Color::WHITE);
+    let coverage = image::GrayImage::from_fn(w, h, |i, j| {
+        image::Luma([mask.pixels[((j * w + i) * 4) as usize]])
+    });
+    let blurred = if sigma <= 3. {
+        image::imageops::blur(&coverage, sigma)
+    } else {
+        image::imageops::fast_blur(&coverage, sigma)
+    };
+    fb.finish_paint();
+    for (i, j, pixel) in blurred.enumerate_pixels() {
+        if pixel[0] != 0 {
+            fb.blend_coverage(x as i32 + i as i32, y as i32 + j as i32, pixel[0], color);
+        }
     }
 }
 
