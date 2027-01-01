@@ -491,6 +491,9 @@ impl Session {
         let prompt = host_context.script_prompt();
         let execution = host_context.new_execution();
         let thread_execution = execution.clone();
+        let selectors = initial_rects
+            .as_ref()
+            .and_then(|_| style::SelectorSnapshot::capture());
         let spawn = Spare::launch(
             host_context.take_spare(),
             Box::new(move |prepared| {
@@ -498,6 +501,9 @@ impl Session {
                 // Catch any panic so it never crosses the thread boundary; on panic the init
                 // channel is dropped and the caller falls back to an empty snapshot.
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    if let Some(snapshot) = selectors {
+                        snapshot.install();
+                    }
                     session_thread_main(
                         prepared,
                         doc,
