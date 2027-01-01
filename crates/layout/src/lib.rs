@@ -9505,6 +9505,33 @@ mod tests {
     }
 
     #[test]
+    fn nested_canvas_contribution_tracks_the_height_of_a_stretched_grid_item() {
+        for height in ["auto", "100%"] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                grid,
+                "style",
+                "display:grid;width:0;grid-template-columns:auto auto",
+            );
+            let item = doc.append_element(grid, "div");
+            set_attr(&mut doc, item, "style", &format!("height:{height}"));
+            let canvas = doc.append_element(item, "canvas");
+            set_attr(&mut doc, canvas, "width", "20");
+            set_attr(&mut doc, canvas, "height", "10");
+            set_attr(&mut doc, canvas, "style", "height:100%");
+            let other = doc.append_element(grid, "div");
+            let tall = doc.append_element(other, "div");
+            set_attr(&mut doc, tall, "style", "height:60px");
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let item = find_box(&root, &|b| b.node == Some(item)).unwrap();
+            assert_eq!(item.dimensions.content.width, 120., "{height}");
+        }
+    }
+
+    #[test]
     fn lane_min_content_includes_the_resolved_image_ratio() {
         for axis in ["columns", "rows"] {
             let mut doc = dom::Document::new();

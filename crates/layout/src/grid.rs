@@ -386,6 +386,76 @@ fn grid_item_width(
     Some(cw)
 }
 
+/// A single in-flow child can supply a block's row contribution without
+/// knowing its column width. An inline replaced child uses its natural
+/// height until the row makes its percentage definite.
+fn sole_block_child<'a>(
+    item: &'a LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> Option<&'a LayoutBox> {
+    let style = style_of(item, styles)?;
+    if style.display != style::Display::Block || style.contain_height {
+        return None;
+    }
+    let mut children = item.children.iter().filter(|c| !is_out_of_flow(c, styles));
+    let first = children.next()?;
+    children.next().is_none().then_some(first)
+}
+
+fn nested_image_width(
+    child: &LayoutBox,
+    item: &style::ComputedStyle,
+    grid: &style::ComputedStyle,
+    width: f32,
+    row_height: f32,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> Option<f32> {
+    let image = sole_block_child(child, styles)?;
+    let image_style = style_of(image, styles)?;
+    if !matches!(image.content, BoxContent::Image(_))
+        || image_style.height_pct.is_none()
+        || item.width.is_some()
+        || item.width_pct.is_some()
+        || item.contain_width
+    {
+        return None;
+    }
+    let d = &child.dimensions;
+    let vertical = d.padding.top + d.padding.bottom + d.border.top + d.border.bottom;
+    let height = if let Some(pct) = item.height_pct {
+        row_height * pct + item.height_pct_offset
+            - if item.box_sizing == style::BoxSizing::BorderBox {
+                vertical
+            } else {
+                0.
+            }
+    } else if item.height.is_none()
+        && matches!(item_alignment(item, grid, false), "normal" | "stretch")
+        && !item.margin_auto[0]
+        && !item.margin_auto[2]
+    {
+        row_height - vertical - d.margin.top - d.margin.bottom
+    } else {
+        return None;
+    };
+    let height = clamp_height(child, height.max(0.), row_height, styles);
+    let transferred = transferred_image_width(image, image_style, item, width, height, styles)?;
+    let inner = &image.dimensions;
+    Some(
+        transferred
+            + inner.padding.left
+            + inner.padding.right
+            + inner.border.left
+            + inner.border.right
+            + inner.margin.left
+            + inner.margin.right
+            + d.padding.left
+            + d.padding.right
+            + d.border.left
+            + d.border.right,
+    )
+}
+
 /// Preferred border width transferred from a definite grid area.
 fn transferred_ratio_width(
     child: &LayoutBox,
@@ -2207,6 +2277,10 @@ pub(crate) fn layout_grid(
         && placed.iter().any(|p| {
             let child = &boxx.children[p.idx];
             matches!(child.content, BoxContent::Image(_))
+                || sole_block_child(child, styles).is_some_and(|c| {
+                    matches!(c.content, BoxContent::Image(_))
+                        && style_of(c, styles).is_some_and(|s| s.height_pct.is_some())
+                })
                 || style_of(child, styles)
                     .is_some_and(|s| shares_grid_axis(s, true) && shares_grid_axis(s, false))
         });
@@ -2223,7 +2297,23 @@ pub(crate) fn layout_grid(
             }
             let image_height =
                 matches!(child.content, BoxContent::Image(_)).then_some(d.content.height);
-            let height = explicit_height(child, styles).or(image_height);
+            let height = explicit_height(child, styles).or(image_height).or_else(|| {
+                let nested = sole_block_child(child, styles)?;
+                let d = &nested.dimensions;
+                let h = if matches!(nested.content, BoxContent::Image(_)) {
+                    d.content.height
+                } else {
+                    explicit_height(nested, styles)?
+                };
+                Some(
+                    h + d.padding.top
+                        + d.padding.bottom
+                        + d.border.top
+                        + d.border.bottom
+                        + d.margin.top
+                        + d.margin.bottom,
+                )
+            });
             if let Some(h) = height {
                 let edges = d.margin.top
                     + d.margin.bottom
@@ -2495,7 +2585,9 @@ pub(crate) fn layout_grid(
             .and_then(|height| {
                 let s = style_of(child, styles)?;
                 if !matches!(child.content, BoxContent::Image(_)) {
-                    return transferred_ratio_width(child, s, &cs, height, styles);
+                    return transferred_ratio_width(child, s, &cs, height, styles).or_else(|| {
+                        nested_image_width(child, s, &cs, content.width, height, styles)
+                    });
                 }
                 let width = transferred_image_width(child, s, &cs, content.width, height, styles)?;
                 let d = &child.dimensions;
