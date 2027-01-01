@@ -532,40 +532,14 @@ pub(crate) fn intrinsic_columns(
             .as_ref()
             .is_none_or(|p| p.repeat.is_none())
     {
-        // In row lanes the intrinsic inline extent is the furthest
-        // packing position, including the trailing item's margin box.
-        let rows = cs.grid_template_rows.len();
-        let mut ends = vec![0f32; rows];
-        let mut cursor = 0;
-        let tolerance = cs.fit_tolerance.map_or(f32::INFINITY, |v| {
-            v.resolve_px(0.).unwrap_or(cs.font_size).max(0.)
-        });
-        let reverse = cs
-            .extra_properties
-            .get("grid-lanes-direction")
-            .is_some_and(|v| v.contains("track-reverse"));
-        let mut items: Vec<_> = grid
-            .children
-            .iter()
-            .filter(|c| !is_out_of_flow(c, styles))
-            .collect();
-        items.sort_by_key(|child| style_of(child, styles).map_or(0, |s| s.order));
-        for child in items {
-            let (fixed, span) =
-                placement_to_cell(style_of(child, styles).and_then(|s| s.grid_row), rows);
-            if fixed.unwrap_or(0) + span > rows {
-                return None;
-            }
-            let (row, x) = select_lane(&[], &ends, span, cursor, fixed, tolerance, reverse);
-            let m = child.dimensions.margin;
-            let width = intrinsic_width_for(child, styles, measurer, minimum);
-            let end = x + (width + m.left + m.right + cs.column_gap).max(0.);
-            ends[row..row + span].fill(end);
-            if fixed.is_none() {
-                cursor = if reverse { rows - row } else { row + span } % rows;
-            }
-        }
-        return Some((ends.into_iter().fold(0f32, f32::max) - cs.column_gap).max(0.));
+        return intrinsic_row_lane_width(
+            grid,
+            cs,
+            cs.grid_template_rows.len(),
+            styles,
+            measurer,
+            minimum,
+        );
     }
     if count == 0
         || cs.grid_patterns[0]
@@ -687,6 +661,49 @@ pub(crate) fn intrinsic_columns(
         }
     }
     Some(sizes.iter().sum::<f32>() + cs.column_gap * (count - 1) as f32)
+}
+
+fn intrinsic_row_lane_width(
+    grid: &LayoutBox,
+    cs: &style::ComputedStyle,
+    rows: usize,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+    minimum: bool,
+) -> Option<f32> {
+    // In row lanes the intrinsic inline extent is the furthest
+    // packing position, including the trailing item's margin box.
+    let mut ends = vec![0f32; rows];
+    let mut cursor = 0;
+    let tolerance = cs.fit_tolerance.map_or(f32::INFINITY, |v| {
+        v.resolve_px(0.).unwrap_or(cs.font_size).max(0.)
+    });
+    let reverse = cs
+        .extra_properties
+        .get("grid-lanes-direction")
+        .is_some_and(|v| v.contains("track-reverse"));
+    let mut items: Vec<_> = grid
+        .children
+        .iter()
+        .filter(|c| !is_out_of_flow(c, styles))
+        .collect();
+    items.sort_by_key(|child| style_of(child, styles).map_or(0, |s| s.order));
+    for child in items {
+        let (fixed, span) =
+            placement_to_cell(style_of(child, styles).and_then(|s| s.grid_row), rows);
+        if fixed.unwrap_or(0) + span > rows {
+            return None;
+        }
+        let (row, x) = select_lane(&[], &ends, span, cursor, fixed, tolerance, reverse);
+        let m = child.dimensions.margin;
+        let width = intrinsic_width_for(child, styles, measurer, minimum);
+        let end = x + (width + m.left + m.right + cs.column_gap).max(0.);
+        ends[row..row + span].fill(end);
+        if fixed.is_none() {
+            cursor = if reverse { rows - row } else { row + span } % rows;
+        }
+    }
+    Some((ends.into_iter().fold(0f32, f32::max) - cs.column_gap).max(0.))
 }
 
 /// Resolve grid placement and track sizes, then lay out each item in its area.
@@ -1713,6 +1730,7 @@ pub(crate) fn layout_grid(
             && s.writing_mode == style::WritingMode::HorizontalTb
             && shares_grid_axis(s, false)
             && (s.grid_lanes
+                || !s.grid_template_columns.is_empty()
                 || (sub.children.len() <= p.row_span
                     && s.grid_template_columns
                         .iter()
@@ -1722,24 +1740,33 @@ pub(crate) fn layout_grid(
                     .is_some_and(|v| v.starts_with("column")))
         {
             shared_columns = true;
-            let mut widths = Vec::<f32>::new();
-            for (index, item) in sub
-                .children
-                .iter()
-                .filter(|c| !is_out_of_flow(c, styles))
-                .enumerate()
-            {
-                let column = index / p.row_span;
-                if column == widths.len() {
-                    widths.push(0.);
+            let packed = if s.grid_lanes {
+                intrinsic_row_lane_width(sub, s, p.row_span, styles, measurer, false)
+            } else if !s.grid_template_columns.is_empty() {
+                intrinsic_columns(sub, s, styles, measurer, false)
+            } else {
+                None
+            };
+            let width = packed.unwrap_or_else(|| {
+                let mut widths = Vec::<f32>::new();
+                for (index, item) in sub
+                    .children
+                    .iter()
+                    .filter(|c| !is_out_of_flow(c, styles))
+                    .enumerate()
+                {
+                    let column = index / p.row_span;
+                    if column == widths.len() {
+                        widths.push(0.);
+                    }
+                    let margin = item.dimensions.margin;
+                    widths[column] = widths[column]
+                        .max(intrinsic_width(item, styles, measurer) + margin.left + margin.right);
                 }
-                let margin = item.dimensions.margin;
-                widths[column] = widths[column]
-                    .max(intrinsic_width(item, styles, measurer) + margin.left + margin.right);
-            }
+                widths.iter().sum::<f32>() + s.column_gap * widths.len().saturating_sub(1) as f32
+            });
             let d = &sub.dimensions;
-            let size = widths.iter().sum::<f32>()
-                + s.column_gap * widths.len().saturating_sub(1) as f32
+            let size = width
                 + d.margin.left
                 + d.margin.right
                 + d.padding.left
