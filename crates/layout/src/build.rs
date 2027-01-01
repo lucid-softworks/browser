@@ -387,6 +387,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             || transform.is_some()
             || cs.border_radius != 0.0
             || cs.border_radius_pct.is_some()
+            || cs.corner_radii.is_some()
             || cs.mask_image.is_some()
             || cs.modal_backdrop.is_some()
             || group_filters.is_some()
@@ -427,6 +428,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                 transform_origin: cs.transform_origin,
                 border_radius: cs.border_radius,
                 border_radius_pct: cs.border_radius_pct,
+                corner_radii: cs.corner_radii,
                 mask_image: cs.mask_image.clone(),
                 group_filters,
                 backdrop_blur,

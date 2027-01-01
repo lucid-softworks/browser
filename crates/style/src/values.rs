@@ -664,6 +664,8 @@ pub struct ComputedStyle {
     pub border_radius: f32,
     /// Uniform percentage radius as a 0..1 fraction, resolved from the box dimensions at paint.
     pub border_radius_pct: Option<f32>,
+    /// Nonuniform circular radii, clockwise from top left, in pixels.
+    pub corner_radii: Option<[f32; 4]>,
     /// A `background-image` gradient (linear/radial), if any. `None` = no gradient. Painted as the
     /// box's background fill (over any solid `background-color`). Not inherited.
     pub background_gradient: Option<Gradient>,

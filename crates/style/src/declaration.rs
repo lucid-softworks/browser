@@ -4004,12 +4004,40 @@ pub(crate) fn apply_declaration(
             if val.trim().eq_ignore_ascii_case("inherit") {
                 style.border_radius = parent.border_radius;
                 style.border_radius_pct = parent.border_radius_pct;
+                style.corner_radii = parent.corner_radii;
                 return;
             }
-            if let Some(p) = parse_border_radius_pct(val) {
+            if !val.contains(['/', '%', '(']) && val.split_ascii_whitespace().nth(1).is_some() {
+                let mut values = [0.; 4];
+                let mut n = 0;
+                for item in val.split_ascii_whitespace() {
+                    let Some(r) = parse_length_fs(item, style.font_size)
+                        .filter(|r| r.is_finite() && *r >= 0.)
+                    else {
+                        return;
+                    };
+                    if n == 4 {
+                        return;
+                    }
+                    values[n] = r;
+                    n += 1;
+                }
+                if n == 2 {
+                    values[2] = values[0];
+                }
+                if n < 4 {
+                    values[3] = values[1];
+                }
+                let uniform = values.iter().all(|r| *r == values[0]);
+                style.corner_radii = (!uniform).then_some(values);
+                style.border_radius = if uniform { values[0] } else { 0. };
+                style.border_radius_pct = None;
+            } else if let Some(p) = parse_border_radius_pct(val) {
+                style.corner_radii = None;
                 style.border_radius = 0.0;
                 style.border_radius_pct = Some(p);
             } else if let Some(r) = parse_border_radius(val) {
+                style.corner_radii = None;
                 style.border_radius = r;
                 style.border_radius_pct = None;
             }

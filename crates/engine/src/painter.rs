@@ -663,6 +663,11 @@ pub(crate) fn paint_box_opacity(
             }
         }
 
+        let clip_background = axis
+            && extras.and_then(|e| e.corner_radii).is_some_and(|radii| {
+                let dst = xf_rect(xf, border.x, border.y, border.width, border.height);
+                fb.push_corner_radii(dst, radii.map(|r| r * xf.a.abs()))
+            });
         if let Some(row) = b.style.row_background {
             let color = Color {
                 r: row.r,
@@ -964,6 +969,9 @@ pub(crate) fn paint_box_opacity(
             }
         }
 
+        if clip_background {
+            fb.pop_corners();
+        }
         if let Some((width, color)) = extras.and_then(|ex| ex.outline) {
             let dst = xf_rect(
                 xf,
@@ -1434,7 +1442,22 @@ pub(crate) fn paint_box_opacity(
         let pb = b.dimensions.padding_box();
         let r = xf_rect(xf, pb.x, pb.y, pb.width, pb.height);
         fb.clip = Some(intersect_clip(saved_clip, r));
-        if radius > 0. && !b.children.is_empty() {
+        if let Some(radii) = extras
+            .and_then(|e| e.corner_radii)
+            .filter(|_| axis && !b.children.is_empty())
+        {
+            let e = b.dimensions.border;
+            let edges = [
+                e.left.max(e.top),
+                e.right.max(e.top),
+                e.right.max(e.bottom),
+                e.left.max(e.bottom),
+            ];
+            corners = fb.push_corner_radii(
+                r,
+                std::array::from_fn(|i| (radii[i] - edges[i]).max(0.) * xf.a.abs()),
+            );
+        } else if radius > 0. && !b.children.is_empty() {
             let edges = b.dimensions.border;
             let inset = edges.top.max(edges.bottom).max(edges.left).max(edges.right);
             let scale = if axis { xf.a.abs() } else { xf.c.abs() };

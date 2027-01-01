@@ -1977,6 +1977,7 @@ pub(crate) fn compute_element_style<'a>(
         opacity: 1.0,
         border_radius: 0.0,
         border_radius_pct: None,
+        corner_radii: None,
         background_gradient: None,
         background_image_url: None,
         background_size: BgSize::Auto,

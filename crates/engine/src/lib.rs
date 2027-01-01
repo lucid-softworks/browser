@@ -6216,6 +6216,26 @@ mod tests {
     }
 
     #[test]
+    fn complementary_corner_radii_keep_the_join_square_and_clip_children() {
+        let mut e = load_rendered(
+            r#"<style>body{margin:0;background:black}header,main{width:80px;height:40px;background:white}header{border-radius:18px 18px 0 0}main{border-radius:0 0 18px 18px;overflow:hidden}aside{height:40px;background:red}</style><header></header><main><aside></aside></main>"#,
+            "corners.html",
+            100,
+            100,
+        );
+        for x in [0, 79] {
+            assert_eq!(px_at(&e, x, 0), (0, 0, 0));
+            assert_eq!(px_at(&e, x, 39), (255, 255, 255));
+            assert_eq!(px_at(&e, x, 40), (255, 0, 0));
+            assert_eq!(px_at(&e, x, 79), (0, 0, 0));
+        }
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('main')).borderRadius"),
+            "0px 0px 18px 18px"
+        );
+    }
+
+    #[test]
     fn backdrop_color_filters_apply_after_blur_on_generated_boxes() {
         let e = load_rendered(
             r#"<style>body{margin:0;background:white}div{width:40px;height:60px;background:red}

@@ -161,7 +161,25 @@ impl Framebuffer {
         if self.record(rect, gpu::Op::Push(radius)) {
             return true;
         }
-        self.corners.push(save_rounded_corners(self, rect, radius));
+        self.corners
+            .push(save_rounded_corners(self, rect, [radius; 4]));
+        true
+    }
+
+    /// Clip four circular corners. CSS scales all radii by the same
+    /// factor if a pair would overlap along any edge.
+    pub fn push_corner_radii(&mut self, rect: Rect, radii: [f32; 4]) -> bool {
+        if rect.w <= 0 || rect.h <= 0 {
+            return false;
+        }
+        let [a, b, c, d] = radii;
+        let scale = 1_f32
+            .min(rect.w as f32 / (a + b).max(c + d))
+            .min(rect.h as f32 / (a + d).max(b + c));
+        // The GPU clip command supports only a uniform radius.
+        self.finish_paint();
+        self.corners
+            .push(save_rounded_corners(self, rect, radii.map(|r| r * scale)));
         true
     }
 
@@ -556,41 +574,41 @@ fn restore_rounded_corners(fb: &mut Framebuffer, corners: Vec<(usize, [u8; 4], f
     }
 }
 
-fn save_rounded_corners(fb: &Framebuffer, r: Rect, radius: f32) -> Vec<(usize, [u8; 4], f32)> {
-    let radius = radius.min(r.w.min(r.h) as f32 * 0.5);
+fn save_rounded_corners(fb: &Framebuffer, r: Rect, radii: [f32; 4]) -> Vec<(usize, [u8; 4], f32)> {
     let mut saved = Vec::new();
-    if radius <= 0. {
-        return saved;
-    }
     let (x0, y0, x1, y1) = fb.bounds();
-    let visible = Rect {
-        x: x0,
-        y: y0,
-        w: x1 - x0,
-        h: y1 - y0,
-    };
     let right = r.x.saturating_add(r.w);
     let bottom = r.y.saturating_add(r.h);
-    let size = radius.ceil() as i32;
-    let mid_x = r.x + r.w / 2;
-    let mid_y = r.y + r.h / 2;
-    for (y0, y1) in [
-        (r.y, (r.y + size).min(mid_y)),
-        ((bottom - size).max(mid_y), bottom),
-    ] {
-        for y in y0.max(visible.y)..y1.min(visible.y + visible.h) {
-            let dy = (radius - (y - r.y).min(bottom - y - 1) as f32 - 0.5).max(0.);
-            for (x0, x1) in [
-                (r.x, (r.x + size).min(mid_x)),
-                ((right - size).max(mid_x), right),
-            ] {
-                for x in x0.max(visible.x)..x1.min(visible.x + visible.w) {
-                    let dx = (radius - (x - r.x).min(right - x - 1) as f32 - 0.5).max(0.);
-                    let coverage = (radius + 0.5 - dx.hypot(dy)).clamp(0., 1.);
-                    if coverage < 1. {
-                        let i = y as usize * fb.stride as usize + x as usize * 4;
-                        saved.push((i, fb.pixels[i..i + 4].try_into().unwrap(), coverage));
-                    }
+    for (i, radius) in radii.into_iter().enumerate() {
+        if radius <= 0. {
+            continue;
+        }
+        let size = radius.ceil() as i32;
+        let left = matches!(i, 0 | 3);
+        let top = i < 2;
+        let x_start = if left {
+            r.x
+        } else {
+            right.saturating_sub(size)
+        };
+        let y_start = if top {
+            r.y
+        } else {
+            bottom.saturating_sub(size)
+        };
+        for y in y0.max(y_start)..y1.min(y_start.saturating_add(size)) {
+            let dy = (radius - (if top { y - r.y } else { bottom - y - 1 }) as f32 - 0.5).max(0.);
+            for x in x0.max(x_start)..x1.min(x_start.saturating_add(size)) {
+                let dx =
+                    (radius - (if left { x - r.x } else { right - x - 1 }) as f32 - 0.5).max(0.);
+                let coverage = (radius + 0.5 - dx.hypot(dy)).clamp(0., 1.);
+                if coverage < 1. {
+                    let offset = y as usize * fb.stride as usize + x as usize * 4;
+                    saved.push((
+                        offset,
+                        fb.pixels[offset..offset + 4].try_into().unwrap(),
+                        coverage,
+                    ));
                 }
             }
         }

@@ -187,6 +187,8 @@ pub struct PaintExtras {
     pub border_radius: f32,
     /// Uniform radius percentage, resolved against the smaller border-box dimension at paint.
     pub border_radius_pct: Option<f32>,
+    /// Nonuniform circular radii, clockwise from top left, in pixels.
+    pub corner_radii: Option<[f32; 4]>,
     /// A `mask-image` source (the icon technique), if any. When set, the painter composites the
     /// box's background through the mask's opaque (alpha) pixels. `None` = unmasked.
     pub mask_image: Option<style::MaskImage>,

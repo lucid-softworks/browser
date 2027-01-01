@@ -282,7 +282,7 @@ pub(crate) fn apply_text_decoration(style: &mut ComputedStyle, val: &str) {
     }
 }
 
-/// Parse `border-radius` (1–4 values). We take the *first* radius and use it uniformly (per-corner
+/// Parse the uniform radius after handling multi-length values (mixed percentages
 /// and elliptical `/` syntax are simplified away). `%` resolves to `None` here (can't resolve
 /// without box size) → falls back to 0; px/unitless resolve directly.
 pub(crate) fn parse_border_radius(val: &str) -> Option<f32> {

@@ -144,6 +144,7 @@ impl Default for ComputedStyle {
             opacity: 1.0,
             border_radius: 0.0,
             border_radius_pct: None,
+            corner_radii: None,
             background_gradient: None,
             background_image_url: None,
             background_size: BgSize::Auto,
@@ -653,10 +654,14 @@ impl ComputedStyle {
             "translate" => self.translate.map_or_else(|| "none".into(), serialize_translate),
             "transform" => self.transform.map_or_else(String::new, |m| format!("matrix({})", m.map(num).join(", "))),
             "opacity" => num(self.opacity),
-            "border-radius" => self
-                .border_radius_pct
-                .map(|p| format!("{}%", num(p * 100.0)))
-                .unwrap_or_else(|| px(self.border_radius)),
+            "border-radius" => match self.corner_radii {
+                Some([a, b, c, d]) if b != d => format!("{} {} {} {}", px(a), px(b), px(c), px(d)),
+                Some([a, b, c, _]) if a != c => format!("{} {} {}", px(a), px(b), px(c)),
+                Some([a, b, ..]) => format!("{} {}", px(a), px(b)),
+                None => self.border_radius_pct
+                    .map(|p| format!("{}%", num(p * 100.0)))
+                    .unwrap_or_else(|| px(self.border_radius)),
+            },
 
             // --- typography ---
             "font-family" => self.font_family.clone().unwrap_or_default(),
