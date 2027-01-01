@@ -66,6 +66,9 @@ pub enum PermissionKind {
     Camera,
     Microphone,
     Notifications,
+    ClipboardRead,
+    ClipboardWrite,
+    IdleDetection,
 }
 
 /// Resolution of a web permission check or interactive prompt.

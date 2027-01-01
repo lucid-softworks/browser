@@ -13,6 +13,9 @@ fn page_origin(ctx: &mut Ctx) -> String {
 fn map_permission_name(name: &str) -> Option<PermissionKind> {
     match name {
         "geolocation" => Some(PermissionKind::Geolocation),
+        "clipboard-read" => Some(PermissionKind::ClipboardRead),
+        "clipboard-write" => Some(PermissionKind::ClipboardWrite),
+        "idle-detection" => Some(PermissionKind::IdleDetection),
         "camera" => Some(PermissionKind::Camera),
         "microphone" => Some(PermissionKind::Microphone),
         "notifications" => Some(PermissionKind::Notifications),
@@ -113,6 +116,12 @@ fn install_clipboard_api(ctx: &mut Ctx, nav: &Value) -> Js<()> {
         0,
         Rc::new(|ctx, _, _| {
             let _host = enter_host(ctx);
+            if check_permission(ctx, PermissionKind::ClipboardRead, true)
+                != PermissionStatus::Granted
+            {
+                let err = exception(ctx, "NotAllowedError", "Clipboard permission denied");
+                return promise(ctx, Err(err));
+            }
             let Some(bridge) = host_context::clipboard_bridge() else {
                 let err = exception(ctx, "NotAllowedError", "Clipboard access is unavailable.");
                 return promise(ctx, Err(err));
@@ -126,6 +135,12 @@ fn install_clipboard_api(ctx: &mut Ctx, nav: &Value) -> Js<()> {
         1,
         Rc::new(|ctx, _, args| {
             let _host = enter_host(ctx);
+            if check_permission(ctx, PermissionKind::ClipboardWrite, true)
+                != PermissionStatus::Granted
+            {
+                let err = exception(ctx, "NotAllowedError", "Clipboard permission denied");
+                return promise(ctx, Err(err));
+            }
             let Some(bridge) = host_context::clipboard_bridge() else {
                 let err = exception(ctx, "NotAllowedError", "Clipboard access is unavailable.");
                 return promise(ctx, Err(err));
@@ -359,6 +374,11 @@ fn install_idle(ctx: &mut Ctx, g: &Value) -> Js<()> {
             0,
             Rc::new(|ctx, _, _| {
                 let _host = enter_host(ctx);
+                if check_permission(ctx, PermissionKind::IdleDetection, false)
+                    != PermissionStatus::Granted
+                {
+                    return Ok(Null);
+                }
                 let (active, _) = host_context::idle_state().unwrap_or_default();
                 Ok(Value::str(if active { "active" } else { "idle" }))
             }),
@@ -368,13 +388,31 @@ fn install_idle(ctx: &mut Ctx, g: &Value) -> Js<()> {
             0,
             Rc::new(|ctx, _, _| {
                 let _host = enter_host(ctx);
+                if check_permission(ctx, PermissionKind::IdleDetection, false)
+                    != PermissionStatus::Granted
+                {
+                    return Ok(Null);
+                }
                 let (_, unlocked) = host_context::idle_state().unwrap_or_default();
                 Ok(Value::str(if unlocked { "unlocked" } else { "locked" }))
             }),
         );
         ctx.define_accessor_value(obj, "userState", Some(get_user), None, true);
         ctx.define_accessor_value(obj, "screenState", Some(get_screen), None, true);
-        let start = ctx.new_native_fn("start", 0, Rc::new(|ctx, _, _| promise(ctx, Ok(Undefined))));
+        let start = ctx.new_native_fn(
+            "start",
+            0,
+            Rc::new(|ctx, _, _| {
+                let _host = enter_host(ctx);
+                if check_permission(ctx, PermissionKind::IdleDetection, false)
+                    != PermissionStatus::Granted
+                {
+                    let err = exception(ctx, "NotAllowedError", "Idle detection permission denied");
+                    return promise(ctx, Err(err));
+                }
+                promise(ctx, Ok(Undefined))
+            }),
+        );
         ctx.member_set(obj, "start", start)?;
         noop(ctx, obj, "addEventListener removeEventListener")?;
         Ok(Undefined)
@@ -382,7 +420,11 @@ fn install_idle(ctx: &mut Ctx, g: &Value) -> Js<()> {
     let req_perm = ctx.new_native_fn(
         "requestPermission",
         0,
-        Rc::new(|ctx, _, _| promise(ctx, Ok(Value::str("granted")))),
+        Rc::new(|ctx, _, _| {
+            let _host = enter_host(ctx);
+            let state = check_permission(ctx, PermissionKind::IdleDetection, true);
+            promise(ctx, Ok(Value::str(status_str(state))))
+        }),
     );
     ctx.member_set(&idle_ctor, "requestPermission", req_perm)?;
     hidden(ctx, g, "IdleDetector", idle_ctor)?;

@@ -8026,6 +8026,52 @@ mod tests {
     }
 
     #[test]
+    fn embedder_clipboard_requires_permission_on_each_operation() {
+        #[derive(Default)]
+        struct Clipboard(std::sync::Mutex<String>);
+        impl ClipboardBridge for Clipboard {
+            fn read_text(&self) -> Option<String> {
+                Some(self.0.lock().unwrap().clone())
+            }
+            fn write_text(&self, text: &str) {
+                *self.0.lock().unwrap() = text.to_string();
+            }
+        }
+        let host = HostContext::default();
+        let _guard = host.enter();
+        let clipboard = Arc::new(Clipboard::default());
+        host.set_clipboard_bridge(Some(clipboard.clone()));
+        host.set_permission_handler(Some(Arc::new(|kind, origin, _| {
+            assert_eq!(origin, "https://example.test");
+            match kind {
+                PermissionKind::ClipboardWrite => PermissionStatus::Granted,
+                _ => PermissionStatus::Denied,
+            }
+        })));
+        let script="var reason; navigator.clipboard.writeText('test');navigator.clipboard.readText().catch(e=>reason=e.name)";
+        let (session, _, outputs) = Session::new(
+            html::parse("<body></body>"),
+            vec![script.to_owned()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.test/",
+            no_fetch(),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(outputs[0].error.is_none(), "{:?}", outputs[0]);
+
+        assert_eq!(clipboard.read_text().as_deref(), Some("test"));
+        assert_eq!(session.repl_eval("reason").0, "NotAllowedError");
+        host.set_permission_handler(Some(Arc::new(|_, _, _| PermissionStatus::Granted)));
+        session.repl_eval("navigator.clipboard.readText().then(t=>reason=t)");
+        assert_eq!(session.repl_eval("reason").0, "test");
+    }
+
+    #[test]
     fn embedder_services_are_scoped_to_the_page() {
         let host = HostContext::default();
         let _guard = host.enter();
@@ -8034,6 +8080,9 @@ mod tests {
         host.set_idle_state(false, true);
         host.set_permission_handler(Some(Arc::new(|kind, origin, prompt| {
             assert_eq!(origin, "https://example.test");
+            if kind == PermissionKind::IdleDetection {
+                return PermissionStatus::Granted;
+            }
             assert_eq!(kind, PermissionKind::Geolocation);
             if prompt {
                 PermissionStatus::Denied
@@ -8069,6 +8118,8 @@ mod tests {
         assert!(outputs[0].error.is_none(), "{:?}", outputs[0]);
 
         assert_eq!(session.repl_eval("[navigator.language,zone,explicit,idle.userState,statusText,code,confirm('yes')].join('|')").0,"fr-CA|America/Toronto|UTC|idle|prompt|1|true");
+        host.set_permission_handler(None);
+        assert_eq!(session.repl_eval("idle.userState === null").0, "true");
         assert!(session.fire_beforeunload(false));
         session.repl_eval("onbeforeunload=()=>{calls++;return 'stay'}");
         assert!(!session.fire_beforeunload(true));
