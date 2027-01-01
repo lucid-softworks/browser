@@ -466,6 +466,26 @@ mod tests {
     }
 
     #[test]
+    fn single_line_paragraphs_keep_one_slot_per_run() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        let mut styles = HashMap::from([(body, block_style(true))]);
+        for _ in 0..128 {
+            let p = doc.append_element(body, "p");
+            styles.insert(p, block_style(true));
+            doc.append_child(p, dom::NodeData::Text("one line".into()));
+        }
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let paragraphs = &root.children[0].children;
+        assert_eq!(paragraphs.len(), 128);
+        for p in paragraphs {
+            assert_eq!(p.children.len(), 1);
+            assert_eq!(p.children.capacity(), 1);
+            assert!(matches!(&p.children[0].content, BoxContent::Text(t) if t == "one line"));
+        }
+    }
+
+    #[test]
     fn wrapped_runs_preserve_source_style_and_only_interior_spaces() {
         let mut doc = dom::Document::new();
         let body = doc.append_element(doc.root(), "body");

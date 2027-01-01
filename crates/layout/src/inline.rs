@@ -50,8 +50,9 @@ pub(crate) fn layout_inline_children(
     };
 
     // Flatten inline content into a sequence of inline items: words and atomic inline-blocks.
-    // We move children out so atomic boxes can be re-emitted into the new child list.
-    let original_children = std::mem::take(&mut boxx.children);
+    // Drain the source boxes and reuse their storage for positioned runs.
+    // Atomic items own their box until it is emitted at its final position.
+    let mut new_children = std::mem::take(&mut boxx.children);
     let mut items: Vec<InlineItem> = Vec::new();
     let mut spans = InlineSpans {
         wrapping: !matches!(
@@ -61,7 +62,7 @@ pub(crate) fn layout_inline_children(
         ..Default::default()
     };
     collect_inline_items(
-        original_children,
+        &mut new_children,
         ctx,
         (avail, content.height),
         styles,
@@ -425,7 +426,6 @@ pub(crate) fn layout_inline_children(
             boxx.dimensions.content.width = block_size;
         }
         let rl = writing_mode == style::WritingMode::VerticalRl;
-        let mut new_children: Vec<LayoutBox> = Vec::new();
         let mut block_cursor = 0.0f32; // distance from the block-start edge
         for line in &lines {
             let lh = line_h(line);
@@ -472,7 +472,6 @@ pub(crate) fn layout_inline_children(
     }
 
     // Emit positioned boxes per line.
-    let mut new_children: Vec<LayoutBox> = Vec::new();
     let mut y = content.y;
     if boxx.style.is_button || boxx.style.is_single_line_input {
         let lines_height = lines.iter().map(|line| line.height).sum::<f32>();
@@ -1127,7 +1126,7 @@ fn nowrap_width(items: &[InlineItem], measurer: &dyn TextMeasurer) -> Option<f32
 /// contribute words; inline elements recurse; inline-block / inline-flex / inline-grid boxes
 /// become atomic items (already laid out at a tentative origin by `make_atomic`).
 fn collect_inline_items(
-    children: Vec<LayoutBox>,
+    children: &mut Vec<LayoutBox>,
     ctx: Ctx,
     containing_size: (f32, f32),
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
@@ -1136,7 +1135,7 @@ fn collect_inline_items(
     spans: &mut InlineSpans,
 ) {
     let (cb_width, cb_height) = containing_size;
-    for mut child in children {
+    for mut child in children.drain(..) {
         // Only element/replaced boxes can establish an atomic inline formatting context.
         // A control's generated value text and caret carry its node ID for hit testing, but
         // must not inherit its width/height a second time (a caret stays a thin bar).
@@ -1353,7 +1352,7 @@ fn collect_inline_items(
                     style::WhiteSpace::Nowrap | style::WhiteSpace::Pre
                 );
                 collect_inline_items(
-                    std::mem::take(&mut child.children),
+                    &mut child.children,
                     ctx,
                     containing_size,
                     styles,
