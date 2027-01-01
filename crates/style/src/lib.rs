@@ -1911,6 +1911,11 @@ mod tests {
         assert!(parse_track_list("repeat(auto-fit, 1fr)").is_empty());
         // Pathological input (grid-template-columns-crash.html builds 100k chained repeats) must not
         // expand without bound: the total track count is capped instead of exhausting memory.
+        assert_eq!(parse_track_list("repeat(9999, 1px)").len(), 9999);
+        assert_eq!(
+            parse_track_list("1px repeat(99999, 1px 2px)").len(),
+            MAX_GRID_TRACKS
+        );
         let mut huge = String::new();
         for i in 0..2000 {
             huge.push_str(&format!(" repeat(1000, {i}px)"));

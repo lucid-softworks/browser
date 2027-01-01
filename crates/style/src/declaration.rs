@@ -960,12 +960,11 @@ fn parse_track_list_fs(val: &str, font_size: f32) -> Vec<TrackSize> {
             if let Some((count_s, rest)) = inner.split_once(',') {
                 if let Ok(count) = count_s.trim().parse::<usize>() {
                     let inner_tracks = parse_track_list_fs(rest, font_size);
-                    for _ in 0..count.min(1000) {
-                        if out.len() >= MAX_GRID_TRACKS {
-                            break;
-                        }
-                        out.extend(inner_tracks.iter().copied());
-                    }
+                    // Limit the entire expansion, including the final
+                    // partial repetition, instead of capping each count.
+                    let remaining = MAX_GRID_TRACKS - out.len();
+                    let length = count.saturating_mul(inner_tracks.len()).min(remaining);
+                    out.extend(inner_tracks.iter().copied().cycle().take(length));
                 } else if matches!(count_s.trim(), "auto-fill" | "auto-fit") {
                     let fit = count_s.trim() == "auto-fit";
                     let body = rest.trim();

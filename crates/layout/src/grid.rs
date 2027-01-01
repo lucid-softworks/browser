@@ -5294,11 +5294,11 @@ pub(crate) fn placement_to_cell(
         (start, style::GridEnd::Span(n)) => (start, pl.start_span.unwrap_or(n).max(1) as usize),
         (start, style::GridEnd::Auto) => (start, pl.start_span.unwrap_or(1).max(1) as usize),
     };
-    let start = start.map(|line| (line.max(1) as usize - 1).min(style::MAX_GRID_TRACKS - 1));
-    (
-        start,
-        span.min(style::MAX_GRID_TRACKS - start.unwrap_or_default()),
-    )
+    // Positive lines have already been shifted past any leading
+    // implicit tracks. Reserve a bounded range on each side of line one.
+    let limit = 2 * style::MAX_GRID_TRACKS;
+    let start = start.map(|line| (line.max(1) as usize - 1).min(limit - 1));
+    (start, span.min(limit - start.unwrap_or_default()))
 }
 
 fn grid_axis_edges(
