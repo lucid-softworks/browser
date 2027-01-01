@@ -583,7 +583,7 @@ fn separate_overlapping_foregrounds(
     let mut bottom = f32::NEG_INFINITY;
     let mut paint_bottom = f32::NEG_INFINITY;
     let overlaps = parent.children.iter().any(|child| {
-        if crate::position_of(child, styles) != style::Position::Static {
+        if child.stacked_item || crate::position_of(child, styles) != style::Position::Static {
             return false;
         }
         let (top, end, paints) = flow_paint_bounds(child, styles);
@@ -619,7 +619,13 @@ fn collect_foregrounds(
     let Some(cs) = crate::style_of(block, styles) else {
         return;
     };
-    if cs.display != Display::Block || cs.position != Position::Static || effect_context(cs) {
+    // Static grid and flex items with a stack level paint atomically.
+    // Their text must remain above their own background after lifting.
+    if block.stacked_item
+        || cs.display != Display::Block
+        || cs.position != Position::Static
+        || effect_context(cs)
+    {
         return;
     }
     // A block iframe's background and border belong to the block phase.

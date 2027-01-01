@@ -9382,6 +9382,28 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_grid_items_keep_text_inside_their_stacking_context() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        let grid = doc.append_element(body, "div");
+        set_attr(&mut doc, grid, "style", "display:grid");
+        for z in [1, 2] {
+            let item = doc.append_element(grid, "div");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("grid-area:1 / 1;z-index:{z};background:blue"),
+            );
+            doc.append_child(item, dom::NodeData::Text("ink".into()));
+        }
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let item = find_box(&tree, &|b| b.stacked_item).unwrap();
+        assert_eq!(collect_text_box_list(item).len(), 1);
+    }
+
+    #[test]
     fn grid_automatic_minimum_tracks_the_scrollable_axis() {
         let rects = grid_item_rects(
             "display:grid;width:0;grid-template-columns:auto auto",
