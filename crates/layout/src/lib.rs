@@ -8922,6 +8922,34 @@ mod tests {
     }
 
     #[test]
+    fn auto_placed_lane_subgrid_transfers_the_selected_row_to_standalone_columns() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid-lanes;grid-template-rows:60px 120px;fit-tolerance:0;width:max-content",
+        );
+        let first = doc.append_element(grid, "div");
+        set_attr(&mut doc, first, "style", "grid-row:1;width:40px");
+        let sub = doc.append_element(grid, "div");
+        set_attr(&mut doc,sub,"style","display:grid;grid-template-rows:subgrid;grid-template-columns:auto 10px;border:2px solid");
+        let square = doc.append_element(sub, "div");
+        set_attr(
+            &mut doc,
+            square,
+            "style",
+            "aspect-ratio:1;min-height:0;min-width:0",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let sub = find_box(&root, &|b| b.node == Some(sub)).unwrap();
+        assert_eq!(sub.dimensions.border_box().width, 130.);
+        assert_eq!(sub.children[0].dimensions.content.width, 116.);
+    }
+
+    #[test]
     fn subgrid_transfers_shared_height_to_intrinsic_column() {
         for rule in ["align-self:stretch", "height:100%"] {
             let mut doc = dom::Document::new();

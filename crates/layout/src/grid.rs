@@ -884,6 +884,137 @@ fn intrinsic_row_lane_width(
     Some((ends.into_iter().fold(0f32, f32::max) - cs.column_gap).max(0.))
 }
 
+/// After row placement a subgrid may have a new definite block size.
+/// Propagate it through inherited rows before packing standalone columns.
+/// Return a content width only when a descendant transfers a ratio.
+fn standalone_width(
+    grid: &LayoutBox,
+    inherited: &[f32],
+    gap: f32,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> Option<f32> {
+    use style::TrackSize::*;
+    let cs = style_of(grid, styles)?;
+    if !shares_grid_axis(cs, false)
+        || cs.width.is_some()
+        || cs.width_pct.is_some()
+        || cs.writing_mode != style::WritingMode::HorizontalTb
+        || inherited.is_empty()
+    {
+        return None;
+    }
+    let d = &grid.dimensions;
+    let mut rows = inherited.to_vec();
+    let last = rows.len() - 1;
+    rows[0] = (rows[0] - d.margin.top - d.border.top - d.padding.top).max(0.);
+    rows[last] = (rows[last] - d.margin.bottom - d.border.bottom - d.padding.bottom).max(0.);
+    let mut row_gap = cs.row_gap;
+    subgrid_gap(&mut rows, gap, &mut row_gap, cs.gap_fractions[0].is_some());
+    let tracks = &cs.grid_template_columns;
+    let mut cols = vec![0f32; tracks.len().max(1)];
+    for (width, track) in cols.iter_mut().zip(tracks) {
+        match track {
+            Px(w) => *width = *w,
+            Auto | MaxContent | MinContent => (),
+            _ => return None,
+        }
+    }
+    let mut ends = vec![0f32; rows.len()];
+    let mut cursor = 0;
+    let mut transferred = false;
+    let tolerance = cs.fit_tolerance.map_or(f32::INFINITY, |v| {
+        v.resolve_px(0.).unwrap_or(cs.font_size).max(0.)
+    });
+    let reverse = cs
+        .extra_properties
+        .get("grid-lanes-direction")
+        .is_some_and(|v| v.contains("track-reverse"));
+    let mut items: Vec<_> = grid
+        .children
+        .iter()
+        .filter(|c| !is_out_of_flow(c, styles))
+        .collect();
+    items.sort_by_key(|child| style_of(child, styles).map_or(0, |s| s.order));
+    for child in items {
+        let item = style_of(child, styles)?;
+        let (fixed, span) = placement_to_cell(item.grid_row, rows.len());
+        if fixed.unwrap_or(0) + span > rows.len() {
+            return None;
+        }
+        let (row, x) = if cs.grid_lanes {
+            select_lane(&[], &ends, span, cursor, fixed, tolerance, reverse)
+        } else {
+            (fixed.unwrap_or(0), 0.)
+        };
+        let area = &rows[row..row + span];
+        let d = &child.dimensions;
+        let h = area.iter().sum::<f32>() + row_gap * (span - 1) as f32;
+        let edges = d.border.left + d.border.right + d.padding.left + d.padding.right;
+        let preferred = standalone_width(child, area, row_gap, styles, measurer)
+            .map(|width| width + edges)
+            .or_else(|| {
+                let ratio = item.aspect_ratio?;
+                if item.width.is_some()
+                    || item.width_pct.is_some()
+                    || item.height.is_some()
+                    || item.height_pct.is_some()
+                    || !matches!(item_alignment(item, cs, false), "normal" | "stretch")
+                {
+                    return None;
+                }
+                let v = d.border.top + d.border.bottom + d.padding.top + d.padding.bottom;
+                let height = clamp_height(
+                    child,
+                    (h - d.margin.top - d.margin.bottom - v).max(0.),
+                    h,
+                    styles,
+                );
+                Some(
+                    if item.box_sizing == style::BoxSizing::BorderBox && !item.aspect_ratio_auto {
+                        ((height + v) * ratio).max(edges)
+                    } else {
+                        height * ratio + edges
+                    },
+                )
+            });
+        transferred |= preferred.is_some();
+        let width = preferred
+            .unwrap_or_else(|| intrinsic_width(child, styles, measurer))
+            .min(item_max_width(child, styles))
+            .max(item_min_width(child, styles))
+            + d.margin.left
+            + d.margin.right;
+        if cs.grid_lanes {
+            ends[row..row + span].fill(x + (width + cs.column_gap).max(0.));
+            if fixed.is_none() {
+                cursor = (if reverse {
+                    rows.len() - row
+                } else {
+                    row + span
+                }) % rows.len();
+            }
+        } else {
+            let (col, span) = placement_to_cell(item.grid_column, cols.len());
+            let col = col.unwrap_or(cursor);
+            if col >= cols.len() || span != 1 {
+                return None;
+            }
+            if !matches!(tracks.get(col), Some(Px(_))) {
+                cols[col] = cols[col].max(width);
+            }
+            cursor = (col + 1) % cols.len();
+        }
+    }
+    transferred.then(|| {
+        if cs.grid_lanes {
+            (ends.into_iter().fold(0f32, f32::max) - cs.column_gap).max(0.)
+        } else {
+            cols.iter().sum::<f32>() + cs.column_gap * (cols.len() - 1) as f32
+        }
+    })
+}
+
 /// A single inherited row receives all of the subgrid's in-flow
 /// children, including those placed into different implicit columns.
 fn single_shared_row_height(
@@ -3271,7 +3402,15 @@ pub(crate) fn layout_grid(
                     .inspect(|_| transferred_lane_width = true)
                     .unwrap_or(width)
             } else {
-                width
+                standalone_width(
+                    child,
+                    &row_heights[row..row + p.row_span],
+                    cs.row_gap,
+                    styles,
+                    measurer,
+                )
+                .inspect(|_| transferred_lane_width = true)
+                .unwrap_or(width)
             };
             let outer = width
                 + d.margin.left
