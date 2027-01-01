@@ -2811,6 +2811,11 @@ pub(crate) fn layout_grid(
         clamp_height(boxx, natural, 0., styles)
     });
     if container_h.is_none() {
+        // A cyclic percentage gutter contributes only its fixed component
+        // during intrinsic sizing. The final gap can overflow that size.
+        if shared_y.is_none() && !column_lanes {
+            cs.row_gap = (cs.row_gap + cs.gap_fractions[0].unwrap_or_default() * total_h).max(0.);
+        }
         for (height, track) in row_heights.iter_mut().zip(&row_tmpl) {
             if let style::TrackSize::Pct(percent) = track {
                 *height = total_h * percent / 100.;

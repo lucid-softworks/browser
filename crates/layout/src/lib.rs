@@ -7092,6 +7092,17 @@ mod tests {
     }
 
     #[test]
+    fn percentage_row_gap_resolves_after_intrinsic_height_and_constraints() {
+        for (min_height, offset) in [(0, 61.2), (140, 66.)] {
+            let rects = grid_item_rects(
+                &format!("display:grid;grid-template-rows:40px 40px;row-gap:calc(12px + 10%);min-height:{min_height}px"),
+                &[("", ""), ("", "")],
+            );
+            assert!((rects[1].y - rects[0].y - offset).abs() < 0.01);
+        }
+    }
+
+    #[test]
     fn overlapping_row_spans_plan_against_the_same_track_sizes() {
         let items = [
             ("grid-area:1/1/3/2;height:80px", ""),
