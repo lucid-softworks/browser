@@ -1450,10 +1450,15 @@ pub(crate) fn layout_grid(
         // scrollable item has no automatic content minimum, and an
         // explicit min-width replaces it. Keep the full intrinsic width
         // for min-content tracks and for growth toward max-content.
+        // A percentage on a replaced item depends on its own track.
+        // Ignore its natural width for the automatic minimum only.
+        let cyclic_image = matches!(child.content, BoxContent::Image(_))
+            && style_of(child, styles).is_some_and(|s| s.width_pct.is_some());
         if unplaced {
-            let auto = if !definite
-                && style_of(child, styles)
-                    .is_some_and(|s| s.overflow_scrollport || s.min_width.is_some())
+            let auto = if cyclic_image
+                || !definite
+                    && style_of(child, styles)
+                        .is_some_and(|s| s.overflow_scrollport || s.min_width.is_some())
             {
                 floor
             } else {
@@ -1492,6 +1497,7 @@ pub(crate) fn layout_grid(
         // A fixed maximum limits an automatic content minimum. Explicit
         // minimum and preferred sizes can still exceed that maximum.
         let min = match track {
+            Auto | AutoCapped(_) if cyclic_image => floor,
             AutoCapped(limit) if !definite => min.min(limit).max(floor),
             _ => min,
         };
@@ -4177,6 +4183,21 @@ pub(crate) fn item_min_width(
 mod track_tests {
     use super::resolve_tracks;
     use style::TrackSize::{AutoCapped, Capped, Fr};
+
+    #[test]
+    fn spanning_flex_minimum_reserves_fixed_floors_and_shares_zero_factors() {
+        use style::TrackSize::*;
+        for (tracks, expected) in [
+            ([Fr(1.), Fr(3.)], [25., 75.]),
+            ([Fr(0.), Fr(0.)], [50., 50.]),
+            ([Fr(0.), MinFr(25., 1.)], [75., 0.]),
+            ([MinFr(0., 0.), Auto], [0., 0.]),
+        ] {
+            let mut bases = [0.; 2];
+            super::distribute_flex_minimum(&tracks, &mut bases, 100.);
+            assert_eq!(bases, expected);
+        }
+    }
 
     #[test]
     fn inherited_area_edges_clip_to_the_shared_range() {

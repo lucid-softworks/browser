@@ -986,12 +986,15 @@ fn align_inline_blocks(
             style::VerticalAlign::Raise(_)
                 | style::VerticalAlign::TextTop
                 | style::VerticalAlign::TextBottom
-        ) || (matches!(
-            display_of(b, styles),
-            style::Display::InlineFlex | style::Display::InlineGrid
-        ) && b.style.vertical_align == style::VerticalAlign::Baseline
+        ) || ((display_of(b, styles) == style::Display::InlineFlex
+            || (display_of(b, styles) == style::Display::InlineGrid
+                && (mixed || crate::flex::grid_baseline(b, false, styles).is_some())))
+            && b.style.vertical_align == style::VerticalAlign::Baseline
             && !matches!(b.content, BoxContent::Text(_)))
-            || (inline_block(b) && !b.children.is_empty())
+            || (inline_block(b)
+                && (!b.children.is_empty()
+                    || (mixed
+                        && b.dimensions.margin_box().height > height.min(parent.style.font_size))))
             || (matches!(b.content, BoxContent::Image(_))
                 && (mixed
                     || (!parent.style.quirks_body

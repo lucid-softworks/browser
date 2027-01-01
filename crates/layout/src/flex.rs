@@ -1565,7 +1565,7 @@ pub(crate) fn flex_item_baseline(
 /// (grouped by border-box top) that participate in baseline alignment — i.e. whose resolved
 /// `align-self` is `[first|last] baseline`, not start/center/end/stretch — the deepest first-line
 /// baseline. `None` if no such item.
-fn grid_baseline(
+pub(crate) fn grid_baseline(
     item: &LayoutBox,
     last: bool,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,

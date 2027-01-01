@@ -7749,6 +7749,29 @@ mod tests {
     }
 
     #[test]
+    fn grid_auto_minimum_allows_percentage_images_to_shrink() {
+        for align in ["start", "normal"] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, grid, "style", &format!("display:inline-grid;width:200px;grid-template-columns:auto;justify-content:{align}"));
+            let image = doc.append_element(grid, "img");
+            set_attr(&mut doc, image, "style", "width:100%");
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(
+                &doc,
+                &styles,
+                800.,
+                600.,
+                &Stub,
+                &HashMap::from([(image, (500., 500.))]),
+                None,
+            );
+            let rect = rect_of(&root, image);
+            assert_eq!((rect.width, rect.height), (200., 200.), "{align}");
+        }
+    }
+
+    #[test]
     fn grid_percentage_image_sizes_the_row_from_its_used_width() {
         for (extra, expected) in [
             ("", 180.),
