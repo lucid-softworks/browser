@@ -2137,11 +2137,10 @@ pub(crate) fn layout_grid(
             let d = &child.dimensions;
             Some(width + d.padding.left + d.padding.right + d.border.left + d.border.right)
         });
-        let min = if let Some(width) = transferred {
-            width
-        } else if let Some(width) =
-            orthogonal_contribution(child, row_height, ctx, styles, measurer)
-        {
+        // A definite inline extent fixes the wrapping of orthogonal text
+        // for both min-content and max-content block contributions.
+        let orthogonal = orthogonal_contribution(child, row_height, ctx, styles, measurer);
+        let min = if let Some(width) = transferred.or(orthogonal) {
             width
         } else if definite
             || (style_of(child, styles)
@@ -2243,7 +2242,9 @@ pub(crate) fn layout_grid(
                 | FitContent(_)
         ) || track == Auto
         {
-            let max = if definite {
+            let max = if let Some(width) = orthogonal {
+                width
+            } else if definite {
                 minimum
             } else {
                 intrinsic_width(child, styles, measurer)
@@ -3697,6 +3698,20 @@ pub(crate) fn layout_grid(
         let edges_v = m.top + m.bottom + b.top + b.bottom + pad.top + pad.bottom;
         let available = (w - edges_h).max(0.);
         let mut cw = item_width.unwrap_or_else(|| clamp_width(child, available, w, styles));
+        if ccs.writing_mode != style::WritingMode::HorizontalTb
+            && ccs.width_pct.is_none()
+            && p.lane.is_none()
+            && x_baselines[p.idx].is_some()
+        {
+            if let Some(width) = orthogonal_contribution(child, Some(h), ctx, styles, measurer) {
+                cw = clamp_width(
+                    child,
+                    (width - edges_h + m.left + m.right).max(0.),
+                    w,
+                    styles,
+                );
+            }
+        }
         // A non-stretching grid item with an automatic width transfers
         // its resolved block size through the preferred aspect ratio.
         if ccs.width.is_none()
