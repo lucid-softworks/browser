@@ -1166,7 +1166,26 @@ fn intrinsic_row_lane_width(
         let use_minimum = style_of(child, styles).map_or(minimum, |s| {
             s.width_min_content || (minimum && !s.width_max_content)
         });
-        let width = intrinsic_width_for(child, styles, measurer, use_minimum)
+        // Fixed rows already determine the inherited sizes at the
+        // selected position, even during shrink-to-fit measurement.
+        let transferred = style_of(child, styles)
+            .filter(|s| shares_grid_axis(s, false))
+            .and_then(|_| {
+                let heights = cs
+                    .grid_template_rows
+                    .get(row..row + span)?
+                    .iter()
+                    .map(|t| match t {
+                        style::TrackSize::Px(h) => Some(*h),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                let width = standalone_width(child, &heights, cs.row_gap, styles, measurer)?;
+                let d = &child.dimensions;
+                Some(width + d.padding.left + d.padding.right + d.border.left + d.border.right)
+            });
+        let width = transferred
+            .unwrap_or_else(|| intrinsic_width_for(child, styles, measurer, use_minimum))
             .max(crate::intrinsic::definite_min_border_width(child, styles));
         let end = x + (width + m.left + m.right + cs.column_gap).max(0.);
         ends[row..row + span].fill(end);
@@ -2607,12 +2626,16 @@ pub(crate) fn layout_grid(
         let min = if let Some(width) = transferred.or(orthogonal) {
             width
         } else if definite
-            || (style_of(child, styles)
-                .is_some_and(|s| s.writing_mode != style::WritingMode::HorizontalTb)
-                && child
-                    .children
-                    .iter()
-                    .all(|c| matches!(c.content, BoxContent::Text(_))))
+            || style_of(child, styles).is_some_and(|s| {
+                // A vertical subgrid's standalone rows size its physical
+                // width. Text in the shared columns may overflow those rows.
+                s.writing_mode != style::WritingMode::HorizontalTb
+                    && ((shares_grid_axis(s, true) && !shares_grid_axis(s, false))
+                        || child
+                            .children
+                            .iter()
+                            .all(|c| matches!(c.content, BoxContent::Text(_))))
+            })
         {
             intrinsic_width(child, styles, measurer)
         } else if style_of(child, styles).is_some_and(|s| {
