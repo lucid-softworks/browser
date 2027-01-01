@@ -917,6 +917,7 @@ pub(crate) struct Entry {
 pub(crate) struct SelectorIndex<'a> {
     // Keep live scope separate from reusable selector buckets.
     scopes: Vec<Option<usize>>,
+    scope_runs: HashMap<Option<usize>, Vec<std::ops::Range<usize>>>,
     slot_rules: HashMap<dom::NodeId, Vec<usize>>,
     assignments: std::cell::OnceCell<HashMap<dom::NodeId, dom::NodeId>>,
     has_cache: HasCache,
@@ -1202,6 +1203,42 @@ mod selector_cache_tests {
     }
 
     #[test]
+    fn large_selector_buckets_follow_live_shadow_scopes_and_host_rules() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        let outside = doc.append_element(body, "div");
+        let mut sheets = vec![css::parse("div{width:300px}")];
+        let mut cards = Vec::new();
+        for i in 1..=40 {
+            let host = doc.append_element(body, "x-card");
+            let root = doc.append_element(host, "shadow-root");
+            doc.get_mut(root).is_shadow_root = true;
+            let child = doc.append_element(root, "div");
+            let mut sheet = css::parse(&format!(":host{{height:{i}px}}div{{width:{i}px}}"));
+            sheet.shadow_root = Some(root.0);
+            sheets.push(sheet);
+            cards.push((host, child));
+        }
+        for reverse in [false, true] {
+            if reverse {
+                // Same syntax and declarations, different adopting roots.
+                let mut roots: Vec<_> = sheets[1..].iter().map(|s| s.shadow_root).collect();
+                for sheet in &mut sheets[1..] {
+                    sheet.shadow_root = roots.pop().unwrap();
+                }
+            }
+            let map = cascade(&doc, &sheets);
+            assert_eq!(map[&outside].width, Some(300.));
+            for (i, &(host, child)) in cards.iter().enumerate() {
+                let value = if reverse { 40 - i } else { i + 1 };
+                assert_eq!(map[&host].height, Some(value as f32));
+                assert_eq!(map[&child].width, Some(value as f32));
+                assert_eq!(map[&child].display, Display::Block);
+            }
+        }
+    }
+
+    #[test]
     fn cached_buckets_use_live_declarations_and_preserve_grouping_and_origin() {
         let ua = css::Stylesheet::default();
         let first = [css::parse(".a, .b { width: 1px } .c { width: 2px }")];
@@ -1406,8 +1443,24 @@ impl<'a> SelectorIndex<'a> {
                 slot_rules.entry(dom::NodeId(*root)).or_default().push(i);
             }
         }
+        // Buckets are sorted by global rule order. A sheet adopted by
+        // hundreds of components can contribute hundreds of copies of
+        // the same selector. Index contiguous runs in the *live* sheets,
+        // since the cached selector syntax knows nothing about the DOM.
+        let mut scope_runs = HashMap::<_, Vec<std::ops::Range<usize>>>::new();
+        if scoped {
+            let mut start = ua.rules.len();
+            for run in scopes[start..].chunk_by(|a, b| a == b) {
+                scope_runs
+                    .entry(run[0])
+                    .or_default()
+                    .push(start..start + run.len());
+                start += run.len();
+            }
+        }
         SelectorIndex {
             scopes,
+            scope_runs,
             slot_rules,
             assignments: Default::default(),
             has_cache: HasCache::default(),
@@ -2261,18 +2314,38 @@ pub(crate) fn compute_element_style<'a>(
         }
     };
 
+    let mut ranges = None;
+    let mut visit = |bucket: &[Entry]| {
+        if index.scope_runs.is_empty() || bucket.len() < 32 {
+            bucket.iter().for_each(&mut consider);
+            return;
+        }
+        let (local, hosted) = ranges.get_or_insert_with(|| {
+            let root = doc.containing_shadow_root(node_id).map(|id| id.0);
+            let local = index.scope_runs.get(&root);
+            let hosted =
+                shadow_child(doc, node_id).and_then(|id| index.scope_runs.get(&Some(id.0)));
+            (local, hosted)
+        });
+        // UA rules cross shadow boundaries. Only local rules and rules
+        // targeting this element as :host can otherwise match. The normal
+        // matcher still checks every selector in those ranges.
+        let ua_end = bucket.partition_point(|e| e.origin == 0);
+        bucket[..ua_end].iter().for_each(&mut consider);
+        for run in [*local, *hosted].into_iter().flatten().flatten() {
+            let start = bucket.partition_point(|e| e.order < run.start);
+            let end = bucket.partition_point(|e| e.order < run.end);
+            bucket[start..end].iter().for_each(&mut consider);
+        }
+    };
     if let Some(id) = el.id() {
         if let Some(bucket) = index.by_id.get(id) {
-            for e in bucket {
-                consider(e);
-            }
+            visit(bucket);
         }
     }
     for class in el.classes() {
         if let Some(bucket) = index.by_class.get(class) {
-            for e in bucket {
-                consider(e);
-            }
+            visit(bucket);
         }
     }
     let tag_lower;
@@ -2287,14 +2360,10 @@ pub(crate) fn compute_element_style<'a>(
         &tag_lower
     };
     if let Some(bucket) = index.by_type.get(tag) {
-        for e in bucket {
-            consider(e);
-        }
+        visit(bucket);
     }
+    visit(&index.universal);
     for e in index.attribute_entries(el) {
-        consider(e);
-    }
-    for e in &index.universal {
         consider(e);
     }
 
