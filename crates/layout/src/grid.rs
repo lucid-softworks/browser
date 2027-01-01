@@ -3766,6 +3766,26 @@ pub(crate) fn layout_grid(
         let edges_v = m.top + m.bottom + b.top + b.bottom + pad.top + pad.bottom;
         let available = (w - edges_h).max(0.);
         let mut cw = item_width.unwrap_or_else(|| clamp_width(child, available, w, styles));
+        if !cs.grid_lanes && item_width.is_some() && shares_grid_axis(&ccs, false) {
+            if let Some(preferred) = standalone_width(
+                child,
+                &row_heights[p.row..end_row],
+                cs.row_gap,
+                styles,
+                measurer,
+            ) {
+                cw = clamp_width(
+                    child,
+                    if ccs.width_max_content {
+                        preferred
+                    } else {
+                        preferred.min(available.max(cw))
+                    },
+                    w,
+                    styles,
+                );
+            }
+        }
         if ccs.writing_mode != style::WritingMode::HorizontalTb
             && ccs.width_pct.is_none()
             && p.lane.is_none()
@@ -3910,6 +3930,14 @@ pub(crate) fn layout_grid(
             }
         } else if stretch_height {
             h - edges_v
+        } else if p.lane.is_some() && ccs.aspect_ratio.is_some() {
+            ratio_content_height(
+                &ccs,
+                cw,
+                edges_h - m.left - m.right,
+                edges_v - m.top - m.bottom,
+            )
+            .unwrap_or(measured_h[p.idx])
         } else {
             measured_h[p.idx]
         };
@@ -5089,6 +5117,15 @@ pub(crate) fn resolve_row_heights(
                 // extra margin must include both sides at the same position.
                 let edge_sizes = subgrid_row_edges(child, sub, span, gap, styles);
                 let largest_extra = edge_sizes.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                // Item contributions already include their own descendants'
+                // edge sizes. Add only this subgrid's extra margins.
+                let outer_extra =
+                    (m.top + b.top + p.top + half).max(m.bottom + b.bottom + p.bottom + half);
+                let outer_extra = if span > 2 {
+                    outer_extra.max(2. * half)
+                } else {
+                    outer_extra
+                };
                 if lane_rows.is_some_and(|grid| {
                     let placement = if grid.writing_mode == style::WritingMode::HorizontalTb {
                         sub.grid_row
@@ -5164,7 +5201,7 @@ pub(crate) fn resolve_row_heights(
                         }
                     }
                     if sub.grid_lanes && start.is_none() && n == 1 {
-                        lane_minimum = lane_minimum.max(outer + largest_extra);
+                        lane_minimum = lane_minimum.max(outer + outer_extra);
                         continue;
                     }
                     let h = outer + above + below;
