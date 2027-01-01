@@ -196,6 +196,99 @@ fn grid_item_width(
     Some(cw)
 }
 
+/// Return each shared column's minimum and maximum outer contributions.
+/// Subgrids pass their children's sizes through nested shared axes, adding
+/// only their own extra margins at each level.
+fn subgrid_column_sizes(
+    sub: &LayoutBox,
+    s: &style::ComputedStyle,
+    count: usize,
+    parent_gap: f32,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> Vec<(f32, f32)> {
+    let d = &sub.dimensions;
+    let gap = if s.column_gap_normal {
+        parent_gap
+    } else {
+        s.column_gap
+    };
+    let half = (gap - parent_gap) * 0.5;
+    let extra = |col: usize| {
+        let left = if col == 0 {
+            d.padding.left + d.margin.left + d.border.left
+        } else {
+            half
+        };
+        let right = if col + 1 == count {
+            d.padding.right + d.margin.right + d.border.right
+        } else {
+            half
+        };
+        left + right
+    };
+    let mut sizes: Vec<_> = (0..count)
+        .map(|i| (extra(i).max(0.), extra(i).max(0.)))
+        .collect();
+    let largest = (0..count).map(extra).fold(f32::NEG_INFINITY, f32::max);
+    let mut cursor = 0;
+    let mut auto = (0f32, 0f32);
+    for child in sub.children.iter().filter(|c| !is_out_of_flow(c, styles)) {
+        let style = style_of(child, styles);
+        let (start, span) = placement_to_cell(style.and_then(|c| c.grid_column), count);
+        let span = span.min(count);
+        let local = start
+            .unwrap_or_else(|| if cursor + span > count { 0 } else { cursor })
+            .min(count - span);
+        if start.is_none() {
+            cursor = local + span;
+        }
+        let any_lane = start.is_none() && s.grid_lanes;
+        if let Some(nested) = style.filter(|c| {
+            c.extra_properties
+                .get("grid-template-columns")
+                .is_some_and(|v| v.starts_with("subgrid"))
+        }) {
+            let mut contributions =
+                subgrid_column_sizes(child, nested, span, gap, styles, measurer);
+            if reversed_axis(nested, true) != reversed_axis(s, true) {
+                contributions.reverse();
+            }
+            for (offset, (min, max)) in contributions.into_iter().enumerate() {
+                let i = local + offset;
+                let edge = extra(i);
+                sizes[i].0 = sizes[i].0.max(min + edge);
+                sizes[i].1 = sizes[i].1.max(max + edge);
+            }
+            continue;
+        }
+        if span != 1 {
+            continue;
+        }
+        let margin = child.dimensions.margin;
+        let edges = margin.left + margin.right;
+        let max = intrinsic_width(child, styles, measurer);
+        let min = if explicit_width(child, styles).is_some() {
+            max
+        } else {
+            intrinsic_width_for(child, styles, measurer, true)
+        };
+        let outer = edges + if any_lane { largest } else { extra(local) };
+        let target = if any_lane {
+            &mut auto
+        } else {
+            &mut sizes[local]
+        };
+        target.0 = target.0.max(min + outer);
+        target.1 = target.1.max(max + outer);
+    }
+    for pair in &mut sizes {
+        pair.0 = pair.0.max(auto.0);
+        pair.1 = pair.1.max(auto.1);
+    }
+    sizes
+}
+
 // A subgrid shares line centers with the parent. Different gutter widths
 // change the usable size on each side of each internal line.
 fn subgrid_gap(tracks: &mut [f32], parent: f32, own: &mut f32, specified: bool) {
@@ -1065,62 +1158,20 @@ pub(crate) fn layout_grid(
             continue;
         }
         shared_columns = true;
-        let d = &sub.dimensions;
-        let half = if s.column_gap_normal {
-            0.
-        } else {
-            (s.column_gap - cs.column_gap) * 0.5
-        };
         let reverse = reversed_axis(s, true) != reversed_axis(&cs, true);
-        let mut cursor = 0;
-        for child in sub.children.iter().filter(|c| !is_out_of_flow(c, styles)) {
-            let placement = style_of(child, styles).and_then(|c| c.grid_column);
-            let (start, span) = placement_to_cell(placement, p.col_span);
-            let span = span.min(p.col_span);
-            let local = start
-                .unwrap_or_else(|| {
-                    if cursor + span > p.col_span {
-                        0
-                    } else {
-                        cursor
-                    }
-                })
-                .min(p.col_span - span);
-            if start.is_none() {
-                cursor = local + span;
-            }
-            if span != 1 {
-                continue;
-            }
+        let contributions =
+            subgrid_column_sizes(sub, s, p.col_span, cs.column_gap, styles, measurer);
+        for (local, (min, max)) in contributions.into_iter().enumerate() {
             let index = p.col
                 + if reverse {
                     p.col_span - 1 - local
                 } else {
                     local
                 };
-            if index >= num_cols {
-                continue;
+            if index < num_cols {
+                minima[index] = minima[index].max(min);
+                maxima[index] = maxima[index].max(max);
             }
-            let left = if local == 0 {
-                d.padding.left + d.margin.left + d.border.left
-            } else {
-                half
-            };
-            let right = if local + 1 == p.col_span {
-                d.padding.right + d.margin.right + d.border.right
-            } else {
-                half
-            };
-            let margin = child.dimensions.margin;
-            let extra = left + right + margin.left + margin.right;
-            let max = intrinsic_width(child, styles, measurer);
-            let min = if explicit_width(child, styles).is_some() {
-                max
-            } else {
-                intrinsic_width_for(child, styles, measurer, true)
-            };
-            minima[index] = minima[index].max(min + extra);
-            maxima[index] = maxima[index].max(max + extra);
         }
     }
     if shared_columns
