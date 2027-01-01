@@ -903,8 +903,17 @@ pub(crate) fn layout_grid(
     // A definite placement before the first explicit line contributes
     // to implicit tracks only, even during the initial repeat estimate.
     let repeat_contribution = |i: usize, columns: bool, size: f32, gap: f32| {
+        let axis = usize::from(columns == vertical);
+        let tracks = if axis == 0 {
+            &cs.grid_template_columns
+        } else {
+            &cs.grid_template_rows
+        };
+        let pattern = cs.grid_patterns[axis].as_deref();
         let placement = style_of(&boxx.children[i], styles).and_then(|s| {
-            if columns {
+            if let Some(pattern) = pattern {
+                named_placement(s, columns, &pattern.expanded_names(1), tracks.len() + 1)
+            } else if columns {
                 s.grid_column
             } else {
                 s.grid_row
@@ -922,8 +931,53 @@ pub(crate) fn layout_grid(
         }
         // Divide a spanning item's contribution across its tracks after
         // removing the intervening gutters from the outer size.
-        let span = placement_to_cell(placement, 1).1.max(1);
-        (size - gap * (span - 1) as f32).max(0.) / span as f32
+        let (start, span) = placement_to_cell(placement, tracks.len());
+        let space = (size - gap * (span - 1) as f32).max(0.);
+        if let Some((range, _)) = pattern
+            .and_then(|p| p.repeat.as_ref())
+            .filter(|(r, _)| !r.is_empty() && r.end <= tracks.len())
+        {
+            let unit = &tracks[range.clone()];
+            if span > 1 && unit.len() > 1 {
+                // An unplaced span can cross a repeat boundary. Reserve
+                // fixed tracks before sharing the remainder between the
+                // intrinsic tracks at each possible starting position.
+                let fixed = |i: usize| match unit[i % unit.len()] {
+                    style::TrackSize::Px(v) => Some(v),
+                    style::TrackSize::FixedRange(_, v) => Some(v),
+                    _ => None,
+                };
+                let mut sum = 0.;
+                let mut flexible = 0;
+                for i in 0..span {
+                    if let Some(v) = fixed(i) {
+                        sum += v;
+                    } else {
+                        flexible += 1;
+                    }
+                }
+                let mut contribution = 0f32;
+                for i in 0..unit.len() {
+                    if flexible > 0
+                        && start.is_none_or(|s| s.saturating_sub(range.start) % unit.len() == i)
+                    {
+                        contribution = contribution.max((space - sum) / flexible as f32);
+                    }
+                    if let Some(v) = fixed(i) {
+                        sum -= v;
+                    } else {
+                        flexible -= 1;
+                    }
+                    if let Some(v) = fixed(i + span) {
+                        sum += v;
+                    } else {
+                        flexible += 1;
+                    }
+                }
+                return contribution;
+            }
+        }
+        space / span as f32
     };
     // Column tracks: default to a single auto track if unspecified.
     let (mut col_tracks, cols_fit, col_count) = expand_pattern(

@@ -6969,6 +6969,14 @@ mod tests {
     }
 
     #[test]
+    fn mixed_repeat_counts_subtract_fixed_breadths_from_spans() {
+        let items = [("height:300px;width:100px;grid-row:span 2", ""); 2];
+        let rects = grid_item_rects("display:grid-lanes;grid-template-rows:repeat(auto-fill,100px auto);height:500px;width:300px",&items);
+        assert_eq!(rects[1].x - rects[0].x, 100.);
+        assert_eq!(rects[1].y, rects[0].y);
+    }
+
+    #[test]
     fn overlapping_row_spans_plan_against_the_same_track_sizes() {
         let items = [
             ("grid-area:1/1/3/2;height:80px", ""),
