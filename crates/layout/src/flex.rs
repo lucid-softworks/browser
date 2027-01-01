@@ -1539,12 +1539,44 @@ pub(crate) fn flex_item_baseline(
     }
     // A stacking-axis baseline is exported to the parent even though
     // lane items do not form a shared baseline alignment group.
-    if let Some(offset) = item
+    // Resolve the edge items with the same text metrics as their
+    // siblings in the receiving formatting context.
+    if let Some(edge) = item
         .grid_geometry
         .as_ref()
-        .and_then(|g| g.lane_baselines[usize::from(last)])
+        .map(|g| &g.lane_edges[usize::from(last)])
+        .filter(|edge| !edge.is_empty())
     {
-        return item.dimensions.content.y + offset - top;
+        let mut natural = None;
+        let mut fallback = None;
+        for child in edge.iter().filter_map(|&i| item.children.get(i)) {
+            let border = child.dimensions.border_box();
+            let empty = child.children.is_empty() && matches!(child.content, BoxContent::Block);
+            let line = if empty
+                || style_of(child, styles)
+                    .is_some_and(|s| s.writing_mode != style::WritingMode::HorizontalTb)
+            {
+                None
+            } else {
+                measured_line_baseline(
+                    child,
+                    if last { u32::MAX } else { 1 },
+                    styles,
+                    line_baseline,
+                )
+            };
+            let y = line.unwrap_or(border.y + border.height);
+            let target = if line.is_some() {
+                &mut natural
+            } else {
+                &mut fallback
+            };
+            *target =
+                Some(target.map_or(y, |prev: f32| if last { prev.max(y) } else { prev.min(y) }));
+        }
+        if let Some(y) = natural.or(fallback) {
+            return y - top;
+        }
     }
     // Each column contributes its first or last baseline. Select the
     // highest first baseline or the lowest last baseline across columns.

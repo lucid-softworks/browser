@@ -62,8 +62,8 @@ pub struct UsedGridAxis {
 /// Resolved grid line geometry for a laid-out grid container, in physical coordinates.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GridGeometry {
-    /// Physical stacking-axis baselines relative to the grid content top.
-    pub lane_baselines: [Option<f32>; 2],
+    /// Children at the first and last packing edges, for baseline export.
+    pub lane_edges: [Box<[usize]>; 2],
     /// Child indices in grid order for fallback baseline synthesis.
     pub baseline_items: [Option<usize>; 2],
     pub tracks: [Vec<f32>; 2],

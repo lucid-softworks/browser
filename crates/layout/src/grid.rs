@@ -3619,7 +3619,7 @@ pub(crate) fn layout_grid(
 
     let positioned = cs.position != style::Position::Static || crate::sizing::captures_fixed(&cs);
     let mut geometry = GridGeometry {
-        lane_baselines: [None; 2],
+        lane_edges: Default::default(),
         baseline_items: if cs.grid_lanes || vertical {
             [None; 2]
         } else {
@@ -4122,66 +4122,14 @@ pub(crate) fn layout_grid(
                 }
             }
         }
-        for (i, baseline) in geometry.lane_baselines.iter_mut().enumerate() {
+        for (i, edge) in geometry.lane_edges.iter_mut().enumerate() {
             let mut candidates = lanes
                 .iter()
                 .filter_map(|lane| lane[i].map(|(_, idx)| idx))
                 .collect::<Vec<_>>();
             candidates.sort_unstable();
             candidates.dedup();
-            // Synthesize a baseline only if none of the edge items
-            // supplies a natural baseline for this axis.
-            let mut fallback = None;
-            for index in candidates {
-                let child = &boxx.children[index];
-                let border = child.dimensions.border_box();
-                // The line collector also synthesizes a margin-edge
-                // baseline for empty blocks. Keep it out of the natural set.
-                let empty = child.children.is_empty() && matches!(child.content, BoxContent::Block);
-                let line = if empty
-                    || style_of(child, styles)
-                        .is_some_and(|s| s.writing_mode != style::WritingMode::HorizontalTb)
-                {
-                    None
-                } else {
-                    // Match the rounded line metrics used by inline grid
-                    // containers when exporting their first or last line.
-                    crate::flex::measured_line_baseline(
-                        child,
-                        if i == 0 { 1 } else { u32::MAX },
-                        styles,
-                        &|run| {
-                            let s = &run.style;
-                            let family = s.font_family.as_deref();
-                            let Some(m) = measurer
-                                .text_metrics("", s.font_size, s.font_weight, family)
-                                .filter(|m| m.ascent > 0.)
-                            else {
-                                return crate::flex::text_baseline(run);
-                            };
-                            let height = s
-                                .line_height
-                                .unwrap_or_else(|| measurer.line_height(s.font_size, family));
-                            let ascent = m.ascent.round();
-                            ascent + ((height - ascent - m.descent.round()) * 0.5).floor()
-                        },
-                    )
-                };
-                let offset = line.unwrap_or(border.y + border.height) - content.y;
-                let target = if line.is_some() {
-                    &mut *baseline
-                } else {
-                    &mut fallback
-                };
-                *target = Some(target.map_or(offset, |old| {
-                    if i == 0 {
-                        offset.min(old)
-                    } else {
-                        offset.max(old)
-                    }
-                }));
-            }
-            *baseline = baseline.or(fallback);
+            *edge = candidates.into_boxed_slice();
         }
     }
 
