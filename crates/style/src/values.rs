@@ -279,6 +279,13 @@ pub enum TrackSize {
     MinContent,
     /// minmax(0, <length>)
     Capped(f32),
+    /// A length-percentage with a fixed offset.
+    Calc {
+        pct: f32,
+        offset: f32,
+    },
+    FitContentPct(f32),
+    MaxIntrinsicPct(f32),
     /// A minmax track whose upper bound needs the grid's percentage basis.
     PercentRange {
         min: f32,

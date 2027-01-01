@@ -212,6 +212,14 @@ pub(crate) fn edges_str(e: Edges) -> String {
 
 pub(crate) fn track_str(t: TrackSize) -> String {
     match t {
+        TrackSize::Calc { pct, offset } => format!(
+            "calc({}% {} {})",
+            num(pct),
+            if offset < 0. { "-" } else { "+" },
+            px(offset.abs())
+        ),
+        TrackSize::FitContentPct(p) => format!("fit-content({}%)", num(p)),
+        TrackSize::MaxIntrinsicPct(p) => format!("minmax({}%, max-content)", num(p)),
         TrackSize::MaxIntrinsic(min) => format!("minmax({}, max-content)", px(min)),
         TrackSize::MinContentCapped(v) => format!("minmax(min-content, {})", px(v)),
         TrackSize::MaxContentCapped(v) => format!("minmax(max-content, {})", px(v)),

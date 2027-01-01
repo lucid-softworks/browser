@@ -811,6 +811,12 @@ pub(crate) fn layout_grid(
     {
         *track = *size;
     }
+    for track in &mut col_tracks {
+        *track = resolve_relative_track(*track, Some(content.width));
+    }
+    for track in &mut row_tmpl {
+        *track = resolve_relative_track(*track, container_h);
+    }
     finish_repeats(
         &mut col_tracks,
         cols_fit.start + before_cols..cols_fit.end + before_cols,
@@ -936,7 +942,7 @@ pub(crate) fn layout_grid(
         } else {
             min.max(floor)
         };
-        let min = if matches!(track, Fr(_) | FitContent(_))
+        let min = if (matches!(track, Fr(_)) || (matches!(track, FitContent(_)) && !definite))
             && style_of(child, styles).is_some_and(|s| {
                 s.min_width.is_some()
                     || s.overflow_scrollport
@@ -958,7 +964,7 @@ pub(crate) fn layout_grid(
         ) || track == Auto && (!stretch || sized_auto)
         {
             let max = if definite {
-                min
+                minimum
             } else {
                 intrinsic_width(child, styles, measurer)
             };
@@ -2038,6 +2044,16 @@ fn named_placement(
     Some(result)
 }
 
+fn resolve_relative_track(track: style::TrackSize, basis: Option<f32>) -> style::TrackSize {
+    use style::TrackSize::*;
+    match track {
+        Calc { pct, offset } => basis.map_or(Auto, |size| Px((pct * size / 100. + offset).max(0.))),
+        MaxIntrinsicPct(p) => MaxIntrinsic(basis.unwrap_or_default() * p / 100.),
+        FitContentPct(p) => basis.map_or(MaxContent, |size| FitContent(size * p / 100.)),
+        _ => track,
+    }
+}
+
 fn expand_pattern(
     tracks: &[style::TrackSize],
     pattern: Option<&style::GridPattern>,
@@ -2059,7 +2075,8 @@ fn expand_pattern(
     } else {
         0.
     };
-    let breadth = |track: &style::TrackSize| match *track {
+    let breadth = |track: &style::TrackSize| match resolve_relative_track(*track, Some(available)) {
+        MinContentCapped(v) | MaxContentCapped(v) | AutoCapped(v) => v,
         Px(v) | MinFr(v, _) | Capped(v) | MinAuto(v) | MinIntrinsic(v) | MaxIntrinsic(v) => v,
         FitContent(limit) => contribution.min(limit),
         Auto | MinContent | MaxContent => contribution,
@@ -2253,6 +2270,7 @@ pub fn resolve_unmeasured_grid_tracks(
     let mut tracks = expand_auto_repeat_tracks(template, avail, gap);
     finish_repeats(&mut tracks, 0..0, std::iter::once((0, item_count)));
     for t in &mut tracks {
+        *t = resolve_relative_track(*t, Some(avail));
         if let style::TrackSize::MaxContentFr(f) = *t {
             *t = style::TrackSize::Fr(f);
         }
@@ -2314,11 +2332,14 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
             }
             style::TrackSize::AutoCapped(limit) => {
                 // Reserve the automatic minimum before distributing growth.
-                let base = minima[i].min(*limit);
+                let base = minima[i];
                 fixed += base;
-                caps.push(*limit - base);
+                caps.push((*limit - base).max(0.));
             }
-            style::TrackSize::FitContent(_)
+            style::TrackSize::Calc { .. }
+            | style::TrackSize::FitContentPct(_)
+            | style::TrackSize::MaxIntrinsicPct(_)
+            | style::TrackSize::FitContent(_)
             | style::TrackSize::MinContent
             | style::TrackSize::MaxContent
             | style::TrackSize::MinAuto(_)
@@ -2369,7 +2390,7 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
         .enumerate()
         .map(|(i, t)| match t {
             style::TrackSize::Px(v) => *v,
-            style::TrackSize::AutoCapped(limit) => (minima[i] + share).min(*limit),
+            style::TrackSize::AutoCapped(limit) => (minima[i] + share).min(limit.max(minima[i])),
             style::TrackSize::Pct(p) => space * (p / 100.0),
             style::TrackSize::Fr(f) => fr_unit * f,
             style::TrackSize::MinFr(min, f) => min.max(fr_unit * f),
@@ -2378,7 +2399,10 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
             }
             style::TrackSize::Capped(limit) => share.min(*limit),
             style::TrackSize::FixedRange(min, max) => (min + share).min(*max),
-            style::TrackSize::FitContent(_)
+            style::TrackSize::Calc { .. }
+            | style::TrackSize::FitContentPct(_)
+            | style::TrackSize::MaxIntrinsicPct(_)
+            | style::TrackSize::FitContent(_)
             | style::TrackSize::MinContent
             | style::TrackSize::MaxContent
             | style::TrackSize::MinAuto(_)
@@ -2526,7 +2550,10 @@ pub(crate) fn resolve_row_heights(
             .enumerate()
             .map(|(i, t)| match t {
                 style::TrackSize::Px(v) => *v,
-                style::TrackSize::Pct(_) => content_rows[i],
+                style::TrackSize::Calc { .. }
+                | style::TrackSize::FitContentPct(_)
+                | style::TrackSize::MaxIntrinsicPct(_)
+                | style::TrackSize::Pct(_) => content_rows[i],
                 style::TrackSize::Fr(_) | style::TrackSize::MaxContentFr(_) => content_rows[i],
                 style::TrackSize::MinFr(min, _) | style::TrackSize::PercentRange { min, .. } => {
                     min.max(content_rows[i])

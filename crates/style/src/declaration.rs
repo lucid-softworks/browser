@@ -1172,12 +1172,18 @@ pub(crate) fn parse_track_size(tok: &str) -> Option<TrackSize> {
 
 pub(crate) fn parse_track_size_fs(tok: &str, font_size: f32) -> Option<TrackSize> {
     let t = tok.trim();
+    let length = |value: &str| {
+        let px = parse_length_fs(value, font_size)?;
+        (px.is_finite() && (px >= 0. || value.starts_with("calc("))).then_some(px.max(0.))
+    };
     if let Some(inner) = t
         .strip_prefix("fit-content(")
         .and_then(|v| v.strip_suffix(')'))
     {
-        let limit = parse_length_fs(inner.trim(), font_size)?;
-        return (limit.is_finite() && limit >= 0.).then_some(TrackSize::FitContent(limit));
+        if let Some(p) = parse_percent(inner.trim()) {
+            return (p >= 0. && p.is_finite()).then_some(TrackSize::FitContentPct(p));
+        }
+        return length(inner.trim()).map(TrackSize::FitContent);
     }
     if let Some(inner) = t.strip_prefix("minmax(").and_then(|v| v.strip_suffix(')')) {
         let (min, max) = split_first_comma(inner);
@@ -1188,14 +1194,19 @@ pub(crate) fn parse_track_size_fs(tok: &str, font_size: f32) -> Option<TrackSize
                 return (factor.is_finite() && factor >= 0.)
                     .then_some(TrackSize::MaxContentFr(factor));
             }
-            let limit = parse_length_fs(max.trim(), font_size)?;
+            let limit = length(max.trim())?;
             return (limit.is_finite() && limit >= 0.).then_some(match min.trim() {
                 "min-content" => TrackSize::MinContentCapped(limit),
                 "max-content" => TrackSize::MaxContentCapped(limit),
                 _ => TrackSize::AutoCapped(limit),
             });
         }
-        let min = parse_length_fs(min.trim(), font_size)?;
+        if max.trim() == "max-content" {
+            if let Some(p) = parse_percent(min.trim()) {
+                return (p >= 0. && p.is_finite()).then_some(TrackSize::MaxIntrinsicPct(p));
+            }
+        }
+        let min = length(min.trim())?;
         if !min.is_finite() || min < 0. {
             return None;
         }
@@ -1267,7 +1278,10 @@ pub(crate) fn parse_track_size_fs(tok: &str, font_size: f32) -> Option<TrackSize
     if let Some(pct) = t.strip_suffix('%') {
         return pct.trim().parse::<f32>().ok().map(TrackSize::Pct);
     }
-    parse_length_fs(t, font_size).map(TrackSize::Px)
+    if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(t, font_size) {
+        return Some(TrackSize::Calc { pct, offset: px });
+    }
+    length(t).map(TrackSize::Px)
 }
 
 /// Parse a `grid-column` / `grid-row` placement: `a`, `a / b`, `a / span N`, or `span N`.
@@ -3807,7 +3821,18 @@ pub(crate) fn apply_declaration(
                 }
                 return;
             }
-            let input = value.as_deref().unwrap_or(val);
+            // A percentage within a track uses the grid's own content
+            // box. Do not resolve it against the parent during cascade.
+            let input = if val.contains('%') {
+                val
+            } else {
+                value.as_deref().unwrap_or(val)
+            };
+            if input.contains("repeat(auto-")
+                && crate::serialize_grid_template_tracks(input, Some(style.font_size)).is_none()
+            {
+                return;
+            }
             let pattern = (input.contains('[')
                 || input.contains("repeat(auto-")
                 || input.contains("repeat(calc("))

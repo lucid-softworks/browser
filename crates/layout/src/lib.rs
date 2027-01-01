@@ -8135,6 +8135,19 @@ mod tests {
     }
 
     #[test]
+    fn grid_resolves_relative_tracks_against_its_own_content_box() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc,grid,"style","display:grid;width:300px;height:500px;grid-template-columns:calc(30% + 40px) fit-content(20%);grid-template-rows:minmax(20%,max-content)");
+        let item = doc.append_element(grid, "div");
+        set_attr(&mut doc, item, "style", "grid-column:2;width:30px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 700., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, item).x - rect_of(&tree, grid).x, 130.);
+        assert_eq!(rect_of(&tree, item).height, 100.);
+    }
+
+    #[test]
     fn grid_shares_synthesized_vertical_baselines_across_rows() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");
