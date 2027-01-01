@@ -1241,8 +1241,21 @@ impl<'a> SelectorIndex<'a> {
         {
             return false;
         }
+        let host = self
+            .scopes
+            .get(entry.order)
+            .copied()
+            .flatten()
+            .filter(|&root| root < doc.len())
+            .and_then(|root| doc.get(dom::NodeId(root)).parent);
         entry.compiled.in_adopted_scope(doc, id)
-            && match_selector(doc, id, &entry.compiled.selector, Some(&self.has_cache))
+            && match_scoped_selector(
+                doc,
+                id,
+                &entry.compiled.selector,
+                Some(&self.has_cache),
+                host,
+            )
     }
 
     pub(crate) fn build(

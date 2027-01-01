@@ -7486,6 +7486,41 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_shadow_sheets_only_match_their_own_host() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>:host{height:80px}</style>
+            <x-host class="outer"><template shadowrootmode="open">
+              <style>:host{display:flex;width:300px;color:blue}
+                :host(.outer){flex-wrap:wrap}
+                :host > x-host{width:100px}
+                :host span{color:red}</style>
+              <x-host flags="row"><template shadowrootmode="open">
+                <style>:host{display:flex;width:200px}
+                  :host([flags="row"]) > span{height:27px}
+                  :host(.outer){display:none}</style>
+                <span>test</span>
+              </template></x-host>
+            </template></x-host>"#,
+            "ordinary_shadow_host.html",
+            400,
+            300,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const outer=document.querySelector('x-host');
+            const inner=outer.shadowRoot.querySelector('x-host');
+            const child=inner.shadowRoot.querySelector('span');
+            return [getComputedStyle(outer).flexWrap,outer.offsetHeight,
+                getComputedStyle(inner).display,inner.offsetWidth,child.offsetHeight,
+                getComputedStyle(child).color,document.querySelector(':host')===null].join('|')
+        })()"#
+            ),
+            "wrap|27|flex|100|27|rgb(0, 0, 255)|true"
+        );
+    }
+
+    #[test]
     fn host_child_selectors_skip_the_shadow_fragment() {
         let mut e = load_rendered(
             r#"<!doctype html><section></section><script>

@@ -280,6 +280,8 @@ pub(crate) enum Pseudo {
     Not(Vec<ComplexSelector>),
     Is(Vec<ComplexSelector>),
     Where(Vec<ComplexSelector>),
+    /// A shadow stylesheet’s own host, optionally filtered by a compound selector.
+    Host(Option<Box<Compound>>),
     /// Recognized-but-never-matches (`:default`, `:placeholder-shown`,
     /// etc.) — best-effort: parses cleanly so the rest of the selector still works, but the
     /// element never matches it.
@@ -447,15 +449,19 @@ pub(crate) struct Compiled {
     pub(crate) pseudo_element: Option<PseudoElement>,
 }
 
+impl Compound {
+    fn targets_host(&self) -> bool {
+        self.attrs
+            .first()
+            .is_some_and(|a| a.name == "data-wpt-shadow-host")
+            || self.pseudos.iter().any(|p| matches!(p, Pseudo::Host(_)))
+    }
+}
+
 impl Compiled {
     pub(crate) fn targets_adopting_host(&self) -> bool {
         let parts = &self.selector.parts;
-        parts.len() == 1
-            && parts[0]
-                .1
-                .attrs
-                .first()
-                .is_some_and(|a| a.name == "data-wpt-shadow-host")
+        parts.len() == 1 && parts[0].1.targets_host()
     }
 
     // Constructed sheets are mirrored with a host prefix. The prefix
@@ -1461,9 +1467,21 @@ pub(crate) fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<(Pseudo, Spe
         // Best-effort never-match (parse cleanly, never match).
         "target" => Pseudo::Target(None),
         "scope" => Pseudo::Scope(None),
-        "defined" | "dir" | "host" | "host-context" | "default" | "placeholder-shown"
-        | "read-only" | "read-write" | "in-range" | "out-of-range" | "valid" | "invalid"
-        | "indeterminate" | "autofill" => Pseudo::NeverMatch,
+        "host" => {
+            if let Some(arg) = arg {
+                let (inner, specificity, pseudo) = parse_compound(arg.trim())?;
+                if arg.trim().is_empty() || pseudo.is_some() {
+                    return None;
+                }
+                let mut spec = class_spec;
+                spec.add(specificity);
+                return Some((Pseudo::Host(Some(Box::new(inner))), spec));
+            }
+            Pseudo::Host(None)
+        }
+        "defined" | "dir" | "host-context" | "default" | "placeholder-shown" | "read-only"
+        | "read-write" | "in-range" | "out-of-range" | "valid" | "invalid" | "indeterminate"
+        | "autofill" => Pseudo::NeverMatch,
         "lang" => {
             let a = arg?.trim().trim_matches(|c| c == '"' || c == '\'').trim();
             if a.is_empty() {
@@ -2180,14 +2198,26 @@ pub(crate) fn match_selector(
     sel: &ComplexSelector,
     cache: Option<&HasCache>,
 ) -> bool {
+    match_scoped_selector(doc, id, sel, cache, None)
+}
+
+/// Only the shadow tree owning the stylesheet can expose its host. DOM
+/// selector queries and document styles have no such matching context.
+pub(crate) fn match_scoped_selector(
+    doc: &dom::Document,
+    id: dom::NodeId,
+    sel: &ComplexSelector,
+    cache: Option<&HasCache>,
+    host: Option<dom::NodeId>,
+) -> bool {
     // Subject (parts[0]) must match `id`; then recurse leftward.
     if el_of(doc, id).is_none() {
         return false;
     }
-    if !compound_matches(doc, id, &sel.parts[0].1, cache) {
+    if !scoped_compound_matches(doc, id, &sel.parts[0].1, cache, host) {
         return false;
     }
-    match_from(doc, id, &sel.parts, 1, cache)
+    match_from(doc, id, &sel.parts, 1, cache, host)
 }
 
 /// Match the remaining parts `sel[idx..]` against the tree, given that `sel[idx-1]` matched at
@@ -2198,6 +2228,7 @@ fn match_from(
     parts: &[(Combinator, Compound)],
     idx: usize,
     cache: Option<&HasCache>,
+    host: Option<dom::NodeId>,
 ) -> bool {
     if idx >= parts.len() {
         return true;
@@ -2215,12 +2246,7 @@ fn match_from(
         {
             return Some(parent);
         }
-        if idx + 1 == parts.len()
-            && compound
-                .attrs
-                .first()
-                .is_some_and(|a| a.name == "data-wpt-shadow-host")
-        {
+        if idx + 1 == parts.len() && compound.targets_host() {
             return parent_of(doc, parent);
         }
         None
@@ -2229,8 +2255,9 @@ fn match_from(
         Combinator::Subject => true, // shouldn't happen past index 0
         Combinator::Child => {
             if let Some(p) = ancestor(node) {
-                if el_of(doc, p).is_some() && compound_matches(doc, p, compound, cache) {
-                    return match_from(doc, p, parts, idx + 1, cache);
+                if el_of(doc, p).is_some() && scoped_compound_matches(doc, p, compound, cache, host)
+                {
+                    return match_from(doc, p, parts, idx + 1, cache, host);
                 }
             }
             false
@@ -2240,8 +2267,8 @@ fn match_from(
             let mut cur = ancestor(node);
             while let Some(a) = cur {
                 if el_of(doc, a).is_some()
-                    && compound_matches(doc, a, compound, cache)
-                    && match_from(doc, a, parts, idx + 1, cache)
+                    && scoped_compound_matches(doc, a, compound, cache, host)
+                    && match_from(doc, a, parts, idx + 1, cache, host)
                 {
                     return true;
                 }
@@ -2251,8 +2278,8 @@ fn match_from(
         }
         Combinator::NextSibling => {
             if let Some(s) = prev_element_sibling(doc, node) {
-                if compound_matches(doc, s, compound, cache) {
-                    return match_from(doc, s, parts, idx + 1, cache);
+                if scoped_compound_matches(doc, s, compound, cache, host) {
+                    return match_from(doc, s, parts, idx + 1, cache, host);
                 }
             }
             false
@@ -2263,8 +2290,8 @@ fn match_from(
             };
             let children = &doc.get(parent).children;
             let matches = |&s: &dom::NodeId| {
-                compound_matches(doc, s, compound, cache)
-                    && match_from(doc, s, parts, idx + 1, cache)
+                scoped_compound_matches(doc, s, compound, cache, host)
+                    && match_from(doc, s, parts, idx + 1, cache, host)
             };
             let Some(cache) = cache.filter(|_| children.len() >= 16) else {
                 return children
@@ -2320,6 +2347,16 @@ fn compound_matches(
     c: &Compound,
     cache: Option<&HasCache>,
 ) -> bool {
+    scoped_compound_matches(doc, id, c, cache, None)
+}
+
+fn scoped_compound_matches(
+    doc: &dom::Document,
+    id: dom::NodeId,
+    c: &Compound,
+    cache: Option<&HasCache>,
+    host: Option<dom::NodeId>,
+) -> bool {
     let Some(el) = el_of(doc, id) else {
         return false;
     };
@@ -2351,7 +2388,15 @@ fn compound_matches(
         }
     }
     for p in &c.pseudos {
-        if !pseudo_matches(doc, id, el, p, cache) {
+        if let Pseudo::Host(filter) = p {
+            if Some(id) != host
+                || filter
+                    .as_ref()
+                    .is_some_and(|arg| !compound_matches(doc, id, arg, cache))
+            {
+                return false;
+            }
+        } else if !pseudo_matches(doc, id, el, p, cache) {
             return false;
         }
     }
@@ -2582,7 +2627,7 @@ fn pseudo_matches(
             list.iter().any(|s| match_selector(doc, id, s, cache))
         }
         Pseudo::Target(node) => node.or(doc.fragment_target()) == Some(id),
-        Pseudo::NeverMatch | Pseudo::Unknown => false,
+        Pseudo::Host(_) | Pseudo::NeverMatch | Pseudo::Unknown => false,
     }
 }
 
