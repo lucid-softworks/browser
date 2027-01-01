@@ -427,6 +427,7 @@ pub(crate) fn layout_block(
             width: containing.width,
             definite_height: containing.height > 0.,
             fit_button: false,
+            vertical_block: false,
         },
     );
 }
@@ -440,6 +441,8 @@ struct BlockBasis {
     // Only normal block flow sizes the control here. Flex and grid
     // item layout already assigned a width before calling layout_block.
     fit_button: bool,
+    // A vertical block in normal horizontal flow has an intrinsic physical width.
+    vertical_block: bool,
 }
 
 fn layout_block_beside_floats(
@@ -525,6 +528,7 @@ fn layout_block_beside_floats(
             let available = containing.width - margin.left - margin.right;
             (available.max(min).min(max) - pb_h).max(0.)
         }
+        None if basis.vertical_block => (intrinsic_width(boxx, styles, measurer) - pb_h).max(0.),
         None => intrinsic_row
             .map(|cs| {
                 let width = if cs.width_min_content && cs.display == style::Display::Block {
@@ -1357,6 +1361,13 @@ fn layout_block_children_with_floats(
                     width: containing.width,
                     definite_height: definite_cb_height,
                     fit_button: child.style.is_button && (block || flex_or_grid),
+                    vertical_block: block
+                        && style_of(child, styles).is_some_and(|s| {
+                            s.writing_mode != style::WritingMode::HorizontalTb
+                                && !s.width_min_content
+                                && !s.width_max_content
+                                && !s.width_fit_content
+                        }),
                 };
                 let full = containing;
                 let mut containing = containing;
@@ -2322,6 +2333,7 @@ fn layout_float_child(
                 width: content.width,
                 definite_height: content.height > 0.,
                 fit_button: false,
+                vertical_block: false,
             },
         )
     });
