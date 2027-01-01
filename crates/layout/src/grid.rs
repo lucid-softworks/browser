@@ -306,6 +306,66 @@ fn subgrid_column_sizes(
     sizes
 }
 
+/// Track the largest extra margin along each path through nested row
+/// subgrids. Internal edges contribute half the difference in gutters,
+/// whereas outside edges accumulate padding, borders and margins.
+fn subgrid_row_edges(
+    sub: &LayoutBox,
+    s: &style::ComputedStyle,
+    count: usize,
+    parent_gap: f32,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> Vec<f32> {
+    let d = &sub.dimensions;
+    let gap = if s.row_gap_normal {
+        parent_gap
+    } else {
+        s.row_gap
+    };
+    let half = (gap - parent_gap) * 0.5;
+    let extra = |i: usize| {
+        let above = if i == 0 {
+            d.padding.top + d.border.top + d.margin.top
+        } else {
+            half
+        };
+        let below = if i + 1 == count {
+            d.padding.bottom + d.border.bottom + d.margin.bottom
+        } else {
+            half
+        };
+        above + below
+    };
+    let mut sizes: Vec<_> = (0..count).map(extra).collect();
+    let columns = s.grid_template_columns.len().max(1);
+    let mut cursor = 0;
+    for child in sub.children.iter().filter(|c| !is_out_of_flow(c, styles)) {
+        let Some(item) = style_of(child, styles) else {
+            continue;
+        };
+        let (start, span) = placement_to_cell(item.grid_row, count);
+        let span = span.min(count);
+        let row = start
+            .unwrap_or_else(|| (cursor / columns) % count)
+            .min(count - span);
+        if start.is_none() {
+            cursor += 1;
+        }
+        if !shares_grid_axis(item, false) {
+            continue;
+        }
+        let mut nested = subgrid_row_edges(child, item, span, gap, styles);
+        if reversed_axis(item, false) != reversed_axis(s, false) {
+            nested.reverse();
+        }
+        for (offset, edge) in nested.into_iter().enumerate() {
+            let i = row + offset;
+            sizes[i] = sizes[i].max(extra(i) + edge);
+        }
+    }
+    sizes
+}
+
 // A subgrid shares line centers with the parent. Different gutter widths
 // change the usable size on each side of each internal line.
 fn subgrid_gap(tracks: &mut [f32], parent: f32, own: &mut f32, specified: bool) {
@@ -3971,17 +4031,8 @@ pub(crate) fn resolve_row_heights(
                 };
                 // An unplaced item can land in any lane. Its maximum
                 // extra margin must include both sides at the same position.
-                let largest_extra = (0..span)
-                    .map(|i| {
-                        let first = if i == 0 { m.top + b.top + p.top } else { half };
-                        let last = if i + 1 == span {
-                            m.bottom + b.bottom + p.bottom
-                        } else {
-                            half
-                        };
-                        first + last
-                    })
-                    .fold(f32::NEG_INFINITY, f32::max);
+                let edge_sizes = subgrid_row_edges(child, sub, span, gap, styles);
+                let largest_extra = edge_sizes.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 if lane_rows.is_some_and(|grid| {
                     let placement = if grid.writing_mode == style::WritingMode::HorizontalTb {
                         sub.grid_row
@@ -3992,9 +4043,9 @@ pub(crate) fn resolve_row_heights(
                 }) {
                     auto_lane_height = auto_lane_height.max(largest_extra);
                 } else {
-                    content_rows[r] = content_rows[r].max(m.top + p.top + b.top + half);
-                    content_rows[r + span - 1] =
-                        content_rows[r + span - 1].max(m.bottom + p.bottom + b.bottom + half);
+                    for (height, edge) in content_rows[r..r + span].iter_mut().zip(edge_sizes) {
+                        *height = height.max(edge);
+                    }
                 }
                 let mut lane_minimum = 0f32;
                 let mut cursor = 0;
