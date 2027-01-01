@@ -28,6 +28,7 @@ image = "0.25"
 gif = "0.14.2"
 jxl-oxide = "0.12.6"
 heifer = { version = "1.12.1", default-features = false, features = ["avif"] }
+heifer-isobmff = "1.11.0"
 brotli = "8.0.4"
 flate2 = "1"
 rust_h264 = "0.6.1"
