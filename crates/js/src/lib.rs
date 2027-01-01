@@ -102,6 +102,7 @@ struct HostState {
     attribute_names: RefCell<HashMap<dom::NodeId, HashMap<String, creation::Name>>>,
     // Bidirectional template element ↔ content fragment IDs. No JS wrappers are retained.
     template_pairs: RefCell<HashMap<dom::NodeId, dom::NodeId>>,
+    adopted_template_contents: RefCell<std::collections::HashSet<dom::NodeId>>,
     file_lists: RefCell<HashMap<dom::NodeId, lumen::embed::WeakObject>>,
     // Initial empty documents waiting for first access or navigation.
     pending_blank_frames: RefCell<std::collections::HashSet<dom::NodeId>>,
@@ -310,6 +311,7 @@ impl HostState {
             linked_css: RefCell::default(),
             attribute_names: RefCell::new(HashMap::new()),
             template_pairs: RefCell::default(),
+            adopted_template_contents: RefCell::default(),
             file_lists: RefCell::new(HashMap::new()),
             pending_blank_frames: Default::default(),
             node_wrappers: RefCell::new(HashMap::new()),
@@ -864,6 +866,43 @@ mod tests {
         assert_eq!(
             out[0].value.as_deref(),
             Some("true|true|true|true|true|true|true|true|x-wrapper|true")
+        );
+    }
+
+    #[test]
+    fn adopted_template_clones_upgrade_before_property_assignment() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const events = [];
+            class Row extends HTMLElement {
+                constructor() { super(); this.id = "0"; events.push("new"); }
+                get id() { return this._id; }
+                set id(value) { this._id = value; }
+                connectedCallback() { events.push("connected", this.id, this.hasAttribute("id")); }
+            }
+            customElements.define("x-row", Row);
+            const t = document.createElement("template");
+            t.innerHTML = "<div><x-row></x-row><template><x-row></x-row></template></div>";
+            const inert = t.content.cloneNode(true);
+            events.push(inert.ownerDocument === document, inert.firstChild.ownerDocument === document);
+            const source = document.adoptNode(t.content);
+            events.push(source === t.content, source.ownerDocument === document,
+                source.firstChild.ownerDocument === document, source.querySelector("x-row") instanceof Row);
+            const copy = source.cloneNode(true);
+            const row = copy.querySelector("x-row");
+            events.push(row instanceof Row);
+            row.id = "7";
+            document.body.appendChild(copy);
+            events.join("|")
+            "#.into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("false|false|true|true|true|false|new|true|connected|7|false")
         );
     }
 

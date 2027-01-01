@@ -277,7 +277,21 @@ fn transfer(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
         }
         let v = ctx.member_get(node, "__node")?;
         if let Some(n) = wrappers::node_id(ctx, &v) {
-            let parent = host_state(ctx).doc.borrow().get(n).parent;
+            // A template fragment shares its arena children with the template.
+            // Adoption changes their document without upgrading the source.
+            let state = host_state(ctx);
+            if matches!(
+                state.doc.borrow().get(n).data,
+                dom::NodeData::DocumentFragment
+            ) {
+                if let Some(&template) = state.template_pairs.borrow().get(&n) {
+                    state
+                        .adopted_template_contents
+                        .borrow_mut()
+                        .insert(template);
+                }
+            }
+            let parent = state.doc.borrow().get(n).parent;
             if let Some(p) = parent {
                 global(ctx, "__removeChild", &[Num(p.0 as f64), v])?;
             }
