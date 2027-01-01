@@ -4045,9 +4045,25 @@ fn desktop_page_paint_matches_headless_across_repaints() {
 #[cfg(test)]
 #[test]
 fn attachment_download_preserves_active_document_and_js_session() {
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+
+    // Isolate the process-wide proxy and disk cache from other tests.
+    const CHILD: &str = "BROWSER_TEST_CACHED_ATTACHMENT";
+    if std::env::var_os(CHILD).is_none() {
+        let cache = std::env::temp_dir().join(format!("attachment-cache-{}", std::process::id()));
+        std::fs::create_dir(&cache).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .env("NET_CACHE_DIR", &cache)
+            .status();
+        std::fs::remove_dir_all(cache).unwrap();
+        assert!(status.unwrap().success());
+        return;
+    }
 
     struct CaptureSink {
         buf: Arc<Mutex<Vec<u8>>>,
@@ -4063,11 +4079,14 @@ fn attachment_download_preserves_active_document_and_js_session() {
         }
     }
     struct CaptureHandler {
+        starts: AtomicUsize,
         buf: Arc<Mutex<Vec<u8>>>,
         done: Arc<Mutex<Option<Result<(), String>>>>,
     }
     impl net::DownloadHandler for CaptureHandler {
-        fn start(&self, _info: net::DownloadInfo) -> Option<Box<dyn net::DownloadSink>> {
+        fn start(&self, info: net::DownloadInfo) -> Option<Box<dyn net::DownloadSink>> {
+            self.starts.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(info.suggested_name, "doc.html");
             Some(Box::new(CaptureSink {
                 buf: Arc::clone(&self.buf),
                 done: Arc::clone(&self.done),
@@ -4077,43 +4096,52 @@ fn attachment_download_preserves_active_document_and_js_session() {
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
+    // Loopback URLs are deliberately uncacheable. Use the local listener as
+    // an HTTP proxy for a cache-eligible URL without relying on external DNS.
+    net::set_proxy(Some(format!("http://{addr}")), Some("127.0.0.1".into())).unwrap();
+    let file_url = "http://download.test/file";
     let server = std::thread::spawn(move || {
-        for _ in 0..2 {
+        let attachment = "Content-Disposition: attachment; filename=\"doc.html\"\r\n";
+        let page = r#"<!doctype html><p id="status">init</p><script>window.__alive = 41; document.getElementById('status').textContent = 'ready';</script>"#;
+        for (target, disposition, body) in [
+            (file_url, attachment, "cached"),
+            ("/page", "", page),
+            (file_url, attachment, "live"),
+        ] {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut req_buf = [0u8; 2048];
-            let n = stream.read(&mut req_buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&req_buf[..n]);
-            if req.starts_with("GET /file ") {
-                let payload = b"attachment-payload";
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"doc.bin\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    payload.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.write_all(payload);
-            } else {
-                let body = b"<!doctype html><html><body><p id=\"status\">init</p><script>window.__alive = 41; document.getElementById('status').textContent = 'ready';</script></body></html>";
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.write_all(body);
+            let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+            let request = lines.next().unwrap();
+            assert!(request.starts_with(&format!("GET {target} ")), "{request}");
+            for line in lines.take_while(|line| !line.is_empty()) {
+                assert!(!line.to_ascii_lowercase().starts_with("if-none-match:"));
             }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{disposition}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ).unwrap();
         }
     });
 
+    assert_eq!(net::fetch(file_url).unwrap().body, b"cached");
+    assert_eq!(
+        net::cached_body_with_type(file_url),
+        Some((b"cached".to_vec(), "text/html".into()))
+    );
     let buf = Arc::new(Mutex::new(Vec::new()));
     let done = Arc::new(Mutex::new(None));
-    let _dl_guard = net::with_thread_download_handler(Some(Arc::new(CaptureHandler {
+    let handler = Arc::new(CaptureHandler {
+        starts: AtomicUsize::new(0),
         buf: Arc::clone(&buf),
         done: Arc::clone(&done),
-    })));
+    });
+    let _dl_guard = net::with_thread_download_handler(Some(handler.clone()));
+    // Ordinary subresource requests still use the cached body.
+    assert_eq!(net::fetch(file_url).unwrap().body, b"cached");
 
     let mut engine = Engine::new();
     engine.set_viewport(320, 240, 1.0);
     let page_url = format!("http://{addr}/page");
-    let file_url = format!("http://{addr}/file");
 
     assert_eq!(engine.load_page(&page_url, |_| {}), 0);
     assert!(!engine.last_navigation_was_download());
@@ -4123,9 +4151,16 @@ fn attachment_download_preserves_active_document_and_js_session() {
         "42:ready"
     );
 
-    assert_eq!(engine.load_page(&file_url, |_| {}), 0);
+    assert_eq!(engine.load_page(file_url, |_| {}), 0);
     assert!(engine.last_navigation_was_download());
-    assert_eq!(buf.lock().unwrap().as_slice(), b"attachment-payload");
+    assert_eq!(handler.starts.load(Ordering::Relaxed), 1);
+    assert_eq!(buf.lock().unwrap().as_slice(), b"live");
+    let log = net::network_log();
+    let handoff = log
+        .iter()
+        .find(|entry| entry.url == file_url && entry.error == Some(net::DOWNLOAD_HANDOFF_CATEGORY))
+        .unwrap();
+    assert_eq!(handoff.size, 0, "no body bytes sent to the document parser");
     assert_eq!(done.lock().unwrap().as_ref(), Some(&Ok(())));
     assert_eq!(engine.current_url(), Some(page_url.as_str()));
     assert_eq!(

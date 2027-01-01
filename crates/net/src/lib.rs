@@ -2620,7 +2620,11 @@ fn request_streaming_inner(
     } else {
         None
     };
-    let cache_path = if !matches!(kind, RequestKind::Bounded(_) | RequestKind::Media(_))
+    // A cached body or a 304 can omit Content-Disposition, even for an HTML
+    // attachment. Use the same handler for cache eligibility and handoff.
+    let download_handler = navigation.then(current_download_handler).flatten();
+    let cache_path = if download_handler.is_none()
+        && !matches!(kind, RequestKind::Bounded(_) | RequestKind::Media(_))
         && can_use_body_cache(&method_uc, headers, opts, auth_context)
     {
         cache_path(url)
@@ -3106,11 +3110,10 @@ fn request_streaming_inner(
     // Intercept downloadable top-level navigations (`Content-Disposition: attachment` or
     // non-renderable binary MIME types) and stream directly into the registered download handler
     // without touching `on_chunk` or replacing the current page.
-    if navigation
-        && (200..300).contains(&status)
-        && should_download_navigation(resp.header("Content-Disposition"), &content_type)
-    {
-        if let Some(handler) = current_download_handler() {
+    if let Some(handler) = download_handler {
+        if (200..300).contains(&status)
+            && should_download_navigation(resp.header("Content-Disposition"), &content_type)
+        {
             let content_length = resp
                 .header("Content-Length")
                 .and_then(|v| v.trim().parse::<u64>().ok());
