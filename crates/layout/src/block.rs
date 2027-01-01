@@ -392,6 +392,48 @@ fn layout_block_beside_floats(
             .unwrap_or_else(|| (containing.width - horizontal).max(0.0)),
     };
     // Clamp the used width to min-width / max-width (resolved against the containing block).
+    // A shrink-to-fit grid with a definite minimum repeats enough
+    // tracks to meet that minimum, rounding up to a whole repeat.
+    let grid = style_of(boxx, styles)
+        .filter(|s| matches!(s.display, style::Display::Grid | style::Display::InlineGrid));
+    let shrink = grid.filter(|s| {
+        explicit_w.is_none()
+            && (s.display == style::Display::InlineGrid
+                || s.float != style::Float::None
+                || s.width_max_content
+                || s.width_min_content)
+    });
+    let min_h = grid.map_or(0., |_| clamp_height(boxx, 0., containing.height, styles));
+    let min_w = grid.map_or(0., |_| clamp_width(boxx, 0., basis.width, styles));
+    let repeat_min_h = grid.filter(|_| explicit_h.is_none()).map_or(0., |cs| {
+        let transferred = cs
+            .aspect_ratio
+            .filter(|r| *r > 0.)
+            .map_or(0., |r| min_w / r);
+        crate::grid::minimum_repeat_extent(
+            cs,
+            false,
+            min_h.max(transferred),
+            boxx,
+            styles,
+            measurer,
+        )
+    });
+    let tentative_width = if let Some(cs) = shrink {
+        let transferred = cs.aspect_ratio.map_or(0., |r| r * min_h.max(repeat_min_h));
+        tentative_width
+            .max(crate::grid::minimum_repeat_extent(
+                cs,
+                true,
+                min_w.max(transferred),
+                boxx,
+                styles,
+                measurer,
+            ))
+            .max(transferred)
+    } else {
+        tentative_width
+    };
     let content_width = clamp_width(boxx, tentative_width, basis.width, styles);
 
     // Resolve `auto` horizontal margins now the used width is known (in a non-inlined helper so this
@@ -421,9 +463,12 @@ fn layout_block_beside_floats(
         .map(|h| if border_box { (h - pb_v).max(0.0) } else { h })
         .or_else(|| {
             let cs = style_of(boxx, styles)?;
-            explicit_w?;
+            if shrink.is_none() {
+                explicit_w?;
+            }
             ratio_content_height(cs, content_width, pb_h, pb_v)
-        });
+        })
+        .or_else(|| (repeat_min_h > 0.).then_some(repeat_min_h));
     boxx.dimensions.content = Rect {
         x,
         y,
@@ -1616,7 +1661,24 @@ fn layout_float_child(
         width: size_width,
         height: 0.0,
     };
-    grow_stack(|| layout_block(child, size_rc, ctx, styles, measurer));
+    grow_stack(|| {
+        layout_block_beside_floats(
+            child,
+            Rect {
+                height: content.height,
+                ..size_rc
+            },
+            ctx,
+            styles,
+            measurer,
+            None,
+            BlockBasis {
+                width: content.width,
+                definite_height: content.height > 0.,
+                fit_button: false,
+            },
+        )
+    });
     let mb = child.dimensions.margin_box();
     // Place the margin box and slide the whole subtree from its tentative origin to the slot.
     let slot_y = match preceding_inline {

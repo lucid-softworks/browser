@@ -2347,6 +2347,68 @@ fn resolve_relative_track(track: style::TrackSize, basis: Option<f32>) -> style:
     }
 }
 
+pub(crate) fn minimum_repeat_extent(
+    cs: &style::ComputedStyle,
+    horizontal: bool,
+    minimum: f32,
+    grid: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> f32 {
+    use style::TrackSize::*;
+    if minimum <= 0. {
+        return 0.;
+    }
+    let columns = horizontal == (cs.writing_mode == style::WritingMode::HorizontalTb);
+    let (tracks, gap) = if columns {
+        (&cs.grid_template_columns, cs.column_gap)
+    } else {
+        (&cs.grid_template_rows, cs.row_gap)
+    };
+    let Some((range, _)) = cs.grid_patterns[usize::from(!columns)]
+        .as_ref()
+        .and_then(|p| p.repeat.as_ref())
+    else {
+        return 0.;
+    };
+    let intrinsic = || {
+        grid.children
+            .iter()
+            .filter(|c| !is_out_of_flow(c, styles))
+            .map(|item| {
+                if horizontal {
+                    intrinsic_width(item, styles, measurer)
+                } else {
+                    crate::flex::intrinsic_cross_height(item, styles, measurer)
+                }
+            })
+            .fold(0., f32::max)
+    };
+    let mut fixed = 0.;
+    let mut unit = 0.;
+    for (i, t) in tracks.iter().enumerate() {
+        let size = match *t {
+            Px(v) | MinFr(v, _) | MinAuto(v) | Capped(v) => v,
+            FixedRange(_, v) => v,
+            Pct(p) => minimum * p / 100.,
+            Auto | MinContent | MaxContent => intrinsic(),
+            _ => return 0.,
+        };
+        if range.contains(&i) {
+            unit += size.max(1.) + gap;
+        } else {
+            fixed += size + gap;
+        }
+    }
+    if unit <= 0. {
+        return 0.;
+    }
+    let count = ((minimum + gap - fixed) / unit)
+        .ceil()
+        .clamp(1., style::MAX_GRID_TRACKS as f32);
+    fixed + unit * count - gap
+}
+
 fn expand_pattern(
     tracks: &[style::TrackSize],
     pattern: Option<&style::GridPattern>,
