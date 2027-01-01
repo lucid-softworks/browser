@@ -7464,6 +7464,33 @@ mod tests {
     }
 
     #[test]
+    fn spanning_subgrid_items_share_the_parent_tracks_in_both_axes() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc,grid,"style","display:inline-grid;grid-template-columns:repeat(6,auto);grid-template-rows:repeat(4,auto)");
+        let sub = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            sub,
+            "style",
+            "display:grid;grid-area:1/1/-1/-1;grid-template:subgrid / subgrid",
+        );
+        for span in [2, 4, 4, 2] {
+            let item = doc.append_element(sub, "div");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("grid-column:span {span};grid-row:span 2;width:60px;height:30px"),
+            );
+        }
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 400., 200., &Stub, &HashMap::new(), None);
+        let rect = rect_of(&tree, grid);
+        assert_eq!((rect.width, rect.height), (120., 60.));
+    }
+
+    #[test]
     fn standalone_subgrid_constraints_limit_overflowing_contributions() {
         for rule in ["width:100px", "width:max-content;max-width:100px"] {
             let mut doc = dom::Document::new();

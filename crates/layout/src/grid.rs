@@ -385,6 +385,7 @@ fn subgrid_column_sizes(
     let largest = (0..count).map(extra).fold(f32::NEG_INFINITY, f32::max);
     let mut cursor = 0;
     let mut auto = (0f32, 0f32);
+    let mut spans = Vec::new();
     for child in sub.children.iter().filter(|c| !is_out_of_flow(c, styles)) {
         let style = style_of(child, styles);
         let (start, span) = placement_to_cell(
@@ -419,9 +420,6 @@ fn subgrid_column_sizes(
                 sizes[i].0 = sizes[i].0.max(min + edge);
                 sizes[i].1 = sizes[i].1.max(max + edge);
             }
-            continue;
-        }
-        if span != 1 {
             continue;
         }
         let margin = child.dimensions.margin;
@@ -465,6 +463,20 @@ fn subgrid_column_sizes(
         } else {
             intrinsic_width_for(child, styles, measurer, true)
         };
+        if span > 1 {
+            let starts = if any_lane {
+                0..=count - span
+            } else {
+                local..=local
+            };
+            for start in starts {
+                let end = start + span - 1;
+                let outer =
+                    edges + extra(start) + extra(end) - 2. * half - parent_gap * (span - 1) as f32;
+                spans.push((span, start, min + outer, max + outer));
+            }
+            continue;
+        }
         let outer = edges + if any_lane { largest } else { extra(local) };
         let target = if any_lane {
             &mut auto
@@ -477,6 +489,22 @@ fn subgrid_column_sizes(
     for pair in &mut sizes {
         pair.0 = pair.0.max(auto.0);
         pair.1 = pair.1.max(auto.1);
+    }
+    // Resolve shorter spans first. Overlapping equal spans plan
+    // increases from the same initial contribution on each column.
+    spans.sort_by_key(|s| s.0);
+    for group in spans.chunk_by(|a, b| a.0 == b.0) {
+        let initial = sizes.clone();
+        for &(span, start, min, max) in group {
+            let range = start..start + span;
+            let (lo, hi) = initial[range.clone()]
+                .iter()
+                .fold((min, max), |(lo, hi), &(a, b)| (lo - a, hi - b));
+            for i in range {
+                sizes[i].0 = sizes[i].0.max(initial[i].0 + lo / span as f32);
+                sizes[i].1 = sizes[i].1.max(initial[i].1 + hi / span as f32);
+            }
+        }
     }
     sizes
 }
@@ -1113,6 +1141,95 @@ fn single_shared_row_height(
     Some(height + edges)
 }
 
+/// Row-major placement in flow coordinates. Transpose the axes for
+/// column flow. Store intervals so large spans do not require a cell map.
+#[derive(Default)]
+struct GridFlow {
+    occupied: HashMap<usize, Vec<std::ops::Range<usize>>>,
+    locked_cursors: HashMap<usize, usize>,
+    minor_count: usize,
+    cursor_r: usize,
+    cursor_c: usize,
+}
+
+impl GridFlow {
+    fn place(
+        &mut self,
+        major: Option<usize>,
+        minor: Option<usize>,
+        major_span: usize,
+        minor_span: usize,
+        dense: bool,
+    ) -> (usize, usize) {
+        self.minor_count = self.minor_count.max(minor.unwrap_or(0) + minor_span);
+        if dense {
+            self.cursor_r = 0;
+            self.cursor_c = 0;
+        }
+        let fits = |r: usize, c: usize| {
+            (r..r + major_span).all(|row| {
+                self.occupied.get(&row).is_none_or(|ranges| {
+                    ranges
+                        .iter()
+                        .all(|used| used.end <= c || c + minor_span <= used.start)
+                })
+            })
+        };
+        let (r, c) = match (major, minor) {
+            (Some(r), Some(c)) => (r, c),
+            (Some(r), None) => {
+                let mut c = if dense {
+                    0
+                } else {
+                    *self.locked_cursors.get(&r).unwrap_or(&0)
+                };
+                while !fits(r, c) {
+                    c += 1;
+                }
+                self.locked_cursors.insert(r, c + minor_span);
+                (r, c)
+            }
+            (None, Some(c)) => {
+                let mut r = self.cursor_r + usize::from(c < self.cursor_c);
+                while !fits(r, c) {
+                    r += 1;
+                }
+                (r, c)
+            }
+            (None, None) => {
+                let (mut r, mut c) = (self.cursor_r, self.cursor_c);
+                loop {
+                    if c + minor_span > self.minor_count {
+                        r += 1;
+                        c = 0;
+                    }
+                    if fits(r, c) {
+                        break;
+                    }
+                    c += 1;
+                }
+                (r, c)
+            }
+        };
+        self.minor_count = self.minor_count.max(c + minor_span);
+        for row in r..r + major_span {
+            self.occupied
+                .entry(row)
+                .or_default()
+                .push(c..c + minor_span);
+        }
+        if major.is_none() {
+            self.cursor_r = r;
+            self.cursor_c = c + minor_span;
+            if self.cursor_c >= self.minor_count {
+                self.cursor_c = 0;
+                self.cursor_r += 1;
+            }
+        }
+        (r, c)
+    }
+}
+
 /// Resolve grid placement and track sizes, then lay out each item in its area.
 pub(crate) fn layout_grid(
     boxx: &mut LayoutBox,
@@ -1557,9 +1674,6 @@ pub(crate) fn layout_grid(
     let mut placed: Vec<Placed> = Vec::new();
     let mut cursor_r = 0usize;
     let mut cursor_c = 0usize;
-    // Store row intervals instead of allocating every cell in a large span.
-    let mut occupied: HashMap<usize, Vec<std::ops::Range<usize>>> = HashMap::new();
-    let mut locked_cursors = HashMap::new();
     // CSS placement phases: definite positions, row-locked, then remaining items.
     // Stable sorting preserves source order within each phase.
     let column_lanes = cs.grid_lanes && !row_lanes;
@@ -1631,6 +1745,10 @@ pub(crate) fn layout_grid(
         };
         minor_count = minor_count.max(start.unwrap_or_default() + span);
     }
+    let mut flow = GridFlow {
+        minor_count,
+        ..Default::default()
+    };
     for &i in &items {
         let child = &mut boxx.children[i];
         let ccs = style_of(child, styles).cloned().unwrap_or_default();
@@ -1720,68 +1838,7 @@ pub(crate) fn layout_grid(
         } else {
             (row_opt, col, row_span, col_span)
         };
-        minor_count = minor_count.max(minor.unwrap_or(0) + minor_span);
-        if dense {
-            cursor_r = 0;
-            cursor_c = 0;
-        }
-        let fits = |r: usize, c: usize| {
-            (r..r + major_span).all(|row| {
-                occupied.get(&row).is_none_or(|ranges| {
-                    ranges
-                        .iter()
-                        .all(|used| used.end <= c || c + minor_span <= used.start)
-                })
-            })
-        };
-        let (r, c) = match (major, minor) {
-            (Some(r), Some(c)) => (r, c),
-            (Some(r), None) => {
-                let mut c = if dense {
-                    0
-                } else {
-                    *locked_cursors.get(&r).unwrap_or(&0)
-                };
-                while !fits(r, c) {
-                    c += 1;
-                }
-                locked_cursors.insert(r, c + minor_span);
-                (r, c)
-            }
-            (None, Some(c)) => {
-                let mut r = cursor_r + usize::from(c < cursor_c);
-                while !fits(r, c) {
-                    r += 1;
-                }
-                (r, c)
-            }
-            (None, None) => {
-                let (mut r, mut c) = (cursor_r, cursor_c);
-                loop {
-                    if c + minor_span > minor_count {
-                        r += 1;
-                        c = 0;
-                    }
-                    if fits(r, c) {
-                        break;
-                    }
-                    c += 1;
-                }
-                (r, c)
-            }
-        };
-        minor_count = minor_count.max(c + minor_span);
-        for row in r..r + major_span {
-            occupied.entry(row).or_default().push(c..c + minor_span);
-        }
-        if major.is_none() {
-            cursor_r = r;
-            cursor_c = c + minor_span;
-            if cursor_c >= minor_count {
-                cursor_c = 0;
-                cursor_r += 1;
-            }
-        }
+        let (r, c) = flow.place(major, minor, major_span, minor_span, dense);
         let (final_r, final_c) = if column_flow { (c, r) } else { (r, c) };
         let final_c = shared_x.map_or(final_c, |n| final_c.min(n.saturating_sub(1)));
         let final_r = shared_y.map_or(final_r, |n| final_r.min(n.saturating_sub(1)));
@@ -5175,6 +5232,19 @@ pub(crate) fn resolve_row_heights(
                 let names = row_names(sub, r..r + span);
                 let mut lane_minimum = 0f32;
                 let mut cursor = 0;
+                let columns = child
+                    .subgrid_columns
+                    .as_ref()
+                    .map_or_else(|| sub.grid_template_columns.len(), |axis| axis.sizes.len());
+                let mut flow = GridFlow {
+                    minor_count: columns,
+                    ..Default::default()
+                };
+                let auto_flow = sub
+                    .extra_properties
+                    .get("grid-auto-flow")
+                    .map(String::as_str)
+                    .unwrap_or("row");
                 for item in child.children.iter().filter(|c| !is_out_of_flow(c, styles)) {
                     let placement = constrain_subgrid(
                         style_of(item, styles)
@@ -5183,12 +5253,24 @@ pub(crate) fn resolve_row_heights(
                     );
                     let (start, n) = placement_to_cell(placement, span);
                     let n = n.min(span);
-                    let local = start
-                        .unwrap_or_else(|| if cursor + n > span { 0 } else { cursor })
-                        .min(span - n);
-                    if start.is_none() {
-                        cursor = local + n;
-                    }
+                    let local =
+                        if !sub.grid_lanes && columns > 1 && !auto_flow.starts_with("column") {
+                            let (col, w) = placement_to_cell(
+                                style_of(item, styles).and_then(|s| s.grid_column),
+                                columns,
+                            );
+                            flow.place(start, col, n, w.min(columns), auto_flow.contains("dense"))
+                                .0
+                                .min(span - n)
+                        } else {
+                            let local = start
+                                .unwrap_or_else(|| if cursor + n > span { 0 } else { cursor })
+                                .min(span - n);
+                            if start.is_none() {
+                                cursor = local + n;
+                            }
+                            local
+                        };
                     let above = if local == 0 {
                         m.top + b.top + p.top
                     } else {
