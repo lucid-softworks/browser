@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "browser-desktop"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "browser-identity",
  "engine",
@@ -883,11 +883,11 @@ dependencies = [
 
 [[package]]
 name = "browser-identity"
-version = "0.1.10"
+version = "0.1.11"
 
 [[package]]
 name = "browser-ipfs"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "cid",
  "libp2p",
@@ -1418,7 +1418,7 @@ dependencies = [
 
 [[package]]
 name = "css"
-version = "0.1.10"
+version = "0.1.11"
 
 [[package]]
 name = "ctr"
@@ -1606,7 +1606,7 @@ dependencies = [
 
 [[package]]
 name = "dom"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "css",
  "indexmap",
@@ -1682,7 +1682,7 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
 name = "engine"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "brotli",
  "css",
@@ -1854,7 +1854,7 @@ dependencies = [
 
 [[package]]
 name = "ffi"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "cbindgen",
  "engine",
@@ -2400,7 +2400,7 @@ dependencies = [
 
 [[package]]
 name = "html"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "dom",
  "encoding_rs",
@@ -2942,7 +2942,7 @@ dependencies = [
 
 [[package]]
 name = "js"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "aes 0.9.4",
  "browser-identity",
@@ -3179,7 +3179,7 @@ dependencies = [
 
 [[package]]
 name = "layout"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "dom",
  "icu_properties",
@@ -3908,7 +3908,7 @@ dependencies = [
 
 [[package]]
 name = "net"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "base64 0.23.1",
  "browser-identity",
@@ -4569,7 +4569,7 @@ dependencies = [
 
 [[package]]
 name = "paint"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "bytemuck",
  "fontdue",
@@ -6072,7 +6072,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "style"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "css",
  "dom",
@@ -6942,7 +6942,7 @@ dependencies = [
 
 [[package]]
 name = "webdriver"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "base64 0.23.1",
  "browser-identity",
@@ -7480,7 +7480,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "wurl"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "serde_json",
 ]
