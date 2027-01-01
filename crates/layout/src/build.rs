@@ -1610,6 +1610,25 @@ pub(crate) fn build_box(
                                         produced.dimensions.content.height = height.unwrap_or(150.);
                                     }
                                 }
+                                crate::VectorSizing::FallbackRatio {
+                                    width,
+                                    height,
+                                    ratio,
+                                } => {
+                                    produced.style.auto_image_ratio =
+                                        Some(if cs.aspect_ratio_auto {
+                                            ratio
+                                        } else {
+                                            cs.aspect_ratio.unwrap_or(ratio)
+                                        });
+                                    if cs.width.is_none() && cs.width_pct.is_none() {
+                                        produced.dimensions.content.width = width;
+                                    }
+                                    if cs.height.is_none() && cs.height_pct.is_none() {
+                                        produced.dimensions.content.height =
+                                            if height == 0. { width / ratio } else { height };
+                                    }
+                                }
                                 crate::VectorSizing::RatioOnly(ratio) => {
                                     produced.style.svg_ratio_only = true;
                                     produced.style.auto_image_ratio =

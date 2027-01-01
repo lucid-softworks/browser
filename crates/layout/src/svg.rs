@@ -77,6 +77,11 @@ pub fn intrinsic_ratio(el: &dom::ElementData) -> Option<f32> {
     if let (Some(w), Some(h)) = (length("width"), length("height")) {
         return (w > 0. && h > 0.).then_some(w / h);
     }
+    view_box_ratio(el)
+}
+
+/// The aspect ratio of a nonempty SVG coordinate system.
+pub fn view_box_ratio(el: &dom::ElementData) -> Option<f32> {
     let vb = parse_numbers(attr(el, "viewbox")?);
     (vb.len() == 4 && vb[2] > 0. && vb[3] > 0.).then(|| vb[2] / vb[3])
 }

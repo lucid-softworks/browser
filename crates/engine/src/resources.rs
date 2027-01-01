@@ -2658,9 +2658,15 @@ fn decode_svg_image(
     let mut bitmap = crate::svg::rasterize_svg(&doc, svg_id, w, h, font, None);
     if ratio.is_none() {
         let length = |name| layout::svg::attr(el, name).and_then(layout::svg::parse_len);
-        bitmap.vector_ratio = Some(layout::VectorSizing::NoRatio {
-            width: length("width"),
-            height: length("height"),
+        let width = length("width");
+        let height = length("height");
+        bitmap.vector_ratio = Some(match (width, height, layout::svg::view_box_ratio(el)) {
+            (Some(width), Some(height), Some(ratio)) => layout::VectorSizing::FallbackRatio {
+                width,
+                height,
+                ratio,
+            },
+            _ => layout::VectorSizing::NoRatio { width, height },
         });
     }
     if retain_svg && w.max(h) < SVG_SAMPLE_EDGE {
@@ -3184,6 +3190,24 @@ mod image_budget_tests {
             };
             assert_eq!(crate::svg::intrinsic_size(el), expected);
         }
+    }
+
+    #[test]
+    fn sampled_svg_preserves_degenerate_dimensions_and_fallback_ratio() {
+        let image = decode_any_image(
+            br#"<svg width="0" height="20" viewBox="0 0 50 100"/>"#,
+            "image/svg+xml",
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            image.vector_ratio,
+            Some(layout::VectorSizing::FallbackRatio {
+                width: 0.,
+                height: 20.,
+                ratio: 0.5
+            })
+        );
     }
 
     #[test]

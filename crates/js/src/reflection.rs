@@ -269,6 +269,11 @@ fn get(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, class: &str) -> 
             if let Some(sizing) = state.vector_ratios.borrow().get(&id) {
                 let px = match *sizing {
                     layout::VectorSizing::RatioOnly(_) => None,
+                    layout::VectorSizing::FallbackRatio {
+                        width: w,
+                        height: h,
+                        ..
+                    } => Some(if width { w } else { h }),
                     layout::VectorSizing::NoRatio {
                         width: w,
                         height: h,

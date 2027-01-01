@@ -58,6 +58,13 @@ pub use types::*;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VectorSizing {
     RatioOnly(f32),
+    /// Definite dimensions with a degenerate ratio. A valid viewBox
+    /// can still supply a preferred ratio when stretching one axis.
+    FallbackRatio {
+        width: f32,
+        height: f32,
+        ratio: f32,
+    },
     NoRatio {
         width: Option<f32>,
         height: Option<f32>,
