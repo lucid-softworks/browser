@@ -419,6 +419,22 @@ pub(crate) fn cell_min_content_width(
             }
             if matches!(child.content, BoxContent::Block) {
                 max_word = max_word.max(crate::intrinsic::definite_min_border_width(child, styles));
+                if let Some(cs) = style_of(child, styles).filter(|s| {
+                    matches!(s.display, style::Display::Grid | style::Display::InlineGrid)
+                        && s.grid_patterns[0]
+                            .as_ref()
+                            .is_some_and(|p| p.repeat.is_some())
+                        && explicit_width(child, styles).is_none()
+                }) {
+                    // For a cyclic percentage padding, the intrinsic pass
+                    // includes only the fixed part of each edge.
+                    let extent =
+                        crate::grid::intrinsic_repeat_extent(cs, true, 0., child, styles, measurer);
+                    let d = child.dimensions;
+                    max_word = max_word.max(
+                        extent + d.padding.left + d.padding.right + d.border.left + d.border.right,
+                    );
+                }
             }
             // An atomic inline with a specified width cannot wrap below it,
             // even when nested in an anonymous caption wrapper.

@@ -160,6 +160,9 @@ pub(crate) fn apply_padding(style: &mut ComputedStyle, prop: &str, val: &str) {
     for (i, part) in parts.iter().enumerate() {
         values[i] = if let Some(p) = parse_percent(part).filter(|p| p.is_finite() && *p >= 0.) {
             (0., p / 100.)
+        } else if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(part, style.font_size)
+        {
+            (if pct == 0. { px.max(0.) } else { px }, pct / 100.)
         } else if let Some(px) = parse_length_fs(part, style.font_size).filter(|n| *n >= 0.) {
             (px, 0.)
         } else {

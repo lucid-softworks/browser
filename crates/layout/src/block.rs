@@ -258,10 +258,10 @@ pub(crate) fn resolve_padding(boxx: &mut LayoutBox, cs: &style::ComputedStyle, w
     if pct != style::Edges::default() {
         let p = cs.padding;
         boxx.dimensions.padding = Edges {
-            top: p.top + width * pct.top,
-            right: p.right + width * pct.right,
-            bottom: p.bottom + width * pct.bottom,
-            left: p.left + width * pct.left,
+            top: (p.top + width * pct.top).max(0.),
+            right: (p.right + width * pct.right).max(0.),
+            bottom: (p.bottom + width * pct.bottom).max(0.),
+            left: (p.left + width * pct.left).max(0.),
         };
     }
 }
