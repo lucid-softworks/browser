@@ -1520,9 +1520,13 @@ pub(crate) fn build_box(
             // independent formatting contexts that cannot be lifted into their parent.
             let block_in_inline = cs.display == style::Display::Inline
                 && matches!(content, BoxContent::Inline)
-                && children
-                    .iter()
-                    .any(|c| matches!(c.content, BoxContent::Block));
+                && children.iter().any(|c| {
+                    // A positioned replaced child also needs the block layout
+                    // pass to resolve insets, even after an inline is split.
+                    matches!(c.content, BoxContent::Block)
+                        || (matches!(c.content, BoxContent::Image(_) | BoxContent::Widget(_))
+                            && is_out_of_flow(c, styles))
+                });
             let content = if block_in_inline {
                 BoxContent::Block
             } else {

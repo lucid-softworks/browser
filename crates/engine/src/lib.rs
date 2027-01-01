@@ -3842,6 +3842,29 @@ mod tests {
     }
 
     #[test]
+    fn absolute_svg_in_split_inline_uses_positioned_card() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body { margin: 0 }
+            section { display: inline-block; position: relative; width: 186px; height: 136px }
+            svg { position: absolute; right: 5px; bottom: 5px; width: 24px; height: 24px }
+            </style><section><span><h2>Title</h2><a href="/article"><svg viewBox="0 0 24 24">
+            <rect width="24" height="24"/></svg></a></span></section>"#,
+            "browser_split_inline_badge.html",
+            400,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("var r=document.querySelector('svg').getBoundingClientRect(); [r.x,r.y,r.width,r.height].join()"),
+            "157,107,24,24"
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(169,119).closest('a').getAttribute('href')"),
+            "/article"
+        );
+    }
+
+    #[test]
     fn absolute_svg_percentage_viewport_leaves_adjacent_link_clickable() {
         let mut e = load_rendered(
             r#"<!doctype html><style>

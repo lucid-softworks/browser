@@ -663,8 +663,29 @@ pub(crate) fn rasterize_with_ids(
         clipping: false,
         pattern_pixels: MAX_DIM * MAX_DIM,
     };
+    // Bound supersampling to small inline artwork. Magnify the final
+    // transform, keeping SVG lengths and the viewport in user space.
     let base = Affine::translate(region.offset.0, region.offset.1).then(base);
-    render_children(doc, svg_id, base, &root_state, &mut surf, &mut context, 0);
+    if !standalone
+        && out_w <= 128
+        && out_h <= 128
+        && attr(el, "shape-rendering") != Some("crispEdges")
+    {
+        let mut high = Surface::new(out_w * 4, out_h * 4);
+        let magnified = Affine::scale(4., 4.).then(base);
+        render_children(
+            doc,
+            svg_id,
+            magnified,
+            &root_state,
+            &mut high,
+            &mut context,
+            0,
+        );
+        resolve_coverage(&high, &mut surf);
+    } else {
+        render_children(doc, svg_id, base, &root_state, &mut surf, &mut context, 0);
+    }
 
     DecodedImage {
         vector_ratio: None,
@@ -673,6 +694,34 @@ pub(crate) fn rasterize_with_ids(
         rgba: surf.px,
         w: out_w,
         h: out_h,
+    }
+}
+
+/// Average coverage and alpha-weighted colors over each 4×4 sample grid.
+fn resolve_coverage(high: &Surface, out: &mut Surface) {
+    let stride = high.w as usize * 4;
+    for (y, row) in out.px.chunks_exact_mut(out.w as usize * 4).enumerate() {
+        for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let mut rgb = [0u32; 3];
+            let mut alpha = 0;
+            for dy in 0..4 {
+                let i = (y * 4 + dy) * stride + x * 16;
+                for sample in high.px[i..i + 16].as_chunks::<4>().0 {
+                    let a = u32::from(sample[3]);
+                    alpha += a;
+                    for c in 0..3 {
+                        rgb[c] += u32::from(sample[c]) * a;
+                    }
+                }
+            }
+            if alpha >= 8 {
+                // Smaller coverage rounds to transparent.
+                for c in 0..3 {
+                    pixel[c] = ((rgb[c] + alpha / 2) / alpha) as u8;
+                }
+                pixel[3] = ((alpha + 8) / 16) as u8;
+            }
+        }
     }
 }
 
@@ -2394,6 +2443,22 @@ mod tests {
         let doc = html::parse(html);
         let id = svg_id(&doc);
         rasterize_svg(&doc, id, w, h, None, None)
+    }
+
+    #[test]
+    fn inline_icon_preserves_color_at_fractional_edges() {
+        let doc = html::parse(r#"<svg><rect x="0.5" width="1" height="1" fill="red"/></svg>"#);
+        let image = rasterize_with_ids(
+            &SvgIds::new(&doc),
+            svg_id(&doc),
+            RasterRegion::full(3, 1),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(px(&image, 0, 0), (255, 0, 0, 128));
+        assert_eq!(px(&image, 1, 0), (255, 0, 0, 128));
+        assert_eq!(px(&image, 2, 0).3, 0);
     }
 
     #[test]

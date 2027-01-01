@@ -2245,6 +2245,8 @@ pub(crate) fn decode_any_image(bytes: &[u8], ctype: &str, url: &str) -> Option<D
 /// The bitmap is a bounded sample. Its rounded dimensions need not have
 /// the intrinsic aspect ratio used by CSS to size a vector background.
 pub(crate) struct ImageSource {
+    /// Small SVGs can discard their DOM after rasterization.
+    pub(crate) is_svg: bool,
     pub(crate) ratio_only: bool,
     pub(crate) vector: Option<Box<VectorBackground>>,
     pub(crate) bitmap: std::sync::Arc<DecodedImage>,
@@ -2293,6 +2295,7 @@ fn decode_source(
 impl ImageSource {
     fn raster(bitmap: std::sync::Arc<DecodedImage>) -> Self {
         Self {
+            is_svg: false,
             ratio_only: false,
             vector: None,
             ratio: Some(bitmap.w as f32 / bitmap.h.max(1) as f32),
@@ -2421,6 +2424,7 @@ fn decode_svg_image(
         })
     });
     Some(ImageSource {
+        is_svg: true,
         ratio_only,
         ratio,
         bitmap: bitmap.into(),

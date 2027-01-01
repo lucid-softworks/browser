@@ -1176,7 +1176,7 @@ fn composite_pixel(dst: &mut [u8], src: &[u8], lighten: bool) {
 
 /// Compose a `box_w`×`box_h` RGBA bitmap with `src` placed per `background-size`/`-repeat`/
 /// `-position`. Pixels outside the placed/tiled image stay transparent (so the box's background
-/// color shows through when the painter blits this source-over). Nearest-neighbour sampling.
+/// color shows through when the painter blits this source-over).
 pub(crate) fn compose_background(
     source: &ImageSource,
     box_w: u32,
@@ -1196,6 +1196,68 @@ pub(crate) fn compose_background(
     };
     paint_background_layer(&mut image, source, border, bg);
     image
+}
+
+/// Four fractional bits per axis keep the four weights summing to 256.
+#[derive(Clone, Copy)]
+struct Sample {
+    lo: u32,
+    hi: u32,
+    fraction: u32,
+}
+
+impl Sample {
+    fn new(offset: f32, scale: f32, extent: u32, filter: bool) -> Self {
+        if !filter {
+            let lo = ((offset * scale) as u32).min(extent - 1);
+            return Self {
+                lo,
+                hi: lo,
+                fraction: 0,
+            };
+        }
+        // Map destination pixel centers to source pixel centers. Extend the
+        // edge texel when a sample straddles the boundary of the image.
+        let pos = ((offset + 0.5) * scale - 0.5).clamp(0., (extent - 1) as f32);
+        let lo = pos as u32;
+        Self {
+            lo,
+            hi: (lo + 1).min(extent - 1),
+            fraction: (pos.fract() * 16.) as u32,
+        }
+    }
+}
+
+fn filtered_pixel(src: &DecodedImage, x: Sample, y: Sample) -> [u8; 4] {
+    let (u, v) = (x.fraction, y.fraction);
+    let mut sum = [0u32; 4];
+    for (col, row, weight) in [
+        (x.lo, y.lo, (16 - u) * (16 - v)),
+        (x.hi, y.lo, u * (16 - v)),
+        (x.lo, y.hi, (16 - u) * v),
+        (x.hi, y.hi, u * v),
+    ] {
+        let i = ((row * src.w + col) * 4) as usize;
+        let pixel = &src.rgba[i..i + 4];
+        // Interpolate premultiplied colors so fully transparent neighbors
+        // cannot tint an edge, then return straight alpha for compositing.
+        let alpha = weight * pixel[3] as u32;
+        for c in 0..3 {
+            sum[c] += alpha * pixel[c] as u32;
+        }
+        sum[3] += alpha;
+    }
+    let alpha = sum[3];
+    if alpha == 0 {
+        return [0; 4];
+    }
+    let channel = |c: usize| (sum[c] / alpha) as u8;
+    [
+        channel(0),
+        channel(1),
+        channel(2),
+        ((alpha + 128) / 256) as u8,
+    ]
 }
 
 fn paint_background_layer(
@@ -1282,8 +1344,8 @@ fn paint_background_layer(
     // otherwise dividing before multiplying can sample the preceding row.
     let scale_x = src.w as f32 / tw;
     let scale_y = src.h as f32 / th;
-    // Horizontal sampling is identical on every row. Clip and wrap once,
-    // keeping the original fractional offset for nearest-neighbour sampling.
+    let filter = !source.is_svg && (scale_x != 1. || scale_y != 1.);
+    // Horizontal sampling is identical on every row. Clip and wrap once.
     let mut columns = Vec::with_capacity(box_w as usize);
     for ox in 0..box_w {
         let mut tx = ox as f32 - off_x;
@@ -1292,7 +1354,7 @@ fn paint_background_layer(
         } else if tx < 0.0 || tx >= tw {
             continue;
         }
-        let sx = ((tx * scale_x) as u32).min(src.w - 1);
+        let sx = Sample::new(tx, scale_x, src.w, filter);
         columns.push((ox, sx));
     }
     for oy in 0..box_h {
@@ -1303,11 +1365,18 @@ fn paint_background_layer(
         } else if ty < 0.0 || ty >= th {
             continue;
         }
-        let sy = ((ty * scale_y) as u32).min(src.h - 1);
+        let sy = Sample::new(ty, scale_y, src.h, filter);
         for &(ox, sx) in &columns {
-            let si = ((sy * src.w + sx) * 4) as usize;
             let di = ((oy * box_w + ox) * 4) as usize;
-            composite_pixel(&mut out[di..di + 4], &src.rgba[si..si + 4], bg.lighten);
+            let sample;
+            let pixel = if filter {
+                sample = filtered_pixel(src, sx, sy);
+                &sample[..]
+            } else {
+                let si = ((sy.lo * src.w + sx.lo) * 4) as usize;
+                &src.rgba[si..si + 4]
+            };
+            composite_pixel(&mut out[di..di + 4], pixel, bg.lighten);
         }
     }
 }
@@ -1664,6 +1733,41 @@ pub(crate) fn find_tag(doc: &dom::Document, root: dom::NodeId, tag: &str) -> Opt
 mod background_tests {
     use super::*;
     use style::{BgImage, BgLen, BgRepeat, BgSize};
+    #[test]
+    fn scaled_raster_background_filters_at_pixel_centers_in_premultiplied_alpha() {
+        let source = ImageSource {
+            is_svg: false,
+            ratio_only: false,
+            vector: None,
+            ratio: Some(1.),
+            bitmap: std::sync::Arc::new(DecodedImage {
+                vector_ratio: None,
+                svg_bytes: None,
+                animation: None,
+                w: 2,
+                h: 2,
+                rgba: vec![255, 0, 0, 255, 0, 0, 255, 255, 0, 255, 0, 0, 0, 255, 0, 0],
+            }),
+        };
+        let mut bg = BgImage {
+            fixed: false,
+            lighten: false,
+            url: String::new(),
+            size: BgSize::Cover,
+            repeat: BgRepeat::NoRepeat,
+            position: (BgLen::Pct(0.5), BgLen::Pct(0.5)),
+        };
+        let small = compose_background(&source, 1, 1, layout::Edges::default(), &bg);
+        assert_eq!(small.rgba, [127, 0, 127, 128]);
+        bg.size = BgSize::Exact(BgLen::Px(4.), BgLen::Px(2.));
+        let large = compose_background(&source, 4, 2, layout::Edges::default(), &bg);
+        assert_eq!(
+            &large.rgba[..16],
+            &[255, 0, 0, 255, 191, 0, 63, 255, 63, 0, 191, 255, 0, 0, 255, 255]
+        );
+        assert_eq!(&large.rgba[16..], &[0; 16]);
+    }
+
     #[test]
     fn natural_size_background_keeps_single_pixel_rows() {
         let svg =
