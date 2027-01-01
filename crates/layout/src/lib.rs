@@ -7563,6 +7563,39 @@ mod tests {
     }
 
     #[test]
+    fn subgrid_children_size_parent_columns_with_outer_padding() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        let sub = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:inline-grid;grid-template-columns:auto auto;column-gap:10px",
+        );
+        set_attr(
+            &mut doc,
+            sub,
+            "style",
+            "display:grid;grid-template-columns:subgrid;grid-column:span 2;padding:5px",
+        );
+        let cells = [30, 40].map(|width| {
+            let item = doc.append_element(sub, "div");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("width:{width}px;height:10px"),
+            );
+            item
+        });
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, grid).width, 90.);
+        assert_eq!(rect_of(&tree, cells[1]).x - rect_of(&tree, cells[0]).x, 40.);
+    }
+
+    #[test]
     fn subgrid_gap_keeps_parent_line_centers() {
         for (gap, x, width) in [
             ("normal", 132., 108.),

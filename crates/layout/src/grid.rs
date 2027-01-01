@@ -989,6 +989,147 @@ pub(crate) fn layout_grid(
             maxima[p.col] = maxima[p.col].max(max.max(floor) + edges);
         }
     }
+    // A subgrid's children participate directly in the shared tracks.
+    // Its outer edges are extra margins only for the outermost tracks.
+    let mut shared_columns = false;
+    for p in &placed {
+        let sub = &boxx.children[p.idx];
+        let Some(s) = style_of(sub, styles) else {
+            continue;
+        };
+        if p.col_span == 1
+            && s.writing_mode == style::WritingMode::HorizontalTb
+            && s.extra_properties
+                .get("grid-template-rows")
+                .is_some_and(|v| v.starts_with("subgrid"))
+            && (s.grid_lanes
+                || s.extra_properties
+                    .get("grid-auto-flow")
+                    .is_some_and(|v| v.starts_with("column")))
+        {
+            shared_columns = true;
+            let mut widths = Vec::<f32>::new();
+            for (index, item) in sub
+                .children
+                .iter()
+                .filter(|c| !is_out_of_flow(c, styles))
+                .enumerate()
+            {
+                let column = index / p.row_span;
+                if column == widths.len() {
+                    widths.push(0.);
+                }
+                let margin = item.dimensions.margin;
+                widths[column] = widths[column]
+                    .max(intrinsic_width(item, styles, measurer) + margin.left + margin.right);
+            }
+            let d = &sub.dimensions;
+            let size = widths.iter().sum::<f32>()
+                + s.column_gap * widths.len().saturating_sub(1) as f32
+                + d.margin.left
+                + d.margin.right
+                + d.padding.left
+                + d.padding.right
+                + d.border.left
+                + d.border.right;
+            minima[p.col] = minima[p.col].max(size);
+            maxima[p.col] = maxima[p.col].max(size);
+        }
+        if s.writing_mode != style::WritingMode::HorizontalTb
+            || !s
+                .extra_properties
+                .get("grid-template-columns")
+                .is_some_and(|v| v.starts_with("subgrid"))
+        {
+            continue;
+        }
+        shared_columns = true;
+        let d = &sub.dimensions;
+        let half = if s.column_gap_normal {
+            0.
+        } else {
+            (s.column_gap - cs.column_gap) * 0.5
+        };
+        let reverse = reversed_axis(s, true) != reversed_axis(&cs, true);
+        let mut cursor = 0;
+        for child in sub.children.iter().filter(|c| !is_out_of_flow(c, styles)) {
+            let placement = style_of(child, styles).and_then(|c| c.grid_column);
+            let (start, span) = placement_to_cell(placement, p.col_span);
+            let span = span.min(p.col_span);
+            let local = start
+                .unwrap_or_else(|| {
+                    if cursor + span > p.col_span {
+                        0
+                    } else {
+                        cursor
+                    }
+                })
+                .min(p.col_span - span);
+            if start.is_none() {
+                cursor = local + span;
+            }
+            if span != 1 {
+                continue;
+            }
+            let index = p.col
+                + if reverse {
+                    p.col_span - 1 - local
+                } else {
+                    local
+                };
+            if index >= num_cols {
+                continue;
+            }
+            let left = if local == 0 {
+                d.padding.left + d.margin.left + d.border.left
+            } else {
+                half
+            };
+            let right = if local + 1 == p.col_span {
+                d.padding.right + d.margin.right + d.border.right
+            } else {
+                half
+            };
+            let margin = child.dimensions.margin;
+            let extra = left + right + margin.left + margin.right;
+            let max = intrinsic_width(child, styles, measurer);
+            let min = if explicit_width(child, styles).is_some() {
+                max
+            } else {
+                intrinsic_width_for(child, styles, measurer, true)
+            };
+            minima[index] = minima[index].max(min + extra);
+            maxima[index] = maxima[index].max(max + extra);
+        }
+    }
+    if shared_columns
+        && cs.display == style::Display::InlineGrid
+        && cs.width.is_none()
+        && cs.width_pct.is_none()
+        && !subgrid[0]
+    {
+        let width = col_tracks
+            .iter()
+            .enumerate()
+            .map(|(i, track)| match track {
+                style::TrackSize::Px(v) => Some(*v),
+                style::TrackSize::Auto | style::TrackSize::MaxContent => {
+                    Some(maxima[i].max(minima[i]))
+                }
+                style::TrackSize::MinContent => Some(minima[i]),
+                _ => None,
+            })
+            .sum::<Option<f32>>();
+        if let Some(width) = width {
+            content.width = clamp_width(
+                boxx,
+                width + cs.column_gap * gap_count(&col_tracks) as f32,
+                content.width,
+                styles,
+            );
+            boxx.dimensions.content.width = content.width;
+        }
+    }
     for (i, track) in col_tracks.iter_mut().enumerate() {
         if sized_auto
             && stretch
@@ -2478,6 +2619,65 @@ pub(crate) fn resolve_row_heights(
             // Resolve absolute constraints before distributing the row across
             // fragments. A percentage has no definite row basis here.
             let span = span.min(num - r);
+            // The height of an independently measured subgrid would
+            // include implicit rows that cannot exist in the shared axis.
+            // Instead, size those rows from the descendants' contributions.
+            if let Some(sub) = style_of(child, styles).filter(|s| {
+                s.writing_mode == style::WritingMode::HorizontalTb
+                    && s.extra_properties
+                        .get("grid-template-rows")
+                        .is_some_and(|v| v.starts_with("subgrid"))
+            }) {
+                let half = if sub.row_gap_normal {
+                    0.
+                } else {
+                    (sub.row_gap - gap) * 0.5
+                };
+                let mut cursor = 0;
+                for item in child.children.iter().filter(|c| !is_out_of_flow(c, styles)) {
+                    let placement = style_of(item, styles).and_then(|s| s.grid_row);
+                    let (start, n) = placement_to_cell(placement, span);
+                    let n = n.min(span);
+                    let local = start
+                        .unwrap_or_else(|| if cursor + n > span { 0 } else { cursor })
+                        .min(span - n);
+                    if start.is_none() {
+                        cursor = local + n;
+                    }
+                    let above = if local == 0 {
+                        m.top + b.top + p.top
+                    } else {
+                        half
+                    };
+                    let below = if local + n == span {
+                        m.bottom + b.bottom + p.bottom
+                    } else {
+                        half
+                    };
+                    let d = &item.dimensions;
+                    let edges = d.margin.top
+                        + d.margin.bottom
+                        + d.border.top
+                        + d.border.bottom
+                        + d.padding.top
+                        + d.padding.bottom;
+                    let h = clamp_height(
+                        item,
+                        intrinsic_cross_height(item, styles, measurer),
+                        0.,
+                        styles,
+                    ) + edges
+                        + above
+                        + below;
+                    if n > 1 {
+                        spanning.push((n, r + local, h));
+                    } else {
+                        content_rows[r + local] = content_rows[r + local].max(h);
+                    }
+                }
+                spanning.push((span, r, v_edges));
+                continue;
+            }
             // A zero flex factor receives no share of the content height.
             // Its automatic track minimum still includes the item's minimum
             // contribution and edges. Scrollable overflow removes the
