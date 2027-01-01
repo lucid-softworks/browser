@@ -189,16 +189,39 @@ fn orthogonal_contribution(
     if !shares_grid_axis(s, true) {
         return None;
     }
-    let height = match s.grid_template_rows.as_slice() {
-        [style::TrackSize::Px(v)] => Some(*v),
-        _ if shares_grid_axis(s, false) => inherited_height,
-        _ => s.height,
+    // Resolve the standalone row *area* before measuring descendants.
+    // In particular, a definite subgrid height is shared by flexible
+    // rows and is not the wrapping extent of every item.
+    use style::TrackSize::*;
+    let tracks = &s.grid_template_rows;
+    let basis = s.height.or(inherited_height);
+    let heights = if shares_grid_axis(s, false) || tracks.is_empty() {
+        vec![basis?]
+    } else if tracks
+        .iter()
+        .all(|t| matches!(t, Px(_) | Pct(_) | Fr(_) | MinFr(..)))
+    {
+        let available = if tracks.iter().all(|t| matches!(t, Px(_))) {
+            0.
+        } else {
+            basis?
+        };
+        resolve_tracks(tracks, available, s.row_gap, &vec![0.; tracks.len()])
+    } else {
+        return None;
     };
     child
         .children
         .iter()
         .filter(|c| !is_out_of_flow(c, styles))
-        .filter_map(|c| orthogonal_contribution(c, height, ctx, styles, measurer))
+        .filter_map(|c| {
+            let (row, span) =
+                placement_to_cell(style_of(c, styles).and_then(|s| s.grid_row), heights.len());
+            let row = row.unwrap_or_default();
+            let h =
+                heights.get(row..row + span)?.iter().sum::<f32>() + s.row_gap * (span - 1) as f32;
+            orthogonal_contribution(c, Some(h), ctx, styles, measurer)
+        })
         .reduce(f32::max)
 }
 
