@@ -3059,6 +3059,63 @@ impl Underline {
     }
 }
 
+/// Thicken a glyph on both sides of each stem without shifting the pen.
+/// A partially covered neighbour must first fill its own pixel before
+/// the stroke extends into the next one. Work on coverage before blending
+/// so translucent text keeps the requested opacity.
+fn embolden(g: &paint::GlyphBitmap, px: f32) -> paint::GlyphBitmap {
+    let width = g.width + 2;
+    let height = g.height + 2;
+    let mut coverage = vec![0u8; width * height];
+    // Approximate a 1/28 em stroke, with a little extra weight at small
+    // sizes. This filter can extend at most one device pixel per side.
+    let radius = ((px / 64. + 1. / 12.).min(1.) * 255.).round() as u8;
+    for (y, row) in g.coverage.chunks(g.width).enumerate() {
+        for (x, &alpha) in row.iter().enumerate() {
+            let i = (y + 1) * width + x + 1;
+            let edge = alpha.saturating_sub(255 - radius);
+            for n in [i - 1, i + 1, i - width, i + width] {
+                coverage[n] = coverage[n].max(edge);
+            }
+        }
+    }
+    for (y, row) in g.coverage.chunks(g.width).enumerate() {
+        for (x, &alpha) in row.iter().enumerate() {
+            let i = (y + 1) * width + x + 1;
+            coverage[i] = coverage[i].saturating_add(alpha);
+        }
+    }
+    paint::GlyphBitmap {
+        width,
+        height,
+        left: g.left - 1,
+        top: g.top - 1,
+        advance: g.advance,
+        coverage,
+    }
+}
+
+#[test]
+fn synthetic_weight_expands_coverage_symmetrically_without_changing_advance() {
+    let glyph = paint::GlyphBitmap {
+        width: 1,
+        height: 1,
+        left: 0,
+        top: -1,
+        advance: 2.5,
+        coverage: vec![255],
+    };
+    let bold = embolden(&glyph, 20.);
+    assert_eq!(
+        (bold.left, bold.top, bold.width, bold.height),
+        (-1, -2, 3, 3)
+    );
+    assert_eq!(bold.advance, glyph.advance);
+    let edge = bold.coverage[1];
+    assert!(edge > 0 && edge < 255);
+    assert_eq!(bold.coverage, [0, edge, 0, edge, 255, edge, 0, edge, 0]);
+}
+
 /// Like [`draw_text`] but adds `letter_spacing` px to the pen after each character. Returns the
 /// final pen x (after the last glyph's advance + spacing), used to size text-decoration lines.
 #[allow(clippy::too_many_arguments)]
@@ -3070,12 +3127,15 @@ pub(crate) fn draw_text_spaced(
     baseline_y: f32,
     px: f32,
     color: Color,
+    bold: bool,
     italic: bool,
     letter_spacing: f32,
     fill: Option<&dyn Fn(i32, i32) -> Color>,
     mut underline: Option<&mut Underline>,
 ) -> f32 {
     let mut draw = |pen: f32, baseline_y: f32, g: &paint::GlyphBitmap| {
+        let thick = (bold && g.width > 0 && g.height > 0).then(|| embolden(g, px));
+        let g = thick.as_ref().unwrap_or(g);
         if let Some(line) = underline.as_deref_mut() {
             line.intersect(pen, baseline_y, g, italic);
         }

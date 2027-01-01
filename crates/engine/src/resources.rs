@@ -2768,8 +2768,8 @@ pub(crate) fn percent_decode(s: &str) -> Vec<u8> {
     out
 }
 
-/// Draw a single run at `(x, baseline)`. If `bold`, approximate bold by drawing each glyph
-/// twice with a 1px horizontal offset ("faux bold"). `letter_spacing` px is added per character.
+/// Draw a single run at `(x, baseline)` with optional synthetic weight
+/// and `letter_spacing` px added per character.
 /// Returns the final pen x (end of the run), used to size text-decoration underlines.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_run(
@@ -2822,35 +2822,20 @@ pub(crate) fn draw_run_with_fill(
             pen += px + letter_spacing;
             return;
         }
-        let start = pen;
         pen = draw_text_spaced(
             fb,
             font,
             text,
-            start,
+            pen,
             baseline_y,
             px,
             color,
+            bold,
             italic,
             letter_spacing,
             fill,
             underline.as_deref_mut(),
         );
-        if bold {
-            draw_text_spaced(
-                fb,
-                font,
-                text,
-                start + 1.,
-                baseline_y,
-                px,
-                color,
-                italic,
-                letter_spacing,
-                fill,
-                underline.as_deref_mut(),
-            );
-        }
     });
     pen
 }
