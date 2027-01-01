@@ -656,7 +656,23 @@ impl Engine {
     /// The current page's decoded favicon as straight-alpha RGBA8 `(pixels, width, height)`, or
     /// `None` if the page has no (loadable) icon. The shell renders it in the tab + address bar.
     pub fn favicon(&self) -> Option<(&[u8], u32, u32)> {
-        self.favicon.as_ref().map(|f| (f.rgba.as_slice(), f.w, f.h))
+        self.favicon
+            .as_ref()
+            .map(|f| (f.rgba.as_slice(), f.width, f.height))
+    }
+
+    /// Request the committed document's icon without blocking page input.
+    pub fn request_favicon(&self) -> Option<std::sync::mpsc::Receiver<std::sync::Arc<Favicon>>> {
+        let LoadState::Loaded {
+            url,
+            doc: Some(doc),
+            ..
+        } = &self.state
+        else {
+            return None;
+        };
+        let icon = resolve_favicon_url(doc, &base_url(doc, url), url)?;
+        Some(favicon::request(url, icon, self.font.clone()))
     }
 
     pub fn load_url(&mut self, url: &str) -> i32 {
@@ -676,8 +692,8 @@ impl Engine {
         self.load_url_inner(url, true, None, deadline, body)
     }
 
-    /// For shells with their own tab badges. Offer an early paint while scripts
-    /// and other resources are still pending, and skip the unused icon request.
+    /// Offer an early paint while scripts and other resources are pending.
+    /// Shells can call `request_favicon` separately after the page commits.
     pub fn load_page(&mut self, url: &str, preview: impl FnMut(Framebuffer)) -> i32 {
         self.load_page_with_body(url, None, preview)
     }
@@ -1117,7 +1133,7 @@ impl Engine {
                 // origin fallback) before `final_doc` is moved into the JS session; it's fetched +
                 // decoded below once the page has settled.
                 let favicon_url = if fetch_icon && looks_html {
-                    resolve_favicon_url(&final_doc, &base)
+                    resolve_favicon_url(&final_doc, &base, &meta.final_url)
                 } else {
                     None
                 };
@@ -1504,7 +1520,11 @@ impl Engine {
                 }
                 // Fetch + decode the site favicon (best-effort; the page is already painted via the
                 // streaming/final frame, so this only gates the shell's icon update).
-                self.favicon = favicon_url.and_then(|u| fetch_favicon(&u, self.font.as_ref()));
+                self.favicon = favicon_url.and_then(|u| {
+                    favicon::request(&meta.final_url, u, self.font.clone())
+                        .recv()
+                        .ok()
+                });
                 self.verified_ipfs = meta.verified_ipfs;
                 self.state = LoadState::Loaded {
                     url: meta.final_url,

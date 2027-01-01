@@ -288,7 +288,10 @@ impl Chrome {
             .child(self.control("menu", &MORE, true, |s, tx| s.show_panel(Panel::Menu, tx)))
     }
 
-    fn badge(&self, title: &str, url: &str) -> El {
+    fn badge(&self, title: &str, url: &str, favicon: Option<&rune::Pixels>) -> El {
+        if let Some(icon) = favicon {
+            return el().w(18.0).h(18.0).pixels_fit(icon, rune::SurfaceFit::Fit);
+        }
         if let Some(letter) = title
             .chars()
             .next()
@@ -313,7 +316,7 @@ impl Chrome {
     fn tab_row(&self, tab: &super::Tab, active: bool) -> El {
         let id = tab.id;
         let title = tab.title();
-        let badge = self.badge(title, &tab.snapshot.url);
+        let badge = self.badge(title, &tab.snapshot.url, tab.favicon.as_ref());
         let activate = row()
             .key(format!("activate-{id}"))
             .role("tab")

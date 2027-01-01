@@ -104,6 +104,7 @@ pub struct Snapshot {
     pub gateway: Option<engine::GatewayAddress>,
     pub verified_ipfs: bool,
     pub title: String,
+    pub favicon: Option<Arc<engine::Favicon>>,
     pub loading: bool,
     pub error: Option<String>,
     pub can_back: bool,
@@ -376,6 +377,7 @@ struct Tab {
     active: bool,
     console_count: usize,
     network_scope: Option<engine::NetworkScope>,
+    pending_icon: Option<mpsc::Receiver<Arc<engine::Favicon>>>,
 }
 
 impl Tab {
@@ -408,6 +410,7 @@ impl Tab {
             active: true,
             console_count: 0,
             network_scope: None,
+            pending_icon: None,
         }
     }
 
@@ -507,6 +510,9 @@ impl Tab {
             self.history.remember_scroll(&self.engine);
         }
         self.snapshot.document_id += 1;
+        // Each navigation owns its receiver, including reloads of the same URL.
+        self.pending_icon = None;
+        self.snapshot.favicon = None;
         self.network_scope = None;
         self.snapshot.requests = Default::default();
         let requests = self.snapshot.requests.clone();
@@ -581,6 +587,9 @@ impl Tab {
         self.engine.restore_history_scroll(scroll);
         self.paint(pixels);
         self.publish(false);
+        if status >= 0 {
+            self.pending_icon = self.engine.request_favicon();
+        }
         self.engine.prepare_navigation();
     }
 
@@ -685,6 +694,17 @@ impl Tab {
                     }
                 }
                 None => {}
+            }
+            if let Some(receiver) = &self.pending_icon {
+                match receiver.try_recv() {
+                    Ok(icon) => {
+                        // A stale hit can be followed by a refreshed image.
+                        self.snapshot.favicon = Some(icon);
+                        self.publish(false);
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => self.pending_icon = None,
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
             }
             // A steady stream of mouse/scroll commands must not starve page timers.
             if last_tick.elapsed() >= delay && !shutdown.load(Ordering::Relaxed) {
@@ -888,6 +908,58 @@ mod tests {
     }
 
     #[test]
+    fn slow_fallback_favicon_does_not_block_navigation_or_leak_into_the_next_page() {
+        use std::io::{BufRead, BufReader, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/docs/page", server.local_addr().unwrap());
+        let worker = Worker::spawn(Arc::new(|| {}), false, false).unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in server.incoming() {
+                let mut socket = stream.unwrap();
+                let mut lines = BufReader::new(&socket).lines().map_while(Result::ok);
+                let request = lines.next().unwrap();
+                for line in lines {
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                if request.starts_with("GET /favicon.ico ") {
+                    tx.send(socket).unwrap();
+                    break;
+                }
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n\
+                    <base href='https://assets.invalid/'><title>Ready</title>"
+                )
+                .unwrap();
+            }
+        });
+        assert!(worker.send(Command::Navigate(url)));
+        let first = wait_for(&worker, |s| !s.loading && s.title == "Ready");
+        let mut socket = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(worker.send(Command::Navigate("about:blank".into())));
+        let next = wait_for(&worker, |s| !s.loading && s.document_id > first.document_id);
+        assert!(next.favicon.is_none());
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nConnection: close\r\n\r\n<svg width='16' height='16'></svg>").unwrap();
+        drop(socket);
+        let start = Instant::now();
+        while !first
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| !r.data.pending && r.data.entry.url.ends_with("/favicon.ico"))
+        {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(worker.synchronize(Duration::from_secs(10)));
+        assert!(worker.take_snapshot().unwrap().favicon.is_none());
+    }
+
+    #[test]
     fn close_during_load_cancels_pending_refresh() {
         use std::io::{BufRead, BufReader, Write};
 
@@ -953,7 +1025,7 @@ mod tests {
                 let (mime, body) = if line.starts_with("GET / ") {
                     (
                         "text/html",
-                        "<title>Early</title><p>Visible</p><script src='/app.js'></script>",
+                        "<title>Early</title><link rel=icon href='data:,'><p>Visible</p><script src='/app.js'></script>",
                     )
                 } else if line.starts_with("GET /app.js ") {
                     tx.send(socket).unwrap();
