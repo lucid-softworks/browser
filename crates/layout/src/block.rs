@@ -2119,7 +2119,7 @@ pub(crate) fn resolve_out_of_flow(
                         && item.right_spec == style::InsetValue::Auto
                     {
                         static_rect.x - bounds.x
-                            + crate::grid::alignment_offset(
+                            + crate::grid::static_alignment_offset(
                                 item,
                                 parent,
                                 true,
@@ -2134,7 +2134,7 @@ pub(crate) fn resolve_out_of_flow(
                         && item.bottom_spec == style::InsetValue::Auto
                     {
                         static_rect.y - bounds.y
-                            + crate::grid::alignment_offset(
+                            + crate::grid::static_alignment_offset(
                                 item,
                                 parent,
                                 false,

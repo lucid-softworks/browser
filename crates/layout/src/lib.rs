@@ -7070,6 +7070,19 @@ mod tests {
     }
 
     #[test]
+    fn grid_lane_reversal_changes_the_static_origin_on_each_axis() {
+        for (direction, expected) in [
+            ("column fill-reverse", (0., 80.)),
+            ("column track-reverse", (180., 0.)),
+            ("row fill-reverse", (180., 0.)),
+            ("row track-reverse", (0., 80.)),
+        ] {
+            let rects=grid_item_rects(&format!("display:grid-lanes;position:relative;grid-lanes-direction:{direction};width:200px;height:100px"), &[("position:absolute;width:20px;height:20px","")]);
+            assert_eq!((rects[0].x, rects[0].y), expected, "{direction}");
+        }
+    }
+
+    #[test]
     fn grid_fractional_rows_resolve_against_their_intrinsic_extent() {
         let rects = grid_item_rects(
             "display:grid;grid-template-rows:repeat(2,minmax(0,0.4fr))",

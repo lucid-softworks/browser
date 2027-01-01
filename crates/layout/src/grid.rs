@@ -54,6 +54,47 @@ fn reversed_axis(style: &style::ComputedStyle, horizontal: bool) -> bool {
     }
 }
 
+/// The static position of an out-of-flow lane item starts at the
+/// packing origin. Reversing either axis changes that origin without
+/// changing the grid lines used to resolve explicit insets.
+pub(crate) fn static_alignment_offset(
+    item: &style::ComputedStyle,
+    parent: &style::ComputedStyle,
+    horizontal: bool,
+    free: f32,
+) -> f32 {
+    let alignment = item_alignment(item, parent, horizontal);
+    if parent.grid_lanes
+        && matches!(
+            alignment,
+            "normal" | "auto" | "legacy" | "flow-start" | "flow-end"
+        )
+    {
+        let direction = parent
+            .extra_properties
+            .get("grid-lanes-direction")
+            .map_or("normal", String::as_str);
+        let columns = if direction == "normal" {
+            !parent.grid_template_columns.is_empty() || parent.grid_template_rows.is_empty()
+        } else {
+            direction.starts_with("column")
+        };
+        let track_axis =
+            columns == (horizontal == (parent.writing_mode == style::WritingMode::HorizontalTb));
+        let reverse = direction.contains(if track_axis {
+            "track-reverse"
+        } else {
+            "fill-reverse"
+        });
+        return if reversed_axis(parent, horizontal) ^ reverse ^ (alignment == "flow-end") {
+            free
+        } else {
+            0.
+        };
+    }
+    alignment_offset(item, parent, horizontal, free)
+}
+
 pub(crate) fn alignment_offset(
     item: &style::ComputedStyle,
     parent: &style::ComputedStyle,
