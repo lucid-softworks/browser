@@ -7486,6 +7486,15 @@ mod tests {
     }
 
     #[test]
+    fn percentage_height_transfers_through_ratio_to_inline_grid_width() {
+        let rects = grid_item_rects(
+            "display:inline-grid;grid-template-rows:40px 50px;row-gap:10px",
+            &[("grid-row:1/3;aspect-ratio:2;height:50%", "")],
+        );
+        assert_eq!((rects[0].width, rects[0].height), (100., 50.));
+    }
+
+    #[test]
     fn automatic_grid_minimum_accounts_for_margins_before_track_clamping() {
         let rects = grid_item_rects(
             "display:grid;width:0;grid-template-columns:minmax(auto,40px)",

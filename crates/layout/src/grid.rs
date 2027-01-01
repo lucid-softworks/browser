@@ -329,6 +329,41 @@ fn grid_item_width(
     Some(cw)
 }
 
+/// Preferred border width transferred from a definite grid area.
+fn transferred_ratio_width(
+    child: &LayoutBox,
+    item: &style::ComputedStyle,
+    s: &style::ComputedStyle,
+    h: f32,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> Option<f32> {
+    let ratio = item.aspect_ratio?;
+    let margin = child.dimensions.margin;
+    if item.width.is_some() || item.width_pct.is_some() || item.height.is_some() {
+        return None;
+    }
+    let d = &child.dimensions;
+    let v = d.border.top + d.border.bottom + d.padding.top + d.padding.bottom;
+    let x = d.border.left + d.border.right + d.padding.left + d.padding.right;
+    let border_box = item.box_sizing == style::BoxSizing::BorderBox;
+    let height = if let Some(pct) = item.height_pct {
+        h * pct + item.height_pct_offset - if border_box { v } else { 0. }
+    } else if item_alignment(item, s, false) == "stretch"
+        && !item.margin_auto[0]
+        && !item.margin_auto[2]
+    {
+        h - margin.top - margin.bottom - v
+    } else {
+        return None;
+    };
+    let height = clamp_height(child, height.max(0.), h, styles);
+    Some(if border_box && !item.aspect_ratio_auto {
+        ((height + v) * ratio).max(x)
+    } else {
+        height * ratio + x
+    })
+}
+
 /// Return each shared column's minimum and maximum outer contributions.
 /// Subgrids pass their children's sizes through nested shared axes, adding
 /// only their own extra margins at each level.
@@ -433,33 +468,8 @@ fn subgrid_column_sizes(
         let edges = margin.left + margin.right;
         // A definite shared row can supply the opposite dimension
         // for a preferred ratio before the parent's columns are sized.
-        let transfer = style.and_then(|item| {
-            let ratio = item.aspect_ratio?;
-            let h = row_height?;
-            if item.width.is_some() || item.width_pct.is_some() || item.height.is_some() {
-                return None;
-            }
-            let d = &child.dimensions;
-            let v = d.border.top + d.border.bottom + d.padding.top + d.padding.bottom;
-            let x = d.border.left + d.border.right + d.padding.left + d.padding.right;
-            let border_box = item.box_sizing == style::BoxSizing::BorderBox;
-            let height = if let Some(pct) = item.height_pct {
-                h * pct + item.height_pct_offset - if border_box { v } else { 0. }
-            } else if item_alignment(item, s, false) == "stretch"
-                && !item.margin_auto[0]
-                && !item.margin_auto[2]
-            {
-                h - margin.top - margin.bottom - v
-            } else {
-                return None;
-            };
-            let height = clamp_height(child, height.max(0.), h, styles);
-            Some(if border_box && !item.aspect_ratio_auto {
-                ((height + v) * ratio).max(x)
-            } else {
-                height * ratio + x
-            })
-        });
+        let transfer =
+            row_height.and_then(|h| transferred_ratio_width(child, style?, s, h, styles));
         let max = transfer.unwrap_or_else(|| intrinsic_width(child, styles, measurer));
         let min = if transfer.is_some() || explicit_width(child, styles).is_some() {
             max
@@ -2234,6 +2244,7 @@ pub(crate) fn layout_grid(
         && !subgrid[0]
         && !cs.contain_width;
     let mut intrinsic_fraction = 0f32;
+    let mut transferred_columns = false;
     // Collect each item's contribution once, after placement has created
     // implicit tracks. An intrinsic minimum may exceed a fixed maximum.
     for p in placed
@@ -2305,12 +2316,24 @@ pub(crate) fn layout_grid(
         } else {
             None
         };
-        let transferred = row_height.and_then(|height| {
-            let s = style_of(child, styles)?;
-            let width = transferred_image_width(child, s, &cs, content.width, height, styles)?;
-            let d = &child.dimensions;
-            Some(width + d.padding.left + d.padding.right + d.border.left + d.border.right)
-        });
+        let transferred = row_height
+            .or_else(|| {
+                if !column_lanes && p.row_span > 1 {
+                    inline_basis(p.row, p.row_span)
+                } else {
+                    None
+                }
+            })
+            .and_then(|height| {
+                let s = style_of(child, styles)?;
+                if !matches!(child.content, BoxContent::Image(_)) {
+                    return transferred_ratio_width(child, s, &cs, height, styles);
+                }
+                let width = transferred_image_width(child, s, &cs, content.width, height, styles)?;
+                let d = &child.dimensions;
+                Some(width + d.padding.left + d.padding.right + d.border.left + d.border.right)
+            });
+        transferred_columns |= transferred.is_some();
         // A definite inline extent fixes the wrapping of orthogonal text
         // for both min-content and max-content block contributions.
         let orthogonal = orthogonal_contribution(child, row_height, ctx, styles, measurer);
@@ -2423,7 +2446,7 @@ pub(crate) fn layout_grid(
                 | FitContent(_)
         ) || track == Auto
         {
-            let max = if let Some(width) = orthogonal {
+            let max = if let Some(width) = transferred.or(orthogonal) {
                 width
             } else if definite {
                 minimum
@@ -2832,7 +2855,9 @@ pub(crate) fn layout_grid(
         content.width = clamp_width(boxx, content.width.max(extent), content.width, styles);
         boxx.dimensions.content.width = content.width;
     }
-    if (shared_columns || implicit_flex)
+    if (shared_columns
+        || implicit_flex
+        || transferred_columns && !cs.grid_lanes && !cs.width_min_content)
         && cs.display == style::Display::InlineGrid
         && cs.width.is_none()
         && cs.width_pct.is_none()

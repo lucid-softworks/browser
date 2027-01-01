@@ -1154,6 +1154,7 @@ pub(crate) fn build_replaced_or_control(
         bx.style.is_svg = is_svg;
         if is_svg {
             bx.style.auto_image_ratio = svg_ratio;
+            bx.style.svg_no_ratio = svg_ratio.is_none();
             bx.style.svg_ratio_only = svg_ratio.is_some()
                 && svg_length("width").is_none()
                 && svg_length("height").is_none();
