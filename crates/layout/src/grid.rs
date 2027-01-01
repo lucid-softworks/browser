@@ -1850,7 +1850,21 @@ pub(crate) fn layout_grid(
             wrapped_lane_item |= wrapped.is_some();
             let width = wrapped
                 .or_else(|| grid_item_width(child, &ccs, content.width, &cs, styles, measurer))
-                .unwrap_or_else(|| (intrinsic_width(child, styles, measurer) - edges).max(0.));
+                .unwrap_or_else(|| {
+                    // An auto-sized item on the packing axis is fit-content.
+                    // Wrap at the available width without breaking a word.
+                    let preferred = intrinsic_width(child, styles, measurer);
+                    let available = content.width - margins;
+                    let outer = if ccs.writing_mode == style::WritingMode::HorizontalTb
+                        && preferred > available
+                    {
+                        let min = crate::table::cell_min_content_width(child, styles, measurer);
+                        preferred.min(available.max(min))
+                    } else {
+                        preferred
+                    };
+                    clamp_width(child, (outer - edges).max(0.), content.width, styles)
+                });
             lane_ends[row..row + row_span]
                 .fill(x + (width + edges + margins + cs.column_gap).max(0.));
             // Definite placements occupy lanes but leave the auto cursor alone.

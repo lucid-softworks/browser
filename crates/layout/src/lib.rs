@@ -9427,6 +9427,16 @@ mod tests {
     }
 
     #[test]
+    fn row_lane_items_wrap_to_available_inline_space() {
+        let rects = grid_item_rects(
+            "display:grid-lanes;width:10px;grid-template-rows:auto;font:10px/1 monospace",
+            &[("", "word word")],
+        );
+        assert!(rects[0].width > 10.);
+        assert_eq!(rects[0].height, 20.);
+    }
+
+    #[test]
     fn grid_automatic_minimum_tracks_the_scrollable_axis() {
         let rects = grid_item_rects(
             "display:grid;width:0;grid-template-columns:auto auto",
