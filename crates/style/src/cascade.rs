@@ -2197,7 +2197,7 @@ pub(crate) fn compute_element_style<'a>(
         padding_pct: Edges::default(),
         border: Edges::default(),
         specified_border_widths: Edges::all(3.),
-        hidden_border_edges: 0,
+        hidden_border_edges: 0b1111,
         border_colors: None,
         border_color: parent.color, // initial border-color is currentColor
         overflow_scrollport: false, // not inherited; initial overflow is `visible`
@@ -3442,6 +3442,8 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.float = Float::None;
     ps.clear = Clear::None;
     ps.border = Edges::default();
+    ps.hidden_border_edges = 0b1111;
+    ps.specified_border_widths = Edges::all(3.);
     ps.border_color = element_style.color;
     ps.width = None;
     ps.width_pct = None;

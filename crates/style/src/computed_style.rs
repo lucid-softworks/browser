@@ -93,7 +93,7 @@ impl Default for ComputedStyle {
             padding_pct: Edges::default(),
             border: Edges::default(),
             specified_border_widths: Edges::all(3.),
-            hidden_border_edges: 0,
+            hidden_border_edges: 0b1111,
             border_colors: None,
             border_color: (0, 0, 0), // initial border-color is currentColor (black)
             overflow_scrollport: false,

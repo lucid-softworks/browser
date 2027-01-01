@@ -4424,6 +4424,20 @@ mod tests {
     }
 
     #[test]
+    fn border_width_is_dormant_until_a_style_is_visible() {
+        let cs=cs_of("<p>test</p>","p {border-width:10px 20px; border-right-style:solid; border-bottom-width:12px; border-bottom-style:dashed}",|e|e.tag=="p");
+        assert_eq!(
+            (
+                cs.border.top,
+                cs.border.right,
+                cs.border.bottom,
+                cs.border.left
+            ),
+            (0., 20., 12., 0.)
+        );
+    }
+
+    #[test]
     fn css_text_values_are_retained_for_computed_style() {
         let cs = cs_of(
             "<html><body><div style='hyphens:auto;text-indent:20%;text-wrap:pretty'></div></body></html>",

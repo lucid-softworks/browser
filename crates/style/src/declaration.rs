@@ -4062,8 +4062,24 @@ pub(crate) fn apply_declaration(
         "border-left" => {
             apply_border_shorthand(style, val, EdgeSide::Left, current_color, inherited_color)
         }
-        "border-style" | "border-width" => {
-            if prop == "border-style" {
+        "border-style"
+        | "border-width"
+        | "border-top-width"
+        | "border-right-width"
+        | "border-bottom-width"
+        | "border-left-width"
+        | "border-top-style"
+        | "border-right-style"
+        | "border-bottom-style"
+        | "border-left-style" => {
+            let side = match prop {
+                "border-top-width" | "border-top-style" => Some((EdgeSide::Top, 1)),
+                "border-right-width" | "border-right-style" => Some((EdgeSide::Right, 2)),
+                "border-bottom-width" | "border-bottom-style" => Some((EdgeSide::Bottom, 4)),
+                "border-left-width" | "border-left-style" => Some((EdgeSide::Left, 8)),
+                _ => None,
+            };
+            if prop.ends_with("-style") {
                 let mut values = [false; 4];
                 let mut count = 0;
                 for token in val.split_whitespace() {
@@ -4090,10 +4106,28 @@ pub(crate) fn apply_declaration(
                 if count < 4 {
                     values[3] = values[1];
                 }
-                style.hidden_border_edges = values
-                    .into_iter()
-                    .enumerate()
-                    .fold(0, |mask, (i, hidden)| mask | ((hidden as u8) << i));
+                if let Some((_, bit)) = side {
+                    if count != 1 {
+                        return;
+                    }
+                    if values[0] {
+                        style.hidden_border_edges |= bit;
+                    } else {
+                        style.hidden_border_edges &= !bit;
+                    }
+                } else {
+                    style.hidden_border_edges = values
+                        .into_iter()
+                        .enumerate()
+                        .fold(0, |mask, (i, hidden)| mask | ((hidden as u8) << i));
+                }
+            } else if let Some((side, _)) = side {
+                set_edge(
+                    &mut style.specified_border_widths,
+                    side,
+                    val,
+                    style.font_size,
+                );
             } else if let Some(e) = parse_edges_shorthand(val, style.font_size) {
                 style.specified_border_widths = e;
             }
@@ -4112,12 +4146,6 @@ pub(crate) fn apply_declaration(
                 }
             }
         }
-        "border-top-width" => set_edge(&mut style.border, EdgeSide::Top, val, style.font_size),
-        "border-right-width" => set_edge(&mut style.border, EdgeSide::Right, val, style.font_size),
-        "border-bottom-width" => {
-            set_edge(&mut style.border, EdgeSide::Bottom, val, style.font_size)
-        }
-        "border-left-width" => set_edge(&mut style.border, EdgeSide::Left, val, style.font_size),
         "border-block-width" => {
             if let Some(px) = parse_length_fs(val, style.font_size) {
                 style.border.top = px;
