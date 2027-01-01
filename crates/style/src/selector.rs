@@ -2807,6 +2807,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          q::after { content: \"\\201D\" }
          input, textarea, select, button { display: inline-block; border: 1px solid #767676; color: #000000; background-color: #ffffff; padding: 1px 2px }
          input, textarea, select { text-align: start }
+         button { box-sizing: border-box }
          button, select { font-size: 13.3333px; font-family: Arial; line-height: normal }
          select[multiple], select[size]:not([size='1']):not([size='0']) { font-size: 13.3333px; overflow-x: hidden; overflow-y: auto; padding: 1px 2px }
          input[type=submit i], input[type=reset i], input[type=button i], button { text-align: center }

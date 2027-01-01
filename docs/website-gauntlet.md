@@ -273,7 +273,7 @@ Third-party JS execution, nested iframes, layout thrashing, sticky positioning, 
 | 195 | [pitchfork.com](https://pitchfork.com) | 🟡 Partial |  |  | Links 105 / 156. The Chromium interaction check failed. |
 | 196 | [buzzfeed.com](https://buzzfeed.com) | 🟡 Partial |  |  | Links 337 / 337. The Chromium interaction check failed. |
 | 197 | [huffpost.com](https://huffpost.com) | 🟡 Partial |  |  | Links 311 / 321. |
-| 198 | [vice.com](https://vice.com) | 🟡 Partial |  |  | The Browser request timed out. Chromium returned page data. |
+| 198 | [vice.com](https://vice.com) | 🟡 Partial |  |  | Both browsers opened the lead article, returned with Back and showed the same first result for “games”. The main menu and language picker opened and closed. Click the exposed top edge of Close because the panel covers its center in both browsers. The consent dialog differed. Timings excluded because the benchmark stopped at the root URL while Chromium reached `/en/`. |
 | 199 | [fandom.com](https://fandom.com) | 🟡 Partial |  |  | Browser showed a verification prompt. |
 | 200 | [dailymail.co.uk](https://dailymail.co.uk) | 🟡 Partial |  |  | **MINI-BOSS** Extreme DOM size, hundreds of third-party ad scripts, and relentless layout shifts. **Sweep** · The client timed out. With a longer wait, Browser reported a script deadline. [#1085](https://github.com/lucid-softworks/browser/issues/1085) |
 
