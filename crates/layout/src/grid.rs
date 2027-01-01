@@ -1355,16 +1355,29 @@ impl GridFlow {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct GridSpace {
+    /// Flex and grid item layout already resolved the physical width.
+    pub assigned_width: bool,
+    pub assigned_height: Option<f32>,
+    pub containing_height: f32,
+    pub repeat_height: f32,
+}
+
 /// Resolve grid placement and track sizes, then lay out each item in its area.
 pub(crate) fn layout_grid(
     boxx: &mut LayoutBox,
     ctx: Ctx,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
-    assigned_height: Option<f32>,
-    containing_height: f32,
-    repeat_height: f32,
+    space: GridSpace,
 ) -> f32 {
+    let GridSpace {
+        assigned_width,
+        assigned_height,
+        containing_height,
+        repeat_height,
+    } = space;
     let mut cs = style_of(boxx, styles).cloned().unwrap_or_default();
     if let Some(original) = style_of(boxx, styles) {
         for t in cs
@@ -2089,7 +2102,8 @@ pub(crate) fn layout_grid(
     // viewport width would wrap each card before its scroller could overflow.
     // In vertical writing modes the physical width is the block axis.
     // Its automatic size follows the tracks rather than the parent's width.
-    let auto_block_width = vertical && cs.width.is_none() && cs.width_pct.is_none() && !subgrid[1];
+    let auto_block_width =
+        vertical && !assigned_width && cs.width.is_none() && cs.width_pct.is_none() && !subgrid[1];
     // If every inline track can reach its fixed growth limit, percentages
     // can use the resulting area even during block-axis measurement.
     let inline_limit = |track: &style::TrackSize, capped: bool| {

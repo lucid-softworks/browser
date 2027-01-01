@@ -715,9 +715,12 @@ fn layout_block_beside_floats(
                     child_ctx,
                     styles,
                     measurer,
-                    available,
-                    containing.height,
-                    repeat_min_h,
+                    GridSpace {
+                        assigned_height: available,
+                        containing_height: containing.height,
+                        repeat_height: repeat_min_h,
+                        ..Default::default()
+                    },
                 )
             }
             style::Display::Table => {
@@ -3327,7 +3330,17 @@ fn layout_position_candidate(
                 // Fractional tracks share the used content height, after
                 // border-box conversion and min/max constraints.
                 let available = explicit_h.map(|h| clamp_height(boxx, h, cb.height, styles));
-                layout_grid(boxx, child_ctx, styles, measurer, available, cb.height, 0.)
+                layout_grid(
+                    boxx,
+                    child_ctx,
+                    styles,
+                    measurer,
+                    GridSpace {
+                        assigned_height: available,
+                        containing_height: cb.height,
+                        ..Default::default()
+                    },
+                )
             }
             // The insets and origin have already been resolved here, so do
             // not apply the normal-flow table's auto-margin adjustment.
