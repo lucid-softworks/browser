@@ -281,12 +281,21 @@ pub(crate) fn tokens(value: &str) -> Option<Vec<&str>> {
     let mut depth = 0usize;
     let mut start = 0;
     for (i, ch) in value.char_indices() {
+        // A line-name list delimits itself even when it touches a track
+        // breadth. Keep nested lists inside repeat() until its body is parsed.
+        if depth == 0 && ch == '[' && i > start {
+            result.push(&value[start..i]);
+            start = i;
+        }
         match ch {
             '(' | '[' => depth += 1,
             ')' | ']' => depth = depth.checked_sub(1)?,
             _ => {}
         }
-        if depth == 0 && ch.is_ascii_whitespace() {
+        if depth == 0 && ch == ']' {
+            result.push(&value[start..=i]);
+            start = i + 1;
+        } else if depth == 0 && ch.is_ascii_whitespace() {
             if i > start {
                 result.push(&value[start..i]);
             }
@@ -371,6 +380,15 @@ pub(crate) fn pattern(value: &str, font: f32) -> Option<(Vec<crate::TrackSize>, 
         }
     }
     (!tracks.is_empty()).then_some((tracks, data))
+}
+
+#[test]
+fn adjacent_line_names_delimit_track_breadths() {
+    let (tracks, data) = pattern("repeat(2,[a]30px[b]) 40px", 16.).unwrap();
+    assert_eq!(tracks.len(), 3);
+    assert_eq!(data.names[0], ["a"]);
+    assert_eq!(data.names[1], ["b", "a"]);
+    assert_eq!(data.names[2], ["b"]);
 }
 
 #[test]
