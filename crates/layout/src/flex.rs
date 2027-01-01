@@ -1616,6 +1616,18 @@ pub(crate) fn nth_line_baseline(
                 let border = b.dimensions.border_box();
                 out.push((border.y, border.y + border.height));
             }
+            // An anonymous inline formatting context already aligned its
+            // middle-aligned children. Its last line exports that baseline.
+            BoxContent::Anonymous if inline_baseline && b.middle_baseline.is_some() => {
+                let y = b.dimensions.content.y;
+                out.push((y, y + b.middle_baseline.unwrap()));
+            }
+            // An empty block following an inline run establishes no line
+            // box, so it cannot replace the run's baseline.
+            BoxContent::Block
+                if inline_baseline
+                    && b.children.is_empty()
+                    && display_of(b, styles) == style::Display::Block => {}
             _ if b.children.is_empty() => {
                 let mb = b.dimensions.margin_box();
                 out.push((mb.y, mb.y + mb.height));

@@ -6777,6 +6777,26 @@ mod tests {
     }
 
     #[test]
+    fn generated_block_underline_starts_below_the_last_inline_line() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0;font:14px sans-serif}form{display:inline-block}
+            section{display:inline-block;border:1px solid;height:46px;font-size:18px}
+            b{display:inline-block;vertical-align:middle;width:60px;height:46px}
+            nav{line-height:30px}a{position:relative;display:inline-block;vertical-align:top;padding:3px 0}
+            span{display:inline-block;width:40px}
+            a:after{content:"";position:absolute;display:block;width:100%;height:3px;background:blue;margin:3px auto 0}
+            </style><form><section><b></b><div></div></section></form><nav id="tabs"><a><span>All</span></a></nav>"#,
+            "browser_static_underline.html",
+            120,
+            110,
+        );
+        assert_eq!(e.console_eval("tabs.getBoundingClientRect().y"), "48");
+        assert_eq!(px_at(&e, 2, 85), (0, 0, 255));
+        assert_eq!(px_at(&e, 42, 85), (255, 255, 255));
+    }
+
+    #[test]
     fn generated_overlays_leave_flex_and_inline_siblings_in_flow() {
         let mut e = load_rendered(
             r#"<!doctype html><style>

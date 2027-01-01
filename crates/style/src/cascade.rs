@@ -3003,6 +3003,12 @@ fn cascade_pseudo(
         ps.content = None;
         ps.extra_properties.remove("content");
     }
+    // Static positioning uses the outer display before blockification.
+    // A generated block following inline content starts on the next line.
+    ps.static_position_block = matches!(
+        ps.display,
+        Display::Block | Display::Flex | Display::Grid | Display::Table
+    );
     // Keep derived display flags consistent for downstream readers.
     ps.display_none = ps.display == Display::None;
     ps.display_block = matches!(
