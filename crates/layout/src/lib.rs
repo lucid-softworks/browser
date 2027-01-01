@@ -7464,6 +7464,15 @@ mod tests {
     }
 
     #[test]
+    fn specified_grid_row_minimum_overrides_fixed_growth_limit() {
+        let rects = grid_item_rects(
+            "display:grid;grid-auto-rows:minmax(auto,40px)",
+            &[("min-height:100px", ""), ("", "")],
+        );
+        assert_eq!(rects[1].y - rects[0].y, 100.);
+    }
+
+    #[test]
     fn spanning_auto_tracks_honor_a_minimum_larger_than_the_preferred_width() {
         let rects = grid_item_rects(
             "display:grid;width:10px;grid-template-columns:auto auto",

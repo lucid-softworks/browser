@@ -405,7 +405,14 @@ fn subgrid_column_sizes(
         let any_lane = start.is_none() && s.grid_lanes;
         if let Some(nested) = style.filter(|c| shares_grid_axis(c, true)) {
             let reverse = reversed_axis(nested, true) != reversed_axis(s, true);
-            let mut inherited = names[local..=local + span].to_vec();
+            let mut inherited = inherited_names(
+                &names,
+                s.grid_areas.as_deref(),
+                true,
+                0,
+                local..local + span,
+                any_lane,
+            );
             if reverse {
                 inherited.reverse();
             }
@@ -5688,7 +5695,10 @@ pub(crate) fn resolve_row_heights(
                 style::TrackSize::Fr(_) | style::TrackSize::MaxContentFr(_) => content_rows[i],
                 style::TrackSize::MinFr(min, 0.) => *min,
                 style::TrackSize::MinFr(min, _) => min.max(content_rows[i]),
-                style::TrackSize::Capped(limit) | style::TrackSize::AutoCapped(limit) => *limit,
+                style::TrackSize::Capped(limit) => *limit,
+                // Automatic minima were clamped during measurement.
+                // Explicit minima may still exceed a fixed maximum.
+                style::TrackSize::AutoCapped(limit) => limit.max(content_rows[i]),
                 style::TrackSize::FixedRange(min, limit) => {
                     if style_of(boxx, styles).is_some_and(|s| {
                         s.writing_mode != style::WritingMode::HorizontalTb
