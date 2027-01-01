@@ -6297,6 +6297,35 @@ mod tests {
     }
 
     #[test]
+    fn table_extra_height_goes_to_auto_rows_before_fixed_cells() {
+        let mut doc = dom::Document::new();
+        let table = doc.append_element(doc.root(), "table");
+        set_attr(
+            &mut doc,
+            table,
+            "style",
+            "height:100px;border-collapse:collapse",
+        );
+        let mut cells = Vec::new();
+        for height in ["auto", "30px"] {
+            let row = doc.append_element(table, "tr");
+            let cell = doc.append_element(row, "td");
+            set_attr(
+                &mut doc,
+                cell,
+                "style",
+                &format!("height:{height};padding:0"),
+            );
+            doc.append_child(cell, dom::NodeData::Text("a".into()));
+            cells.push(cell);
+        }
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 400., 200., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, cells[0]).height, 70.);
+        assert_eq!(rect_of(&tree, cells[1]).height, 30.);
+    }
+
+    #[test]
     fn table_keeps_row_heights_and_grows_the_auto_column() {
         let mut doc = dom::Document::new();
         let table = doc.append_element(doc.root(), "table");
