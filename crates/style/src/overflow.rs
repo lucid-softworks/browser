@@ -320,16 +320,48 @@ pub fn marker_targets(
     scroller: dom::NodeId,
 ) -> Vec<dom::NodeId> {
     let mut targets = Vec::new();
-    let mut pending: Vec<_> = doc.get(scroller).children.iter().rev().copied().collect();
-    while let Some(id) = pending.pop() {
+    // Positioned descendants belong to this group only when their
+    // containing block is also inside the scroll container.
+    let containing_blocks = |s: &crate::ComputedStyle| {
+        let fixed = s.transform.is_some()
+            || s.extra_properties.get("contain").is_some_and(|v| {
+                v.split_ascii_whitespace()
+                    .any(|p| matches!(p, "layout" | "paint" | "strict" | "content"))
+            });
+        (fixed || s.position != crate::Position::Static, fixed)
+    };
+    let initial = styles
+        .get(&scroller)
+        .map(containing_blocks)
+        .unwrap_or_default();
+    let mut pending: Vec<_> = doc
+        .get(scroller)
+        .children
+        .iter()
+        .rev()
+        .map(|&id| (id, initial))
+        .collect();
+    while let Some((id, (absolute, fixed))) = pending.pop() {
         let Some(s) = styles.get(&id).filter(|s| !s.display_none) else {
             continue;
         };
+        if (s.position == crate::Position::Absolute && !absolute)
+            || (s.position == crate::Position::Fixed && !fixed)
+        {
+            continue;
+        }
         if s.scroll_marker.is_some() || s.current_marker.is_some() {
             targets.push(id);
         }
         if s.marker_group.is_none() || !s.overflow_scrollport {
-            pending.extend(doc.get(id).children.iter().rev().copied());
+            let (a, f) = containing_blocks(s);
+            pending.extend(
+                doc.get(id)
+                    .children
+                    .iter()
+                    .rev()
+                    .map(|&n| (n, (absolute || a, fixed || f))),
+            );
         }
     }
     targets

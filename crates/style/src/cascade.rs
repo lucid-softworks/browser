@@ -3465,6 +3465,15 @@ pub(crate) fn compute_element_style<'a>(
     {
         style.marker_group = cascade_pseudo(&style, None, &group_matches, &vars)
             .or_else(|| Some(Box::new(initial_pseudo_style(&style))));
+        // Scroll marker groups establish independent layout and size
+        // containment even when the author sets contain:none.
+        if let Some(group) = &mut style.marker_group {
+            group.contain_width = true;
+            group.contain_height = true;
+            group
+                .extra_properties
+                .insert("contain".into(), "size layout".into());
+        }
     }
     style.scroll_marker = cascade_pseudo(&style, Some(el), &marker_matches, &vars);
     if !current_matches.is_empty() {
@@ -3499,7 +3508,16 @@ pub(crate) fn compute_element_style<'a>(
                 if !crate::overflow::same_pseudo(&style, selector, direction) {
                     continue;
                 }
-                let enabled = style.overflow_scrollport && direction.ends_with("-end)");
+                let enabled = doc
+                    .scroll_button_enabled
+                    .get(&node_id)
+                    .and_then(|flags| {
+                        crate::overflow::BUTTONS
+                            .iter()
+                            .position(|&d| d == direction)
+                            .map(|i| flags[i])
+                    })
+                    .unwrap_or_else(|| style.overflow_scrollport && direction.ends_with("-end)"));
                 if state.is_empty()
                     || crate::overflow::control_state(doc, node_id, &style, key)
                     || state == if enabled { "enabled" } else { "disabled" }

@@ -671,7 +671,7 @@ fn layout_block_beside_floats(
     }
     let establishes_cb = position_of(boxx, styles) != style::Position::Static
         || style_of(boxx, styles).is_some_and(crate::contains_paint);
-    if establishes_cb {
+    if establishes_cb || style_of(boxx, styles).is_some_and(crate::sizing::isolates_layout) {
         child_ctx.positioned = boxx.dimensions.padding_box();
         child_ctx.defer_stretch = definite_content_h.is_none();
     }

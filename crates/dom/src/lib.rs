@@ -244,6 +244,8 @@ pub enum ScrollControl {
 pub struct Document {
     /// Relative positions of links in scroll-target groups during selector matching.
     pub scroll_link_states: Arc<IndexMap<NodeId, std::cmp::Ordering>>,
+    /// Logical block-start, inline-start, inline-end and block-end availability.
+    pub scroll_button_enabled: Arc<IndexMap<NodeId, [bool; 4]>>,
     pub focused_scroll_control: Option<ScrollControl>,
     pub hovered_scroll_control: Option<ScrollControl>,
     /// The selected originating element of each scroller's marker group.
@@ -536,6 +538,7 @@ impl Document {
     fn same_document_state(&self, other: &Self) -> bool {
         self.fragment_target == other.fragment_target
             && self.hovered_scroll_control == other.hovered_scroll_control
+            && Arc::ptr_eq(&self.scroll_button_enabled, &other.scroll_button_enabled)
             && self.focused_scroll_control == other.focused_scroll_control
             && Arc::ptr_eq(&self.scroll_marker_targets, &other.scroll_marker_targets)
             && Arc::ptr_eq(&self.registered_properties, &other.registered_properties)

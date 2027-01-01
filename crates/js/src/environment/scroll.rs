@@ -228,9 +228,27 @@ fn access(ctx: &mut Ctx, obj: Value, vertical: bool, set: bool, args: &[Value]) 
         metric(ctx, &obj, key)
     };
     let id = Num(node.0 as f64);
-    let value = if v.is_finite() && v > 0. && overflow(ctx, &obj, vertical, false).unwrap_or(true) {
+    let mut range = 0.;
+    let value = if v.is_finite() && v != 0. && overflow(ctx, &obj, vertical, false).unwrap_or(true)
+    {
         let m = call(ctx, "__elemMetrics", std::slice::from_ref(&id))?;
-        v.min((metric(ctx, &m, size) - metric(ctx, &m, client)).max(0.))
+        range = (metric(ctx, &m, size) - metric(ctx, &m, client)).max(0.);
+        let reversed =
+            crate::style_query::with_metric_styles(&host_state(ctx), Some(node), |_, styles| {
+                styles.get(&node).is_some_and(|s| {
+                    let ((left, up), _) = crate::primitives::reversed_scroll_axes(s);
+                    if vertical {
+                        up
+                    } else {
+                        left
+                    }
+                })
+            });
+        if reversed {
+            v.clamp(-range, 0.)
+        } else {
+            v.clamp(0., range)
+        }
     } else {
         0.
     };
@@ -243,6 +261,29 @@ fn access(ctx: &mut Ctx, obj: Value, vertical: bool, set: bool, args: &[Value]) 
             let x = metric(ctx, &obj, "__scrollLeftVal") as f32;
             let y = metric(ctx, &obj, "__scrollTopVal") as f32;
             update_marker_target(ctx, node, (x, y));
+            let state = host_state(ctx);
+            let enabled =
+                crate::style_query::with_metric_styles(&state, Some(node), |doc, styles| {
+                    let s = styles.get(&node)?;
+                    s.scroll_buttons.as_ref()?;
+                    let mut flags = doc
+                        .scroll_button_enabled
+                        .get(&node)
+                        .copied()
+                        .unwrap_or([false, false, true, true]);
+                    let inline = vertical != (s.writing_mode == style::WritingMode::HorizontalTb);
+                    let start = usize::from(inline);
+                    flags[start] = value != 0.;
+                    flags[3 - start] = value == 0. || value.abs() < range;
+                    Some(flags)
+                });
+            if let Some(flags) = enabled {
+                let mut doc = state.doc.borrow_mut();
+                if doc.scroll_button_enabled.get(&node) != Some(&flags) {
+                    std::sync::Arc::make_mut(&mut doc.scroll_button_enabled).insert(node, flags);
+                    state.bump_dom_version();
+                }
+            }
             ids.pending.borrow_mut().insert(node);
             ids.finished.borrow_mut().insert(node);
         }

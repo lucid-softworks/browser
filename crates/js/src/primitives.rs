@@ -1243,7 +1243,7 @@ pub(crate) fn prim_detach_array_buffer(scope: &mut Ctx, args: NativeArgs, rv: &m
 
 /// CSSOM View measures scrollable overflow from the start of each flow
 /// axis. Flex reversals flip the main and cross axes independently.
-fn reversed_scroll_axes(style: &style::ComputedStyle) -> ((bool, bool), (bool, bool)) {
+pub(crate) fn reversed_scroll_axes(style: &style::ComputedStyle) -> ((bool, bool), (bool, bool)) {
     use style::{Display, EdgeSide, FlexDirection, FlexWrap, WritingMode};
     let (block, inline) = style.writing_mode.start_edges(style.direction);
     let mut leftward = matches!(block, EdgeSide::Right) || matches!(inline, EdgeSide::Right);
