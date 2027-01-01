@@ -243,6 +243,15 @@ impl Framebuffer {
 
     /// Source-over fill of an axis-aligned rect, clipped to the framebuffer (and any clip rect).
     pub fn fill_rect(&mut self, rect: Rect, c: Color) {
+        self.fill_span::<false>(rect, c)
+    }
+
+    /// Keep gradient rows on the same rounding path as individual gradient samples.
+    pub fn fill_gradient_row(&mut self, rect: Rect, c: Color) {
+        self.fill_span::<true>(rect, c)
+    }
+
+    fn fill_span<const GRADIENT: bool>(&mut self, rect: Rect, c: Color) {
         #[cfg(feature = "gpu")]
         if self.record(rect, gpu::Op::Fill(c, 0., 0.)) {
             return;
@@ -262,9 +271,23 @@ impl Framebuffer {
                 .0;
             if c.a == 255 {
                 pixels.fill([c.r, c.g, c.b, 255]);
-            } else {
+            } else if GRADIENT {
                 for pixel in pixels {
-                    blend_over(pixel, c);
+                    blend_gradient(pixel, c);
+                }
+            } else {
+                // Premultiply a constant source once. The destination factor
+                // uses eight fractional bits so transparent black is identity.
+                let alpha = u32::from(c.a);
+                let rgb = [c.r, c.g, c.b].map(|v| (u32::from(v) * alpha + 127) / 255);
+                for pixel in pixels {
+                    if pixel[3] == 255 {
+                        for (channel, src) in pixel.iter_mut().zip(rgb) {
+                            *channel = (src + ((u32::from(*channel) * (256 - alpha)) >> 8)) as u8;
+                        }
+                    } else {
+                        blend_over(pixel, c);
+                    }
                 }
             }
         }
@@ -628,6 +651,15 @@ fn save_rounded_corners(fb: &Framebuffer, r: Rect, radii: [f32; 4]) -> Vec<(usiz
     saved
 }
 
+/// Composite a sampled gradient color, rounding after combining both
+/// contributions to avoid a systematic dark bias on overlapping fades.
+pub fn blend_gradient(dst: &mut [u8], src: Color) {
+    let a = u32::from(src.a);
+    for (out, value) in dst.iter_mut().zip([src.r, src.g, src.b, 255]) {
+        *out = ((u32::from(value) * a + u32::from(*out) * (255 - a) + 127) / 255) as u8;
+    }
+}
+
 /// Straight-alpha source-over compositing of `src` onto one RGBA destination pixel.
 fn blend_over(dst: &mut [u8], src: Color) {
     if src.a == 255 {
@@ -967,6 +999,39 @@ mod tests {
             Color::rgb(10, 20, 30),
         );
         assert_eq!(&fb.pixels[0..4], &[10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn translucent_fill_and_sampled_gradient_preserve_channel_precision() {
+        let mut fb = Framebuffer::new(1, 1);
+        fb.clear(Color::rgb(50, 100, 200));
+        let source = Color {
+            r: 85,
+            g: 127,
+            b: 222,
+            a: 128,
+        };
+        fb.fill_rect(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1,
+            },
+            source,
+        );
+        assert_eq!(&fb.pixels[..4], &[68, 114, 211, 255]);
+        let mut pixel = [51, 101, 201, 255];
+        blend_gradient(
+            &mut pixel,
+            Color {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 60,
+            },
+        );
+        assert_eq!(pixel, [39, 77, 154, 255]);
     }
 
     #[test]

@@ -2731,7 +2731,7 @@ pub(crate) fn paint_gradient_fill(
                 if color.a != 0
                     && (r == 0.0 || inside_round_rect(x as f32 + 0.5, y as f32 + 0.5, dst, r))
                 {
-                    blend_pixel(pixel, color);
+                    paint::blend_gradient(pixel, color);
                 }
             }
         }
@@ -2751,7 +2751,7 @@ pub(crate) fn paint_gradient_fill(
                     right -= 1;
                 }
             }
-            fb.fill_rect(
+            fb.fill_gradient_row(
                 Rect {
                     x: left,
                     y,
@@ -2780,7 +2780,7 @@ pub(crate) fn paint_gradient_fill(
                 continue;
             }
             let i = row + (x as usize) * 4;
-            blend_pixel(
+            paint::blend_gradient(
                 &mut fb.pixels[i..i + 4],
                 Color {
                     r: col.r,
