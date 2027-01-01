@@ -410,7 +410,7 @@ fn layout_block_beside_floats(
             .aspect_ratio
             .filter(|r| *r > 0.)
             .map_or(0., |r| min_w / r);
-        crate::grid::minimum_repeat_extent(
+        crate::grid::intrinsic_repeat_extent(
             cs,
             false,
             min_h.max(transferred),
@@ -422,7 +422,7 @@ fn layout_block_beside_floats(
     let tentative_width = if let Some(cs) = shrink {
         let transferred = cs.aspect_ratio.map_or(0., |r| r * min_h.max(repeat_min_h));
         tentative_width
-            .max(crate::grid::minimum_repeat_extent(
+            .max(crate::grid::intrinsic_repeat_extent(
                 cs,
                 true,
                 min_w.max(transferred),

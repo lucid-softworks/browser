@@ -6972,6 +6972,24 @@ mod tests {
     }
 
     #[test]
+    fn grid_auto_repeat_fits_the_content_box_inside_definite_maxima() {
+        for (sizing, expected) in [("content-box", (320., 220.)), ("border-box", (220., 170.))] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, grid, "style", &format!("display:grid;grid:repeat(auto-fill,50px)/repeat(auto-fill,100px);max-width:300px;max-height:200px;width:max-content;border:10px solid;box-sizing:{sizing}"));
+            let item = doc.append_element(grid, "div");
+            set_attr(&mut doc, item, "style", "grid-row:-2;grid-column:-2");
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let r = find_box(&root, &|b| b.node == Some(grid))
+                .unwrap()
+                .dimensions
+                .border_box();
+            assert_eq!((r.width, r.height), expected, "{sizing}");
+        }
+    }
+
+    #[test]
     fn grid_flexible_auto_repeat_wraps_and_collapses_unused_gutters() {
         let items = [("height:20px", ""); 3];
         for (width, mode, expected) in [

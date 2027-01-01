@@ -3122,7 +3122,9 @@ fn resolve_relative_track(track: style::TrackSize, basis: Option<f32>) -> style:
     }
 }
 
-pub(crate) fn minimum_repeat_extent(
+/// Auto-repeat uses the largest number that fits a definite maximum.
+/// With only a minimum, round up instead to cover that minimum.
+pub(crate) fn intrinsic_repeat_extent(
     cs: &style::ComputedStyle,
     horizontal: bool,
     minimum: f32,
@@ -3131,9 +3133,22 @@ pub(crate) fn minimum_repeat_extent(
     measurer: &dyn TextMeasurer,
 ) -> f32 {
     use style::TrackSize::*;
-    if minimum <= 0. {
+    let maximum = match if horizontal {
+        cs.max_width
+    } else {
+        cs.max_height
+    } {
+        Some(style::SizeConstraint::Px(px)) => Some(if horizontal {
+            clamp_width(grid, px, 0., styles)
+        } else {
+            clamp_height(grid, px, 0., styles)
+        }),
+        _ => None,
+    };
+    if minimum <= 0. && maximum.is_none() {
         return 0.;
     }
+    let basis = maximum.unwrap_or(minimum).max(minimum);
     let columns = horizontal == (cs.writing_mode == style::WritingMode::HorizontalTb);
     let (tracks, gap) = if columns {
         (&cs.grid_template_columns, cs.column_gap)
@@ -3165,7 +3180,7 @@ pub(crate) fn minimum_repeat_extent(
         let size = match *t {
             Px(v) | MinFr(v, _) | MinAuto(v) | Capped(v) => v,
             FixedRange(_, v) => v,
-            Pct(p) => minimum * p / 100.,
+            Pct(p) => basis * p / 100.,
             Auto | MinContent | MaxContent => intrinsic(),
             _ => return 0.,
         };
@@ -3178,9 +3193,13 @@ pub(crate) fn minimum_repeat_extent(
     if unit <= 0. {
         return 0.;
     }
-    let count = ((minimum + gap - fixed) / unit)
-        .ceil()
-        .clamp(1., style::MAX_GRID_TRACKS as f32);
+    let count = (basis + gap - fixed) / unit;
+    let count = if maximum.is_some() {
+        count.floor()
+    } else {
+        count.ceil()
+    }
+    .clamp(1., style::MAX_GRID_TRACKS as f32);
     fixed + unit * count - gap
 }
 
