@@ -408,6 +408,21 @@ pub(crate) fn layout_grid(
         cs.grid_template_columns = widths.into_iter().map(style::TrackSize::Px).collect();
     }
 
+    // The layout tree is also traversed in paint and hit-test order.
+    // Stable sorting preserves document order within each order group.
+    if boxx
+        .children
+        .iter()
+        .any(|c| crate::flex::order_of(c, styles) != 0)
+    {
+        boxx.children.sort_by_key(|c| {
+            if is_out_of_flow(c, styles) {
+                0
+            } else {
+                crate::flex::order_of(c, styles)
+            }
+        });
+    }
     // In-flow item indices.
     let mut items: Vec<usize> = boxx
         .children
@@ -969,6 +984,12 @@ pub(crate) fn layout_grid(
             floor
         } else {
             minimum
+        };
+        // A fixed maximum limits an automatic content minimum. Explicit
+        // minimum and preferred sizes can still exceed that maximum.
+        let min = match track {
+            AutoCapped(limit) if !definite => min.min(limit).max(floor),
+            _ => min,
         };
         minima[p.col] = minima[p.col].max(min + edges);
         if matches!(
@@ -2690,6 +2711,14 @@ pub(crate) fn resolve_row_heights(
                 0.
             } else {
                 est.max(measured)
+            };
+            let contribution = match tracks[r] {
+                style::TrackSize::AutoCapped(limit)
+                    if span == 1 && explicit_height(child, styles).is_none() =>
+                {
+                    contribution.min((limit - v_edges).max(0.))
+                }
+                _ => contribution,
             };
             let h = clamp_height(child, contribution, 0., styles) + v_edges;
             if span > 1 {
