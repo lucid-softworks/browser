@@ -1488,7 +1488,15 @@ pub(crate) fn layout_grid(
                 let line = s
                     .line_height
                     .unwrap_or_else(|| measurer.line_height(s.font_size, s.font_family.as_deref()));
-                let distance = if sideways {
+                let distance = if let Some((_, first, end)) =
+                    crate::intrinsic::vertical_atomic_metrics(child, styles, measurer)
+                {
+                    if last {
+                        end
+                    } else {
+                        first
+                    }
+                } else if sideways {
                     (line - s.font_size) * 0.5 + s.font_size * if align_right { 0.8 } else { 0.2 }
                 } else {
                     line * 0.5

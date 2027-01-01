@@ -637,6 +637,99 @@ fn intrinsic_line_width(
     max_inline.max(max_block)
 }
 
+/// Intrinsic physical width and first/last baseline distances from the
+/// respective block edges of a vertical run of atomic inline boxes.
+pub(crate) fn vertical_atomic_metrics(
+    boxx: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> Option<(f32, f32, f32)> {
+    let cs = style_of(boxx, styles)?;
+    if cs.writing_mode == style::WritingMode::HorizontalTb {
+        return None;
+    }
+    let atomic = |child: &LayoutBox| {
+        if display_of(child, styles) != style::Display::InlineBlock {
+            return None;
+        }
+        explicit_width(child, styles)?;
+        let m = child.dimensions.margin;
+        Some(intrinsic_width(child, styles, measurer) + m.left + m.right)
+    };
+    if let [child] = boxx.children.as_slice() {
+        if let Some(w) = atomic(child) {
+            return Some((w, w / 2., w / 2.));
+        }
+    }
+    if !matches!(
+        cs.display,
+        style::Display::Flex | style::Display::InlineFlex
+    ) {
+        return None;
+    }
+    use style::FlexDirection::*;
+    let row = matches!(cs.flex_direction, Row | RowReverse);
+    let reverse = matches!(cs.flex_direction, RowReverse | ColumnReverse);
+    let limit = if cs.flex_wrap == style::FlexWrap::NoWrap {
+        None
+    } else if row {
+        cs.height
+    } else {
+        cs.width
+    };
+    let mut lines = Vec::new();
+    let mut used = 0.;
+    let mut cross = 0f32;
+    let mut first = None;
+    let mut last = 0.;
+    for item in boxx.children.iter().filter(|c| !is_out_of_flow(c, styles)) {
+        let [child] = item.children.as_slice() else {
+            return None;
+        };
+        let w = atomic(child)?;
+        let main = if row {
+            explicit_height(child, styles)?
+        } else {
+            w
+        };
+        if let Some(start) = first {
+            if limit.is_some_and(|size| used + main > size) {
+                lines.push((used, cross, start, last));
+                used = 0.;
+                cross = 0.;
+                first = None;
+            }
+        }
+        first.get_or_insert(w);
+        last = w;
+        used += main;
+        cross = cross.max(w);
+    }
+    lines.push((used, cross, first?, last));
+    if cs.flex_wrap == style::FlexWrap::WrapReverse {
+        lines.reverse();
+    }
+    let (used, _first_line, start, end) = lines[0];
+    let (last_used, last_line, last_start, last_end) = *lines.last()?;
+    let a = if reverse { end } else { start };
+    let b = if reverse { last_start } else { last_end };
+    if row {
+        let width = lines.iter().map(|l| l.1).sum();
+        Some((width, a / 2., last_line - b / 2.))
+    } else {
+        let width = cs
+            .width
+            .unwrap_or_else(|| lines.iter().map(|l| l.0).fold(0., f32::max));
+        let start_gap = if reverse { (width - used).max(0.) } else { 0. };
+        let end_gap = if reverse {
+            0.
+        } else {
+            (width - last_used).max(0.)
+        };
+        Some((width, start_gap + a / 2., end_gap + b / 2.))
+    }
+}
+
 /// The block size (sum of per-line line-heights) of a vertical-writing-mode element's inline content,
 /// lines split only by forced breaks (max-content, no wrapping). Mirrors the per-line `line.height`
 /// summed by the vertical branch of [`inline::layout_inline_children`], so intrinsic sizing and the
@@ -646,6 +739,9 @@ fn vertical_block_size(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) -> f32 {
+    if let Some((width, _, _)) = vertical_atomic_metrics(boxx, styles, measurer) {
+        return width;
+    }
     fn lh_of(b: &LayoutBox, measurer: &dyn TextMeasurer) -> f32 {
         b.style.line_height.unwrap_or_else(|| {
             measurer.line_height(b.style.font_size, b.style.font_family.as_deref())
