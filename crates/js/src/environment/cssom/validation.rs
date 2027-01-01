@@ -238,7 +238,7 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     if name == "scale" {
         return calc::scale(v, None).is_some();
     }
-    if calc::has_step_or_sign(v)
+    if (calc::has_step_or_sign(v) || v.contains("clamp("))
         && (NONNEG_LENGTH_LONGHANDS.contains(&name)
             || matches!(
                 name,
