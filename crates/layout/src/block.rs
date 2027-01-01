@@ -185,14 +185,15 @@ pub(crate) fn collapse_block_edges(
             fold(&mut d.margin.top, &mut child.dimensions.margin.top);
         }
     }
-    if d.border.bottom == 0.
-        && d.padding.bottom == 0.
-        && cs.height.is_none()
-        && cs.height_pct.is_none()
-    {
+    if d.border.bottom == 0. && d.padding.bottom == 0. && cs.height.is_none() {
         // After layout a chain of empty blocks or anonymous runs can
         // expose another adjoining margin behind the last child.
         parent.collapse_trailing_margin = d.margin.bottom >= 0.;
+        // A percentage is auto only if its containing height is indefinite.
+        // Defer the decision until layout has resolved that basis.
+        if cs.height_pct.is_some() {
+            return;
+        }
         if let Some(child) = parent
             .children
             .iter_mut()
@@ -522,7 +523,14 @@ fn layout_block_beside_floats(
                             && image_is_block(c, styles))
                 });
                 if any_block {
-                    layout_block_children_with_floats(boxx, child_ctx, styles, measurer, floats)
+                    layout_block_children_with_floats(
+                        boxx,
+                        child_ctx,
+                        styles,
+                        measurer,
+                        floats,
+                        definite_content_h.is_none(),
+                    )
                 } else if !boxx.children.is_empty() {
                     let align = text_align_of(boxx.node, styles);
                     let indent = text_indent_of(boxx.node, styles);
@@ -755,7 +763,7 @@ pub(crate) fn layout_block_children(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) -> f32 {
-    layout_block_children_with_floats(boxx, ctx, styles, measurer, None)
+    layout_block_children_with_floats(boxx, ctx, styles, measurer, None, false)
 }
 
 fn layout_block_children_with_floats(
@@ -764,6 +772,7 @@ fn layout_block_children_with_floats(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
     outer: Option<&mut FloatCtx>,
+    auto_height: bool,
 ) -> f32 {
     let mut content = boxx.dimensions.content;
     // The synthetic document box establishes the initial containing block.
@@ -1059,7 +1068,7 @@ fn layout_block_children_with_floats(
         });
     // Keep the empty siblings at their laid-out positions, but let the
     // adjoining gap escape through this block and any auto-height parents.
-    if boxx.collapse_trailing_margin && !at_start && pending_margin.value() > 0. {
+    if auto_height && boxx.collapse_trailing_margin && !at_start && pending_margin.value() > 0. {
         // A minimum height separates the edges only when it actually
         // increases the used height. Use the same check as a margin found
         // during box construction, before a child had been laid out.

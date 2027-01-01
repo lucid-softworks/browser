@@ -6193,6 +6193,33 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_percentage_height_allows_bottom_margin_collapse() {
+        for (height, expected) in [("auto", 100.), ("180px", 180.)] {
+            let mut doc = dom::Document::new();
+            doc.quirks_mode = false;
+            let parent = doc.append_element(doc.root(), "main");
+            set_attr(
+                &mut doc,
+                parent,
+                "style",
+                &format!("padding:12px;height:{height}"),
+            );
+            let wrapper = doc.append_element(parent, "div");
+            set_attr(&mut doc, wrapper, "style", "height:100%");
+            let row = doc.append_element(wrapper, "div");
+            set_attr(&mut doc, row, "style", "height:100px;margin-bottom:33px");
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 400., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, wrapper).height, expected);
+            let wrapper_box = find_box(&tree, &|b| b.node == Some(wrapper)).unwrap();
+            assert_eq!(
+                wrapper_box.dimensions.margin.bottom,
+                if height == "auto" { 33. } else { 0. }
+            );
+        }
+    }
+
+    #[test]
     fn slotted_margin_escapes_only_when_the_minimum_height_is_not_binding() {
         for (minimum, height, outer_height) in [
             (0, 100., 157.),
