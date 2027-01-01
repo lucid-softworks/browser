@@ -456,13 +456,26 @@ pub(crate) fn edges_of(e: style::Edges) -> Edges {
 /// one reference keeps the recursive `build_box`/`build_children` stack frames small (deep DOM
 /// nesting recurses here), and gives the caret/checkbox code access to the focused node id.
 pub(crate) struct BuildCtx<'a> {
-    pub(crate) generated: &'a HashMap<BoxOrigin, (f32, f32)>,
+    pub(crate) generated: &'a HashMap<String, (f32, f32)>,
     pub(crate) slots: std::cell::RefCell<HashMap<dom::NodeId, Vec<dom::NodeId>>>,
     pub(crate) measurer: &'a dyn TextMeasurer,
     pub(crate) styles: &'a HashMap<dom::NodeId, style::ComputedStyle>,
     pub(crate) vector_ratios: &'a HashMap<dom::NodeId, f32>,
     pub(crate) intrinsic_sizes: &'a HashMap<dom::NodeId, (f32, f32)>,
     pub(crate) focused: Option<dom::NodeId>,
+}
+
+impl BuildCtx<'_> {
+    fn content_size(&self, style: &style::ComputedStyle) -> Option<(f32, f32)> {
+        style.content.as_ref()?;
+        let url = style.content_image_url()?;
+        // Even before decoding, a replacement with two definite dimensions
+        // reserves its CSS box during synchronous script measurements.
+        self.generated
+            .get(&url)
+            .copied()
+            .or_else(|| style.width.zip(style.height))
+    }
 }
 
 /// Build the child boxes for `parent_id`'s children, wrapping runs of inline children in
@@ -486,7 +499,7 @@ pub(crate) fn build_children(
                 parent_id,
                 before,
                 GeneratedPseudo::Before(parent_id),
-                bx.generated.get(&BoxOrigin::Before(parent_id)).copied(),
+                bx.content_size(before),
             ) {
                 flat.push(b);
             }
@@ -536,7 +549,7 @@ pub(crate) fn build_children(
             parent_id,
             after,
             GeneratedPseudo::After(parent_id),
-            bx.generated.get(&BoxOrigin::After(parent_id)).copied(),
+            bx.content_size(after),
         ) {
             flat.push(b);
         }
@@ -1360,11 +1373,7 @@ pub(crate) fn build_box(
             // Replaced elements (<img>) and form controls (<input>/<textarea>) build a dedicated
             // box (image / glyph / value text). Handled in a non-recursive helper so this frame —
             // which recurses for deep DOM nesting — stays small.
-            let replacement = cs
-                .content
-                .as_ref()
-                .and_then(|_| bx_ctx.generated.get(&BoxOrigin::Element(id)))
-                .copied();
+            let replacement = bx_ctx.content_size(cs);
             if replacement.is_some() || el.tag.eq_ignore_ascii_case("img")
                 || (el.tag.eq_ignore_ascii_case("video") && intrinsic_sizes.contains_key(&id))
                 || el.tag.eq_ignore_ascii_case("canvas")

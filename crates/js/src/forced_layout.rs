@@ -191,7 +191,7 @@ fn measure(
         .as_deref()
         .map_or(&measurer as &dyn layout::TextMeasurer, |m| m);
     let images = layout::ImageMetrics {
-        generated: &Default::default(),
+        generated: &state.generated_sizes.borrow(),
         sizes: &intrinsics,
         vector_ratios: &state.vector_ratios.borrow(),
     };

@@ -8327,6 +8327,10 @@ mod tests {
         );
         assert_eq!(px_at(&e, 5, 5), (0, 0, 255));
         assert_eq!(px_at(&e, 22, 5), (255, 0, 0));
+        assert_eq!(
+            e.console_eval("const icon = document.querySelector('span'); icon.style.marginLeft = '3px'; icon.getBoundingClientRect().width"),
+            "20"
+        );
         e.console_eval("document.querySelector('span').className=''");
         e.render();
         assert_eq!(px_at(&e, 5, 5), (255, 0, 0));

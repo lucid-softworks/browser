@@ -2161,7 +2161,7 @@ impl Engine {
             for (origin, src) in urls {
                 if let Some(image) = self.bg_sources.get(&src) {
                     let bitmap = &image.bitmap;
-                    generated_sizes.insert(origin, (bitmap.w as f32, bitmap.h as f32));
+                    generated_sizes.insert(src.clone(), (bitmap.w as f32, bitmap.h as f32));
                     generated_images.insert(origin, (src, bitmap.clone()));
                 }
             }
@@ -2770,6 +2770,11 @@ impl Engine {
                 .map(|(id, &(x, y))| (id.0, (x * inv, y * inv)))
                 .collect(),
             naturals,
+            generated_sizes: cache
+                .generated_images
+                .values()
+                .map(|(url, bitmap)| (url.clone(), (bitmap.w as f32, bitmap.h as f32)))
+                .collect(),
             vector_ratios: match &self.state {
                 LoadState::Loaded { images, .. } => vector_image_ratios(images),
                 _ => HashMap::new(),

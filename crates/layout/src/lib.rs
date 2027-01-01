@@ -56,8 +56,9 @@ pub use types::*;
 
 /// Sample dimensions and the natural ratios of dimensionless SVG images.
 pub struct ImageMetrics<'a> {
-    /// Natural sizes for CSS content images, distinct from the host element.
-    pub generated: &'a HashMap<BoxOrigin, (f32, f32)>,
+    /// Natural sizes keyed by the computed CSS content URL. Style changes can
+    /// replace an image on the same element between render opportunities.
+    pub generated: &'a HashMap<String, (f32, f32)>,
     pub sizes: &'a HashMap<dom::NodeId, (f32, f32)>,
     pub vector_ratios: &'a HashMap<dom::NodeId, f32>,
 }

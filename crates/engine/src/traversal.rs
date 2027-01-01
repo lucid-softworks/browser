@@ -747,6 +747,7 @@ pub(crate) fn compute_initial_rects(
         rects: rect_list,
         applied_scroll: HashMap::new(),
         naturals,
+        generated_sizes: HashMap::new(),
         vector_ratios,
         insets: inset_list,
         margins: margin_list,
