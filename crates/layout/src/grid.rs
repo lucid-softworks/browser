@@ -306,6 +306,7 @@ fn subgrid_gap(tracks: &mut [f32], parent: f32, own: &mut f32, specified: bool) 
 /// The first eligible span in cyclic flow order wins. Compare with the
 /// global minimum, since pairwise comparisons with tolerance are not transitive.
 fn select_lane(
+    tracks: &[style::TrackSize],
     ends: &[f32],
     span: usize,
     cursor: usize,
@@ -324,11 +325,21 @@ fn select_lane(
         let start = start.min(last);
         return (start, offset(start));
     }
-    let shortest = (0..=last).map(offset).fold(f32::INFINITY, f32::min);
+    // Collapsed auto-fit tracks are not lanes, even when fit-tolerance
+    // is infinite. Do not let a spanning item cross a collapsed track.
+    let eligible = |start: usize| {
+        !tracks
+            .get(start..start + span)
+            .is_some_and(|span| span.contains(&style::TrackSize::Collapsed))
+    };
+    let shortest = (0..=last)
+        .filter(|&i| eligible(i))
+        .map(offset)
+        .fold(f32::INFINITY, f32::min);
     let start = (cursor..=last)
         .chain(0..cursor.min(last + 1))
         .map(|i| if reverse { last - i } else { i })
-        .find(|&i| offset(i) <= shortest + tolerance)
+        .find(|&i| eligible(i) && offset(i) <= shortest + tolerance)
         .unwrap_or(0);
     (start, offset(start))
 }
@@ -777,6 +788,7 @@ pub(crate) fn layout_grid(
 
         if row_lanes {
             let (row, x) = select_lane(
+                &[],
                 &lane_ends,
                 row_span,
                 cursor_r,
@@ -954,10 +966,34 @@ pub(crate) fn layout_grid(
             .filter(|p| p.lane.is_none())
             .map(|p| (p.col, p.col_span)),
     );
+    // Establish auto-fit occupancy before packing. Definite items
+    // contribute their own tracks without advancing the auto cursor.
+    let mut provisional = 0;
     finish_repeats(
         &mut row_tmpl,
         rows_fit.start + before_rows..rows_fit.end + before_rows,
-        placed.iter().map(|p| (p.row, p.row_span)),
+        placed.iter().map(|p| {
+            if !row_lanes
+                || style_of(&boxx.children[p.idx], styles)
+                    .is_some_and(|s| placement_to_cell(y_placement(s), num_rows).0.is_some())
+            {
+                return (p.row, p.row_span);
+            }
+            let start = if provisional + p.row_span <= used_rows {
+                provisional
+            } else {
+                0
+            };
+            provisional = start + p.row_span;
+            (
+                if track_reverse {
+                    used_rows - provisional
+                } else {
+                    start
+                },
+                p.row_span,
+            )
+        }),
     );
     // Under a max-content constraint, auto tracks grow to each column’s
     // max-content contribution, including implicit columns. Sharing the
@@ -1401,6 +1437,7 @@ pub(crate) fn layout_grid(
             let placement = style_of(&boxx.children[p.idx], styles).and_then(x_placement);
             fixed = placement_to_cell(shift_positive(placement, before_cols), explicit_cols).0;
             (p.col, y) = select_lane(
+                &col_tracks,
                 &lane_ends,
                 p.col_span,
                 cursor_c,
@@ -1757,6 +1794,7 @@ pub(crate) fn layout_grid(
             let fixed =
                 placement_to_cell(shift_positive(placement, before_rows), num_rows.max(1)).0;
             let (mut row, mut x) = select_lane(
+                &row_tmpl,
                 &lane_ends,
                 p.row_span,
                 cursor_r,
