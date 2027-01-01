@@ -170,3 +170,64 @@ mod tests {
         }
     }
 }
+
+/// Serialize one bracketed name list for each inherited grid line. Fixed
+/// repeats consume space before an auto-fill repeat gets its share.
+pub fn resolved_subgrid(value: &str, tracks: usize) -> String {
+    fn lists(text: &str) -> Vec<String> {
+        text.split('[')
+            .skip(1)
+            .filter_map(|part| {
+                let (names, _) = part.split_once(']')?;
+                Some(format!(
+                    "[{}]",
+                    names.split_whitespace().collect::<Vec<_>>().join(" ")
+                ))
+            })
+            .collect()
+    }
+    let limit = tracks.saturating_add(1).min(crate::MAX_GRID_TRACKS + 1);
+    let mut lines = Vec::new();
+    let mut fill = None;
+    let mut rest = value;
+    while let Some((prefix, repeat)) = rest.split_once("repeat(") {
+        lines.extend(lists(prefix).into_iter().take(limit - lines.len()));
+        let Some((body, tail)) = repeat.split_once(')') else {
+            break;
+        };
+        rest = tail;
+        let Some((count, pattern)) = body.split_once(',') else {
+            continue;
+        };
+        let names = lists(pattern);
+        if names.is_empty() {
+            continue;
+        }
+        if count.trim().eq_ignore_ascii_case("auto-fill") {
+            fill = Some((lines.len(), names));
+        } else if let Ok(n) = count.trim().parse::<usize>() {
+            let count = n.saturating_mul(names.len()).min(limit - lines.len());
+            lines.extend(names.iter().cycle().take(count).cloned());
+        }
+    }
+    lines.extend(lists(rest).into_iter().take(limit - lines.len()));
+    if let Some((at, names)) = fill {
+        let count = (limit - lines.len()) / names.len() * names.len();
+        lines.splice(at..at, names.iter().cycle().take(count).cloned());
+    }
+    lines.resize(limit, "[]".into());
+    format!("subgrid {}", lines.join(" "))
+}
+
+#[test]
+fn subgrid_line_lists_fill_between_fixed_groups() {
+    assert_eq!(
+        resolved_subgrid("subgrid [a] repeat(auto-fill, [b]) [c]", 3),
+        "subgrid [a] [b] [b] [c]"
+    );
+    assert_eq!(
+        resolved_subgrid("subgrid repeat(2, [a] [b])", 2),
+        "subgrid [a] [b] [a]"
+    );
+    assert_eq!(resolved_subgrid("subgrid [a b]", 1), "subgrid [a b] []");
+}

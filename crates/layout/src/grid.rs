@@ -282,6 +282,10 @@ pub(crate) fn layout_grid(
     }
     cs.row_gap += cs.gap_fractions[0].unwrap_or_default() * container_h.unwrap_or_default();
     cs.column_gap += cs.gap_fractions[1].unwrap_or_default() * content.width;
+    let mut subgrid = [boxx.subgrid_columns.is_some(), boxx.subgrid_rows.is_some()];
+    if vertical {
+        subgrid.swap(0, 1);
+    }
     if let Some(area) = boxx.subgrid_rows.take() {
         let (mut heights, gap) = *area;
         let d = &boxx.dimensions;
@@ -933,15 +937,17 @@ pub(crate) fn layout_grid(
         }
         let w = cell_width(p);
         let item = &mut boxx.children[p.idx];
-        if style_of(item, styles).is_some_and(|s| {
-            s.extra_properties
-                .get(if s.writing_mode == style::WritingMode::HorizontalTb {
-                    "grid-template-columns"
-                } else {
-                    "grid-template-rows"
-                })
-                .is_some_and(|v| v == "subgrid")
-        }) {
+        if !row_lanes
+            && style_of(item, styles).is_some_and(|s| {
+                s.extra_properties
+                    .get(if s.writing_mode == style::WritingMode::HorizontalTb {
+                        "grid-template-columns"
+                    } else {
+                        "grid-template-rows"
+                    })
+                    .is_some_and(|v| v.split_whitespace().next() == Some("subgrid"))
+            })
+        {
             let end = (p.col + p.col_span).min(num_cols);
             item.subgrid_columns = Some(Box::new((col_widths[p.col..end].to_vec(), cs.column_gap)));
         }
@@ -1269,6 +1275,12 @@ pub(crate) fn layout_grid(
 
     let mut geometry = GridGeometry {
         tracks: Default::default(),
+        subgrid,
+        implicit_before: if vertical {
+            [before_rows, before_cols]
+        } else {
+            [before_cols, before_rows]
+        },
         column_lines: match rtl {
             false => col_x.iter().map(|x| content.x + *x).collect(),
             true => col_x
@@ -1472,14 +1484,15 @@ pub(crate) fn layout_grid(
             width: cw,
             height: ch,
         };
-        if ccs
-            .extra_properties
-            .get(if ccs.writing_mode == style::WritingMode::HorizontalTb {
-                "grid-template-rows"
-            } else {
-                "grid-template-columns"
-            })
-            .is_some_and(|v| v == "subgrid")
+        if !column_lanes
+            && ccs
+                .extra_properties
+                .get(if ccs.writing_mode == style::WritingMode::HorizontalTb {
+                    "grid-template-rows"
+                } else {
+                    "grid-template-columns"
+                })
+                .is_some_and(|v| v.split_whitespace().next() == Some("subgrid"))
         {
             child.subgrid_rows = Some(Box::new((row_heights[p.row..end_row].to_vec(), cs.row_gap)));
         }

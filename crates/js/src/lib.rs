@@ -205,7 +205,7 @@ struct HostState {
     /// box-less / non-positioned elements (those fall back to the computed value).
     used_insets: RefCell<HashMap<usize, (f32, f32, f32, f32)>>,
     /// Measured grid columns and rows in CSS pixels.
-    grid_tracks: RefCell<HashMap<usize, [Vec<f32>; 2]>>,
+    grid_tracks: RefCell<HashMap<usize, [layout::UsedGridAxis; 2]>>,
     /// CSSOM *used* margin values per box, keyed by node id, pushed by the engine alongside
     /// `layout_rects`. `(top, right, bottom, left)` in CSS px. Read by `getComputedStyle(el).margin*`
     /// so resolved `auto` margins (centering / over-constrained boxes) report their used pixel value.

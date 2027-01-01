@@ -59,7 +59,7 @@ pub struct LayoutSnapshot {
     pub linked_styles: Vec<LinkedStyle>,
     /// Image constructor requests processed by this render, including failures.
     pub image_requests: Vec<(dom::NodeId, u64)>,
-    pub grid_tracks: HashMap<usize, [Vec<f32>; 2]>,
+    pub grid_tracks: HashMap<usize, [layout::UsedGridAxis; 2]>,
     pub hit_regions: layout::HitRegions,
     /// Element translations already applied to descendant rects, in CSS pixels.
     pub applied_scroll: HashMap<usize, (f32, f32)>,

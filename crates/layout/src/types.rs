@@ -50,10 +50,20 @@ fn expand(r: Rect, e: Edges) -> Rect {
     }
 }
 
+/// Measurements for one logical grid axis exposed to CSSOM.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UsedGridAxis {
+    pub sizes: Vec<f32>,
+    pub subgrid: bool,
+    pub implicit_before: usize,
+}
+
 /// Resolved grid line geometry for a laid-out grid container, in physical coordinates.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GridGeometry {
     pub tracks: [Vec<f32>; 2],
+    pub subgrid: [bool; 2],
+    pub implicit_before: [usize; 2],
     pub writing_mode: style::WritingMode,
     pub column_lines: Vec<f32>,
     pub row_lines: Vec<f32>,

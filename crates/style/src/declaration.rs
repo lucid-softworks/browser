@@ -3780,8 +3780,19 @@ pub(crate) fn apply_declaration(
         }
         "grid-template-columns" | "grid-template-rows" => {
             let value = math::Metrics::current(style.font_size).dimension(prop, val, parent.width);
-            if val.trim().eq_ignore_ascii_case("subgrid") {
-                style.extra_properties.insert(prop.into(), "subgrid".into());
+            if val.trim().eq_ignore_ascii_case("none")
+                || val
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("subgrid"))
+            {
+                if val.trim().eq_ignore_ascii_case("none") {
+                    style.extra_properties.remove(prop);
+                } else {
+                    style
+                        .extra_properties
+                        .insert(prop.into(), format!("subgrid{}", &val.trim()[7..]));
+                }
                 if prop == "grid-template-columns" {
                     style.grid_template_columns.clear();
                 } else {

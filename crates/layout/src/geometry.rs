@@ -6,15 +6,17 @@ use std::collections::HashMap;
 pub fn collect_used_geometry(
     b: &LayoutBox,
     out: &mut HashMap<usize, [f32; 4]>,
-    tracks: &mut HashMap<usize, [Vec<f32>; 2]>,
+    tracks: &mut HashMap<usize, [crate::UsedGridAxis; 2]>,
     inv: f32,
 ) {
     if let (Some(node), Some(grid)) = (b.node, &b.grid_geometry) {
         tracks.insert(
             node.0,
-            grid.tracks
-                .each_ref()
-                .map(|axis| axis.iter().map(|size| size * inv).collect()),
+            std::array::from_fn(|i| crate::UsedGridAxis {
+                sizes: grid.tracks[i].iter().map(|size| size * inv).collect(),
+                subgrid: grid.subgrid[i],
+                implicit_before: grid.implicit_before[i],
+            }),
         );
     }
     if let (Some(node), Some(margins)) = (b.node, b.used_margins) {

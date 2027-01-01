@@ -864,8 +864,18 @@ pub(crate) fn resolved_property(
                     }
                     if let Some(grid) = state.grid_tracks.borrow().get(&n.0) {
                         let axis = &grid[usize::from(!columns)];
-                        if !axis.is_empty() {
+                        if let Some(value) = cs.extra_properties.get(&name) {
+                            if value.split_whitespace().next() == Some("subgrid") {
+                                return if axis.subgrid {
+                                    style::resolved_subgrid(value, axis.sizes.len())
+                                } else {
+                                    "none".into()
+                                };
+                            }
+                        }
+                        if !axis.sizes.is_empty() {
                             return axis
+                                .sizes
                                 .iter()
                                 .map(|v| style::serialize_px(*v))
                                 .collect::<Vec<_>>()
