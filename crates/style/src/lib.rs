@@ -610,7 +610,7 @@ mod tests {
         let div = elem(&doc, |e| e.tag == "div");
         assert_eq!(map[&div].box_shadows.len(), 1);
         assert_eq!(map[&div].transform, Some([2.0, 0.0, 0.0, 2.0, 10.0, 20.0]));
-        assert_eq!(map[&div].transform_origin, (0.0, 0.0));
+        assert_eq!(map[&div].transform_origin.fraction, (0.0, 0.0));
     }
 
     #[test]
