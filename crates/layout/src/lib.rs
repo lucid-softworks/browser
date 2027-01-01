@@ -7159,6 +7159,42 @@ mod tests {
     }
 
     #[test]
+    fn positioned_grid_shrink_to_fit_includes_tracks_outside_the_viewport() {
+        for implicit in [false, true] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            let template = if implicit {
+                "grid-auto-rows:1px;grid-auto-columns:1px"
+            } else {
+                "grid-template:repeat(9999,1px) / repeat(9999,1px)"
+            };
+            set_attr(
+                &mut doc,
+                grid,
+                "style",
+                &format!("position:absolute;display:grid;{template}"),
+            );
+            if implicit {
+                for rule in [
+                    "grid-row-end:10000;grid-column-end:10000",
+                    "grid-row-start:-10000;grid-column-start:-10000",
+                ] {
+                    let child = doc.append_element(grid, "div");
+                    set_attr(&mut doc, child, "style", rule);
+                }
+            }
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let rect = find_box(&root, &|b| b.node == Some(grid))
+                .unwrap()
+                .dimensions
+                .content;
+            let extent = if implicit { 19998. } else { 9999. };
+            assert_eq!((rect.width, rect.height), (extent, extent));
+        }
+    }
+
+    #[test]
     fn definite_auto_rows_grow_from_explicit_minimum_to_content() {
         for (height, expected) in [(10, 30.), (40, 40.), (100, 60.)] {
             let rects=grid_item_rects(&format!("display:grid;grid-template-columns:100px 20px;grid-template-rows:auto;height:{height}px;align-content:start"),

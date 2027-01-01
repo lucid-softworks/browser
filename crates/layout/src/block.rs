@@ -2503,9 +2503,16 @@ fn layout_position_candidate(
             if preferred <= available {
                 preferred
             } else {
-                // A nested nowrap label can be wider than the positioning ancestor.
-                let minimum =
-                    crate::table::cell_min_content_width(boxx, styles, measurer) - own_edges;
+                // A grid's minimum includes the tracks themselves, even
+                // when every descendant has a zero content width.
+                let minimum = if matches!(
+                    cs.display,
+                    style::Display::Grid | style::Display::InlineGrid
+                ) {
+                    intrinsic_width_for(boxx, styles, measurer, true)
+                } else {
+                    crate::table::cell_min_content_width(boxx, styles, measurer)
+                } - own_edges;
                 preferred.min(available.max(minimum))
             }
         }
