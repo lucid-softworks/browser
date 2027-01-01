@@ -2174,7 +2174,20 @@ pub(crate) fn layout_grid(
                 let distance = if let Some((_, first, end)) =
                     crate::intrinsic::vertical_atomic_metrics(child, styles, measurer)
                 {
-                    if last {
+                    if let [atomic] = child.children.as_slice() {
+                        // Top/bottom aligned inlines do not contribute
+                        // to the line's baseline strut. In vertical-lr
+                        // the physical top edge is the block end.
+                        let strut = line.min(first * 2.);
+                        match atomic.style.vertical_align {
+                            style::VerticalAlign::Top if align_right => strut * 0.5,
+                            style::VerticalAlign::Bottom if !align_right => strut * 0.5,
+                            style::VerticalAlign::Top | style::VerticalAlign::Bottom => {
+                                first * 2. - strut * 0.5
+                            }
+                            _ => first,
+                        }
+                    } else if last {
                         end
                     } else {
                         first
@@ -2268,7 +2281,7 @@ pub(crate) fn layout_grid(
         // A baseline shim participates in track sizing like an extra
         // margin on the alignment side of the item.
         let shim = x_baselines[p.idx]
-            .filter(|_| !column_lanes)
+            .filter(|_| !column_lanes || num_cols == 1)
             .map_or(0., |(col, side, offset, _)| x_groups[col][side] - offset);
         let edges = margin.left + margin.right + shim;
         // A text field scrolls its value internally. Use its size attribute
@@ -3304,6 +3317,23 @@ pub(crate) fn layout_grid(
                     // Incompatible writing modes have no parallel line box.
                     // Synthesize an alphabetic baseline at the border edge.
                     mbox_h[p.idx] - m.bottom
+                } else if let [atomic] = child.children.as_slice() {
+                    let line = ccs.line_height.unwrap_or_else(|| {
+                        measurer.line_height(ccs.font_size, ccs.font_family.as_deref())
+                    });
+                    let start = m.top + b.top + pad.top;
+                    let strut = crate::flex::text_baseline(child);
+                    match atomic.style.vertical_align {
+                        style::VerticalAlign::Top => start + strut,
+                        style::VerticalAlign::Bottom => start + (height - line).max(0.) + strut,
+                        _ => crate::flex::flex_item_baseline(
+                            child,
+                            last,
+                            false,
+                            styles,
+                            &crate::flex::text_baseline,
+                        ),
+                    }
                 } else {
                     crate::flex::flex_item_baseline(
                         child,
@@ -3433,6 +3463,31 @@ pub(crate) fn layout_grid(
             let group = &mut groups[p.row][usize::from(last_bl[p.idx].is_some())];
             group[0] = group[0].max(offset);
             group[1] = group[1].max(mbox_h[p.idx] - offset);
+        }
+        for p in placed.iter().filter(|p| p.row_span == 1) {
+            if let style::TrackSize::AutoCapped(cap) = row_tmpl[p.row] {
+                let Some(offset) = first_bl[p.idx].or(last_bl[p.idx]) else {
+                    continue;
+                };
+                let last = last_bl[p.idx].is_some();
+                let group = groups[p.row][usize::from(last)];
+                let shim = if last {
+                    group[1] - (mbox_h[p.idx] - offset)
+                } else {
+                    group[0] - offset
+                };
+                let d = &boxx.children[p.idx].dimensions;
+                let edges = d.padding.top
+                    + d.padding.bottom
+                    + d.border.top
+                    + d.border.bottom
+                    + d.margin.top
+                    + d.margin.bottom;
+                // Only content can shrink to fit a fixed track limit.
+                // The alignment shim acts as an additional outer margin.
+                row_heights[p.row] =
+                    row_heights[p.row].max((mbox_h[p.idx] + shim).min(cap).max(edges + shim));
+            }
         }
         for ((height, track), pair) in row_heights.iter_mut().zip(&row_tmpl).zip(groups) {
             if (container_h.is_none() && matches!(track, style::TrackSize::Fr(_)))
