@@ -1611,7 +1611,8 @@ mod tests {
                 import(revoked).catch(() => events.push('revoked'));
                 import(moduleUrl('export default 1', '')).catch(() => events.push('mime'));
                 import(moduleUrl('export default 7')).then(m => events.push(m.default));
-            "##.into()],
+            "##
+            .into()],
             Vec::new(),
             HashMap::new(),
             "https://example.com/",

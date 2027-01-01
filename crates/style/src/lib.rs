@@ -4845,6 +4845,34 @@ mod tests {
     }
 
     #[test]
+    fn restoring_content_visibility_keeps_only_explicit_size_containment() {
+        for (overrides, expected) in [
+            ("content-visibility:visible", (false, false)),
+            ("contain:none", (true, true)),
+            ("contain:size; content-visibility:visible", (true, true)),
+            (
+                "contain:inline-size; content-visibility:auto",
+                (true, false),
+            ),
+            (
+                "content-visibility:visible; contain:inline-size; writing-mode:vertical-rl",
+                (false, true),
+            ),
+        ] {
+            let cs = cs_of(
+                "<div></div>",
+                &format!("div {{ content-visibility:hidden }} div {{ {overrides} }}"),
+                |e| e.tag == "div",
+            );
+            assert_eq!(
+                (cs.contain_width, cs.contain_height),
+                expected,
+                "{overrides}"
+            );
+        }
+    }
+
+    #[test]
     fn contain_intrinsic_size_sets_both_physical_axes() {
         let cs = cs_of(
             "<html><body><div></div></body></html>",

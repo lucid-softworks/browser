@@ -1,5 +1,25 @@
 use crate::*;
 
+/// A later visibility declaration can release the size containment imposed
+/// by hidden content without changing the independent contain declaration.
+fn update_size_containment(style: &mut ComputedStyle) {
+    let hidden = style
+        .extra_properties
+        .get("content-visibility")
+        .is_some_and(|v| v == "hidden");
+    let mut both = hidden;
+    let mut inline = false;
+    if let Some(value) = style.extra_properties.get("contain") {
+        for token in value.split_whitespace() {
+            both |= matches!(token, "size" | "strict");
+            inline |= matches!(token, "inline-size" | "content");
+        }
+    }
+    let horizontal = style.writing_mode == WritingMode::HorizontalTb;
+    style.contain_width = both || (inline && horizontal);
+    style.contain_height = both || (inline && !horizontal);
+}
+
 /// Canonicalize an `align-content` / `justify-content` value for CSSOM while retaining the
 /// layout-facing enum separately.
 fn parse_content_value(val: &str, justify: bool) -> Option<String> {
@@ -2141,29 +2161,12 @@ pub(crate) fn apply_declaration(
                 style.extra_properties.insert(prop.into(), lower);
             }
         }
-        "contain" => {
-            let lower = val.to_ascii_lowercase();
-            let tokens: Vec<&str> = lower.split_whitespace().collect();
-            style.contain_width = tokens.iter().any(|t| matches!(*t, "size" | "strict"));
-            style.contain_height = style.contain_width;
-            if tokens.contains(&"inline-size") || tokens.contains(&"content") {
-                if style.writing_mode == WritingMode::HorizontalTb {
-                    style.contain_width = true;
-                } else {
-                    style.contain_height = true;
-                }
-            }
-            style.extra_properties.insert("contain".to_string(), lower);
-        }
-        "content-visibility" => {
+        "contain" | "content-visibility" => {
             let lower = val.trim().to_ascii_lowercase();
-            if lower == "hidden" {
-                style.contain_width = true;
-                style.contain_height = true;
+            if prop == "contain" || matches!(lower.as_str(), "visible" | "auto" | "hidden") {
+                style.extra_properties.insert(prop.into(), lower);
+                update_size_containment(style);
             }
-            style
-                .extra_properties
-                .insert("content-visibility".to_string(), lower);
         }
         "text-anchor" if matches!(val.trim(), "start" | "middle" | "end") => {
             style
@@ -2812,16 +2815,19 @@ pub(crate) fn apply_declaration(
             };
             style.extra_properties.insert(prop.to_string(), value);
         }
-        "writing-mode" => match val.trim().to_ascii_lowercase().as_str() {
-            "horizontal-tb" | "lr" | "lr-tb" | "rl" => {
-                style.writing_mode = WritingMode::HorizontalTb
+        "writing-mode" => {
+            match val.trim().to_ascii_lowercase().as_str() {
+                "horizontal-tb" | "lr" | "lr-tb" | "rl" => {
+                    style.writing_mode = WritingMode::HorizontalTb
+                }
+                "vertical-rl" | "tb" | "tb-rl" | "sideways-rl" => {
+                    style.writing_mode = WritingMode::VerticalRl
+                }
+                "vertical-lr" | "sideways-lr" => style.writing_mode = WritingMode::VerticalLr,
+                _ => {}
             }
-            "vertical-rl" | "tb" | "tb-rl" | "sideways-rl" => {
-                style.writing_mode = WritingMode::VerticalRl
-            }
-            "vertical-lr" | "sideways-lr" => style.writing_mode = WritingMode::VerticalLr,
-            _ => {}
-        },
+            update_size_containment(style);
+        }
         "display" => style.set_display(val.trim(), parent),
         "position-area" => {
             let value = match val.trim().to_ascii_lowercase().as_str() {
