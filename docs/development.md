@@ -24,6 +24,40 @@ behind project interfaces so we can replace them independently. For example, `ne
 wraps HTTP requests and `paint::GlyphRasterizer` abstracts font rendering. Keep OS and
 toolkit code out of the engine.
 
+## Page painting
+
+Windowed desktop tabs request GPU painting. Set `BROWSER_SOFTWARE_PAINT=1`
+to force software. Headless captures and other engine hosts default to software.
+The `gpu-paint` engine feature enables `Engine::set_gpu_paint` for hosts that opt in.
+
+The [paint backend](../crates/paint/src/gpu.rs) bins commands into 16×16 tiles.
+A compute pass paints each pixel in draw order, including coverage masks from the
+font rasterizer, nearest-neighbour images, translucent fills, borders, shadows
+and nested rounded clips. `Framebuffer::finish_paint` resolves the RGBA8 surface
+before direct pixel access or presentation. CPU effects such as backdrop blur
+finish the pass and continue in software. An open rounded group at that point,
+excessive binning, or a failed submission triggers software replay. Missing and
+software-only adapters use the software painter from the start.
+
+Run the [fixed scene](../crates/paint/tests/page.rs) on a machine with a hardware
+adapter. The comparison allows two channel levels of rounding at antialiased
+edges. The separate integer blending check requires an exact match.
+
+```sh
+REQUIRE_GPU=1 cargo test --release -p paint --features gpu --test page -- --nocapture
+cargo test -p engine --features gpu-paint desktop_page_paint
+# Linux without Vulkan adapters
+VK_DRIVER_FILES=/dev/null REQUIRE_NO_GPU=1 cargo test -p paint --features gpu --test page -- --nocapture
+# Unix hardware benchmark
+cargo test --release -p paint --features gpu --test page repaint_timing -- --ignored --nocapture
+```
+
+The benchmark warms up for ten pairs, then alternates which backend goes first
+over 100 pairs at 1023×719. Each repaint includes recording, uploads, execution,
+synchronization and readback where applicable. It measures process CPU time and
+elapsed time until pixels are available. Layout, glyph generation, image decoding
+and Rune presentation are outside the measurement.
+
 ## Memory model
 
 Each tab owns a Lumen engine on its JavaScript thread within the browser process.

@@ -4569,6 +4569,13 @@ dependencies = [
 [[package]]
 name = "paint"
 version = "0.1.10"
+dependencies = [
+ "bytemuck",
+ "fontdue",
+ "libc",
+ "pollster",
+ "wgpu",
+]
 
 [[package]]
 name = "parking"

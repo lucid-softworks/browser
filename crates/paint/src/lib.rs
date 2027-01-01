@@ -1,9 +1,10 @@
-//! Software compositor: an RGBA framebuffer plus the primitives we paint into it.
-//!
-//! Everything here is ours. The only thing we ever intend to borrow from a crate is
-//! *glyph rasterization* (turning a font + size into a coverage bitmap), and that lives
-//! behind the [`GlyphRasterizer`] trait so it can be replaced with a hand-written
-//! rasterizer later without touching the rest of paint.
+//! Page rasterization into straight-alpha RGBA8 surfaces. Software is the default.
+//! The optional GPU backend records ordered primitives until finish_paint.
+
+#[cfg(feature = "gpu")]
+mod gpu;
+#[cfg(feature = "gpu")]
+pub use gpu::GpuPainter;
 
 /// Canvas 2D display-list rasterizer (turns JS `<canvas>` command lists into RGBA bitmaps).
 pub mod canvas;
@@ -18,6 +19,10 @@ pub struct Framebuffer {
     /// (intersected with the framebuffer bounds). Drives CSS `overflow: hidden`/`clip`/`scroll`. The
     /// painter saves/restores it around a clipping box's subtree.
     pub clip: Option<Rect>,
+    corners: Vec<Vec<(usize, [u8; 4], f32)>>,
+    #[cfg(feature = "gpu")]
+    recording: Option<Box<gpu::Recording>>,
+    accelerated: bool,
 }
 
 /// An RGBA color, 0..=255 per channel.
@@ -57,6 +62,26 @@ impl Framebuffer {
         Self::solid_reusing(width, height, color, Vec::new())
     }
 
+    /// Begin a page, optionally using hardware when compiled in and available.
+    /// Call finish_paint before accessing the pixel storage directly.
+    pub fn page_reusing(
+        width: u32,
+        height: u32,
+        color: Color,
+        pixels: Vec<u8>,
+        prefer_gpu: bool,
+    ) -> Self {
+        #[cfg(feature = "gpu")]
+        if prefer_gpu {
+            if let Some(gpu) = GpuPainter::shared() {
+                return gpu.begin(width, height, color, pixels);
+            }
+        }
+        #[cfg(not(feature = "gpu"))]
+        let _ = prefer_gpu;
+        Self::solid_reusing(width, height, color, pixels)
+    }
+
     /// Recycle storage only after a shell has released the previous frame.
     /// Every byte is overwritten, including when dimensions change.
     pub fn solid_reusing(width: u32, height: u32, color: Color, mut pixels: Vec<u8>) -> Self {
@@ -82,6 +107,10 @@ impl Framebuffer {
             stride,
             pixels,
             clip: None,
+            corners: Vec::new(),
+            #[cfg(feature = "gpu")]
+            recording: None,
+            accelerated: false,
         }
     }
 
@@ -107,8 +136,85 @@ impl Framebuffer {
         x >= x0 && y >= y0 && x < x1 && y < y1
     }
 
+    /// Resolve deferred draws before reading or modifying pixel bytes. A CPU-only
+    /// effect inside a rounded group must preserve the group's original backdrop.
+    pub fn finish_paint(&mut self) {
+        #[cfg(feature = "gpu")]
+        if let Some(recording) = self.recording.take() {
+            self.accelerated = recording.resolve(self);
+        }
+    }
+
+    /// True when this surface received a completed GPU raster pass.
+    pub fn accelerated(&self) -> bool {
+        self.accelerated
+    }
+
+    /// Save the curved part of a clip. Pair a true result with pop_corners
+    /// after painting the group, so overlapping children share one AA edge.
+    pub fn push_corners(&mut self, rect: Rect, radius: f32) -> bool {
+        let radius = radius.min(rect.w.min(rect.h) as f32 * 0.5);
+        if radius <= 0. {
+            return false;
+        }
+        #[cfg(feature = "gpu")]
+        if self.record(rect, gpu::Op::Push(radius)) {
+            return true;
+        }
+        self.corners.push(save_rounded_corners(self, rect, radius));
+        true
+    }
+
+    pub fn pop_corners(&mut self) {
+        #[cfg(feature = "gpu")]
+        if let Some(recording) = self.recording.as_mut() {
+            recording.pop();
+            return;
+        }
+        if let Some(saved) = self.corners.pop() {
+            restore_rounded_corners(self, saved);
+        }
+    }
+
+    /// Submit one coverage mask per glyph instead of one command per pixel.
+    pub fn draw_glyph(&mut self, pen: i32, baseline: i32, glyph: &GlyphBitmap, color: Color) {
+        let rect = Rect {
+            x: pen + glyph.left,
+            y: baseline + glyph.top,
+            w: glyph.width as i32,
+            h: glyph.height as i32,
+        };
+        self.draw_mask(rect, &glyph.coverage, color);
+    }
+
+    fn draw_mask(&mut self, rect: Rect, mask: &[u8], color: Color) {
+        if rect.w <= 0
+            || rect.h <= 0
+            || color.a == 0
+            || mask.len() < rect.w as usize * rect.h as usize
+        {
+            return;
+        }
+        #[cfg(feature = "gpu")]
+        if self.record_bitmap(rect, mask, rect.w as u32, rect.h as u32, Some(color)) {
+            return;
+        }
+        for (y, row) in mask
+            .chunks_exact(rect.w as usize)
+            .take(rect.h as usize)
+            .enumerate()
+        {
+            for (x, &cov) in row.iter().enumerate() {
+                if cov != 0 {
+                    self.blend_coverage(rect.x + x as i32, rect.y + y as i32, cov, color);
+                }
+            }
+        }
+    }
+
     /// Fill the whole buffer with a solid color.
     pub fn clear(&mut self, c: Color) {
+        self.finish_paint();
         for px in self.pixels.as_chunks_mut::<4>().0 {
             px[0] = c.r;
             px[1] = c.g;
@@ -119,6 +225,10 @@ impl Framebuffer {
 
     /// Source-over fill of an axis-aligned rect, clipped to the framebuffer (and any clip rect).
     pub fn fill_rect(&mut self, rect: Rect, c: Color) {
+        #[cfg(feature = "gpu")]
+        if self.record(rect, gpu::Op::Fill(c, 0., 0.)) {
+            return;
+        }
         let (cx0, cy0, cx1, cy1) = self.bounds();
         let x0 = rect.x.max(cx0);
         let y0 = rect.y.max(cy0);
@@ -159,6 +269,10 @@ impl Framebuffer {
     }
 
     fn paint_round_rect(&mut self, rect: Rect, radius: f32, c: Color, stroke: Option<f32>) {
+        #[cfg(feature = "gpu")]
+        if self.record(rect, gpu::Op::Fill(c, radius, stroke.unwrap_or(0.))) {
+            return;
+        }
         if radius <= 0.0 && stroke.is_none() {
             self.fill_rect(rect, c);
             return;
@@ -268,6 +382,13 @@ impl Framebuffer {
         blur: f32,
         color: Color,
     ) {
+        #[cfg(feature = "gpu")]
+        if self.record(
+            core,
+            gpu::Op::Shadow(color, core_radius, border, radius, blur),
+        ) {
+            return;
+        }
         if core.w <= 0 || core.h <= 0 || color.a == 0 {
             return;
         }
@@ -343,6 +464,10 @@ impl Framebuffer {
     /// `src_w * src_h * 4` bytes; out-of-range / empty inputs are ignored. The destination is
     /// clipped to the framebuffer.
     pub fn blit_rgba(&mut self, dst: Rect, src: &[u8], src_w: u32, src_h: u32) {
+        #[cfg(feature = "gpu")]
+        if self.record_bitmap(dst, src, src_w, src_h, None) {
+            return;
+        }
         self.blit_rgba_with(dst, src, src_w, src_h, std::convert::identity);
     }
 
@@ -355,6 +480,7 @@ impl Framebuffer {
         src_h: u32,
         map: impl Fn(Color) -> Color,
     ) {
+        self.finish_paint();
         if src_w == 0 || src_h == 0 || dst.w <= 0 || dst.h <= 0 {
             return;
         }
@@ -394,6 +520,20 @@ impl Framebuffer {
     /// Blend a single coverage value (0..=255) of `c` at one pixel. Used by text painting
     /// once a [`GlyphRasterizer`] hands us coverage bitmaps.
     pub fn blend_coverage(&mut self, x: i32, y: i32, coverage: u8, c: Color) {
+        #[cfg(feature = "gpu")]
+        if self.record(
+            Rect { x, y, w: 1, h: 1 },
+            gpu::Op::Fill(
+                Color {
+                    a: (c.a as u16 * coverage as u16 / 255) as u8,
+                    ..c
+                },
+                0.,
+                0.,
+            ),
+        ) {
+            return;
+        }
         if !self.in_clip(x, y) {
             return;
         }
@@ -404,6 +544,58 @@ impl Framebuffer {
         };
         blend_over(&mut self.pixels[i..i + 4], scaled);
     }
+}
+
+fn restore_rounded_corners(fb: &mut Framebuffer, corners: Vec<(usize, [u8; 4], f32)>) {
+    // Restore the part of the parent outside the curve. Saving just the
+    // affected corner pixels keeps this independent of the panel's length.
+    for (i, before, coverage) in corners {
+        for (channel, old) in fb.pixels[i..i + 4].iter_mut().zip(before) {
+            *channel = (old as f32 + (*channel as f32 - old as f32) * coverage).round() as u8;
+        }
+    }
+}
+
+fn save_rounded_corners(fb: &Framebuffer, r: Rect, radius: f32) -> Vec<(usize, [u8; 4], f32)> {
+    let radius = radius.min(r.w.min(r.h) as f32 * 0.5);
+    let mut saved = Vec::new();
+    if radius <= 0. {
+        return saved;
+    }
+    let (x0, y0, x1, y1) = fb.bounds();
+    let visible = Rect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    };
+    let right = r.x.saturating_add(r.w);
+    let bottom = r.y.saturating_add(r.h);
+    let size = radius.ceil() as i32;
+    let mid_x = r.x + r.w / 2;
+    let mid_y = r.y + r.h / 2;
+    for (y0, y1) in [
+        (r.y, (r.y + size).min(mid_y)),
+        ((bottom - size).max(mid_y), bottom),
+    ] {
+        for y in y0.max(visible.y)..y1.min(visible.y + visible.h) {
+            let dy = (radius - (y - r.y).min(bottom - y - 1) as f32 - 0.5).max(0.);
+            for (x0, x1) in [
+                (r.x, (r.x + size).min(mid_x)),
+                ((right - size).max(mid_x), right),
+            ] {
+                for x in x0.max(visible.x)..x1.min(visible.x + visible.w) {
+                    let dx = (radius - (x - r.x).min(right - x - 1) as f32 - 0.5).max(0.);
+                    let coverage = (radius + 0.5 - dx.hypot(dy)).clamp(0., 1.);
+                    if coverage < 1. {
+                        let i = y as usize * fb.stride as usize + x as usize * 4;
+                        saved.push((i, fb.pixels[i..i + 4].try_into().unwrap(), coverage));
+                    }
+                }
+            }
+        }
+    }
+    saved
 }
 
 /// Straight-alpha source-over compositing of `src` onto one RGBA destination pixel.

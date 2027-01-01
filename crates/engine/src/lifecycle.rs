@@ -364,6 +364,13 @@ impl Engine {
         Self::with_font(SystemFont::load())
     }
 
+    /// Opt into device-backed page rasterization. Other hosts retain software
+    /// rendering and never initialize a graphics adapter.
+    #[cfg(feature = "gpu-paint")]
+    pub fn set_gpu_paint(&mut self, enabled: bool) {
+        self.gpu_paint = enabled;
+    }
+
     /// Construct a tab with an already parsed host font, skipping system discovery.
     pub fn with_default_font(font: SystemFont) -> Self {
         let engine = Self::with_font(Some(font));
@@ -423,6 +430,7 @@ impl Engine {
             bg_sources: HashMap::new(),
             fixed_bg_scroll: None,
             transparent_canvas: false,
+            gpu_paint: false,
             bg_bitmaps: HashMap::new(),
             canvas_bg: None,
             navigation_css: None,
@@ -2884,12 +2892,9 @@ impl Engine {
         // background). The splash / non-HTML / error states (no layout tree) keep the chrome gradient.
         match (&self.state, &self.layout_cache) {
             (LoadState::Loaded { .. }, Some(cache)) => {
-                fb = Framebuffer::solid_reusing(
-                    dw,
-                    dh,
-                    page_background(&cache.root, cache.root_scheme_dark, self.transparent_canvas),
-                    pixels,
-                );
+                let background =
+                    page_background(&cache.root, cache.root_scheme_dark, self.transparent_canvas);
+                fb = Framebuffer::page_reusing(dw, dh, background, pixels, self.gpu_paint);
                 // Then the propagated root/body background image (CSS background propagation), at the
                 // canvas origin, scrolled with the page.
                 if let Some(canvas) = &self.canvas_bg {
@@ -3165,6 +3170,7 @@ impl Engine {
                 cache.script_scroll_y = y_css;
             }
         }
+        fb.finish_paint();
         self.videos.layer = video.and_then(|v| v.finish(&mut fb));
         fb
     }
@@ -3631,4 +3637,32 @@ fn alternating_engines_preserve_forced_colors_on_cached_paint() {
     let second_a = engine_a.render_owned();
     assert_eq!(second_a.pixels, first_a.pixels);
     let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(all(test, feature = "gpu-paint"))]
+#[test]
+fn desktop_page_paint_matches_headless_across_repaints() {
+    let mut engine = Engine::new();
+    assert!(engine.set_font_data(include_bytes!("../../desktop/assets/Inter-Regular.ttf").to_vec()));
+    engine.set_viewport(317, 179, 1.);
+    assert_eq!(engine.load_url("about:blank"), 0);
+    engine.console_eval(r#"document.body.innerHTML = '<div style="background:rgb(12,34,56);width:240px;height:130px;overflow:hidden;border-radius:26px"><div style="background:rgba(255,0,0,0.5);height:90px;color:white">Page painting</div><svg width="120" height="40"><rect width="120" height="40" fill="blue"/></svg></div>'"#);
+    let reference = engine.render_owned();
+    assert!(!reference.accelerated());
+    assert!(reference
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .contains(&[12, 34, 56, 255]));
+    engine.set_gpu_paint(true);
+    let gpu = engine.render_owned();
+    assert_eq!(gpu.accelerated(), paint::GpuPainter::shared().is_some());
+    assert_eq!(gpu.pixels.len(), reference.pixels.len());
+    assert!(gpu
+        .pixels
+        .iter()
+        .zip(&reference.pixels)
+        .all(|(&a, &b)| a.abs_diff(b) <= 2));
+    engine.set_gpu_paint(false);
+    assert_eq!(engine.render_reusing(gpu.pixels).pixels, reference.pixels);
 }
