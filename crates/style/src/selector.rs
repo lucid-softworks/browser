@@ -449,6 +449,16 @@ pub(crate) struct Compiled {
 }
 
 impl Compiled {
+    pub(crate) fn targets_adopting_host(&self) -> bool {
+        let parts = &self.selector.parts;
+        parts.len() == 1
+            && parts[0]
+                .1
+                .attrs
+                .first()
+                .is_some_and(|a| a.name == "data-wpt-shadow-host")
+    }
+
     // Constructed sheets are mirrored with a host prefix. The prefix
     // must match the immediate shadow host, not an outer component.
     pub(crate) fn in_adopted_scope(&self, doc: &dom::Document, id: dom::NodeId) -> bool {

@@ -145,10 +145,13 @@ pub(crate) fn layout_inline_children(
 
     // Let the last line use its full width until we know content is hidden.
     // Remember the last legal break that also leaves room for the ellipsis.
-    let limit = style_of(boxx, styles)
-        .and_then(|cs| cs.line_clamp)
-        .filter(|&n| n > 0)
-        .map_or(usize::MAX, |n| n as usize);
+    let limit = if matches!(boxx.content, BoxContent::Anonymous) {
+        ctx.parent_line_clamp
+    } else {
+        style_of(boxx, styles).and_then(|cs| cs.line_clamp)
+    }
+    .filter(|&n| n > 0)
+    .map_or(usize::MAX, |n| n as usize);
     let wrap_width = if !vertical
         && text_indent == 0.
         && limit == usize::MAX

@@ -14,6 +14,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) measuring_flex: bool,
     /// Logical axes for anonymous line boxes and out-of-flow static positions.
     pub(crate) parent_flow: (style::WritingMode, style::Direction),
+    /// Line limit for an anonymous run split off by positioned siblings.
+    pub(crate) parent_line_clamp: Option<u32>,
     pub(crate) positioned: Rect,
     /// Stretch nested absolute boxes only after their containing block is sized.
     pub(crate) defer_stretch: bool,
@@ -33,6 +35,7 @@ impl Ctx<'_> {
     ) -> Self {
         if let Some(cs) = style_of(parent, styles) {
             self.parent_flow = (cs.writing_mode, cs.direction);
+            self.parent_line_clamp = cs.line_clamp;
         }
         if style_of(parent, styles)
             .and_then(|s| s.extra_properties.get("container-type"))

@@ -35,6 +35,16 @@ fn refresh(ctx: &mut Ctx, host: &Value) -> Js {
             "setAttribute",
             &[Value::str("data-adopted-stylesheets"), Value::str("")],
         )?;
+        let raw = ctx.member_get(host, "__node")?;
+        if let Some(root) = wrappers::node_id(ctx, &raw) {
+            let raw = ctx.member_get(&mirror, "__node")?;
+            let id = wrappers::node_id(ctx, &raw).ok_or(Undefined)?;
+            let state = host_state(ctx);
+            let mut doc = state.doc.borrow_mut();
+            if doc.get(root).is_shadow_root {
+                std::sync::Arc::make_mut(&mut doc.adopted_sheet_roots).insert(id, root);
+            }
+        }
         hidden(ctx, host, "__adoptMirror", mirror.clone())?;
         for key in ["head", "documentElement", "body"] {
             let parent = ctx.member_get(&doc, key)?;

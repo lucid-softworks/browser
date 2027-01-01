@@ -212,6 +212,9 @@ pub struct Document {
     /// Image constructor nodes can request a resource before insertion. The
     /// revision distinguishes consecutive assignments, even to the same URL.
     pub constructed_images: Arc<IndexMap<NodeId, u64>>,
+    /// Constructed sheets are mirrored in the document head, but their
+    /// rules belong to the adopting shadow root.
+    pub adopted_sheet_roots: Arc<IndexMap<NodeId, NodeId>>,
     /// Embedding elements with a live document, keyed by the declared
     /// source. Failed objects and raster images use normal fallback/image layout.
     pub embedded_documents: Arc<IndexMap<NodeId, String>>,
@@ -282,6 +285,13 @@ impl Document {
     pub fn set_fragment_target(&mut self, target: Option<NodeId>) {
         self.fragment_target =
             target.and_then(|id| u32::try_from(id.0).ok().and_then(std::num::NonZeroU32::new));
+    }
+
+    pub fn stylesheet_root(&self, id: NodeId) -> Option<NodeId> {
+        self.adopted_sheet_roots
+            .get(&id)
+            .copied()
+            .or_else(|| self.containing_shadow_root(id))
     }
 
     pub fn containing_shadow_root(&self, mut id: NodeId) -> Option<NodeId> {

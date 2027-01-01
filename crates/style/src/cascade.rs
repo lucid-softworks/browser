@@ -1192,6 +1192,13 @@ impl<'a> SelectorIndex<'a> {
         if entry.origin != 0
             && !self.scopes.is_empty()
             && self.scopes[entry.order] != doc.containing_shadow_root(id).map(|n| n.0)
+            // A constructed :host rule targets the element just outside
+            // its own tree. Other selectors remain confined to that tree.
+            && !self.scopes[entry.order].is_some_and(|root| {
+                entry.compiled.targets_adopting_host()
+                    && root < doc.len()
+                    && doc.get(dom::NodeId(root)).parent == Some(id)
+            })
         {
             return false;
         }

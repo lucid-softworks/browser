@@ -197,16 +197,23 @@ pub(crate) fn intrinsic_width_for(
     if matches!(boxx.content, BoxContent::Widget(_)) {
         return boxx.dimensions.border_box().width;
     }
-    if let Some(w) = explicit_width(boxx, styles).or_else(|| boxx.textarea_width(measurer)) {
-        let p = boxx.dimensions.padding;
-        let b = boxx.dimensions.border;
-        return w + p.left + p.right + b.left + b.right;
-    }
     // Sum of own horizontal padding/border, plus the max child requirement.
     let p = boxx.dimensions.padding;
     let b = boxx.dimensions.border;
     let edges = p.left + p.right + b.left + b.right;
 
+    if let Some(w) = explicit_width(boxx, styles) {
+        return if style_of(boxx, styles)
+            .is_some_and(|cs| cs.box_sizing == style::BoxSizing::BorderBox)
+        {
+            w.max(edges)
+        } else {
+            w + edges
+        };
+    }
+    if let Some(w) = boxx.textarea_width(measurer) {
+        return w + edges;
+    }
     if let Some(width) = boxx.select_width {
         return edges + width;
     }

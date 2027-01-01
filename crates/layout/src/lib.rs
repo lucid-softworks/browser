@@ -177,6 +177,7 @@ fn layout_flow(
         flex_probes: &Default::default(),
         measuring_flex: false,
         parent_flow: (style::WritingMode::HorizontalTb, style::Direction::Ltr),
+        parent_line_clamp: None,
         positioned: viewport,
         defer_stretch: false,
         query_height: viewport.height,

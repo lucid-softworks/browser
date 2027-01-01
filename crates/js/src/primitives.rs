@@ -671,9 +671,7 @@ pub(crate) fn collect_author_sheets(
         if applies && !e.css.trim().is_empty() {
             linked.sources.push(SheetSource {
                 import_media: e.import_media,
-                shadow_root: doc
-                    .containing_shadow_root(dom::NodeId(e.seq))
-                    .map(|id| id.0),
+                shadow_root: doc.stylesheet_root(dom::NodeId(e.seq)).map(|id| id.0),
                 css: e.css,
                 base: e.base,
                 media: e.media,

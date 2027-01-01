@@ -261,6 +261,10 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
             || !matches!(name, "inline-size" | "block-size") && one("none thin medium thick", v);
     }
     match name {
+        "-webkit-box-orient" => {
+            matches!(v, "horizontal" | "vertical" | "inline-axis" | "block-axis")
+        }
+        "-webkit-line-clamp" => v == "none" || v.parse::<u32>().is_ok_and(|n| n > 0),
         "align-self" | "align-content" | "justify-self" | "justify-content" => align(name, v),
         "flex-basis" => one("auto content fit-content min-content max-content", v) || dimension(v),
         "flex" => shorthand::flex(v).is_some(),

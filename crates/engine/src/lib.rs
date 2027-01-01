@@ -3842,6 +3842,59 @@ mod tests {
     }
 
     #[test]
+    fn auto_inline_block_counts_border_box_padding_once_and_respects_resets() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            div,span { display:inline-block }
+            input { width:120px; padding:0 10px; box-sizing:border-box }
+            span { width:24px; padding:0 4px 0 10% }
+            #a { padding:initial } #b { padding-inline:unset }
+            </style><div><input><span id="a"></span><span id="b"></span></div>"#,
+            "browser_intrinsic_form_width.html",
+            400,
+            200,
+        );
+        assert_eq!(e.console_eval("Array.from(document.querySelectorAll('div,input,span')).map(e=>e.offsetWidth).join()"), "168,120,24,24");
+    }
+
+    #[test]
+    fn constructed_sheet_retains_line_clamp_declarations() {
+        let mut e = load_rendered(
+            r#"<!doctype html><div></div><script>
+            const root=document.querySelector('div').attachShadow({mode:'open'});
+            root.innerHTML='<a>Lots of text to wrap onto several lines and overflow a small box</a>';
+            const sheet=new CSSStyleSheet();
+            sheet.replaceSync('a{display:-webkit-box;width:90px;line-height:24px;overflow:hidden;-webkit-box-orient:vertical;-webkit-line-clamp:var(--lines,2)}');
+            root.adoptedStyleSheets=[sheet];
+            </script>"#,
+            "browser_constructed_clamp.html",
+            400,
+            240,
+        );
+        assert_eq!(e.console_eval("root.querySelector('a').offsetHeight"), "48");
+    }
+
+    #[test]
+    fn clamped_headline_with_positioned_pseudo_keeps_line_limit() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            div { width:200px; display:flex; flex-direction:column }
+            a { display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical;
+                overflow:hidden; font:20px/26px Arial }
+            a::after { content:""; position:absolute; inset:0 }
+            </style><div><a>This headline has so many words it should be clipped after three
+            lines and the rest is hidden from sight entirely</a></div>"#,
+            "browser_clamped_headline.html",
+            400,
+            250,
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('a').offsetHeight"),
+            "78"
+        );
+    }
+
+    #[test]
     fn absolute_svg_in_split_inline_uses_positioned_card() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
@@ -7250,6 +7303,28 @@ mod tests {
             e.console_eval("document.getElementById('nav').offsetWidth"),
             "80"
         );
+    }
+
+    #[test]
+    fn adopted_styles_keep_their_scope_beside_an_unrelated_shadow_style() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>.item{color:red}</style>
+            <div id="host"></div><div id="other"></div><script>
+            const hostEl=document.getElementById("host");
+            const root=hostEl.attachShadow({mode:"open"});
+            root.innerHTML='<div class="item">item</div>';
+            const sheet=new CSSStyleSheet();
+            sheet.replaceSync(":host{width:90px}.item{display:flex;width:74px;color:green}");
+            root.adoptedStyleSheets=[sheet];
+            const otherRoot=document.getElementById("other").attachShadow({mode:"open"});
+            otherRoot.innerHTML='<style>.item{color:blue}</style><p class="item">Other</p>';
+            </script>"#,
+            "browser_mixed_shadow_sheets.html",
+            400,
+            200,
+        );
+        assert_eq!(e.console_eval("var item=root.querySelector('.item'); [hostEl.offsetWidth,item.offsetWidth,getComputedStyle(item).display,getComputedStyle(item).color,getComputedStyle(otherRoot.querySelector('p')).color].join('|')"),
+            "90|74|flex|rgb(0, 128, 0)|rgb(0, 0, 255)");
     }
 
     #[test]

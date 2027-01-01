@@ -535,7 +535,7 @@ pub(crate) fn style_sources_with_links(
                     out.push(StyleSource::Inline(
                         raw_text_content(doc, id),
                         e.attrs.get("media").cloned(),
-                        doc.containing_shadow_root(id),
+                        doc.stylesheet_root(id),
                     ));
                     return;
                 }
@@ -554,7 +554,7 @@ pub(crate) fn style_sources_with_links(
                             out.push(StyleSource::External(
                                 abs,
                                 e.attrs.get("media").cloned(),
-                                doc.containing_shadow_root(id),
+                                doc.stylesheet_root(id),
                             ));
                         }
                     }
@@ -1098,7 +1098,7 @@ pub(crate) fn collect_inline_stylesheets(doc: &dom::Document, base: &str) -> Vec
                 // Inline `<style>` resolves relative `url(...)` against the document base URL.
                 let mut sheet = css::parse_with_base(&raw_text_content(doc, id), base);
                 sheet.owner_media = e.attrs.get("media").cloned();
-                sheet.shadow_root = doc.containing_shadow_root(id).map(|id| id.0);
+                sheet.shadow_root = doc.stylesheet_root(id).map(|id| id.0);
                 out.push(sheet);
                 return; // a <style>'s text body isn't markup
             }
