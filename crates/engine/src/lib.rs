@@ -9835,6 +9835,25 @@ mod tests {
     }
 
     #[test]
+    fn visible_use_paints_a_symbol_from_a_hidden_definition_sheet() {
+        let mut e = load_rendered(
+            r##"<!doctype html><style>body{margin:0}svg{display:block}.def{display:none}#shape path{fill:blue}</style>
+            <svg class="def" width="0" height="0"><symbol id="shape">
+            <path d="M0 0H20V20H0Z"/><rect x="20" width="20" height="20" fill="red" style="display:none"/>
+            </symbol></svg><svg width="40" height="20"><use href="#shape"/></svg>"##,
+            "browser_svg_hidden_definition.html",
+            80,
+            50,
+        );
+        assert_eq!(px_at(&e, 10, 10), (0, 0, 255));
+        assert_eq!(px_at(&e, 30, 10), (255, 255, 255));
+        assert_eq!(
+            e.console_eval("document.querySelector('.def').getClientRects().length"),
+            "0"
+        );
+    }
+
+    #[test]
     fn inline_svg_reuses_painted_pixels_until_layout_changes() {
         let mut e = load_rendered(
             r#"<body style="margin:0"><svg width="20" height="20"><rect width="20" height="20" fill="red"/></svg><svg style="display:none"></svg>"#,

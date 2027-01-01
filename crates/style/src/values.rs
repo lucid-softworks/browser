@@ -440,7 +440,7 @@ pub struct ComputedStyle {
     pub font_weight: f32,
     pub italic: bool,
     pub text_align: TextAlign,
-    /// `display: none` hides the element and its subtree. Derived from [`display`](Self::display).
+    /// Layout is suppressed by this element or an ancestor with `display: none`.
     pub display_none: bool,
     /// Whether this element participates in block flow (`display: block`) vs inline.
     /// Derived from [`display`](Self::display); kept for existing readers.

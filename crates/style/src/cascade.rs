@@ -2139,11 +2139,6 @@ pub(crate) fn compute_element_style<'a>(
             }
         }
     }
-    if parent_hidden {
-        style.display_none = true;
-        style.display = Display::None;
-    }
-
     // Collect (specificity, source_order, declarations) from every matching rule across all
     // origins. We process origins lowest-precedence-first and rely on a stable sort that puts
     // later, higher-specificity entries last so they win when applied in order.
@@ -2802,12 +2797,15 @@ pub(crate) fn compute_element_style<'a>(
             .attrs
             .get("type")
             .is_some_and(|ty| ty.eq_ignore_ascii_case("hidden"));
-    if parent_hidden || hidden_input {
+    if hidden_input {
         style.display = Display::None;
     }
 
     // Keep the legacy derived flags in sync for existing readers (engine / layout fallbacks).
-    style.display_none = style.display == Display::None;
+    // A hidden ancestor suppresses layout without changing the
+    // descendant's own computed display. An SVG <use> can instantiate
+    // a symbol from a hidden definitions tree in a visible context.
+    style.display_none = parent_hidden || style.display == Display::None;
     style.display_block = matches!(
         style.display,
         Display::Block | Display::Flex | Display::Grid | Display::None
