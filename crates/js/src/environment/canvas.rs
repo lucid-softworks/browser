@@ -17,17 +17,18 @@ pub(crate) use webgl2::present;
 pub(crate) fn reset_bitmap(ctx: &mut Ctx, canvas: &Value, resized: bool) -> Js<()> {
     // Reassigning the same dimension resets Canvas 2D. WebGL keeps its
     // color, depth and stencil attachments until the size actually changes.
+    let gl = ctx.member_get(canvas, "__webgl")?;
     if resized {
-        let gl = ctx.member_get(canvas, "__webgl")?;
         webgl::discard(ctx, &gl);
-        #[cfg(feature = "experimental-webgl")]
-        if gl.as_obj().is_some() {
-            let dims = [
-                int(number(ctx, canvas, "width")?),
-                int(number(ctx, canvas, "height")?),
-            ];
-            webgl2::reset(ctx, &gl, Some(dims));
-        }
+    }
+    // Explicit drawingBufferStorage can differ from an unchanged canvas dimension.
+    #[cfg(feature = "experimental-webgl")]
+    if gl.as_obj().is_some() {
+        let dims = [
+            int(number(ctx, canvas, "width")?),
+            int(number(ctx, canvas, "height")?),
+        ];
+        webgl2::reset(ctx, &gl, Some(dims));
     }
     let drawing = ctx.member_get(canvas, "__ctx2d")?;
     if drawing.as_obj().is_some() {
