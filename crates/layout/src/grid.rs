@@ -773,6 +773,39 @@ fn intrinsic_row_lane_width(
     Some((ends.into_iter().fold(0f32, f32::max) - cs.column_gap).max(0.))
 }
 
+/// A single inherited row receives all of the subgrid's in-flow
+/// children, including those placed into different implicit columns.
+fn single_shared_row_height(
+    sub: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> Option<f32> {
+    let s = style_of(sub, styles)?;
+    if s.writing_mode != style::WritingMode::HorizontalTb || !shares_grid_axis(s, false) {
+        return None;
+    }
+    let d = &sub.dimensions;
+    let edges = d.padding.top + d.padding.bottom + d.border.top + d.border.bottom;
+    let height = sub
+        .children
+        .iter()
+        .filter(|item| !is_out_of_flow(item, styles))
+        .map(|item| {
+            let d = &item.dimensions;
+            let outer = single_shared_row_height(item, styles, measurer).unwrap_or_else(|| {
+                let h = crate::flex::intrinsic_cross_height(item, styles, measurer);
+                clamp_height(item, h, 0., styles)
+                    + d.padding.top
+                    + d.padding.bottom
+                    + d.border.top
+                    + d.border.bottom
+            });
+            outer + d.margin.top + d.margin.bottom
+        })
+        .fold(0., f32::max);
+    Some(height + edges)
+}
+
 /// Resolve grid placement and track sizes, then lay out each item in its area.
 pub(crate) fn layout_grid(
     boxx: &mut LayoutBox,
@@ -938,6 +971,22 @@ pub(crate) fn layout_grid(
         // Divide a spanning item's contribution across its tracks after
         // removing the intervening gutters from the outer size.
         let (start, span) = placement_to_cell(placement, tracks.len());
+        // Count intrinsic repeats using the same contributions as the
+        // final track pass. A shared axis takes its size from descendants.
+        let child = &boxx.children[i];
+        let size = if cs.grid_lanes && span == 1 && !vertical {
+            if columns {
+                style_of(child, styles)
+                    .filter(|s| shares_grid_axis(s, true))
+                    .map_or(size, |s| {
+                        subgrid_column_sizes(child, s, 1, gap, styles, measurer)[0].1
+                    })
+            } else {
+                single_shared_row_height(child, styles, measurer).unwrap_or(size)
+            }
+        } else {
+            size
+        };
         let space = (size - gap * (span - 1) as f32).max(0.);
         if let Some((range, _)) = pattern
             .and_then(|p| p.repeat.as_ref())
@@ -4626,7 +4675,13 @@ pub(crate) fn resolve_row_heights(
             } else {
                 contribution
             };
-            let h = clamp_height(child, contribution, 0., styles) + v_edges;
+            let h = if span == 1 && lane_rows.is_some() {
+                single_shared_row_height(child, styles, measurer)
+                    .map(|height| height + m.top + m.bottom)
+            } else {
+                None
+            }
+            .unwrap_or_else(|| clamp_height(child, contribution, 0., styles) + v_edges);
             if span == 1
                 && lane_rows.is_some_and(|grid| {
                     let placement = style_of(child, styles).and_then(|s| {

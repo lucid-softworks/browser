@@ -7177,6 +7177,32 @@ mod tests {
     }
 
     #[test]
+    fn intrinsic_lane_repeats_include_items_in_a_shared_track() {
+        for (axis, index) in [("columns", 0), ("rows", 1)] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc,grid,"style",&format!("display:grid-lanes;width:600px;height:600px;grid-template-{axis}:repeat(auto-fill,auto)"));
+            let sub = doc.append_element(grid, "div");
+            set_attr(
+                &mut doc,
+                sub,
+                "style",
+                &format!("display:grid;width:100px;height:100px;grid-template-{axis}:subgrid"),
+            );
+            let item = doc.append_element(sub, "div");
+            set_attr(&mut doc, item, "style", "width:130px;height:130px");
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let grid = find_box(&root, &|b| b.node == Some(grid)).unwrap();
+            assert_eq!(
+                grid.grid_geometry.as_ref().unwrap().tracks[index],
+                [150.; 4],
+                "{axis}"
+            );
+        }
+    }
+
+    #[test]
     fn lane_repeat_distributes_spanning_contributions_across_tracks() {
         let rects=grid_item_rects("display:grid-lanes;width:320px;column-gap:10px;grid-template-columns:repeat(auto-fill,auto)",&[("width:100px;height:10px",""),("grid-column:span 2;width:210px;height:10px","")]);
         assert_eq!(rects[1].x - rects[0].x, 110.);
