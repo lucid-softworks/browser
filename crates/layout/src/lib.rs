@@ -6990,6 +6990,26 @@ mod tests {
     }
 
     #[test]
+    fn grid_indefinite_fractions_share_intrinsic_and_constrained_space() {
+        for (limit, y) in [
+            ("", 100.),
+            ("min-height:240px", 120.),
+            ("max-height:150px", 100.),
+        ] {
+            let rects = grid_item_rects(
+                &format!("display:grid;grid-template-rows:1fr 1fr;{limit}"),
+                &[("height:100px", ""), ("", "")],
+            );
+            assert_eq!(rects[1].y, y, "{limit}");
+            assert_eq!(
+                rects[1].height,
+                if limit.starts_with("max-") { 50. } else { y },
+                "{limit}"
+            );
+        }
+    }
+
+    #[test]
     fn grid_flexible_auto_repeat_wraps_and_collapses_unused_gutters() {
         let items = [("height:20px", ""); 3];
         for (width, mode, expected) in [

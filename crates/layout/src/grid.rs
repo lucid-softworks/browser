@@ -2302,19 +2302,63 @@ pub(crate) fn layout_grid(
             group[1] = group[1].max(mbox_h[p.idx] - offset);
         }
         for ((height, track), pair) in row_heights.iter_mut().zip(&row_tmpl).zip(groups) {
-            if matches!(
-                track,
-                style::TrackSize::Auto
-                    | style::TrackSize::MinContent
-                    | style::TrackSize::MaxContent
-                    | style::TrackSize::MinAuto(_)
-                    | style::TrackSize::MinIntrinsic(_)
-                    | style::TrackSize::MaxIntrinsic(_)
-                    | style::TrackSize::FitContent(_)
-            ) {
+            if (container_h.is_none() && matches!(track, style::TrackSize::Fr(_)))
+                || matches!(
+                    track,
+                    style::TrackSize::Auto
+                        | style::TrackSize::MinContent
+                        | style::TrackSize::MaxContent
+                        | style::TrackSize::MinAuto(_)
+                        | style::TrackSize::MinIntrinsic(_)
+                        | style::TrackSize::MaxIntrinsic(_)
+                        | style::TrackSize::FitContent(_)
+                )
+            {
                 for [above, below] in pair {
                     *height = height.max(above + below);
                 }
+            }
+        }
+    }
+
+    if container_h.is_none() {
+        // Indefinite flexible rows share one fraction derived from the
+        // largest content contribution. If that violates a container
+        // constraint, recompute it using the constrained available space.
+        use style::TrackSize::*;
+        let factor = |t: &style::TrackSize| match *t {
+            Fr(f) | MinFr(_, f) | MaxContentFr(f) => f,
+            _ => 0.,
+        };
+        let fraction = row_tmpl
+            .iter()
+            .zip(&row_heights)
+            .filter(|(track, _)| factor(track) > 0.)
+            .map(|(track, height)| height / factor(track).max(1.))
+            .fold(0., f32::max);
+        if row_tmpl.iter().any(|track| factor(track) > 0.) {
+            let natural = row_tmpl
+                .iter()
+                .zip(&row_heights)
+                .map(|(track, height)| height.max(fraction * factor(track)))
+                .sum::<f32>()
+                + cs.row_gap * gap_count(&row_tmpl) as f32;
+            let constrained = clamp_height(boxx, natural, 0., styles);
+            if constrained == natural {
+                for (track, height) in row_tmpl.iter().zip(&mut row_heights) {
+                    *height = height.max(fraction * factor(track));
+                }
+            } else {
+                let tracks: Vec<_> = row_tmpl
+                    .iter()
+                    .zip(&row_heights)
+                    .map(|(track, height)| match *track {
+                        Fr(f) | MaxContentFr(f) => MinFr(*height, f),
+                        MinFr(..) | Collapsed => *track,
+                        _ => Px(*height),
+                    })
+                    .collect();
+                row_heights = resolve_tracks(&tracks, constrained, cs.row_gap, &row_heights);
             }
         }
     }
