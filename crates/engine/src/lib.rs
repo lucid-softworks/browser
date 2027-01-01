@@ -5899,6 +5899,31 @@ mod tests {
     }
 
     #[test]
+    fn mouse_focus_finds_a_tabindexed_ancestor_of_an_icon() {
+        for (attrs, expected) in [
+            ("tabindex=0", "tool"),
+            ("tabindex=-1", "tool"),
+            ("tabindex=' +1extra'", "tool"),
+            ("tabindex=invalid", ""),
+            ("tabindex=99999999999999", ""),
+            ("tabindex=0 inert", ""),
+            ("tabindex=0 onmousedown='event.preventDefault()'", ""),
+        ] {
+            let html = format!(
+                r#"<!doctype html><style>body{{margin:0}}</style>
+                <div id=tool role=button {attrs}><svg width="40" height="40"><rect width="40" height="40"/></svg></div>"#
+            );
+            let mut e = load_rendered(&html, "tabindex-focus.html", 200, 100);
+            e.dispatch_mouse("mousedown", 10., 10.);
+            assert_eq!(
+                e.console_eval("document.activeElement.id"),
+                expected,
+                "{attrs}"
+            );
+        }
+    }
+
+    #[test]
     fn pressing_a_button_focuses_before_click_unless_canceled_or_disabled() {
         for (extra, expected) in [
             ("", "focus,click:b"),
@@ -6774,6 +6799,20 @@ mod tests {
         assert_eq!(px_at(&e, 65, 15), (0, 255, 0));
         assert_eq!(px_at(&e, 15, 45), (255, 255, 255));
         assert_eq!(e.console_eval("[document.elementFromPoint(65,15)===wide,document.elementFromPoint(15,45)===wide].join()"), "true,false");
+    }
+
+    #[test]
+    fn nested_flex_label_exports_the_same_font_baseline_as_the_inline_parent() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0;font:14px/50px sans-serif}
+            a{display:inline-block;vertical-align:top}section{display:inline-block}
+            div{display:flex;align-items:center;height:50px}span{line-height:22px}
+            </style><a><section id="badge"><div><span>3</span></div></section></a>"#,
+            "browser_nested_label_baseline.html",
+            200,
+            100,
+        );
+        assert_eq!(e.console_eval("badge.getBoundingClientRect().y"), "0");
     }
 
     #[test]

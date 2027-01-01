@@ -1582,6 +1582,15 @@ pub(crate) fn nth_line_baseline(
     n: u32,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<f32> {
+    measured_line_baseline(item, n, styles, &text_baseline)
+}
+
+pub(crate) fn measured_line_baseline(
+    item: &LayoutBox,
+    n: u32,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    line_baseline: &dyn Fn(&LayoutBox) -> f32,
+) -> Option<f32> {
     // Collect each leaf as `(top, baseline)`. A `-webkit-box` line-clamp box stacks its lines as flex
     // items / block children (distinct `y`), while a plain block stacks them as inline lines — both
     // give one leaf-group per visual line when grouped by top edge, so we don't rely on line breaks.
@@ -1590,6 +1599,7 @@ pub(crate) fn nth_line_baseline(
         b: &LayoutBox,
         styles: &HashMap<dom::NodeId, style::ComputedStyle>,
         inline_baseline: bool,
+        line_baseline: &dyn Fn(&LayoutBox) -> f32,
         out: &mut Vec<(f32, f32)>,
     ) {
         // Absolutely positioned descendants do not participate in line boxes.
@@ -1607,7 +1617,7 @@ pub(crate) fn nth_line_baseline(
             BoxContent::Text(_) | BoxContent::Marker(_) => {
                 out.push((
                     b.dimensions.content.y,
-                    b.dimensions.content.y + text_baseline(b),
+                    b.dimensions.content.y + line_baseline(b),
                 ));
             }
             // A clipped block contributes its bottom edge to the enclosing
@@ -1634,7 +1644,7 @@ pub(crate) fn nth_line_baseline(
             }
             _ => {
                 for c in &b.children {
-                    walk(c, styles, inline_baseline, out);
+                    walk(c, styles, inline_baseline, line_baseline, out);
                 }
             }
         }
@@ -1644,6 +1654,7 @@ pub(crate) fn nth_line_baseline(
         item,
         styles,
         n == u32::MAX && display_of(item, styles) == style::Display::InlineBlock,
+        line_baseline,
         &mut leaves,
     );
     if leaves.is_empty() {

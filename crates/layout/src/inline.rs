@@ -858,7 +858,10 @@ fn align_inline_blocks(
                                 + ((lh - above - below) * 0.5).floor(),
                         )
                     })
-                    .or_else(|| nth_line_baseline(b, u32::MAX, styles).map(|y| y - mb.y))
+                    .or_else(|| {
+                        crate::flex::measured_line_baseline(b, u32::MAX, styles, &line_baseline)
+                            .map(|y| y - mb.y)
+                    })
                     .unwrap_or(mb.height)
             } else if matches!(b.content, BoxContent::Text(_)) {
                 line_baseline(b)

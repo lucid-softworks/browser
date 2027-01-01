@@ -1,6 +1,17 @@
 use crate::*;
 mod image_map;
 
+// HTML integer parsing accepts a signed decimal prefix. Negative tabindex
+// removes an element from sequential navigation but still permits mouse focus.
+fn has_tab_index(element: &dom::ElementData) -> bool {
+    element.attrs.get("tabindex").is_some_and(|value| {
+        let value = value.trim_start_matches([' ', '\t', '\r', '\n', '\x0c']);
+        let sign = usize::from(value.starts_with(['+', '-']));
+        let digits = value[sign..].bytes().take_while(u8::is_ascii_digit).count();
+        value[..sign + digits].parse::<i32>().is_ok()
+    })
+}
+
 fn mouse_focus_control(doc: &dom::Document, mut node: dom::NodeId) -> Option<dom::NodeId> {
     let mut target = None;
     while node.0 < doc.len() {
@@ -12,6 +23,7 @@ fn mouse_focus_control(doc: &dom::Document, mut node: dom::NodeId) -> Option<dom
             if target.is_none()
                 && (el.tag == "button"
                     || (el.tag == "a" && el.attrs.contains_key("href"))
+                    || has_tab_index(el)
                     || doc.list_box_rows(node).is_some())
             {
                 target = Some(node);
