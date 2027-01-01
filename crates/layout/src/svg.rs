@@ -93,7 +93,13 @@ pub fn intrinsic_size(el: &dom::ElementData) -> (f32, f32) {
         if vb.len() == 4 && vb[2] > 0.0 && vb[3] > 0.0 {
             let vw = vb[2];
             let vh = vb[3];
-            return (w.unwrap_or(vw).max(1.0), h.unwrap_or(vh).max(1.0));
+            // A viewBox supplies a ratio, not an independent length
+            // for the missing dimension of a partially sized image.
+            return match (w, h) {
+                (Some(width), None) => (width.max(1.), (width * (vh / vw)).max(1.)),
+                (None, Some(height)) => ((height * (vw / vh)).max(1.), height.max(1.)),
+                _ => (vw.max(1.), vh.max(1.)),
+            };
         }
     }
     (w.unwrap_or(300.0).max(1.0), h.unwrap_or(150.0).max(1.0))

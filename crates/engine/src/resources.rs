@@ -3174,6 +3174,19 @@ mod image_budget_tests {
     }
 
     #[test]
+    fn sampled_svg_derives_the_missing_dimension_from_the_viewbox() {
+        for (attr, expected) in [("width='20px'", (20., 40.)), ("height='20px'", (10., 20.))] {
+            let markup = format!("<svg {attr} viewBox='0 0 50 100'></svg>");
+            let doc = html::parse(&markup);
+            let id = find_svg_root(&doc, doc.root()).unwrap();
+            let dom::NodeData::Element(el) = &doc.get(id).data else {
+                panic!()
+            };
+            assert_eq!(crate::svg::intrinsic_size(el), expected);
+        }
+    }
+
+    #[test]
     fn sampled_svg_preserves_zero_and_missing_dimensions() {
         let image = decode_any_image(br#"<svg width="0px"/>"#, "image/svg+xml", "").unwrap();
         assert_eq!(
