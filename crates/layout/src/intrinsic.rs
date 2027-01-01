@@ -345,6 +345,7 @@ pub(crate) fn intrinsic_width_for(
                     matches!(
                         t,
                         style::TrackSize::Fr(_)
+                            | style::TrackSize::AutoCapped(_)
                             | style::TrackSize::MinContent
                             | style::TrackSize::MaxContent
                     )

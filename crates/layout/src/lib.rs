@@ -9360,6 +9360,28 @@ mod tests {
     }
 
     #[test]
+    fn capped_inline_grid_distinguishes_auto_and_intrinsic_items() {
+        for (width, expected) in [("auto", 50.), ("fit-content", 100.)] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                grid,
+                "style",
+                "display:inline-grid;grid-template-columns:minmax(auto,50px)",
+            );
+            let item = doc.append_element(grid, "div");
+            set_attr(&mut doc, item, "style", &format!("width:{width}"));
+            let content = doc.append_element(item, "div");
+            set_attr(&mut doc, content, "style", "width:100px;height:10px");
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let container = find_box(&tree, &|b| b.node == Some(grid)).unwrap();
+            assert_eq!(container.dimensions.content.width, expected, "{width}");
+        }
+    }
+
+    #[test]
     fn grid_automatic_minimum_tracks_the_scrollable_axis() {
         let rects = grid_item_rects(
             "display:grid;width:0;grid-template-columns:auto auto",

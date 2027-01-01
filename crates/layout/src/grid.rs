@@ -806,7 +806,7 @@ pub(crate) fn intrinsic_columns(
         || !tracks.iter().all(|t| {
             matches!(
                 t,
-                Auto | Fr(_) | MinContent | MaxContent | Px(_) | Pct(_) | Ch { .. }
+                Auto | AutoCapped(_) | Fr(_) | MinContent | MaxContent | Px(_) | Pct(_) | Ch { .. }
             )
         })
     {
@@ -861,6 +861,27 @@ pub(crate) fn intrinsic_columns(
         } else {
             let amount = match tracks[col] {
                 Px(_) | Ch { .. } => continue,
+                AutoCapped(limit) => {
+                    let d = &child.dimensions;
+                    let decoration =
+                        d.padding.left + d.padding.right + d.border.left + d.border.right;
+                    let base = if explicit_width(child, styles).is_some()
+                        || style_of(child, styles).is_some_and(|s| s.width_max_content)
+                    {
+                        max
+                    } else if style_of(child, styles)
+                        .is_some_and(|s| s.width_min_content || s.width_fit_content)
+                    {
+                        min
+                    } else {
+                        min.min(limit).max(floor.max(decoration) + edges)
+                    };
+                    if minimum {
+                        base
+                    } else {
+                        limit.max(base)
+                    }
+                }
                 MinContent => min,
                 MaxContent => max,
                 _ if minimum => min,
@@ -872,6 +893,8 @@ pub(crate) fn intrinsic_columns(
     for (size, t) in sizes.iter_mut().zip(tracks) {
         let amount = match t {
             Px(_) | Ch { .. } => continue,
+            AutoCapped(limit) if !minimum => *limit,
+            AutoCapped(limit) => lanes.0.min(*limit),
             MinContent => lanes.0,
             MaxContent => lanes.1,
             _ if minimum => lanes.0,
@@ -977,7 +1000,10 @@ fn intrinsic_row_lane_width(
         }
         let (row, x) = select_lane(&[], &ends, span, cursor, fixed, tolerance, reverse);
         let m = child.dimensions.margin;
-        let width = intrinsic_width_for(child, styles, measurer, minimum)
+        let use_minimum = style_of(child, styles).map_or(minimum, |s| {
+            s.width_min_content || (minimum && !s.width_max_content)
+        });
+        let width = intrinsic_width_for(child, styles, measurer, use_minimum)
             .max(crate::intrinsic::definite_min_border_width(child, styles));
         let end = x + (width + m.left + m.right + cs.column_gap).max(0.);
         ends[row..row + span].fill(end);
@@ -2434,7 +2460,11 @@ pub(crate) fn layout_grid(
         // minimum and preferred sizes can still exceed that maximum.
         let min = match track {
             Auto | AutoCapped(_) if cyclic_image => floor,
-            AutoCapped(limit) if !definite => {
+            AutoCapped(limit)
+                if !definite
+                    && !style_of(child, styles)
+                        .is_some_and(|s| s.width_min_content || s.width_fit_content) =>
+            {
                 let d = &child.dimensions;
                 let decoration = d.padding.left + d.padding.right + d.border.left + d.border.right;
                 min.min(limit - edges).max(floor).max(decoration)
