@@ -24,7 +24,13 @@ pub fn collect_script_sources(doc: &dom::Document, base: &str) -> Vec<ScriptSour
 pub(crate) struct ClassicSlot {
     node: dom::NodeId,
     source: ScriptSource,
-    ordered_network: bool,
+}
+
+impl ClassicSlot {
+    fn is_network(&self) -> bool {
+        matches!(&self.source, ScriptSource::External(url)
+            if url.starts_with("https://") || url.starts_with("http://"))
+    }
 }
 
 fn collect_script_slots(doc: &dom::Document, base: &str) -> Vec<ClassicSlot> {
@@ -53,9 +59,6 @@ fn collect_script_slots(doc: &dom::Document, base: &str) -> Vec<ClassicSlot> {
                         if let Some(abs) = url {
                             out.push(ClassicSlot {
                                 node: id,
-                                ordered_network: (abs.starts_with("https://")
-                                    || abs.starts_with("http://"))
-                                    && !e.attrs.contains_key("async"),
                                 source: ScriptSource::External(abs),
                             });
                         }
@@ -73,7 +76,6 @@ fn collect_script_slots(doc: &dom::Document, base: &str) -> Vec<ClassicSlot> {
                         out.push(ClassicSlot {
                             node: id,
                             source: ScriptSource::Inline(source),
-                            ordered_network: false,
                         });
                     }
                 }
@@ -934,12 +936,7 @@ pub(crate) fn start_script_downloads<'scope>(
 ) -> Option<ScriptJob<'scope>> {
     let slots = collect_script_slots(doc, base);
     let modules = collect_module_scripts(doc, base);
-    if modules.0.is_empty()
-        && !slots.iter().any(|slot| {
-            matches!(&slot.source, ScriptSource::External(url)
-        if url.starts_with("https://") || url.starts_with("http://"))
-        })
-    {
+    if modules.0.is_empty() && !slots.iter().any(ClassicSlot::is_network) {
         return Some(ScriptJob::Local(slots));
     }
     let observer = net::NetworkObserver::current();
@@ -980,13 +977,14 @@ fn load_classics(slots: Vec<ClassicSlot>, preview: &mut Option<impl FnOnce()>) -
     let mut external = ExternalScripts::default();
     // Inline bodies are already available. Look past them when scheduling
     // ordered network requests, but commit each result at its original slot.
-    // Async and non-network external scripts remain scheduling boundaries.
+    // Async scripts can download alongside blocking scripts. Non-network
+    // external sources still consume budget before subsequent requests.
     const MAX_IN_FLIGHT: usize = 6;
     std::thread::scope(|scope| {
         let mut jobs = std::collections::VecDeque::new();
         let mut pending = slots.into_iter();
         while let Some(first) = pending.as_slice().first() {
-            if first.ordered_network {
+            if first.is_network() {
                 // Reserve a full per-script allowance for every pending job.
                 let available = (MAX_EXTERNAL_SCRIPTS - external.requests)
                     .min((MAX_EXTERNAL_SCRIPT_BYTES - external.bytes) / MAX_SCRIPT_BYTES)
@@ -995,7 +993,7 @@ fn load_classics(slots: Vec<ClassicSlot>, preview: &mut Option<impl FnOnce()>) -
                     .as_slice()
                     .iter()
                     .filter(|slot| matches!(slot.source, ScriptSource::External(_)))
-                    .take_while(|slot| slot.ordered_network)
+                    .take_while(|slot| slot.is_network())
                     .take(available)
                     .skip(jobs.len());
                 // A lone request can run on the loader thread.
@@ -1382,23 +1380,29 @@ mod import_map_tests {
 #[cfg(test)]
 #[test]
 fn deferred_scripts_download_together_and_run_in_document_order() {
-    check_ordered_downloads("defer", "");
+    check_ordered_downloads("defer", "", "defer");
 }
 
 #[cfg(test)]
 #[test]
 fn blocking_scripts_download_together_and_run_in_document_order() {
-    check_ordered_downloads("", "");
+    check_ordered_downloads("", "", "");
 }
 
 #[cfg(test)]
 #[test]
 fn inline_script_preserves_execution_order_without_serializing_downloads() {
-    check_ordered_downloads("", "I");
+    check_ordered_downloads("", "I", "");
 }
 
 #[cfg(test)]
-fn check_ordered_downloads(attr: &str, middle: &str) {
+#[test]
+fn async_script_download_overlaps_a_blocking_script() {
+    check_ordered_downloads("", "I", "async defer");
+}
+
+#[cfg(test)]
+fn check_ordered_downloads(attr: &str, middle: &str, second: &str) {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/", listener.local_addr().unwrap());
@@ -1427,7 +1431,7 @@ fn check_ordered_downloads(attr: &str, middle: &str) {
         format!("<script>document.title += '{middle}'</script>")
     };
     let doc = html::parse(&format!(
-        "<title>Start</title><script {attr} src='a.js'></script>{inline}<script {attr} src='b.js'></script>",
+        "<title>Start</title><script {attr} src='a.js'></script>{inline}<script {second} src='b.js'></script>",
     ));
     let (_, doc, _) = start_session(doc, &base, &base, None, None::<fn()>, None);
     server.join().unwrap();
