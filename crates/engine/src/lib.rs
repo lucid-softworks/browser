@@ -6797,6 +6797,24 @@ mod tests {
     }
 
     #[test]
+    fn expanding_a_panel_can_unset_its_control_margin() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            section{display:flow-root}div{margin-block-start:16px;height:38px}
+            section[data-expanded=true] div{margin-block-start:unset}
+            </style><section id="panel"><div></div></section>"#,
+            "browser_expansion_margin.html",
+            200,
+            150,
+        );
+        assert_eq!(e.console_eval("panel.offsetHeight"), "54");
+        assert_eq!(
+            e.console_eval("panel.setAttribute('data-expanded','true');panel.offsetHeight"),
+            "38"
+        );
+    }
+
+    #[test]
     fn generated_overlays_leave_flex_and_inline_siblings_in_flow() {
         let mut e = load_rendered(
             r#"<!doctype html><style>

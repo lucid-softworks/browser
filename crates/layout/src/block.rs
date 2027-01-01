@@ -120,6 +120,7 @@ pub(crate) fn collapse_block_edges(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) {
     if cs.display != style::Display::Block
+        || matches!(cs.display_detail, Some("flow-root" | "flow-root list-item"))
         || cs.writing_mode != style::WritingMode::HorizontalTb
         || cs.overflow_scrollport
         || cs.column_count.is_some()

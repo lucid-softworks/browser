@@ -700,7 +700,10 @@ pub(crate) fn set_margin_side(style: &mut ComputedStyle, side: EdgeSide, idx: us
     if let Some(expressions) = &mut style.margin_math {
         expressions.values[idx] = None;
     }
-    if ch.is_some() || style.margin_pct[idx].is_some() {
+    if ch.is_some()
+        || style.margin_pct[idx].is_some()
+        || matches!(lower.trim(), "unset" | "initial")
+    {
         style.margin_auto[idx] = false;
         set_edge(&mut style.margin, side, "0", style.font_size);
     } else if val.trim().eq_ignore_ascii_case("auto") {
