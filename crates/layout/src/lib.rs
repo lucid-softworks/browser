@@ -7749,6 +7749,26 @@ mod tests {
     }
 
     #[test]
+    fn grid_lanes_minimum_percentage_does_not_inflate_auto_tracks() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, grid, "style", "display:grid-lanes;grid-template-columns:3px auto 4px;width:10px;height:10px;place-items:start");
+        let item = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            item,
+            "style",
+            "grid-column:2;min-width:100%;width:100%;max-height:calc(100% + 2px)",
+        );
+        let content = doc.append_element(item, "div");
+        set_attr(&mut doc, content, "style", "width:30px;height:30px");
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let rect = rect_of(&root, item);
+        assert_eq!((rect.width, rect.height), (3., 12.));
+    }
+
+    #[test]
     fn grid_transfers_percentage_height_to_nonstretching_ratio_item() {
         for (align, width, height) in [
             ("start", 16., 32.),

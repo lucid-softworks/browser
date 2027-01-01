@@ -1480,9 +1480,9 @@ pub(crate) fn layout_grid(
         }
         let minimum = if matches!(track, Auto | AutoCapped(_))
             && !definite
-            && style_of(child, styles).is_some_and(|s| {
-                s.overflow_scrollport || matches!(s.min_width, Some(style::SizeConstraint::Px(_)))
-            }) {
+            && style_of(child, styles)
+                .is_some_and(|s| s.overflow_scrollport || s.min_width.is_some())
+        {
             let d = &child.dimensions;
             floor.max(d.padding.left + d.padding.right + d.border.left + d.border.right)
         } else {
@@ -2718,7 +2718,14 @@ pub(crate) fn layout_grid(
         } else {
             measured_h[p.idx]
         };
-        let ch = clamp_height(child, height.max(0.), h, styles);
+        // Stacking-axis percentages refer to the lane container. Using
+        // the packed item height here applies percentage offsets twice.
+        let height_basis = if column_lanes {
+            container_h.unwrap_or_default()
+        } else {
+            h
+        };
+        let ch = clamp_height(child, height.max(0.), height_basis, styles);
         let free = (h - ch - edges_v).max(0.);
         let cross_off = if auto_top || auto_bottom {
             let share = if auto_top && auto_bottom {
@@ -2808,7 +2815,14 @@ pub(crate) fn layout_grid(
         );
         // Orthogonal inline layout measures its intrinsic block size.
         // Keep the stretched grid item's assigned border edges in place.
-        if item_width.is_none() && ccs.writing_mode != style::WritingMode::HorizontalTb {
+        if ccs.writing_mode != style::WritingMode::HorizontalTb
+            && (item_width.is_none()
+                || ccs.width_pct.is_some()
+                || child
+                    .children
+                    .iter()
+                    .any(|c| matches!(c.content, BoxContent::Block)))
+        {
             child.dimensions.content.width = cw;
         }
     }
