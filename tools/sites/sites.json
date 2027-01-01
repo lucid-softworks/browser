@@ -65,7 +65,7 @@
         {
           "name": "Organic result links rendered",
           "action": "assert",
-          "wait_seconds": 45,
+          "wait_seconds": 90,
           "url_contains": "/search?q=rust+programming",
           "selector": "#b_results .b_algo h2 a",
           "min_rendered_count": 1

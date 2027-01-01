@@ -78,13 +78,17 @@ claim success when evidence is unavailable because a journey failed.
 `--timeout` sets the per-site journey budget (default 180 seconds),
 `--request-timeout` caps a WebDriver HTTP request (default 30 seconds), and `--wait`
 overrides assertion polling time. Assertions default to 8 seconds, except for
-Bing result links, which allow 45 seconds for redirects. Cleanup allows an additional
+Bing result links, which allow 90 seconds for redirects. Cleanup allows an additional
 10 seconds for diagnostics and up to 4 seconds to terminate the process. No
 interactive browser window is opened; screenshots come from the browser engine.
 
 On a busy machine, Bing's deferred scripts and redirects can take longer than
 the default assertion window. To allow more time for the same checks, run
-`python3 scripts/run-sites.py --site bing --wait 100 --request-timeout 120 --timeout 300 --output target/bing-results`.
+`python3 scripts/run-sites.py --site bing --wait 150 --request-timeout 120 --timeout 300 --output target/bing-results`.
+
+Bing sometimes adds a second search navigation with `rdr=1`. In that variant,
+Back can return to results again in both standalone Chromium and this browser.
+The journey reports a failure whenever Back does not restore the homepage.
 
 ## All TodoMVC implementations
 
