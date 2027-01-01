@@ -3452,6 +3452,9 @@ pub(crate) fn layout_grid(
                 .collect::<Vec<_>>();
             candidates.sort_unstable();
             candidates.dedup();
+            // Synthesize a baseline only if none of the edge items
+            // supplies a natural baseline for this axis.
+            let mut fallback = None;
             for index in candidates {
                 let child = &boxx.children[index];
                 let border = child.dimensions.border_box();
@@ -3463,7 +3466,12 @@ pub(crate) fn layout_grid(
                     crate::flex::nth_line_baseline(child, if i == 0 { 1 } else { u32::MAX }, styles)
                 };
                 let offset = line.unwrap_or(border.y + border.height) - content.y;
-                *baseline = Some(baseline.map_or(offset, |old| {
+                let target = if line.is_some() {
+                    &mut *baseline
+                } else {
+                    &mut fallback
+                };
+                *target = Some(target.map_or(offset, |old| {
                     if i == 0 {
                         offset.min(old)
                     } else {
@@ -3471,6 +3479,7 @@ pub(crate) fn layout_grid(
                     }
                 }));
             }
+            *baseline = baseline.or(fallback);
         }
     }
 
