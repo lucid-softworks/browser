@@ -495,7 +495,19 @@ pub(crate) fn layout_flex_with_height(
                 base_main
             },
             grow: ccs.flex_grow,
-            shrink: ccs.flex_shrink,
+            // A replaced column item with an auto basis transferred from its
+            // definite width is already at its automatic minimum. Freeze it
+            // before sharing the deficit. An explicit minimum or scrollable
+            // overflow releases that intrinsic floor.
+            shrink: if ratio_height.is_some()
+                && matches!(child.content, BoxContent::Image(_))
+                && ccs.min_height.is_none()
+                && !ccs.overflow_scrollport
+            {
+                0.
+            } else {
+                ccs.flex_shrink
+            },
             // Measure descendants at the width they will have after alignment.
             cross: if main_horizontal {
                 cross_content

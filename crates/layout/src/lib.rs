@@ -3695,6 +3695,34 @@ mod tests {
     }
 
     #[test]
+    fn column_image_ratio_is_an_automatic_minimum_until_overridden() {
+        for (extra, height) in [("", 150.), ("min-height:0", 100.), ("overflow:auto", 100.)] {
+            let mut doc = dom::Document::new();
+            let col = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                col,
+                "style",
+                "display:flex;flex-direction:column;width:300px;height:300px",
+            );
+            let img = doc.append_element(col, "img");
+            set_attr(
+                &mut doc,
+                img,
+                "style",
+                &format!("width:100%;aspect-ratio:2;{extra}"),
+            );
+            let body = doc.append_element(col, "article");
+            set_attr(&mut doc, body, "style", "height:100%");
+            let styles = style::cascade(&doc, &[]);
+            let images = HashMap::from([(img, (300., 150.))]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &images, None);
+            assert_eq!(rect_of(&root, img).height, height, "{extra}");
+            assert_eq!(rect_of(&root, body).height, 300. - height, "{extra}");
+        }
+    }
+
+    #[test]
     fn column_scrollport_counts_preserved_lines_before_flex_shrink() {
         for (text, height, expected) in [
             ("one\ntwo\nthree\n", 100, 60.),
