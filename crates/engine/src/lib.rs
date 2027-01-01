@@ -7486,6 +7486,17 @@ mod tests {
     }
 
     #[test]
+    fn offset_metrics_are_integer_css_pixels_but_rects_keep_fractions() {
+        let mut e = load_rendered(
+            r#"<!doctype html><div style="position:absolute;top:1.25px;left:2.75px;width:30.75px;height:20.25px"></div>"#,
+            "fractional_offsets.html",
+            200,
+            100,
+        );
+        assert_eq!(e.console_eval("var item=document.querySelector('div');[item.offsetTop,item.offsetLeft,item.offsetWidth,item.offsetHeight,item.getBoundingClientRect().width].join('|')"),"1|3|31|20|30.75");
+    }
+
+    #[test]
     fn ordinary_shadow_sheets_only_match_their_own_host() {
         let mut e = load_rendered(
             r#"<!doctype html><style>:host{height:80px}</style>
@@ -13878,7 +13889,14 @@ mod tests {
             300,
             200,
         );
-        assert_eq!(e.console_eval("document.querySelector('svg').getBoundingClientRect().top-document.querySelector('div').getBoundingClientRect().top"),"5");
+        // The bottom edge follows the measured font baseline. For example,
+        // DejaVu Sans at 20px has a 19px ascent and 5px descent.
+        let baseline = SystemFont::load()
+            .and_then(|font| font.line_extents(20.))
+            .map_or(21., |(a, d)| {
+                a.round() + ((30. - a.round() - d.round()) / 2.).floor()
+            });
+        assert_eq!(e.console_eval("document.querySelector('svg').getBoundingClientRect().top-document.querySelector('div').getBoundingClientRect().top"),(baseline-16.).to_string());
     }
 
     #[test]

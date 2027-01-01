@@ -775,7 +775,7 @@ fn align_inline_blocks(
             style::VerticalAlign::Raise(_)
                 | style::VerticalAlign::TextTop
                 | style::VerticalAlign::TextBottom
-        ) || (inline_block(b) && (!b.children.is_empty() || mixed))
+        ) || (inline_block(b) && !b.children.is_empty())
             || (matches!(b.content, BoxContent::Image(_))
                 && (mixed
                     || (!parent.style.quirks_body
@@ -790,15 +790,25 @@ fn align_inline_blocks(
     let s = &parent.style;
     let fs = s.font_size;
     let family = s.font_family.as_deref();
-    let strut = s
-        .line_height
-        .unwrap_or_else(|| measurer.line_height(fs, family));
-    let (above, below) = measurer
+    let metrics = measurer
         .text_metrics("", fs, s.font_weight, family)
-        .filter(|m| m.ascent > 0.)
+        .filter(|m| m.ascent > 0.);
+    let strut = s.line_height.unwrap_or_else(|| {
+        if metrics.is_some() {
+            measurer.line_height(fs, family)
+        } else {
+            fs
+        }
+    });
+    let measured = metrics.is_some();
+    let (above, below) = metrics
         .map(|m| (m.ascent.round(), m.descent.round()))
         .unwrap_or((fs * 0.8, fs * 0.2));
-    let baseline = above + ((strut - above - below) * 0.5).floor();
+    let baseline = if measured {
+        above + ((strut - above - below) * 0.5).floor()
+    } else {
+        crate::flex::text_baseline(parent)
+    };
     let mut ascent = middle_baseline.unwrap_or(baseline);
     let mut descent = strut - baseline;
     let mut aligned = Vec::new();
@@ -808,6 +818,26 @@ fn align_inline_blocks(
             if inline_block(b) && !b.style.clips_overflow {
                 b.middle_baseline
                     .map(|v| v + b.dimensions.content.y - mb.y)
+                    .or_else(|| {
+                        // The final text line uses the same rounded font extents
+                        // as its parent, even if its leading differs.
+                        let last = b.children.last()?;
+                        if !matches!(last.content, BoxContent::Text(_))
+                            || last.style.font_size != fs
+                            || last.style.font_family != s.font_family
+                        {
+                            return None;
+                        }
+                        let lh = last
+                            .style
+                            .line_height
+                            .unwrap_or(last.dimensions.content.height);
+                        Some(
+                            last.dimensions.content.y - mb.y
+                                + above
+                                + ((lh - above - below) * 0.5).floor(),
+                        )
+                    })
                     .or_else(|| nth_line_baseline(b, u32::MAX, styles).map(|y| y - mb.y))
                     .unwrap_or(mb.height)
             } else if matches!(b.content, BoxContent::Text(_)) {

@@ -1468,14 +1468,14 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
         let _ = scope.member_set(&obj, key, val);
     };
     // Viewport client sizes are handled by the native getters before layout.
-    put("ow", w);
-    put("oh", h);
+    put("ow", w.round());
+    put("oh", h.round());
     put("cw", client_w);
     put("ch", client_h);
     put("cl", client_left.round());
     put("ct", client_top.round());
-    put("ot", ot);
-    put("ol", ol);
+    put("ot", ot.round());
+    put("ol", ol.round());
     put("sw", sw.round());
     put("sh", sh.round());
     let _ = scope.member_set(

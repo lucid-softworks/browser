@@ -853,7 +853,8 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
                     if let Some((width, height)) = node_id(ctx, &id)
                         .and_then(|n| crate::forced_layout::isolated_size(&host_state(ctx), n))
                     {
-                        return Ok(Value::Num(if field == "ow" { width } else { height } as f64));
+                        let size = if field == "ow" { width } else { height };
+                        return Ok(Value::Num(size.round() as f64));
                     }
                 }
                 let metrics = host_get(ctx, "__elemMetrics");
