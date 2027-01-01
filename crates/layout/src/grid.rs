@@ -4779,7 +4779,7 @@ pub(crate) fn resolve_row_heights(
             } else {
                 contribution
             };
-            let h = if span == 1 && lane_rows.is_some() {
+            let h = if span == 1 {
                 single_shared_row_height(child, styles, measurer).map(|height| {
                     let outer = height + m.top + m.bottom;
                     // Measurement includes wrapping in the standalone
