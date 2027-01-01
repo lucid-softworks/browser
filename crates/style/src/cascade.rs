@@ -2772,7 +2772,7 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.background_position = (BgLen::Pct(0.), BgLen::Pct(0.));
     ps.background_repeat = BgRepeat::Repeat;
     ps.extra_properties
-        .retain(|key, _| !key.starts_with("background-"));
+        .retain(|key, _| !key.starts_with("background-") && !key.starts_with("animation-"));
     ps.mask_image = None;
     ps.box_shadows = Vec::new();
     ps.outline = None;

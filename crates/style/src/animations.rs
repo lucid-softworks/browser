@@ -1,12 +1,15 @@
-//! Single-iteration CSS fades and translations with explicit start and end frames.
+//! CSS fades, translations and shadows with explicit keyframe endpoints.
 use crate::{apply_declaration, sheet_applies, ComputedStyle};
 use std::{collections::HashMap, time::Instant};
 
+/// Empty pseudo name denotes the principal element.
+pub type AnimationTarget = (dom::NodeId, &'static str);
+
 #[derive(Default)]
 pub struct Animations {
-    starts: HashMap<dom::NodeId, Playback>,
+    starts: HashMap<AnimationTarget, Playback>,
     pending: Vec<AnimationEvent>,
-    sampled: HashMap<dom::NodeId, AnimationSample>,
+    sampled: HashMap<AnimationTarget, AnimationSample>,
     running: bool,
 }
 
@@ -15,13 +18,14 @@ struct Playback {
     start: Instant,
     delay: f64,
     duration: f64,
-    started: bool,
+    iteration: Option<f64>,
     ended: bool,
 }
 
 pub struct AnimationEvent {
     pub target: dom::NodeId,
     pub name: String,
+    pub pseudo: &'static str,
     pub kind: &'static str,
     pub elapsed: f64,
 }
@@ -31,16 +35,17 @@ impl Playback {
         now.duration_since(self.start).as_secs_f64() - self.delay
     }
 
-    fn event(&self, target: dom::NodeId, kind: &'static str, elapsed: f64) -> AnimationEvent {
+    fn event(&self, target: AnimationTarget, kind: &'static str, elapsed: f64) -> AnimationEvent {
         AnimationEvent {
-            target,
+            target: target.0,
+            pseudo: target.1,
             name: self.name.clone(),
             kind,
             elapsed: elapsed.clamp(0., self.duration),
         }
     }
 
-    fn cancel(&self, target: dom::NodeId, now: Instant, pending: &mut Vec<AnimationEvent>) {
+    fn cancel(&self, target: AnimationTarget, now: Instant, pending: &mut Vec<AnimationEvent>) {
         if !self.ended {
             pending.push(self.event(target, "animationcancel", self.elapsed(now)));
         }
@@ -53,6 +58,7 @@ pub struct AnimationSample {
     name: String,
     opacity: Option<String>,
     transform: Option<String>,
+    shadow: Option<String>,
 }
 
 impl AnimationSample {
@@ -63,6 +69,7 @@ impl AnimationSample {
         match key {
             "opacity" => self.opacity.as_deref(),
             "transform" => self.transform.as_deref(),
+            "box-shadow" => self.shadow.as_deref(),
             _ => None,
         }
     }
@@ -172,12 +179,65 @@ fn ease(x: f32, name: &str) -> f32 {
     cubic(y1, y2, (lo + hi) * 0.5)
 }
 
+fn offset(rule: &css::Rule) -> Option<f64> {
+    let [selector] = rule.selectors.as_slice() else {
+        return None;
+    };
+    match selector.as_str() {
+        "from" => Some(0.),
+        "to" => Some(1.),
+        s => s.strip_suffix('%')?.parse::<f64>().ok().map(|v| v / 100.),
+    }
+}
+
+// Interpolate matching shadow lists in premultiplied sRGB, so transparent
+// endpoints do not tint the visible part of a pulse.
+fn interpolate_shadows(
+    a: &[crate::BoxShadow],
+    b: &[crate::BoxShadow],
+    t: f32,
+) -> Option<Vec<crate::BoxShadow>> {
+    if a.len() != b.len() || a.iter().zip(b).any(|(a, b)| a.inset != b.inset) {
+        return None;
+    }
+    let mix = |x: f32, y: f32| x + (y - x) * t;
+    Some(
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| {
+                let (u, v) = (f32::from(a.color.a), f32::from(b.color.a));
+                let alpha = mix(u, v);
+                let channel = |x: u8, y: u8| {
+                    if alpha <= 0. {
+                        0
+                    } else {
+                        (mix(u * f32::from(x), v * f32::from(y)) / alpha).round() as u8
+                    }
+                };
+                crate::BoxShadow {
+                    inset: a.inset,
+                    dx: mix(a.dx, b.dx),
+                    dy: mix(a.dy, b.dy),
+                    blur: mix(a.blur, b.blur),
+                    spread: mix(a.spread, b.spread),
+                    color: crate::Rgba {
+                        r: channel(a.color.r, b.color.r),
+                        g: channel(a.color.g, b.color.g),
+                        b: channel(a.color.b, b.color.b),
+                        a: alpha.round() as u8,
+                    },
+                }
+            })
+            .collect(),
+    )
+}
+
 impl Animations {
     pub fn take_events(&mut self) -> Vec<AnimationEvent> {
         std::mem::take(&mut self.pending)
     }
 
-    pub fn sampled(&self) -> &HashMap<dom::NodeId, AnimationSample> {
+    pub fn sampled(&self) -> &HashMap<AnimationTarget, AnimationSample> {
         &self.sampled
     }
 
@@ -205,138 +265,186 @@ impl Animations {
             return;
         }
         let mut old = std::mem::take(&mut self.starts);
-        for (&id, style) in styles {
-            let prop = |key: &str| {
-                style
-                    .extra_properties
-                    .get(key)
-                    .map(String::as_str)
-                    .unwrap_or("")
-            };
-            let name = prop("animation-name");
-            if matches!(name, "" | "none")
-                || !matches!(prop("animation-direction"), "" | "normal")
-                || !matches!(prop("animation-iteration-count"), "" | "1")
-                || prop("animation-play-state") == "paused"
-            {
-                continue;
-            }
-            let Some((_, frames)) = sheets
-                .iter()
-                .rev()
-                .filter(|s| s.shadow_root.is_none() && sheet_applies(s))
-                .flat_map(|s| s.keyframes.iter().rev())
-                .find(|(n, _)| n == name)
-            else {
-                continue;
-            };
-            let [from, to] = frames.as_slice() else {
-                continue;
-            };
-            if !from
-                .selectors
-                .iter()
-                .any(|s| matches!(s.as_str(), "from" | "0%"))
-                || !to
-                    .selectors
+        for (&node, element) in styles {
+            for pseudo in ["", "::before", "::after"] {
+                let style = match pseudo {
+                    "::before" => element.before.as_deref_mut(),
+                    "::after" => element.after.as_deref_mut(),
+                    _ => Some(&mut *element),
+                };
+                let Some(style) = style else { continue };
+                let id = (node, pseudo);
+                let prop = |key: &str| {
+                    style
+                        .extra_properties
+                        .get(key)
+                        .map(String::as_str)
+                        .unwrap_or("")
+                };
+                let name = prop("animation-name");
+                if matches!(name, "" | "none")
+                    || !matches!(prop("animation-direction"), "" | "normal")
+                    || prop("animation-play-state") == "paused"
+                {
+                    continue;
+                }
+                let Some((_, frames)) = sheets
                     .iter()
-                    .any(|s| matches!(s.as_str(), "to" | "100%"))
-            {
-                continue;
-            }
-            let duration = seconds(prop("animation-duration")).unwrap_or(0.).max(0.);
-            let delay = seconds(prop("animation-delay")).unwrap_or(0.);
-            let mut playback = match old.remove(&id) {
-                Some(previous) if previous.name == name => previous,
-                other => {
-                    if let Some(previous) = other {
-                        previous.cancel(id, now, &mut self.pending);
-                    }
-                    Playback {
-                        name: name.to_owned(),
-                        start: now,
-                        duration,
-                        delay,
-                        started: false,
-                        ended: false,
-                    }
+                    .rev()
+                    .filter(|s| s.shadow_root.is_none() && sheet_applies(s))
+                    .flat_map(|s| s.keyframes.iter().rev())
+                    .find(|(n, _)| n == name)
+                else {
+                    continue;
+                };
+                if frames.len() < 2
+                    || frames.first().and_then(offset) != Some(0.)
+                    || frames.last().and_then(offset) != Some(1.)
+                {
+                    continue;
                 }
-            };
-            playback.duration = duration;
-            playback.delay = delay;
-            let elapsed = playback.elapsed(now);
-            if elapsed >= 0. && !playback.started {
-                self.pending
-                    .push(playback.event(id, "animationstart", -delay));
-                playback.started = true;
-            }
-            if elapsed >= duration && !playback.ended {
-                self.pending
-                    .push(playback.event(id, "animationend", duration));
-                playback.ended = true;
-            }
-            self.starts.insert(id, playback);
-            self.running |= elapsed < duration;
-            let fill = prop("animation-fill-mode");
-            if elapsed < 0. && !matches!(fill, "backwards" | "both")
-                || elapsed >= duration && !matches!(fill, "forwards" | "both")
-            {
-                continue;
-            }
-            let fraction = if elapsed < 0. {
-                0.
-            } else if elapsed >= duration {
-                1.
-            } else {
-                elapsed / duration
-            };
-            let t = ease(fraction as f32, prop("animation-timing-function"));
-            let endpoint = |rule: &css::Rule| {
-                let mut frame = style.clone();
-                for (key, value) in &rule.declarations {
-                    if matches!(key.as_str(), "opacity" | "transform")
-                        && !value.ends_with("!important")
-                    {
-                        apply_declaration(
-                            &mut frame,
-                            key,
-                            value,
-                            style,
-                            style.color,
-                            style.color,
-                            None,
-                        );
-                    }
+                let count = match prop("animation-iteration-count") {
+                    "" => 1.,
+                    s => match s.parse::<f64>() {
+                        Ok(n) if n.is_finite() && n >= 0. => n,
+                        _ => continue,
+                    },
+                };
+                let period = seconds(prop("animation-duration")).unwrap_or(0.).max(0.);
+                let duration = period * count;
+                if !duration.is_finite() {
+                    continue;
                 }
-                frame
-            };
-            let (a, b) = (endpoint(from), endpoint(to));
-            let mut sample = AnimationSample {
-                name: name.to_owned(),
-                opacity: None,
-                transform: None,
-            };
-            style.opacity = a.opacity + (b.opacity - a.opacity) * t;
-            if a.opacity != b.opacity
-                || from
+                let delay = seconds(prop("animation-delay")).unwrap_or(0.);
+                let mut playback = match old.remove(&id) {
+                    Some(previous) if previous.name == name => previous,
+                    other => {
+                        if let Some(previous) = other {
+                            previous.cancel(id, now, &mut self.pending);
+                        }
+                        Playback {
+                            name: name.to_owned(),
+                            start: now,
+                            duration,
+                            delay,
+                            iteration: None,
+                            ended: false,
+                        }
+                    }
+                };
+                playback.duration = duration;
+                playback.delay = delay;
+                let elapsed = playback.elapsed(now);
+                let progress = if elapsed < 0. {
+                    0.
+                } else if elapsed >= duration {
+                    count
+                } else {
+                    elapsed / period
+                };
+                if elapsed >= 0. {
+                    let iteration = progress.floor();
+                    match playback.iteration {
+                        None => self
+                            .pending
+                            .push(playback.event(id, "animationstart", -delay)),
+                        Some(previous) if iteration > previous && elapsed < duration => {
+                            self.pending.push(playback.event(
+                                id,
+                                "animationiteration",
+                                iteration * period,
+                            ));
+                        }
+                        _ => {}
+                    }
+                    playback.iteration = Some(iteration);
+                }
+                if elapsed >= duration && !playback.ended {
+                    self.pending
+                        .push(playback.event(id, "animationend", duration));
+                    playback.ended = true;
+                }
+                self.starts.insert(id, playback);
+                self.running |= elapsed < duration;
+                let fill = prop("animation-fill-mode");
+                if elapsed < 0. && !matches!(fill, "backwards" | "both")
+                    || elapsed >= duration && !matches!(fill, "forwards" | "both")
+                {
+                    continue;
+                }
+                let fraction = if elapsed >= duration && progress > 0. && progress.fract() == 0. {
+                    1.
+                } else {
+                    progress.fract()
+                };
+                let Some((from, to, local)) = frames.windows(2).find_map(|pair| {
+                    let start = offset(&pair[0])?;
+                    let end = offset(&pair[1])?;
+                    (end > start && (start..=end).contains(&fraction))
+                        .then(|| (&pair[0], &pair[1], (fraction - start) / (end - start)))
+                }) else {
+                    continue;
+                };
+                let t = ease(local as f32, prop("animation-timing-function"));
+                let endpoint = |rule: &css::Rule| {
+                    let mut frame = style.clone();
+                    for (key, value) in &rule.declarations {
+                        if matches!(key.as_str(), "opacity" | "transform" | "box-shadow")
+                            && !value.ends_with("!important")
+                        {
+                            apply_declaration(
+                                &mut frame,
+                                key,
+                                value,
+                                style,
+                                style.color,
+                                style.color,
+                                None,
+                            );
+                        }
+                    }
+                    frame
+                };
+                let (a, b) = (endpoint(from), endpoint(to));
+                let mut sample = AnimationSample {
+                    name: name.to_owned(),
+                    opacity: None,
+                    transform: None,
+                    shadow: None,
+                };
+                style.opacity = a.opacity + (b.opacity - a.opacity) * t;
+                if a.opacity != b.opacity
+                    || from
+                        .declarations
+                        .iter()
+                        .chain(&to.declarations)
+                        .any(|(key, _)| key == "opacity")
+                {
+                    sample.opacity = Some(style.get_property("opacity"));
+                }
+                let matrix = |s: &ComputedStyle| s.transform.unwrap_or([1., 0., 0., 1., 0., 0.]);
+                let (m, n) = (matrix(&a), matrix(&b));
+                if (a.transform.is_some() || b.transform.is_some())
+                    && m[..4] == n[..4]
+                    && a.transform_percent == b.transform_percent
+                {
+                    style.transform = Some(std::array::from_fn(|i| m[i] + (n[i] - m[i]) * t));
+                    style.transform_percent = a.transform_percent;
+                    sample.transform = Some(style.get_property("transform"));
+                }
+                if from
                     .declarations
                     .iter()
                     .chain(&to.declarations)
-                    .any(|(key, _)| key == "opacity")
-            {
-                sample.opacity = Some(style.get_property("opacity"));
+                    .any(|(k, _)| k == "box-shadow")
+                {
+                    if let Some(shadows) = interpolate_shadows(&a.box_shadows, &b.box_shadows, t) {
+                        style.box_shadows = shadows;
+                        sample.shadow = Some(style.get_property("box-shadow"));
+                    }
+                }
+                self.sampled.insert(id, sample);
             }
-            let matrix = |s: &ComputedStyle| s.transform.unwrap_or([1., 0., 0., 1., 0., 0.]);
-            let (m, n) = (matrix(&a), matrix(&b));
-            if (a.transform.is_some() || b.transform.is_some())
-                && m[..4] == n[..4]
-                && a.transform_percent == b.transform_percent
-            {
-                style.transform = Some(std::array::from_fn(|i| m[i] + (n[i] - m[i]) * t));
-                style.transform_percent = a.transform_percent;
-                sample.transform = Some(style.get_property("transform"));
-            }
-            self.sampled.insert(id, sample);
         }
         for (id, playback) in old {
             playback.cancel(id, now, &mut self.pending);
@@ -398,4 +506,53 @@ fn delayed_fade_keeps_its_endpoint_until_removed() {
     }
     animations.sample(&[], &mut base.clone(), start);
     assert!(animations.is_empty());
+}
+
+#[test]
+fn generated_shadow_uses_local_keyframe_progress_and_repeats() {
+    let doc = html::parse("<div></div>");
+    let sheets = [css::parse(
+        "@keyframes ring {
+            0% { opacity:1; box-shadow:0 0 0 0 blue }
+            50% { opacity:.5; box-shadow:0 0 0 8px blue }
+            100% { opacity:0; box-shadow:0 0 0 12px blue }
+        }
+        div::after { content:''; opacity:0; animation:ring 1s -1.25s linear 3 }",
+    )];
+    let base = crate::cascade(&doc, &sheets);
+    let mut animations = Animations::default();
+    let start = Instant::now();
+    for (ms, opacity, spread) in [
+        (0, 0.75, 4.),
+        (500, 0.25, 10.),
+        (750, 1., 0.),
+        (1750, 0., 0.),
+    ] {
+        let mut styles = base.clone();
+        animations.sample(
+            &sheets,
+            &mut styles,
+            start + std::time::Duration::from_millis(ms),
+        );
+        let after = styles.values().find_map(|s| s.after.as_deref()).unwrap();
+        assert!((after.opacity - opacity).abs() < 0.001);
+        if ms < 1750 {
+            assert!((after.box_shadows[0].spread - spread).abs() < 0.001);
+        } else {
+            assert!(after.box_shadows.is_empty());
+        }
+    }
+    let actual: Vec<_> = animations
+        .take_events()
+        .into_iter()
+        .map(|e| (e.kind, e.pseudo, e.elapsed))
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            ("animationstart", "::after", 1.25),
+            ("animationiteration", "::after", 2.),
+            ("animationend", "::after", 3.)
+        ]
+    );
 }

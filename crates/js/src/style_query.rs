@@ -692,7 +692,8 @@ pub(crate) fn prim_computed_style_prop(scope: &mut Ctx, args: NativeArgs, rv: &m
 /// independent of geometry are stored by resolved_property below.
 pub(crate) fn cached_property(state: &HostState, id: dom::NodeId, name: &str) -> Option<Value> {
     // Animation samples can advance without a DOM version change.
-    if matches!(name, "opacity" | "transform") && state.animation_samples.borrow().contains_key(&id)
+    if matches!(name, "opacity" | "transform" | "box-shadow")
+        && state.animation_samples.borrow().contains_key(&(id, ""))
     {
         return None;
     }
@@ -723,12 +724,26 @@ pub(crate) fn resolved_property(
     let state = host_state(scope);
     let value = match (node, &pseudo) {
         (None, _) | (_, style::GcsPseudo::Invalid) => String::new(),
-        (Some(n), style::GcsPseudo::Pseudo(key)) => {
-            with_pseudo_style(&state, n, key, |cs| cs.map(get).unwrap_or_default())
-        }
+        (Some(n), style::GcsPseudo::Pseudo(key)) => with_pseudo_style(&state, n, key, |cs| {
+            let Some(style) = cs else {
+                return String::new();
+            };
+            let pseudo_name = match key.as_str() {
+                "before" => "::before",
+                "after" => "::after",
+                _ => return get(style),
+            };
+            state
+                .animation_samples
+                .borrow()
+                .get(&(n, pseudo_name))
+                .and_then(|sample| sample.property(style, &name))
+                .map(str::to_owned)
+                .unwrap_or_else(|| get(style))
+        }),
         (Some(n), style::GcsPseudo::Element) => {
-            if matches!(name.as_str(), "opacity" | "transform") {
-                if let Some(sample) = state.animation_samples.borrow().get(&n) {
+            if matches!(name.as_str(), "opacity" | "transform" | "box-shadow") {
+                if let Some(sample) = state.animation_samples.borrow().get(&(n, "")) {
                     if let Some(value) =
                         with_computed_style(&state, n, |cs| sample.property(cs?, &name))
                     {

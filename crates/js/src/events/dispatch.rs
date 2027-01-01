@@ -332,6 +332,7 @@ pub(crate) fn animation(ctx: &mut Ctx, target: &Value, change: &style::Animation
         &[
             ("bubbles", Bool(true)),
             ("animationName", Value::str(&change.name)),
+            ("pseudoElement", Value::str(change.pseudo)),
             ("elapsedTime", Num(change.elapsed)),
         ],
     )?;
