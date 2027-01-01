@@ -885,9 +885,23 @@ pub(crate) fn layout_grid(
         .map(|p| p.expanded_names(col_count))
         .unwrap_or(inherited_x);
     let shared_x = subgrid[usize::from(vertical)].then_some(col_tracks.len());
+    let x_placement_names = cs.grid_areas.as_deref().map(|areas| {
+        inherited_names(
+            &x_names,
+            Some(areas),
+            !vertical,
+            0,
+            0..col_tracks.len(),
+            false,
+        )
+    });
     let x_placement = |s: &style::ComputedStyle| {
         constrain_subgrid(
-            named_placement(s, !vertical, &x_names, cs.grid_areas.as_deref()),
+            named_placement(
+                s,
+                !vertical,
+                x_placement_names.as_deref().unwrap_or(&x_names),
+            ),
             shared_x,
         )
     };
@@ -943,9 +957,23 @@ pub(crate) fn layout_grid(
         .map(|p| p.expanded_names(row_count))
         .unwrap_or(inherited_y);
     let shared_y = subgrid[usize::from(!vertical)].then_some(explicit_rows.len());
+    let y_placement_names = cs.grid_areas.as_deref().map(|areas| {
+        inherited_names(
+            &y_names,
+            Some(areas),
+            vertical,
+            0,
+            0..explicit_rows.len(),
+            false,
+        )
+    });
     let y_placement = |s: &style::ComputedStyle| {
         constrain_subgrid(
-            named_placement(s, vertical, &y_names, cs.grid_areas.as_deref()),
+            named_placement(
+                s,
+                vertical,
+                y_placement_names.as_deref().unwrap_or(&y_names),
+            ),
             shared_y,
         )
     };
@@ -3181,7 +3209,6 @@ fn named_placement(
     item: &style::ComputedStyle,
     columns: bool,
     lines: &[Vec<String>],
-    areas: Option<&style::GridAreas>,
 ) -> Option<style::GridPlacement> {
     let (placement, start, end) = if columns {
         (item.grid_column, "grid-column-start", "grid-column-end")
@@ -3202,15 +3229,8 @@ fn named_placement(
             Ok(n) => (n, words.next()?),
             Err(_) => (1, first),
         };
-        if let Some((row, col)) = areas.and_then(|areas| areas.placements.get(name)) {
-            let placement = if columns { col } else { row };
-            if key == start {
-                return placement.start;
-            }
-            if let style::GridEnd::Line(line) = placement.end {
-                return Some(line);
-            }
-        }
+        // Area edges and explicit names share one ordered line list.
+        // This also permits literal and numbered references to area edges.
         // A bare custom identifier first looks for the corresponding
         // named area edge. Explicit occurrence numbers use literal names.
         if field == name {
@@ -4566,12 +4586,19 @@ pub(crate) fn abspos_grid_containing_block(
             .and_then(|s| s.grid_patterns[axis].as_ref())
             .map(|pattern| pattern.expanded_names(geometry.repetitions[axis]))
             .unwrap_or_else(|| vec![Vec::new(); geometry.explicit_tracks[axis] + 1]);
-        named_placement(
-            cs,
-            columns,
-            &lines,
-            parent.and_then(|s| s.grid_areas.as_deref()),
-        )
+        let lines = if let Some(areas) = parent.and_then(|s| s.grid_areas.as_deref()) {
+            inherited_names(
+                &lines,
+                Some(areas),
+                columns,
+                0,
+                0..geometry.explicit_tracks[axis],
+                false,
+            )
+        } else {
+            lines
+        };
+        named_placement(cs, columns, &lines)
     };
     let (left, right) = grid_axis_edges(
         placement(!vertical),
