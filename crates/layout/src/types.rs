@@ -433,6 +433,7 @@ pub struct LayoutBox {
     pub used_margins: Option<[f32; 4]>,
     /// Width in CSS pixels for an explicit ch length.
     pub measured_ch_width: Option<f32>,
+    pub measured_ch_height: Option<f32>,
     /// The selected face's measured limit overrides the cascade's half-em estimate.
     pub(crate) measured_ch_max_width: Option<f32>,
     /// Resolved grid line positions for grid containers, used by abspos grid children.
@@ -525,6 +526,7 @@ impl LayoutBox {
             used_insets: None,
             used_margins: None,
             measured_ch_width: None,
+            measured_ch_height: None,
             measured_ch_max_width: None,
             grid_geometry: None,
             subgrid_rows: None,

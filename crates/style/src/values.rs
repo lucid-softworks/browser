@@ -542,6 +542,7 @@ pub struct ComputedStyle {
     pub width_math: Option<Box<str>>,
     /// Font-relative counts resolved using the selected face at layout time.
     pub width_ch: Option<f32>,
+    pub height_ch: Option<f32>,
     pub max_width_ch: Option<f32>,
     pub margin_ch: [f32; 4],
     /// Percentage points, in top, right, bottom, left order.

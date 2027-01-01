@@ -1670,7 +1670,7 @@ mod tests {
             &mut doc,
             term,
             "style",
-            "width:80ch;font-size:20px;margin:0 auto",
+            "width:80ch;height:3ch;font-size:20px;margin:0 auto",
         );
         let item = doc.append_element(term, "span");
         set_attr(
@@ -1682,7 +1682,7 @@ mod tests {
         let styles = style::cascade(&doc, &[]);
         let root = layout_document(&doc, &styles, 1280., 900., &Stub, &HashMap::new(), None);
         let r = rect_of(&root, term);
-        assert_eq!((r.x, r.width), (160., 960.));
+        assert_eq!((r.x, r.width, r.height), (160., 960., 36.));
         let r = rect_of(&root, item);
         assert_eq!((r.x, r.width), (244., 240.));
     }

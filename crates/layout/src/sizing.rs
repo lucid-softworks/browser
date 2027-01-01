@@ -97,7 +97,8 @@ pub(crate) fn explicit_height(
     boxx: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<f32> {
-    style_of(boxx, styles).and_then(|cs| cs.height)
+    boxx.measured_ch_height
+        .or_else(|| style_of(boxx, styles).and_then(|cs| cs.height))
 }
 
 /// The box's `box-sizing` (content-box for anonymous / style-less boxes).

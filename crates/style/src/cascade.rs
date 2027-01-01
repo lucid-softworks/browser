@@ -2128,6 +2128,7 @@ pub(crate) fn compute_element_style<'a>(
         width_pct_offset: 0.,
         width_math: None,
         width_ch: None,
+        height_ch: None,
         max_width_ch: None,
         margin_ch: [0.; 4],
         margin_pct: [None; 4],

@@ -1433,7 +1433,11 @@ pub(crate) fn build_pseudo_box(
 /// Resolve character lengths after font selection, including controls that
 /// return before the ordinary element box is built.
 fn apply_ch_lengths(bx: &mut LayoutBox, cs: &style::ComputedStyle, measurer: &dyn TextMeasurer) {
-    if cs.width_ch.is_some() || cs.max_width_ch.is_some() || cs.margin_ch != [0.; 4] {
+    if cs.width_ch.is_some()
+        || cs.height_ch.is_some()
+        || cs.max_width_ch.is_some()
+        || cs.margin_ch != [0.; 4]
+    {
         let advance =
             measurer.text_width("0", cs.font_size, cs.font_weight, cs.font_family.as_deref());
         let ch = if advance > 0. {
@@ -1442,6 +1446,7 @@ fn apply_ch_lengths(bx: &mut LayoutBox, cs: &style::ComputedStyle, measurer: &dy
             cs.font_size * 0.5
         };
         bx.measured_ch_width = cs.width_ch.map(|n| n * ch);
+        bx.measured_ch_height = cs.height_ch.map(|n| n * ch);
         bx.measured_ch_max_width = cs.max_width_ch.map(|n| n * ch);
         let [t, r, b, l] = cs.margin_ch;
         bx.dimensions.margin.top += t * ch;

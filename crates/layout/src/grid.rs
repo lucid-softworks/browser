@@ -99,7 +99,7 @@ fn orthogonal_contribution(
 ) -> Option<f32> {
     let s = style_of(child, styles)?;
     if s.writing_mode != style::WritingMode::HorizontalTb {
-        let height = s.height.or(inherited_height)?;
+        let height = explicit_height(child, styles).or(inherited_height)?;
         if !child
             .children
             .iter()
@@ -447,6 +447,49 @@ pub(crate) fn intrinsic_columns(
     use style::TrackSize::*;
     let tracks = &cs.grid_template_columns;
     let count = tracks.len();
+    if cs.grid_lanes
+        && count == 0
+        && !cs.grid_template_rows.is_empty()
+        && cs.writing_mode == style::WritingMode::HorizontalTb
+        && cs.grid_patterns[1]
+            .as_ref()
+            .is_none_or(|p| p.repeat.is_none())
+    {
+        // In row lanes the intrinsic inline extent is the furthest
+        // packing position, including the trailing item's margin box.
+        let rows = cs.grid_template_rows.len();
+        let mut ends = vec![0f32; rows];
+        let mut cursor = 0;
+        let tolerance = cs.fit_tolerance.map_or(f32::INFINITY, |v| {
+            v.resolve_px(0.).unwrap_or(cs.font_size).max(0.)
+        });
+        let reverse = cs
+            .extra_properties
+            .get("grid-lanes-direction")
+            .is_some_and(|v| v.contains("track-reverse"));
+        let mut items: Vec<_> = grid
+            .children
+            .iter()
+            .filter(|c| !is_out_of_flow(c, styles))
+            .collect();
+        items.sort_by_key(|child| style_of(child, styles).map_or(0, |s| s.order));
+        for child in items {
+            let (fixed, span) =
+                placement_to_cell(style_of(child, styles).and_then(|s| s.grid_row), rows);
+            if fixed.unwrap_or(0) + span > rows {
+                return None;
+            }
+            let (row, x) = select_lane(&[], &ends, span, cursor, fixed, tolerance, reverse);
+            let m = child.dimensions.margin;
+            let width = intrinsic_width_for(child, styles, measurer, minimum);
+            let end = x + (width + m.left + m.right + cs.column_gap).max(0.);
+            ends[row..row + span].fill(end);
+            if fixed.is_none() {
+                cursor = if reverse { rows - row } else { row + span } % rows;
+            }
+        }
+        return Some((ends.into_iter().fold(0f32, f32::max) - cs.column_gap).max(0.));
+    }
     if count == 0
         || cs.grid_patterns[0]
             .as_ref()
@@ -1276,7 +1319,10 @@ pub(crate) fn layout_grid(
             || style_of(child, styles).is_some_and(|s| s.width_max_content);
         let min = if let Some(width) = orthogonal_contribution(child, None, ctx, styles, measurer) {
             width
-        } else if definite {
+        } else if definite
+            || style_of(child, styles)
+                .is_some_and(|s| s.writing_mode != style::WritingMode::HorizontalTb)
+        {
             intrinsic_width(child, styles, measurer)
         } else if style_of(child, styles).is_some_and(is_flex_row) {
             // Text alone misses replaced flex items. Use the row's min-content

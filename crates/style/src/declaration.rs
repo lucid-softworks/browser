@@ -4173,6 +4173,7 @@ pub(crate) fn apply_declaration(
         "height" if val.eq_ignore_ascii_case("inherit") => {
             style.height_authored = true;
             style.height = parent.height;
+            style.height_ch = parent.height_ch;
             if let Some(value) = parent.extra_properties.get("height") {
                 style
                     .extra_properties
@@ -4185,6 +4186,7 @@ pub(crate) fn apply_declaration(
         }
         "height" => {
             style.height_authored = true;
+            style.height_ch = ch_count(val).filter(|v| *v >= 0.);
             let keyword = val.trim().to_ascii_lowercase();
             if matches!(
                 keyword.as_str(),
