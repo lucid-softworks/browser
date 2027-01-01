@@ -18,11 +18,12 @@ pub(crate) fn paint_box(
     clip_top: f32,
     clip_bottom: f32,
     images: &PageImages,
+    generated: &GeneratedImages,
     video: &mut Option<media::Capture>,
     canvas_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     svg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     mask_bitmaps: &HashMap<layout::BoxOrigin, DecodedImage>,
-    bg_bitmaps: &HashMap<layout::BoxOrigin, DecodedImage>,
+    bg_bitmaps: &HashMap<layout::BoxOrigin, BoxBackground>,
     canvas_bg_node: Option<dom::NodeId>,
     sel_ranges: &[Option<(usize, usize)>],
     run_idx: &mut usize,
@@ -40,6 +41,7 @@ pub(crate) fn paint_box(
         clip_top,
         clip_bottom,
         images,
+        generated,
         video,
         canvas_bitmaps,
         svg_bitmaps,
@@ -181,8 +183,8 @@ impl Affine {
         let m = extras.transform?;
         let origin = extras.transform_origin;
         let border = b.dimensions.border_box();
-        let ox = border.x + origin.0 * border.width;
-        let oy = border.y + origin.1 * border.height;
+        let ox = border.x + origin.fraction.0 * border.width + origin.offset.0;
+        let oy = border.y + origin.fraction.1 * border.height + origin.offset.1;
         // Layout already shifted this subtree by the resolved translation.
         // Apply the remaining transform around its shifted origin.
         let pivot = Affine {
@@ -257,6 +259,21 @@ pub(crate) fn xf_rect(xf: &Affine, x: f32, y: f32, w: f32, h: f32) -> Rect {
         y: ty.round() as i32,
         w: (rx - lx).round() as i32,
         h: (by - ty).round() as i32,
+    }
+}
+
+// Replaced content snaps the fitted edges, not the size in isolation. Adjacent
+// images with a fractional width must agree on the same shared device pixel.
+fn image_rect(xf: &Affine, x: f32, y: f32, w: f32, h: f32) -> Rect {
+    let (left, top) = xf.apply(x, y);
+    let (right, bottom) = xf.apply(x + w, y + h);
+    let x = left.round() as i32;
+    let y = top.round() as i32;
+    Rect {
+        x,
+        y,
+        w: (right.round() as i32).saturating_sub(x),
+        h: (bottom.round() as i32).saturating_sub(y),
     }
 }
 
@@ -404,11 +421,12 @@ pub(crate) fn paint_box_opacity(
     clip_top: f32,
     clip_bottom: f32,
     images: &PageImages,
+    generated: &GeneratedImages,
     video: &mut Option<media::Capture>,
     canvas_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     svg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     mask_bitmaps: &HashMap<layout::BoxOrigin, DecodedImage>,
-    bg_bitmaps: &HashMap<layout::BoxOrigin, DecodedImage>,
+    bg_bitmaps: &HashMap<layout::BoxOrigin, BoxBackground>,
     canvas_bg_node: Option<dom::NodeId>,
     mask_budget: usize,
     parent_opacity: f32,
@@ -450,6 +468,7 @@ pub(crate) fn paint_box_opacity(
                 0.,
                 r.h as f32,
                 images,
+                generated,
                 video,
                 canvas_bitmaps,
                 svg_bitmaps,
@@ -610,7 +629,22 @@ pub(crate) fn paint_box_opacity(
     let filters = extras
         .and_then(|e| e.group_filters.as_deref())
         .unwrap_or_default();
-    let layer = if !filters.is_empty() {
+    // A fixed, clipped stacking context with a fade can paint into its own
+    // transparent surface. Quantize coverage there before compositing it
+    // with the scrolling backdrop, as in the layered renderer.
+    fn contains_gradient(b: &layout::LayoutBox) -> bool {
+        b.style
+            .extras
+            .as_deref()
+            .is_some_and(|e| e.background_gradient.is_some())
+            || b.children.iter().any(contains_gradient)
+    }
+    let isolate = !surface_root
+        && b.style.fixed
+        && b.style.clips_overflow
+        && contains_gradient(b)
+        && !surfaces::reads_backdrop(b);
+    let layer = if !filters.is_empty() || isolate {
         let viewport = Rect {
             x: 0,
             y: 0,
@@ -646,6 +680,7 @@ pub(crate) fn paint_box_opacity(
                 dst,
                 radius * xf.a.abs(),
                 ex.backdrop_blur * xf.a.abs(),
+                &ex.backdrop_colors,
                 opacity,
             );
         }
@@ -658,6 +693,11 @@ pub(crate) fn paint_box_opacity(
             }
         }
 
+        let clip_background = axis
+            && extras.and_then(|e| e.corner_radii).is_some_and(|radii| {
+                let dst = xf_rect(xf, border.x, border.y, border.width, border.height);
+                fb.push_corner_radii(dst, radii.map(|r| r * xf.a.abs()))
+            });
         if let Some(row) = b.style.row_background {
             let color = Color {
                 r: row.r,
@@ -754,6 +794,16 @@ pub(crate) fn paint_box_opacity(
                             paint_gradient_fill(fb, xf, tile, 0., grad, opacity, axis);
                             fb.clip = saved;
                         }
+                    } else if !ex.gradient_boxes.is_empty() && axis {
+                        paint_box_gradients(
+                            fb,
+                            xf,
+                            &b.dimensions,
+                            radius,
+                            grad,
+                            &ex.gradient_boxes,
+                            opacity,
+                        );
                     } else {
                         paint_gradient_fill(fb, xf, border, radius, grad, opacity, axis);
                     }
@@ -764,7 +814,8 @@ pub(crate) fn paint_box_opacity(
             // placed/tiled per size/repeat/position; transparent elsewhere), blitted source-over atop the
             // background color. Axis-aligned only (rotated boxes skip the image — rare).
             if axis {
-                if let Some(img) = b.origin().and_then(|n| bg_bitmaps.get(&n)) {
+                if let Some(bg) = b.origin().and_then(|n| bg_bitmaps.get(&n)) {
+                    let img = &bg.bitmap;
                     let dst = xf_rect(xf, border.x, border.y, border.width, border.height);
                     if dst.w > 0 && dst.h > 0 && dst.y < clip_bottom as i32 {
                         if opacity >= 0.999 {
@@ -959,16 +1010,26 @@ pub(crate) fn paint_box_opacity(
             }
         }
 
-        if let Some((width, color)) = extras.and_then(|ex| ex.outline) {
+        if clip_background {
+            fb.pop_corners();
+        }
+        if let Some((width, color, offset)) = extras.and_then(|ex| ex.outline) {
+            // Negative offsets can move the inner edge to the center on each axis.
+            let dx = width + offset.max(-border.width * 0.5);
+            let dy = width + offset.max(-border.height * 0.5);
             let dst = xf_rect(
                 xf,
-                border.x - width,
-                border.y - width,
-                border.width + 2. * width,
-                border.height + 2. * width,
+                border.x - dx,
+                border.y - dy,
+                border.width + 2. * dx,
+                border.height + 2. * dy,
             );
             let scale = xf.a.abs();
-            let outer_radius = if radius > 0. { radius + width } else { 0. };
+            let outer_radius = if radius > 0. {
+                (radius + width + offset).max(0.)
+            } else {
+                0.
+            };
             fb.stroke_round_rect(
                 dst,
                 outer_radius * scale,
@@ -1027,13 +1088,8 @@ pub(crate) fn paint_box_opacity(
                     a: scale_alpha(alpha, opacity),
                 };
                 let x = dx;
-                // Split the extra space above and below the em box. The line may
-                // also be shorter than the font, giving negative half-leading.
-                let half_leading = b
-                    .style
-                    .line_height
-                    .map_or(0., |lh| (lh - b.style.font_size) * 0.5);
-                let baseline = dy + half_leading * scale + fs * 0.8;
+                let baseline =
+                    dy + text_baseline(&font, fs, b.style.line_height.map(|v| v * scale));
                 // Selection highlight: if this run (identified by its DFS index) has a selected
                 // character sub-range, fill a rect behind those glyphs BEFORE drawing the text so the
                 // glyphs stay legible on top. Advance widths use the SAME scaled font size +
@@ -1102,31 +1158,52 @@ pub(crate) fn paint_box_opacity(
                 let shortened = ellipsis_end
                     .filter(|end| dx + content.width * sx > *end)
                     .map(|end| ellipsize(s, end - dx, &font, fs, b.style.letter_spacing * scale));
-                // Hard-edged shadows share the run's glyphs and advances.
-                // Blurred layers require a separate mask compositor.
                 if let Some(layers) = &b.style.text_shadows {
-                    for shadow in layers.iter().rev().filter(|s| s.blur == 0.) {
+                    for shadow in layers.iter().rev() {
                         let c = shadow.color;
-                        draw_run_with_fill(
-                            fb,
-                            &font,
-                            shortened.as_deref().unwrap_or(s),
-                            x + shadow.dx * scale,
-                            baseline + shadow.dy * scale,
-                            fs,
-                            Color {
-                                r: c.r,
-                                g: c.g,
-                                b: c.b,
-                                a: scale_alpha(c.a, opacity),
-                            },
-                            font.synthetic_bold(),
-                            b.style.italic,
-                            b.style.letter_spacing * scale,
-                            None,
-                        );
+                        let tint = Color {
+                            r: c.r,
+                            g: c.g,
+                            b: c.b,
+                            a: scale_alpha(c.a, opacity),
+                        };
+                        let left = x + shadow.dx * scale;
+                        let base = baseline + shadow.dy * scale;
+                        let draw = |fb: &mut Framebuffer, x, y, color| {
+                            draw_run_with_fill(
+                                fb,
+                                &font,
+                                shortened.as_deref().unwrap_or(s),
+                                x,
+                                y,
+                                fs,
+                                color,
+                                font.synthetic_bold(),
+                                b.style.italic,
+                                b.style.letter_spacing * scale,
+                                None,
+                                None,
+                                shadow.blur > 0.,
+                            );
+                        };
+                        if shadow.blur > 0. {
+                            paint_blurred_text(
+                                fb,
+                                (left, base),
+                                (content.width * sx, fs),
+                                shadow.blur * scale * 0.5,
+                                tint,
+                                draw,
+                            );
+                        } else {
+                            draw(fb, left, base, tint);
+                        }
                     }
                 }
+                let mut underline = b
+                    .style
+                    .underline
+                    .then(|| Underline::new(b.style.underline_style, baseline, fs, scale));
                 let end_x = draw_run_with_fill(
                     fb,
                     &font,
@@ -1139,6 +1216,8 @@ pub(crate) fn paint_box_opacity(
                     b.style.italic,
                     b.style.letter_spacing * scale,
                     text_background,
+                    underline.as_mut().filter(|_| b.style.skip_ink),
+                    false,
                 );
                 let run_w = (end_x - x).max(0.0);
                 // A highlight pseudo (`::highlight(name)`/`::selection`) may carry its own underline.
@@ -1163,27 +1242,14 @@ pub(crate) fn paint_box_opacity(
                 }
                 if run_w > 0.0 {
                     let thickness = (fs / 14.0).clamp(1.0, 2.0).round().max(1.0) as i32;
-                    if b.style.underline {
-                        let line = b.style.underline_style;
-                        let uy = (baseline + line.offset.map_or(1., |v| v * scale)).round() as i32;
-                        let thickness = line
-                            .thickness
-                            .map_or(thickness, |v| (v * scale).round().max(1.) as i32);
-                        let color = line.color.map_or(color, |c| Color {
+                    if let Some(line) = underline {
+                        let color = b.style.underline_style.color.map_or(color, |c| Color {
                             r: c.r,
                             g: c.g,
                             b: c.b,
                             a: scale_alpha(c.a, opacity),
                         });
-                        fb.fill_rect(
-                            Rect {
-                                x: x.round() as i32,
-                                y: uy,
-                                w: run_w.round() as i32,
-                                h: thickness,
-                            },
-                            color,
-                        );
+                        line.paint(fb, x - b.style.underline_leading * scale, end_x, color);
                     }
                     if b.style.line_through {
                         let my = (baseline - fs * 0.3).round() as i32;
@@ -1214,8 +1280,7 @@ pub(crate) fn paint_box_opacity(
             }
         }
 
-        // (c1b) List-item marker: a bullet/number drawn like a text run at the marker's content
-        // origin (positioned by layout in the list's left padding). No selection handling.
+        // (c1b) Geometric bullets and textual list markers.
         if let layout::BoxContent::Marker(s) = &b.content {
             let (dx, dy) = xf.apply(content.x, content.y);
             if dy < clip_bottom && !s.is_empty() {
@@ -1230,20 +1295,55 @@ pub(crate) fn paint_box_opacity(
                     b: b.style.color.2,
                     a: ta,
                 };
-                let baseline = dy + fs * 0.8;
-                let font = fonts.pick(b.style.font_family.as_deref(), b.style.font_weight);
-                draw_run(
-                    fb,
-                    &font,
-                    s,
-                    dx,
-                    baseline,
-                    fs,
-                    color,
-                    font.synthetic_bold(),
-                    b.style.italic,
-                    b.style.letter_spacing * scale,
-                );
+                match s.as_ref() {
+                    "•" | "◦" => {
+                        let radius = content.width * scale * 0.5;
+                        let (cx, cy) = xf.apply(
+                            content.x + content.width * 0.5,
+                            content.y + content.height * 0.5,
+                        );
+                        if s.as_ref() == "•" {
+                            fill_circle(fb, cx, cy, radius, color);
+                        } else {
+                            paint_circle(
+                                fb,
+                                cx,
+                                cy,
+                                radius + scale * 0.5,
+                                (radius - scale * 0.5).max(0.),
+                                color,
+                            );
+                        }
+                    }
+                    "▪" => fill_box(
+                        fb,
+                        xf,
+                        content.x,
+                        content.y,
+                        content.width,
+                        content.height,
+                        0.,
+                        color,
+                        axis,
+                    ),
+                    _ => {
+                        let font = fonts.pick(b.style.font_family.as_deref(), b.style.font_weight);
+                        let baseline =
+                            dy + text_baseline(&font, fs, b.style.line_height.map(|v| v * scale));
+                        draw_run(
+                            fb,
+                            &font,
+                            s,
+                            dx,
+                            baseline,
+                            fs,
+                            color,
+                            font.synthetic_bold(),
+                            b.style.italic,
+                            b.style.letter_spacing * scale,
+                        );
+                    }
+                }
             }
         }
 
@@ -1278,17 +1378,27 @@ pub(crate) fn paint_box_opacity(
 
         // (d) Replaced image content: blit the decoded pixels into the content rect, scaled.
         if let layout::BoxContent::Image(node) = &b.content {
-            let dst = xf_rect(xf, content.x, content.y, content.width, content.height);
+            let dst = image_rect(xf, content.x, content.y, content.width, content.height);
             let transformed = !axis || xf.a < 0. || xf.d < 0.;
             if transformed || dst.y < clip_bottom as i32 {
                 // A <canvas> resolves to its rasterized display-list bitmap, an inline <svg> to its
                 // rasterized subtree bitmap, everything else to a decoded <img>. All composite
                 // identically.
-                match canvas_bitmaps
-                    .get(node)
-                    .or_else(|| svg_bitmaps.get(node))
-                    .or_else(|| images.get(node).map(AsRef::as_ref))
-                {
+                let bitmap = match b.origin() {
+                    Some(origin @ (layout::BoxOrigin::Before(_) | layout::BoxOrigin::After(_))) => {
+                        generated.get(&origin).map(|(_, image)| image.as_ref())
+                    }
+                    _ => svg_bitmaps
+                        .get(node)
+                        .or_else(|| {
+                            generated
+                                .get(&layout::BoxOrigin::Element(*node))
+                                .map(|(_, image)| image.as_ref())
+                        })
+                        .or_else(|| canvas_bitmaps.get(node))
+                        .or_else(|| images.get(node).map(AsRef::as_ref)),
+                };
+                match bitmap {
                     Some(img) if transformed => paint_transformed_image(fb, xf, b, img, opacity),
                     Some(img) => {
                         let saved = fb.clip;
@@ -1307,25 +1417,47 @@ pub(crate) fn paint_box_opacity(
                         };
                         let mut target = dst;
                         if b.style.image_fit.is_some() && dst.w > 0 && dst.h > 0 {
-                            let (x, y, w, h) = image_target(b, img, dst.w as f32, dst.h as f32);
-                            target.w = w.round() as i32;
-                            target.h = h.round() as i32;
-                            target.x += x.round() as i32;
-                            target.y += y.round() as i32;
+                            let (x, y, w, h) = image_target(b, img, content.width, content.height);
+                            target = image_rect(xf, content.x + x, content.y + y, w, h);
                             fb.clip = Some(intersect_clip(saved, dst));
                         }
-                        if opacity >= 0.999 && b.style.image_filters.is_none() {
-                            if !video.as_mut().is_some_and(|v| v.reserve(fb, *node, target)) {
-                                fb.blit_rgba(target, &img.rgba, img.w, img.h);
+                        let plain = opacity >= 0.999 && b.style.image_filters.is_none();
+                        let reserved =
+                            plain && video.as_mut().is_some_and(|v| v.reserve(fb, *node, target));
+                        if !reserved {
+                            let raster = !b.style.is_svg
+                                && !canvas_bitmaps.contains_key(node)
+                                && img.svg_bytes.is_none()
+                                && img.w > 0
+                                && img.h > 0;
+                            let scaled;
+                            let (dst, pixels, w, h) = if raster
+                                && (target.w != img.w as i32 || target.h != img.h as i32)
+                            {
+                                let viewport = Rect {
+                                    x: 0,
+                                    y: 0,
+                                    w: fb.width as i32,
+                                    h: fb.height as i32,
+                                };
+                                let visible =
+                                    intersect_clip(Some(intersect_clip(fb.clip, viewport)), target);
+                                scaled = scaled_pixels(img, target, dst, visible);
+                                (visible, &scaled, visible.w as u32, visible.h as u32)
+                            } else {
+                                (target, &img.rgba, img.w, img.h)
+                            };
+                            if plain {
+                                fb.blit_rgba(dst, pixels, w, h);
+                            } else {
+                                fb.blit_rgba_with(dst, pixels, w, h, |c| {
+                                    image_sample(
+                                        c,
+                                        b.style.image_filters.as_deref().unwrap_or_default(),
+                                        opacity,
+                                    )
+                                });
                             }
-                        } else {
-                            fb.blit_rgba_with(target, &img.rgba, img.w, img.h, |c| {
-                                image_sample(
-                                    c,
-                                    b.style.image_filters.as_deref().unwrap_or_default(),
-                                    opacity,
-                                )
-                            });
                         }
                         if corners {
                             fb.pop_corners();
@@ -1399,11 +1531,39 @@ pub(crate) fn paint_box_opacity(
     let saved_clip = fb.clip;
     let mut corners = false;
     let swaps_axes = xf.a.abs() < 1e-4 && xf.d.abs() < 1e-4;
-    if b.style.clips_overflow && (axis || swaps_axes) {
+    if b.style.has_overflow_clip() && (axis || swaps_axes) {
         let pb = b.dimensions.padding_box();
-        let r = xf_rect(xf, pb.x, pb.y, pb.width, pb.height);
+        let mut r = xf_rect(xf, pb.x, pb.y, pb.width, pb.height);
+        let mut axes = b.style.overflow_clip_axes();
+        if swaps_axes {
+            axes.swap(0, 1);
+        }
+        if !axes[0] {
+            r.x = 0;
+            r.w = fb.width as i32;
+        }
+        if !axes[1] {
+            r.y = 0;
+            r.h = fb.height as i32;
+        }
         fb.clip = Some(intersect_clip(saved_clip, r));
-        if radius > 0. && !b.children.is_empty() {
+        let round_clip = axes == [true; 2] && !b.children.is_empty();
+        if let Some(radii) = extras
+            .and_then(|e| e.corner_radii)
+            .filter(|_| axis && round_clip)
+        {
+            let e = b.dimensions.border;
+            let edges = [
+                e.left.max(e.top),
+                e.right.max(e.top),
+                e.right.max(e.bottom),
+                e.left.max(e.bottom),
+            ];
+            corners = fb.push_corner_radii(
+                r,
+                std::array::from_fn(|i| (radii[i] - edges[i]).max(0.) * xf.a.abs()),
+            );
+        } else if radius > 0. && round_clip {
             let edges = b.dimensions.border;
             let inset = edges.top.max(edges.bottom).max(edges.left).max(edges.right);
             let scale = if axis { xf.a.abs() } else { xf.c.abs() };
@@ -1419,6 +1579,7 @@ pub(crate) fn paint_box_opacity(
             clip_top,
             clip_bottom,
             images,
+            generated,
             video,
             canvas_bitmaps,
             svg_bitmaps,
@@ -1430,7 +1591,7 @@ pub(crate) fn paint_box_opacity(
             sel_ranges,
             run_idx,
             line_x,
-            if b.style.clips_overflow && b.style.text_ellipsis && xf.is_axis_aligned() {
+            if b.style.overflow_clip_axes()[0] && b.style.text_ellipsis && xf.is_axis_aligned() {
                 Some(xf.apply(content.x + content.width, content.y).0)
             } else if matches!(
                 b.content,
@@ -1505,9 +1666,59 @@ pub(crate) fn paint_box_opacity(
     }
 }
 
+// Blur glyph coverage before tinting. Include a halo outside the clip
+// so a clipped glyph can still cast a shadow into the visible region.
+fn paint_blurred_text(
+    fb: &mut Framebuffer,
+    (left, baseline): (f32, f32),
+    (advance, em): (f32, f32),
+    sigma: f32,
+    color: Color,
+    draw: impl FnOnce(&mut Framebuffer, f32, f32, Color),
+) {
+    if color.a == 0 || sigma <= 0. {
+        return;
+    }
+    let sigma = sigma.min(128.);
+    let halo = (3. * sigma).ceil();
+    let x = (left - em - halo).floor().max(-halo);
+    let y = (baseline - 1.5 * em - halo).floor().max(-halo);
+    let right = (left + advance + em + halo)
+        .ceil()
+        .min(fb.width as f32 + halo);
+    let bottom = (baseline + em + halo).ceil().min(fb.height as f32 + halo);
+    let (w, h) = ((right - x) as u32, (bottom - y) as u32);
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 16 * 1024 * 1024 {
+        return;
+    }
+    let mut mask = Framebuffer::new(w, h);
+    draw(&mut mask, left - x, baseline - y, Color::WHITE);
+    let coverage = image::GrayImage::from_fn(w, h, |i, j| {
+        image::Luma([mask.pixels[((j * w + i) * 4) as usize]])
+    });
+    let blurred = if sigma <= 3. {
+        image::imageops::blur(&coverage, sigma)
+    } else {
+        image::imageops::fast_blur(&coverage, sigma)
+    };
+    fb.finish_paint();
+    for (i, j, pixel) in blurred.enumerate_pixels() {
+        if pixel[0] != 0 {
+            fb.blend_coverage(x as i32 + i as i32, y as i32 + j as i32, pixel[0], color);
+        }
+    }
+}
+
 /// Blur only the visible portion of the border box. Sampling from the
 /// existing framebuffer before painting the panel keeps its children sharp.
-fn blur_backdrop(fb: &mut Framebuffer, dst: Rect, radius: f32, sigma: f32, opacity: f32) {
+fn blur_backdrop(
+    fb: &mut Framebuffer,
+    dst: Rect,
+    radius: f32,
+    sigma: f32,
+    filters: &[style::ColorMatrix],
+    opacity: f32,
+) {
     let area = intersect_clip(
         Some(intersect_clip(fb.clip, dst)),
         Rect {
@@ -1530,7 +1741,18 @@ fn blur_backdrop(fb: &mut Framebuffer, dst: Rect, radius: f32, sigma: f32, opaci
         source.extend_from_slice(&row[..row_bytes]);
     }
     let input = image::RgbaImage::from_raw(area.w as u32, area.h as u32, source).unwrap();
-    let blurred = image::imageops::fast_blur(&input, sigma.min(area.w.max(area.h) as f32));
+    let mut blurred = image::imageops::fast_blur(&input, sigma.min(area.w.max(area.h) as f32));
+    if !filters.is_empty() {
+        for pixel in blurred.pixels_mut() {
+            let [r, g, b, a] = pixel.0;
+            if a != 0 {
+                let alpha = f32::from(a);
+                let rgb = [r, g, b].map(|v| f32::from(v) / alpha);
+                let filtered = filter_rgb(rgb, filters).map(|v| (v * alpha).round() as u8);
+                pixel.0[..3].copy_from_slice(&filtered);
+            }
+        }
+    }
     for (row, samples) in fb.pixels[start..]
         .chunks_mut(stride)
         .zip(blurred.as_raw().chunks_exact(row_bytes))
@@ -1604,6 +1826,17 @@ impl Backdrop {
                 let alpha = pixel[3];
                 if alpha == 0 {
                     pixel.copy_from_slice(old);
+                    continue;
+                }
+                if filters.is_empty() {
+                    if alpha != 255 {
+                        // Match the 8-bit source-over scale used for solid fills.
+                        let scale = 256 - u16::from(alpha);
+                        for i in 0..4 {
+                            pixel[i] =
+                                pixel[i].saturating_add(((u16::from(old[i]) * scale) >> 8) as u8);
+                        }
+                    }
                     continue;
                 }
                 // Unpremultiply before applying offsets and clamping each
@@ -1726,6 +1959,10 @@ pub(crate) fn stroke_rect(fb: &mut Framebuffer, r: Rect, t: i32, c: Color) {
 /// Fill a circle (device-space center `cx,cy`, radius `rad`) source-over at `c`, with 1px AA at the
 /// rim. Used for radio dials and range thumbs.
 pub(crate) fn fill_circle(fb: &mut Framebuffer, cx: f32, cy: f32, rad: f32, c: Color) {
+    paint_circle(fb, cx, cy, rad, 0., c);
+}
+
+fn paint_circle(fb: &mut Framebuffer, cx: f32, cy: f32, rad: f32, inner: f32, c: Color) {
     if rad <= 0.0 {
         return;
     }
@@ -1739,7 +1976,12 @@ pub(crate) fn fill_circle(fb: &mut Framebuffer, cx: f32, cy: f32, rad: f32, c: C
             let dy = y as f32 + 0.5 - cy;
             let d = (dx * dx + dy * dy).sqrt();
             // Full coverage inside (rad-1), linear AA over the outer 1px band.
-            let cov = (rad - d + 0.5).clamp(0.0, 1.0);
+            let hole = if inner > 0. {
+                (inner - d + 0.5).clamp(0., 1.)
+            } else {
+                0.
+            };
+            let cov = (rad - d + 0.5).clamp(0.0, 1.0) - hole;
             if cov > 0.0 {
                 // blend_coverage folds c.a in itself; pass coverage as 0..=255.
                 fb.blend_coverage(x, y, (cov * 255.0).round() as u8, c);
@@ -2201,6 +2443,85 @@ pub(crate) fn blend_pixel(dst: &mut [u8], src: Color) {
     dst[3] = (sa + dst[3] as u32 * ia / 255).min(255) as u8;
 }
 
+// Layers may use different positioning and painting areas. Composite
+// them before applying the element opacity, including at rounded edges.
+fn paint_box_gradients(
+    fb: &mut Framebuffer,
+    xf: &Affine,
+    dimensions: &layout::Dimensions,
+    radius: f32,
+    grad: &style::Gradient,
+    boxes: &[(layout::BackgroundBox, layout::BackgroundBox)],
+    opacity: f32,
+) {
+    let rect = |area| {
+        let b = match area {
+            layout::BackgroundBox::Border => dimensions.border_box(),
+            layout::BackgroundBox::Padding => dimensions.padding_box(),
+            layout::BackgroundBox::Content => dimensions.content,
+        };
+        xf_rect(xf, b.x, b.y, b.width, b.height)
+    };
+    let dst = rect(layout::BackgroundBox::Border);
+    let visible = intersect_clip(fb.clip, dst);
+    let layers = match grad {
+        style::Gradient::Layers(layers) => layers.as_slice(),
+        _ => std::slice::from_ref(grad),
+    };
+    let samples: Vec<_> = layers
+        .iter()
+        .zip(boxes)
+        .rev()
+        .map(|(layer, &(origin, clip))| {
+            let area = rect(clip);
+            let inset = (area.y - dst.y) as f32;
+            let r = (radius - inset)
+                .min(area.w.min(area.h) as f32 * 0.5)
+                .max(0.);
+            (single_gradient(layer, rect(origin)), area, r)
+        })
+        .collect();
+    fb.finish_paint();
+    for y in visible.y.max(0)..(visible.y + visible.h).min(fb.height as i32) {
+        for x in visible.x.max(0)..(visible.x + visible.w).min(fb.width as i32) {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let mut color = style::Rgba {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
+            };
+            for (sample, area, r) in &samples {
+                if x < area.x || x >= area.x + area.w || y < area.y || y >= area.y + area.h {
+                    continue;
+                }
+                let mut layer = sample(px, py);
+                if *r > 0. {
+                    let dx = (px - area.x as f32).min((area.x + area.w) as f32 - px);
+                    let dy = (py - area.y as f32).min((area.y + area.h) as f32 - py);
+                    if dx < *r && dy < *r {
+                        let coverage = (r + 0.5 - (r - dx).hypot(r - dy)).clamp(0., 1.);
+                        layer.a = scale_alpha(layer.a, coverage);
+                    }
+                }
+                color = gradient_over(layer, color);
+            }
+            if color.a != 0 {
+                let offset = y as usize * fb.stride as usize + x as usize * 4;
+                blend_pixel(
+                    &mut fb.pixels[offset..offset + 4],
+                    Color {
+                        r: color.r,
+                        g: color.g,
+                        b: color.b,
+                        a: scale_alpha(color.a, opacity),
+                    },
+                );
+            }
+        }
+    }
+}
+
 /// Sample in the full border box, even when only a clipped part is visible.
 fn gradient_sampler(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> style::Rgba + '_ {
     let layers = match grad {
@@ -2243,7 +2564,10 @@ fn gradient_over(front: style::Rgba, back: style::Rgba) -> style::Rgba {
     }
 }
 
-fn single_gradient(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> style::Rgba + '_ {
+fn gradient_axis(
+    grad: &style::Gradient,
+    dst: Rect,
+) -> (&[style::GradientStop], f32, impl Fn(f32, f32) -> f32) {
     let dw = (dst.w.max(1)) as f32;
     let dh = (dst.h.max(1)) as f32;
     // Linear gradient axis direction in normalized box space (CSS angle: 0=up, 90=right).
@@ -2257,6 +2581,19 @@ fn single_gradient(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> st
             dirx = 0.;
             diry = 0.;
             half_len = 1.;
+            (stops, false)
+        }
+        style::Gradient::LinearCorner {
+            right,
+            bottom,
+            stops,
+        } => {
+            // The line between the other two corners is perpendicular to the
+            // gradient axis. Both of those corners therefore sample 50%.
+            let diagonal = dw.hypot(dh);
+            dirx = if *right { dh } else { -dh } / diagonal;
+            diry = if *bottom { dw } else { -dw } / diagonal;
+            half_len = dw * dh / diagonal;
             (stops, false)
         }
         style::Gradient::Linear { angle_deg, stops } => {
@@ -2295,17 +2632,7 @@ fn single_gradient(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> st
     let cx = dst.x as f32 + dw * center[0];
     let cy = dst.y as f32 + dh * center[1];
     let line_len = if radial { half_len } else { half_len * 2.0 };
-    // Full-span gradients with constant alpha need no per-pixel stop
-    // resolution, span search or premultiplication.
-    let endpoints = match stops.as_slice() {
-        [a, b]
-            if a.pos == 0. && b.pos == 1. && a.px == 0. && b.px == 0. && a.color.a == b.color.a =>
-        {
-            Some((a.color, b.color))
-        }
-        _ => None,
-    };
-    move |px, py| {
+    let position = move |px: f32, py: f32| {
         let t = if let Some(from) = conic {
             ((px - cx).atan2(cy - py) / std::f32::consts::TAU - from).rem_euclid(1.)
         } else if half_len <= 0.0 {
@@ -2320,7 +2647,25 @@ fn single_gradient(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> st
             let proj = (px - cx) * dirx + (py - cy) * diry;
             (proj / half_len) * 0.5 + 0.5
         };
-        let t = t.clamp(0.0, 1.0);
+        t.clamp(0., 1.)
+    };
+    (stops, line_len, position)
+}
+
+fn single_gradient(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> style::Rgba + '_ {
+    let (stops, line_len, position) = gradient_axis(grad, dst);
+    // Full-span gradients with constant alpha need no per-pixel stop
+    // resolution, span search or premultiplication.
+    let endpoints = match stops {
+        [a, b]
+            if a.pos == 0. && b.pos == 1. && a.px == 0. && b.px == 0. && a.color.a == b.color.a =>
+        {
+            Some((a.color, b.color))
+        }
+        _ => None,
+    };
+    move |px, py| {
+        let t = position(px, py);
         if let Some((a, b)) = endpoints {
             style::Rgba {
                 r: lerp_u8(a.r, b.r, t),
@@ -2332,6 +2677,113 @@ fn single_gradient(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> st
             sample_stops(stops, t, line_len)
         }
     }
+}
+
+// An 8 by 8 ordered dither centered on zero. Interleave the reversed
+// coordinate bits to distribute adjacent quantization levels across a tile.
+fn gradient_dither(x: i32, y: i32) -> f32 {
+    let mut rank = 0;
+    for shift in 0..3 {
+        rank = rank * 4 + (((x ^ y) >> shift) & 1) * 2 + ((x >> shift) & 1);
+    }
+    (rank as f32 - 31.5) / 64.
+}
+
+// Preserve fractional coverage until the final blend. In particular, a
+// translucent fade must not quantize its alpha before multiplying the
+// destination. Dither premultiplied channels within their valid range.
+fn paint_fade(
+    fb: &mut Framebuffer,
+    grad: &style::Gradient,
+    dst: Rect,
+    clip: Rect,
+    radius: f32,
+) -> bool {
+    if matches!(grad, style::Gradient::Layers(_)) {
+        return false;
+    }
+    let (stops, length, position) = gradient_axis(grad, dst);
+    let [a, b] = stops else { return false };
+    if a.color.a == b.color.a || length <= 0. {
+        return false;
+    }
+    let first = a.pos + a.px / length;
+    let last = b.pos + b.px / length;
+    if last <= first {
+        return false;
+    }
+    let premultiply = |c: style::Rgba| {
+        let alpha = f32::from(c.a) / 255.;
+        [
+            f32::from(c.r) * alpha,
+            f32::from(c.g) * alpha,
+            f32::from(c.b) * alpha,
+            alpha,
+        ]
+    };
+    let start = premultiply(a.color);
+    let end = premultiply(b.color);
+    fb.finish_paint();
+    for y in clip.y..clip.y + clip.h {
+        let row = y as usize * fb.stride as usize;
+        let py = y as f32 + 0.5;
+        for x in clip.x..clip.x + clip.w {
+            let px = x as f32 + 0.5;
+            let t = ((position(px, py) - first) / (last - first)).clamp(0., 1.);
+            let alpha = start[3] + (end[3] - start[3]) * t;
+            if alpha <= 0. || (radius > 0. && !inside_round_rect(px, py, dst, radius)) {
+                continue;
+            }
+            let noise = gradient_dither(x, y);
+            let i = row + x as usize * 4;
+            let pixel = &mut fb.pixels[i..i + 4];
+            for k in 0..3 {
+                let source = start[k] + (end[k] - start[k]) * t;
+                pixel[k] = round_channel(
+                    (source + noise).clamp(0., alpha * 255.) + f32::from(pixel[k]) * (1. - alpha),
+                );
+            }
+            pixel[3] = round_channel(alpha * 255. + f32::from(pixel[3]) * (1. - alpha));
+        }
+    }
+    true
+}
+
+#[test]
+fn gradient_fade_keeps_fractional_alpha_and_device_phase_across_clips() {
+    let stop = |pos, alpha| style::GradientStop {
+        pos,
+        px: 0.,
+        color: style::Rgba {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: alpha,
+        },
+    };
+    let grad = style::Gradient::Linear {
+        angle_deg: 180.,
+        stops: vec![stop(0., 0), stop(1., 153)],
+    };
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        w: 8,
+        h: 256,
+    };
+    let mut fb = Framebuffer::solid(8, 256, Color::rgb(85, 85, 85));
+    for (x, w) in [(0, 3), (3, 5)] {
+        assert!(paint_fade(&mut fb, &grad, rect, Rect { x, w, ..rect }, 0.));
+    }
+    let row = &fb.pixels[4 * fb.stride as usize..][..32];
+    let levels: Vec<_> = row.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
+    assert_eq!(levels, [84, 84, 84, 85, 84, 84, 84, 85]);
+    assert!(fb
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|p| p[0] == p[1] && p[0] == p[2] && p[3] == 255));
 }
 
 /// Fill a box's border-box with a gradient. Each device pixel inside the (axis-aligned) destination
@@ -2394,6 +2846,22 @@ pub(crate) fn paint_gradient_fill(
         .min(dst.w as f32 / 2.0)
         .min(dst.h as f32 / 2.0)
         .max(0.0);
+    if opacity == 1.
+        && paint_fade(
+            fb,
+            grad,
+            dst,
+            Rect {
+                x: x0,
+                y: y0,
+                w: x1 - x0,
+                h: y1 - y0,
+            },
+            r,
+        )
+    {
+        return;
+    }
     let sample = gradient_sampler(grad, dst);
     let vertical =
         matches!(grad, style::Gradient::Linear { angle_deg, .. } if angle_deg % 180.0 == 0.0);
@@ -2423,7 +2891,7 @@ pub(crate) fn paint_gradient_fill(
                 if color.a != 0
                     && (r == 0.0 || inside_round_rect(x as f32 + 0.5, y as f32 + 0.5, dst, r))
                 {
-                    blend_pixel(pixel, color);
+                    paint::blend_gradient(pixel, color);
                 }
             }
         }
@@ -2443,7 +2911,7 @@ pub(crate) fn paint_gradient_fill(
                     right -= 1;
                 }
             }
-            fb.fill_rect(
+            fb.fill_gradient_row(
                 Rect {
                     x: left,
                     y,
@@ -2472,7 +2940,7 @@ pub(crate) fn paint_gradient_fill(
                 continue;
             }
             let i = row + (x as usize) * 4;
-            blend_pixel(
+            paint::blend_gradient(
                 &mut fb.pixels[i..i + 4],
                 Color {
                     r: col.r,
@@ -2529,7 +2997,8 @@ pub(crate) fn sample_stops(stops: &[style::GradientStop], t: f32, line_len: f32)
             s.pos
         }
     };
-    if t <= resolved(&stops[0]) {
+    // At coincident stops the last color owns the boundary.
+    if t < resolved(&stops[0]) {
         return stops[0].color;
     }
     let last = stops.len() - 1;
@@ -2541,7 +3010,7 @@ pub(crate) fn sample_stops(stops: &[style::GradientStop], t: f32, line_len: f32)
         let b = stops[i + 1];
         let ap = resolved(&a);
         let bp = resolved(&b).max(ap);
-        if t >= ap && t <= bp {
+        if t >= ap && t < bp {
             let span = (bp - ap).max(1e-6);
             let f = (t - ap) / span;
             // Interpolate premultiplied colors so transparent stops don't
@@ -2795,26 +3264,29 @@ pub(crate) fn page_background(
 }
 
 /// Draw a proportional overlay thumb on the right or bottom viewport edge.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_scrollbar(
     fb: &mut Framebuffer,
     horizontal: bool,
-    start: f32,
     viewport: f32,
     content: f32,
     scroll: f32,
     scale: f32,
+    perpendicular: bool,
+    color: Color,
 ) {
-    if content <= viewport + 1.0 || viewport <= 1.0 {
+    let thickness = (4. * scale).round().max(1.);
+    let cross = if horizontal { fb.height } else { fb.width };
+    let edge = (cross as f32 - thickness - 3. * scale).round() as i32;
+    // Reserve the two end buttons and the corner shared by both axes.
+    let start = 18. * scale;
+    let track = viewport - 2. * start - if perpendicular { 14. * scale } else { 0. };
+    if track <= 0. {
         return;
     }
-    let thickness = (7. * scale).round().max(4.);
-    let cross = if horizontal { fb.height } else { fb.width };
-    let edge = (cross as f32 - thickness - 2. * scale).round() as i32;
-    let length = (viewport * viewport / content)
-        .max(28. * scale)
-        .min(viewport);
+    let length = (track * viewport / content).max(28. * scale).min(track);
     let fraction = (scroll / (content - viewport)).clamp(0., 1.);
-    let pos = (start + fraction * (viewport - length)).round() as i32;
+    let pos = (start + fraction * (track - length)).floor() as i32;
     let (x, y, w, h) = if horizontal {
         (pos, edge, length, thickness)
     } else {
@@ -2828,12 +3300,7 @@ pub(crate) fn paint_scrollbar(
             h: h.round() as i32,
         },
         thickness / 2.,
-        Color {
-            r: 128,
-            g: 128,
-            b: 128,
-            a: 150,
-        },
+        color,
     );
 }
 
@@ -2871,6 +3338,172 @@ pub(crate) fn draw_text(
     draw_run(fb, font, text, x, baseline_y, px, color, false, false, 0.0)
 }
 
+/// Collect intersections while painting the glyphs, so decorations use the
+/// same hinting, fractional phase and synthetic weight as the text.
+pub(crate) struct Underline {
+    y: i32,
+    thickness: i32,
+    gaps: Vec<(i32, i32)>,
+}
+
+impl Underline {
+    fn new(line: style::UnderlineStyle, baseline: f32, fs: f32, scale: f32) -> Self {
+        let thickness = line
+            .thickness
+            .map_or_else(|| (fs / 10.).floor(), |v| (v * scale).round())
+            .max(1.) as i32;
+        let offset = line.offset.map_or_else(|| (fs / 20.).ceil(), |v| v * scale);
+        Self {
+            y: (baseline + offset).round() as i32,
+            thickness,
+            gaps: Vec::new(),
+        }
+    }
+    fn intersect(&mut self, pen: f32, baseline: f32, glyph: &paint::GlyphBitmap, italic: bool) {
+        let top = baseline.round() as i32 + glyph.top;
+        let start = self.y.saturating_sub(top).max(0);
+        let end = self
+            .y
+            .saturating_add(self.thickness)
+            .saturating_sub(top)
+            .min(glyph.height as i32);
+        let (mut left, mut right) = (i32::MAX, i32::MIN);
+        for row in start..end {
+            let i = row as usize * glyph.width;
+            let coverage = &glyph.coverage[i..i + glyph.width];
+            if let Some(first) = coverage.iter().position(|&v| v >= 64) {
+                let last = coverage.iter().rposition(|&v| v >= 64).unwrap_or(first);
+                let shift = if italic {
+                    (-(glyph.top + row) as f32 * 0.25).round() as i32
+                } else {
+                    0
+                };
+                left = left.min(first as i32 + shift);
+                right = right.max(last as i32 + shift + 1);
+            }
+        }
+        if left < right {
+            let origin = pen.round() as i32 + glyph.left;
+            let pad = self.thickness.min(13);
+            self.gaps.push((origin + left - pad, origin + right + pad));
+        }
+    }
+    fn paint(mut self, fb: &mut Framebuffer, start: f32, end: f32, color: Color) {
+        let mut x = start.round() as i32;
+        let end = end.ceil() as i32;
+        self.gaps.sort_unstable();
+        for (left, right) in self.gaps.into_iter().chain(std::iter::once((end, end))) {
+            if x < left.min(end) {
+                fb.fill_rect(
+                    Rect {
+                        x,
+                        y: self.y,
+                        w: left.min(end) - x,
+                        h: self.thickness,
+                    },
+                    color,
+                );
+            }
+            x = x.max(right);
+            if x >= end {
+                break;
+            }
+        }
+    }
+}
+
+/// Thicken a glyph on both sides of each stem without shifting the pen.
+/// A partially covered neighbour must first fill its own pixel before
+/// the stroke extends into the next one. Work on coverage before blending
+/// so translucent text keeps the requested opacity.
+fn embolden(g: &paint::GlyphBitmap, px: f32) -> paint::GlyphBitmap {
+    let width = g.width + 2;
+    let height = g.height + 2;
+    let mut coverage = vec![0u8; width * height];
+    // Approximate a 1/28 em stroke, with a little extra weight at small
+    // sizes. This filter can extend at most one device pixel per side.
+    let radius = ((px / 64. + 1. / 12.).min(1.) * 255.).round() as u8;
+    for (y, row) in g.coverage.chunks(g.width).enumerate() {
+        for (x, &alpha) in row.iter().enumerate() {
+            let i = (y + 1) * width + x + 1;
+            let edge = alpha.saturating_sub(255 - radius);
+            for n in [i - 1, i + 1, i - width, i + width] {
+                coverage[n] = coverage[n].max(edge);
+            }
+        }
+    }
+    for (y, row) in g.coverage.chunks(g.width).enumerate() {
+        for (x, &alpha) in row.iter().enumerate() {
+            let i = (y + 1) * width + x + 1;
+            coverage[i] = coverage[i].saturating_add(alpha);
+        }
+    }
+    paint::GlyphBitmap {
+        width,
+        height,
+        left: g.left - 1,
+        top: g.top - 1,
+        advance: g.advance,
+        coverage,
+    }
+}
+
+#[test]
+fn synthetic_weight_expands_coverage_symmetrically_without_changing_advance() {
+    let glyph = paint::GlyphBitmap {
+        width: 1,
+        height: 1,
+        left: 0,
+        top: -1,
+        advance: 2.5,
+        coverage: vec![255],
+    };
+    let bold = embolden(&glyph, 20.);
+    assert_eq!(
+        (bold.left, bold.top, bold.width, bold.height),
+        (-1, -2, 3, 3)
+    );
+    assert_eq!(bold.advance, glyph.advance);
+    let edge = bold.coverage[1];
+    assert!(edge > 0 && edge < 255);
+    assert_eq!(bold.coverage, [0, edge, 0, edge, 255, edge, 0, edge, 0]);
+}
+
+/// Correct antialiased edges for the contrast of the foreground against
+/// an assumed complementary background. Only the coverage changes, so
+/// metrics, solid interiors, and the alpha of translucent text are stable.
+fn glyph_contrast(color: Color) -> &'static [u8; 256] {
+    static TABLES: std::sync::LazyLock<[[u8; 256]; 8]> = std::sync::LazyLock::new(|| {
+        const GAMMA: f32 = 1.2;
+        const CONTRAST: f32 = 0.2;
+        std::array::from_fn(|i| {
+            let fg = i as f32 / 7.;
+            let bg = 1. - fg;
+            let light = fg.powf(GAMMA);
+            let backdrop = bg.powf(GAMMA);
+            std::array::from_fn(|j| {
+                let a = j as f32 / 255.;
+                let weight = a + CONTRAST * bg * a * (1. - a);
+                let value = (light * weight + backdrop * (1. - weight)).powf(1. / GAMMA);
+                ((value - bg) / (fg - bg) * 255.).round() as u8
+            })
+        })
+    });
+    let luma = 54 * color.r as usize + 183 * color.g as usize + 19 * color.b as usize;
+    &TABLES[luma >> 13]
+}
+
+#[test]
+fn glyph_contrast_keeps_solid_interiors_and_adjusts_light_edges() {
+    for shade in (0..=255).step_by(32) {
+        let curve = glyph_contrast(Color::rgb(shade, shade, shade));
+        assert_eq!((curve[0], curve[255]), (0, 255));
+        assert!(curve.windows(2).all(|w| w[0] <= w[1]));
+    }
+    assert!(glyph_contrast(Color::WHITE)[128] > 128);
+    assert!(glyph_contrast(Color::BLACK)[128] < 128);
+}
+
 /// Like [`draw_text`] but adds `letter_spacing` px to the pen after each character. Returns the
 /// final pen x (after the last glyph's advance + spacing), used to size text-decoration lines.
 #[allow(clippy::too_many_arguments)]
@@ -2882,13 +3515,29 @@ pub(crate) fn draw_text_spaced(
     baseline_y: f32,
     px: f32,
     color: Color,
+    bold: bool,
     italic: bool,
     letter_spacing: f32,
     fill: Option<&dyn Fn(i32, i32) -> Color>,
+    mut underline: Option<&mut Underline>,
+    mask: bool,
 ) -> f32 {
-    let mut draw = |pen: f32, baseline_y: f32, g: &paint::GlyphBitmap| {
+    let curve = (fill.is_none() && !mask).then(|| glyph_contrast(color));
+    let mut draw = |pen: f32, baseline_y: f32, mut glyph: paint::GlyphBitmap, thicken: bool| {
+        if thicken && glyph.width > 0 && glyph.height > 0 {
+            glyph = embolden(&glyph, px);
+        }
+        if let Some(table) = curve {
+            for coverage in &mut glyph.coverage {
+                *coverage = table[*coverage as usize];
+            }
+        }
+        let g = &glyph;
+        if let Some(line) = underline.as_deref_mut() {
+            line.intersect(pen, baseline_y, g, italic);
+        }
         if !italic && fill.is_none() {
-            fb.draw_glyph(pen as i32, baseline_y as i32, g, color);
+            fb.draw_glyph(pen.round() as i32, baseline_y.round() as i32, g, color);
             return;
         }
         for row in 0..g.height {
@@ -2897,12 +3546,12 @@ pub(crate) fn draw_text_spaced(
             // without changing advances, kerning or selection geometry.
             let y = g.top + row as i32;
             let quarter_pixels = if italic { -y } else { 0 };
-            let start = pen as i32 + g.left + quarter_pixels.div_euclid(4);
+            let start = pen.round() as i32 + g.left + quarter_pixels.div_euclid(4);
             let fraction = quarter_pixels.rem_euclid(4) as u16;
             let pixels = &g.coverage[row * g.width..(row + 1) * g.width];
             let mut blend = |col: usize, cov: u8| {
                 if cov != 0 {
-                    let (x, y) = (start + col as i32, baseline_y as i32 + y);
+                    let (x, y) = (start + col as i32, baseline_y.round() as i32 + y);
                     if let Some(sample) = fill {
                         fb.blend_coverage(x, y, cov, sample(x, y));
                     }
@@ -2933,7 +3582,7 @@ pub(crate) fn draw_text_spaced(
         px,
         400.,
         letter_spacing,
-        Some(&mut |dx, dy, g| draw(x + dx, baseline_y + dy, &g)),
+        Some(&mut |dx, dy, g| draw(x + dx, baseline_y + dy, g, bold)),
     ) {
         return x + width;
     }
@@ -2944,13 +3593,54 @@ pub(crate) fn draw_text_spaced(
             pen += font.kerning(left, ch, px);
         }
         prev = Some(ch);
-        if let Some(g) = font.rasterize(ch, px) {
-            draw(pen, baseline_y, &g);
-            pen += g.advance;
+        // Select one of four horizontal phases without rounding the advance.
+        let dx = (pen * 4.).round() * 0.25 - pen.round();
+        if let Some(g) = bold
+            .then(|| font.rasterize_bold_offset(ch, px, dx))
+            .flatten()
+        {
+            let advance = g.advance;
+            draw(pen, baseline_y, g, false);
+            pen += advance;
+        } else if let Some(g) = font.rasterize_offset(ch, px, dx) {
+            let advance = g.advance;
+            draw(pen, baseline_y, g, bold);
+            pen += advance;
         } else {
             pen += font.advance(ch, px);
         }
         pen += letter_spacing;
     }
     pen
+}
+
+/// Center the pixel-aligned font metrics inside the line box. Odd leading
+/// puts the extra pixel below the baseline, including for tight lines.
+fn text_baseline(font: &dyn GlyphRasterizer, size: f32, line_height: Option<f32>) -> f32 {
+    if let Some((ascent, descent)) = font.line_extents(size) {
+        let ascent = ascent.round();
+        let leading = line_height.map_or(0., |height| height - ascent - descent.round());
+        ascent + (leading * 0.5).floor()
+    } else {
+        size * 0.8 + (line_height.unwrap_or(size) - size) * 0.5
+    }
+}
+
+#[test]
+fn baseline_splits_leading_around_rounded_font_metrics() {
+    struct Font;
+    impl GlyphRasterizer for Font {
+        fn line_extents(&self, _: f32) -> Option<(f32, f32)> {
+            Some((14.6, 3.1))
+        }
+        fn rasterize(&self, _: char, _: f32) -> Option<paint::GlyphBitmap> {
+            None
+        }
+        fn advance(&self, _: char, _: f32) -> f32 {
+            0.
+        }
+    }
+    assert_eq!(text_baseline(&Font, 16., None), 15.);
+    assert_eq!(text_baseline(&Font, 16., Some(23.)), 17.);
+    assert_eq!(text_baseline(&Font, 16., Some(15.)), 13.);
 }

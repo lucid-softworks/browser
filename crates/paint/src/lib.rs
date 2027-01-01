@@ -161,7 +161,25 @@ impl Framebuffer {
         if self.record(rect, gpu::Op::Push(radius)) {
             return true;
         }
-        self.corners.push(save_rounded_corners(self, rect, radius));
+        self.corners
+            .push(save_rounded_corners(self, rect, [radius; 4]));
+        true
+    }
+
+    /// Clip four circular corners. CSS scales all radii by the same
+    /// factor if a pair would overlap along any edge.
+    pub fn push_corner_radii(&mut self, rect: Rect, radii: [f32; 4]) -> bool {
+        if rect.w <= 0 || rect.h <= 0 {
+            return false;
+        }
+        let [a, b, c, d] = radii;
+        let scale = 1_f32
+            .min(rect.w as f32 / (a + b).max(c + d))
+            .min(rect.h as f32 / (a + d).max(b + c));
+        // The GPU clip command supports only a uniform radius.
+        self.finish_paint();
+        self.corners
+            .push(save_rounded_corners(self, rect, radii.map(|r| r * scale)));
         true
     }
 
@@ -225,6 +243,15 @@ impl Framebuffer {
 
     /// Source-over fill of an axis-aligned rect, clipped to the framebuffer (and any clip rect).
     pub fn fill_rect(&mut self, rect: Rect, c: Color) {
+        self.fill_span::<false>(rect, c)
+    }
+
+    /// Keep gradient rows on the same rounding path as individual gradient samples.
+    pub fn fill_gradient_row(&mut self, rect: Rect, c: Color) {
+        self.fill_span::<true>(rect, c)
+    }
+
+    fn fill_span<const GRADIENT: bool>(&mut self, rect: Rect, c: Color) {
         #[cfg(feature = "gpu")]
         if self.record(rect, gpu::Op::Fill(c, 0., 0.)) {
             return;
@@ -244,9 +271,23 @@ impl Framebuffer {
                 .0;
             if c.a == 255 {
                 pixels.fill([c.r, c.g, c.b, 255]);
-            } else {
+            } else if GRADIENT {
                 for pixel in pixels {
-                    blend_over(pixel, c);
+                    blend_gradient(pixel, c);
+                }
+            } else {
+                // Premultiply a constant source once. The destination factor
+                // uses eight fractional bits so transparent black is identity.
+                let alpha = u32::from(c.a);
+                let rgb = [c.r, c.g, c.b].map(|v| (u32::from(v) * alpha + 127) / 255);
+                for pixel in pixels {
+                    if pixel[3] == 255 {
+                        for (channel, src) in pixel.iter_mut().zip(rgb) {
+                            *channel = (src + ((u32::from(*channel) * (256 - alpha)) >> 8)) as u8;
+                        }
+                    } else {
+                        blend_over(pixel, c);
+                    }
                 }
             }
         }
@@ -568,46 +609,55 @@ fn restore_rounded_corners(fb: &mut Framebuffer, corners: Vec<(usize, [u8; 4], f
     }
 }
 
-fn save_rounded_corners(fb: &Framebuffer, r: Rect, radius: f32) -> Vec<(usize, [u8; 4], f32)> {
-    let radius = radius.min(r.w.min(r.h) as f32 * 0.5);
+fn save_rounded_corners(fb: &Framebuffer, r: Rect, radii: [f32; 4]) -> Vec<(usize, [u8; 4], f32)> {
     let mut saved = Vec::new();
-    if radius <= 0. {
-        return saved;
-    }
     let (x0, y0, x1, y1) = fb.bounds();
-    let visible = Rect {
-        x: x0,
-        y: y0,
-        w: x1 - x0,
-        h: y1 - y0,
-    };
     let right = r.x.saturating_add(r.w);
     let bottom = r.y.saturating_add(r.h);
-    let size = radius.ceil() as i32;
-    let mid_x = r.x + r.w / 2;
-    let mid_y = r.y + r.h / 2;
-    for (y0, y1) in [
-        (r.y, (r.y + size).min(mid_y)),
-        ((bottom - size).max(mid_y), bottom),
-    ] {
-        for y in y0.max(visible.y)..y1.min(visible.y + visible.h) {
-            let dy = (radius - (y - r.y).min(bottom - y - 1) as f32 - 0.5).max(0.);
-            for (x0, x1) in [
-                (r.x, (r.x + size).min(mid_x)),
-                ((right - size).max(mid_x), right),
-            ] {
-                for x in x0.max(visible.x)..x1.min(visible.x + visible.w) {
-                    let dx = (radius - (x - r.x).min(right - x - 1) as f32 - 0.5).max(0.);
-                    let coverage = (radius + 0.5 - dx.hypot(dy)).clamp(0., 1.);
-                    if coverage < 1. {
-                        let i = y as usize * fb.stride as usize + x as usize * 4;
-                        saved.push((i, fb.pixels[i..i + 4].try_into().unwrap(), coverage));
-                    }
+    for (i, radius) in radii.into_iter().enumerate() {
+        if radius <= 0. {
+            continue;
+        }
+        let size = radius.ceil() as i32;
+        let left = matches!(i, 0 | 3);
+        let top = i < 2;
+        let x_start = if left {
+            r.x
+        } else {
+            right.saturating_sub(size)
+        };
+        let y_start = if top {
+            r.y
+        } else {
+            bottom.saturating_sub(size)
+        };
+        for y in y0.max(y_start)..y1.min(y_start.saturating_add(size)) {
+            let dy = (radius - (if top { y - r.y } else { bottom - y - 1 }) as f32 - 0.5).max(0.);
+            for x in x0.max(x_start)..x1.min(x_start.saturating_add(size)) {
+                let dx =
+                    (radius - (if left { x - r.x } else { right - x - 1 }) as f32 - 0.5).max(0.);
+                let coverage = (radius + 0.5 - dx.hypot(dy)).clamp(0., 1.);
+                if coverage < 1. {
+                    let offset = y as usize * fb.stride as usize + x as usize * 4;
+                    saved.push((
+                        offset,
+                        fb.pixels[offset..offset + 4].try_into().unwrap(),
+                        coverage,
+                    ));
                 }
             }
         }
     }
     saved
+}
+
+/// Composite a sampled gradient color, rounding after combining both
+/// contributions to avoid a systematic dark bias on overlapping fades.
+pub fn blend_gradient(dst: &mut [u8], src: Color) {
+    let a = u32::from(src.a);
+    for (out, value) in dst.iter_mut().zip([src.r, src.g, src.b, 255]) {
+        *out = ((u32::from(value) * a + u32::from(*out) * (255 - a) + 127) / 255) as u8;
+    }
 }
 
 /// Straight-alpha source-over compositing of `src` onto one RGBA destination pixel.
@@ -632,6 +682,7 @@ fn blend_over(dst: &mut [u8], src: Color) {
 
 /// A rasterized glyph: a coverage (alpha) bitmap plus where to place it relative to the
 /// pen position and how far to advance afterwards. Units are device pixels.
+#[derive(Clone)]
 pub struct GlyphBitmap {
     pub width: usize,
     pub height: usize,
@@ -644,6 +695,11 @@ pub struct GlyphBitmap {
 /// Abstraction over whatever turns text into pixels. Today this is backed by a reused
 /// crate; the eventual all-Rust rewrite swaps the implementation, not the callers.
 pub trait GlyphRasterizer {
+    /// Distances above and below the baseline, in device pixels.
+    fn line_extents(&self, _px: f32) -> Option<(f32, f32)> {
+        None
+    }
+
     /// Horizontal adjustment before the second glyph of an unshaped pair.
     fn kerning(&self, _left: char, _right: char, _px: f32) -> f32 {
         0.
@@ -665,6 +721,16 @@ pub trait GlyphRasterizer {
     /// Rasterize a single character at `px` pixels. Returns `None` for glyphs with no
     /// outline (e.g. space) — callers should still advance the pen by `advance`.
     fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap>;
+    /// Rasterize at a fractional offset relative to the rounded pen position.
+    /// Bitmap-only fonts can retain whole-pixel placement.
+    fn rasterize_offset(&self, ch: char, px: f32, _dx: f32) -> Option<GlyphBitmap> {
+        self.rasterize(ch, px)
+    }
+    /// Try synthesizing weight on the outline before rasterization.
+    /// Returning None asks the painter to expand bitmap coverage instead.
+    fn rasterize_bold_offset(&self, _ch: char, _px: f32, _dx: f32) -> Option<GlyphBitmap> {
+        None
+    }
     /// Horizontal advance for a character at `px` pixels (used for spaces / metrics).
     fn advance(&self, ch: char, px: f32) -> f32;
 }
@@ -933,6 +999,39 @@ mod tests {
             Color::rgb(10, 20, 30),
         );
         assert_eq!(&fb.pixels[0..4], &[10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn translucent_fill_and_sampled_gradient_preserve_channel_precision() {
+        let mut fb = Framebuffer::new(1, 1);
+        fb.clear(Color::rgb(50, 100, 200));
+        let source = Color {
+            r: 85,
+            g: 127,
+            b: 222,
+            a: 128,
+        };
+        fb.fill_rect(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1,
+            },
+            source,
+        );
+        assert_eq!(&fb.pixels[..4], &[68, 114, 211, 255]);
+        let mut pixel = [51, 101, 201, 255];
+        blend_gradient(
+            &mut pixel,
+            Color {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 60,
+            },
+        );
+        assert_eq!(pixel, [39, 77, 154, 255]);
     }
 
     #[test]

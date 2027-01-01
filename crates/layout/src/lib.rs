@@ -56,6 +56,9 @@ pub use types::*;
 
 /// Sample dimensions and the natural ratios of dimensionless SVG images.
 pub struct ImageMetrics<'a> {
+    /// Natural sizes keyed by the computed CSS content URL. Style changes can
+    /// replace an image on the same element between render opportunities.
+    pub generated: &'a HashMap<String, (f32, f32)>,
     pub sizes: &'a HashMap<dom::NodeId, (f32, f32)>,
     pub vector_ratios: &'a HashMap<dom::NodeId, f32>,
 }
@@ -79,6 +82,7 @@ pub fn layout_document(
         viewport_height,
         measurer,
         ImageMetrics {
+            generated: &HashMap::new(),
             sizes: intrinsic_sizes,
             vector_ratios: &HashMap::new(),
         },
@@ -147,13 +151,20 @@ fn layout_flow(
         measurer,
         styles,
         intrinsic_sizes: images.sizes,
+        generated: images.generated,
         vector_ratios: images.vector_ratios,
         focused,
     };
     if let Some(block) = branch {
-        build_box(doc, block, &bx_ctx, &mut root.children);
+        build_box(
+            doc,
+            block,
+            doc.get(block).parent,
+            &bx_ctx,
+            &mut root.children,
+        );
     } else {
-        root.children = build_children(doc, doc.root(), &bx_ctx);
+        root.children = build_children(doc, doc.root(), Some(doc.root()), &bx_ctx);
     }
 
     // 2. The root is the viewport block. Lay it out against a containing block that is the
@@ -177,6 +188,7 @@ fn layout_flow(
         flex_probes: &Default::default(),
         measuring_flex: false,
         parent_flow: (style::WritingMode::HorizontalTb, style::Direction::Ltr),
+        parent_line_clamp: None,
         positioned: viewport,
         fixed: viewport,
         defer_stretch: false,
@@ -838,6 +850,33 @@ mod tests {
             l1.dimensions.content.width,
             expected
         );
+    }
+
+    #[test]
+    fn geometric_markers_follow_ascent_instead_of_glyph_width() {
+        struct Metrics;
+        impl TextMeasurer for Metrics {
+            fn text_width(&self, _: &str, _: f32, _: f32, _: Option<&str>) -> f32 {
+                50.
+            }
+            fn line_height(&self, _: f32, _: Option<&str>) -> f32 {
+                40.
+            }
+            fn font_extents(&self, _: f32, _: Option<&str>) -> Option<(f32, f32)> {
+                Some((15., 4.))
+            }
+        }
+        for marker in ["•", "◦", "▪"] {
+            let mut item = LayoutBox::new(BoxContent::Block, Default::default(), None);
+            let bullet =
+                LayoutBox::new(BoxContent::Marker(marker.into()), Default::default(), None);
+            block::place_marker(&mut item, Box::new(bullet), 90., 0., &Metrics);
+            let rect = item.children[0].dimensions.content;
+            assert_eq!(
+                (rect.x, rect.y, rect.width, rect.height),
+                (73., 17., 5., 5.)
+            );
+        }
     }
 
     #[test]
@@ -2292,6 +2331,266 @@ mod tests {
         let styles = style::cascade(&doc, &[]);
         let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
         assert_eq!(rect_of(&tree, clear).y, rect_of(&tree, float).y + 80.);
+    }
+
+    #[test]
+    fn zero_flex_basis_preserves_nonwrapping_text_minimum() {
+        let mut doc = dom::Document::new();
+        let view = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            view,
+            "style",
+            "display:flex;width:48px;font-size:10px",
+        );
+        let strip = doc.append_element(view, "div");
+        set_attr(
+            &mut doc,
+            strip,
+            "style",
+            "display:flex;gap:4px;white-space:nowrap",
+        );
+        let label = doc.append_element(strip, "span");
+        set_attr(&mut doc, label, "style", "flex:1 1 0%;overflow:hidden");
+        doc.append_child(label, dom::NodeData::Text("Publisher".into()));
+        let time = doc.append_element(strip, "span");
+        set_attr(&mut doc, time, "style", "flex:0 1 0%");
+        doc.append_child(time, dom::NodeData::Text("11m".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, strip).width, 76.);
+        assert_eq!(rect_of(&tree, time).width, 18.);
+        assert_eq!(rect_of(&tree, time).x - rect_of(&tree, label).x, 58.);
+    }
+
+    #[test]
+    fn centered_absolute_flex_items_overflow_symmetrically_on_both_axes() {
+        let mut doc = dom::Document::new();
+        let card = doc.append_element(doc.root(), "section");
+        set_attr(&mut doc, card, "style", "display:flex;position:relative;align-items:center;justify-content:center;width:30px;height:0");
+        let overlay = doc.append_element(card, "div");
+        set_attr(&mut doc, overlay, "style", "display:flex;position:absolute;align-items:center;justify-content:center;padding:6px;box-sizing:border-box;width:100%;height:100%");
+        let button = doc.append_element(overlay, "i");
+        set_attr(
+            &mut doc,
+            button,
+            "style",
+            "position:absolute;width:40px;height:40px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let card = rect_of(&tree, card);
+        let button = rect_of(&tree, button);
+        assert_eq!((button.x - card.x, button.y - card.y), (-5., -20.));
+    }
+
+    #[test]
+    fn centered_percentage_item_fills_stretched_inline_flex() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "section");
+        set_attr(
+            &mut doc,
+            row,
+            "style",
+            "display:flex;font-size:10px;line-height:20px",
+        );
+        let view = doc.append_element(row, "div");
+        set_attr(&mut doc, view, "style", "overflow:auto;padding-bottom:10px");
+        let strip = doc.append_element(view, "i");
+        set_attr(
+            &mut doc,
+            strip,
+            "style",
+            "display:inline-flex;align-items:center;height:100%",
+        );
+        let card = doc.append_element(strip, "b");
+        set_attr(&mut doc, card, "style", "width:200px;height:246px");
+        let contained = doc.append_element(card, "strong");
+        set_attr(
+            &mut doc,
+            contained,
+            "style",
+            "display:flex;contain:content;height:100%",
+        );
+        doc.append_child(contained, dom::NodeData::Text("Title".into()));
+        let last = doc.append_element(strip, "span");
+        set_attr(&mut doc, last, "style", "width:240px;height:100%");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        // The stub baseline is 13px into the 20px strut.
+        assert_eq!(rect_of(&tree, row).height, 263.);
+        assert_eq!(rect_of(&tree, last).height, 253.);
+        assert_eq!(rect_of(&tree, card).y - rect_of(&tree, last).y, 3.5);
+    }
+
+    #[test]
+    fn fit_content_does_not_stretch_a_nested_grid_across_the_track() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;width:200px;font-size:10px",
+        );
+        let badge = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            badge,
+            "style",
+            "display:grid;grid-auto-flow:column;width:fit-content;margin-left:16px",
+        );
+        let label = doc.append_element(badge, "div");
+        set_attr(&mut doc, label, "style", "padding:0 4px");
+        doc.append_child(label, dom::NodeData::Text("15:01".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, badge).width, 38.);
+        assert_eq!(rect_of(&tree, badge).x - rect_of(&tree, grid).x, 16.);
+    }
+
+    #[test]
+    fn intrinsic_column_grid_includes_control_minimum_width() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:inline-grid;grid-auto-flow:column;column-gap:8px",
+        );
+        let label = doc.append_element(grid, "div");
+        set_attr(&mut doc, label, "style", "width:60px");
+        let control = doc.append_element(grid, "div");
+        set_attr(&mut doc, control, "style", "min-width:32px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, grid).width, 100.);
+    }
+
+    #[test]
+    fn column_auto_flow_fills_rows_then_creates_implicit_columns() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc,grid,"style","display:grid;grid-auto-flow:column;grid-template-rows:32px 32px;column-gap:8px;justify-content:start");
+        let items = [60, 50, 32].map(|width| {
+            let item = doc.append_element(grid, "div");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("width:{width}px;height:32px"),
+            );
+            item
+        });
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let [a, b, c] = items.map(|id| rect_of(&tree, id));
+        assert_eq!((b.x - a.x, b.y - a.y), (0., 32.));
+        assert_eq!((c.x - a.x, c.y - a.y), (68., 0.));
+    }
+
+    #[test]
+    fn absolute_grid_overlay_uses_one_track_at_coincident_lines() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc,grid,"style","display:grid;position:relative;width:200px;height:246px;grid-template-rows:126px 106px 14px");
+        let items = ["1/1", "2/2", "2"].map(|placement| {
+            let item = doc.append_element(grid, "div");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("position:absolute;inset:0;grid-row:{placement}"),
+            );
+            item
+        });
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(
+            items.map(|id| rect_of(&tree, id).height),
+            [126., 106., 120.]
+        );
+    }
+
+    #[test]
+    fn centered_grid_tracks_and_implicit_named_column() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;width:268px;grid-template-columns:auto;justify-content:center",
+        );
+        let button = doc.append_element(grid, "div");
+        set_attr(&mut doc, button, "style", "width:123px;height:24px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, button).x - rect_of(&tree, grid).x, 72.5);
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;width:268px;grid-template-columns:auto 1fr",
+        );
+        let link = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            link,
+            "style",
+            "grid-column:tail;width:67px;height:24px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        assert_eq!(styles[&link].grid_column.unwrap().start, Some(4));
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, link).x - rect_of(&tree, grid).x, 201.);
+    }
+
+    #[test]
+    fn nested_middle_inline_keeps_the_inner_line_baseline() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, parent, "style", "font-size:18px");
+        let wrapper = doc.append_element(parent, "span");
+        set_attr(&mut doc, wrapper, "style", "display:inline-block");
+        let inner = doc.append_element(wrapper, "i");
+        let outer = doc.append_element(parent, "i");
+        for (id, height) in [(inner, 36), (outer, 46)] {
+            set_attr(
+                &mut doc,
+                id,
+                "style",
+                &format!("display:inline-block;vertical-align:middle;width:36px;height:{height}px"),
+            );
+        }
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, inner).y - rect_of(&tree, outer).y, 5.);
+        assert_eq!(rect_of(&tree, parent).height, 46.);
+    }
+
+    #[test]
+    fn text_edges_exclude_parent_line_leading() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, parent, "style", "font-size:20px;line-height:40px");
+        doc.append_child(parent, dom::NodeData::Text("abc".into()));
+        let [top, bottom] = ["text-top", "text-bottom"].map(|align| {
+            let id = doc.append_element(parent, "span");
+            set_attr(
+                &mut doc,
+                id,
+                "style",
+                &format!("display:inline-block;vertical-align:{align};width:10px;height:10px"),
+            );
+            id
+        });
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let y = rect_of(&tree, parent).y;
+        assert_eq!(rect_of(&tree, top).y - y, 10.);
+        assert_eq!(rect_of(&tree, bottom).y - y, 20.);
     }
 
     #[test]
@@ -3762,6 +4061,34 @@ mod tests {
     }
 
     #[test]
+    fn column_image_ratio_is_an_automatic_minimum_until_overridden() {
+        for (extra, height) in [("", 150.), ("min-height:0", 100.), ("overflow:auto", 100.)] {
+            let mut doc = dom::Document::new();
+            let col = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                col,
+                "style",
+                "display:flex;flex-direction:column;width:300px;height:300px",
+            );
+            let img = doc.append_element(col, "img");
+            set_attr(
+                &mut doc,
+                img,
+                "style",
+                &format!("width:100%;aspect-ratio:2;{extra}"),
+            );
+            let body = doc.append_element(col, "article");
+            set_attr(&mut doc, body, "style", "height:100%");
+            let styles = style::cascade(&doc, &[]);
+            let images = HashMap::from([(img, (300., 150.))]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &images, None);
+            assert_eq!(rect_of(&root, img).height, height, "{extra}");
+            assert_eq!(rect_of(&root, body).height, 300. - height, "{extra}");
+        }
+    }
+
+    #[test]
     fn column_scrollport_counts_preserved_lines_before_flex_shrink() {
         for (text, height, expected) in [
             ("one\ntwo\nthree\n", 100, 60.),
@@ -4493,7 +4820,9 @@ mod tests {
         // Stub advances 6px per glyph at 10px. The second line has room
         // for "one two" at 42px, and for "one two…" at 48px.
         for (width, text, expected) in [
-            (42., "1234567 one two three", "1234567one…"),
+            (42., "1234567 one two three", "1234567one tw…"),
+            (42., "1234567 one ab\u{301} next", "1234567one a…"),
+            (42., "1234567 abcdefg next", "1234567abcdef…"),
             (48., "1234567 one two three", "1234567one two…"),
             (42., "1234567 one two", "1234567one two"),
         ] {
@@ -5548,6 +5877,26 @@ mod tests {
     }
 
     #[test]
+    fn relative_inset_comparisons_use_the_containing_block_axis() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let row = doc.append_element(parent, "div");
+        set_attr(&mut doc, row, "style",
+            "position:relative; height:40px; top:calc(max(120px, 100% - 12.6875rem)); left:min(10% + 4px, 80px)");
+        for (size, expected) in [
+            ("width:1280px;height:615px", (80., 412.)),
+            ("width:400px;height:200px", (44., 120.)),
+            ("width:400px;height:auto", (44., 0.)),
+        ] {
+            set_attr(&mut doc, parent, "style", size);
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 1280., 800., &Stub, &HashMap::new(), None);
+            let r = rect_of(&tree, row);
+            assert_eq!((r.x, r.y), expected, "{size}");
+        }
+    }
+
+    #[test]
     fn relative_percentage_offset_resolves_against_containing_block() {
         // `position: relative` with a percentage offset shifts by that fraction of the containing
         // block (width for left, height for top).
@@ -5644,6 +5993,31 @@ mod tests {
             bb.x,
             pad.x
         );
+    }
+
+    #[test]
+    fn sticky_inline_control_uses_the_block_beyond_its_anonymous_line() {
+        let mut doc = dom::Document::new();
+        doc.quirks_mode = false;
+        let parent = doc.append_element(doc.root(), "div");
+        let control = doc.append_element(parent, "input");
+        let content = doc.append_element(parent, "div");
+        set_attr(
+            &mut doc,
+            control,
+            "style",
+            "position:sticky;top:0;z-index:1",
+        );
+        set_attr(&mut doc, content, "style", "height:1200px");
+        let styles = style::cascade(&doc, &[]);
+        let mut tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        let mut paths = viewport_sticky_paths(&tree, &styles, 200., 1.);
+        let initial = rect_of(&tree, control);
+        let limit = rect_of(&tree, parent).height - initial.height;
+        for (scroll, expected) in [(760., 760.), (1600., limit), (0., initial.y)] {
+            offset_sticky_boxes(&mut tree, &mut paths, &styles, scroll);
+            assert_eq!(rect_of(&tree, control).y, expected);
+        }
     }
 
     #[test]
@@ -6031,6 +6405,177 @@ mod tests {
     }
 
     #[test]
+    fn empty_inline_siblings_keep_their_insertion_point_without_a_line_box() {
+        let mut doc = dom::Document::new();
+        doc.quirks_mode = false;
+        let parent = doc.append_element(doc.root(), "main");
+        set_attr(&mut doc, parent, "style", "padding:10px");
+        let before = doc.append_element(parent, "div");
+        set_attr(&mut doc, before, "style", "height:20px");
+        let span = doc.append_element(parent, "span");
+        let anchor = doc.append_element(parent, "i");
+        set_attr(&mut doc, anchor, "id", "target");
+        let host = doc.append_element(parent, "x-notice");
+        let after = doc.append_element(parent, "div");
+        set_attr(&mut doc, after, "style", "height:20px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 400., &Stub, &HashMap::new(), None);
+        for id in [span, anchor, host] {
+            let r = rect_of(&tree, id);
+            assert_eq!((r.x, r.y, r.width, r.height), (10., 30., 0., 0.));
+        }
+        assert_eq!(rect_of(&tree, after).y, 30.);
+        assert_eq!(rect_of(&tree, parent).height, 60.);
+    }
+
+    #[test]
+    fn unresolved_percentage_height_allows_bottom_margin_collapse() {
+        for (height, expected) in [("auto", 100.), ("180px", 180.)] {
+            let mut doc = dom::Document::new();
+            doc.quirks_mode = false;
+            let parent = doc.append_element(doc.root(), "main");
+            set_attr(
+                &mut doc,
+                parent,
+                "style",
+                &format!("padding:12px;height:{height}"),
+            );
+            let wrapper = doc.append_element(parent, "div");
+            set_attr(&mut doc, wrapper, "style", "height:100%");
+            let row = doc.append_element(wrapper, "div");
+            set_attr(&mut doc, row, "style", "height:100px;margin-bottom:33px");
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 400., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, wrapper).height, expected);
+            let wrapper_box = find_box(&tree, &|b| b.node == Some(wrapper)).unwrap();
+            assert_eq!(
+                wrapper_box.dimensions.margin.bottom,
+                if height == "auto" { 33. } else { 0. }
+            );
+        }
+    }
+
+    #[test]
+    fn slotted_margin_escapes_only_when_the_minimum_height_is_not_binding() {
+        for (minimum, height, outer_height) in [
+            (0, 100., 157.),
+            (60, 100., 157.),
+            (110, 110., 134.),
+            (180, 180., 204.),
+        ] {
+            let mut doc = dom::Document::new();
+            doc.quirks_mode = false;
+            let outer = doc.append_element(doc.root(), "main");
+            set_attr(&mut doc, outer, "style", "padding:12px");
+            let provider = doc.append_element(outer, "div");
+            set_attr(
+                &mut doc,
+                provider,
+                "style",
+                &format!("min-height:{minimum}px"),
+            );
+            let host = doc.append_element(provider, "x-host");
+            let root = doc.append_element(provider, "shadow-root");
+            doc.get_mut(root).is_shadow_root = true;
+            let slot = doc.append_element(root, "slot");
+            set_attr(&mut doc, slot, "style", "display:contents");
+            let shadow = doc.append_element(host, "shadow-root");
+            doc.get_mut(shadow).is_shadow_root = true;
+            let holder = doc.append_element(shadow, "div");
+            let row = doc.append_element(holder, "div");
+            set_attr(&mut doc, row, "style", "height:100px;margin-bottom:33px");
+            doc.append_element(holder, "div");
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 400., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, holder).height, 100.);
+            assert_eq!(rect_of(&tree, provider).height, height);
+            assert_eq!(rect_of(&tree, outer).height, outer_height);
+        }
+    }
+
+    #[test]
+    fn bottom_margin_escapes_a_block_inside_an_inline_shadow_host() {
+        for trailing in [false, true] {
+            let mut doc = dom::Document::new();
+            doc.quirks_mode = false;
+            let outer = doc.append_element(doc.root(), "main");
+            set_attr(&mut doc, outer, "style", "padding:12px");
+            let section = doc.append_element(outer, "section");
+            let host = doc.append_element(section, "x-host");
+            let shadow = doc.append_element(host, "shadow-root");
+            doc.get_mut(shadow).is_shadow_root = true;
+            let holder = doc.append_element(shadow, "div");
+            set_attr(&mut doc, holder, "style", "position:relative");
+            let row = doc.append_element(holder, "div");
+            set_attr(
+                &mut doc,
+                row,
+                "style",
+                "display:flex;height:100px;margin-bottom:33px",
+            );
+            let marker = doc.append_element(holder, "div");
+            set_attr(
+                &mut doc,
+                marker,
+                "style",
+                "position:absolute;bottom:0;height:1px",
+            );
+            let last = trailing.then(|| {
+                let action = doc.append_element(shadow, "x-action");
+                let root = doc.append_element(action, "shadow-root");
+                doc.get_mut(root).is_shadow_root = true;
+                doc.append_element(root, "div");
+                doc.append_element(shadow, "span");
+                doc.append_element(shadow, "div")
+            });
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 400., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, holder).height, 100.);
+            assert_eq!(rect_of(&tree, marker).y, 111.);
+            assert_eq!(rect_of(&tree, section).height, 100.);
+            assert_eq!(rect_of(&tree, outer).height, 157.);
+            if let Some(last) = last {
+                assert_eq!(rect_of(&tree, last).y, 145.);
+            }
+        }
+    }
+
+    #[test]
+    fn inline_at_shadow_boundary_keeps_host_percentage_height_basis() {
+        let mut doc = dom::Document::new();
+        doc.quirks_mode = false;
+        let host = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, host, "style", "height:304px");
+        let shadow = doc.append_element(host, "shadow-root");
+        doc.get_mut(shadow).is_shadow_root = true;
+        let wrapper = doc.append_element(shadow, "span");
+        let grid = doc.append_element(wrapper, "div");
+        set_attr(&mut doc, grid, "style", "display:grid;height:100%");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 400., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, grid).height, 304.);
+    }
+
+    #[test]
+    fn assigned_inline_splits_inside_slot_formatting_context() {
+        let mut doc = dom::Document::new();
+        doc.quirks_mode = false;
+        let host = doc.append_element(doc.root(), "div");
+        let wrapper = doc.append_element(host, "span");
+        let list = doc.append_element(wrapper, "div");
+        set_attr(&mut doc, list, "style", "height:100%");
+        let shadow = doc.append_element(host, "shadow-root");
+        doc.get_mut(shadow).is_shadow_root = true;
+        let content = doc.append_element(shadow, "div");
+        set_attr(&mut doc, content, "style", "height:224px");
+        let slot = doc.append_element(content, "slot");
+        set_attr(&mut doc, slot, "style", "display:contents");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 400., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, list).height, 224.);
+    }
+
+    #[test]
     fn split_inline_keeps_the_block_margin_hit_target() {
         let mut doc = dom::Document::new();
         let parent = doc.append_element(doc.root(), "div");
@@ -6122,6 +6667,57 @@ mod tests {
             assert!((rect.width - expected).abs() < 0.1, "{rect:?}");
             assert!(rect.height > 32., "{rect:?}");
         }
+    }
+
+    #[test]
+    fn absolute_inline_uses_line_top_after_vertically_aligned_image() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, row, "style", "position:relative;line-height:30px");
+        let image = doc.append_element(row, "img");
+        set_attr(
+            &mut doc,
+            image,
+            "style",
+            "width:16px;height:16px;vertical-align:middle",
+        );
+        doc.append_child(row, dom::NodeData::Text("Label".into()));
+        let preview = doc.append_element(row, "img");
+        set_attr(
+            &mut doc,
+            preview,
+            "style",
+            "position:absolute;right:0;width:40px;height:30px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 280., 200., &Stub, &HashMap::new(), None);
+        assert!(rect_of(&tree, image).y > 0.);
+        assert_eq!(rect_of(&tree, preview).y, 0.);
+    }
+
+    #[test]
+    fn absolute_inline_starts_after_empty_atomic_margin_box() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, row, "style", "position:relative;line-height:17px");
+        let icon = doc.append_element(row, "div");
+        set_attr(
+            &mut doc,
+            icon,
+            "style",
+            "display:inline-block;width:20px;height:17px;margin-right:3px",
+        );
+        let title = doc.append_element(row, "div");
+        set_attr(
+            &mut doc,
+            title,
+            "style",
+            "display:inline-block;position:absolute;margin-left:12px;height:17px;width:60px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, title).x, 35.);
+        assert_eq!(rect_of(&tree, title).y, 0.);
     }
 
     #[test]
@@ -8619,7 +9215,8 @@ mod tests {
         );
         let blurred = layout_document(&doc, &styles, 800.0, 600.0, &Stub, &HashMap::new(), None);
         let caret = find_box(&focused, &|b| matches!(b.content, BoxContent::Caret)).unwrap();
-        assert_eq!(caret.dimensions.content.width, 2.0);
+        assert_eq!(caret.dimensions.content.width, 1.0);
+        assert_eq!(caret.dimensions.margin_box().width, 0.0);
         let focused_rect = node_rects(&focused, &doc, &styles)[&input.0];
         assert_eq!(focused_rect, node_rects(&blurred, &doc, &styles)[&input.0]);
         assert_eq!(focused_rect.width, 300.0);

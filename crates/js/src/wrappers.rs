@@ -848,16 +848,46 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
                     let (width, height, _) = device_metrics();
                     return Ok(Value::Num(if field == "cw" { width } else { height }));
                 }
-                if matches!(field, "ow" | "oh") {
+                if matches!(field, "ow" | "oh" | "sw" | "sh") {
                     let _host = environment::enter_host(ctx);
-                    if let Some((width, height)) = node_id(ctx, &id)
-                        .and_then(|n| crate::forced_layout::isolated_size(&host_state(ctx), n))
-                    {
-                        return Ok(Value::Num(if field == "ow" { width } else { height } as f64));
+                    let state = host_state(ctx);
+                    if let Some(n) = node_id(ctx, &id) {
+                        let offset = matches!(field, "ow" | "oh");
+                        if offset {
+                            if let Some((width, height)) =
+                                crate::forced_layout::isolated_size(&state, n)
+                            {
+                                let size = if field == "ow" { width } else { height };
+                                return Ok(Value::Num(size.round() as f64));
+                            }
+                        }
+                        // Border-box sizes and viewport overflow are already in
+                        // the layout snapshot. Neither needs offsetParent styles.
+                        if offset || environment::scroll::viewport_owner(ctx, n) {
+                            crate::forced_layout::ensure_layout_fresh(&state);
+                            if let Some(&(_, _, w, h)) = state.layout_rects.borrow().get(&n.0) {
+                                let size = match field {
+                                    "ow" => w,
+                                    "oh" => h,
+                                    "sw" => state.doc_width.get().max(w),
+                                    _ => state.doc_height.get().max(h),
+                                }
+                                .round();
+                                // Keep the existing document/body fallback for zero sizes.
+                                if size != 0. {
+                                    return Ok(Value::Num(size as f64));
+                                }
+                            }
+                        }
                     }
                 }
                 let metrics = host_get(ctx, "__elemMetrics");
-                let metrics = ctx.invoke(metrics, Value::Undefined, std::slice::from_ref(&id))?;
+                let overflow = matches!(field, "sw" | "sh");
+                let metrics = ctx.invoke(
+                    metrics,
+                    Value::Undefined,
+                    &[id.clone(), Value::Bool(overflow)],
+                )?;
                 let value = if metrics.as_obj().is_some() {
                     ctx.member_get(&metrics, field)?
                 } else if field == "op" {
@@ -875,7 +905,12 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
                 if matches!(field, "ot" | "ol") {
                     return environment::scroll::sticky(ctx, &this, field == "ot", value);
                 }
-                if value.as_num_opt() == Some(0.) && matches!(field, "ow" | "sw" | "oh" | "sh") {
+                if value.as_num_opt() == Some(0.)
+                    && matches!(field, "ow" | "oh" | "sw" | "sh")
+                    && (!matches!(field, "sw" | "sh")
+                        || node_id(ctx, &id)
+                            .is_some_and(|n| environment::scroll::viewport_owner(ctx, n)))
+                {
                     for key in ["__documentElementId", "__bodyId"] {
                         let root = host_get(ctx, key);
                         if ctx.invoke(root, Value::Undefined, &[])?.as_num_opt() == id.as_num_opt()

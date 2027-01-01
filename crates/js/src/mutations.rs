@@ -374,7 +374,7 @@ fn variadic(ctx: &mut Ctx, n: NodeId, op: &str, args: &[Value]) -> Js {
     insert(ctx, &state, p, node, before)?;
     Ok(Undefined)
 }
-fn clone_node(ctx: &mut Ctx, n: NodeId, deep: bool) -> Js {
+fn clone_node(ctx: &mut Ctx, source: &Value, n: NodeId, deep: bool) -> Js {
     let raw = call(ctx, "__cloneNode", &[number(n), Bool(deep)])?;
     let Some(new) = wrappers::node_id(ctx, &raw) else {
         return Ok(Null);
@@ -400,7 +400,14 @@ fn clone_node(ctx: &mut Ctx, n: NodeId, deep: bool) -> Js {
     }
     notify(ctx, "__scriptCloneState", &[number(n), raw])?;
     let clone = creation::document::wrap(ctx, new)?;
-    environment::custom::upgrade_builtins(ctx, new)?;
+    let owner = call(ctx, "__ownerDocumentOf", std::slice::from_ref(source))?;
+    let doc = ctx.member_get(&ctx.global_this(), "document")?;
+    if ctx.values_strict_equal(&owner, &doc) {
+        // Run upgrade reactions before callers can bind properties to the clone.
+        notify(ctx, "__ceOnImport", &[number(new)])?;
+    } else {
+        wrappers::hidden(ctx, &clone, "__creationDocument", owner)?;
+    }
     Ok(clone)
 }
 // A blank frame shares the parent arena, but nodes created there retain
@@ -562,7 +569,7 @@ fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value], realm: HandleReal
         }
         "cloneNode" => {
             let deep = other.boolean_value(ctx);
-            clone_node(ctx, n, deep)
+            clone_node(ctx, &obj, n, deep)
         }
         "append" | "prepend" | "replaceChildren" | "before" | "after" | "replaceWith"
         | "remove" => variadic(ctx, n, op, args),

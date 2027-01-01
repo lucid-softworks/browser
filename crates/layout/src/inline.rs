@@ -28,6 +28,8 @@ pub(crate) fn layout_inline_children(
     floats: Option<&FloatCtx>,
 ) -> f32 {
     let content = boxx.dimensions.content;
+    boxx.last_line_end = None;
+    boxx.middle_baseline = None;
     // Vertical writing modes (geometry only): the inline axis runs top-to-bottom and the block axis
     // (line stacking) runs horizontally — so the inline/block extents map to the physical height/width
     // *swapped* from horizontal text. We reuse the same line breaking, then map the result to physical
@@ -149,10 +151,13 @@ pub(crate) fn layout_inline_children(
 
     // Let the last line use its full width until we know content is hidden.
     // Remember the last legal break that also leaves room for the ellipsis.
-    let limit = style_of(boxx, styles)
-        .and_then(|cs| cs.line_clamp)
-        .filter(|&n| n > 0)
-        .map_or(usize::MAX, |n| n as usize);
+    let limit = if matches!(boxx.content, BoxContent::Anonymous) {
+        ctx.parent_line_clamp
+    } else {
+        style_of(boxx, styles).and_then(|cs| cs.line_clamp)
+    }
+    .filter(|&n| n > 0)
+    .map_or(usize::MAX, |n| n as usize);
     let wrap_width = if !vertical
         && text_indent == 0.
         && limit == usize::MAX
@@ -382,8 +387,50 @@ pub(crate) fn layout_inline_children(
         lines.truncate(limit);
         let line = &mut lines[limit - 1];
         let indent = if limit == 1 { text_indent } else { 0. };
-        if line.width + ellipsis_width > band(line.top).1 - indent {
-            let (count, width, height, max_font_size) = last_break;
+        let available = band(line.top).1 - indent - ellipsis_width;
+        if line.width > available {
+            let (mut count, mut width, mut height, mut max_font_size) = last_break;
+            // The clamp marker can cut through a word even when normal
+            // wrapping cannot. Keep the original space and inline offset
+            // only when at least one complete grapheme still fits.
+            if let Some((
+                InlineItem::Word {
+                    text,
+                    style,
+                    trailing,
+                    ..
+                },
+                x,
+            )) = line.items.get_mut(count)
+            {
+                let ends: Vec<_> = crate::grapheme_indices(text)
+                    .map(|(start, cluster)| start + cluster.len())
+                    .collect();
+                let measure = |end| {
+                    run_width(
+                        measurer,
+                        &text[..end],
+                        style.font_size,
+                        style.font_weight,
+                        style.letter_spacing,
+                        style.font_family.as_deref(),
+                    )
+                };
+                let fits = ends.partition_point(|&end| *x + measure(end) <= available);
+                if fits > 0 {
+                    let end = ends[fits - 1];
+                    width = *x + measure(end);
+                    text.truncate(end);
+                    *trailing = 0.;
+                    count += 1;
+                    height = height
+                        .max(style.line_height.unwrap_or_else(|| {
+                            measurer.line_height(style.font_size, style.font_family.as_deref())
+                        }))
+                        .max(text_strut);
+                    max_font_size = max_font_size.max(style.font_size);
+                }
+            }
             line.items.truncate(count);
             line.width = width;
             line.height = height;
@@ -489,6 +536,7 @@ pub(crate) fn layout_inline_children(
         y += (content.height - lines_height).max(0.) / 2.;
     }
     let mut total_h = 0.0f32;
+    let single_line = lines.len() <= 1;
     for (line_idx, line) in lines.into_iter().enumerate() {
         let first_child = new_children.len();
         let line_font = if line.max_font_size > 0.0 {
@@ -550,6 +598,23 @@ pub(crate) fn layout_inline_children(
             TextAlignLocal::Right => start + indent + (line_avail - line.width).max(0.0),
         };
 
+        if single_line {
+            for (index, empty) in &mut spans.empty {
+                let rect = &mut empty.dimensions.content;
+                rect.x = line_x
+                    + line
+                        .items
+                        .get(*index)
+                        .map_or(line.width, |(_, offset)| *offset);
+                rect.height = measurer
+                    .font_box_height(empty.style.font_size, empty.style.font_family.as_deref())
+                    .unwrap_or(empty.style.font_size);
+                rect.y = y + ((text_lh - rect.height) * 0.5).floor();
+            }
+        }
+        if !line.items.is_empty() {
+            boxx.last_line_end = Some((line_x + line.width - content.x, y - content.y));
+        }
         // Keep the source node for hit testing and split runs when a pseudo-element
         // changes the paint style within one text node. The first word's offset
         // already includes any preceding space.
@@ -557,6 +622,7 @@ pub(crate) fn layout_inline_children(
         // A "run" accumulates the words' joined text, the run's start x offset (line-relative),
         // its node, the paint style of its first word, and the font size to measure at.
         struct Run {
+            underline_leading: f32,
             text: String,
             start_off: f32,
             node: Option<dom::NodeId>,
@@ -589,6 +655,10 @@ pub(crate) fn layout_inline_children(
                 );
                 let mut tb =
                     LayoutBox::new(BoxContent::Text(text), Rc::unwrap_or_clone(r.style), r.node);
+                tb.style.underline_leading = r.underline_leading;
+                tb.inline_font_box = measurer
+                    .font_box_height(run_fs, tb.style.font_family.as_deref())
+                    .map(|height| (((text_lh - height) * 0.5).floor(), height));
                 tb.dimensions.content = Rect {
                     x: line_x + r.start_off,
                     y: y + text_offset + voff,
@@ -615,8 +685,24 @@ pub(crate) fn layout_inline_children(
                             r.text.push_str(&text);
                         }
                         _ => {
+                            let mut underline_leading = 0.;
+                            if leads_space
+                                && style.underline
+                                && run.as_ref().is_some_and(|r| r.style.underline)
+                            {
+                                let space = run_width(
+                                    measurer,
+                                    " ",
+                                    style.font_size,
+                                    style.font_weight,
+                                    style.letter_spacing,
+                                    style.font_family.as_deref(),
+                                );
+                                underline_leading = space;
+                            }
                             flush(&mut run, &mut new_children);
                             run = Some(Run {
+                                underline_leading,
                                 // A run's first word never carries a leading space: `start_off`
                                 // already positions it past any preceding one.
                                 text,
@@ -661,12 +747,21 @@ pub(crate) fn layout_inline_children(
         }
         flush(&mut run, &mut new_children);
         let placed = &mut new_children[first_child..];
-        let lh = align_inline_blocks(placed, lh, boxx, styles);
+        let middle_baseline = (half_middle > 0.).then(|| {
+            let s = &boxx.style;
+            middle + measurer.x_height(s.font_size, s.font_weight, s.font_family.as_deref()) * 0.5
+        });
+        boxx.middle_baseline = middle_baseline.map(|baseline| y - content.y + baseline);
+        let lh = align_inline_blocks(placed, lh, boxx, styles, measurer, middle_baseline);
         // A named anchor next to a tall image sits on the text baseline.
         // A line containing only an empty anchor must not push later content down.
         let only_anchors = !placed.is_empty() && placed.iter().all(|b| b.empty_anchor);
         for anchor in placed.iter_mut().filter(|b| b.empty_anchor) {
-            anchor.dimensions.content.height = anchor.style.font_size;
+            anchor.dimensions.content.height = if only_anchors {
+                0.
+            } else {
+                anchor.style.font_size
+            };
             anchor.dimensions.content.y = y + if only_anchors {
                 0.
             } else {
@@ -724,6 +819,21 @@ pub(crate) fn layout_inline_children(
             };
         }
     }
+    if single_line {
+        for (_, mut empty) in spans.empty {
+            if total_h == 0. {
+                // No line box was generated. CSSOM still exposes a zero-size
+                // rectangle at the insertion point in normal flow.
+                empty.dimensions.content = Rect {
+                    x: content.x,
+                    y: content.y,
+                    width: 0.,
+                    height: 0.,
+                };
+            }
+            new_children.push(empty);
+        }
+    }
     boxx.children = new_children;
     total_h
 }
@@ -735,6 +845,8 @@ fn align_inline_blocks(
     height: f32,
     parent: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+    middle_baseline: Option<f32>,
 ) -> f32 {
     let inline_block = |b: &LayoutBox| {
         matches!(b.content, BoxContent::Block | BoxContent::Inline)
@@ -748,7 +860,14 @@ fn align_inline_blocks(
         .iter()
         .any(|b| matches!(b.content, BoxContent::Text(_)) && b.style.font_size > 0.);
     if !line.iter().any(|b| {
-        matches!(b.style.vertical_align, style::VerticalAlign::Raise(_))
+        matches!(
+            b.style.vertical_align,
+            style::VerticalAlign::Raise(_)
+                | style::VerticalAlign::TextTop
+                | style::VerticalAlign::TextBottom
+        ) || (display_of(b, styles) == style::Display::InlineFlex
+            && b.style.vertical_align == style::VerticalAlign::Baseline
+            && !matches!(b.content, BoxContent::Text(_)))
             || (inline_block(b) && !b.children.is_empty())
             || (matches!(b.content, BoxContent::Image(_))
                 && (mixed
@@ -760,24 +879,93 @@ fn align_inline_blocks(
         return height;
     }
     // Baseline-aligned atomic boxes share the line with the parent font strut.
-    let mut ascent = crate::flex::text_baseline(parent);
-    let mut descent = parent.style.line_height.unwrap_or(parent.style.font_size) - ascent;
+    // text-top and text-bottom refer to the parent font box, excluding line leading.
+    let s = &parent.style;
+    let fs = s.font_size;
+    let family = s.font_family.as_deref();
+    let metrics = measurer
+        .text_metrics("", fs, s.font_weight, family)
+        .filter(|m| m.ascent > 0.);
+    let strut = s.line_height.unwrap_or_else(|| {
+        if metrics.is_some() {
+            measurer.line_height(fs, family)
+        } else {
+            fs
+        }
+    });
+    let measured = metrics.is_some();
+    let (above, below) = metrics
+        .map(|m| (m.ascent.round(), m.descent.round()))
+        .unwrap_or((fs * 0.8, fs * 0.2));
+    let baseline = if measured {
+        above + ((strut - above - below) * 0.5).floor()
+    } else {
+        crate::flex::text_baseline(parent)
+    };
+    // Use the same font strut for text in a flex item and adjacent runs.
+    let line_baseline = |b: &LayoutBox| {
+        if b.style.font_size == fs && b.style.font_family == s.font_family && measured {
+            let lh = b
+                .style
+                .line_height
+                .unwrap_or_else(|| measurer.line_height(fs, family));
+            above + ((lh - above - below) * 0.5).floor()
+        } else {
+            crate::flex::text_baseline(b)
+        }
+    };
+    let mut ascent = middle_baseline.unwrap_or(baseline);
+    let mut descent = strut - baseline;
     let mut aligned = Vec::new();
     for b in line {
-        let raise = match b.style.vertical_align {
-            style::VerticalAlign::Baseline => 0.,
-            style::VerticalAlign::Raise(px) => px,
+        let mb = b.dimensions.margin_box();
+        let own_baseline = || {
+            if display_of(b, styles) == style::Display::InlineFlex
+                && !matches!(b.content, BoxContent::Text(_))
+            {
+                // Inline flex containers export their first flex baseline.
+                crate::flex::flex_item_baseline(b, false, false, styles, &line_baseline)
+            } else if inline_block(b) && !b.style.clips_overflow {
+                b.middle_baseline
+                    .map(|v| v + b.dimensions.content.y - mb.y)
+                    .or_else(|| {
+                        // The final text line uses the same rounded font extents
+                        // as its parent, even if its leading differs.
+                        let last = b.children.last()?;
+                        if !matches!(last.content, BoxContent::Text(_))
+                            || last.style.font_size != fs
+                            || last.style.font_family != s.font_family
+                        {
+                            return None;
+                        }
+                        let lh = last
+                            .style
+                            .line_height
+                            .unwrap_or(last.dimensions.content.height);
+                        Some(
+                            last.dimensions.content.y - mb.y
+                                + above
+                                + ((lh - above - below) * 0.5).floor(),
+                        )
+                    })
+                    .or_else(|| {
+                        crate::flex::measured_line_baseline(b, u32::MAX, styles, &line_baseline)
+                            .map(|y| y - mb.y)
+                    })
+                    .unwrap_or(mb.height)
+            } else if matches!(b.content, BoxContent::Text(_)) {
+                line_baseline(b)
+            } else {
+                mb.height
+            }
+        };
+        let baseline = match b.style.vertical_align {
+            style::VerticalAlign::TextTop => above,
+            style::VerticalAlign::TextBottom => mb.height - below,
+            style::VerticalAlign::Baseline => own_baseline(),
+            style::VerticalAlign::Raise(px) => own_baseline() + px,
             _ => continue,
         };
-        let mb = b.dimensions.margin_box();
-        let baseline = if inline_block(b) && !b.style.clips_overflow {
-            nth_line_baseline(b, u32::MAX, styles).map_or(mb.height, |y| y - mb.y)
-        } else if matches!(b.content, BoxContent::Text(_)) {
-            crate::flex::text_baseline(b)
-        } else {
-            mb.height
-        };
-        let baseline = baseline + raise;
         ascent = ascent.max(baseline);
         let h = if matches!(b.content, BoxContent::Text(_)) {
             let text_height = b.style.line_height.unwrap_or(b.style.font_size);
@@ -1060,6 +1248,8 @@ pub(crate) enum TextAlignLocal {
 
 #[derive(Default)]
 struct InlineSpans {
+    // Preserve empty inline positions without introducing line-break opportunities.
+    empty: Vec<(usize, LayoutBox)>,
     soft_breaks: std::collections::HashSet<usize>,
     has_nowrap: bool,
     pointer_parent: Option<dom::NodeId>,
@@ -1232,7 +1422,20 @@ fn collect_inline_items(
                 // still resolve against the containing block's definite height.
                 height: cb_height,
             };
-            layout_block(&mut child, containing, ctx, styles, measurer);
+            // A flex measurement normally skips final descendant layout.
+            // Baseline alignment needs the first item's actual fragments.
+            let atomic_ctx = if ctx.measuring_flex
+                && display_of(&child, styles) == style::Display::InlineFlex
+                && child.style.vertical_align == style::VerticalAlign::Baseline
+            {
+                Ctx {
+                    measuring_flex: false,
+                    ..ctx
+                }
+            } else {
+                ctx
+            };
+            layout_block(&mut child, containing, atomic_ctx, styles, measurer);
             // CSS 2.2 §10.3.9–10.3.10: inline-level auto margins are zero.
             // Undo block centering before measuring the line. Placement below
             // translates the whole subtree from its resulting margin box.
@@ -1411,6 +1614,12 @@ fn collect_inline_items(
                         d.margin.top = -d.padding.top - d.border.top;
                         d.margin.bottom = -d.padding.bottom - d.border.bottom;
                         out.push(InlineItem::Atomic(Box::new(child)));
+                    } else if child.node.is_some()
+                        && d.padding == Edges::default()
+                        && d.margin == Edges::default()
+                        && d.border == Edges::default()
+                    {
+                        spans.empty.push((start, child));
                     }
                     continue;
                 }
@@ -1484,9 +1693,18 @@ fn collect_inline_items(
                 out.push(InlineItem::Atomic(Box::new(child)));
             }
             BoxContent::Caret => {
-                // The focused-field caret: an atomic, pre-sized thin bar. Like an image, give it a
-                // well-formed margin box at a tentative origin, then flow it inline so it sits
-                // right after the value text (its top margin centers it on the line).
+                // The caret spans the font box. Split even negative leading
+                // between the margins so it does not change the line advance.
+                let fs = child.style.font_size;
+                let family = child.style.font_family.as_deref();
+                let line = child
+                    .style
+                    .line_height
+                    .unwrap_or_else(|| measurer.line_height(fs, family));
+                let height = measurer.font_box_height(fs, family).unwrap_or(fs).max(1.);
+                child.dimensions.content.height = height;
+                child.dimensions.margin.top = (line - height) * 0.5;
+                child.dimensions.margin.bottom = child.dimensions.margin.top;
                 let containing = Rect {
                     x: 0.0,
                     y: 0.0,

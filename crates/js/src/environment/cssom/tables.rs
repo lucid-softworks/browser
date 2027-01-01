@@ -200,6 +200,8 @@ pub(super) const SERIALIZE_SHORTHANDS: &[&str] = &[
 ];
 pub(super) const KNOWN_PROPERTIES: &[&str] = &[
     "-webkit-appearance",
+    "-webkit-box-orient",
+    "-webkit-line-clamp",
     "-webkit-mask",
     "-webkit-mask-image",
     "accent-color",

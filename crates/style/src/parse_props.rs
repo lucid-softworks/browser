@@ -7,7 +7,15 @@ use crate::*;
 /// known. Other functional values (`counter(...)`, `url(...)`, multiple tokens, …) are simplified
 /// to an empty string (a box with no text).
 pub(crate) fn parse_content(val: &str) -> Option<String> {
-    let v = val.trim();
+    // Only the content before a top-level slash is painted. Quoted
+    // slashes and URL path separators belong to the content itself.
+    let parts;
+    let v = if val.contains('/') {
+        parts = css::split_top_level(val, '/');
+        parts[0].trim()
+    } else {
+        val.trim()
+    };
     let lower = v.to_ascii_lowercase();
     if lower == "none" || lower == "normal" {
         return None;
@@ -131,7 +139,10 @@ pub(crate) fn parse_size_constraint(val: &str, font_size: f32) -> Option<SizeCon
 /// Keep percentage padding separate until layout knows the containing width.
 /// Expand shorthands before committing so one invalid side rejects the rule.
 pub(crate) fn apply_padding(style: &mut ComputedStyle, prop: &str, val: &str) {
-    let parts = tokenize_paren_aware(val);
+    // Padding is non-inherited. Reset the absolute and percentage components together.
+    let reset =
+        val.trim().eq_ignore_ascii_case("initial") || val.trim().eq_ignore_ascii_case("unset");
+    let parts = tokenize_paren_aware(if reset { "0" } else { val });
     let sides: &[usize] = match prop {
         "padding" => &[0, 1, 2, 3],
         "padding-block" => &[0, 2],
@@ -239,7 +250,7 @@ pub(crate) fn apply_text_decoration(style: &mut ComputedStyle, val: &str) {
     }
 }
 
-/// Parse `border-radius` (1–4 values). We take the *first* radius and use it uniformly (per-corner
+/// Parse the uniform radius after handling multi-length values (mixed percentages
 /// and elliptical `/` syntax are simplified away). `%` resolves to `None` here (can't resolve
 /// without box size) → falls back to 0; px/unitless resolve directly.
 pub(crate) fn parse_border_radius(val: &str) -> Option<f32> {
@@ -394,6 +405,7 @@ pub(crate) fn parse_mask(val: &str) -> Option<MaskImage> {
 
 /// A validated single background layer. Omitted components take their initial values.
 pub(crate) struct BgShorthand {
+    pub origin: Option<String>,
     pub clip: Option<String>,
     pub fixed: bool,
     pub color: Option<String>,
@@ -483,7 +495,23 @@ pub(crate) fn parse_background_shorthand(
             .iter_mut()
             .filter_map(|l| l.gradient.take())
             .collect();
+        let origins = layers.iter().any(|l| l.origin.is_some()).then(|| {
+            layers
+                .iter()
+                .map(|l| l.origin.as_deref().unwrap_or("padding-box"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
+        let clips = layers.iter().any(|l| l.clip.is_some()).then(|| {
+            layers
+                .iter()
+                .map(|l| l.clip.as_deref().unwrap_or("border-box"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
         let mut front = layers.remove(0);
+        front.origin = origins;
+        front.clip = clips;
         front.gradient = Some(Gradient::Layers(gradients));
         front.color = color;
         return Some(front);
@@ -513,8 +541,7 @@ fn parse_background_layer(
     let mut position = Vec::new();
     let mut size = None;
     let mut attachment = None;
-    let mut boxes = 0;
-    let mut clip = None;
+    let mut boxes = Vec::new();
     let mut tokens = tokenize_paren_aware(spaced).into_iter().peekable();
     let mut in_position = false;
     while let Some(token) = tokens.next() {
@@ -538,12 +565,7 @@ fn parse_background_layer(
             "scroll" | "fixed" | "local" if attachment.is_none() => {
                 attachment = Some(lower == "fixed")
             }
-            "border-box" | "padding-box" | "content-box" if boxes < 2 => {
-                boxes += 1;
-                // A single visual box sets both origin and clip. With two,
-                // the second one specifies the clipping area.
-                clip = Some(lower);
-            }
+            "border-box" | "padding-box" | "content-box" if boxes.len() < 2 => boxes.push(lower),
             "/" if after_position && size.is_none() => {
                 let mut value = tokens.next()?.to_ascii_lowercase();
                 if !matches!(value.as_str(), "cover" | "contain") {
@@ -597,7 +619,8 @@ fn parse_background_layer(
         _ => return None,
     }
     Some(BgShorthand {
-        clip,
+        origin: boxes.first().cloned(),
+        clip: boxes.pop(),
         fixed: attachment.unwrap_or(false),
         color,
         url,
@@ -858,7 +881,7 @@ pub(crate) fn parse_gradient(
 
     // The first part may be a direction/angle (linear) or a shape/size/position prelude (radial)
     // rather than a color stop. Detect by checking whether it parses as a color stop.
-    let mut angle_deg = 180.0_f32; // default: to bottom
+    let mut direction = LinearDirection::Angle(180.0); // default: to bottom
     let first_lower = parts[0].to_ascii_lowercase();
     let ellipse = percentage_ellipse(&first_lower);
     let mut from = 0.;
@@ -882,8 +905,8 @@ pub(crate) fn parse_gradient(
         first_lower.starts_with("to ") || parse_angle_deg(&first_lower).is_some()
     };
     if first_is_prelude {
-        if !is_radial {
-            angle_deg = parse_linear_direction(&first_lower).unwrap_or(180.0);
+        if !is_radial && conic.is_none() {
+            direction = parse_linear_direction(&first_lower)?;
         }
         parts.remove(0);
     }
@@ -968,7 +991,14 @@ pub(crate) fn parse_gradient(
     } else if is_radial {
         Some(Gradient::Radial { stops, ellipse })
     } else {
-        Some(Gradient::Linear { angle_deg, stops })
+        Some(match direction {
+            LinearDirection::Angle(angle_deg) => Gradient::Linear { angle_deg, stops },
+            LinearDirection::Corner { right, bottom } => Gradient::LinearCorner {
+                right,
+                bottom,
+                stops,
+            },
+        })
     }
 }
 
@@ -983,38 +1013,29 @@ pub(crate) fn strip_func<'a>(lower: &str, v: &'a str, name: &str) -> Option<&'a 
     }
 }
 
-/// Parse a linear-gradient direction (`to right`, `to top left`, or an angle) into degrees in the
-/// CSS convention (0=to top, 90=to right, 180=to bottom, 270=to left).
-pub(crate) fn parse_linear_direction(s: &str) -> Option<f32> {
-    let s = s.trim();
-    if let Some(rest) = s.strip_prefix("to ") {
-        let mut to_top = false;
-        let mut to_bottom = false;
-        let mut to_left = false;
-        let mut to_right = false;
-        for kw in rest.split_whitespace() {
-            match kw {
-                "top" => to_top = true,
-                "bottom" => to_bottom = true,
-                "left" => to_left = true,
-                "right" => to_right = true,
-                _ => {}
-            }
+enum LinearDirection {
+    Angle(f32),
+    Corner { right: bool, bottom: bool },
+}
+
+fn parse_linear_direction(s: &str) -> Option<LinearDirection> {
+    let Some(rest) = s.trim().strip_prefix("to ") else {
+        return parse_angle_deg(s.trim()).map(LinearDirection::Angle);
+    };
+    let (mut right, mut bottom) = (None, None);
+    for word in rest.split_whitespace() {
+        match word {
+            "left" | "right" if right.is_none() => right = Some(word == "right"),
+            "top" | "bottom" if bottom.is_none() => bottom = Some(word == "bottom"),
+            _ => return None,
         }
-        let deg = match (to_top, to_bottom, to_left, to_right) {
-            (true, _, false, false) => 0.0,
-            (false, true, false, false) => 180.0,
-            (false, false, true, false) => 270.0,
-            (false, false, false, true) => 90.0,
-            (true, _, false, true) => 45.0,
-            (true, _, true, false) => 315.0,
-            (false, true, false, true) => 135.0,
-            (false, true, true, false) => 225.0,
-            _ => 180.0,
-        };
-        return Some(deg);
     }
-    parse_angle_deg(s)
+    Some(match (right, bottom) {
+        (Some(right), Some(bottom)) => LinearDirection::Corner { right, bottom },
+        (Some(right), None) => LinearDirection::Angle(if right { 90. } else { 270. }),
+        (None, Some(bottom)) => LinearDirection::Angle(if bottom { 180. } else { 0. }),
+        _ => return None,
+    })
 }
 
 /// Remove one trailing gradient position, keeping percentages and pixels
@@ -1491,65 +1512,35 @@ pub(crate) fn transform_functions(s: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Parse `transform-origin` into (x, y) fractions of the box size. Supports keywords
-/// (`left`/`right`/`top`/`bottom`/`center`) and percentages; px values are approximated as a
-/// fraction of an assumed 200px box (best-effort). Default (0.5, 0.5).
-pub(crate) fn parse_transform_origin(val: &str) -> (f32, f32) {
-    let toks: Vec<String> = val
-        .split_whitespace()
-        .map(|t| t.to_ascii_lowercase())
-        .collect();
-    let mut x = 0.5;
-    let mut y = 0.5;
-    let resolve = |t: &str, _horizontal: bool| -> Option<f32> {
-        match t {
-            "left" | "top" => Some(0.0),
-            "right" | "bottom" => Some(1.0),
-            "center" => Some(0.5),
-            _ => {
-                if let Some(p) = t.strip_suffix('%') {
-                    p.trim().parse::<f32>().ok().map(|v| v / 100.0)
-                } else {
-                    parse_length(t).map(|px| px / 200.0)
-                }
+/// Keep lengths separate from percentages until the reference box is known.
+pub(crate) fn parse_transform_origin(val: &str, font_size: f32) -> TransformOrigin {
+    let value = val.to_ascii_lowercase();
+    let mut tokens = value.split_whitespace();
+    let mut x = tokens.next().unwrap_or("center");
+    let mut y = tokens.next().unwrap_or("center");
+    if (matches!(x, "top" | "bottom") && matches!(y, "left" | "right" | "center"))
+        || (x == "center" && matches!(y, "left" | "right"))
+    {
+        std::mem::swap(&mut x, &mut y);
+    }
+    let resolve = |token: &str| match token {
+        "left" | "top" => (0., 0.),
+        "right" | "bottom" => (1., 0.),
+        "center" => (0.5, 0.),
+        _ => {
+            if let Some(p) = parse_percent(token) {
+                (p / 100., 0.)
+            } else if let Some(px) = parse_length_fs(token, font_size) {
+                (0., px)
+            } else {
+                (0.5, 0.)
             }
         }
     };
-    // Keywords can appear in either order; handle the common 1-2 token forms positionally,
-    // promoting vertical keywords to y.
-    match toks.len() {
-        1 => {
-            let t = &toks[0];
-            if t == "top" || t == "bottom" {
-                if let Some(v) = resolve(t, false) {
-                    y = v;
-                }
-            } else if let Some(v) = resolve(t, true) {
-                x = v;
-            }
-        }
-        n if n >= 2 => {
-            // Detect swapped order (e.g. "top left").
-            let (a, b) = (&toks[0], &toks[1]);
-            let a_vert = a == "top" || a == "bottom";
-            let b_horiz = b == "left" || b == "right";
-            if (a_vert && (b_horiz || b == "center")) || (a == "center" && b_horiz) {
-                if let Some(v) = resolve(a, false) {
-                    y = v;
-                }
-                if let Some(v) = resolve(b, true) {
-                    x = v;
-                }
-            } else {
-                if let Some(v) = resolve(a, true) {
-                    x = v;
-                }
-                if let Some(v) = resolve(b, false) {
-                    y = v;
-                }
-            }
-        }
-        _ => {}
+    let (fx, dx) = resolve(x);
+    let (fy, dy) = resolve(y);
+    TransformOrigin {
+        fraction: (fx, fy),
+        offset: (dx, dy),
     }
-    (x, y)
 }

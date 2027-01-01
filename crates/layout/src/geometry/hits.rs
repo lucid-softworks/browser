@@ -7,6 +7,7 @@ type Point = (f32, f32);
 type Corners = [Point; 4];
 
 enum Shape {
+    Axis(Rect, bool),
     Box(Rect, Corners),
     Ellipse(Point, Point),
     Path(Vec<Vec<Point>>, bool),
@@ -154,6 +155,13 @@ impl Shape {
         let ellipse =
             |dx: f32, dy: f32, rx: f32, ry: f32| (dx / rx).powi(2) + (dy / ry).powi(2) <= 1.;
         match self {
+            Self::Axis(r, horizontal) => {
+                if *horizontal {
+                    x >= r.x && x < r.x + r.width
+                } else {
+                    y >= r.y && y < r.y + r.height
+                }
+            }
             Self::Box(r, corners) => {
                 let (left, top, right, bottom) =
                     (x - r.x, y - r.y, r.x + r.width - x, r.y + r.height - y);
@@ -241,7 +249,7 @@ impl HitRegions {
                 clip = push(clip, path);
             }
             let corners = extras
-                .and_then(|e| e.corner_radii.as_deref())
+                .and_then(|e| e.hit_corner_radii.as_deref())
                 .map(|radii| {
                     radii.each_ref().map(|s| {
                         let (u, v) = s.split_once(' ').unwrap_or((s, s));
@@ -269,7 +277,10 @@ impl HitRegions {
             if let Some(id) = b.node.filter(|_| b.style.accepts_pointer_events()) {
                 add(id, border, corners);
             }
-            if b.style.clips_overflow {
+            let axes = b.style.overflow_clip_axes();
+            if axes[0] != axes[1] {
+                clip = push(clip, Shape::Axis(b.dimensions.padding_box(), axes[0]));
+            } else if axes[0] {
                 let padding = b.dimensions.padding_box();
                 let edge = b.dimensions.border;
                 let sides = [

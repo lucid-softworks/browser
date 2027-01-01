@@ -396,25 +396,8 @@ pub(crate) fn join_url(base: &str, href: &str) -> String {
 
 /// The document's base URL: the first `<base href>` resolved against the page URL, else the page URL.
 pub(crate) fn document_base_url(doc: &dom::Document, page_url: &str) -> String {
-    fn find(doc: &dom::Document, id: dom::NodeId) -> Option<String> {
-        if let dom::NodeData::Element(e) = &doc.get(id).data {
-            if e.tag.eq_ignore_ascii_case("base") {
-                if let Some(h) = e.attrs.get("href") {
-                    if !h.trim().is_empty() {
-                        return Some(h.trim().to_string());
-                    }
-                }
-            }
-        }
-        for &c in &doc.get(id).children {
-            if let Some(h) = find(doc, c) {
-                return Some(h);
-            }
-        }
-        None
-    }
-    match find(doc, doc.root()) {
-        Some(href) if !page_url.is_empty() => join_url(page_url, &href),
+    match doc.base_href() {
+        Some(href) if !page_url.is_empty() => join_url(page_url, href),
         _ => page_url.to_string(),
     }
 }
@@ -677,9 +660,7 @@ pub(crate) fn collect_author_sheets(
         if applies && !e.css.trim().is_empty() {
             linked.sources.push(SheetSource {
                 import_media: e.import_media,
-                shadow_root: doc
-                    .containing_shadow_root(dom::NodeId(e.seq))
-                    .map(|id| id.0),
+                shadow_root: doc.stylesheet_root(dom::NodeId(e.seq)).map(|id| id.0),
                 css: e.css,
                 base: e.base,
                 media: e.media,
@@ -1281,26 +1262,27 @@ fn reversed_scroll_axes(style: &style::ComputedStyle) -> ((bool, bool), (bool, b
     ((leftward, upward), placed_from_end)
 }
 
-/// `__elemMetrics(id) -> { ow, oh, ot, ol, op, sw, sh } | null`
+/// `__elemMetrics(id, includeOverflow = true) -> { ow, oh, ot, ol, op, sw, sh } | null`
 ///
 /// Box metrics for `offsetWidth/Height/Top/Left`, `clientWidth/Height`, `scrollWidth/Height`:
-/// - `ow`/`oh` = border-box width/height (offsetWidth/Height; clientWidth/Height ≈ same — we do
-///   not subtract borders/scrollbars).
+/// - `ow`/`oh` = border-box dimensions. Client dimensions exclude borders.
 /// - `ot`/`ol` = layout offsets, `op` = offset parent node id or -1.
 /// - `sw`/`sh` = the union of the element's client box and laid-out descendant border boxes.
-///   The document root / `<html>` / `<body>` use the full document height.
+///   The viewport owner uses the full document height. Omitted for non-scroll getters.
 /// Returns `null` when the node has no laid-out box.
 pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
     let node = arg_node(scope, &args, 0);
     let state = host_state(scope);
     crate::forced_layout::ensure_layout_fresh(&state);
     let rect = node.and_then(|n| state.layout_rects.borrow().get(&n.0).copied());
+    let overflow = !matches!(args.get(1), Value::Bool(false));
+    let path = if overflow { None } else { node };
     // Client box uses the laid-out padding box, including automatic and flex sizes.
     // `clientWidth`/`clientHeight` exclude borders/scrollbars, so they cannot reuse the border-box
     // `ow`/`oh`.
     let client_box = node.and_then(|n| {
         rect.map(|(_, _, w, h)| {
-            with_cascade_map(&state, |_doc, map| {
+            crate::style_query::with_metric_styles(&state, path, |_doc, map| {
                 map.get(&n).map_or((w, h, 0., 0.), |cs| {
                     (
                         (w - cs.border.left - cs.border.right).max(0.0).round(),
@@ -1318,7 +1300,7 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
             // No laid-out box yet (the engine hasn't re-laid-out since the style change). Synthesize
             // a border box from the cascade so reads like `clientHeight` reflect explicit sizes.
             match node.and_then(|n| {
-                with_cascade_map(&state, |_doc, map| {
+                crate::style_query::with_metric_styles(&state, path, |_doc, map| {
                     // Hidden elements generate no boxes, regardless of padding and borders.
                     map.get(&n).filter(|cs| !cs.display_none).map(|cs| {
                         let bw = cs.width.unwrap_or(0.0)
@@ -1343,8 +1325,8 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
             }
         }
     };
-    // Document-root special case: report the full page height as scrollHeight so sites that size
-    // off `documentElement.scrollHeight` / `body.scrollHeight` see the real content height.
+    // Both root elements have special offset-parent behavior. Only the
+    // scrolling element inherits the dimensions of the viewport scroll area.
     let is_root = node
         .map(|n| {
             let doc = state.doc.borrow();
@@ -1358,8 +1340,20 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
         })
         .unwrap_or(false);
     let (client_w, client_h, client_left, client_top) = client_box.unwrap_or((w, h, 0., 0.));
-    let (sw, sh) = if is_root {
+    let viewport = is_root
+        && node.is_some_and(|id| {
+            id == state.doc.borrow().root() || crate::environment::scroll::viewport_owner(scope, id)
+        });
+    // Offset and client getters never need a walk of the composed subtree.
+    // Preserve the full result for callers that request all metrics.
+    let revision = state.dom_version.get();
+    let cached = node.and_then(|id| state.scroll_extents.borrow().get(&id).copied());
+    let (sw, sh) = if !overflow {
+        (0., 0.)
+    } else if viewport {
         (state.doc_width.get().max(w), state.doc_height.get().max(h))
+    } else if let Some((_, width, height)) = cached.filter(|(version, _, _)| *version == revision) {
+        (width, height)
     } else {
         // Count a clipping box itself, then propagate only the axes on which
         // its descendants can still contribute to the owner's scrolling area.
@@ -1378,7 +1372,7 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                 .get(&owner.0)
                 .copied()
                 .unwrap_or_default();
-            with_cascade_map(&state, |doc, map| {
+            crate::style_query::with_metric_styles(&state, path, |doc, map| {
                 let container = map.get(&owner);
                 let ((leftward, upward), (placed_right, placed_bottom)) =
                     container.map(reversed_scroll_axes).unwrap_or_default();
@@ -1391,9 +1385,59 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                     )
                 });
                 let padding = container.map(|s| s.padding).unwrap_or_default();
-                let mut pending = vec![(owner, true, true, left + client_w, top + client_h)];
-                while let Some((parent, x, y, origin_x, origin_y)) = pending.pop() {
-                    for &child in &doc.get(parent).children {
+                // Walk the same composed children as layout. A slotted
+                // card can extend its inner scroller but must not bypass
+                // the clipping boundary on its way to the host.
+                let mut slots = std::collections::HashMap::new();
+                let mut roots = std::collections::HashSet::new();
+                // A positioned descendant contributes only if its containing
+                // block belongs to this subtree. Carry that fact down the
+                // composed tree, including across shadow and slot boundaries.
+                #[derive(Clone, Copy, Default)]
+                struct ContainingBlocks {
+                    absolute: bool,
+                    fixed: bool,
+                }
+                let mut pending = vec![(
+                    owner,
+                    (true, true),
+                    (left + client_w, top + client_h),
+                    true,
+                    ContainingBlocks::default(),
+                )];
+                while let Some((parent, (x, y), (origin_x, origin_y), direct, mut blocks)) =
+                    pending.pop()
+                {
+                    if let Some(cs) = map.get(&parent).filter(|_| rects.contains_key(&parent.0)) {
+                        blocks.fixed |= cs.transform.is_some()
+                            || cs.extra_properties.get("contain").is_some_and(|value| {
+                                value.split_ascii_whitespace().any(|part| {
+                                    matches!(part, "paint" | "layout" | "strict" | "content")
+                                })
+                            });
+                        blocks.absolute |= blocks.fixed || cs.position != style::Position::Static;
+                    }
+                    let node = doc.get(parent);
+                    let children = if let Some(&root) =
+                        node.children.iter().find(|&&id| doc.get(id).is_shadow_root)
+                    {
+                        &doc.get(root).children
+                    } else if matches!(&node.data, dom::NodeData::Element(el) if el.tag == "slot") {
+                        if let Some(root) = doc.containing_shadow_root(parent) {
+                            if roots.insert(root) {
+                                doc.assign_slots(root, &mut slots);
+                            }
+                        }
+                        slots.get(&parent).unwrap_or(&node.children)
+                    } else {
+                        &node.children
+                    };
+                    for &child in children {
+                        match map.get(&child).map(|s| s.position) {
+                            Some(style::Position::Absolute) if !blocks.absolute => continue,
+                            Some(style::Position::Fixed) if !blocks.fixed => continue,
+                            _ => {}
+                        }
                         let mut axes = (x, y);
                         let (mut start_x, mut start_y) = (origin_x, origin_y);
                         if let Some(&(rx, ry, rw, rh)) = rects.get(&child.0) {
@@ -1433,7 +1477,20 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                                 width = width.max(if leftward {
                                     start_x - rx
                                 } else {
-                                    rx + rw - left
+                                    let end = map
+                                        .get(&child)
+                                        .filter(|s| {
+                                            direct
+                                                && container.is_some_and(|s| s.overflow_scrollport)
+                                                && s.display == style::Display::Block
+                                                && !matches!(
+                                                    s.position,
+                                                    style::Position::Absolute
+                                                        | style::Position::Fixed
+                                                )
+                                        })
+                                        .map_or(0., |s| s.margin.right.max(0.));
+                                    rx + rw + end - left
                                 });
                             }
                             if y {
@@ -1450,12 +1507,23 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                                 axes = (x && !clips("overflow-x"), y && !clips("overflow-y"));
                             }
                         }
-                        if (axes.0 || axes.1) && !doc.get(child).children.is_empty() {
-                            pending.push((child, axes.0, axes.1, start_x, start_y));
+                        let node = doc.get(child);
+                        if (axes.0 || axes.1)
+                            && (!node.children.is_empty()
+                                || matches!(&node.data, dom::NodeData::Element(el) if el.tag == "slot"))
+                        {
+                            // A boxless wrapper forwards the direct block's
+                            // end margin to the same scrolling area.
+                            let direct = direct && !rects.contains_key(&child.0);
+                            pending.push((child, axes, (start_x, start_y), direct, blocks));
                         }
                     }
                 }
             });
+            state
+                .scroll_extents
+                .borrow_mut()
+                .insert(owner, (revision, width, height));
         }
         (width, height)
     };
@@ -1467,7 +1535,7 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
     let mut offset_parent = None;
     let (ol, ot) = {
         let rects = state.layout_rects.borrow();
-        with_cascade_map(&state, |doc, map| {
+        crate::style_query::with_metric_styles(&state, path, |doc, map| {
             let position = node.and_then(|n| map.get(&n)).map(|cs| cs.position);
             let mut cur = node
                 .filter(|_| rect.is_some() && !is_root)
@@ -1526,16 +1594,18 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
         let _ = scope.member_set(&obj, key, val);
     };
     // Viewport client sizes are handled by the native getters before layout.
-    put("ow", w);
-    put("oh", h);
+    put("ow", w.round());
+    put("oh", h.round());
     put("cw", client_w);
     put("ch", client_h);
     put("cl", client_left.round());
     put("ct", client_top.round());
-    put("ot", ot);
-    put("ol", ol);
-    put("sw", sw.round());
-    put("sh", sh.round());
+    put("ot", ot.round());
+    put("ol", ol.round());
+    if overflow {
+        put("sw", sw.round());
+        put("sh", sh.round());
+    }
     let _ = scope.member_set(
         &obj,
         "op",

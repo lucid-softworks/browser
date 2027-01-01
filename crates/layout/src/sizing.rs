@@ -14,6 +14,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) measuring_flex: bool,
     /// Logical axes for anonymous line boxes and out-of-flow static positions.
     pub(crate) parent_flow: (style::WritingMode, style::Direction),
+    /// Line limit for an anonymous run split off by positioned siblings.
+    pub(crate) parent_line_clamp: Option<u32>,
     pub(crate) positioned: Rect,
     pub(crate) fixed: Rect,
     /// Stretch nested absolute boxes only after their containing block is sized.
@@ -49,6 +51,7 @@ impl Ctx<'_> {
     ) -> Self {
         if let Some(cs) = style_of(parent, styles) {
             self.parent_flow = (cs.writing_mode, cs.direction);
+            self.parent_line_clamp = cs.line_clamp;
             if captures_fixed(cs) {
                 self.fixed = parent.dimensions.padding_box();
                 self.positioned = self.fixed;
@@ -385,4 +388,13 @@ pub(crate) fn text_indent_of(
     node.and_then(|n| styles.get(&n))
         .map(|cs| cs.text_indent)
         .unwrap_or(0.0)
+}
+
+/// Paint containment clips to the padding edge without making the element
+/// a scroll container. Both the content and strict shorthands include paint.
+pub(crate) fn contains_paint(cs: &style::ComputedStyle) -> bool {
+    cs.extra_properties.get("contain").is_some_and(|v| {
+        v.split_ascii_whitespace()
+            .any(|t| matches!(t, "content" | "strict" | "paint"))
+    })
 }

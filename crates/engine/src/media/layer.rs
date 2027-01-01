@@ -198,6 +198,7 @@ mod tests {
 
     fn picture(colors: &[[u8; 4]]) -> Arc<DecodedImage> {
         Arc::new(DecodedImage {
+            half: Default::default(),
             vector_ratio: None,
             svg_bytes: None,
             animation: None,

@@ -51,6 +51,7 @@ struct PaintState {
     /// `fill="url(#id)"` reference (gradient). Takes precedence over `fill` when the id resolves to
     /// a gradient; otherwise `fill` is the solid fallback.
     fill_url: Option<String>,
+    stroke_url: Option<String>,
     stroke_width: f32,
     fill_opacity: f32,
     stroke_opacity: f32,
@@ -76,6 +77,7 @@ impl Default for PaintState {
             }),
             stroke: None,
             fill_url: None,
+            stroke_url: None,
             stroke_width: 1.0,
             fill_opacity: 1.0,
             stroke_opacity: 1.0,
@@ -274,8 +276,14 @@ fn span(surf: &mut Surface, sx: f32, ex: f32, y: i32, sample: &impl Fn(i32, i32)
 /// Fill all segments and joins together with the same winding. This covers
 /// gaps on the outside of curves without blending translucent overlaps twice.
 fn stroke_polyline(surf: &mut Surface, pts: &[(f32, f32)], width: f32, color: Color, closed: bool) {
-    if color.a == 0 || pts.len() < 2 {
-        return;
+    if color.a != 0 {
+        fill_subpaths(surf, &stroke_outline(pts, width, closed), color, false);
+    }
+}
+
+fn stroke_outline(pts: &[(f32, f32)], width: f32, closed: bool) -> Vec<Vec<(f32, f32)>> {
+    if pts.len() < 2 {
+        return Vec::new();
     }
     let hw = width.max(0.1) / 2.0;
     let mut parts = Vec::new();
@@ -307,7 +315,7 @@ fn stroke_polyline(surf: &mut Surface, pts: &[(f32, f32)], width: f32, color: Co
     if let (true, Some(last), Some(start)) = (closed, previous, first) {
         stroke_join(&mut parts, pts[0], last, start, hw);
     }
-    fill_subpaths(surf, &parts, color, false);
+    parts
 }
 
 fn stroke_join(
@@ -450,7 +458,12 @@ fn apply_paint(
         }
     }
     if let Some(v) = paint("stroke") {
-        st.stroke = resolve_paint(&v, st.stroke, current);
+        st.stroke_url = paint_url_id(&v);
+        st.stroke = if st.stroke_url.is_some() {
+            paint_url_fallback(&v).and_then(|fb| resolve_paint(&fb, st.stroke, current))
+        } else {
+            resolve_paint(&v, st.stroke, current)
+        };
     }
     if let Some(v) = prop(el, "stroke-width", &style) {
         if let Some(w) = parse_len(&v) {
@@ -480,12 +493,13 @@ fn apply_paint(
     if let Some(cs) = cs {
         let (cr, cg, cb) = cur_rgb.unwrap_or(cs.color);
         if let Some(extra) = &cs.extra_colors {
-            if let Some(&(r, g, b)) = extra.get("fill") {
-                st.fill = Some(Color { r, g, b, a: 255 });
+            if let Some(&style::Rgba { r, g, b, a }) = extra.get("fill") {
+                st.fill = Some(Color { r, g, b, a });
                 st.fill_url = None;
             }
-            if let Some(&(r, g, b)) = extra.get("stroke") {
-                st.stroke = Some(Color { r, g, b, a: 255 });
+            if let Some(&style::Rgba { r, g, b, a }) = extra.get("stroke") {
+                st.stroke_url = None;
+                st.stroke = Some(Color { r, g, b, a });
             }
         }
         // `fill/stroke: currentColor` follows the element's (possibly forced) color, not the value
@@ -495,16 +509,17 @@ fn apply_paint(
                 r: cr,
                 g: cg,
                 b: cb,
-                a: 255,
+                a: cs.color_alpha,
             });
             st.fill_url = None;
         }
         if cs.svg_stroke_current {
+            st.stroke_url = None;
             st.stroke = Some(Color {
                 r: cr,
                 g: cg,
                 b: cb,
-                a: 255,
+                a: cs.color_alpha,
             });
         }
         // Explicitly unpainted CSS paths (e.g. an open outline) must not
@@ -624,6 +639,7 @@ pub(crate) fn rasterize_with_ids(
         }
         _ => {
             return DecodedImage {
+                half: Default::default(),
                 vector_ratio: None,
                 svg_bytes: None,
                 animation: None,
@@ -663,16 +679,66 @@ pub(crate) fn rasterize_with_ids(
         clipping: false,
         pattern_pixels: MAX_DIM * MAX_DIM,
     };
+    // Bound supersampling to small inline and standalone artwork. Magnify the final
+    // transform, keeping SVG lengths and the viewport in user space.
     let base = Affine::translate(region.offset.0, region.offset.1).then(base);
-    render_children(doc, svg_id, base, &root_state, &mut surf, &mut context, 0);
+    if out_w <= 128 && out_h <= 128 && attr(el, "shape-rendering") != Some("crispEdges") {
+        // An eighth-pixel step preserves narrow stems on toolbar icons.
+        // Keep their intermediate surfaces within the existing 512px cap.
+        let scale = if out_w.max(out_h) <= 32 { 8 } else { 4 };
+        let mut high = Surface::new(out_w * scale, out_h * scale);
+        let magnified = Affine::scale(scale as f32, scale as f32).then(base);
+        render_children(
+            doc,
+            svg_id,
+            magnified,
+            &root_state,
+            &mut high,
+            &mut context,
+            0,
+        );
+        resolve_coverage(&high, &mut surf, scale as usize);
+    } else {
+        render_children(doc, svg_id, base, &root_state, &mut surf, &mut context, 0);
+    }
 
     DecodedImage {
+        half: Default::default(),
         vector_ratio: None,
         svg_bytes: None,
         animation: None,
         rgba: surf.px,
         w: out_w,
         h: out_h,
+    }
+}
+
+/// Average coverage and alpha-weighted colors over each sample grid.
+fn resolve_coverage(high: &Surface, out: &mut Surface, scale: usize) {
+    let samples = (scale * scale) as u32;
+    let stride = high.w as usize * 4;
+    for (y, row) in out.px.chunks_exact_mut(out.w as usize * 4).enumerate() {
+        for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let mut rgb = [0u32; 3];
+            let mut alpha = 0;
+            for dy in 0..scale {
+                let i = (y * scale + dy) * stride + x * scale * 4;
+                for sample in high.px[i..i + scale * 4].as_chunks::<4>().0 {
+                    let a = u32::from(sample[3]);
+                    alpha += a;
+                    for c in 0..3 {
+                        rgb[c] += u32::from(sample[c]) * a;
+                    }
+                }
+            }
+            if alpha >= samples / 2 {
+                // Smaller coverage rounds to transparent.
+                for c in 0..3 {
+                    pixel[c] = ((rgb[c] + alpha / 2) / alpha) as u8;
+                }
+                pixel[3] = ((alpha + samples / 2) / samples) as u8;
+            }
+        }
     }
 }
 
@@ -995,6 +1061,7 @@ fn apply_clip(
         }),
         stroke: None,
         fill_url: None,
+        stroke_url: None,
         ..PaintState::default()
     };
     context.active.push(cid);
@@ -1288,8 +1355,12 @@ fn render_element_body(
                     .fill_url
                     .as_deref()
                     .and_then(|id| resolve_gradient(context.ids, id, context.styles));
+                let stroke = child_state
+                    .stroke_url
+                    .as_deref()
+                    .and_then(|id| resolve_gradient(context.ids, id, context.styles));
                 paint_shape(
-                    gradient,
+                    (gradient, stroke),
                     surf,
                     subpaths,
                     closed,
@@ -1491,16 +1562,8 @@ fn render_element_body(
                 let x2 = num_attr(el, "x2", 0.0);
                 let y2 = num_attr(el, "y2", 0.0);
                 let pts = vec![child_m.apply(x1, y1), child_m.apply(x2, y2)];
-                // Lines never fill; only stroke.
-                if let Some(col) = child_state.stroke_color() {
-                    stroke_polyline(
-                        surf,
-                        &pts,
-                        child_state.stroke_width * child_m.mean_scale(),
-                        col,
-                        false,
-                    );
-                }
+                // Two points enclose no fill area.
+                paint(context, &[pts], &[false]);
             }
             "polyline" | "polygon" => {
                 let nums = attr(el, "points").map(parse_numbers).unwrap_or_default();
@@ -1773,7 +1836,7 @@ fn collect_stops(doc: &Document, grad: NodeId, styles: Option<&StyleMap>) -> Vec
         let computed = styles
             .and_then(|map| map.get(&c))
             .and_then(|cs| cs.extra_colors.as_ref()?.get("stop-color"))
-            .map(|&(r, g, b)| Color { r, g, b, a: 255 });
+            .map(|&style::Rgba { r, g, b, a }| Color { r, g, b, a });
         let mut color = computed
             .or_else(|| stop_color_str.and_then(|c| parse_css_color(c.trim())))
             .unwrap_or(Color {
@@ -1834,42 +1897,42 @@ fn lerp_u8(a: u8, b: u8, f: f32) -> u8 {
 fn fill_subpaths_gradient(
     surf: &mut Surface,
     subpaths: &[Vec<(f32, f32)>],
+    geometry: &[Vec<(f32, f32)>],
     grad: &Gradient,
     m: &Affine,
     evenodd: bool,
     extra_alpha: f32,
 ) {
-    // Device-space bounds of the shape.
+    let Some(inv) = m.invert() else { return };
+    // Scan the painted outline, but map objectBoundingBox gradients against
+    // the original geometry before stroke expansion.
     let (mut miny, mut maxy) = (f32::MAX, f32::MIN);
-    let (mut minx, mut maxx) = (f32::MAX, f32::MIN);
-    for p in subpaths {
-        for &(x, y) in p {
-            minx = minx.min(x);
-            maxx = maxx.max(x);
-            miny = miny.min(y);
-            maxy = maxy.max(y);
-        }
+    for &(_, y) in subpaths.iter().flatten() {
+        miny = miny.min(y);
+        maxy = maxy.max(y);
     }
-    if !miny.is_finite() || !minx.is_finite() {
+    let (mut bb_x, mut bb_y) = (f32::MAX, f32::MAX);
+    let (mut right, mut bottom) = (f32::MIN, f32::MIN);
+    for &(x, y) in geometry.iter().flatten() {
+        let (u, v) = inv.apply(x, y);
+        bb_x = bb_x.min(u);
+        bb_y = bb_y.min(v);
+        right = right.max(u);
+        bottom = bottom.max(v);
+    }
+    let (bb_w, bb_h) = (right - bb_x, bottom - bb_y);
+    if !grad.user_space && (bb_w <= 0. || bb_h <= 0.) {
         return;
     }
-    let inv = match m.invert() {
-        Some(i) => i,
-        None => return,
+    // Sample in gradient coordinates. Transforming only the center
+    // ignores the rotation and independent scales of an elliptical ramp.
+    let units = if grad.user_space {
+        Affine::identity()
+    } else {
+        Affine::translate(bb_x, bb_y).then(Affine::scale(bb_w, bb_h))
     };
-    // For objectBoundingBox units we need the shape's user-space bbox (map device corners back).
-    let (ux0, uy0) = inv.apply(minx, miny);
-    let (ux1, uy1) = inv.apply(maxx, maxy);
-    let (bb_x, bb_y) = (ux0.min(ux1), uy0.min(uy1));
-    let (bb_w, bb_h) = ((ux1 - ux0).abs().max(1e-6), (uy1 - uy0).abs().max(1e-6));
-    // Gradient geometry → user space (objectBoundingBox maps 0..1 across the bbox).
-    let to_user = |gx: f32, gy: f32| -> (f32, f32) {
-        if grad.user_space {
-            grad.transform.apply(gx, gy)
-        } else {
-            let (px, py) = grad.transform.apply(gx, gy);
-            (bb_x + px * bb_w, bb_y + py * bb_h)
-        }
+    let Some(device_to_gradient) = m.then(units).then(grad.transform).invert() else {
+        return;
     };
 
     let y0 = miny.floor().max(0.0) as i32;
@@ -1912,34 +1975,25 @@ fn fill_subpaths_gradient(
             }
             let xa = xs[i].0;
             let xb = xs[i + 1].0;
-            let xstart = xa.ceil().max(0.0) as i32;
-            let xend = (xb.floor() as i32).min(surf.w as i32 - 1);
-            for x in xstart..=xend {
-                let (ux, uy) = inv.apply(x as f32 + 0.5, py);
-                let t = match &grad.kind {
+            let xstart = (xa - 0.5).ceil().max(0.0) as i32;
+            let xend = ((xb - 0.5).ceil() as i32).min(surf.w as i32);
+            for x in xstart..xend {
+                let (gx, gy) = device_to_gradient.apply(x as f32 + 0.5, py);
+                let t = match grad.kind {
                     GradKind::Linear { x1, y1, x2, y2 } => {
-                        let (gx1, gy1) = to_user(*x1, *y1);
-                        let (gx2, gy2) = to_user(*x2, *y2);
-                        let (dx, dy) = (gx2 - gx1, gy2 - gy1);
+                        let (dx, dy) = (x2 - x1, y2 - y1);
                         let len2 = dx * dx + dy * dy;
-                        if len2 < 1e-9 {
-                            0.0
+                        if len2 == 0. {
+                            1.
                         } else {
-                            ((ux - gx1) * dx + (uy - gy1) * dy) / len2
+                            ((gx - x1) * dx + (gy - y1) * dy) / len2
                         }
                     }
                     GradKind::Radial { cx, cy, r } => {
-                        let (gcx, gcy) = to_user(*cx, *cy);
-                        // Radius scales with the bbox (OBB) or stays user-space.
-                        let rr = if grad.user_space {
-                            *r
+                        if r <= 0. {
+                            1.
                         } else {
-                            r * (bb_w + bb_h) * 0.5
-                        };
-                        if rr < 1e-6 {
-                            1.0
-                        } else {
-                            (((ux - gcx).powi(2) + (uy - gcy).powi(2)).sqrt()) / rr
+                            (gx - cx).hypot(gy - cy) / r
                         }
                     }
                 };
@@ -2041,7 +2095,7 @@ fn render_pattern(
 
 /// Fill (all subpaths together, honoring fill-rule) then stroke (each subpath) a flattened shape.
 fn paint_shape(
-    mut gradient: Option<Gradient>,
+    (mut gradient, mut stroke): (Option<Gradient>, Option<Gradient>),
     surf: &mut Surface,
     subpaths: &[Vec<(f32, f32)>],
     closed: &[bool],
@@ -2051,8 +2105,12 @@ fn paint_shape(
 ) {
     // Forced colors: a non-system gradient stop resolves to the shape's forced currentColor (so a
     // gradient of author colors collapses to solid); system-color stops are preserved.
-    if let (Some(g), Some((r, gn, b))) = (gradient.as_mut(), state.force_stops) {
-        for stop in &mut g.stops {
+    if let Some((r, gn, b)) = state.force_stops {
+        for stop in gradient
+            .iter_mut()
+            .chain(stroke.iter_mut())
+            .flat_map(|g| &mut g.stops)
+        {
             if !stop.is_system {
                 stop.color = Color {
                     r,
@@ -2081,6 +2139,7 @@ fn paint_shape(
         fill_subpaths_gradient(
             surf,
             subpaths,
+            subpaths,
             &g,
             m,
             state.evenodd,
@@ -2093,7 +2152,23 @@ fn paint_shape(
     } else if let Some(col) = state.fill_color() {
         fill_subpaths(surf, subpaths, col, state.evenodd);
     }
-    if let Some(col) = state.stroke_color() {
+    if let Some(g) = stroke {
+        let width = state.stroke_width * m.mean_scale();
+        let outline: Vec<_> = subpaths
+            .iter()
+            .enumerate()
+            .flat_map(|(i, sp)| stroke_outline(sp, width, closed.get(i).copied().unwrap_or(false)))
+            .collect();
+        fill_subpaths_gradient(
+            surf,
+            &outline,
+            subpaths,
+            &g,
+            m,
+            false,
+            state.stroke_opacity * state.opacity,
+        );
+    } else if let Some(col) = state.stroke_color() {
         let w = state.stroke_width * m.mean_scale();
         for (i, sp) in subpaths.iter().enumerate() {
             let is_closed = closed.get(i).copied().unwrap_or(false);
@@ -2394,6 +2469,50 @@ mod tests {
         let doc = html::parse(html);
         let id = svg_id(&doc);
         rasterize_svg(&doc, id, w, h, None, None)
+    }
+
+    #[test]
+    fn inline_icon_preserves_color_at_fractional_edges() {
+        let doc = html::parse(r#"<svg><rect x="0.5" width="1" height="1" fill="red"/></svg>"#);
+        let image = rasterize_with_ids(
+            &SvgIds::new(&doc),
+            svg_id(&doc),
+            RasterRegion::full(3, 1),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(px(&image, 0, 0), (255, 0, 0, 128));
+        assert_eq!(px(&image, 1, 0), (255, 0, 0, 128));
+        assert_eq!(px(&image, 2, 0).3, 0);
+    }
+
+    #[test]
+    fn small_icons_retain_eighth_pixel_strokes() {
+        let icon = render(
+            r#"<svg viewBox="0 0 24 24"><rect width=".125" height="24" fill="red"/></svg>"#,
+            24,
+            24,
+        );
+        assert_eq!(px(&icon, 0, 12), (255, 0, 0, 32));
+        assert_eq!(px(&icon, 1, 12).3, 0);
+    }
+
+    #[test]
+    fn standalone_icon_preserves_partial_coverage_unless_crisp_edges_are_requested() {
+        let icon = render(
+            r#"<svg viewBox="0 0 3 1"><rect x=".5" width="1" height="1" fill="red"/></svg>"#,
+            3,
+            1,
+        );
+        assert_eq!(px(&icon, 0, 0), (255, 0, 0, 128));
+        assert_eq!(px(&icon, 1, 0), (255, 0, 0, 128));
+        let crisp = render(
+            r#"<svg shape-rendering="crispEdges" viewBox="0 0 3 1"><rect x=".5" width="1" height="1" fill="red"/></svg>"#,
+            3,
+            1,
+        );
+        assert!((0..3).all(|x| matches!(px(&crisp, x, 0).3, 0 | 255)));
     }
 
     #[test]
@@ -2884,6 +3003,42 @@ mod tests {
             assert_eq!(px(&img, x + 18, 5).2, 255);
         }
         assert_eq!(px(&img, 45, 5).3, 0);
+    }
+
+    #[test]
+    fn rotated_radial_gradient_uses_both_transformed_axes() {
+        let img = render(
+            r##"<svg width="64" height="64"><defs>
+            <radialGradient id="g" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+              gradientTransform="translate(32 32) rotate(90) scale(24 8)">
+            <stop stop-color="white"/><stop offset="1" stop-color="black"/>
+            </radialGradient></defs><rect width="64" height="64" fill="url(#g)"/></svg>"##,
+            64,
+            64,
+        );
+        assert!(px(&img, 32, 32).0 > 220);
+        assert!((105..145).contains(&px(&img, 32, 44).0));
+        assert_eq!(px(&img, 44, 32).0, 0);
+    }
+
+    #[test]
+    fn gradient_stroke_preserves_the_unpainted_center() {
+        let img = render(
+            r##"<svg width="40" height="40">
+              <defs><linearGradient id="g" gradientUnits="userSpaceOnUse" x1="0" x2="40">
+                <stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/>
+              </linearGradient></defs>
+              <g fill="none" stroke="url(#g)" stroke-width="4">
+                <circle cx="20" cy="20" r="14"/>
+                <line x1="0" x2="40" y1="2" y2="2"/>
+              </g></svg>"##,
+            40,
+            40,
+        );
+        assert!(px(&img, 6, 20).0 > 180);
+        assert!(px(&img, 34, 20).2 > 180);
+        assert_eq!(px(&img, 20, 20).3, 0);
+        assert!(px(&img, 36, 2).2 > 180);
     }
 
     #[test]

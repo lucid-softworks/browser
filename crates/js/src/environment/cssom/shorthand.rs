@@ -200,6 +200,7 @@ pub(super) fn expand(name: &str, v: &str) -> Option<Vec<String>> {
     }
     let s = lower.as_str();
     let parts = match name {
+        "place-content" => return style::parse_place_content(v).map(Vec::from),
         "background" => return background::expand(v),
         "mask" => return mask::expand(v),
         "flex" => return flex(if matches!(s, "none" | "auto") { s } else { v }),
@@ -423,6 +424,8 @@ pub(super) fn serialize(name: &str, v: &[&str]) -> String {
         }
         "list-style" => omit(&[v[0], v[2], v[1]], &["outside", "disc", "none"], "disc"),
         "flex" => format!("{} {} {}", v[0], v[2], v[1]),
+        "place-content" if v[0] == v[1] => v[0].to_string(),
+        "place-content" => v.join(" "),
         "flex-flow" => omit(v, &["row", "nowrap"], "row"),
         "white-space" => match v {
             ["collapse", "wrap"] => "normal".into(),

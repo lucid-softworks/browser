@@ -41,6 +41,17 @@ impl layout::TextMeasurer for FontMeasurer<'_> {
         total
     }
 
+    fn font_extents(&self, px: f32, family: Option<&str>) -> Option<(f32, f32)> {
+        let font = Fonts {
+            system: self.font,
+            faces: self.faces,
+        }
+        .family_face(family)
+        .unwrap_or(self.font);
+        let (ascent, descent) = font.line_extents(px)?;
+        Some((ascent.round(), descent.round()))
+    }
+
     fn line_height(&self, px: f32, family: Option<&str>) -> f32 {
         Fonts {
             system: self.font,
@@ -161,6 +172,14 @@ impl layout::TextMeasurer for PageMeasurer {
         })
     }
 
+    fn font_extents(&self, px: f32, family: Option<&str>) -> Option<(f32, f32)> {
+        FontMeasurer {
+            font: &self.font,
+            faces: &self.faces,
+        }
+        .font_extents(px, family)
+    }
+
     fn line_height(&self, px: f32, family: Option<&str>) -> f32 {
         FontMeasurer {
             font: &self.font,
@@ -200,9 +219,12 @@ pub(crate) fn deepest_box_at(b: &layout::LayoutBox, x: f32, y: f32) -> Option<&l
     }
     let target = b.pointer_node().map(|_| b);
     // A clipping box prevents descendants outside its padding box from receiving pointer input.
-    if b.style.clips_overflow {
+    if b.style.has_overflow_clip() {
         let r = b.dimensions.padding_box();
-        if x < r.x || x >= r.x + r.width || y < r.y || y >= r.y + r.height {
+        let [clip_x, clip_y] = b.style.overflow_clip_axes();
+        if (clip_x && (x < r.x || x >= r.x + r.width))
+            || (clip_y && (y < r.y || y >= r.y + r.height))
+        {
             let own = b.dimensions.border_box();
             return (x >= own.x && x < own.x + own.width && y >= own.y && y < own.y + own.height)
                 .then_some(target)
@@ -338,6 +360,8 @@ pub(crate) struct ObservedTarget {
     pub(crate) kind: ObsKind,
     pub(crate) observer_id: u64,
     pub(crate) node_id: usize,
+    pub(crate) margin: [f32; 4],
+    pub(crate) thresholds: Vec<f32>,
 }
 
 /// Parse the `[{kind,observerId,nodeId}, ...]` JSON produced by `__observedTargets()`. Hand-rolled
@@ -363,10 +387,18 @@ pub(crate) fn parse_observed_targets(json: &str) -> Option<Vec<ObservedTarget>> 
         };
         let observer_id = json_number_field(obj, "observerId")? as u64;
         let node_id = json_number_field(obj, "nodeId")? as usize;
+        let thresholds = obj
+            .split_once(r#""thresholds":["#)
+            .and_then(|(_, list)| list.split_once(']'))
+            .map(|(list, _)| list.split(',').filter_map(|n| n.parse().ok()).collect())
+            .unwrap_or_default();
         out.push(ObservedTarget {
             kind,
             observer_id,
             node_id,
+            margin: ["mt", "mr", "mb", "ml"]
+                .map(|key| json_number_field(obj, key).unwrap_or_default() as f32),
+            thresholds,
         });
         i = end + 1;
     }
@@ -597,13 +629,22 @@ pub(crate) fn scale_layout_tree(b: &mut layout::LayoutBox, s: f32) {
     scale_edges(&mut d.border, s);
     scale_edges(&mut d.margin, s);
 
+    if let Some((offset, height)) = &mut b.inline_font_box {
+        *offset *= s;
+        *height *= s;
+    }
     b.style.font_size *= s;
     b.style.letter_spacing *= s;
     if let Some(lh) = b.style.line_height.as_mut() {
         *lh *= s;
     }
     if let Some(ext) = b.style.extras.as_deref_mut() {
+        if let Some((width, _, offset)) = &mut ext.outline {
+            *width *= s;
+            *offset *= s;
+        }
         ext.border_radius *= s;
+        ext.corner_radii = ext.corner_radii.map(|r| r.map(|v| v * s));
         ext.backdrop_blur *= s;
         for sh in &mut ext.box_shadows {
             sh.dx *= s;
@@ -703,6 +744,7 @@ pub(crate) fn compute_initial_rects(
         vh,
         &measurer,
         layout::ImageMetrics {
+            generated: &Default::default(),
             sizes: &intrinsic_sizes,
             vector_ratios: &vector_ratios,
         },
@@ -746,6 +788,8 @@ pub(crate) fn compute_initial_rects(
         rects: rect_list,
         applied_scroll: HashMap::new(),
         naturals,
+        generated_sizes: HashMap::new(),
+        animation_samples: HashMap::new(),
         vector_ratios,
         insets: inset_list,
         margins: margin_list,
@@ -777,14 +821,7 @@ pub(crate) fn collect_mask_targets(
 
 /// Each box paints its layers together, with the first CSS image on top.
 pub(crate) type BackgroundTarget = (layout::BoxOrigin, layout::Dimensions, Vec<style::BgImage>);
-pub(crate) fn collect_bg_targets(
-    b: &layout::LayoutBox,
-    out: &mut Vec<BackgroundTarget>,
-    image: &mut impl FnMut(dom::NodeId),
-) {
-    if let layout::BoxContent::Image(id) = &b.content {
-        image(*id);
-    }
+pub(crate) fn collect_bg_targets(b: &layout::LayoutBox, out: &mut Vec<BackgroundTarget>) {
     if let Some(node) = b.origin() {
         if let Some(bg) = b
             .style
@@ -796,7 +833,7 @@ pub(crate) fn collect_bg_targets(
         }
     }
     for c in &b.children {
-        collect_bg_targets(c, out, image);
+        collect_bg_targets(c, out);
     }
 }
 
@@ -1177,7 +1214,7 @@ fn composite_pixel(dst: &mut [u8], src: &[u8], lighten: bool) {
 
 /// Compose a `box_w`×`box_h` RGBA bitmap with `src` placed per `background-size`/`-repeat`/
 /// `-position`. Pixels outside the placed/tiled image stay transparent (so the box's background
-/// color shows through when the painter blits this source-over). Nearest-neighbour sampling.
+/// color shows through when the painter blits this source-over).
 pub(crate) fn compose_background(
     source: &ImageSource,
     box_w: u32,
@@ -1188,6 +1225,7 @@ pub(crate) fn compose_background(
     let w = box_w.clamp(1, 8192);
     let h = box_h.clamp(1, 8192);
     let mut image = DecodedImage {
+        half: Default::default(),
         vector_ratio: None,
         svg_bytes: None,
         animation: None,
@@ -1197,6 +1235,173 @@ pub(crate) fn compose_background(
     };
     paint_background_layer(&mut image, source, border, bg);
     image
+}
+
+/// Four fractional bits per axis keep the four weights summing to 256.
+#[derive(Clone, Copy)]
+struct Sample {
+    lo: u32,
+    hi: u32,
+    fraction: u32,
+}
+
+impl Sample {
+    fn new(offset: f32, scale: f32, extent: u32, filter: bool) -> Self {
+        if !filter {
+            let lo = ((offset * scale) as u32).min(extent - 1);
+            return Self {
+                lo,
+                hi: lo,
+                fraction: 0,
+            };
+        }
+        // Map destination pixel centers to source pixel centers. Extend the
+        // edge texel when a sample straddles the boundary of the image.
+        let pos = ((offset + 0.5) * scale - 0.5).clamp(0., (extent - 1) as f32);
+        let lo = pos as u32;
+        Self {
+            lo,
+            hi: (lo + 1).min(extent - 1),
+            fraction: (pos.fract() * 16.) as u32,
+        }
+    }
+}
+
+fn filtered_pixel(src: &DecodedImage, x: Sample, y: Sample) -> [u8; 4] {
+    let (u, v) = (x.fraction, y.fraction);
+    let mut sum = [0u32; 4];
+    for (col, row, weight) in [
+        (x.lo, y.lo, (16 - u) * (16 - v)),
+        (x.hi, y.lo, u * (16 - v)),
+        (x.lo, y.hi, (16 - u) * v),
+        (x.hi, y.hi, u * v),
+    ] {
+        let i = ((row * src.w + col) * 4) as usize;
+        let pixel = &src.rgba[i..i + 4];
+        // Filter in premultiplied RGBA8, including the quantization of
+        // translucent source pixels before interpolation.
+        let a = u32::from(pixel[3]);
+        for c in 0..3 {
+            sum[c] += weight * ((a * u32::from(pixel[c]) + 127) / 255);
+        }
+        sum[3] += weight * a;
+    }
+    let alpha = sum[3] / 256;
+    if alpha == 0 {
+        return [0; 4];
+    }
+    // The straight-alpha compositor truncates after multiplying by alpha.
+    // Round up here to preserve the filtered premultiplied channel.
+    let channel = |c: usize| ((sum[c] / 256) * 255).div_ceil(alpha) as u8;
+    [channel(0), channel(1), channel(2), alpha as u8]
+}
+
+impl DecodedImage {
+    // Select the largest power-of-two reduction that leaves at least one
+    // source texel per destination pixel along both axes. Only immutable
+    // rasters share the reduction chain across paints.
+    fn mip_for(&self, width: f32, height: f32) -> &Self {
+        if self.animation.is_some() || self.svg_bytes.is_some() || width <= 0. || height <= 0. {
+            return self;
+        }
+        let mut image = self;
+        while image.w >= 2
+            && image.h >= 2
+            && (image.w / 2) as f32 >= width
+            && (image.h / 2) as f32 >= height
+        {
+            image = image
+                .half
+                .get_or_init(|| std::sync::Arc::new(image.reduce_half()));
+        }
+        image
+    }
+
+    fn reduce_half(&self) -> Self {
+        let (w, h) = (self.w / 2, self.h / 2);
+        let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+        // Odd dimensions use an overlapping 1:2:1 kernel to include both
+        // edge texels without shifting the center of the image.
+        let kernel = |n: u32| -> &[u32] {
+            if n.is_multiple_of(2) {
+                &[1, 1]
+            } else {
+                &[1, 2, 1]
+            }
+        };
+        let (kx, ky) = (kernel(self.w), kernel(self.h));
+        let weight = kx.iter().sum::<u32>() * ky.iter().sum::<u32>();
+        let stride = self.w as usize * 4;
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let offset = y * 2 * stride + x * 8;
+                let mut sum = [0u32; 4];
+                for (j, &wy) in ky.iter().enumerate() {
+                    for (i, &wx) in kx.iter().enumerate() {
+                        let pos = offset + j * stride + i * 4;
+                        let alpha = u32::from(self.rgba[pos + 3]) * wx * wy;
+                        for (acc, &channel) in sum[..3].iter_mut().zip(&self.rgba[pos..pos + 3]) {
+                            *acc += alpha * u32::from(channel);
+                        }
+                        sum[3] += alpha;
+                    }
+                }
+                for c in &sum[..3] {
+                    rgba.push((c / sum[3].max(1)) as u8);
+                }
+                rgba.push((sum[3] / weight) as u8);
+            }
+        }
+        Self {
+            w,
+            h,
+            rgba,
+            half: Default::default(),
+            animation: None,
+            svg_bytes: None,
+            vector_ratio: None,
+        }
+    }
+}
+
+/// Filter only the visible part of the destination. The full-size target may
+/// be a sprite sheet or extend well beyond the viewport with object-fit:cover.
+pub(crate) fn scaled_pixels(
+    src: &DecodedImage,
+    target: Rect,
+    bounds: Rect,
+    visible: Rect,
+) -> Vec<u8> {
+    if visible.w <= 0 || visible.h <= 0 {
+        return Vec::new();
+    }
+    let src = src.mip_for(target.w as f32, target.h as f32);
+    let scale_x = src.w as f32 / target.w as f32;
+    let scale_y = src.h as f32 / target.h as f32;
+    // A cover crop defines a source subrectangle. Extend its edge texels
+    // during filtering, independently of later viewport and ancestor clips.
+    let crop = |start: i32, length: i32, origin: i32, scale: f32, extent: u32| {
+        let lo = (((start - origin) as f32 * scale).floor() as u32).min(extent - 1);
+        let end = ((start + length - origin) as f32 * scale).ceil() as u32;
+        let hi = end.saturating_sub(1).clamp(lo, extent - 1);
+        move |pos: i32| {
+            let mut sample = Sample::new((pos - origin) as f32, scale, extent, true);
+            sample.lo = sample.lo.clamp(lo, hi);
+            sample.hi = sample.hi.clamp(lo, hi);
+            sample
+        }
+    };
+    let horizontal = crop(bounds.x, bounds.w, target.x, scale_x, src.w);
+    let vertical = crop(bounds.y, bounds.h, target.y, scale_y, src.h);
+    let columns: Vec<_> = (visible.x..visible.x + visible.w).map(horizontal).collect();
+    let mut pixels = Vec::with_capacity(visible.w as usize * visible.h as usize * 4);
+    for y in visible.y..visible.y + visible.h {
+        let sy = vertical(y);
+        for &sx in &columns {
+            pixels.extend_from_slice(&filtered_pixel(src, sx, sy));
+        }
+    }
+    pixels
 }
 
 fn paint_background_layer(
@@ -1281,10 +1486,29 @@ fn paint_background_layer(
     }
     // Compute scale once. At natural size the ratio must be exactly one,
     // otherwise dividing before multiplying can sample the preceding row.
-    let scale_x = src.w as f32 / tw;
-    let scale_y = src.h as f32 / th;
-    // Horizontal sampling is identical on every row. Clip and wrap once,
-    // keeping the original fractional offset for nearest-neighbour sampling.
+    let src = if source.is_svg {
+        src.as_ref()
+    } else {
+        src.mip_for(tw, th)
+    };
+    // For proportional raster sizing use the constrained axis directly.
+    // Dividing by the rounded tile extent on the other axis can drop a
+    // sample by a full filter step. Odd-sized mip levels have their own ratio.
+    let (scale_x, scale_y) = if !source.is_svg
+        && std::ptr::eq(src, source.bitmap.as_ref())
+        && matches!(bg.size, style::BgSize::Cover | style::BgSize::Contain)
+    {
+        let scale = if th == height as f32 {
+            src.h as f32 / th
+        } else {
+            src.w as f32 / tw
+        };
+        (scale, scale)
+    } else {
+        (src.w as f32 / tw, src.h as f32 / th)
+    };
+    let filter = !source.is_svg && (scale_x != 1. || scale_y != 1.);
+    // Horizontal sampling is identical on every row. Clip and wrap once.
     let mut columns = Vec::with_capacity(box_w as usize);
     for ox in 0..box_w {
         let mut tx = ox as f32 - off_x;
@@ -1293,7 +1517,7 @@ fn paint_background_layer(
         } else if tx < 0.0 || tx >= tw {
             continue;
         }
-        let sx = ((tx * scale_x) as u32).min(src.w - 1);
+        let sx = Sample::new(tx, scale_x, src.w, filter);
         columns.push((ox, sx));
     }
     for oy in 0..box_h {
@@ -1304,11 +1528,18 @@ fn paint_background_layer(
         } else if ty < 0.0 || ty >= th {
             continue;
         }
-        let sy = ((ty * scale_y) as u32).min(src.h - 1);
+        let sy = Sample::new(ty, scale_y, src.h, filter);
         for &(ox, sx) in &columns {
-            let si = ((sy * src.w + sx) * 4) as usize;
             let di = ((oy * box_w + ox) * 4) as usize;
-            composite_pixel(&mut out[di..di + 4], &src.rgba[si..si + 4], bg.lighten);
+            let sample;
+            let pixel = if filter {
+                sample = filtered_pixel(src, sx, sy);
+                &sample[..]
+            } else {
+                let si = ((sy.lo * src.w + sx.lo) * 4) as usize;
+                &src.rgba[si..si + 4]
+            };
+            composite_pixel(&mut out[di..di + 4], pixel, bg.lighten);
         }
     }
 }
@@ -1384,6 +1615,7 @@ pub(crate) fn rasterize_mask_coverage(
             match svg_id {
                 Some(id) => svg::rasterize_svg(&doc, id, out_w, out_h, font, None),
                 None => DecodedImage {
+                    half: Default::default(),
                     vector_ratio: None,
                     svg_bytes: None,
                     animation: None,
@@ -1398,6 +1630,7 @@ pub(crate) fn rasterize_mask_coverage(
             let mut rgba = vec![0u8; (out_w * out_h * 4) as usize];
             if img.w == 0 || img.h == 0 {
                 return DecodedImage {
+                    half: Default::default(),
                     vector_ratio: None,
                     svg_bytes: None,
                     animation: None,
@@ -1440,6 +1673,7 @@ pub(crate) fn rasterize_mask_coverage(
                 }
             }
             DecodedImage {
+                half: Default::default(),
                 vector_ratio: None,
                 svg_bytes: None,
                 animation: None,
@@ -1557,37 +1791,7 @@ pub(crate) fn fnum(v: f32) -> f32 {
     }
 }
 
-/// True if `id` is an editable text field: a text-like `<input>` (type text/search/email/url/tel/
-/// password/number/none) or a `<textarea>`, and not `disabled`/`readonly`. These are the controls
-/// that accept typed character input.
-pub(crate) fn is_editable_text_field(doc: &dom::Document, id: dom::NodeId) -> bool {
-    let el = match &doc.get(id).data {
-        dom::NodeData::Element(e) => e,
-        _ => return false,
-    };
-    if el.attrs.contains_key("disabled") || el.attrs.contains_key("readonly") {
-        return false;
-    }
-    if el.tag.eq_ignore_ascii_case("textarea") {
-        return true;
-    }
-    if !el.tag.eq_ignore_ascii_case("input") {
-        return el.attrs.get("contenteditable").is_some_and(|value| {
-            value.is_empty()
-                || value.eq_ignore_ascii_case("true")
-                || value.eq_ignore_ascii_case("plaintext-only")
-        });
-    }
-    let ty = el
-        .attrs
-        .get("type")
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    matches!(
-        ty.as_str(),
-        "" | "text" | "search" | "email" | "url" | "tel" | "password" | "number"
-    )
-}
+pub(crate) use dom::is_editable_text_field;
 
 /// Walk from `node` up the ancestor chain, returning the first node (including `node` itself) that
 /// is an editable text field (see [`is_editable_text_field`]), or `None` if none is found.
@@ -1665,6 +1869,107 @@ pub(crate) fn find_tag(doc: &dom::Document, root: dom::NodeId, tag: &str) -> Opt
 mod background_tests {
     use super::*;
     use style::{BgImage, BgLen, BgRepeat, BgSize};
+    #[test]
+    fn thumbnail_filter_averages_stripes_and_preserves_odd_edges() {
+        let mut image = DecodedImage {
+            half: Default::default(),
+            vector_ratio: None,
+            svg_bytes: None,
+            animation: None,
+            w: 8,
+            h: 8,
+            rgba: [255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255].repeat(16),
+        };
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 2,
+            h: 2,
+        };
+        assert_eq!(
+            scaled_pixels(&image, rect, rect, rect),
+            [63, 0, 0, 255].repeat(4)
+        );
+        assert!(std::ptr::eq(image.mip_for(2., 2.), image.mip_for(2., 2.)));
+        assert!(std::ptr::eq(image.mip_for(5., 2.), &image));
+        image.half.take();
+        image.w = 3;
+        image.h = 3;
+        image.rgba = [0, 255, 0, 0].repeat(9);
+        image.rgba[32..].copy_from_slice(&[255, 0, 0, 255]);
+        assert_eq!(image.mip_for(1., 1.).rgba, [255, 0, 0, 15]);
+    }
+
+    #[test]
+    fn scaled_raster_background_filters_at_pixel_centers_in_premultiplied_alpha() {
+        let source = ImageSource {
+            is_svg: false,
+            ratio_only: false,
+            vector: None,
+            ratio: Some(1.),
+            bitmap: std::sync::Arc::new(DecodedImage {
+                half: Default::default(),
+                vector_ratio: None,
+                svg_bytes: None,
+                animation: None,
+                w: 2,
+                h: 2,
+                rgba: vec![255, 0, 0, 255, 0, 0, 255, 255, 0, 255, 0, 0, 0, 255, 0, 0],
+            }),
+        };
+        let mut bg = BgImage {
+            fixed: false,
+            lighten: false,
+            url: String::new(),
+            size: BgSize::Cover,
+            repeat: BgRepeat::NoRepeat,
+            position: (BgLen::Pct(0.5), BgLen::Pct(0.5)),
+        };
+        let small = compose_background(&source, 1, 1, layout::Edges::default(), &bg);
+        // On white the 1px sample composites to (191, 128, 191).
+        assert_eq!(small.rgba, [127, 0, 127, 127]);
+        bg.size = BgSize::Exact(BgLen::Px(4.), BgLen::Px(2.));
+        let large = compose_background(&source, 4, 2, layout::Edges::default(), &bg);
+        assert_eq!(
+            &large.rgba[..16],
+            &[255, 0, 0, 255, 191, 0, 63, 255, 63, 0, 191, 255, 0, 0, 255, 255]
+        );
+        assert_eq!(&large.rgba[16..], &[0; 16]);
+    }
+
+    #[test]
+    fn cover_samples_both_axes_at_the_same_scale() {
+        let source = ImageSource {
+            is_svg: false,
+            ratio_only: false,
+            vector: None,
+            ratio: Some(48. / 27.),
+            bitmap: std::sync::Arc::new(DecodedImage {
+                half: Default::default(),
+                vector_ratio: None,
+                svg_bytes: None,
+                animation: None,
+                w: 48,
+                h: 27,
+                rgba: (0..27)
+                    .flat_map(|y| (0..48).flat_map(move |x| [240 * (x % 2), 240 * (y % 2), 0, 255]))
+                    .collect(),
+            }),
+        };
+        let bg = BgImage {
+            fixed: false,
+            lighten: false,
+            url: String::new(),
+            size: BgSize::Cover,
+            repeat: BgRepeat::NoRepeat,
+            position: (BgLen::Px(0.), BgLen::Px(0.)),
+        };
+        let pixels = compose_background(&source, 20, 20, layout::Edges::default(), &bg);
+        for i in 0..20 {
+            assert_eq!(pixels.rgba[4 * i], pixels.rgba[4 * i * 20 + 1]);
+        }
+    }
+
     #[test]
     fn natural_size_background_keeps_single_pixel_rows() {
         let svg =

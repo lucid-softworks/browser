@@ -30,7 +30,10 @@ pub use gradient::serialize_gradient;
 mod animations;
 mod lengths;
 pub mod math;
-pub use animations::{ease as animation_ease, interpolate_css, Animations};
+pub use animations::{
+    ease as animation_ease, interpolate_css, AnimationEvent, AnimationSample, AnimationTarget,
+    Animations,
+};
 mod parse_props;
 mod position_area;
 mod property;
@@ -53,7 +56,8 @@ pub use colors::parse_rgba_ctx;
 pub use colors::system_color;
 pub use computed_style::*;
 pub use declaration::{
-    canvas_font, parse_font_shorthand, selected_image_source, FontShorthand, MAX_GRID_TRACKS,
+    canvas_font, parse_font_shorthand, parse_place_content, selected_image_source, FontShorthand,
+    MAX_GRID_TRACKS,
 };
 pub use lengths::*;
 pub use parse_props::serialize_box_shadow;
@@ -355,6 +359,10 @@ mod tests {
 
     #[test]
     fn transform_origin_keyword_order() {
+        let origin = parse_transform_origin("-48px 2em", 12.);
+        assert_eq!(origin.offset, (-48., 24.));
+        assert_eq!(origin.fraction, (0., 0.));
+        let parse_transform_origin = |s: &str| parse_transform_origin(s, 16.).fraction;
         assert_eq!(parse_transform_origin("top center"), (0.5, 0.0));
         assert_eq!(parse_transform_origin("bottom center"), (0.5, 1.0));
         assert_eq!(parse_transform_origin("center left"), (0.0, 0.5));
@@ -607,7 +615,7 @@ mod tests {
         let div = elem(&doc, |e| e.tag == "div");
         assert_eq!(map[&div].box_shadows.len(), 1);
         assert_eq!(map[&div].transform, Some([2.0, 0.0, 0.0, 2.0, 10.0, 20.0]));
-        assert_eq!(map[&div].transform_origin, (0.0, 0.0));
+        assert_eq!(map[&div].transform_origin.fraction, (0.0, 0.0));
     }
 
     #[test]
@@ -2189,6 +2197,15 @@ mod tests {
     }
 
     #[test]
+    fn inherited_custom_property_keeps_the_parent_fallback() {
+        let doc = html::parse("<div><section></section></div>");
+        let map=cascade(&doc,&[css::parse("div { --gap:var(--override,12px) } section { --override:14px; padding-left:var(--gap) }")]);
+        let child = &map[&elem(&doc, |e| e.tag == "section")];
+        assert_eq!(child.get_property("--gap"), "12px");
+        assert_eq!(child.padding.left, 12.);
+    }
+
+    #[test]
     fn empty_and_initial_custom_properties_select_one_fallback() {
         let sheet = css::parse(
             ":root { --light: initial; --dark: ; --bg: var(--light,#fffbf4)var(--dark,#100f12) }
@@ -2711,6 +2728,46 @@ mod tests {
         assert!(!map[&a].line_through);
         assert!(map[&b].line_through);
         assert!(!map[&c].underline && !map[&c].line_through);
+    }
+
+    #[test]
+    fn ancestor_underline_propagates_through_inline_resets_only() {
+        let doc = html::parse(
+            r#"<div style="color:red;text-decoration:underline">
+            <span id="plain"><span style="color:blue;text-decoration:none" id="nested">Link</span></span>
+            <span id="atomic" style="display:inline-block">Atomic</span>
+            <span id="abs" style="position:absolute">Positioned</span></div>"#,
+        );
+        let styles = cascade(&doc, &[]);
+        let get = |id| &styles[&elem(&doc, |e| e.id() == Some(id))];
+        for id in ["plain", "nested"] {
+            assert_eq!(get(id).get_property("text-decoration-line"), "none");
+            assert_eq!(
+                get(id).propagated_underline.unwrap().color,
+                Some(Rgba {
+                    r: 255,
+                    g: 0,
+                    b: 0,
+                    a: 255
+                })
+            );
+        }
+        assert!(get("atomic").propagated_underline.is_none());
+        assert!(get("abs").propagated_underline.is_none());
+    }
+
+    #[test]
+    fn underline_longhands_expose_auto_and_inherited_ink_skipping() {
+        let doc = html::parse(
+            r#"<div id="p" style="text-decoration:underline red 2px;text-decoration-skip-ink:none"><span id="c">word</span></div>"#,
+        );
+        let map = cascade(&doc, &[]);
+        let get = |id| &map[&elem(&doc, |e| e.id() == Some(id))];
+        assert_eq!(get("p").get_property("text-decoration-thickness"), "2px");
+        assert_eq!(get("c").get_property("text-decoration-thickness"), "auto");
+        assert_eq!(get("c").get_property("text-underline-offset"), "auto");
+        assert_eq!(get("c").get_property("text-decoration-skip-ink"), "none");
+        assert_eq!(get("c").propagated_underline.unwrap().color.unwrap().r, 255);
     }
 
     #[test]
@@ -3458,6 +3515,20 @@ mod tests {
     }
 
     #[test]
+    fn same_document_links_keep_unvisited_layout_and_computed_style() {
+        for href in ["", "#", "#section"] {
+            let doc = html::parse(&format!("<a href='{href}'>Menu</a>"));
+            let link = elem(&doc, |e| e.tag == "a");
+            let sheets = [css::parse(
+                "a:link { display:inline-block; color:green } a:visited { display:none; color:red; background:magenta }",
+            )];
+            let styles = cascade(&doc, &sheets);
+            assert_eq!(styles[&link].display, Display::InlineBlock);
+            assert_eq!(styles[&link].color, (0, 128, 0));
+        }
+    }
+
+    #[test]
     fn embedded_link_color_is_paint_only() {
         let mut doc = html::parse("<iframe src='next'></iframe><a href='next'>link</a>");
         let link = elem(&doc, |e| e.tag == "a");
@@ -3775,6 +3846,22 @@ mod tests {
         assert_eq!(map[&d].after.as_ref().unwrap().content.as_deref(), Some(""));
         // `content: none` → no box at all.
         assert!(map[&s].after.is_none());
+    }
+
+    #[test]
+    fn generated_text_excludes_alternative_text_but_retains_quoted_slashes() {
+        let sheet = css::parse(
+            r#"div::before { content: "✦"/"" }
+               div::after { content: "1/2" / "one half" }"#,
+        );
+        let doc = html::parse("<div></div>");
+        let styles = cascade(&doc, &[sheet]);
+        let style = &styles[&elem(&doc, |e| e.tag == "div")];
+        assert_eq!(style.before.as_ref().unwrap().content.as_deref(), Some("✦"));
+        assert_eq!(
+            style.after.as_ref().unwrap().content.as_deref(),
+            Some("1/2")
+        );
     }
 
     #[test]
@@ -4923,6 +5010,47 @@ mod tests {
         let cs = cs_of("<div></div>", "div { --w: 11px; width: 9px !important; color:red !important; width:var(--w) !IMPORTANT; width:20px; color:blue; background-color:currentColor !important }", |e| e.tag == "div");
         assert_eq!(cs.width, Some(11.));
         assert_eq!(cs.get_property("background-color"), "rgb(255, 0, 0)");
+    }
+
+    #[test]
+    fn inherited_dimensions_retain_percentage_terms_and_lengths() {
+        let cs = cs_of(
+            "<div><article></article></div>",
+            "div { width: calc(50% - 8px); height: 304px } article { width: inherit; height: inherit; contain: content }",
+            |e| e.tag == "article",
+        );
+        assert_eq!(cs.width_pct, Some(0.5));
+        assert_eq!(cs.width_pct_offset, -8.);
+        assert_eq!(cs.height, Some(304.));
+        assert!(!cs.contain_width && !cs.contain_height);
+    }
+
+    #[test]
+    fn restoring_content_visibility_keeps_only_explicit_size_containment() {
+        for (overrides, expected) in [
+            ("content-visibility:visible", (false, false)),
+            ("contain:none", (true, true)),
+            ("contain:size; content-visibility:visible", (true, true)),
+            (
+                "contain:inline-size; content-visibility:auto",
+                (true, false),
+            ),
+            (
+                "content-visibility:visible; contain:inline-size; writing-mode:vertical-rl",
+                (false, true),
+            ),
+        ] {
+            let cs = cs_of(
+                "<div></div>",
+                &format!("div {{ content-visibility:hidden }} div {{ {overrides} }}"),
+                |e| e.tag == "div",
+            );
+            assert_eq!(
+                (cs.contain_width, cs.contain_height),
+                expected,
+                "{overrides}"
+            );
+        }
     }
 
     #[test]

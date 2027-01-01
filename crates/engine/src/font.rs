@@ -3,6 +3,7 @@
 
 mod bundled;
 pub(crate) mod emoji;
+mod hinted;
 mod metrics;
 pub(crate) mod script;
 mod shaping;
@@ -393,7 +394,11 @@ impl SystemFont {
         self.font
             .base
             .horizontal_line_metrics(px)
-            .map(|metrics| metrics.new_line_size)
+            // Align the alphabetic baseline and the bottom of the font
+            // independently, as in text_baseline during painting.
+            .map(|metrics| {
+                metrics.ascent.round() - metrics.descent.round() + metrics.line_gap.round()
+            })
             .filter(|height| height.is_finite() && *height > 0.)
             .map(|height| height.round().max(1.))
             .unwrap_or(px * 1.3)
@@ -535,6 +540,11 @@ impl SystemFont {
 }
 
 impl GlyphRasterizer for SystemFont {
+    fn line_extents(&self, px: f32) -> Option<(f32, f32)> {
+        let m = self.font.base.horizontal_line_metrics(px)?;
+        (m.ascent > 0. && m.descent <= 0.).then_some((m.ascent, -m.descent))
+    }
+
     fn kerning(&self, left: char, right: char, px: f32) -> f32 {
         let face = self.font_for(left);
         if face.variable.is_some() || !std::ptr::eq(face, self.font_for(right)) {
@@ -555,10 +565,29 @@ impl GlyphRasterizer for SystemFont {
     }
 
     fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap> {
+        self.rasterize_offset(ch, px, 0.)
+    }
+
+    fn rasterize_bold_offset(&self, ch: char, px: f32, dx: f32) -> Option<GlyphBitmap> {
+        let face = self.font_for(ch);
+        let outline = face.outline.as_deref()?;
+        let id = face.lookup_glyph_index(ch);
+        let advance = face.base.metrics_indexed(id, px).advance_width;
+        hinted::rasterize(outline, id, px, advance, dx, true)
+    }
+
+    fn rasterize_offset(&self, ch: char, px: f32, dx: f32) -> Option<GlyphBitmap> {
         let face = self.font_for(ch);
         // Variable CFF2 collections can have valid cmap entries but no static outlines.
         if let Some((font, id)) = face.scaled_outline(ch) {
             return font.rasterize(id, px, 400., &Default::default());
+        }
+        if let Some(outline) = face.outline.as_deref() {
+            let id = face.lookup_glyph_index(ch);
+            let advance = face.base.metrics_indexed(id, px).advance_width;
+            if let Some(bitmap) = hinted::rasterize(outline, id, px, advance, dx, false) {
+                return Some(bitmap);
+            }
         }
         let (m, coverage) = face.base.rasterize(ch, px);
         if m.width == 0 || m.height == 0 {
@@ -599,10 +628,16 @@ impl RunFont<'_> {
         self.web
     }
     pub(crate) fn synthetic_bold(&self) -> bool {
-        self.weight >= 600.
-            && !self
-                .web
-                .is_some_and(|f| f.font.variable.is_some() || f.weight_range.0 >= 600)
+        // The system fallback has a single regular face. Keep semibold at
+        // its natural weight, synthesizing only above 600. Web font face
+        // selection and its authored weight ranges remain independent.
+        (if self.web.is_none() {
+            self.weight > 600.
+        } else {
+            self.weight >= 600.
+        }) && !self
+            .web
+            .is_some_and(|f| f.font.variable.is_some() || f.weight_range.0 >= 600)
     }
 
     fn variable_glyph(&self, ch: char) -> Option<(&OutlineFont, u16)> {
@@ -612,6 +647,10 @@ impl RunFont<'_> {
 }
 
 impl GlyphRasterizer for RunFont<'_> {
+    fn line_extents(&self, px: f32) -> Option<(f32, f32)> {
+        self.fallback.line_extents(px)
+    }
+
     fn kerning(&self, left: char, right: char, px: f32) -> f32 {
         if self.fixed_pitch {
             return 0.;
@@ -644,10 +683,21 @@ impl GlyphRasterizer for RunFont<'_> {
     }
 
     fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap> {
+        self.rasterize_offset(ch, px, 0.)
+    }
+
+    fn rasterize_bold_offset(&self, ch: char, px: f32, dx: f32) -> Option<GlyphBitmap> {
+        if self.fixed_pitch || self.variable_glyph(ch).is_some() {
+            return None;
+        }
+        self.fallback.rasterize_bold_offset(ch, px, dx)
+    }
+
+    fn rasterize_offset(&self, ch: char, px: f32, dx: f32) -> Option<GlyphBitmap> {
         if let Some((font, id)) = self.variable_glyph(ch) {
             return font.rasterize(id, px, self.weight, &self.coords);
         }
-        let mut glyph = self.fallback.rasterize(ch, px)?;
+        let mut glyph = self.fallback.rasterize_offset(ch, px, dx)?;
         if self.fixed_pitch && glyph.advance > 0. {
             let cell = self.fallback.advance('0', px);
             glyph.left += ((cell - glyph.advance) / 2.).round() as i32;
@@ -683,6 +733,8 @@ fn monospace_fallback_uses_the_same_cell_for_measurement_and_paint() {
         system: &Proportional,
         faces: &Default::default(),
     };
+    assert!(!fonts.pick(Some("sans-serif"), 600.).synthetic_bold());
+    assert!(fonts.pick(Some("sans-serif"), 601.).synthetic_bold());
     let mono = fonts.run_font(true, 400., None);
     let proportional = fonts.pick(Some("sans-serif, monospace"), 400.);
     assert_eq!(proportional.advance('i', 16.), 4.);

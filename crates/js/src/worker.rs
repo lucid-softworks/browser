@@ -169,7 +169,7 @@ struct WorkerRegistry(Rc<RefCell<WorkerReg>>);
 
 fn with_workers<T>(
     scope: &mut Ctx,
-    callback: impl FnOnce(&RefCell<WorkerReg>, &mut Ctx) -> T,
+    callback: impl FnOnce(&Rc<RefCell<WorkerReg>>, &mut Ctx) -> T,
 ) -> T {
     if !scope.op_state().has::<WorkerRegistry>() {
         scope.op_state().put(WorkerRegistry::default());
@@ -184,8 +184,14 @@ struct ObjectUrlEntry {
 }
 
 pub(crate) enum ObjectUrlData {
-    Script(String),
-    Html { bytes: Vec<u8>, mime: String },
+    Script {
+        source: String,
+        javascript_mime: bool,
+    },
+    Html {
+        bytes: Vec<u8>,
+        mime: String,
+    },
 }
 
 /// Keep Blob bytes outside the URL. A nested realm may consume a URL created
@@ -208,17 +214,34 @@ pub(crate) fn object_url(ctx: &mut Ctx, data: ObjectUrlData) -> Result<Value, Va
     Ok(Value::from_string(url))
 }
 
-pub(crate) fn object_url_data(ctx: &mut Ctx, url: &str) -> Option<Rc<ObjectUrlData>> {
+fn lookup_object_url(reg: &WorkerReg, origin: &str, url: &str) -> Option<Rc<ObjectUrlData>> {
     let key = url.split('#').next()?;
-    let origin = crate::environment::location::origin(ctx);
     if !key.starts_with(&format!("blob:{origin}/")) {
         return None;
     }
-    with_workers(ctx, |r, _| {
-        r.borrow()
-            .object_urls
-            .get(key)
-            .map(|entry| Rc::clone(&entry.data))
+    reg.object_urls.get(key).map(|entry| Rc::clone(&entry.data))
+}
+
+pub(crate) fn object_url_data(ctx: &mut Ctx, url: &str) -> Option<Rc<ObjectUrlData>> {
+    let origin = crate::environment::location::origin(ctx);
+    with_workers(ctx, |r, _| lookup_object_url(&r.borrow(), &origin, url))
+}
+
+/// The native module loader runs without a mutable JS context. Look up
+/// imports in the same live store without keeping worker realms alive.
+pub(crate) fn module_blob_reader(ctx: &mut Ctx) -> impl Fn(&str, &str) -> Option<String> + use<> {
+    with_workers(ctx, |store, _| {
+        let registry = Rc::downgrade(store);
+        move |origin: &str, url: &str| {
+            let data = lookup_object_url(&registry.upgrade()?.borrow(), origin, url)?;
+            match data.as_ref() {
+                ObjectUrlData::Script {
+                    source,
+                    javascript_mime: true,
+                } => Some(source.clone()),
+                _ => None,
+            }
+        }
     })
 }
 
@@ -328,7 +351,7 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
     // Optional inline source (e.g. a decoded data:/blob: worker) to run instead of fetching.
     let inline_src: Option<String> = if script_url.starts_with("blob:") {
         let data = object_url_data(scope, &script_url);
-        let Some(ObjectUrlData::Script(source)) = data.as_deref() else {
+        let Some(ObjectUrlData::Script { source, .. }) = data.as_deref() else {
             rv.set_bool(false);
             return;
         };
@@ -715,7 +738,7 @@ mod retirement_tests {
                 .object_urls
                 .values()
                 .map(|entry| &entry.data)
-                .find(|data| matches!(data.as_ref(), ObjectUrlData::Script(s) if s.len()==65536))
+                .find(|data| matches!(data.as_ref(), ObjectUrlData::Script { source, .. } if source.len()==65536))
                 .unwrap();
             Rc::downgrade(data)
         });

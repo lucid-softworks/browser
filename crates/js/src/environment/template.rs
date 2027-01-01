@@ -40,6 +40,12 @@ pub(super) fn owner(ctx: &mut Ctx, node: &Value) -> Js {
             if frame.as_obj().is_some() {
                 return Ok(frame);
             }
+            if state.doc.borrow().get(n).parent.is_none() {
+                let creator = ctx.member_get(&obj, "__creationDocument")?;
+                if creator.as_obj().is_some() {
+                    return Ok(creator);
+                }
+            }
             if number(ctx, &obj, "nodeType")? == 9. {
                 return Ok(obj);
             }
@@ -48,7 +54,7 @@ pub(super) fn owner(ctx: &mut Ctx, node: &Value) -> Js {
             && matches!(&state.doc.borrow().get(n).data,NodeData::Element(e) if e.tag=="template")
         {
             let tpl = wrap(ctx, n)?;
-            return inert(ctx, &tpl);
+            return content_owner(ctx, &tpl);
         }
         if matches!(state.doc.borrow().get(n).data, NodeData::Document) {
             return global(ctx, "document");
@@ -60,6 +66,17 @@ pub(super) fn owner(ctx: &mut Ctx, node: &Value) -> Js {
         Ok(creator)
     } else {
         global(ctx, "document")
+    }
+}
+fn content_owner(ctx: &mut Ctx, tpl: &Value) -> Js {
+    let raw = ctx.member_get(tpl, "__node")?;
+    let state = host_state(ctx);
+    if wrappers::node_id(ctx, &raw)
+        .is_some_and(|id| state.adopted_template_contents.borrow().contains(&id))
+    {
+        global(ctx, "document")
+    } else {
+        inert(ctx, tpl)
     }
 }
 fn content(ctx: &mut Ctx, tpl: Value, _: &[Value]) -> Js {
@@ -98,7 +115,7 @@ fn content(ctx: &mut Ctx, tpl: Value, _: &[Value]) -> Js {
             Rc::new(move |ctx, obj, _| {
                 let tpl = ctx.member_get(&obj, "host")?;
                 if key == "ownerDocument" {
-                    inert(ctx, &tpl)
+                    content_owner(ctx, &tpl)
                 } else {
                     ctx.member_get(&tpl, key)
                 }
@@ -112,6 +129,8 @@ fn content(ctx: &mut Ctx, tpl: Value, _: &[Value]) -> Js {
         Rc::new(|ctx, obj, args| {
             let doc = global(ctx, "document")?;
             let copy = invoke(ctx, &doc, "createDocumentFragment", &[])?;
+            let owner = ctx.member_get(&obj, "ownerDocument")?;
+            hidden(ctx, &copy, "__creationDocument", owner)?;
             if arg(args, 0).boolean_value(ctx) {
                 let kids = ctx.member_get(&obj, "childNodes")?;
                 for child in items(ctx, &kids)? {

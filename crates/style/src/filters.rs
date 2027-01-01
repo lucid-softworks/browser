@@ -285,9 +285,34 @@ impl crate::ComputedStyle {
     /// Compile component-wise image filters once, outside the pixel loop.
     /// Leave unsupported spatial effects to the group painter.
     pub fn image_filters(&self) -> Option<Box<[ColorMatrix]>> {
-        self.extra_properties
-            .get("filter")?
-            .split_ascii_whitespace()
+        Self::color_filters(
+            self.extra_properties
+                .get("filter")?
+                .split_ascii_whitespace(),
+        )
+    }
+
+    /// Compile a leading blur and its trailing color operations together.
+    /// Reject the whole chain when another spatial operation intervenes.
+    pub fn backdrop_filters(&self) -> Option<(f32, Box<[ColorMatrix]>)> {
+        let mut functions = self
+            .extra_properties
+            .get("backdrop-filter")?
+            .split_ascii_whitespace();
+        let blur = functions
+            .next()?
+            .strip_prefix("blur(")?
+            .strip_suffix("px)")?
+            .parse::<f32>()
+            .ok()?;
+        if !blur.is_finite() || blur <= 0. {
+            return None;
+        }
+        Some((blur, Self::color_filters(functions)?))
+    }
+
+    fn color_filters<'a>(functions: impl Iterator<Item = &'a str>) -> Option<Box<[ColorMatrix]>> {
+        functions
             .map(|function| {
                 let (name, value) = function.strip_suffix(')')?.split_once('(')?;
                 let n = value

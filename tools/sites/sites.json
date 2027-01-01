@@ -46,6 +46,43 @@
       ]
     },
     {
+      "id": "bing",
+      "name": "Bing",
+      "url": "https://www.bing.com/",
+      "steps": [
+        {
+          "name": "Homepage search available",
+          "action": "assert",
+          "selector": "#sb_form [name=q]",
+          "min_rendered_count": 1
+        },
+        {
+          "name": "Search with Enter",
+          "action": "type",
+          "selector": "#sb_form [name=q]",
+          "text": "rust programming\ue007"
+        },
+        {
+          "name": "Organic result links rendered",
+          "action": "assert",
+          "wait_seconds": 90,
+          "url_contains": "/search?q=rust+programming",
+          "selector": "#b_results .b_algo h2 a",
+          "min_rendered_count": 1
+        },
+        {
+          "name": "Back to Bing",
+          "action": "back"
+        },
+        {
+          "name": "Homepage search restored",
+          "action": "assert",
+          "selector": ".hp_body #sb_form [name=q]",
+          "min_rendered_count": 1
+        }
+      ]
+    },
+    {
       "id": "wikipedia",
       "name": "Wikipedia",
       "url": "https://www.wikipedia.org/",

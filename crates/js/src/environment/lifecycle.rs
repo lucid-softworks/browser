@@ -122,6 +122,25 @@ fn reflect_body(ctx: &mut Ctx) -> Js<()> {
 struct ReadyState {
     phase: Cell<&'static str>,
     waiting_for_scripts: Cell<bool>,
+    load_dispatched: Cell<bool>,
+    load_finished: Cell<bool>,
+}
+
+// readyState is already complete when load handlers run. History
+// replacement depends on finishing that task, including its microtasks.
+pub(super) fn load_in_progress(ctx: &mut Ctx) -> bool {
+    ctx.realm_resource_for_host::<ReadyState>(&ctx.global_this())
+        .is_some_and(|ready| !ready.load_finished.get())
+}
+
+// A nested frame can finish loading while its parent is still running
+// script. Never drain the parent's jobs from the frame's load handler.
+pub(crate) fn end_checkpoint(ctx: &mut Ctx) {
+    if let Some(ready) = ctx.realm_resource_for_host::<ReadyState>(&ctx.global_this()) {
+        if ready.load_dispatched.get() {
+            ready.load_finished.set(true);
+        }
+    }
 }
 
 pub(crate) fn document_ready_state(ctx: &mut Ctx) -> Js {
@@ -172,6 +191,7 @@ fn complete(ctx: &mut Ctx, ready: &ReadyState) -> Js {
     fire(ctx, &g, "load");
     fire(ctx, &doc, "load");
     fire(ctx, &g, "pageshow");
+    ready.load_dispatched.set(true);
     Ok(Undefined)
 }
 pub(crate) fn script_finished(ctx: &mut Ctx) -> Js<()> {
@@ -242,6 +262,8 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     let ready = Rc::new(ReadyState {
         phase: Cell::new("loading"),
         waiting_for_scripts: Cell::new(false),
+        load_dispatched: Cell::new(false),
+        load_finished: Cell::new(false),
     });
     ctx.set_realm_resource_for_host(g, ready.clone());
     let state = ready.clone();

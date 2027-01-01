@@ -1,7 +1,7 @@
 # Real website compatibility
 
 The manual smoke suite drives this browser through its WebDriver server against
-four live websites. It tests useful interactions, including page navigation and
+five live websites. It tests useful interactions, including page navigation and
 React updates. A successful install or rendered initial page alone does not count
 as a passing journey.
 
@@ -22,7 +22,7 @@ python3 scripts/run-sites.py \
 ```
 
 Each run needs a new output directory, preserving previous evidence. Site IDs are
-`example`, `wikipedia`, `hackernews`, and `react-todomvc`. The default output is
+`example`, `bing`, `wikipedia`, `hackernews`, and `react-todomvc`. The default output is
 `target/site-results`. The runner creates a new WebDriver process and session for
 each site, uses an available localhost port, and shuts down that process afterward.
 There is no shared browser state between journeys. `NET_CACHE_DIR=off` avoids stale
@@ -35,6 +35,7 @@ The selectors and expectations live in [`tools/sites/sites.json`](../tools/sites
 | Website | Required behavior |
 | --- | --- |
 | [example.com](https://example.com/) | Read the page title and English explanation, follow the IANA link, read its destination heading, and return with Back. |
+| [Bing](https://www.bing.com/) | Search for “rust programming” with Enter, verify a visible organic result link, and return to the homepage with Back. A verification challenge alone fails the result check. |
 | [Wikipedia](https://www.wikipedia.org/) | Enter “Web browser” in portal search, click Search, read the matching English article and body, and return to the portal. |
 | [Hacker News](https://news.ycombinator.com/) | Read front-page story links, open the first story’s discussion, and return to the front page. A story with zero comments is valid. |
 | [React TodoMVC](https://todomvc.com/examples/react/dist/) | Add two tasks with Enter, complete the first, verify Active and Completed filters, delete the completed task with Clear completed, and confirm only the active task remains. |
@@ -76,9 +77,18 @@ claim success when evidence is unavailable because a journey failed.
 
 `--timeout` sets the per-site journey budget (default 180 seconds),
 `--request-timeout` caps a WebDriver HTTP request (default 30 seconds), and `--wait`
-sets assertion polling time (default 8 seconds). Cleanup allows an additional
+overrides assertion polling time. Assertions default to 8 seconds, except for
+Bing result links, which allow 90 seconds for redirects. Cleanup allows an additional
 10 seconds for diagnostics and up to 4 seconds to terminate the process. No
 interactive browser window is opened; screenshots come from the browser engine.
+
+On a busy machine, Bing's deferred scripts and redirects can take longer than
+the default assertion window. To allow more time for the same checks, run
+`python3 scripts/run-sites.py --site bing --wait 150 --request-timeout 120 --timeout 300 --output target/bing-results`.
+
+Bing sometimes adds a second search navigation with `rdr=1`. In that variant,
+Back can return to results again in both standalone Chromium and this browser.
+The journey reports a failure whenever Back does not restore the homepage.
 
 ## All TodoMVC implementations
 

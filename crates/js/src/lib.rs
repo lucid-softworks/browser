@@ -102,6 +102,7 @@ struct HostState {
     attribute_names: RefCell<HashMap<dom::NodeId, HashMap<String, creation::Name>>>,
     // Bidirectional template element ↔ content fragment IDs. No JS wrappers are retained.
     template_pairs: RefCell<HashMap<dom::NodeId, dom::NodeId>>,
+    adopted_template_contents: RefCell<std::collections::HashSet<dom::NodeId>>,
     file_lists: RefCell<HashMap<dom::NodeId, lumen::embed::WeakObject>>,
     // Initial empty documents waiting for first access or navigation.
     pending_blank_frames: RefCell<std::collections::HashSet<dom::NodeId>>,
@@ -188,6 +189,9 @@ struct HostState {
     /// `getBoundingClientRect` / `offsetWidth` / `scrollHeight` etc. The engine recomputes layout;
     /// the worker only serves what was pushed (it cannot reach the engine's layout from here).
     layout_rects: RefCell<HashMap<usize, (f32, f32, f32, f32)>>,
+    /// Overflow depends on both the composed tree and the published layout.
+    /// The DOM revision handles edits between geometry updates.
+    scroll_extents: RefCell<HashMap<dom::NodeId, (u64, f32, f32)>>,
     applied_scroll: RefCell<HashMap<usize, (f32, f32)>>,
     /// The `dom_version` at which `layout_rects` were last valid — either pushed by the engine
     /// (`SessionCmd::SetRects`) or recomputed in-Session ([`forced_layout::ensure_layout_fresh`]).
@@ -210,6 +214,8 @@ struct HostState {
     /// `layout_rects`. `(natural_width, natural_height)` in CSS px from the decoded bitmap. Read by
     /// the `__naturalSize` primitive backing `img.naturalWidth` / `img.naturalHeight`. Empty until
     /// the first push; a missing/broken image has no entry (reports 0).
+    generated_sizes: RefCell<HashMap<String, (f32, f32)>>,
+    animation_samples: RefCell<HashMap<style::AnimationTarget, style::AnimationSample>>,
     vector_ratios: RefCell<HashMap<dom::NodeId, f32>>,
     image_natural: RefCell<HashMap<usize, (f32, f32)>>,
     image_readbacks: RefCell<HashMap<usize, ImageReadback>>,
@@ -307,6 +313,7 @@ impl HostState {
             linked_css: RefCell::default(),
             attribute_names: RefCell::new(HashMap::new()),
             template_pairs: RefCell::default(),
+            adopted_template_contents: RefCell::default(),
             file_lists: RefCell::new(HashMap::new()),
             pending_blank_frames: Default::default(),
             node_wrappers: RefCell::new(HashMap::new()),
@@ -338,6 +345,7 @@ impl HostState {
             hit_regions: RefCell::default(),
             inline_fragments: RefCell::default(),
             layout_rects: RefCell::new(HashMap::new()),
+            scroll_extents: RefCell::default(),
             applied_scroll: RefCell::default(),
             // Geometry is stale until the host seeds rectangles or a read forces layout.
             rects_dom_version: Cell::new(u64::MAX),
@@ -345,6 +353,8 @@ impl HostState {
             used_insets: RefCell::new(HashMap::new()),
             grid_tracks: RefCell::default(),
             used_margins: RefCell::new(HashMap::new()),
+            generated_sizes: RefCell::default(),
+            animation_samples: RefCell::default(),
             vector_ratios: RefCell::default(),
             image_natural: RefCell::new(HashMap::new()),
             image_readbacks: RefCell::default(),
@@ -864,6 +874,43 @@ mod tests {
     }
 
     #[test]
+    fn adopted_template_clones_upgrade_before_property_assignment() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const events = [];
+            class Row extends HTMLElement {
+                constructor() { super(); this.id = "0"; events.push("new"); }
+                get id() { return this._id; }
+                set id(value) { this._id = value; }
+                connectedCallback() { events.push("connected", this.id, this.hasAttribute("id")); }
+            }
+            customElements.define("x-row", Row);
+            const t = document.createElement("template");
+            t.innerHTML = "<div><x-row></x-row><template><x-row></x-row></template></div>";
+            const inert = t.content.cloneNode(true);
+            events.push(inert.ownerDocument === document, inert.firstChild.ownerDocument === document);
+            const source = document.adoptNode(t.content);
+            events.push(source === t.content, source.ownerDocument === document,
+                source.firstChild.ownerDocument === document, source.querySelector("x-row") instanceof Row);
+            const copy = source.cloneNode(true);
+            const row = copy.querySelector("x-row");
+            events.push(row instanceof Row);
+            row.id = "7";
+            document.body.appendChild(copy);
+            events.join("|")
+            "#.into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("false|false|true|true|true|false|new|true|connected|7|false")
+        );
+    }
+
+    #[test]
     fn import_upgrades_custom_elements_before_property_assignment() {
         let (doc, _) = doc_with_body("");
         let (_, out) = run_with_dom(
@@ -1273,6 +1320,40 @@ mod tests {
     }
 
     #[test]
+    fn adopted_sheet_edits_reach_each_root_after_removal_and_readoption() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const sheet = new CSSStyleSheet();
+            sheet.replaceSync(":host { color: red; }");
+            const roots = Array.from({length: 2}, () => {
+                const host = document.body.appendChild(document.createElement("div"));
+                const root = host.attachShadow({mode:"open"});
+                root.adoptedStyleSheets = [sheet];
+                return root;
+            });
+            const mirrors = Array.from(document.querySelectorAll("style[data-adopted-stylesheets]"));
+            const both = s => mirrors.every(m => m.textContent.includes(s));
+            const results = [mirrors.length, both("red"), mirrors[0].textContent !== mirrors[1].textContent];
+            sheet.cssRules[0].style.setProperty("color", "blue");
+            results.push(both("blue"));
+            for (const root of roots) root.adoptedStyleSheets = [];
+            sheet.insertRule(".extra { color: green; }", 1);
+            for (const root of roots) root.adoptedStyleSheets = [sheet];
+            results.push(both("green"));
+            sheet.deleteRule(1);
+            results.push(mirrors.every(m => !m.textContent.includes("green")));
+            results.join("|")
+            "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("2|true|true|true|true|true"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn assigned_elements_track_slot_variables_and_host_classes() {
         let doc = html::parse("<body><div><section></section></div></body>");
         let (_,out)=run_with_dom(doc,vec![r#"
@@ -1321,6 +1402,33 @@ mod tests {
         assert_eq!(
             out.value.as_deref(),
             Some("1|NotAllowedError|true|0|true|true|0|true")
+        );
+    }
+
+    #[test]
+    fn slots_return_live_assignments_and_flatten_forwarded_fallback() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const host=document.createElement('div');
+            host.innerHTML='text<!--omit--><b slot="item">named</b>';
+            const root=host.attachShadow({mode:'open'});
+            root.innerHTML='<section><slot name="item"><i>fallback</i></slot></section><slot></slot><slot name="item"></slot>';
+            const [named,def,duplicate]=root.querySelectorAll('slot');
+            const child=root.querySelector('section').attachShadow({mode:'open'});
+            child.innerHTML='<slot></slot>';
+            const forward=child.querySelector('slot');
+            const old=named.assignedNodes();
+            const result=[old[0]===host.querySelector('b'),def.assignedNodes()[0].nodeType,def.assignedElements().length,duplicate.assignedNodes().length,forward.assignedNodes()[0]===named,forward.assignedElements({flatten:true})[0].textContent];
+            old[0].removeAttribute('slot');
+            result.push(named.assignedNodes().length,old.length,forward.assignedNodes({flatten:true})[0].textContent,def.assignedElements().length);
+            result.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|3|0|0|true|named|0|1|fallback|1"),
+            "{out:?}"
         );
     }
 
@@ -1643,6 +1751,110 @@ mod tests {
         );
         let (value, _, _) = session.repl_eval("order.join('|')");
         assert_eq!(value, "dom|interactive|module|error|complete");
+    }
+
+    #[test]
+    fn dynamic_classic_scripts_share_strict_globals_without_calling_page_eval() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            var events = [];
+            function append(text) {
+                const script = document.createElement('script');
+                script.text = text;
+                document.head.appendChild(script);
+            }
+            window.eval = () => events.push('intercepted');
+            append('// deferred helper\n"use strict"; var helper = () => 42;');
+            append('events.push(window.helper(), helper())');
+            events.join('|')
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].value.as_deref(), Some("42|42"), "{out:?}");
+    }
+
+    #[test]
+    fn blob_module_imports_resolve_through_the_live_object_url_store() {
+        let (session, _, outputs) = Session::new(
+            html::parse("<body></body>"),
+            vec![r##"
+                var events = [];
+                function moduleUrl(source, type = 'text/javascript') {
+                    return URL.createObjectURL(new Blob([source], {type}));
+                }
+                const dep = moduleUrl('export const answer = 42');
+                const entry = document.createElement('script');
+                entry.type = 'module';
+                entry.src = moduleUrl("import {answer} from '" + dep + "#v'; events.push(answer)");
+                document.head.appendChild(entry);
+                const revoked = moduleUrl('export default 1');
+                URL.revokeObjectURL(revoked);
+                import(revoked).catch(() => events.push('revoked'));
+                import(moduleUrl('export default 1', '')).catch(() => events.push('mime'));
+                import(moduleUrl('export default 7')).then(m => events.push(m.default));
+            "##
+            .into()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.com/",
+            Box::new(|url| panic!("object URL reached network fetcher: {url}")),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(outputs.iter().all(|o| o.error.is_none()), "{outputs:?}");
+        assert_eq!(
+            session.repl_eval("events.sort().join('|')").0,
+            "42|7|mime|revoked"
+        );
+    }
+
+    #[test]
+    fn dynamic_blob_scripts_capture_source_before_revocation() {
+        let (session, _, outputs) = Session::new(
+            html::parse("<body></body>"),
+            vec![r#"
+                var events = [];
+                function add(url, type, label) {
+                    const script = document.createElement('script');
+                    script.type = type;
+                    script.src = url;
+                    script.onload = () => events.push(label + ':load');
+                    script.onerror = () => events.push(label + ':error');
+                    document.head.appendChild(script);
+                }
+                const body = "events.push(document.currentScript ? 'classic' : 'module')";
+                const url = URL.createObjectURL(new Blob([body], {type:'text/javascript'}));
+                add(url, 'text/javascript', 'first');
+                add(url, 'module', 'second');
+                URL.revokeObjectURL(url);
+                add(url, 'text/javascript', 'revoked');
+                add(URL.createObjectURL(new Blob([body])), 'module', 'untyped');
+                events.push('inserted');
+            "#
+            .into()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.com/",
+            Box::new(|_| panic!("object URL reached network fetcher")),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(outputs.iter().all(|o| o.error.is_none()), "{outputs:?}");
+        assert_eq!(
+            session
+                .repl_eval("events.shift() + ':' + events.sort().join('|')")
+                .0,
+            "inserted:classic|first:load|module|revoked:error|second:load|untyped:error"
+        );
     }
 
     #[test]
@@ -7521,6 +7733,42 @@ mod tests {
                 "https://example.com/articles/456/|https://example.com/articles/456/#abstract"
             ))
         );
+    }
+
+    #[test]
+    fn reflected_urls_follow_only_the_first_document_base_href() {
+        let doc = html::parse("<!doctype html><html><head></head><body><div></div><a href='card'>card</a></body></html>");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const link=document.querySelector('a');
+            const shadow=document.querySelector('div').attachShadow({mode:'open'});
+            const hidden=document.createElement('base');
+            hidden.href='https://example.org/private/';
+            shadow.appendChild(hidden);
+            const result=[link.href];
+            const first=document.createElement('base');
+            first.href='';
+            document.body.appendChild(first);
+            const second=document.createElement('base');
+            second.href='/world/';
+            document.body.appendChild(second);
+            result.push(link.href);
+            first.remove();
+            result.push(link.href);
+            second.href='/news/';
+            result.push(link.href);
+            second.remove();
+            result.push(link.href);
+            result.join('|')
+        "#
+            .into()],
+            "https://example.com/home/index.html",
+        );
+        assert_eq!(out[0].value.as_deref(), Some(concat!(
+            "https://example.com/home/card|https://example.com/home/card|",
+            "https://example.com/world/card|https://example.com/news/card|https://example.com/home/card"
+        )));
     }
 
     #[test]

@@ -35,6 +35,16 @@ fn refresh(ctx: &mut Ctx, host: &Value) -> Js {
             "setAttribute",
             &[Value::str("data-adopted-stylesheets"), Value::str("")],
         )?;
+        let raw = ctx.member_get(host, "__node")?;
+        if let Some(root) = wrappers::node_id(ctx, &raw) {
+            let raw = ctx.member_get(&mirror, "__node")?;
+            let id = wrappers::node_id(ctx, &raw).ok_or(Undefined)?;
+            let state = host_state(ctx);
+            let mut doc = state.doc.borrow_mut();
+            if doc.get(root).is_shadow_root {
+                std::sync::Arc::make_mut(&mut doc.adopted_sheet_roots).insert(id, root);
+            }
+        }
         hidden(ctx, host, "__adoptMirror", mirror.clone())?;
         for key in ["head", "documentElement", "body"] {
             let parent = ctx.member_get(&doc, key)?;
@@ -52,7 +62,15 @@ fn refresh(ctx: &mut Ctx, host: &Value) -> Js {
         if flag(ctx, &sheet, "disabled")? {
             continue;
         }
-        let text = field(ctx, &sheet, "cssText")?;
+        // Serialize a shared sheet once per edit. The host selector is
+        // root-specific, so apply scoping only after reading the cached text.
+        let text = if let cached @ Value::Str(_) = ctx.member_get(&sheet, "__adoptedText")? {
+            ctx.coerce_string(&cached)?
+        } else {
+            let text = field(ctx, &sheet, "cssText")?;
+            hidden(ctx, &sheet, "__adoptedText", Value::str(text.as_ref()))?;
+            text
+        };
         css.push(if let Value::Str(s) = &sel {
             scoped(&text, s)
         } else {

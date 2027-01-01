@@ -113,14 +113,15 @@ impl Engine {
         console: Vec<String>,
     ) {
         snapshot.prune_invalid();
-        if let LoadState::Loaded {
-            doc, console: c, ..
-        } = &mut self.state
-        {
-            *doc = Some(snapshot);
-            c.extend(console);
-            self.layout_cache = None; // listeners may have mutated the DOM
+        // Geometry queries are common between input events. Preserve the
+        // current layout for read-only operations, while retaining full
+        // invalidation for scripts that edited the document.
+        if let LoadState::Loaded { doc: Some(old), .. } = &self.state {
+            if !old.shares_snapshot(&snapshot) {
+                self.layout_cache = None;
+            }
         }
+        self.adopt_frame_snapshot(snapshot, console);
         if self.has_frame_content() {
             self.render();
         }
@@ -339,8 +340,16 @@ impl Engine {
             }
         }
         let cache = self.layout_cache.as_ref()?;
-        let bx = find(&cache.root, id)?;
-        let mut r = bx.dimensions.border_box();
+        let mut r = if let Some(bx) = find(&cache.root, id) {
+            bx.dimensions.border_box()
+        } else {
+            // Inline elements need not own a layout box. Use the same union
+            // of their in-flow fragments that backs getBoundingClientRect.
+            let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
+                return None;
+            };
+            *layout::node_rects(&cache.root, doc, &cache.styles).get(&id.0)?
+        };
         r.x -= self.scroll_x;
         r.y -= self.scroll_y;
         Some(r)

@@ -181,7 +181,8 @@ def run_site(site, args, output):
                 result = {"name": step["name"], "action": step["action"], "status": "failed"}
                 report["steps"].append(result)
                 try:
-                    observation = run_step(driver, step, args.wait)
+                    wait = args.wait if args.wait is not None else step.get("wait_seconds", 8)
+                    observation = run_step(driver, step, wait)
                     if observation is not None:
                         result["observed"] = observation
                     result["status"] = "passed"
@@ -235,7 +236,7 @@ def main():
                         help="New output directory (must not already exist)")
     parser.add_argument("--timeout", type=positive, default=180, help="Journey deadline per site in seconds")
     parser.add_argument("--request-timeout", type=positive, default=30, help="WebDriver HTTP request timeout")
-    parser.add_argument("--wait", type=positive, default=8, help="Assertion polling deadline in seconds")
+    parser.add_argument("--wait", type=positive, help="Override assertion polling deadlines in seconds")
     args = parser.parse_args()
     args.webdriver = args.webdriver.expanduser().resolve()
     if not args.webdriver.is_file():

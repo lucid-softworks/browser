@@ -70,6 +70,7 @@ impl Default for ComputedStyle {
             height: None,
             width_authored: false,
             width_min_content: false,
+            width_fit_content: false,
             width_max_content: false,
             height_authored: false,
             contain_intrinsic_width: None,
@@ -114,6 +115,8 @@ impl Default for ComputedStyle {
             align_self_css: "auto".to_string(),
             justify_self: "auto".to_string(),
             order: 0,
+            row_gap_normal: true,
+            column_gap_normal: true,
             row_gap: 0.0,
             column_gap: 0.0,
             gap_fractions: [None; 2],
@@ -128,7 +131,6 @@ impl Default for ComputedStyle {
             grid_template_rows: Vec::new(),
             grid_auto_columns: Vec::new(),
             grid_auto_rows: Vec::new(),
-            grid_flow_column: false,
             grid_areas: None,
             grid_column: None,
             grid_row: None,
@@ -143,6 +145,7 @@ impl Default for ComputedStyle {
             visibility: Visibility::Visible,
             list_style_type: ListStyleType::Disc,
             underline: false,
+            propagated_underline: None,
             underline_style: Default::default(),
             line_through: false,
             overline: false,
@@ -150,6 +153,7 @@ impl Default for ComputedStyle {
             opacity: 1.0,
             border_radius: 0.0,
             border_radius_pct: None,
+            corner_radii: None,
             background_gradient: None,
             background_image_url: None,
             background_size: BgSize::Auto,
@@ -157,11 +161,12 @@ impl Default for ComputedStyle {
             background_position: (BgLen::Pct(0.0), BgLen::Pct(0.0)),
             box_shadows: Vec::new(),
             outline: None,
+            outline_offset: 0.,
             text_shadows: None,
             transform: None,
             transform_percent: [0.; 4],
             translate: None,
-            transform_origin: (0.5, 0.5),
+            transform_origin: TransformOrigin::default(),
             mask_image: None,
             mask_gradient: None,
             content: None,
@@ -556,7 +561,7 @@ impl ComputedStyle {
         // Color-valued properties we only store opaquely (fill, stroke, …): serialize from the map.
         if let Some(extra) = &self.extra_colors {
             if let Some(&c) = extra.get(&name) {
-                return rgb_str(c);
+                return rgba_str((c.r, c.g, c.b), c.a);
             }
         }
         // Logical longhands resolve to a physical property for this element's writing mode.
@@ -669,6 +674,7 @@ impl ComputedStyle {
                 Some((c, _)) => rgb_str(c),
                 None => "auto".to_string(),
             },
+            "scrollbar-width" => self.extra_properties.get("scrollbar-width").cloned().unwrap_or_else(|| "auto".into()),
             "scrollbar-color" if crate::forced_colors_active() => "auto".to_string(),
             "font-variant-emoji" if crate::forced_colors_active() => {
                 if self.font_variant_emoji_emoji { "emoji" } else { "text" }.to_string()
@@ -680,10 +686,14 @@ impl ComputedStyle {
             "opacity" => num(self.opacity),
             "background-size" => crate::effects::size(&self.background_size),
             "background-position" => crate::effects::position(self.background_position),
-            "border-radius" => self
-                .border_radius_pct
-                .map(|p| format!("{}%", num(p * 100.0)))
-                .unwrap_or_else(|| px(self.border_radius)),
+            "border-radius" => match self.corner_radii {
+                Some([a, b, c, d]) if b != d => format!("{} {} {} {}", px(a), px(b), px(c), px(d)),
+                Some([a, b, c, _]) if a != c => format!("{} {} {}", px(a), px(b), px(c)),
+                Some([a, b, ..]) => format!("{} {}", px(a), px(b)),
+                None => self.border_radius_pct
+                    .map(|p| format!("{}%", num(p * 100.0)))
+                    .unwrap_or_else(|| px(self.border_radius)),
+            },
 
             // --- typography ---
             "font-family" => self.font_family.clone().unwrap_or_default(),
@@ -767,8 +777,9 @@ impl ComputedStyle {
                 ListStyleType::None => "none",
             }
             .to_string(),
-            "text-underline-offset" => self.underline_style.offset.map_or_else(|| "auto".into(), px),
-            "text-decoration-thickness" => self.underline_style.thickness.map_or_else(|| "auto".into(), px),
+            "text-decoration-skip-ink" => "auto".into(),
+            "text-decoration-thickness" => self.underline_style.thickness.map(px).unwrap_or_else(||"auto".into()),
+            "text-underline-offset" => self.underline_style.offset.map(px).unwrap_or_else(||"auto".into()),
             "text-decoration-line" | "text-decoration" => {
                 let mut parts = Vec::new();
                 if self.underline {
@@ -791,6 +802,8 @@ impl ComputedStyle {
                 VerticalAlign::Raise(v) => return px(v),
                 VerticalAlign::Sub => "sub",
                 VerticalAlign::Super => "super",
+                VerticalAlign::TextTop => "text-top",
+                VerticalAlign::TextBottom => "text-bottom",
                 VerticalAlign::Top => "top",
                 VerticalAlign::Middle => "middle",
                 VerticalAlign::Bottom => "bottom",
@@ -799,6 +812,7 @@ impl ComputedStyle {
 
             // --- sizing ---
             "box-sizing" => if self.box_sizing == BoxSizing::BorderBox { "border-box".into() } else { "content-box".into() },
+            "width" if self.width_fit_content => "fit-content".into(),
             "width" => size_value(self.width, self.width_pct, self.width_pct_offset),
             "height" => size_value(self.height, self.height_pct, self.height_pct_offset),
             "min-width" => self.min_width.map(size_constraint_str).unwrap_or_else(|| "auto".to_string()),
@@ -842,6 +856,7 @@ impl ComputedStyle {
             "padding" => edges_str(self.padding),
 
             // --- border widths ---
+            "outline-offset" => px(self.outline_offset),
             "border-top-width" => px(self.border.top),
             "border-right-width" => px(self.border.right),
             "border-bottom-width" => px(self.border.bottom),
@@ -881,6 +896,8 @@ impl ComputedStyle {
                 self.get_property("flex-direction"),
                 self.get_property("flex-wrap")
             ),
+            "place-content" if self.align_content_css==self.justify_content_css=>self.align_content_css.clone(),
+            "place-content"=>format!("{} {}",self.align_content_css,self.justify_content_css),
             "justify-content" => self.justify_content_css.clone(),
             "align-items" => self.align_items_css.clone(),
             "justify-items" => self.justify_items.clone(),
@@ -901,6 +918,8 @@ impl ComputedStyle {
             "order" => self.order.to_string(),
 
             // --- gaps ---
+            "row-gap" if self.row_gap_normal => "normal".into(),
+            "column-gap" if self.column_gap_normal => "normal".into(),
             "row-gap" | "column-gap" => {
                 let column = name == "column-gap";
                 match self.gap_fractions[usize::from(column)] {
@@ -913,8 +932,8 @@ impl ComputedStyle {
                 let column = self.get_property("column-gap");
                 if row == column { row } else { format!("{row} {column}") }
             }
-
             // --- grid ---
+            "grid-auto-flow" => "row".into(),
             "grid-template-columns" => tracks_str(&self.grid_template_columns),
             "grid-template-rows" => tracks_str(&self.grid_template_rows),
 

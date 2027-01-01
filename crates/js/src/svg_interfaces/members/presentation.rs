@@ -77,6 +77,16 @@ fn inline(ctx: &mut Ctx, el: &Value, name: &str) -> Js<Option<String>> {
     Ok(None)
 }
 fn raw(ctx: &mut Ctx, el: &Value, name: &str) -> Js<String> {
+    // The style cascade resolves author rules and inline styles above
+    // presentation attributes. Keep the attribute path for paints that
+    // do not have a cascaded CSS value.
+    if matches!(name, "fill" | "stroke" | "stop-color") {
+        if let Value::Str(value) = computed::query(ctx, el, name)? {
+            if !value.is_empty() {
+                return Ok(value.to_string());
+            }
+        }
+    }
     if let Some(value) = inline(ctx, el, name)? {
         return Ok(value);
     }

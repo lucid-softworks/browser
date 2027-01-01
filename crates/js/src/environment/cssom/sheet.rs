@@ -169,6 +169,7 @@ pub(super) fn dirty(ctx: &mut Ctx, sheet: &Value) -> Js<()> {
     }
     let hosts = ctx.member_get(sheet, "__adoptHosts")?;
     if hosts.as_obj().is_some() {
+        hidden(ctx, sheet, "__adoptedText", Undefined)?;
         for host in items(ctx, &hosts)? {
             invoke(ctx, &host, "__refreshAdopted", &[])?;
         }

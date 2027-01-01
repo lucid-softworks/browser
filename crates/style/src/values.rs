@@ -148,6 +148,11 @@ pub enum InsetValue {
     Percent(f32),
     /// `calc()` mixing a percentage and a length: `pct`% of the basis plus `px` px.
     Calc { pct: f32, px: f32 },
+    /// Two (percentage, px) sums whose ordering depends on the inset axis.
+    Compare {
+        minimum: bool,
+        terms: [(f32, f32); 2],
+    },
 }
 
 impl InsetValue {
@@ -157,6 +162,20 @@ impl InsetValue {
             InsetValue::Auto => "auto".to_string(),
             InsetValue::Length(v) => px(*v),
             InsetValue::Percent(p) => format!("{}%", num(*p)),
+            InsetValue::Compare { minimum, terms } => {
+                let name = if *minimum { "min" } else { "max" };
+                let [a, b] = terms.map(|(pct, length)| {
+                    if pct == 0. {
+                        px(length)
+                    } else if length == 0. {
+                        format!("{}%", num(pct))
+                    } else {
+                        let sign = if length < 0. { "-" } else { "+" };
+                        format!("{}% {sign} {}", num(pct), px(length.abs()))
+                    }
+                });
+                format!("{name}({a}, {b})")
+            }
             // calc() with a percentage serializes in canonical form.
             InsetValue::Calc { pct, px: l } => {
                 if *l == 0.0 {
@@ -178,6 +197,10 @@ impl InsetValue {
             InsetValue::Length(v) => Some(*v),
             InsetValue::Percent(p) => Some(p / 100.0 * basis),
             InsetValue::Calc { pct, px: l } => Some(pct / 100.0 * basis + l),
+            InsetValue::Compare { minimum, terms } => {
+                let [a, b] = terms.map(|(pct, px)| pct / 100. * basis + px);
+                Some(if *minimum { a.min(b) } else { a.max(b) })
+            }
         }
     }
 }
@@ -427,7 +450,7 @@ pub struct ComputedStyle {
     /// Author-declared colors for properties the engine doesn't otherwise model (fill, stroke,
     /// flood/lighting/stop-color, column-rule-color, text-decoration-color, the -webkit-* emphasis/
     /// tap colors). Lazily allocated (rare). Keyed by the kebab-case property name.
-    pub extra_colors: Option<Box<std::collections::HashMap<String, (u8, u8, u8)>>>,
+    pub extra_colors: Option<Box<std::collections::HashMap<String, Rgba>>>,
     /// Font size in pixels.
     pub font_size: f32,
     /// The medium keyword follows the generic family across inheritance.
@@ -439,7 +462,7 @@ pub struct ComputedStyle {
     pub font_weight: f32,
     pub italic: bool,
     pub text_align: TextAlign,
-    /// `display: none` hides the element and its subtree. Derived from [`display`](Self::display).
+    /// Layout is suppressed by this element or an ancestor with `display: none`.
     pub display_none: bool,
     /// Whether this element participates in block flow (`display: block`) vs inline.
     /// Derived from [`display`](Self::display); kept for existing readers.
@@ -503,6 +526,7 @@ pub struct ComputedStyle {
     /// distinguish CSS `height:auto` from a missing declaration that may use the HTML attribute.
     pub width_authored: bool,
     pub width_min_content: bool,
+    pub width_fit_content: bool,
     pub width_max_content: bool,
     pub height_authored: bool,
     /// Physical intrinsic-size substitutes used when size containment suppresses an axis.
@@ -601,6 +625,10 @@ pub struct ComputedStyle {
     pub order: i32,
 
     // --- Gaps (flex & grid) ---
+    /// Layout uses zero for normal flex/grid gaps. CSSOM distinguishes
+    /// that keyword from a specified zero length.
+    pub row_gap_normal: bool,
+    pub column_gap_normal: bool,
     pub row_gap: f32,
     pub column_gap: f32,
     /// Row and column gap fractions. None distinguishes normal from an explicit zero on subgrids.
@@ -627,7 +655,6 @@ pub struct ComputedStyle {
     pub grid_template_rows: Vec<TrackSize>,
     pub grid_auto_rows: Vec<TrackSize>,
     pub grid_auto_columns: Vec<TrackSize>,
-    pub grid_flow_column: bool,
 
     // --- Grid item placement ---
     pub grid_column: Option<GridPlacement>,
@@ -658,6 +685,9 @@ pub struct ComputedStyle {
     // --- Paint extras ---
     /// `text-decoration` underline flag. Inherits.
     pub underline: bool,
+    /// Underline established by an ancestor. Propagates through inline content
+    /// independently of this element's computed text-decoration-line.
+    pub propagated_underline: Option<UnderlineStyle>,
     pub underline_style: UnderlineStyle,
     /// `text-decoration` line-through flag. Inherits.
     pub line_through: bool,
@@ -671,6 +701,8 @@ pub struct ComputedStyle {
     pub border_radius: f32,
     /// Uniform percentage radius as a 0..1 fraction, resolved from the box dimensions at paint.
     pub border_radius_pct: Option<f32>,
+    /// Nonuniform circular radii, clockwise from top left, in pixels.
+    pub corner_radii: Option<[f32; 4]>,
     /// A `background-image` gradient (linear/radial), if any. `None` = no gradient. Painted as the
     /// box's background fill (over any solid `background-color`). Not inherited.
     pub background_gradient: Option<Gradient>,
@@ -689,6 +721,7 @@ pub struct ComputedStyle {
     pub box_shadows: Vec<BoxShadow>,
     /// Uniform outline painted outside the border without affecting layout.
     pub outline: Option<(f32, Rgba)>,
+    pub outline_offset: f32,
     pub text_shadows: Option<std::sync::Arc<[BoxShadow]>>,
     /// A composed 2D affine `transform` `[a b c d e f]` (maps (x,y)→(a*x+c*y+e, b*x+d*y+f)),
     /// expressed in the box's local coordinate space *before* origin adjustment. `None` = identity
@@ -698,9 +731,8 @@ pub struct ComputedStyle {
     pub transform_percent: [f32; 4],
     /// Individual 2D translation, x/y pixels followed by border-box fractions.
     pub translate: Option<[f32; 4]>,
-    /// `transform-origin` as fractions of the box's own size (x, y); default (0.5, 0.5). Used to
-    /// pivot the `transform`. Not inherited.
-    pub transform_origin: (f32, f32),
+    /// Pivot for the transform, resolved against the border box.
+    pub transform_origin: TransformOrigin,
 
     /// A `mask-image` / `mask` / `-webkit-mask` source (the icon technique), if any. `None` = no
     /// mask. When set, the painter composites the box's background/content only through the mask's
@@ -844,6 +876,8 @@ pub enum VerticalAlign {
     Raise(f32),
     Sub,
     Super,
+    TextTop,
+    TextBottom,
     Top,
     Middle,
     Bottom,
@@ -881,6 +915,12 @@ pub enum Gradient {
     /// right, 180deg = to bottom.
     Linear {
         angle_deg: f32,
+        stops: Vec<GradientStop>,
+    },
+    /// Corner keywords require the painted box aspect ratio to resolve the axis.
+    LinearCorner {
+        right: bool,
+        bottom: bool,
         stops: Vec<GradientStop>,
     },
     /// Clockwise turns from the upward ray through the box center.
@@ -1159,6 +1199,22 @@ impl SizeConstraint {
                 }
                 .max(0.)
             }
+        }
+    }
+}
+
+/// Fixed offsets are independent of the size of the transform reference box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransformOrigin {
+    pub fraction: (f32, f32),
+    pub offset: (f32, f32),
+}
+
+impl Default for TransformOrigin {
+    fn default() -> Self {
+        Self {
+            fraction: (0.5, 0.5),
+            offset: (0., 0.),
         }
     }
 }

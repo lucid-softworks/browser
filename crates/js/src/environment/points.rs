@@ -85,7 +85,7 @@ fn dimension(ctx: &mut Ctx, key: &str, fallback: &str) -> Js<f64> {
     let el = ctx.member_get(&doc, "documentElement")?;
     Ok(number(ctx, &el, fallback).unwrap_or_default().max(0.))
 }
-fn hit(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
+pub(super) fn hit(ctx: &mut Ctx, scope: Option<NodeId>, op: &str, args: &[Value]) -> Js {
     let _host = enter_host(ctx);
     let position = op == "caretPositionFromPoint";
     if position && args.len() < 2 {
@@ -151,12 +151,39 @@ fn hit(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
             node = Some(shape);
         }
     }
+    // A document sees a shadow tree through its host. A shadow root
+    // also sees nodes in its own tree and enclosing scopes, including
+    // light children distributed through slots.
+    if let Some(id) = node {
+        let doc = state.doc.borrow();
+        let mut visible_roots = Vec::new();
+        let mut current = scope;
+        while let Some(root) = current {
+            visible_roots.push(root);
+            current = doc
+                .get(root)
+                .parent
+                .and_then(|host| doc.containing_shadow_root(host));
+        }
+        let mut target = id;
+        while let Some(root) = doc.containing_shadow_root(target) {
+            if visible_roots.contains(&root) {
+                break;
+            }
+            let Some(host) = doc.get(root).parent else {
+                break;
+            };
+            target = host;
+        }
+        node = Some(target);
+    }
     let mut elements = vec![];
     while let Some(id) = node {
         let element = {
             let doc = state.doc.borrow();
-            node = doc.get(id).parent;
-            matches!(doc.get(id).data, NodeData::Element(_))
+            let current = doc.get(id);
+            node = current.parent;
+            !current.is_shadow_root && matches!(current.data, NodeData::Element(_))
         };
         if element {
             let el = wrap(ctx, id)?;
@@ -266,11 +293,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         "caretPositionFromPoint",
         "caretRangeFromPoint",
     ] {
-        let f = ctx.new_native_fn(
-            op,
-            2,
-            Rc::new(move |ctx, obj, args| hit(ctx, obj, op, args)),
-        );
+        let f = ctx.new_native_fn(op, 2, Rc::new(move |ctx, _, args| hit(ctx, None, op, args)));
         hidden(ctx, &doc, op, f)?;
     }
     let f = ctx.new_native_fn("hasFocus", 0, Rc::new(|_, _, _| Ok(Bool(true))));

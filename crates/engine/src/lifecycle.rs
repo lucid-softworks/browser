@@ -311,6 +311,41 @@ fn viewport_scroll_hidden(
     matches!(source.get_property(axis).as_str(), "hidden" | "clip")
 }
 
+/// Overlay thumbs share one visibility animation without reserving layout space.
+#[derive(Default)]
+pub(crate) struct OverlayScrollbars {
+    pub(crate) last_activity: Option<Instant>,
+    offset: (f32, f32),
+    axes: (bool, bool),
+}
+
+impl OverlayScrollbars {
+    const HOLD: f32 = 0.6;
+    const FADE: f32 = 0.2;
+
+    pub(crate) fn needs_paint(&self) -> bool {
+        self.last_activity
+            .is_some_and(|time| time.elapsed().as_secs_f32() >= Self::HOLD)
+    }
+
+    fn opacity(&mut self, offset: (f32, f32), axes: (bool, bool)) -> f32 {
+        if offset != self.offset || axes != self.axes {
+            self.offset = offset;
+            self.axes = axes;
+            self.last_activity = (axes.0 || axes.1).then(Instant::now);
+        }
+        let Some(start) = self.last_activity else {
+            return 0.;
+        };
+        let opacity =
+            (1. - (start.elapsed().as_secs_f32() - Self::HOLD) / Self::FADE).clamp(0., 1.);
+        if opacity == 0. {
+            self.last_activity = None;
+        }
+        opacity
+    }
+}
+
 impl LayoutCache {
     fn clamp_scroll_x(&self, x: f32) -> f32 {
         x.clamp(0., (self.content_w - self.dw as f32).max(0.))
@@ -408,6 +443,7 @@ impl Engine {
             script_fonts: Default::default(),
             active_fonts: None,
             scroll_x: 0.,
+            scrollbars: OverlayScrollbars::default(),
             scroll_y: 0.0,
             fragment_anchor: None,
             is_dark: false,
@@ -415,6 +451,7 @@ impl Engine {
             contrast: style::ContrastPreference::NoPreference,
             forced_colors: false,
             layout_cache: None,
+            skipped_content: HashMap::new(),
             element_scroll_offsets: HashMap::new(),
             framebuffer: None,
             session: None,
@@ -422,6 +459,8 @@ impl Engine {
             focused_node: None,
             focus_value: None,
             hovered_node: None,
+            pointer_position: None,
+            pointer_scroll: (0., 0.),
             prev_intersecting: HashMap::new(),
             prev_size: HashMap::new(),
             frame_cb: None,
@@ -887,13 +926,16 @@ impl Engine {
         self.sync_page_measurer();
         js::set_manual_scroll_restoration(false);
         self.scroll_x = 0.;
+        self.scrollbars = OverlayScrollbars::default();
         self.fragment_anchor = None;
+        self.skipped_content.clear();
         self.scroll_y = 0.0; // new navigation starts at the top
         self.element_scroll_offsets.clear();
         self.layout_cache = None; // invalidate cached layout for the previous page
         self.focused_node = None; // a new page has no focused field
         self.focus_value = None;
         self.hovered_node = None; // and nothing is hovered
+        self.pointer_position = None;
         self.prev_intersecting.clear(); // observer change-tracking is per-page
         self.prev_size.clear();
         self.frame_renderers.clear();
@@ -904,6 +946,7 @@ impl Engine {
         self.session = None; // drop the previous page's runtime (stops its thread)
         self.selection = None; // a new page starts with nothing selected
         js::set_active_selection(None); // and no programmatic (::selection) selection
+        self.js_context.set_pointer_focus(false);
         js::set_interaction_state(None, None);
         js::take_pending_scroll();
         js::take_pending_navigation();
@@ -1891,7 +1934,8 @@ impl Engine {
     pub(crate) fn ensure_layout(&mut self, dw: u32, dh: u32, header_h: f32) -> bool {
         let _style_prefs = StylePreferenceGuard::enter(self);
         let changed = self.layout_pass(dw, dh, header_h, None);
-        self.layout_nearby_images(dw, dh, header_h, changed) || changed
+        let changed = self.layout_nearby_images(dw, dh, header_h, changed) || changed;
+        self.update_auto_visibility(dw, dh, header_h) || changed
     }
 
     // Return true only if an immediately available image required another layout.
@@ -1978,9 +2022,10 @@ impl Engine {
         }
         self.sync_script_focus();
         // Feed pointer/keyboard interaction state to the cascade so `:hover`/`:focus`/… match.
-        style::set_interaction_state(
+        style::set_interaction_modality(
             self.hovered_node.map(|n| n.0),
             self.focused_node.map(|n| n.0),
+            self.js_context.pointer_focus(),
         );
         let mut previous = None;
         if !self.videos.resized() {
@@ -2069,7 +2114,7 @@ impl Engine {
         self.rebuild_boxes(dw, dh, header_h, patched)
     }
 
-    fn rebuild_boxes(
+    pub(super) fn rebuild_boxes(
         &mut self,
         dw: u32,
         dh: u32,
@@ -2083,6 +2128,7 @@ impl Engine {
                 doc: Some(d),
                 styles,
                 console,
+                url,
                 images,
                 ..
             },
@@ -2137,7 +2183,57 @@ impl Engine {
             self.animations
                 .sample(styles, &mut computed, Instant::now());
             style::apply_embedded_link_colors(d, styles, &mut computed);
+            // Generated content takes part in intrinsic sizing. Load the
+            // sources before layout and share them with the CSS image cache.
+            let mut urls = Vec::new();
+            for (&id, cs) in &computed {
+                // The cascade propagates display:none to descendants.
+                if cs.display_none {
+                    continue;
+                }
+                for (origin, source_style) in [
+                    (layout::BoxOrigin::Element(id), Some(cs)),
+                    (layout::BoxOrigin::Before(id), cs.before.as_deref()),
+                    (layout::BoxOrigin::After(id), cs.after.as_deref()),
+                ] {
+                    if let Some(src) = source_style
+                        .filter(|p| !p.display_none)
+                        .and_then(|p| p.content_image_url())
+                    {
+                        urls.push((origin, src));
+                    }
+                }
+            }
+            let missing: std::collections::HashSet<_> = urls
+                .iter()
+                .map(|(_, src)| src)
+                .filter(|src| !self.bg_sources.contains_key(*src))
+                .collect();
+            load_bg_sources(
+                &missing.into_iter().collect::<Vec<_>>(),
+                url,
+                Some(font),
+                &mut self.bg_sources,
+                &self.raster_cache,
+            );
+            let mut generated_images = GeneratedImages::new();
+            let mut generated_sizes = HashMap::new();
+            for (origin, src) in urls {
+                if let Some(image) = self.bg_sources.get(&src) {
+                    let bitmap = &image.bitmap;
+                    generated_sizes.insert(src.clone(), (bitmap.w as f32, bitmap.h as f32));
+                    generated_images.insert(origin, (src, bitmap.clone()));
+                }
+            }
             let vector_ratios = vector_image_ratios(images);
+            // The remembered size survives image, script and font reflows.
+            // Only layout sees the placeholder. CSSOM still reports auto.
+            let saved = visibility::apply_skipped(
+                &mut computed,
+                &mut self.skipped_content,
+                d,
+                self.focused_node,
+            );
             let mut root = layout::layout_document_with_images(
                 d,
                 &computed,
@@ -2145,19 +2241,21 @@ impl Engine {
                 vh,
                 measurer,
                 layout::ImageMetrics {
+                    generated: &generated_sizes,
                     sizes: &intrinsic_sizes,
                     vector_ratios: &vector_ratios,
                 },
                 self.focused_node,
             );
-            if let Some(id) = self
+            computed.extend(saved);
+            let caret_offset = self
                 .focused_node
                 .filter(|id| id.0 < d.len() && is_editable_text_field(d, *id))
-            {
-                if let Some(offset) = self.session.as_ref().and_then(|s| s.caret_offset(id)) {
+                .and_then(|id| {
+                    let offset = self.session.as_ref()?.caret_offset(id)?;
                     layout::position_control_caret(&mut root, d, id, offset, measurer);
-                }
-            }
+                    Some(offset)
+                });
             // CSS px → device px: bake the backing scale into the box tree so every downstream
             // consumer keeps working in device px (the painter blits 1:1, hit-testing matches the
             // device-px cursor, `getBoundingClientRect` divides back to CSS px).
@@ -2166,8 +2264,25 @@ impl Engine {
             let hidden = (
                 viewport_scroll_hidden("overflow-x", d, &computed),
                 viewport_scroll_hidden("overflow-y", d, &computed),
+                d.get(d.root())
+                    .children
+                    .iter()
+                    .find_map(|id| computed.get(id))
+                    .is_some_and(|s| {
+                        s.extra_properties
+                            .get("scrollbar-width")
+                            .is_some_and(|v| v == "none")
+                    }),
             );
-            Some((root, content_h, root_scheme_dark, computed, hidden))
+            Some((
+                root,
+                content_h,
+                root_scheme_dark,
+                computed,
+                hidden,
+                generated_images,
+                caret_offset,
+            ))
         } else {
             None
         };
@@ -2176,14 +2291,25 @@ impl Engine {
         // fresh rectangles with translations applied to the discarded tree.
         self.element_scroll_offsets.clear();
         self.layout_cache = computed.map(
-            |(root, content_h, root_scheme_dark, styles, viewport_scroll_hidden)| LayoutCache {
-                content_images: PageImages::new(),
+            |(
+                root,
+                content_h,
+                root_scheme_dark,
+                styles,
+                viewport_scroll_hidden,
+                generated_images,
+                caret_offset,
+            )| LayoutCache {
+                caret_offset,
+                auto_boxes: visibility::collect(&root, &styles, self.scale),
+                generated_images,
                 before_edits: None,
                 images_changed: false,
                 bitmaps_ready: false,
                 observer_rects: None,
                 viewport_x_hidden: viewport_scroll_hidden.0,
                 viewport_scroll_hidden: viewport_scroll_hidden.1,
+                scrollbar_hidden: viewport_scroll_hidden.2,
                 content_w: layout::document_scroll_width(&root, &styles),
                 script_scroll_x: 0.,
                 fixed_scroll_x: 0.,
@@ -2302,7 +2428,12 @@ impl Engine {
             let id = dom::NodeId(node);
             // Match the image selected for painting. A scaled SVG from
             // the original src must never cover a CSS content replacement.
-            if let Some(image) = cache.content_images.get(&id).or_else(|| images.get(&id)) {
+            if let Some(image) = cache
+                .generated_images
+                .get(&layout::BoxOrigin::Element(id))
+                .map(|(_, image)| image)
+                .or_else(|| images.get(&id))
+            {
                 let Some(bytes) = &image.svg_bytes else {
                     continue;
                 };
@@ -2311,9 +2442,15 @@ impl Engine {
                 let factor = (r.width / image.w as f32)
                     .max(r.height / image.h as f32)
                     .min(resources::SVG_SAMPLE_EDGE as f32 / image.w.max(image.h) as f32);
-                if factor > 1. && r.width > 0. && r.height > 0. {
-                    let w = (image.w as f32 * factor).round() as u32;
-                    let h = (image.h as f32 * factor).round() as u32;
+                if r.width > 0. && r.height > 0. {
+                    let w = (image.w as f32 * factor).round().max(1.) as u32;
+                    let h = (image.h as f32 * factor).round().max(1.) as u32;
+                    // Redraw smaller viewBox artwork at device size too. Keep
+                    // the intrinsic sample if rounding would change its ratio
+                    // and therefore the object-fit crop.
+                    if (w, h) == (image.w, image.h) || (factor < 1. && w * image.h != h * image.w) {
+                        continue;
+                    }
                     let cost = (w * h * 4) as usize;
                     let remaining =
                         budget.get_or_insert_with(|| resources::remaining_image_bytes(images));
@@ -2423,7 +2560,7 @@ impl Engine {
             return Vec::new();
         };
         let mut targets = Vec::new();
-        collect_bg_targets(&cache.root, &mut targets, &mut |_| {});
+        collect_bg_targets(&cache.root, &mut targets);
         let mut seen = std::collections::HashSet::new();
         targets
             .iter()
@@ -2456,28 +2593,14 @@ impl Engine {
     pub(crate) fn update_bg_image_bitmaps(&mut self) {
         self.fixed_bg_scroll = None;
         let mut targets = Vec::new();
-        let mut replacements = Vec::new();
-        if let Some(cache) = &mut self.layout_cache {
-            cache.content_images.clear();
-            collect_bg_targets(&cache.root, &mut targets, &mut |id| {
-                let Some(cs) = cache.styles.get(&id) else {
-                    return;
-                };
-                if cs.content.is_none() {
-                    return;
-                }
-                let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
-                    return;
-                };
-                if matches!(&doc.get(id).data,dom::NodeData::Element(el) if el.tag.eq_ignore_ascii_case("img"))
-                {
-                    if let Some(url) = cs.content_image_url() {
-                        replacements.push((id, url));
-                    }
-                }
-            });
+        if let Some(cache) = &self.layout_cache {
+            collect_bg_targets(&cache.root, &mut targets);
         }
-        if targets.is_empty() && replacements.is_empty() {
+        let generated = self
+            .layout_cache
+            .as_ref()
+            .map(|cache| &cache.generated_images);
+        if targets.is_empty() && generated.is_none_or(HashMap::is_empty) {
             if !self.bg_bitmaps.is_empty() {
                 self.bg_bitmaps.clear();
             }
@@ -2499,7 +2622,11 @@ impl Engine {
             .iter()
             .flat_map(|(_, _, layers)| layers)
             .map(|bg| &bg.url)
-            .chain(replacements.iter().map(|(_, url)| url))
+            .chain(
+                generated
+                    .into_iter()
+                    .flat_map(|images| images.values().map(|(url, _)| url)),
+            )
             .filter(|&url| live.insert(url) && !self.bg_sources.contains_key(url))
             .collect();
         load_bg_sources(
@@ -2510,14 +2637,6 @@ impl Engine {
             &self.raster_cache,
         );
         self.bg_sources.retain(|k, _| live.contains(k));
-        if let Some(cache) = &mut self.layout_cache {
-            for (id, url) in replacements {
-                if let Some(source) = self.bg_sources.get(&url) {
-                    cache.content_images.insert(id, source.bitmap.clone());
-                }
-            }
-        }
-
         // CSS background propagation: the root (`<html>`) background image — or the `<body>`'s when
         // html has none — is painted on the canvas at the viewport size, not on its own box. (Without
         // this, a body image tiles to the body box's height, which varies with content.)
@@ -2644,8 +2763,42 @@ impl Engine {
             }
             let w = rect.width.round().clamp(1.0, 8192.0) as u32;
             let h = rect.height.round().clamp(1.0, 8192.0) as u32;
-            if let Some(image) = compose_layers(&self.bg_sources, w, h, dimensions.border, &bg) {
-                next.insert(id, image);
+            // A layout change elsewhere need not resample an unchanged photograph.
+            // Fixed positions have already been resolved relative to the viewport.
+            let source = match bg.as_slice() {
+                [layer] => self
+                    .bg_sources
+                    .get(&layer.url)
+                    .filter(|src| !src.is_svg && src.bitmap.animation.is_none())
+                    .map(|src| std::sync::Arc::downgrade(&src.bitmap)),
+                _ => None,
+            };
+            let border = dimensions.border;
+            if let Some(previous) = self.bg_bitmaps.remove(&id) {
+                if previous.bitmap.w == w
+                    && previous.bitmap.h == h
+                    && previous.border == border
+                    && previous.layers == bg
+                    && previous
+                        .source
+                        .as_ref()
+                        .zip(source.as_ref())
+                        .is_some_and(|(old, new)| old.ptr_eq(new))
+                {
+                    next.insert(id, previous);
+                    continue;
+                }
+            }
+            if let Some(bitmap) = compose_layers(&self.bg_sources, w, h, border, &bg) {
+                next.insert(
+                    id,
+                    BoxBackground {
+                        bitmap,
+                        border,
+                        layers: bg,
+                        source,
+                    },
+                );
             }
         }
         self.bg_bitmaps = next;
@@ -2758,6 +2911,12 @@ impl Engine {
                 .map(|(id, &(x, y))| (id.0, (x * inv, y * inv)))
                 .collect(),
             naturals,
+            generated_sizes: cache
+                .generated_images
+                .values()
+                .map(|(url, bitmap)| (url.clone(), (bitmap.w as f32, bitmap.h as f32)))
+                .collect(),
+            animation_samples: self.animations.sampled().clone(),
             vector_ratios: match &self.state {
                 LoadState::Loaded { images, .. } => vector_image_ratios(images),
                 _ => HashMap::new(),
@@ -2850,16 +3009,7 @@ impl Engine {
         (base, layers)
     }
 
-    fn paint_frame(&mut self, pixels: Vec<u8>, mut layers: Option<&mut PageLayers>) -> Framebuffer {
-        self.poll_lazy_images();
-        self.framebuffer = None;
-        let _host = self.js_context.enter();
-        let _style_prefs = StylePreferenceGuard::enter(self);
-        let dw = ((self.vp_w as f32) * self.scale).round().max(1.0) as u32;
-        let dh = ((self.vp_h as f32) * self.scale).round().max(1.0) as u32;
-        // No engine inset: page paints flush at (0,0); margin/padding come from CSS.
-        let header_h = 0.0;
-
+    fn prepare_paint_layout(&mut self, dw: u32, dh: u32, header_h: f32) -> (bool, bool) {
         // Expensive: cascade + layout (cached across scrolls / repeated renders at this size).
         // When the layout was actually (re)built (first paint, viewport resize, or a DOM mutation
         // invalidated the cache), push the fresh rects to the JS Session so element-geometry reads
@@ -2871,6 +3021,7 @@ impl Engine {
             self.scroll_x = cache.clamp_scroll_x(self.scroll_x);
             let dx = self.scroll_x - cache.fixed_scroll_x;
             let y = cache.clamp_scroll_y(self.scroll_y);
+            self.scroll_y = y;
             let dy = y - cache.fixed_scroll_y;
             if dx == 0. && dy == 0. {
                 return false;
@@ -2920,13 +3071,82 @@ impl Engine {
             }
         }
 
+        (layout_changed, element_scroll_changed)
+    }
+
+    /// Publish geometry between wheel actions without rasterizing a frame
+    /// that the next action would discard. Child documents still need their
+    /// own viewport updates for hit testing.
+    pub fn prepare_wheel_input(&mut self) {
+        self.poll_lazy_images();
+        self.framebuffer = None;
+        let _host = self.js_context.enter();
+        let _style_prefs = StylePreferenceGuard::enter(self);
+        let dw = (self.vp_w as f32 * self.scale).round().max(1.) as u32;
+        let dh = (self.vp_h as f32 * self.scale).round().max(1.) as u32;
+        self.prepare_viewport(dw, dh, 0.);
+        self.update_frame_bitmaps();
+        self.publish_scroll();
+    }
+
+    fn publish_scroll(&mut self) {
+        if let (Some(session), Some(cache)) = (&self.session, &mut self.layout_cache) {
+            let y_css = self.scroll_y / self.scale;
+            let x_css = self.scroll_x / self.scale;
+            if cache.script_scroll_x != x_css || cache.script_scroll_y != y_css {
+                session.set_viewport_scroll(x_css, y_css);
+                cache.script_scroll_x = x_css;
+                cache.script_scroll_y = y_css;
+            }
+        }
+    }
+
+    fn prepare_viewport(&mut self, dw: u32, dh: u32, header_h: f32) -> bool {
+        let (mut layout_changed, element_scrolled) = self.prepare_paint_layout(dw, dh, header_h);
+        // Scroll moves content under a stationary pointer. Re-hit-test after
+        // clamping and translating fixed, sticky and scrollable descendants.
+        // A boundary event can change style or DOM, so refresh geometry once.
+        if let Some((x, y)) = self.pointer_position {
+            let scroll = (self.scroll_x, self.scroll_y);
+            if element_scrolled || scroll != self.pointer_scroll {
+                self.pointer_scroll = scroll;
+                if let Some(session) = &self.session {
+                    session.set_viewport_scroll(scroll.0 / self.scale, scroll.1 / self.scale);
+                }
+                if self.update_hover(x, y, false) {
+                    layout_changed |= self.prepare_paint_layout(dw, dh, header_h).0;
+                }
+            }
+        }
+
+        layout_changed
+    }
+
+    fn paint_frame(&mut self, pixels: Vec<u8>, mut layers: Option<&mut PageLayers>) -> Framebuffer {
+        self.poll_lazy_images();
+        self.framebuffer = None;
+        let _host = self.js_context.enter();
+        let _style_prefs = StylePreferenceGuard::enter(self);
+        let dw = ((self.vp_w as f32) * self.scale).round().max(1.0) as u32;
+        let dh = ((self.vp_h as f32) * self.scale).round().max(1.0) as u32;
+        // No engine inset: page paints flush at (0,0); margin/padding come from CSS.
+        let header_h = 0.0;
+
+        let layout_changed = self.prepare_viewport(dw, dh, header_h);
+
         // Pull each <canvas>'s JS display list and rasterize it into a bitmap (composited below
         // exactly like a decoded <img>). Guarded so script-free / canvas-free pages pay nothing.
         self.update_canvas_bitmaps();
         // Resolve CSS content replacements before rasterizing their SVGs.
         // Compose per-box `background-image` bitmaps. Only when layout was (re)built — these can be
         // large (full-page backgrounds), so we don't recompose on every scroll repaint.
-        if layout_changed || self.fixed_bg_scroll.is_some_and(|y| y != self.scroll_y) {
+        if layout_changed
+            || self
+                .layout_cache
+                .as_ref()
+                .is_some_and(|cache| !cache.bitmaps_ready)
+            || self.fixed_bg_scroll.is_some_and(|y| y != self.scroll_y)
+        {
             self.update_bg_image_bitmaps();
         }
 
@@ -3086,15 +3306,7 @@ impl Engine {
                             (0.0, dw as f32),
                             has_bg_image,
                         );
-                        let mut painted = self.videos.overlay(images);
-                        if !cache.content_images.is_empty() {
-                            painted.to_mut().extend(
-                                cache
-                                    .content_images
-                                    .iter()
-                                    .map(|(&id, img)| (id, img.clone())),
-                            );
-                        }
+                        let painted = self.videos.overlay(images);
                         if let Some(page) = layers.as_mut() {
                             page.scroll = [self.scroll_x.round() as i32, scroll_y.round() as i32];
                         }
@@ -3120,6 +3332,7 @@ impl Engine {
                             header_h,
                             page_max_y,
                             &painted,
+                            &cache.generated_images,
                             &mut video,
                             &self.canvas_bitmaps,
                             &self.svg_bitmaps,
@@ -3131,27 +3344,47 @@ impl Engine {
                             &sel_styles,
                             collector.as_mut(),
                         );
-                        if !cache.viewport_x_hidden {
-                            paint_scrollbar(
-                                &mut fb,
-                                true,
-                                0.,
-                                dw as f32,
-                                cache.content_w,
-                                self.scroll_x,
-                                self.scale,
-                            );
-                        }
-                        if !cache.viewport_scroll_hidden {
-                            paint_scrollbar(
-                                &mut fb,
-                                false,
-                                header_h,
-                                viewport_height,
-                                cache.content_h,
-                                scroll_y,
-                                self.scale,
-                            );
+                        let horizontal = !cache.scrollbar_hidden
+                            && !cache.viewport_x_hidden
+                            && cache.content_w > dw as f32 + 1.;
+                        let vertical = !cache.scrollbar_hidden
+                            && !cache.viewport_scroll_hidden
+                            && cache.content_h > viewport_height + 1.;
+                        let opacity = self
+                            .scrollbars
+                            .opacity((self.scroll_x, scroll_y), (horizontal, vertical));
+                        if opacity > 0. {
+                            let color = if cache.root_scheme_dark { 255 } else { 0 };
+                            let thumb = Color {
+                                r: color,
+                                g: color,
+                                b: color,
+                                a: scale_alpha(114, opacity),
+                            };
+                            if horizontal {
+                                paint_scrollbar(
+                                    &mut fb,
+                                    true,
+                                    dw as f32,
+                                    cache.content_w,
+                                    self.scroll_x,
+                                    self.scale,
+                                    vertical,
+                                    thumb,
+                                );
+                            }
+                            if vertical {
+                                paint_scrollbar(
+                                    &mut fb,
+                                    false,
+                                    viewport_height,
+                                    cache.content_h,
+                                    scroll_y,
+                                    self.scale,
+                                    horizontal,
+                                    thumb,
+                                );
+                            }
                         }
                     } else if doc.is_none() {
                         draw_text(
@@ -3240,15 +3473,7 @@ impl Engine {
             c.finish(&mut fb);
         }
         self.scroll_y = scroll_y; // persist the clamped offset
-        if let (Some(session), Some(cache)) = (&self.session, &mut self.layout_cache) {
-            let y_css = scroll_y / self.scale;
-            let x_css = self.scroll_x / self.scale;
-            if cache.script_scroll_x != x_css || cache.script_scroll_y != y_css {
-                session.set_viewport_scroll(x_css, y_css);
-                cache.script_scroll_x = x_css;
-                cache.script_scroll_y = y_css;
-            }
-        }
+        self.publish_scroll();
         fb.finish_paint();
         self.videos.layer = video.and_then(|v| v.finish(&mut fb));
         fb

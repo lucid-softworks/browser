@@ -459,6 +459,26 @@ pub(crate) fn layout_flex_with_height(
         };
         let auto_min = if main_horizontal
             && ccs.min_width.is_none()
+            && ccs.width_pct.is_none()
+            && !ccs.contain_width
+            && !ccs.overflow_scrollport
+            && ((matches!(child.content, BoxContent::Image(_)) && ccs.width.is_some())
+                || (child.style.white_space == style::WhiteSpace::Nowrap
+                    && ccs.width.is_none()
+                    && (crate::intrinsic::is_flex_row(&ccs)
+                        && ccs.flex_wrap == style::FlexWrap::NoWrap
+                        || (base_content == 0.
+                            && child
+                                .children
+                                .iter()
+                                .all(|c| matches!(c.content, BoxContent::Text(_)))))))
+        {
+            // In a single unbreakable run, even a zero flex basis leaves the
+            // text's automatic minimum intact. Clipping with overflow:hidden
+            // or opting into min-width:0 still permits a label to shrink.
+            content_width()
+        } else if main_horizontal
+            && ccs.min_width.is_none()
             && ccs.width.is_some()
             && (basis.is_some()
                 || ccs.flex_basis_pct.is_some()
@@ -515,7 +535,19 @@ pub(crate) fn layout_flex_with_height(
                 base_main
             },
             grow: ccs.flex_grow,
-            shrink: ccs.flex_shrink,
+            // A replaced column item with an auto basis transferred from its
+            // definite width is already at its automatic minimum. Freeze it
+            // before sharing the deficit. An explicit minimum or scrollable
+            // overflow releases that intrinsic floor.
+            shrink: if ratio_height.is_some()
+                && matches!(child.content, BoxContent::Image(_))
+                && ccs.min_height.is_none()
+                && !ccs.overflow_scrollport
+            {
+                0.
+            } else {
+                ccs.flex_shrink
+            },
             // Measure descendants at the width they will have after alignment.
             cross: if main_horizontal {
                 cross_content
@@ -827,8 +859,13 @@ pub(crate) fn layout_flex_with_height(
                             layout_flex_item_contents(&mut probe, probe_ctx, styles, measurer);
                         if baseline {
                             let last = resolved == style::AlignSelf::LastBaseline;
-                            item_baseline[mi] =
-                                Some(flex_item_baseline(&probe, last, vertical_wm, styles));
+                            item_baseline[mi] = Some(flex_item_baseline(
+                                &probe,
+                                last,
+                                vertical_wm,
+                                styles,
+                                &text_baseline,
+                            ));
                         }
                         let result = FlexProbe {
                             constraints,
@@ -1257,7 +1294,10 @@ pub(crate) fn layout_flex_with_height(
             // Re-lay out contents at the final position so descendant boxes are correctly placed.
             // A definite flex main size, or stretch into a definite cross size, becomes the
             // nested flex container's available height. Do not replace it with intrinsic content.
-            let child_height = if (main_horizontal && explicit_height(child, styles).is_some())
+            let child_height = if (main_horizontal
+                && (explicit_height(child, styles).is_some()
+                    || (definite_height.is_some()
+                        && style_of(child, styles).is_some_and(|s| s.height_pct.is_some()))))
                 || (!main_horizontal
                     && (main_avail.is_finite() || (meta.grow > 0. && cs.min_height.is_some())))
                 || (main_horizontal
@@ -1338,32 +1378,49 @@ pub(crate) fn order_of(
 /// which is the synthesized baseline of a box with no in-flow line. This yields the exact values the
 /// flex-baseline reftests expect (e.g. an `inline-block; height:1em` span contributes a `1em`
 /// baseline, and a nested flex container contributes its first/last item's baseline).
-fn flex_item_baseline(
+pub(crate) fn flex_item_baseline(
     item: &LayoutBox,
     last: bool,
     container_vertical: bool,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    line_baseline: &dyn Fn(&LayoutBox) -> f32,
 ) -> f32 {
     fn leaf_baseline_abs(
         b: &LayoutBox,
         last: bool,
         styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+        line_baseline: &dyn Fn(&LayoutBox) -> f32,
     ) -> f32 {
         if let BoxContent::Text(_) | BoxContent::Marker(_) = &b.content {
             // Match the line box's half-leading when aligning text with
             // an atomic sibling, including generated flex items.
-            return b.dimensions.content.y + text_baseline(b);
+            return b.dimensions.content.y + line_baseline(b);
         }
         // A fieldset `<legend>` is laid out in the border, and a table `<caption>` is outside the
         // table grid — neither contributes to the box's baseline (a table's baseline is its rows').
         let skip = |c: &&LayoutBox| -> bool {
-            c.style.is_legend
+            is_out_of_flow(c, styles)
+                || c.style.is_legend
                 || matches!(
                     style_of(c, styles).map(|s| s.display),
                     Some(style::Display::TableCaption)
                 )
         };
         let bcs = style_of(b, styles);
+        // Layout containment prevents exporting a descendant baseline.
+        // Synthesize one at the contained box's block-end border edge.
+        if bcs.is_some_and(|s| {
+            s.extra_properties.get("contain").is_some_and(|v| {
+                v.split_ascii_whitespace()
+                    .any(|token| matches!(token, "layout" | "content" | "strict"))
+            }) || s
+                .extra_properties
+                .get("content-visibility")
+                .is_some_and(|v| matches!(v.as_str(), "auto" | "hidden"))
+        }) {
+            let border = b.dimensions.border_box();
+            return border.y + border.height;
+        }
         let dir = bcs.map(|cs| cs.flex_direction);
         let is_flex = matches!(
             bcs.map(|cs| cs.display),
@@ -1428,7 +1485,7 @@ fn flex_item_baseline(
         match next {
             // A childless box is the leaf (atomic / empty), whose synthesized baseline is its bottom
             // margin edge.
-            Some(c) => leaf_baseline_abs(c, last, styles),
+            Some(c) => leaf_baseline_abs(c, last, styles, line_baseline),
             None => b.dimensions.margin_box().y + b.dimensions.margin_box().height,
         }
     }
@@ -1482,7 +1539,7 @@ fn flex_item_baseline(
             }
         }
     }
-    let mut abs = leaf_baseline_abs(item, last, styles);
+    let mut abs = leaf_baseline_abs(item, last, styles, line_baseline);
     // A scroll container (overflow != visible) clamps its propagated baseline to its own border box:
     // content scrolled or pushed (e.g. a negative margin) out of the scrollport doesn't drag the
     // baseline outside the box — it pins to the near border edge instead (CSS scroll-container
@@ -1610,6 +1667,15 @@ pub(crate) fn nth_line_baseline(
     n: u32,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<f32> {
+    measured_line_baseline(item, n, styles, &text_baseline)
+}
+
+pub(crate) fn measured_line_baseline(
+    item: &LayoutBox,
+    n: u32,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    line_baseline: &dyn Fn(&LayoutBox) -> f32,
+) -> Option<f32> {
     // Collect each leaf as `(top, baseline)`. A `-webkit-box` line-clamp box stacks its lines as flex
     // items / block children (distinct `y`), while a plain block stacks them as inline lines — both
     // give one leaf-group per visual line when grouped by top edge, so we don't rely on line breaks.
@@ -1618,6 +1684,7 @@ pub(crate) fn nth_line_baseline(
         b: &LayoutBox,
         styles: &HashMap<dom::NodeId, style::ComputedStyle>,
         inline_baseline: bool,
+        line_baseline: &dyn Fn(&LayoutBox) -> f32,
         out: &mut Vec<(f32, f32)>,
     ) {
         // Absolutely positioned descendants do not participate in line boxes.
@@ -1635,7 +1702,7 @@ pub(crate) fn nth_line_baseline(
             BoxContent::Text(_) | BoxContent::Marker(_) => {
                 out.push((
                     b.dimensions.content.y,
-                    b.dimensions.content.y + text_baseline(b),
+                    b.dimensions.content.y + line_baseline(b),
                 ));
             }
             // A clipped block contributes its bottom edge to the enclosing
@@ -1644,13 +1711,25 @@ pub(crate) fn nth_line_baseline(
                 let border = b.dimensions.border_box();
                 out.push((border.y, border.y + border.height));
             }
+            // An anonymous inline formatting context already aligned its
+            // middle-aligned children. Its last line exports that baseline.
+            BoxContent::Anonymous if inline_baseline && b.middle_baseline.is_some() => {
+                let y = b.dimensions.content.y;
+                out.push((y, y + b.middle_baseline.unwrap()));
+            }
+            // An empty block following an inline run establishes no line
+            // box, so it cannot replace the run's baseline.
+            BoxContent::Block
+                if inline_baseline
+                    && b.children.is_empty()
+                    && display_of(b, styles) == style::Display::Block => {}
             _ if b.children.is_empty() => {
                 let mb = b.dimensions.margin_box();
                 out.push((mb.y, mb.y + mb.height));
             }
             _ => {
                 for c in &b.children {
-                    walk(c, styles, inline_baseline, out);
+                    walk(c, styles, inline_baseline, line_baseline, out);
                 }
             }
         }
@@ -1660,6 +1739,7 @@ pub(crate) fn nth_line_baseline(
         item,
         styles,
         n == u32::MAX && display_of(item, styles) == style::Display::InlineBlock,
+        line_baseline,
         &mut leaves,
     );
     if leaves.is_empty() {
@@ -1725,7 +1805,13 @@ fn flex_outer_height(
         margins + edges
     };
     let mut height = if use_specified {
-        cs.height.unwrap_or(outer - outside)
+        cs.height
+            .or_else(|| {
+                cs.height_pct
+                    .zip(basis)
+                    .map(|(pct, h)| (pct * h + cs.height_pct_offset).max(0.))
+            })
+            .unwrap_or(outer - outside)
     } else {
         outer - outside
     };
@@ -1753,6 +1839,9 @@ pub(crate) fn intrinsic_cross_height(
     }
     if let Some(h) = explicit_height(boxx, styles).or_else(|| boxx.textarea_height(measurer)) {
         return h;
+    }
+    if let Some(cs) = style_of(boxx, styles).filter(|cs| cs.contain_height) {
+        return cs.contain_intrinsic_height.unwrap_or(0.);
     }
     // Vertical writing mode: the physical height (a row flex item's cross extent) is the INLINE size
     // — the longest line's inline extent (inline-block / replaced heights summed per line, lines split
@@ -1898,6 +1987,15 @@ pub(crate) fn layout_item_contents_with_height(
     measurer: &dyn TextMeasurer,
     definite_height: Option<f32>,
 ) -> f32 {
+    // Skipped contents have no fragments. A definite cross size still
+    // wins over the intrinsic placeholder in the outer sizing algorithm.
+    if let Some(cs) = style_of(boxx, styles).filter(|cs| {
+        cs.extra_properties
+            .get("content-visibility")
+            .is_some_and(|v| v == "hidden")
+    }) {
+        return cs.contain_intrinsic_height.unwrap_or(0.);
+    }
     let ctx = ctx.for_children(boxx, styles);
     let child_ctx = if !matches!(position_of(boxx, styles), style::Position::Static) {
         Ctx {

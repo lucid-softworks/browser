@@ -85,27 +85,50 @@ pub(crate) fn range(ctx: &mut Ctx, el: &Value, start: Value, end: Value, dir: &V
     hidden(ctx, el, "selectionDirection", direction)?;
     Ok(Undefined)
 }
-fn caret(ctx: &mut Ctx, el: &Value, pos: usize) -> Js {
-    range(ctx, el, Num(pos as f64), Num(pos as f64), &Undefined)
-}
-fn adjacent(text: &[u16], pos: usize, right: bool) -> usize {
-    let mut n = if right {
-        (pos + 1).min(text.len())
-    } else {
-        pos.saturating_sub(1)
-    };
-    if n > 0
-        && n < text.len()
-        && (0xd800..=0xdbff).contains(&text[n - 1])
-        && (0xdc00..=0xdfff).contains(&text[n])
-    {
-        if right {
-            n += 1
+fn select_to(ctx: &mut Ctx, el: &Value, anchor: usize, focus: usize) -> Js {
+    range(
+        ctx,
+        el,
+        Num(anchor.min(focus) as f64),
+        Num(anchor.max(focus) as f64),
+        &Value::str(if focus < anchor {
+            "backward"
         } else {
-            n -= 1
+            "forward"
+        }),
+    )
+}
+
+// Text controls expose UTF-16 offsets, while keyboard movement is by
+// grapheme. Word movement skips intervening spaces in the travel direction.
+fn adjacent(text: &[u16], pos: usize, right: bool, word: bool) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    let side = if right { &text[pos..] } else { &text[..pos] };
+    let string = String::from_utf16_lossy(side);
+    let mut clusters = string.graphemes(true);
+    let mut count = 0;
+    let mut in_word = false;
+    while let Some(cluster) = if right {
+        clusters.next()
+    } else {
+        clusters.next_back()
+    } {
+        let ch = cluster.chars().next().unwrap();
+        let letter = ch.is_alphanumeric() || ch == '_';
+        if in_word && !letter {
+            break;
         }
+        count += cluster.encode_utf16().count();
+        if !word || ch == '\n' || (!letter && !ch.is_whitespace()) {
+            break;
+        }
+        in_word = letter;
     }
-    n
+    if right {
+        pos + count
+    } else {
+        pos - count
+    }
 }
 fn offset(ctx: &mut Ctx, el: &Value, key: &str, max: usize) -> Js<usize> {
     let v = ctx.member_get(el, key)?;
@@ -114,13 +137,21 @@ fn offset(ctx: &mut Ctx, el: &Value, key: &str, max: usize) -> Js<usize> {
     }
     Ok((ctx.coerce_number(&v)?.trunc().rem_euclid(4294967296.) as usize).min(max))
 }
-fn edit(ctx: &mut Ctx, el: &Value, id: &Value, key: &str, character: bool) -> Js<bool> {
+fn edit(
+    ctx: &mut Ctx,
+    el: &Value,
+    id: &Value,
+    key: &str,
+    character: bool,
+    shift: bool,
+    ctrl: bool,
+) -> Js<bool> {
     let textarea = match tag(ctx, el).as_str() {
         "textarea" => true,
         "input" if text_input(&control_type(ctx, el, "")) => false,
         _ => return Ok(true),
     };
-    if has(ctx, el, "disabled") || has(ctx, el, "readonly") {
+    if has(ctx, el, "disabled") {
         return Ok(true);
     }
     let cur = ctx.member_get(el, "value")?;
@@ -132,37 +163,49 @@ fn edit(ctx: &mut Ctx, el: &Value, id: &Value, key: &str, character: bool) -> Js
     let mut text: Vec<_> = old.encode_utf16().collect();
     let mut end = offset(ctx, el, "selectionEnd", text.len())?;
     let mut start = offset(ctx, el, "selectionStart", end)?;
+    if ctrl && key.eq_ignore_ascii_case("a") {
+        select_to(ctx, el, 0, text.len())?;
+        return Ok(true);
+    }
+    let backward =
+        matches!(ctx.member_get(el, "selectionDirection")?, Value::Str(s) if &*s == "backward");
+    let (anchor, focus) = if backward { (end, start) } else { (start, end) };
     let pos = match key {
-        "ArrowLeft" => Some(if start == end {
-            adjacent(&text, start, false)
-        } else {
-            start
-        }),
-        "ArrowRight" => Some(if start == end {
-            adjacent(&text, end, true)
-        } else {
-            end
-        }),
-        "Home" => Some(if textarea {
-            text[..start]
+        "ArrowLeft" | "ArrowRight" => {
+            let right = key == "ArrowRight";
+            Some(if !shift && !ctrl && start != end {
+                if right {
+                    end
+                } else {
+                    start
+                }
+            } else {
+                adjacent(&text, focus, right, ctrl)
+            })
+        }
+        "Home" => Some(if textarea && !ctrl {
+            text[..focus]
                 .iter()
                 .rposition(|v| *v == 10)
                 .map_or(0, |i| i + 1)
         } else {
             0
         }),
-        "End" => Some(if textarea {
-            text[end..]
+        "End" => Some(if textarea && !ctrl {
+            text[focus..]
                 .iter()
                 .position(|v| *v == 10)
-                .map_or(text.len(), |i| end + i)
+                .map_or(text.len(), |i| focus + i)
         } else {
             text.len()
         }),
         _ => None,
     };
     if let Some(pos) = pos {
-        caret(ctx, el, pos)?;
+        select_to(ctx, el, if shift { anchor } else { pos }, pos)?;
+        return Ok(true);
+    }
+    if has(ctx, el, "readonly") || (ctrl && !matches!(key, "Backspace" | "Delete")) {
         return Ok(true);
     }
     let insert = if character {
@@ -172,16 +215,19 @@ fn edit(ctx: &mut Ctx, el: &Value, id: &Value, key: &str, character: bool) -> Js
     } else {
         ""
     };
+    let delete_word = ctrl && start == end;
     if start == end {
         if key == "Backspace" {
-            start = adjacent(&text, start, false)
+            start = adjacent(&text, start, false, ctrl)
         }
         if key == "Delete" {
-            end = adjacent(&text, end, true)
+            end = adjacent(&text, end, true, ctrl)
         }
     }
     if !insert.is_empty() || matches!(key, "Backspace" | "Delete") && start != end {
         let kind = match key {
+            "Backspace" if delete_word => "deleteWordBackward",
+            "Delete" if delete_word => "deleteWordForward",
             "Backspace" => "deleteContentBackward",
             "Delete" => "deleteContentForward",
             "Enter" => "insertLineBreak",
@@ -218,7 +264,8 @@ fn edit(ctx: &mut Ctx, el: &Value, id: &Value, key: &str, character: bool) -> Js
                 .get_mut(node)
                 .value_user_edited = true;
         }
-        caret(ctx, el, start + insert.encode_utf16().count())?;
+        let pos = start + insert.encode_utf16().count();
+        select_to(ctx, el, pos, pos)?;
         dispatch(ctx, id, "input", &props)?;
     }
     if key == "Enter" && !textarea {
@@ -378,7 +425,7 @@ fn handle(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
             if editing::insert(ctx, Some(&el), text, shift)? {
                 dispatch(ctx, &id, "input", &props)?;
             }
-        } else if !(ctrl || alt || meta) && !edit(ctx, &el, &id, &key, single)? {
+        } else if !(alt || meta) && !edit(ctx, &el, &id, &key, single, shift, ctrl)? {
             return Ok(Bool(false));
         }
     }

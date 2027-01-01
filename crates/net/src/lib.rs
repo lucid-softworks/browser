@@ -1153,6 +1153,18 @@ pub fn fetch_page_resource(url: &str) -> Result<Response, String> {
     )
 }
 
+/// Fetch an image on the document connection after a blocking stylesheet.
+pub fn fetch_page_image(url: &str) -> Result<Response, String> {
+    buffered_request(
+        "GET",
+        url,
+        None,
+        &[],
+        RequestKind::Image { batch: false },
+        RequestOpts::default(),
+    )
+}
+
 /// Keep concurrent image batches off the blocking stylesheet connection,
 /// including on revalidation. Apply the same explicit redirect policy.
 pub fn fetch_batch_image(url: &str) -> Result<Response, String> {
@@ -1161,7 +1173,7 @@ pub fn fetch_batch_image(url: &str) -> Result<Response, String> {
         url,
         None,
         &[],
-        RequestKind::ImageBatch,
+        RequestKind::Image { batch: true },
         RequestOpts::default(),
     )
 }
@@ -1305,7 +1317,7 @@ enum RequestKind<'a> {
     Media(&'a OnceLock<MediaReader>),
     Resource,
     PageResource,
-    ImageBatch,
+    Image { batch: bool },
     Bounded(usize),
     Navigation(Option<std::time::Instant>),
 }
@@ -1317,7 +1329,7 @@ const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 fn request_deadline(kind: RequestKind, start: std::time::Instant) -> Option<std::time::Instant> {
     match kind {
         RequestKind::Resource
-        | RequestKind::ImageBatch
+        | RequestKind::Image { .. }
         | RequestKind::PageResource
         | RequestKind::Bounded(_) => Some(start + REQUEST_TIMEOUT),
         RequestKind::Navigation(end) => end,
@@ -1669,7 +1681,7 @@ fn request_streaming_inner(
         .as_ref()
         .filter(|_| !navigation || cookie_header.is_empty());
     // Bind credentialed memory entries to the exact cookie and request type.
-    let page_resource = matches!(kind, RequestKind::ImageBatch | RequestKind::PageResource);
+    let page_resource = matches!(kind, RequestKind::Image { .. } | RequestKind::PageResource);
     let memory_key = cache_path
         .as_deref()
         .filter(|_| url.starts_with("https://") && !url.contains('?'));
@@ -1705,13 +1717,11 @@ fn request_streaming_inner(
     }
 
     // Only an anonymous, cache-enabled plain subresource GET can reuse
-    // a missing response. Fetch/XHR and navigations need the actual body.
+    // a missing response. Images can display the response body even on
+    // an HTTP error, so a cached status alone cannot satisfy an image GET.
     let missing_key = memory_key.filter(|_| {
         anonymous
-            && matches!(
-                kind,
-                RequestKind::Resource | RequestKind::ImageBatch | RequestKind::PageResource
-            )
+            && matches!(kind, RequestKind::Resource | RequestKind::PageResource)
             && !url.contains('@')
             && url.len() <= 4096
     });
@@ -1738,7 +1748,7 @@ fn request_streaming_inner(
     // ureq ties redirect policy to the pool. Follow hops explicitly for
     // documents and their page resources, selecting cookies per URL.
     let manual_redirects =
-        navigation || matches!(kind, RequestKind::PageResource | RequestKind::ImageBatch);
+        navigation || matches!(kind, RequestKind::PageResource | RequestKind::Image { .. });
     let mut conditional =
         memory_key.and_then(|key| revisit::conditional(key, url, navigation, &cookie_header));
     let mut destination = conditional
@@ -1799,7 +1809,7 @@ fn request_streaming_inner(
         let ag = if opts.follow_redirects && !manual_redirects && conditional.is_none() {
             agent()
         } else {
-            agent_no_redirect(matches!(kind, RequestKind::ImageBatch))
+            agent_no_redirect(matches!(kind, RequestKind::Image { batch: true }))
         };
         // A default header is sent only when the caller did not set one of its own (case-insensitive)
         // — an author-supplied `Accept` / `Accept-Language` (e.g. an XHR `setRequestHeader`) must be
@@ -1987,7 +1997,16 @@ fn request_streaming_inner(
                             .trim()
                             .eq_ignore_ascii_case("text/html")
                     });
-                if opts.allow_error_status || error_document {
+                // Image decoders can display a fallback supplied with a
+                // failing HTTP status. Keep the status for observers and
+                // never put this body in the success-only resource cache.
+                let error_image = matches!(kind, RequestKind::Image { .. })
+                    && resp.header("Content-Type").is_some_and(|ct| {
+                        ct.trim_start()
+                            .get(..6)
+                            .is_some_and(|v| v.eq_ignore_ascii_case("image/"))
+                    });
+                if opts.allow_error_status || error_document || error_image {
                     break resp;
                 }
                 if !(navigation && has_body)
@@ -3054,7 +3073,7 @@ mod tests {
         for kind in [
             RequestKind::Resource,
             RequestKind::PageResource,
-            RequestKind::ImageBatch,
+            RequestKind::Image { batch: true },
             RequestKind::Bounded(64),
         ] {
             let end = request_deadline(kind, start).unwrap();
@@ -3328,6 +3347,32 @@ mod tests {
         assert!(!cookies_for_document(&final_url).contains("redirected="));
         server.join().unwrap();
         clear_cookies();
+    }
+
+    #[test]
+    fn image_requests_preserve_http_error_images_on_both_connections() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/fallback.svg", listener.local_addr().unwrap());
+        let body = r#"<svg xmlns="http://www.w3.org/2000/svg" width="17" height="29"/>"#;
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                for line in BufReader::new(&stream).lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Type: Image/SVG+xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        assert!(fetch_page_resource(&url).is_err());
+        for fetch in [fetch_page_image, fetch_batch_image] {
+            let response = fetch(&url).unwrap();
+            assert_eq!(response.status, 404);
+            assert_eq!(response.body, body.as_bytes());
+        }
+        server.join().unwrap();
     }
 
     #[test]
