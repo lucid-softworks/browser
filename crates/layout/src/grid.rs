@@ -424,8 +424,21 @@ pub(crate) fn layout_grid(
         // A definite minimum can exceed the intrinsic width of the icon
         // inside a control. Reserve its border box before sharing free space.
         let floor = item_min_width(child, styles);
-        let min = min.max(floor);
-        minima[p.col] = minima[p.col].max(min + edges);
+        // An auto track takes the item's minimum contribution. A
+        // scrollable item has no automatic content minimum, and an
+        // explicit min-width replaces it. Keep the full intrinsic width
+        // for min-content tracks and for growth toward max-content.
+        let minimum = if matches!(track, Auto | AutoCapped(_))
+            && !definite
+            && style_of(child, styles).is_some_and(|s| {
+                s.overflow_scrollport || matches!(s.min_width, Some(style::SizeConstraint::Px(_)))
+            }) {
+            let d = &child.dimensions;
+            floor.max(d.padding.left + d.padding.right + d.border.left + d.border.right)
+        } else {
+            min.max(floor)
+        };
+        minima[p.col] = minima[p.col].max(minimum + edges);
         if matches!(
             track,
             MaxContent | MaxContentFr(_) | MaxIntrinsic(_) | MaxContentCapped(_) | MinAuto(_)

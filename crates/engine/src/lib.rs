@@ -11317,6 +11317,53 @@ mod tests {
     }
 
     #[test]
+    fn auto_grid_columns_use_scrollable_items_minimum_contributions() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>section{display:grid;width:130px}div{white-space:nowrap;overflow:hidden;padding:0 16px}p{width:220px;margin:0}</style>
+<section><div><p></p></div></section>
+<section><div style="overflow:visible;min-width:0"><p></p></div></section>
+<section><div style="min-width:150px"><p></p></div></section>
+<section><div style="overflow:clip"><p></p></div></section>
+<section style="grid-template-columns:min-content"><div><p></p></div></section>
+<section style="width:10px"><div><p></p></div></section>
+<section style="justify-content:start;width:160px"><div><p></p></div></section>"#,
+            "grid-minimum-contributions.html",
+            360,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                "Array.from(document.querySelectorAll('div'), el => el.offsetWidth).join(',')"
+            ),
+            "130,130,182,252,252,32,160"
+        );
+    }
+
+    #[test]
+    fn fractional_grid_rows_share_the_constrained_content_box() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            section { display:grid;grid-template-rows:1fr 66px;width:170px;height:216px;
+                      box-sizing:border-box;border:1px solid }
+            div { height:100%;overflow:hidden }
+            </style>
+            <section><div></div><footer></footer></section>
+            <section style="padding:8px"><div></div><footer></footer></section>
+            <section style="height:316px;max-height:216px"><div></div><footer></footer></section>
+            <section style="position:absolute;top:0;height:100px;min-height:216px"><div></div><footer></footer></section>"#,
+            "grid-constrained-content.html",
+            360,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                "Array.from(document.querySelectorAll('div'), el => el.offsetHeight).join(',')"
+            ),
+            "148,132,148,148"
+        );
+    }
+
+    #[test]
     fn reduced_svg_image_resolves_fractional_edges_at_device_size() {
         let mut e = load_rendered(
             r#"<img width="40" height="30" src="data:image/svg+xml,%3Csvg%20width='64'%20height='48'%20viewBox='0%200%2064%2048'%3E%3Crect%20width='4'%20height='48'/%3E%3C/svg%3E">"#,
