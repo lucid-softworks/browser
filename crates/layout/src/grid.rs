@@ -1632,45 +1632,45 @@ pub(crate) fn layout_grid(
         let initial_max = maxima.clone();
         for p in group {
             use style::TrackSize::*;
-            let range = p.col..p.col + p.col_span;
-            let tracks = &col_tracks[range.clone()];
-            if tracks
-                .iter()
-                .any(|t| matches!(t, Fr(_) | MinFr(..) | MaxContentFr(_)))
-            {
-                let child = &boxx.children[p.idx];
-                let d = &child.dimensions;
-                let min = match style_of(child, styles)
-                    .and_then(|s| s.extra_properties.get("min-width"))
-                    .map(String::as_str)
+            // An unplaced lane item contributes at every possible start.
+            // Different starts can cross different types of tracks.
+            let any_lane = column_lanes
+                && placement_to_cell(
+                    style_of(&boxx.children[p.idx], styles).and_then(x_placement),
+                    explicit_cols,
+                )
+                .0
+                .is_none();
+            let starts = if any_lane {
+                0..=num_cols - p.col_span
+            } else {
+                p.col..=p.col
+            };
+            for start in starts {
+                let range = start..start + p.col_span;
+                let tracks = &col_tracks[range.clone()];
+                if tracks
+                    .iter()
+                    .any(|t| matches!(t, Fr(_) | MinFr(..) | MaxContentFr(_)))
                 {
-                    Some("min-content") => {
-                        crate::table::cell_min_content_width(child, styles, measurer)
-                    }
-                    Some("max-content") => intrinsic_width(child, styles, measurer),
-                    _ if explicit_width(child, styles).is_some() => {
-                        intrinsic_width(child, styles, measurer).max(item_min_width(child, styles))
-                    }
-                    _ => item_min_width(child, styles)
-                        .max(d.border.left + d.border.right + d.padding.left + d.padding.right),
-                };
-                let any_lane = column_lanes
-                    && placement_to_cell(
-                        style_of(child, styles).and_then(x_placement),
-                        explicit_cols,
-                    )
-                    .0
-                    .is_none();
-                let starts = if any_lane {
-                    0..=num_cols - p.col_span
-                } else {
-                    p.col..=p.col
-                };
-                let mut plan = vec![0.; p.col_span];
-                for start in starts {
-                    let range = start..start + p.col_span;
-                    let tracks = &col_tracks[range.clone()];
-                    plan.copy_from_slice(&initial_min[range.clone()]);
+                    let child = &boxx.children[p.idx];
+                    let d = &child.dimensions;
+                    let min = match style_of(child, styles)
+                        .and_then(|s| s.extra_properties.get("min-width"))
+                        .map(String::as_str)
+                    {
+                        Some("min-content") => {
+                            crate::table::cell_min_content_width(child, styles, measurer)
+                        }
+                        Some("max-content") => intrinsic_width(child, styles, measurer),
+                        _ if explicit_width(child, styles).is_some() => {
+                            intrinsic_width(child, styles, measurer)
+                                .max(item_min_width(child, styles))
+                        }
+                        _ => item_min_width(child, styles)
+                            .max(d.border.left + d.border.right + d.padding.left + d.padding.right),
+                    };
+                    let mut plan = initial_min[range.clone()].to_vec();
                     distribute_flex_minimum(
                         tracks,
                         &mut plan,
@@ -1680,76 +1680,78 @@ pub(crate) fn layout_grid(
                     for (i, &value) in range.zip(&plan) {
                         minima[i] = minima[i].max(value);
                     }
+                    continue;
                 }
-                continue;
-            }
-            if tracks.iter().all(|t| matches!(t, AutoCapped(_))) {
+                if tracks.iter().all(|t| matches!(t, AutoCapped(_))) {
+                    let child = &boxx.children[p.idx];
+                    let d = &child.dimensions;
+                    let preferred = if explicit_width(child, styles).is_some() {
+                        intrinsic_width(child, styles, measurer)
+                    } else {
+                        d.border.left + d.border.right + d.padding.left + d.padding.right
+                    };
+                    let mut plan = initial_min[range.clone()].to_vec();
+                    distribute_capped_minimum(
+                        tracks,
+                        &mut plan,
+                        preferred.max(item_min_width(child, styles))
+                            + d.margin.left
+                            + d.margin.right
+                            - cs.column_gap * gap_count(tracks) as f32,
+                    );
+                    for (i, value) in range.zip(plan) {
+                        minima[i] = minima[i].max(value);
+                    }
+                    continue;
+                }
+                if !tracks.iter().any(|t| {
+                    matches!(
+                        t,
+                        Auto | MinContent
+                            | MaxContent
+                            | MinContentCapped(_)
+                            | MaxContentCapped(_)
+                            | FitContent(_)
+                            | MaxIntrinsic(_)
+                            | MinIntrinsic(_)
+                            | MinAuto(_)
+                    )
+                }) {
+                    continue;
+                }
                 let child = &boxx.children[p.idx];
-                let d = &child.dimensions;
-                let preferred = if explicit_width(child, styles).is_some() {
-                    intrinsic_width(child, styles, measurer)
-                } else {
-                    d.border.left + d.border.right + d.padding.left + d.padding.right
-                };
-                let mut plan = initial_min[range.clone()].to_vec();
-                distribute_capped_minimum(
-                    tracks,
-                    &mut plan,
-                    preferred.max(item_min_width(child, styles)) + d.margin.left + d.margin.right
-                        - cs.column_gap * gap_count(tracks) as f32,
-                );
-                for (i, value) in range.zip(plan) {
-                    minima[i] = minima[i].max(value);
+                let s = style_of(child, styles);
+                if s.is_some_and(|c| {
+                    c.extra_properties
+                        .get("grid-template-columns")
+                        .is_some_and(|v| v.starts_with("subgrid"))
+                }) {
+                    continue;
                 }
-                continue;
-            }
-            if !tracks.iter().any(|t| {
-                matches!(
-                    t,
-                    Auto | MinContent
-                        | MaxContent
-                        | MinContentCapped(_)
-                        | MaxContentCapped(_)
-                        | FitContent(_)
-                        | MaxIntrinsic(_)
-                        | MinIntrinsic(_)
-                        | MinAuto(_)
-                )
-            }) {
-                continue;
-            }
-            let child = &boxx.children[p.idx];
-            let s = style_of(child, styles);
-            if s.is_some_and(|c| {
-                c.extra_properties
-                    .get("grid-template-columns")
-                    .is_some_and(|v| v.starts_with("subgrid"))
-            }) {
-                continue;
-            }
-            let m = child.dimensions.margin;
-            let edges = m.left + m.right - cs.column_gap * gap_count(tracks) as f32;
-            let max = intrinsic_width(child, styles, measurer) + edges;
-            let min = if explicit_width(child, styles).is_some() {
-                max
-            } else if s.is_some_and(|s| s.overflow_scrollport) {
-                item_min_width(child, styles) + edges
-            } else {
-                crate::table::cell_min_content_width(child, styles, measurer) + edges
-            };
-            let mut planned_min = initial_min[range.clone()].to_vec();
-            let mut planned_max = initial_max[range.clone()].to_vec();
-            distribute_column_span(
-                tracks,
-                &mut planned_min,
-                &mut planned_max,
-                content.width,
-                min,
-                max,
-            );
-            for (local, i) in range.enumerate() {
-                minima[i] = minima[i].max(planned_min[local]);
-                maxima[i] = maxima[i].max(planned_max[local]);
+                let m = child.dimensions.margin;
+                let edges = m.left + m.right - cs.column_gap * gap_count(tracks) as f32;
+                let max = intrinsic_width(child, styles, measurer) + edges;
+                let min = if explicit_width(child, styles).is_some() {
+                    max
+                } else if s.is_some_and(|s| s.overflow_scrollport) {
+                    item_min_width(child, styles) + edges
+                } else {
+                    crate::table::cell_min_content_width(child, styles, measurer) + edges
+                };
+                let mut planned_min = initial_min[range.clone()].to_vec();
+                let mut planned_max = initial_max[range.clone()].to_vec();
+                distribute_column_span(
+                    tracks,
+                    &mut planned_min,
+                    &mut planned_max,
+                    content.width,
+                    min,
+                    max,
+                );
+                for (local, i) in range.enumerate() {
+                    minima[i] = minima[i].max(planned_min[local]);
+                    maxima[i] = maxima[i].max(planned_max[local]);
+                }
             }
         }
         // A spanning minimum distributed beyond the other tracks'
