@@ -1324,8 +1324,12 @@ pub(crate) fn layout_grid(
         let min = if let Some(width) = orthogonal_contribution(child, None, ctx, styles, measurer) {
             width
         } else if definite
-            || style_of(child, styles)
+            || (style_of(child, styles)
                 .is_some_and(|s| s.writing_mode != style::WritingMode::HorizontalTb)
+                && child
+                    .children
+                    .iter()
+                    .all(|c| matches!(c.content, BoxContent::Text(_))))
         {
             intrinsic_width(child, styles, measurer)
         } else if style_of(child, styles).is_some_and(is_flex_row) {
@@ -3442,6 +3446,20 @@ pub(crate) fn resolve_row_heights(
                 } else {
                     (sub.row_gap - gap) * 0.5
                 };
+                // An unplaced item can land in any lane. Its maximum
+                // extra margin must include both sides at the same position.
+                let largest_extra = (0..span)
+                    .map(|i| {
+                        let first = if i == 0 { m.top + b.top + p.top } else { half };
+                        let last = if i + 1 == span {
+                            m.bottom + b.bottom + p.bottom
+                        } else {
+                            half
+                        };
+                        first + last
+                    })
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let mut lane_minimum = 0f32;
                 let mut cursor = 0;
                 for item in child.children.iter().filter(|c| !is_out_of_flow(c, styles)) {
                     let placement = style_of(item, styles).and_then(|s| s.grid_row);
@@ -3470,18 +3488,41 @@ pub(crate) fn resolve_row_heights(
                         + d.border.bottom
                         + d.padding.top
                         + d.padding.bottom;
-                    let h = clamp_height(
-                        item,
-                        intrinsic_cross_height(item, styles, measurer),
-                        0.,
-                        styles,
-                    ) + edges
-                        + above
-                        + below;
+                    let mut height = intrinsic_cross_height(item, styles, measurer);
+                    if explicit_height(item, styles).is_none() && height == 0. {
+                        height = item
+                            .children
+                            .iter()
+                            .filter(|c| !is_out_of_flow(c, styles))
+                            .filter_map(|c| {
+                                let d = &c.dimensions;
+                                Some(
+                                    explicit_height(c, styles)?
+                                        + d.margin.top
+                                        + d.margin.bottom
+                                        + d.padding.top
+                                        + d.padding.bottom
+                                        + d.border.top
+                                        + d.border.bottom,
+                                )
+                            })
+                            .sum();
+                    }
+                    let outer = clamp_height(item, height, 0., styles) + edges;
+                    if sub.grid_lanes && start.is_none() && n == 1 {
+                        lane_minimum = lane_minimum.max(outer + largest_extra);
+                        continue;
+                    }
+                    let h = outer + above + below;
                     if n > 1 {
                         spanning.push((n, r + local, h));
                     } else {
                         content_rows[r + local] = content_rows[r + local].max(h);
+                    }
+                }
+                if lane_minimum > 0. {
+                    for size in &mut content_rows[r..r + span] {
+                        *size = size.max(lane_minimum);
                     }
                 }
                 spanning.push((span, r, v_edges));

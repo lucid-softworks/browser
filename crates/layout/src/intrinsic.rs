@@ -324,7 +324,15 @@ pub(crate) fn intrinsic_width_for(
                 .extra_properties
                 .get("grid-auto-flow")
                 .is_some_and(|v| v.starts_with("column"));
-            let rows = cs.grid_template_rows.len().max(1);
+            let rows = if cs
+                .extra_properties
+                .get("grid-template-rows")
+                .is_some_and(|v| v.starts_with("subgrid"))
+            {
+                crate::grid::placement_to_cell(cs.grid_row, style::MAX_GRID_TRACKS).1
+            } else {
+                cs.grid_template_rows.len().max(1)
+            };
             let count = if column_flow {
                 items
                     .len()
