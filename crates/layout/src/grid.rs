@@ -1661,7 +1661,9 @@ pub(crate) fn layout_grid(
                     line * 0.5
                 };
                 margin + border + padding + distance
-            } else if !vertical && !align_right {
+            } else if !align_right && (!vertical || (!parallel && sideways)) {
+                // Sideways text in vertical-lr uses the alphabetic
+                // baseline at the orthogonal box's left border edge.
                 margin
             } else {
                 intrinsic_width(child, styles, measurer) + margin

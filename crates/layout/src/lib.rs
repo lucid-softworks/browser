@@ -8717,6 +8717,12 @@ mod tests {
     }
 
     #[test]
+    fn sideways_vertical_lr_grid_synthesizes_the_left_baseline() {
+        let rects=grid_item_rects("display:grid;writing-mode:vertical-lr;text-orientation:sideways;align-items:baseline;grid-template-columns:100px 100px;width:200px;font:20px/1 monospace",&[("padding-left:10px","X"),("writing-mode:horizontal-tb;width:100px","Y")]);
+        assert_eq!(rects[1].x - rects[0].x, 14.);
+    }
+
+    #[test]
     fn grid_item_edges_use_the_area_inline_size() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");
