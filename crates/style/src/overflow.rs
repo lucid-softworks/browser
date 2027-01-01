@@ -150,12 +150,108 @@ fn overflow_values() {
     );
 }
 
+impl crate::ComputedStyle {
+    /// Space occupied at the inline edges by a classic scrollbar or a stable
+    /// gutter. The viewport accepts the root's gutter even for visible overflow.
+    pub fn scrollbar_gutters(&self, viewport: bool) -> crate::Edges {
+        let mut edges = crate::Edges::default();
+        if !viewport && !self.overflow_scrollport {
+            return edges;
+        }
+        let mode = self
+            .extra_properties
+            .get("scrollbar-gutter")
+            .map_or("auto", String::as_str);
+        let overflow = self.get_property(physical_axis("overflow-block", self.writing_mode));
+        if overflow != "scroll"
+            && (mode == "auto" || (!viewport && matches!(overflow.as_str(), "visible" | "clip")))
+        {
+            return edges;
+        }
+        let size = match self
+            .extra_properties
+            .get("scrollbar-width")
+            .map(String::as_str)
+        {
+            Some("none") => return edges,
+            Some("thin") => 6.,
+            _ => 12.,
+        };
+        let both = mode.ends_with("both-edges");
+        let rtl = self.direction == crate::Direction::Rtl;
+        let (start, end) = if self.writing_mode == crate::WritingMode::HorizontalTb {
+            (&mut edges.left, &mut edges.right)
+        } else {
+            (&mut edges.top, &mut edges.bottom)
+        };
+        if both || rtl {
+            *start = size;
+        }
+        if both || !rtl {
+            *end = size;
+        }
+        edges
+    }
+}
+
 pub(crate) fn physical_axis(name: &str, mode: crate::WritingMode) -> &str {
     match (name, mode == crate::WritingMode::HorizontalTb) {
         ("overflow-inline", true) | ("overflow-block", false) => "overflow-x",
         ("overflow-block", true) | ("overflow-inline", false) => "overflow-y",
         _ => name,
     }
+}
+
+/// Marker ownership follows the flat sequence of descendants up to the
+/// next scroll container that generates an independent group.
+pub fn marker_targets(
+    doc: &dom::Document,
+    styles: &std::collections::HashMap<dom::NodeId, crate::ComputedStyle>,
+    scroller: dom::NodeId,
+) -> Vec<dom::NodeId> {
+    let mut targets = Vec::new();
+    let mut pending: Vec<_> = doc.get(scroller).children.iter().rev().copied().collect();
+    while let Some(id) = pending.pop() {
+        let Some(s) = styles.get(&id).filter(|s| !s.display_none) else {
+            continue;
+        };
+        if s.scroll_marker.is_some() || s.current_marker.is_some() {
+            targets.push(id);
+        }
+        if s.marker_group.is_none() || !s.overflow_scrollport {
+            pending.extend(doc.get(id).children.iter().rev().copied());
+        }
+    }
+    targets
+}
+
+pub fn marker_state(
+    doc: &dom::Document,
+    styles: &std::collections::HashMap<dom::NodeId, crate::ComputedStyle>,
+    id: dom::NodeId,
+) -> Option<&'static str> {
+    let mut parent = doc.get(id).parent;
+    while let Some(owner) = parent {
+        if styles
+            .get(&owner)
+            .is_some_and(|s| s.marker_group.is_some() && s.overflow_scrollport)
+        {
+            let targets = marker_targets(doc, styles, owner);
+            let index = targets.iter().position(|&n| n == id)?;
+            let current = doc
+                .scroll_marker_targets
+                .get(&owner)
+                .and_then(|active| targets.iter().position(|n| n == active))
+                .unwrap_or(0);
+            return Some(match index.cmp(&current) {
+                std::cmp::Ordering::Equal => "scroll-marker:target-current",
+                std::cmp::Ordering::Less => "scroll-marker:target-before",
+                std::cmp::Ordering::Greater => "scroll-marker:target-after",
+            });
+        }
+        parent = doc.get(owner).parent;
+    }
+    None
 }
 
 pub fn scroll_button(argument: &str) -> Option<String> {
@@ -175,7 +271,9 @@ pub fn scroll_button(argument: &str) -> Option<String> {
 }
 
 pub(crate) fn same_pseudo(style: &crate::ComputedStyle, selector: &str, requested: &str) -> bool {
-    if selector == requested {
+    if selector == requested
+        || (selector == "scroll-marker" && requested.starts_with("scroll-marker:"))
+    {
         return true;
     }
     if ![selector, requested]

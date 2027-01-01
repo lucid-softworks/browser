@@ -5,7 +5,11 @@ use dom::NodeId;
 use indexmap::IndexSet;
 pub(crate) mod quads;
 #[derive(Default)]
-struct Scrolled(RefCell<IndexSet<NodeId>>);
+struct Scrolled {
+    tracked: RefCell<IndexSet<NodeId>>,
+    pending: RefCell<IndexSet<NodeId>>,
+    finished: RefCell<IndexSet<NodeId>>,
+}
 fn scrolled(ctx: &Ctx) -> Rc<Scrolled> {
     ctx.realm_resource_for_host::<Scrolled>(&ctx.global_this())
         .unwrap()
@@ -231,13 +235,57 @@ fn access(ctx: &mut Ctx, obj: Value, vertical: bool, set: bool, args: &[Value]) 
         0.
     };
     if set {
+        let changed = metric(ctx, &obj, key) != value;
         hidden(ctx, &obj, key, Num(value))?;
-        scrolled(ctx).0.borrow_mut().insert(node);
+        let ids = scrolled(ctx);
+        ids.tracked.borrow_mut().insert(node);
+        if changed {
+            let x = metric(ctx, &obj, "__scrollLeftVal") as f32;
+            let y = metric(ctx, &obj, "__scrollTopVal") as f32;
+            update_marker_target(ctx, node, (x, y));
+            ids.pending.borrow_mut().insert(node);
+            ids.finished.borrow_mut().insert(node);
+        }
         Ok(Undefined)
     } else {
         Ok(Num(value))
     }
 }
+fn update_marker_target(ctx: &mut Ctx, owner: NodeId, offset: (f32, f32)) {
+    let state = host_state(ctx);
+    let selected = crate::style_query::with_metric_styles(&state, None, |doc, styles| {
+        let s = styles.get(&owner)?;
+        s.marker_group.as_ref()?;
+        let rects = state.layout_rects.borrow();
+        let &(left, top, w, h) = rects.get(&owner.0)?;
+        let (old_x, old_y) = state
+            .applied_scroll
+            .borrow()
+            .get(&owner.0)
+            .copied()
+            .unwrap_or_default();
+        let (x, y) = (left + offset.0 - old_x, top + offset.1 - old_y);
+        let distance = |&(tx, ty, _, _): &(f32, f32, f32, f32)| {
+            ((tx - x) / w.max(1.)).hypot((ty - y) / h.max(1.))
+        };
+        style::overflow::marker_targets(doc, styles, owner)
+            .into_iter()
+            .filter_map(|target| {
+                let rect = rects.get(&target.0)?;
+                Some((target, distance(rect)))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(target, _)| target)
+    });
+    if let Some(target) = selected {
+        let mut doc = state.doc.borrow_mut();
+        if doc.scroll_marker_targets.get(&owner) != Some(&target) {
+            std::sync::Arc::make_mut(&mut doc.scroll_marker_targets).insert(owner, target);
+            state.bump_dom_version();
+        }
+    }
+}
+
 pub(crate) fn block_progress(ctx: &mut Ctx, id: NodeId) -> Option<f32> {
     let obj = call(ctx, "__cachedNode", &[Num(id.0 as f64)]).ok()?;
     let range = metric(ctx, &obj, "scrollHeight") - metric(ctx, &obj, "clientHeight");
@@ -245,8 +293,26 @@ pub(crate) fn block_progress(ctx: &mut Ctx, id: NodeId) -> Option<f32> {
 }
 
 fn fire(ctx: &mut Ctx, el: &Value) -> Js {
-    let ev = event(ctx, "Event", "scroll", &[])?;
-    invoke(ctx, el, "dispatchEvent", &[ev])
+    let raw = ctx.member_get(el, "__node")?;
+    if let Some(id) = wrappers::node_id(ctx, &raw) {
+        scrolled(ctx).pending.borrow_mut().shift_remove(&id);
+    }
+    crate::events::dispatch::scroll_event(ctx, Some(el), "scroll")
+}
+
+/// Direct scrollLeft/scrollTop assignments queue one scroll notification per
+/// frame. Scroll methods already dispatch their scroll event on completion.
+/// Dispatch scrollend once per target after both axes have been committed.
+pub(crate) fn take_notifications(ctx: &Ctx) -> (IndexSet<NodeId>, IndexSet<NodeId>) {
+    let ids = scrolled(ctx);
+    (ids.pending.take(), ids.finished.take())
+}
+pub(crate) fn notify(ctx: &mut Ctx, id: NodeId, kind: &str) -> Js {
+    let el = call(ctx, "__cachedNode", &[Num(id.0 as f64)])?;
+    if el.as_obj().is_none() || !flag(ctx, &el, "isConnected")? {
+        return Ok(Undefined);
+    }
+    crate::events::dispatch::scroll_event(ctx, Some(&el), kind)
 }
 fn scroll(ctx: &mut Ctx, el: Value, op: &'static str, args: &[Value]) -> Js {
     let input = arg(args, 0);
@@ -301,15 +367,15 @@ fn wheel(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
 fn offsets(ctx: &mut Ctx, _: Value, _: &[Value]) -> Js {
     let ids = scrolled(ctx);
     let mut out = vec![];
-    let snapshot = ids.0.borrow().clone();
+    let snapshot = ids.tracked.borrow().clone();
     for id in snapshot {
         if viewport_owner(ctx, id) {
-            ids.0.borrow_mut().shift_remove(&id);
+            ids.tracked.borrow_mut().shift_remove(&id);
             continue;
         }
         let el = call(ctx, "__cachedNode", &[Num(id.0 as f64)])?;
         if el.as_obj().is_none() {
-            ids.0.borrow_mut().shift_remove(&id);
+            ids.tracked.borrow_mut().shift_remove(&id);
             continue;
         }
         if flag(ctx, &el, "isConnected")? {
@@ -327,13 +393,13 @@ pub(crate) fn rect(ctx: &mut Ctx, el: Value, op: &'static str, _: &[Value]) -> J
     let raw = ctx.member_get(&el, "__node")?;
     let ids = scrolled(ctx);
     let mut args = vec![raw.clone()];
-    if !ids.0.borrow().is_empty() {
+    if !ids.tracked.borrow().is_empty() {
         let state = host_state(ctx);
         let mut id = wrappers::node_id(ctx, &raw);
         let (mut x, mut y) = (0., 0.);
         while let Some(n) = id {
             id = state.doc.borrow().get(n).parent;
-            if let Some(p) = id.filter(|p| ids.0.borrow().contains(p)) {
+            if let Some(p) = id.filter(|p| ids.tracked.borrow().contains(p)) {
                 let el = call(ctx, "__cachedNode", &[Num(p.0 as f64)])?;
                 if el.as_obj().is_some() {
                     x += metric(ctx, &el, "scrollLeft");

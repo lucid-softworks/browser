@@ -723,13 +723,15 @@ fn scroll_marker_group(
         bx.generated_sizes,
     )?;
     apply_ch_lengths(&mut group, cs, bx.measurer);
-    // Collect in tree order. A nested group owns its own descendants.
-    let mut pending: Vec<_> = doc.get(id).children.iter().rev().copied().collect();
-    while let Some(child) = pending.pop() {
-        let Some(s) = bx.styles.get(&child).filter(|s| !s.display_none) else {
-            continue;
-        };
-        let current = group.children.is_empty();
+    let targets = style::overflow::marker_targets(doc, bx.styles, id);
+    let selected = doc
+        .scroll_marker_targets
+        .get(&id)
+        .filter(|n| targets.contains(n))
+        .or_else(|| targets.first());
+    for &child in &targets {
+        let s = &bx.styles[&child];
+        let current = Some(&child) == selected;
         let marker = if current {
             s.current_marker.as_deref().or(s.scroll_marker.as_deref())
         } else {
@@ -747,9 +749,6 @@ fn scroll_marker_group(
                 apply_ch_lengths(&mut b, marker, bx.measurer);
                 group.children.push(b);
             }
-        }
-        if s.marker_group.is_none() || !s.overflow_scrollport {
-            pending.extend(doc.get(child).children.iter().rev().copied());
         }
     }
     Some(group)
@@ -832,7 +831,13 @@ pub(crate) fn build_children(
         }
         let start = flat.len();
         build_box(doc, child, layout_parent, bx, &mut flat);
-        if flat.len() > start {
+        if flat.len() > start
+            || styles.get(&child).is_some_and(|s| {
+                !s.display_none
+                    && s.display != style::Display::Contents
+                    && s.scroll_buttons.is_some()
+            })
+        {
             if let Some(buttons) = styles.get(&child).and_then(|s| s.scroll_buttons.as_deref()) {
                 for (index, button) in buttons.iter().enumerate() {
                     let Some(cs) = button.as_deref() else {

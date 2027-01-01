@@ -177,17 +177,23 @@ fn layout_flow(
 
     // 2. The root is the viewport block. Lay it out against a containing block that is the
     //    viewport: origin (0,0), width = viewport_width.
+    let gutter = root
+        .children
+        .iter()
+        .find_map(|b| b.node)
+        .filter(|&id| doc.get(id).parent == Some(doc.root()))
+        .and_then(|id| styles.get(&id))
+        .map(|cs| cs.scrollbar_gutters(true))
+        .unwrap_or_default();
     let viewport = Rect {
-        x: 0.0,
-        y: 0.0,
-        width: viewport_width,
-        height: viewport_height,
+        x: gutter.left,
+        y: gutter.top,
+        width: (viewport_width - gutter.left - gutter.right).max(0.),
+        height: (viewport_height - gutter.top - gutter.bottom).max(0.),
     };
     let containing = Rect {
-        x: 0.0,
-        y: 0.0,
-        width: viewport_width,
-        height: 0.0,
+        height: 0.,
+        ..viewport
     };
     let root_rtl = root
         .children
@@ -6363,6 +6369,37 @@ mod tests {
                 .collect();
             assert_eq!(text, expected, "{properties}");
             assert_eq!(rect_of(&root, outer).height, height, "{properties}");
+        }
+    }
+
+    #[test]
+    fn overflow_gutters_reserve_space_inside_a_fixed_width() {
+        for (overflow, gutter, offset, width) in [
+            ("auto", "auto", 0., 200.),
+            ("scroll", "auto", 0., 188.),
+            ("auto", "stable both-edges", 12., 176.),
+            ("clip", "stable", 0., 200.),
+        ] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "main");
+            let port = doc.append_element(parent, "div");
+            let child = doc.append_element(port, "div");
+            set_attr(
+                &mut doc,
+                port,
+                "style",
+                &format!("width:200px;overflow-y:{overflow};scrollbar-gutter:{gutter}"),
+            );
+            set_attr(&mut doc, child, "style", "height:10px;width:100%");
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 500., 300., &Stub, &HashMap::new(), None);
+            let outer = rect_of(&root, port);
+            let inner = rect_of(&root, child);
+            assert_eq!(
+                (outer.width, inner.x - outer.x, inner.width),
+                (200., offset, width),
+                "{overflow} {gutter}"
+            );
         }
     }
 

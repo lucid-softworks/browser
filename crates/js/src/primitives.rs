@@ -1289,13 +1289,17 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
     // `ow`/`oh`.
     let client_box = node.and_then(|n| {
         rect.map(|(_, _, w, h)| {
-            crate::style_query::with_metric_styles(&state, path, |_doc, map| {
+            crate::style_query::with_metric_styles(&state, path, |doc, map| {
                 map.get(&n).map_or((w, h, 0., 0.), |cs| {
+                    let propagated = doc.get(n).parent == Some(doc.root()) ||
+                        matches!(&doc.get(n).data,dom::NodeData::Element(el) if el.tag=="body" &&
+                            doc.get(n).parent.and_then(|id|map.get(&id)).is_some_and(|s|s.get_property("overflow")=="visible"));
+                    let gutter = if propagated {style::Edges::default()} else {cs.scrollbar_gutters(false)};
                     (
-                        (w - cs.border.left - cs.border.right).max(0.0).round(),
-                        (h - cs.border.top - cs.border.bottom).max(0.0).round(),
-                        cs.border.left,
-                        cs.border.top,
+                        (w - cs.border.left - cs.border.right-gutter.left-gutter.right).max(0.0).round(),
+                        (h - cs.border.top - cs.border.bottom-gutter.top-gutter.bottom).max(0.0).round(),
+                        cs.border.left + gutter.left,
+                        cs.border.top + gutter.top,
                     )
                 })
             })

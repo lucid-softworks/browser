@@ -2824,6 +2824,50 @@ mod tests {
     }
 
     #[test]
+    fn overflow_scrollend_observes_both_offsets_once() {
+        let mut e = load_rendered(
+            r#"<!doctype html>
+            <div id="port" style="width:100px;height:100px;overflow:auto">
+              <div style="height:400px;width:400px"></div>
+            </div><script>
+            window.seen=[];
+            port.addEventListener("scrollend",e=>seen.push([e.isTrusted,port.scrollLeft,port.scrollTop].join()));
+            </script>"#,
+            "element-scroll-end.html",
+            300,
+            200,
+        );
+        e.console_eval("port.scrollLeft=40;port.scrollTop=20");
+        e.tick();
+        e.tick();
+        e.console_eval("port.scrollTop=20");
+        e.tick();
+        assert_eq!(e.console_eval("seen.join(';')"), "true,40,20");
+    }
+
+    #[test]
+    fn overflow_marker_tracks_the_selected_child() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+          #port {height:100px;overflow:auto;scroll-marker-group:after}
+          #port::scroll-marker-group {display:flex}
+          section {height:100px}
+          section::scroll-marker {content:"";background:red}
+          section::scroll-marker:target-current {background:green}
+          section::scroll-marker:target-before {background:blue}
+          </style><div id="port"><section id="first"></section><section id="second"></section></div>"#,
+            "marker-selection.html",
+            300,
+            200,
+        );
+        let colors = "[first,second].map(el=>getComputedStyle(el,'::scroll-marker').backgroundColor).join(';')";
+        assert_eq!(e.console_eval(colors), "rgb(0, 128, 0);rgb(255, 0, 0)");
+        e.console_eval("port.scrollTop=100");
+        e.tick();
+        assert_eq!(e.console_eval(colors), "rgb(0, 0, 255);rgb(0, 128, 0)");
+    }
+
+    #[test]
     fn viewport_scroll_bubbles_once_per_changed_frame() {
         let mut e = load_rendered(
             r#"<!doctype html><body style="margin:0;height:600px">

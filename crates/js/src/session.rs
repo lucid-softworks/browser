@@ -1556,13 +1556,22 @@ pub(crate) fn session_thread_main(
                 // once the page can observe the final, clamped coordinates.
                 let state = host_state(engine.ctx());
                 let scroll = (state.viewport_scroll_x.get(), state.viewport_scroll_y.get());
-                if scroll != last_scroll {
-                    last_scroll = scroll;
-                    delivered = true;
-                    results.push(run_operation(
-                        engine.ctx(),
-                        crate::events::dispatch::viewport_scroll,
-                    ));
+                let viewport_changed = scroll != last_scroll;
+                last_scroll = scroll;
+                let (changed, finished) = environment::scroll::take_notifications(engine.ctx());
+                for (kind, nodes) in [("scroll", changed), ("scrollend", finished)] {
+                    if viewport_changed {
+                        delivered = true;
+                        results.push(run_operation(engine.ctx(), |ctx| {
+                            crate::events::dispatch::scroll_event(ctx, None, kind)
+                        }));
+                    }
+                    for id in nodes {
+                        delivered = true;
+                        results.push(run_operation(engine.ctx(), |ctx| {
+                            environment::scroll::notify(ctx, id, kind)
+                        }));
+                    }
                 }
                 let events = environment::mse::notifications(&shared.borrow());
                 for (id, stream, kind) in events {

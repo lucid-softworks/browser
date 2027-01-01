@@ -335,9 +335,9 @@ impl Engine {
         if self.layout_cache.is_none() && self.session.is_some() {
             self.render();
         }
-        if !horizontal && !self.frame_renderers.is_empty() {
+        if !self.frame_renderers.is_empty() {
             if let Some(id) = self.mouse_target(x, y) {
-                if self.scroll_frame(id, delta) {
+                if self.scroll_frame(id, delta, horizontal) {
                     return;
                 }
             }

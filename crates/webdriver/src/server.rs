@@ -1230,7 +1230,7 @@ fn perform_actions(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult
     with_session(id, sessions, |s| {
         enum Action<'a> {
             Key(&'a str, &'a str, engine::KeyAction),
-            Pointer(&'a Json),
+            Pointer(&'a Json, bool),
             Wheel {
                 origin: Option<usize>,
                 x: f32,
@@ -1249,7 +1249,14 @@ fn perform_actions(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult
             ticks.resize_with(ticks.len().max(items.len()), Vec::new);
             for (tick, item) in ticks.iter_mut().zip(items) {
                 match kind {
-                    Some("pointer") => tick.push(Action::Pointer(item)),
+                    Some("pointer") => tick.push(Action::Pointer(
+                        item,
+                        source
+                            .get("parameters")
+                            .and_then(|p| p.get("pointerType"))
+                            .and_then(Json::as_str)
+                            == Some("touch"),
+                    )),
                     Some("wheel") => {
                         source
                             .get("id")
@@ -1320,6 +1327,8 @@ fn perform_actions(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult
             }
         }
         // Current pointer position in CSS px (viewport-relative); shared across pointer sources.
+        let mut touching = false;
+        let mut dragged = false;
         let mut px = 0f64;
         let mut py = 0f64;
         let wheel_only = ticks
@@ -1334,7 +1343,7 @@ fn perform_actions(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult
         }
         for tick in ticks {
             for action in tick {
-                let item = match action {
+                let (item, touch) = match action {
                     Action::Key(id, value, action) => {
                         s.keyboard.dispatch(&mut s.engine, id, value, action);
                         continue;
@@ -1369,10 +1378,11 @@ fn perform_actions(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult
                         s.engine.prepare_wheel_input();
                         continue;
                     }
-                    Action::Pointer(item) => item,
+                    Action::Pointer(item, touch) => (item, touch),
                 };
                 match item.get("type").and_then(|t| t.as_str()) {
                     Some("pointerMove") => {
+                        let previous = (px, py);
                         let x = item.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
                         let y = item.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
                         // origin: "viewport" (default) → absolute; "pointer" → relative to current.
@@ -1387,8 +1397,29 @@ fn perform_actions(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult
                                 py = y;
                             }
                         }
-                        s.engine
-                            .dispatch_move(px as f32 * s.scale, py as f32 * s.scale);
+                        if touch && touching && previous != (px, py) {
+                            let (x, y) = (previous.0 as f32 * s.scale, previous.1 as f32 * s.scale);
+                            s.engine
+                                .scroll_horizontal_at(x, y, (previous.0 - px) as f32 * s.scale);
+                            s.engine.scroll_at(x, y, (previous.1 - py) as f32 * s.scale);
+                            s.engine.prepare_wheel_input();
+                            dragged = true;
+                        } else {
+                            s.engine
+                                .dispatch_move(px as f32 * s.scale, py as f32 * s.scale);
+                        }
+                    }
+                    Some("pointerDown") if touch => {
+                        touching = true;
+                        dragged = false;
+                    }
+                    Some("pointerCancel") if touch => {
+                        touching = false;
+                        dragged = false;
+                    }
+                    Some("pointerUp") if touch && dragged => {
+                        touching = false;
+                        dragged = false;
                     }
                     Some("pointerDown") => {
                         s.engine.dispatch_mouse(
@@ -1398,6 +1429,7 @@ fn perform_actions(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult
                         );
                     }
                     Some("pointerUp") => {
+                        touching = false;
                         // A down→up on a target is a click: fire mouseup, then a full click.
                         s.engine.dispatch_mouse(
                             "mouseup",

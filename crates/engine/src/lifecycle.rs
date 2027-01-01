@@ -347,7 +347,7 @@ impl OverlayScrollbars {
 }
 
 impl LayoutCache {
-    fn clamp_scroll_x(&self, x: f32) -> f32 {
+    pub(crate) fn clamp_scroll_x(&self, x: f32) -> f32 {
         x.clamp(0., (self.content_w - self.dw as f32).max(0.))
     }
     pub(crate) fn clamp_scroll_y(&self, y: f32) -> f32 {

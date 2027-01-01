@@ -443,6 +443,15 @@ struct BlockBasis {
     fit_button: bool,
 }
 
+/// Reserve the scrollport's inline gutters while laying out descendants.
+/// Callers retain the outer rectangle for background and border painting.
+pub(crate) fn inset_scrollport(client: &mut Rect, gutter: style::Edges) {
+    client.x += gutter.left;
+    client.y += gutter.top;
+    client.width = (client.width - gutter.left - gutter.right).max(0.);
+    client.height = (client.height - gutter.top - gutter.bottom).max(0.);
+}
+
 fn layout_block_beside_floats(
     boxx: &mut LayoutBox,
     containing: Rect,
@@ -579,6 +588,14 @@ fn layout_block_beside_floats(
         width: content_width,
         height: definite_content_h.unwrap_or(0.0),
     };
+
+    // Size descendants against the scrollport. Keep the authored outer
+    // dimensions intact, including when flex sizing measures a box again.
+    let gutter = style_of(boxx, styles)
+        .filter(|_| boxx.style.clips_overflow)
+        .map(|cs| cs.scrollbar_gutters(false))
+        .unwrap_or_default();
+    inset_scrollport(&mut boxx.dimensions.content, gutter);
 
     // List-item marker: pull a leading `Marker` child out of normal flow so it doesn't flow into the
     // content as a word. Positioned (in `place_marker`) once content height is known. Boxed +
@@ -758,6 +775,13 @@ fn layout_block_beside_floats(
         }
     };
 
+    if gutter != style::Edges::default() {
+        boxx.dimensions.content.x = x;
+        boxx.dimensions.content.y = y;
+        boxx.dimensions.content.width = content_width;
+        boxx.dimensions.content.height = definite_content_h.unwrap_or(0.);
+    }
+    let content_height = content_height + gutter.top + gutter.bottom;
     // A definite height (explicit px or resolved percentage, box-sizing already applied) wins over the
     // content-derived height.
     let used_height = definite_content_h.or_else(|| boxx.textarea_height(measurer));
@@ -2092,6 +2116,9 @@ fn inline_containing_block(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Rect {
     let mut area = parent.dimensions.padding_box();
+    if let Some(cs) = style_of(parent, styles).filter(|_| parent.style.clips_overflow) {
+        inset_scrollport(&mut area, cs.scrollbar_gutters(false));
+    }
     if display_of(parent, styles) != style::Display::Inline
         || !matches!(parent.content, BoxContent::Block)
     {
@@ -3249,6 +3276,12 @@ fn layout_position_candidate(
         height: explicit_h.unwrap_or(0.0),
     };
 
+    let outer = boxx.dimensions.content;
+    let gutter = style_of(boxx, styles)
+        .filter(|_| boxx.style.clips_overflow && !replaced)
+        .map(|cs| cs.scrollbar_gutters(false))
+        .unwrap_or_default();
+    inset_scrollport(&mut boxx.dimensions.content, gutter);
     // This box is itself positioned, so it's the containing block for its abs descendants.
     let child_ctx = Ctx {
         positioned: boxx.dimensions.padding_box(),
@@ -3292,6 +3325,10 @@ fn layout_position_candidate(
             }
         }
     };
+    if gutter != style::Edges::default() {
+        boxx.dimensions.content = outer;
+    }
+    let content_height = content_height + gutter.top + gutter.bottom;
     // For replaced content the build-time height already honors CSS `height`; otherwise CSS
     // `height` overrides the content-derived height.
     let final_height = if replaced {

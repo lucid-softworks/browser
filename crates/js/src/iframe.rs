@@ -268,11 +268,20 @@ pub(crate) fn snapshot_frames(scope: &mut Ctx) -> Vec<FrameSnapshot> {
                 crate::microtask_checkpoint(scope);
             }
             let state = host_state(scope);
+            let old_scroll = (state.viewport_scroll_x.get(), state.viewport_scroll_y.get());
             if let Some(x) = crate::take_pending_scroll_x() {
                 state.viewport_scroll_x.set(x);
             }
             if let Some(y) = crate::take_pending_scroll() {
                 state.viewport_scroll_y.set(y.max(0.0));
+            }
+            // Both axes are visible to handlers, including for child realms
+            // that do not have a separate session tick.
+            if old_scroll != (state.viewport_scroll_x.get(), state.viewport_scroll_y.get()) {
+                for kind in ["scroll", "scrollend"] {
+                    let _ = crate::events::dispatch::scroll_event(scope, None, kind);
+                }
+                crate::microtask_checkpoint(scope);
             }
             let children = snapshot_frames(scope);
             let url = state.page_url.borrow().clone();

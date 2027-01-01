@@ -358,7 +358,12 @@ pub(crate) fn with_pseudo_style<R>(
     let element_style = map.get(&id);
     let pseudo = element_style.and_then(|es| {
         let sheets = state.author_sheets(&doc);
-        style::compute_pseudo_style(&doc, &sheets, id, es, pseudo_key)
+        let key = if pseudo_key == "scroll-marker" {
+            style::overflow::marker_state(&doc, map, id).unwrap_or(pseudo_key)
+        } else {
+            pseudo_key
+        };
+        style::compute_pseudo_style(&doc, &sheets, id, es, key)
     });
     f(pseudo.as_ref())
 }

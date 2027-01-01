@@ -25,7 +25,7 @@ fn image_key(doc: &dom::Document) -> u64 {
 }
 
 impl Engine {
-    pub(crate) fn scroll_frame(&mut self, id: dom::NodeId, dy: f32) -> bool {
+    pub(crate) fn scroll_frame(&mut self, id: dom::NodeId, delta: f32, horizontal: bool) -> bool {
         let Some(frame) = self.frame_renderers.get_mut(&id) else {
             return false;
         };
@@ -33,10 +33,20 @@ impl Engine {
         let Some(cache) = &child.layout_cache else {
             return false;
         };
+        if horizontal {
+            let next = cache.clamp_scroll_x(child.scroll_x + delta);
+            if cache.viewport_x_hidden || next == child.scroll_x {
+                return false;
+            }
+            child.scroll_x = next;
+            let _host = child.js_context.enter();
+            js::set_pending_scroll_x(next / child.scale);
+            return true;
+        }
         if cache.viewport_scroll_hidden {
             return false;
         }
-        let next = cache.clamp_scroll_y((child.scroll_y + dy).max(0.));
+        let next = cache.clamp_scroll_y((child.scroll_y + delta).max(0.));
         if next == child.scroll_y {
             return false;
         }

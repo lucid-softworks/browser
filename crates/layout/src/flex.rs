@@ -2012,6 +2012,12 @@ pub(crate) fn layout_item_contents_with_height(
     }) {
         return cs.contain_intrinsic_height.unwrap_or(0.);
     }
+    let outer = boxx.dimensions.content;
+    let gutter = style_of(boxx, styles)
+        .filter(|_| boxx.style.clips_overflow)
+        .map(|cs| cs.scrollbar_gutters(false))
+        .unwrap_or_default();
+    crate::block::inset_scrollport(&mut boxx.dimensions.content, gutter);
     let ctx = ctx.for_children(boxx, styles);
     let child_ctx = if !matches!(position_of(boxx, styles), style::Position::Static) {
         Ctx {
@@ -2060,6 +2066,10 @@ pub(crate) fn layout_item_contents_with_height(
         }
     };
     resolve_out_of_flow(boxx, child_ctx, styles, measurer);
+    if gutter != style::Edges::default() {
+        boxx.dimensions.content = outer;
+    }
+    let laid_out = laid_out + gutter.top + gutter.bottom;
     // Wrapped text scrolls inside the editor rather than enlarging the flex line.
     boxx.textarea_height(measurer).unwrap_or(laid_out)
 }
