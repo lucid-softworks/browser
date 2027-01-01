@@ -7077,6 +7077,21 @@ mod tests {
     }
 
     #[test]
+    fn spanning_item_uses_unbounded_rows_before_growing_finite_limits() {
+        let items = [
+            ("grid-area:1/1/3/2;height:60px", ""),
+            ("grid-area:1/2;height:20px", ""),
+            ("grid-area:2/2", ""),
+        ];
+        let rects = grid_item_rects(
+            "display:grid;grid-template-columns:30px 30px;row-gap:4px",
+            &items,
+        );
+        assert_eq!(rects[2].height, 36.);
+        assert_eq!(rects[2].y - rects[1].y, 24.);
+    }
+
+    #[test]
     fn overlapping_row_spans_plan_against_the_same_track_sizes() {
         let items = [
             ("grid-area:1/1/3/2;height:80px", ""),

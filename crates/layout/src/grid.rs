@@ -4701,6 +4701,9 @@ pub(crate) fn resolve_row_heights(
             *size = size.max(*min);
         }
     }
+    // Single-row contributions establish finite growth limits. Tracks
+    // without a limit can absorb the deficit before any limit is exceeded.
+    let single_rows = content_rows.clone();
     spanning.sort_by_key(|&(span, _, _)| span);
     // Items of equal span plan their increases against the same bases.
     // Only the greatest requested increase per track carries forward.
@@ -4741,7 +4744,26 @@ pub(crate) fn resolve_row_heights(
                 total += weight(track);
             }
             if deficit > 0. && total > 0. {
-                for ((track, size), target) in rows.iter().zip(sizes).zip(&mut planned[range]) {
+                let limits = &single_rows[range.clone()];
+                let unbounded = !flex
+                    && rows
+                        .iter()
+                        .zip(limits)
+                        .any(|(t, limit)| *limit == 0. && weight(t) > 0.);
+                if unbounded {
+                    total = rows
+                        .iter()
+                        .zip(limits)
+                        .filter(|(_, limit)| **limit == 0.)
+                        .map(|(t, _)| weight(t))
+                        .sum();
+                }
+                for (((track, size), limit), target) in
+                    rows.iter().zip(sizes).zip(limits).zip(&mut planned[range])
+                {
+                    if unbounded && *limit > 0. {
+                        continue;
+                    }
                     *target = target.max(*size + deficit * weight(track) / total);
                 }
             }
