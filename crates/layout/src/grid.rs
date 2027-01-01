@@ -1122,18 +1122,25 @@ fn row_ratio_width(
     if item.width.is_some()
         || item.width_pct.is_some()
         || item.height.is_some()
-        || item.height_pct.is_some()
-        || !matches!(item_alignment(item, cs, false), "normal" | "stretch")
+        || (item.height_pct.is_none()
+            && !matches!(item_alignment(item, cs, false), "normal" | "stretch"))
     {
         return None;
     }
     let v = d.border.top + d.border.bottom + d.padding.top + d.padding.bottom;
-    let height = clamp_height(
-        child,
-        (h - d.margin.top - d.margin.bottom - v).max(0.),
-        h,
-        styles,
-    );
+    // Once the row is chosen a percentage uses that row's full
+    // content size. Only an automatic height stretches between margins.
+    let preferred = if let Some(fraction) = item.height_pct {
+        let used = h * fraction + item.height_pct_offset;
+        if item.box_sizing == style::BoxSizing::BorderBox {
+            used - v
+        } else {
+            used
+        }
+    } else {
+        h - d.margin.top - d.margin.bottom - v
+    };
+    let height = clamp_height(child, preferred.max(0.), h, styles);
     Some(
         if item.box_sizing == style::BoxSizing::BorderBox && !item.aspect_ratio_auto {
             ((height + v) * ratio - edges).max(0.)

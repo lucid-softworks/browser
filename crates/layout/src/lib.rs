@@ -11856,17 +11856,26 @@ mod tests {
         let sub = doc.append_element(grid, "div");
         set_attr(&mut doc,sub,"style","display:grid;grid-template-rows:subgrid;grid-template-columns:auto 10px;border:2px solid");
         let square = doc.append_element(sub, "div");
-        set_attr(
-            &mut doc,
-            square,
-            "style",
-            "aspect-ratio:1;min-height:0;min-width:0",
-        );
-        let styles = style::cascade(&doc, &[]);
-        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
-        let sub = find_box(&root, &|b| b.node == Some(sub)).unwrap();
-        assert_eq!(sub.dimensions.border_box().width, 130.);
-        assert_eq!(sub.children[0].dimensions.content.width, 116.);
+        for (sizing, expected) in [("auto", 116.), ("100%", 116.), ("50%", 58.)] {
+            set_attr(
+                &mut doc,
+                square,
+                "style",
+                &format!("aspect-ratio:1;min-height:0;min-width:0;height:{sizing}"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let sub = find_box(&root, &|b| b.node == Some(sub)).unwrap();
+            assert_eq!(
+                sub.dimensions.border_box().width,
+                expected + 14.,
+                "{sizing}"
+            );
+            assert_eq!(
+                sub.children[0].dimensions.content.width, expected,
+                "{sizing}"
+            );
+        }
     }
 
     #[test]
