@@ -22,6 +22,15 @@ pub enum WebDriverClearError {
     Script(String),
 }
 
+/// A navigation response and its optional parse, paired before crossing threads.
+pub struct LinkedStyle {
+    pub node: dom::NodeId,
+    pub url: String,
+    pub mime: String,
+    pub text: Arc<str>,
+    pub parsed: Option<css::Stylesheet>,
+}
+
 /// An engine-owned straight RGBA8 frame. A layout snapshot shares its
 /// storage with paint, without copying unrelated images on every tick.
 pub trait ImagePixels: Send + Sync {
@@ -47,7 +56,7 @@ pub struct LayoutSnapshot {
     pub image_readbacks: HashMap<usize, ImageReadback>,
     pub failed_images: std::collections::HashSet<usize>,
     /// Navigation stylesheet responses for the initial script cascade.
-    pub linked_styles: Vec<(dom::NodeId, String, String, std::sync::Arc<str>)>,
+    pub linked_styles: Vec<LinkedStyle>,
     /// Image constructor requests processed by this render, including failures.
     pub image_requests: Vec<(dom::NodeId, u64)>,
     pub grid_tracks: HashMap<usize, [Vec<f32>; 2]>,
@@ -76,11 +85,8 @@ pub struct LayoutSnapshot {
 }
 impl LayoutSnapshot {
     fn seed_links(&mut self, state: &HostState) {
-        for (node, url, mime, text) in self.linked_styles.drain(..) {
-            state
-                .linked_css
-                .borrow_mut()
-                .seed_link(node, url, &mime, &text);
+        for link in self.linked_styles.drain(..) {
+            state.linked_css.borrow_mut().seed_link(link);
         }
     }
 

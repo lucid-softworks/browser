@@ -849,12 +849,22 @@ impl NavigationCss {
 
     // Seed only links from this navigation. The script session checks the
     // element identity, resolved URL and MIME type before using the body.
-    pub(crate) fn seed_links(&self, snapshot: &mut js::LayoutSnapshot) {
+    pub(crate) fn seed_links(&self, snapshot: &mut js::LayoutSnapshot, styles: &[css::Stylesheet]) {
+        let mut slots: HashMap<_, _> = self
+            .external_slots
+            .iter()
+            .map(|(slot, url)| (url, *slot))
+            .collect();
         for (id, _, url) in &self.pending {
             if let (Some(text), Some(mime)) = (self.bodies.get(url), self.css_types.get(url)) {
-                snapshot
-                    .linked_styles
-                    .push((*id, url.clone(), mime.clone(), text.clone()));
+                let parsed = slots.remove(url).and_then(|slot| styles.get(slot)).cloned();
+                snapshot.linked_styles.push(js::LinkedStyle {
+                    node: *id,
+                    url: url.clone(),
+                    mime: mime.clone(),
+                    text: text.clone(),
+                    parsed,
+                });
             }
         }
     }

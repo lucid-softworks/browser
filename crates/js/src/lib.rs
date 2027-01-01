@@ -5485,6 +5485,52 @@ mod tests {
     }
 
     #[test]
+    fn linked_parse_reuses_navigation_rules_with_live_owner_metadata() {
+        let base = "https://example.test/";
+        let url = "https://example.test/site.css";
+        let text = "p{width:12px}";
+        let mut sheet = css::parse_with_base(text, url);
+        sheet.owner_media = Some("print".into());
+        sheet.import_media.push("not all".into());
+        sheet.shadow_root = Some(42);
+        let rules = sheet.rules.clone();
+        let doc = html::parse("<link rel=stylesheet href=site.css media=screen><p>Hello</p>");
+        let node = (0..doc.len())
+            .map(dom::NodeId)
+            .find(|&id| matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.tag == "link"))
+            .unwrap();
+        let seed = |cache: &mut LinkedCss, mime: &str| {
+            cache.seed_link(LinkedStyle {
+                node,
+                url: url.into(),
+                mime: mime.into(),
+                text: text.into(),
+                parsed: Some(sheet.clone()),
+            })
+        };
+        let fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>> = Rc::new(|url| {
+            assert_eq!(url, "https://example.test/other.css");
+            Some(("p{width:24px}".into(), "text/css".into()))
+        });
+        let mut cache = LinkedCss::default();
+        seed(&mut cache, "text/css");
+        let active = collect_author_sheets(&doc, &fetcher, base, &mut cache);
+        assert!(std::sync::Arc::ptr_eq(&active[0].rules, &rules));
+        assert_eq!(active[0].owner_media.as_deref(), Some("screen"));
+        assert!(active[0].import_media.is_empty());
+        assert_eq!(active[0].shadow_root, None);
+
+        let mut rejected = LinkedCss::default();
+        seed(&mut rejected, "text/html");
+        assert!(collect_author_sheets(&doc, &fetcher, base, &mut rejected).is_empty());
+        let mut changed = LinkedCss::default();
+        seed(&mut changed, "text/css");
+        let other = html::parse("<link rel=stylesheet href=other.css>");
+        let fresh = collect_author_sheets(&other, &fetcher, base, &mut changed);
+        assert_eq!(fresh[0].rules[0].declarations[0].1, "24px");
+    }
+
+    #[test]
     fn author_sheets_reuse_only_matching_ordered_parse_inputs() {
         let fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>> = Rc::new(|_| None);
         let mut cache = LinkedCss::default();

@@ -2987,7 +2987,7 @@ mod tests {
     ) -> Vec<(u8, usize, u32)> {
         let mut out = Vec::new();
         let mut order = 0usize;
-        for rule in &ua.rules {
+        for rule in ua.rules.iter() {
             if media_applies(rule.media.as_deref()) && container_applies(rule.container.as_deref())
             {
                 if let Some(spec) = rule_specificity(&rule.selectors, doc, nid) {
@@ -2997,7 +2997,7 @@ mod tests {
             order += 1;
         }
         for sheet in author {
-            for rule in &sheet.rules {
+            for rule in sheet.rules.iter() {
                 if media_applies(rule.media.as_deref())
                     && container_applies(rule.container.as_deref())
                 {

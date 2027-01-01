@@ -1256,7 +1256,7 @@ impl<'a> SelectorIndex<'a> {
                     position_tries.insert(rule.name.as_str(), rule);
                 }
             }
-            for rule in &sheet.rules {
+            for rule in sheet.rules.iter() {
                 rules.push(rule);
                 if scoped {
                     scopes.push(sheet.shadow_root);

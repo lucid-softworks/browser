@@ -433,15 +433,21 @@ pub(crate) struct LinkedCss {
     sources: Vec<SheetSource>,
     data_names: std::cell::OnceCell<Option<std::collections::HashSet<String>>>,
     parsed: Rc<[css::Stylesheet]>,
+    // Consumed by the first cascade, after link and import resolution.
+    seeded: HashMap<String, (Rc<str>, css::Stylesheet)>,
     // Cache completed MIME rejections without letting them select a style set.
     links: HashMap<dom::NodeId, (String, Option<Rc<str>>)>,
     imports: HashMap<String, Rc<str>>,
 }
 
 impl LinkedCss {
-    pub(crate) fn seed_link(&mut self, node: dom::NodeId, url: String, mime: &str, text: &str) {
-        self.links
-            .insert(node, (url, css_mime(mime).then(|| Rc::from(text))));
+    pub(crate) fn seed_link(&mut self, link: LinkedStyle) {
+        let text = css_mime(&link.mime).then(|| Rc::<str>::from(link.text.as_ref()));
+        if let (Some(source), Some(sheet)) = (&text, link.parsed) {
+            self.seeded
+                .insert(link.url.clone(), (source.clone(), sheet));
+        }
+        self.links.insert(link.node, (link.url, text));
     }
 
     /// Index possible references once per parsed sheet set. Overcounting is
@@ -466,7 +472,7 @@ impl LinkedCss {
                 Some(())
             };
             for sheet in self.parsed.iter() {
-                for rule in &sheet.rules {
+                for rule in sheet.rules.iter() {
                     for selector in &rule.selectors {
                         for attr in selector.split('[').skip(1) {
                             record(attr.split(['=', ']']).next().unwrap_or_default())?;
@@ -688,7 +694,15 @@ pub(crate) fn collect_author_sheets(
             .sources
             .iter()
             .map(|source| {
-                let mut sheet = if source.base.is_empty() {
+                // Only the exact body retained for this link can reuse its parse.
+                // Owner metadata comes from the live DOM below.
+                let seed = previous
+                    .seeded
+                    .remove(&source.base)
+                    .filter(|(text, _)| Rc::ptr_eq(text, &source.css));
+                let mut sheet = if let Some((_, sheet)) = seed {
+                    sheet
+                } else if source.base.is_empty() {
                     css::parse(&source.css)
                 } else {
                     css::parse_with_base(&source.css, &source.base)
