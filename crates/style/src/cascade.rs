@@ -1172,6 +1172,31 @@ mod selector_cache_tests {
     }
 
     #[test]
+    fn grouped_media_rules_follow_the_current_viewport_and_container() {
+        let ua = css::Stylesheet::default();
+        let sheets = [css::parse(
+            "@media (max-width: 800px) {
+                .small { color: red }
+                .also-small { color: green }
+                @container (min-width: 500px) { .medium { width: 1px } }
+             }
+             .always { color: blue }
+             @media (min-width: 801px) { .wide { color: black } }",
+        )];
+        let original = viewport_metrics();
+        for width in [1280., 600., 400., 1280.] {
+            set_viewport_metrics(width, 800., 1.);
+            let index = SelectorIndex::build(&ua, &sheets);
+            assert!(index.by_class.contains_key("always"));
+            assert_eq!(index.by_class.contains_key("small"), width <= 800.);
+            assert_eq!(index.by_class.contains_key("also-small"), width <= 800.);
+            assert_eq!(index.by_class.contains_key("medium"), width == 600.);
+            assert_eq!(index.by_class.contains_key("wide"), width > 800.);
+        }
+        set_viewport_metrics(original.0, original.1, original.2);
+    }
+
+    #[test]
     fn worker_reuses_selector_syntax_but_reads_its_own_rules() {
         let ua = css::Stylesheet::default();
         let sheets = [css::parse(".shared { width: 12px }")];
@@ -1249,6 +1274,20 @@ impl<'a> SelectorIndex<'a> {
         let mut scopes = Vec::new();
         let scoped = author.iter().any(|s| s.shadow_root.is_some());
         let mut counts = Vec::with_capacity(rules.capacity());
+        // A single @media block expands to many rules with identical query
+        // text. Keep only the last answer for this build so a viewport,
+        // theme or root font change always gets a fresh evaluation.
+        let mut last_media = None;
+        let mut matches_media = |query: &'a str| {
+            if let Some((previous, result)) = last_media {
+                if previous == query {
+                    return result;
+                }
+            }
+            let result = media_applies(Some(query));
+            last_media = Some((query, result));
+            result
+        };
         for (i, sheet) in std::iter::once(ua).chain(author).enumerate() {
             let enabled = i == 0 || sheet_applies(sheet);
             if enabled && i != 0 {
@@ -1262,7 +1301,7 @@ impl<'a> SelectorIndex<'a> {
                     scopes.push(sheet.shadow_root);
                 }
                 let active = enabled
-                    && media_applies(rule.media.as_deref())
+                    && rule.media.as_deref().is_none_or(&mut matches_media)
                     && container_applies(rule.container.as_deref());
                 counts.push(if active { rule.selectors.len() } else { 0 });
             }
