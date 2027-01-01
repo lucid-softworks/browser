@@ -89,6 +89,13 @@ struct DecodedImage {
     h: u32,
 }
 
+struct BoxBackground {
+    bitmap: DecodedImage,
+    border: layout::Edges,
+    layers: Vec<style::BgImage>,
+    source: Option<std::sync::Weak<DecodedImage>>,
+}
+
 struct CanvasBackground {
     node: dom::NodeId,
     bitmap: DecodedImage,
@@ -337,7 +344,7 @@ pub struct Engine {
     fixed_bg_scroll: Option<f32>,
     transparent_canvas: bool,
     gpu_paint: bool,
-    bg_bitmaps: HashMap<layout::BoxOrigin, DecodedImage>,
+    bg_bitmaps: HashMap<layout::BoxOrigin, BoxBackground>,
     /// The root/body `background-image` propagated to the viewport (CSS background propagation),
     /// composed at the full viewport size. Painted on the canvas after the background color; the
     /// originating box does not paint it. `None` when no root/body background image is set.
@@ -11970,6 +11977,32 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(e.tick());
         assert!(e.layout_cache.as_ref().unwrap().styles.capacity() >= 1024);
+    }
+
+    #[test]
+    fn unchanged_background_reuses_pixels_and_repositions_on_style_changes() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0"><div id="tile" style="width:100px;height:40px;
+            background:url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC) no-repeat"></div>"#,
+            "reuse_background.html",
+            320,
+            180,
+        );
+        fn bitmap(e: &Engine) -> &DecodedImage {
+            &e.bg_bitmaps.values().next().unwrap().bitmap
+        }
+        let pixels = bitmap(&e).rgba.as_ptr();
+        assert_eq!(&bitmap(&e).rgba[..4], &[255, 0, 0, 255]);
+        e.console_eval("document.body.setAttribute('data-count', '1')");
+        e.render();
+        assert_eq!(bitmap(&e).rgba.as_ptr(), pixels);
+        e.console_eval("tile.style.backgroundPosition = '10px 0px'");
+        e.render();
+        assert_eq!(bitmap(&e).rgba[3], 0);
+        assert_eq!(&bitmap(&e).rgba[40..44], &[255, 0, 0, 255]);
+        e.console_eval("tile.style.width = '120px'");
+        e.render();
+        assert_eq!(bitmap(&e).w, 120);
     }
 
     #[test]

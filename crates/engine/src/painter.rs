@@ -23,7 +23,7 @@ pub(crate) fn paint_box(
     canvas_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     svg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     mask_bitmaps: &HashMap<layout::BoxOrigin, DecodedImage>,
-    bg_bitmaps: &HashMap<layout::BoxOrigin, DecodedImage>,
+    bg_bitmaps: &HashMap<layout::BoxOrigin, BoxBackground>,
     canvas_bg_node: Option<dom::NodeId>,
     sel_ranges: &[Option<(usize, usize)>],
     run_idx: &mut usize,
@@ -426,7 +426,7 @@ pub(crate) fn paint_box_opacity(
     canvas_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     svg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     mask_bitmaps: &HashMap<layout::BoxOrigin, DecodedImage>,
-    bg_bitmaps: &HashMap<layout::BoxOrigin, DecodedImage>,
+    bg_bitmaps: &HashMap<layout::BoxOrigin, BoxBackground>,
     canvas_bg_node: Option<dom::NodeId>,
     mask_budget: usize,
     parent_opacity: f32,
@@ -799,7 +799,8 @@ pub(crate) fn paint_box_opacity(
             // placed/tiled per size/repeat/position; transparent elsewhere), blitted source-over atop the
             // background color. Axis-aligned only (rotated boxes skip the image — rare).
             if axis {
-                if let Some(img) = b.origin().and_then(|n| bg_bitmaps.get(&n)) {
+                if let Some(bg) = b.origin().and_then(|n| bg_bitmaps.get(&n)) {
+                    let img = &bg.bitmap;
                     let dst = xf_rect(xf, border.x, border.y, border.width, border.height);
                     if dst.w > 0 && dst.h > 0 && dst.y < clip_bottom as i32 {
                         if opacity >= 0.999 {

@@ -2728,8 +2728,42 @@ impl Engine {
             }
             let w = rect.width.round().clamp(1.0, 8192.0) as u32;
             let h = rect.height.round().clamp(1.0, 8192.0) as u32;
-            if let Some(image) = compose_layers(&self.bg_sources, w, h, dimensions.border, &bg) {
-                next.insert(id, image);
+            // A layout change elsewhere need not resample an unchanged photograph.
+            // Fixed positions have already been resolved relative to the viewport.
+            let source = match bg.as_slice() {
+                [layer] => self
+                    .bg_sources
+                    .get(&layer.url)
+                    .filter(|src| !src.is_svg && src.bitmap.animation.is_none())
+                    .map(|src| std::sync::Arc::downgrade(&src.bitmap)),
+                _ => None,
+            };
+            let border = dimensions.border;
+            if let Some(previous) = self.bg_bitmaps.remove(&id) {
+                if previous.bitmap.w == w
+                    && previous.bitmap.h == h
+                    && previous.border == border
+                    && previous.layers == bg
+                    && previous
+                        .source
+                        .as_ref()
+                        .zip(source.as_ref())
+                        .is_some_and(|(old, new)| old.ptr_eq(new))
+                {
+                    next.insert(id, previous);
+                    continue;
+                }
+            }
+            if let Some(bitmap) = compose_layers(&self.bg_sources, w, h, border, &bg) {
+                next.insert(
+                    id,
+                    BoxBackground {
+                        bitmap,
+                        border,
+                        layers: bg,
+                        source,
+                    },
+                );
             }
         }
         self.bg_bitmaps = next;
