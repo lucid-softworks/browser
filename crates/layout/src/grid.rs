@@ -1055,6 +1055,7 @@ pub(crate) fn layout_grid(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
     assigned_height: Option<f32>,
+    containing_height: f32,
 ) -> f32 {
     let mut cs = style_of(boxx, styles).cloned().unwrap_or_default();
     if let Some(original) = style_of(boxx, styles) {
@@ -3292,7 +3293,7 @@ pub(crate) fn layout_grid(
                 })
                 .sum::<f32>()
                 + cs.row_gap * gap_count(&row_tmpl) as f32;
-            let constrained = clamp_height(boxx, natural, 0., styles);
+            let constrained = clamp_height(boxx, natural, containing_height, styles);
             // A fixed minimum can be smaller than the content that
             // established the intrinsic fraction. Resolve the final tracks
             // against the resulting box, retaining its original extent.
@@ -3315,7 +3316,7 @@ pub(crate) fn layout_grid(
     // without feeding the result (including overflow) back into its height.
     let total_h = container_h.or(flex_extent).unwrap_or_else(|| {
         let natural = row_heights.iter().sum::<f32>() + cs.row_gap * gap_count(&row_tmpl) as f32;
-        clamp_height(boxx, natural, 0., styles)
+        clamp_height(boxx, natural, containing_height, styles)
     });
     if container_h.is_none() {
         // A cyclic percentage gutter contributes only its fixed component

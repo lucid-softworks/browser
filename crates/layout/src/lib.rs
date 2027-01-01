@@ -7435,6 +7435,30 @@ mod tests {
     }
 
     #[test]
+    fn flexible_grid_rows_respect_percentage_max_height() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, parent, "style", "height:250px");
+        let grid = doc.append_element(parent, "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;grid-template-rows:repeat(4,minmax(0,1fr));max-height:80%",
+        );
+        let item = doc.append_element(grid, "div");
+        set_attr(&mut doc, item, "style", "height:100px;grid-row:4");
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let grid = find_box(&root, &|b| b.node == Some(grid)).unwrap();
+        assert_eq!(grid.dimensions.content.height, 200.);
+        assert_eq!(
+            grid.children[0].dimensions.content.y - grid.dimensions.content.y,
+            150.
+        );
+    }
+
+    #[test]
     fn grid_indefinite_fractions_share_intrinsic_and_constrained_space() {
         for (limit, y) in [
             ("", 100.),
