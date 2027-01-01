@@ -7464,6 +7464,19 @@ mod tests {
     }
 
     #[test]
+    fn orthogonal_text_wraps_inside_definite_flexible_rows() {
+        let rects = grid_item_rects(
+            "display:grid;height:100px;width:100px;grid-template-rows:repeat(4,1fr)",
+            &[
+                ("writing-mode:vertical-lr;font:20px/1 monospace", "X X X X"),
+                ("grid-row:2", ""),
+            ],
+        );
+        assert_eq!(rects[1].y - rects[0].y, 25.);
+        assert_eq!(rects[1].height, 25.);
+    }
+
+    #[test]
     fn grid_auto_columns_grow_to_max_content_before_stretching() {
         let rects = grid_item_rects(
             "display:grid;width:300px;grid-template-columns:auto auto",

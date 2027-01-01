@@ -5245,6 +5245,23 @@ pub(crate) fn resolve_row_heights(
                     cs.height.is_none() && (cs.min_height.is_some() || cs.overflow_scrollport)
                 }) {
                 0.
+            } else if span == 1
+                && container_h.is_some()
+                && matches!(tracks[r], style::TrackSize::Fr(_))
+                && style_of(child, styles).is_some_and(|s| {
+                    s.writing_mode != style::WritingMode::HorizontalTb
+                        && s.height.is_none()
+                        && s.height_pct.is_none()
+                })
+                && !child.children.is_empty()
+                && child
+                    .children
+                    .iter()
+                    .all(|c| matches!(c.content, BoxContent::Text(_)))
+            {
+                // The automatic minimum on the orthogonal inline axis
+                // is the longest unbreakable run, not the unwrapped line.
+                crate::table::cell_min_content_width(child, styles, measurer).min(est.max(measured))
             } else {
                 est.max(measured)
             };
