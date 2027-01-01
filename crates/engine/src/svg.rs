@@ -1922,14 +1922,15 @@ fn fill_subpaths_gradient(
     if !grad.user_space && (bb_w <= 0. || bb_h <= 0.) {
         return;
     }
-    // Gradient geometry → user space (objectBoundingBox maps 0..1 across the bbox).
-    let to_user = |gx: f32, gy: f32| -> (f32, f32) {
-        if grad.user_space {
-            grad.transform.apply(gx, gy)
-        } else {
-            let (px, py) = grad.transform.apply(gx, gy);
-            (bb_x + px * bb_w, bb_y + py * bb_h)
-        }
+    // Sample in gradient coordinates. Transforming only the center
+    // ignores the rotation and independent scales of an elliptical ramp.
+    let units = if grad.user_space {
+        Affine::identity()
+    } else {
+        Affine::translate(bb_x, bb_y).then(Affine::scale(bb_w, bb_h))
+    };
+    let Some(device_to_gradient) = m.then(units).then(grad.transform).invert() else {
+        return;
     };
 
     let y0 = miny.floor().max(0.0) as i32;
@@ -1972,34 +1973,25 @@ fn fill_subpaths_gradient(
             }
             let xa = xs[i].0;
             let xb = xs[i + 1].0;
-            let xstart = xa.ceil().max(0.0) as i32;
-            let xend = (xb.floor() as i32).min(surf.w as i32 - 1);
-            for x in xstart..=xend {
-                let (ux, uy) = inv.apply(x as f32 + 0.5, py);
-                let t = match &grad.kind {
+            let xstart = (xa - 0.5).ceil().max(0.0) as i32;
+            let xend = ((xb - 0.5).ceil() as i32).min(surf.w as i32);
+            for x in xstart..xend {
+                let (gx, gy) = device_to_gradient.apply(x as f32 + 0.5, py);
+                let t = match grad.kind {
                     GradKind::Linear { x1, y1, x2, y2 } => {
-                        let (gx1, gy1) = to_user(*x1, *y1);
-                        let (gx2, gy2) = to_user(*x2, *y2);
-                        let (dx, dy) = (gx2 - gx1, gy2 - gy1);
+                        let (dx, dy) = (x2 - x1, y2 - y1);
                         let len2 = dx * dx + dy * dy;
-                        if len2 < 1e-9 {
-                            0.0
+                        if len2 == 0. {
+                            1.
                         } else {
-                            ((ux - gx1) * dx + (uy - gy1) * dy) / len2
+                            ((gx - x1) * dx + (gy - y1) * dy) / len2
                         }
                     }
                     GradKind::Radial { cx, cy, r } => {
-                        let (gcx, gcy) = to_user(*cx, *cy);
-                        // Radius scales with the bbox (OBB) or stays user-space.
-                        let rr = if grad.user_space {
-                            *r
+                        if r <= 0. {
+                            1.
                         } else {
-                            r * (bb_w + bb_h) * 0.5
-                        };
-                        if rr < 1e-6 {
-                            1.0
-                        } else {
-                            (((ux - gcx).powi(2) + (uy - gcy).powi(2)).sqrt()) / rr
+                            (gx - cx).hypot(gy - cy) / r
                         }
                     }
                 };
@@ -2981,6 +2973,22 @@ mod tests {
             assert_eq!(px(&img, x + 18, 5).2, 255);
         }
         assert_eq!(px(&img, 45, 5).3, 0);
+    }
+
+    #[test]
+    fn rotated_radial_gradient_uses_both_transformed_axes() {
+        let img = render(
+            r##"<svg width="64" height="64"><defs>
+            <radialGradient id="g" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+              gradientTransform="translate(32 32) rotate(90) scale(24 8)">
+            <stop stop-color="white"/><stop offset="1" stop-color="black"/>
+            </radialGradient></defs><rect width="64" height="64" fill="url(#g)"/></svg>"##,
+            64,
+            64,
+        );
+        assert!(px(&img, 32, 32).0 > 220);
+        assert!((105..145).contains(&px(&img, 32, 44).0));
+        assert_eq!(px(&img, 44, 32).0, 0);
     }
 
     #[test]
