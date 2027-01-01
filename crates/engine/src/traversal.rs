@@ -603,6 +603,10 @@ pub(crate) fn scale_layout_tree(b: &mut layout::LayoutBox, s: f32) {
         *lh *= s;
     }
     if let Some(ext) = b.style.extras.as_deref_mut() {
+        if let Some((width, _, offset)) = &mut ext.outline {
+            *width *= s;
+            *offset *= s;
+        }
         ext.border_radius *= s;
         ext.corner_radii = ext.corner_radii.map(|r| r.map(|v| v * s));
         ext.backdrop_blur *= s;
@@ -1736,37 +1740,7 @@ pub(crate) fn fnum(v: f32) -> f32 {
     }
 }
 
-/// True if `id` is an editable text field: a text-like `<input>` (type text/search/email/url/tel/
-/// password/number/none) or a `<textarea>`, and not `disabled`/`readonly`. These are the controls
-/// that accept typed character input.
-pub(crate) fn is_editable_text_field(doc: &dom::Document, id: dom::NodeId) -> bool {
-    let el = match &doc.get(id).data {
-        dom::NodeData::Element(e) => e,
-        _ => return false,
-    };
-    if el.attrs.contains_key("disabled") || el.attrs.contains_key("readonly") {
-        return false;
-    }
-    if el.tag.eq_ignore_ascii_case("textarea") {
-        return true;
-    }
-    if !el.tag.eq_ignore_ascii_case("input") {
-        return el.attrs.get("contenteditable").is_some_and(|value| {
-            value.is_empty()
-                || value.eq_ignore_ascii_case("true")
-                || value.eq_ignore_ascii_case("plaintext-only")
-        });
-    }
-    let ty = el
-        .attrs
-        .get("type")
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    matches!(
-        ty.as_str(),
-        "" | "text" | "search" | "email" | "url" | "tel" | "password" | "number"
-    )
-}
+pub(crate) use dom::is_editable_text_field;
 
 /// Walk from `node` up the ancestor chain, returning the first node (including `node` itself) that
 /// is an editable text field (see [`is_editable_text_field`]), or `None` if none is found.

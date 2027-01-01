@@ -2554,7 +2554,11 @@ fn pseudo_matches(
                 || h.map(|hn| is_ancestor(doc, id, dom::NodeId(hn)))
                     .unwrap_or(false)
         }
-        Pseudo::Focus | Pseudo::FocusVisible => interaction_focused() == Some(id.0),
+        Pseudo::Focus => interaction_focused() == Some(id.0),
+        Pseudo::FocusVisible => {
+            interaction_focused() == Some(id.0)
+                && (!POINTER_FOCUS.get() || dom::is_editable_text_field(doc, id))
+        }
         Pseudo::Modal => doc.modal_dialogs.contains(&id),
         Pseudo::PopoverOpen => doc.open_popovers.contains(&id),
         Pseudo::FocusWithin => {

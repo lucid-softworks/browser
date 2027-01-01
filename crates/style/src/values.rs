@@ -684,6 +684,7 @@ pub struct ComputedStyle {
     pub box_shadows: Vec<BoxShadow>,
     /// Uniform outline painted outside the border without affecting layout.
     pub outline: Option<(f32, Rgba)>,
+    pub outline_offset: f32,
     pub text_shadows: Option<std::sync::Arc<[BoxShadow]>>,
     /// A composed 2D affine `transform` `[a b c d e f]` (maps (x,y)→(a*x+c*y+e, b*x+d*y+f)),
     /// expressed in the box's local coordinate space *before* origin adjustment. `None` = identity

@@ -64,6 +64,38 @@ pub struct ElementData {
     pub namespace: Option<String>,
 }
 
+/// True if `id` is an editable text field: a text-like `<input>` (type text/search/email/url/tel/
+/// password/number/none) or a `<textarea>`, and not `disabled`/`readonly`. These are the controls
+/// that accept typed character input.
+pub fn is_editable_text_field(doc: &Document, id: NodeId) -> bool {
+    let el = match &doc.get(id).data {
+        NodeData::Element(e) => e,
+        _ => return false,
+    };
+    if el.attrs.contains_key("disabled") || el.attrs.contains_key("readonly") {
+        return false;
+    }
+    if el.tag.eq_ignore_ascii_case("textarea") {
+        return true;
+    }
+    if !el.tag.eq_ignore_ascii_case("input") {
+        return el.attrs.get("contenteditable").is_some_and(|value| {
+            value.is_empty()
+                || value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("plaintext-only")
+        });
+    }
+    let ty = el
+        .attrs
+        .get("type")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ty.as_str(),
+        "" | "text" | "search" | "email" | "url" | "tel" | "password" | "number"
+    )
+}
+
 /// Script preparation uses the same classification for parser-inserted
 /// elements, dynamically inserted elements and child documents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

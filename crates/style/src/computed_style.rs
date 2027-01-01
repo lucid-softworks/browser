@@ -152,6 +152,7 @@ impl Default for ComputedStyle {
             background_position: (BgLen::Pct(0.0), BgLen::Pct(0.0)),
             box_shadows: Vec::new(),
             outline: None,
+            outline_offset: 0.,
             text_shadows: None,
             transform: None,
             transform_percent: [0.; 4],
@@ -816,6 +817,7 @@ impl ComputedStyle {
             "padding" => edges_str(self.padding),
 
             // --- border widths ---
+            "outline-offset" => px(self.outline_offset),
             "border-top-width" => px(self.border.top),
             "border-right-width" => px(self.border.right),
             "border-bottom-width" => px(self.border.bottom),

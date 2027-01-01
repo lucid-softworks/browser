@@ -5821,6 +5821,56 @@ mod tests {
     }
 
     #[test]
+    fn pointer_focus_transfers_without_keyboard_ring_until_keydown() {
+        let mut e = load_rendered(
+            r#"<style>body{margin:0;background:white}
+            button{display:block;width:60px;height:30px;background:blue;border:0}
+            button:focus-visible{background:red}</style>
+            <button onclick="document.querySelector('#tile').focus()">Open</button>
+            <button id="tile"></button><input>"#,
+            "pointer-focus-visible.html",
+            200,
+            100,
+        );
+        e.dispatch_mouse("mousedown", 10., 10.);
+        e.dispatch_mouse("mouseup", 10., 10.);
+        e.dispatch_click(10., 10.);
+        e.render();
+        assert_eq!(e.console_eval("document.activeElement.id"), "tile");
+        assert_eq!(
+            e.console_eval("document.activeElement.matches(':focus-visible')"),
+            "false"
+        );
+        assert_eq!(px_at(&e, 30, 45), (0, 0, 255));
+        e.dispatch_key("ArrowRight", "ArrowRight");
+        e.render();
+        assert_eq!(
+            e.console_eval("document.activeElement.matches(':focus-visible')"),
+            "true"
+        );
+        assert_eq!(px_at(&e, 30, 45), (255, 0, 0));
+        e.dispatch_mouse("mousedown", 10., 10.);
+        assert_eq!(e.console_eval("document.querySelector('input').focus(); document.activeElement.matches(':focus-visible')"), "true");
+    }
+
+    #[test]
+    fn outline_offset_reserves_a_gap_without_changing_geometry() {
+        let mut e = load_rendered(
+            r#"<style>body{margin:10px;background:white}div{width:30px;height:20px;background:blue;outline:2px solid red;outline-offset:2px}</style><div></div>"#,
+            "outline-gap.html",
+            64,
+            48,
+        );
+        assert_eq!(px_at(&e, 6, 18), (255, 0, 0));
+        assert_eq!(px_at(&e, 8, 18), (255, 255, 255));
+        assert_eq!(px_at(&e, 10, 18), (0, 0, 255));
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('div')).outlineOffset"),
+            "2px"
+        );
+    }
+
+    #[test]
     fn pressing_link_contents_focuses_the_anchor_before_mouseup() {
         for (attrs, expected) in [
             ("href='#'", "focus,mouseup:menu,click:menu"),

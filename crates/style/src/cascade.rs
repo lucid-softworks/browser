@@ -570,6 +570,7 @@ fn force_style_colors(
     }
     s.box_shadows.clear();
     s.outline = None;
+    s.outline_offset = 0.;
     s.text_shadows = None;
     // Forced colors resolves `color-scheme` to `light dark` (the UA controls the actual colors).
     s.color_scheme = ColorScheme::LightDark;
@@ -1634,6 +1635,7 @@ thread_local! {
         const { std::cell::Cell::new(usize::MAX) };
 }
 thread_local! {
+    pub(crate) static POINTER_FOCUS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static FOCUSED_NODE: std::cell::Cell<usize> =
         const { std::cell::Cell::new(usize::MAX) };
 }
@@ -1642,6 +1644,11 @@ thread_local! {
 /// or `None` for neither. Call before [`cascade`] whenever interaction state changes so
 /// `:hover`/`:focus`/… re-evaluate. Mirrors [`set_viewport_metrics`].
 pub fn set_interaction_state(hovered: Option<usize>, focused: Option<usize>) {
+    set_interaction_modality(hovered, focused, false);
+}
+
+pub fn set_interaction_modality(hovered: Option<usize>, focused: Option<usize>, pointer: bool) {
+    POINTER_FOCUS.set(pointer);
     HOVERED_NODE.set(hovered.unwrap_or(usize::MAX));
     FOCUSED_NODE.set(focused.unwrap_or(usize::MAX));
 }
@@ -1985,6 +1992,7 @@ pub(crate) fn compute_element_style<'a>(
         background_position: (BgLen::Pct(0.0), BgLen::Pct(0.0)),
         box_shadows: Vec::new(),
         outline: None,
+        outline_offset: 0.,
         text_shadows: parent.text_shadows.clone(),
         transform: None,
         transform_percent: [0.; 4],
@@ -2753,6 +2761,7 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.mask_image = None;
     ps.box_shadows = Vec::new();
     ps.outline = None;
+    ps.outline_offset = 0.;
     ps.transform = None;
     ps.transform_percent = [0.; 4];
     ps.translate = None;

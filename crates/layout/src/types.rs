@@ -176,7 +176,7 @@ pub struct PaintExtras {
     pub background_gradient: Option<style::Gradient>,
     /// `box-shadow` layers, painted back-to-front. Empty = none.
     pub box_shadows: Vec<style::BoxShadow>,
-    pub outline: Option<(f32, style::Rgba)>,
+    pub outline: Option<(f32, style::Rgba, f32)>,
     /// Composed 2D affine `transform` `[a b c d e f]` (local space, pre-origin). `None` = identity.
     pub transform: Option<[f32; 6]>,
     /// Contributions of border-box width and height to (dx, dy), in column-major order.

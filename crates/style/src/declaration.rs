@@ -3436,6 +3436,11 @@ pub(crate) fn apply_declaration(
         | "padding-inline-end" => apply_padding(style, prop, val),
 
         // --- Box model: border ---
+        "outline-offset" => {
+            if let Some(offset) = parse_length_fs(val, style.font_size) {
+                style.outline_offset = offset;
+            }
+        }
         "outline" => {
             if let Some(stroke) = parse_stroke(val, style.font_size, current_color, inherited_color)
             {

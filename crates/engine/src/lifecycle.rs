@@ -898,6 +898,7 @@ impl Engine {
         self.session = None; // drop the previous page's runtime (stops its thread)
         self.selection = None; // a new page starts with nothing selected
         js::set_active_selection(None); // and no programmatic (::selection) selection
+        self.js_context.set_pointer_focus(false);
         js::set_interaction_state(None, None);
         js::take_pending_scroll();
         js::take_pending_navigation();
@@ -1963,9 +1964,10 @@ impl Engine {
         }
         self.sync_script_focus();
         // Feed pointer/keyboard interaction state to the cascade so `:hover`/`:focus`/… match.
-        style::set_interaction_state(
+        style::set_interaction_modality(
             self.hovered_node.map(|n| n.0),
             self.focused_node.map(|n| n.0),
+            self.js_context.pointer_focus(),
         );
         let mut previous = None;
         if !self.videos.resized() {

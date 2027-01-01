@@ -421,7 +421,9 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                     .get("background-clip")
                     .is_some_and(|v| v == "text"),
                 background_gradient: cs.background_gradient.clone(),
-                outline: cs.outline,
+                outline: cs
+                    .outline
+                    .map(|(width, color)| (width, color, cs.outline_offset)),
                 box_shadows: drop_shadow.map_or_else(|| cs.box_shadows.clone(), |s| vec![s]),
                 transform,
                 transform_percent: percent,

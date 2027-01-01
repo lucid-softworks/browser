@@ -987,16 +987,23 @@ pub(crate) fn paint_box_opacity(
         if clip_background {
             fb.pop_corners();
         }
-        if let Some((width, color)) = extras.and_then(|ex| ex.outline) {
+        if let Some((width, color, offset)) = extras.and_then(|ex| ex.outline) {
+            // Negative offsets can move the inner edge to the center on each axis.
+            let dx = width + offset.max(-border.width * 0.5);
+            let dy = width + offset.max(-border.height * 0.5);
             let dst = xf_rect(
                 xf,
-                border.x - width,
-                border.y - width,
-                border.width + 2. * width,
-                border.height + 2. * width,
+                border.x - dx,
+                border.y - dy,
+                border.width + 2. * dx,
+                border.height + 2. * dy,
             );
             let scale = xf.a.abs();
-            let outer_radius = if radius > 0. { radius + width } else { 0. };
+            let outer_radius = if radius > 0. {
+                (radius + width + offset).max(0.)
+            } else {
+                0.
+            };
             fb.stroke_round_rect(
                 dst,
                 outer_radius * scale,

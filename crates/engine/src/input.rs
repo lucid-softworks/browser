@@ -375,6 +375,9 @@ impl Engine {
         let Some(session) = &self.session else {
             return false;
         };
+        if kind == "mousedown" {
+            self.js_context.set_pointer_focus(true);
+        }
         let (mut snapshot, lines, allowed) =
             session.dispatch_mouse_with_default(frame, node.0, kind, cx, cy);
         let focus_target = if frame.is_none() && allowed && kind == "mousedown" {
@@ -442,6 +445,7 @@ impl Engine {
             };
             return js::queue_stopped_link(url);
         }
+        self.js_context.set_pointer_focus(true);
         // Allow one matching link action during this click, including explicit noopener opens.
         js::set_blank_link(
             self.ordinary_link(node, true)
@@ -914,6 +918,9 @@ impl Engine {
                 return true;
             }
             return false;
+        }
+        if input.action != KeyAction::Up && !(input.ctrl || input.meta || input.alt) {
+            self.js_context.set_pointer_focus(false);
         }
         self.sync_script_focus();
         if key == "Tab" {
