@@ -1640,7 +1640,7 @@ impl ImageBatch {
                 let observer = net::NetworkObserver::current();
                 jobs.push(scope.spawn(move || {
                     let _guard = observer.enter();
-                    let result = net::fetch_page_resource(&url);
+                    let result = net::fetch_page_image(&url);
                     (url, result)
                 }));
             }
@@ -2170,12 +2170,12 @@ pub(crate) fn load_images_cached(
                                         net::fetch_batch_image
                                     } else {
                                         let _ = rx.recv_timeout(stylesheet_wait(navigation));
-                                        net::fetch_page_resource
+                                        net::fetch_page_image
                                     }
                                 } else if separate {
                                     net::fetch_batch_image
                                 } else {
-                                    net::fetch_page_resource
+                                    net::fetch_page_image
                                 };
                                 let request = requests.get(&node);
                                 let r = request
@@ -2183,6 +2183,12 @@ pub(crate) fn load_images_cached(
                                     .or(response)
                                     .unwrap_or_else(|| fetch(&url))
                                     .and_then(|resp| {
+                                        if is_object && !(200..300).contains(&resp.status) {
+                                            return Err(format!(
+                                                "HTTP error status {}",
+                                                resp.status
+                                            ));
+                                        }
                                         if let Some(req) = request {
                                             req.record(&url, &resp, origin);
                                         }
