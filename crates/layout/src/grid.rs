@@ -5623,6 +5623,12 @@ pub(crate) fn resolve_row_heights(
                 spanning.push((span, r, v_edges));
                 continue;
             }
+            // A text field scrolls its value internally. Overflow on the
+            // control does not remove its intrinsic minimum row size.
+            let releases_minimum = |s: &style::ComputedStyle| {
+                s.min_height.is_some()
+                    || (child.input_size.is_none() && scrollable_axis(s, "overflow-y"))
+            };
             // A zero flex factor receives no share of the content height.
             // Its automatic track minimum still includes the item's minimum
             // contribution and edges. Scrollable overflow removes the
@@ -5630,10 +5636,9 @@ pub(crate) fn resolve_row_heights(
             let contribution = if span == 1
                 && (matches!(tracks[r], style::TrackSize::Fr(0.))
                     || (container_h.is_some() && matches!(tracks[r], style::TrackSize::Fr(_))))
-                && style_of(child, styles).is_some_and(|cs| {
-                    cs.height.is_none()
-                        && (cs.min_height.is_some() || scrollable_axis(cs, "overflow-y"))
-                }) {
+                && style_of(child, styles)
+                    .is_some_and(|cs| cs.height.is_none() && releases_minimum(cs))
+            {
                 0.
             } else if span == 1
                 && container_h.is_some()
@@ -5692,23 +5697,21 @@ pub(crate) fn resolve_row_heights(
             // Fit-content caps max-content growth but leaves the automatic
             // minimum intact. A smaller explicit minimum permits clipping
             // the contribution to the sum of the track limits.
-            let contribution = if specified.is_none()
-                && style_of(child, styles)
-                    .is_some_and(|s| s.min_height.is_some() || scrollable_axis(s, "overflow-y"))
-            {
-                let limit = tracks[r..r + span]
-                    .iter()
-                    .map(|t| match t {
-                        style::TrackSize::FitContent(v) => Some(*v),
-                        _ => None,
+            let contribution =
+                if specified.is_none() && style_of(child, styles).is_some_and(releases_minimum) {
+                    let limit = tracks[r..r + span]
+                        .iter()
+                        .map(|t| match t {
+                            style::TrackSize::FitContent(v) => Some(*v),
+                            _ => None,
+                        })
+                        .sum::<Option<f32>>();
+                    limit.map_or(contribution, |v| {
+                        contribution.min((v + gap * (span - 1) as f32 - v_edges).max(0.))
                     })
-                    .sum::<Option<f32>>();
-                limit.map_or(contribution, |v| {
-                    contribution.min((v + gap * (span - 1) as f32 - v_edges).max(0.))
-                })
-            } else {
-                contribution
-            };
+                } else {
+                    contribution
+                };
             let h = if span == 1 {
                 single_shared_row_height(child, styles, measurer).map(|height| {
                     let outer = height + m.top + m.bottom;
@@ -5737,10 +5740,9 @@ pub(crate) fn resolve_row_heights(
                 && container_h.is_some()
                 && tracks[r] == style::TrackSize::Auto
                 && specified.is_none()
-                && style_of(child, styles).is_some_and(|s| {
-                    (s.min_height.is_some() || scrollable_axis(s, "overflow-y"))
-                        && !shares_grid_axis(s, false)
-                }) {
+                && style_of(child, styles)
+                    .is_some_and(|s| releases_minimum(s) && !shares_grid_axis(s, false))
+            {
                 growth_limits[r] = growth_limits[r].max(limit);
                 clamp_height(child, 0., 0., styles) + v_edges
             } else {

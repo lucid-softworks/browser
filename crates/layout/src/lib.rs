@@ -9447,6 +9447,30 @@ mod tests {
     }
 
     #[test]
+    fn grid_text_field_keeps_its_minimum_height_with_scrollable_overflow() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;height:8px;grid-template-rows:auto auto",
+        );
+        let fields = ["visible", "auto"].map(|overflow| {
+            let input = doc.append_element(grid, "input");
+            set_attr(&mut doc, input, "style", &format!("overflow:{overflow}"));
+            input
+        });
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(
+            rect_of(&tree, fields[0]).height,
+            rect_of(&tree, fields[1]).height
+        );
+        assert!(rect_of(&tree, fields[1]).height > 4.);
+    }
+
+    #[test]
     fn grid_automatic_minimum_tracks_the_scrollable_axis() {
         let rects = grid_item_rects(
             "display:grid;width:0;grid-template-columns:auto auto",
