@@ -1540,8 +1540,10 @@ pub(crate) fn layout_grid(
     if col_tracks.is_empty() {
         col_tracks.push(style::TrackSize::Auto);
     }
-    let explicit_cols = col_tracks.len();
-    let mut num_cols = explicit_cols;
+    // A fallback cell supplies space for auto-placement, but it does
+    // not move the final explicit line used by negative indices.
+    let explicit_cols = col_start;
+    let mut num_cols = col_tracks.len();
 
     // Determine number of rows: explicit rows, else enough to fit all items row-major.
     let (mut explicit_rows, rows_fit, row_count) = expand_pattern(
@@ -1700,8 +1702,10 @@ pub(crate) fn layout_grid(
                 .iter()
                 .filter_map(|&i| {
                     let placement = y_placement(style_of(&boxx.children[i], styles)?);
-                    let (start, span) =
-                        placement_to_cell(shift_positive(placement, before_rows), num_rows);
+                    let (start, span) = placement_to_cell(
+                        shift_positive(placement, before_rows),
+                        explicit_rows.len(),
+                    );
                     Some(start.unwrap_or_default() + span)
                 })
                 .max()
@@ -1743,7 +1747,10 @@ pub(crate) fn layout_grid(
             continue;
         };
         let (start, span) = if column_flow {
-            placement_to_cell(shift_positive(y_placement(item), before_rows), num_rows)
+            placement_to_cell(
+                shift_positive(y_placement(item), before_rows),
+                explicit_rows.len(),
+            )
         } else {
             placement_to_cell(
                 shift_positive(x_placement(item), before_cols),
@@ -1765,7 +1772,7 @@ pub(crate) fn layout_grid(
             explicit_cols,
         );
         let (row_opt, row_span) = match y_placement(&ccs) {
-            Some(p) => placement_to_cell(shift_positive(Some(p), before_rows), num_rows.max(1)),
+            Some(p) => placement_to_cell(shift_positive(Some(p), before_rows), explicit_rows.len()),
             None => (None, 1),
         };
 
@@ -3566,7 +3573,7 @@ pub(crate) fn layout_grid(
             let child = &boxx.children[p.idx];
             let placement = style_of(child, styles).and_then(y_placement);
             let fixed =
-                placement_to_cell(shift_positive(placement, before_rows), num_rows.max(1)).0;
+                placement_to_cell(shift_positive(placement, before_rows), explicit_rows.len()).0;
             let (mut row, mut x) = select_lane(
                 &row_tmpl,
                 &lane_ends,

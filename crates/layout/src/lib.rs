@@ -7464,6 +7464,21 @@ mod tests {
     }
 
     #[test]
+    fn negative_final_line_in_an_empty_explicit_grid_is_the_first_line() {
+        let rects = grid_item_rects(
+            "display:grid;grid-auto-columns:2px 3px;grid-auto-rows:2px 3px",
+            &[
+                ("grid-area:1/1/-1/-1", ""),
+                ("grid-area:-1/-1", ""),
+                ("grid-area:2/2", ""),
+            ],
+        );
+        assert_eq!((rects[0].x, rects[0].y), (rects[1].x, rects[1].y));
+        assert_eq!((rects[1].width, rects[1].height), (2., 2.));
+        assert_eq!((rects[2].width, rects[2].height), (3., 3.));
+    }
+
+    #[test]
     fn specified_grid_row_minimum_overrides_fixed_growth_limit() {
         let rects = grid_item_rects(
             "display:grid;grid-auto-rows:minmax(auto,40px)",
