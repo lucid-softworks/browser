@@ -556,6 +556,7 @@ pub(crate) fn layout_inline_children(
         if !stretched
             && !matches!(boxx.content, BoxContent::Anonymous)
             && explicit_width(boxx, styles).is_none()
+            && !style_of(boxx, styles).is_some_and(|s| s.width_pct.is_some())
         {
             boxx.dimensions.content.width = block_size;
         }

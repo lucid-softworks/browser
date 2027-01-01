@@ -2543,6 +2543,18 @@ mod tests {
     }
 
     #[test]
+    fn vertical_positioned_text_keeps_the_grid_area_percentage_width() {
+        let rects = grid_item_rects(
+            "display:grid;position:relative;width:300px;height:100px;grid:100px / 120px 180px",
+            &[(
+                "position:absolute;writing-mode:vertical-lr;grid-column:2/3;width:100%;height:100%",
+                "text",
+            )],
+        );
+        assert_eq!(rects[0].width, 180.);
+    }
+
+    #[test]
     fn rtl_positioned_grid_resolves_overconstraint_from_the_right() {
         let rects=grid_item_rects("display:grid;position:relative;direction:rtl;width:200px;grid-template-columns:100px 100px",&[
             ("position:absolute;grid-column:1/2;left:10px;right:20px;width:100%;height:10px","")
