@@ -153,6 +153,41 @@ fn shares_grid_axis(s: &style::ComputedStyle, columns: bool) -> bool {
             .is_some_and(|v| matches!(v.as_str(), "auto" | "hidden"))
 }
 
+// The longest unbreakable run sets the automatic minimum of an
+// orthogonal text item. Use the same cap for wrapping and row sizing.
+fn fit_vertical_text(
+    child: &LayoutBox,
+    limit: f32,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> Option<f32> {
+    let s = style_of(child, styles)?;
+    if s.writing_mode == style::WritingMode::HorizontalTb
+        || s.height.is_some()
+        || s.height_pct.is_some()
+        || child.children.is_empty()
+        || !child
+            .children
+            .iter()
+            .all(|c| matches!(c.content, BoxContent::Text(_)))
+    {
+        return None;
+    }
+    let d = child.dimensions;
+    let edges = d.margin.top
+        + d.margin.bottom
+        + d.padding.top
+        + d.padding.bottom
+        + d.border.top
+        + d.border.bottom;
+    let min = if s.min_height.is_some() || scrollable_axis(s, "overflow-y") {
+        0.
+    } else {
+        crate::table::cell_min_content_width(child, styles, measurer)
+    };
+    Some(clamp_height(child, (limit - edges).max(min), 0., styles))
+}
+
 /// A subgrid's orthogonal text can wrap against a definite row even
 /// while the parent column is under an intrinsic sizing constraint.
 fn orthogonal_contribution(
@@ -2390,7 +2425,15 @@ pub(crate) fn layout_grid(
         transferred_columns |= transferred.is_some();
         // A definite inline extent fixes the wrapping of orthogonal text
         // for both min-content and max-content block contributions.
-        let orthogonal = orthogonal_contribution(child, row_height, ctx, styles, measurer);
+        let fit_height = match row_tmpl.get(p.row) {
+            Some(FitContent(limit)) if p.row_span == 1 => {
+                fit_vertical_text(child, *limit, styles, measurer)
+            }
+            _ => None,
+        };
+        let orthogonal =
+            orthogonal_contribution(child, row_height.or(fit_height), ctx, styles, measurer);
+        transferred_columns |= fit_height.is_some() && orthogonal.is_some();
         let min = if let Some(width) = transferred.or(orthogonal) {
             width
         } else if definite
@@ -3057,6 +3100,7 @@ pub(crate) fn layout_grid(
     if (cs.width_max_content
         || cs.width_min_content
         || auto_block_width
+        || (cs.width_fit_content && transferred_columns && !cs.grid_lanes)
         || baseline_sized
         || implicit_fixed
         || implicit_growth)
@@ -5621,6 +5665,10 @@ pub(crate) fn resolve_row_heights(
                 }
             });
             let contribution = specified.unwrap_or_else(|| match tracks[r] {
+                style::TrackSize::FitContent(limit) if span == 1 => {
+                    fit_vertical_text(child, limit, styles, measurer)
+                        .map_or(contribution, |h| contribution.min(h))
+                }
                 style::TrackSize::AutoCapped(limit) if span == 1 => {
                     contribution.min((limit - v_edges).max(0.))
                 }

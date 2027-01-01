@@ -10050,6 +10050,16 @@ mod tests {
     }
 
     #[test]
+    fn fit_content_row_wraps_vertical_text_before_column_sizing() {
+        let rects=grid_item_rects(
+            "display:grid;width:fit-content;grid-template-rows:fit-content(25px);align-content:start;justify-content:start",
+            &[("writing-mode:vertical-lr;font:20px/1 monospace","X X X X")],
+        );
+        assert_eq!(rects[0].height, 25.);
+        assert_eq!(rects[0].width, 80.);
+    }
+
+    #[test]
     fn orthogonal_text_wraps_inside_definite_flexible_rows() {
         let rects = grid_item_rects(
             "display:grid;height:100px;width:100px;grid-template-rows:repeat(4,1fr)",
