@@ -2335,13 +2335,13 @@ pub(crate) fn layout_grid(
         let min = min.min(ceiling);
         // A definite minimum can exceed the intrinsic width of the icon
         // inside a control. Reserve its border box before sharing free space.
-        let floor = if style_of(child, styles)
+        let floor = match style_of(child, styles)
             .and_then(|s| s.extra_properties.get("min-width"))
-            .is_some_and(|v| v == "max-content")
+            .map(String::as_str)
         {
-            intrinsic_width(child, styles, measurer)
-        } else {
-            item_min_width(child, styles)
+            Some("max-content") => intrinsic_width(child, styles, measurer),
+            Some("min-content") => crate::table::cell_min_content_width(child, styles, measurer),
+            _ => item_min_width(child, styles),
         };
         // An auto track takes the item's minimum contribution. A
         // scrollable item has no automatic content minimum, and an
@@ -2407,7 +2407,7 @@ pub(crate) fn layout_grid(
             AutoCapped(limit) if !definite => {
                 let d = &child.dimensions;
                 let decoration = d.padding.left + d.padding.right + d.border.left + d.border.right;
-                min.min(limit).max(floor).max(decoration)
+                min.min(limit - edges).max(floor).max(decoration)
             }
             _ => min,
         };

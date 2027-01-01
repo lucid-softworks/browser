@@ -7479,6 +7479,15 @@ mod tests {
     }
 
     #[test]
+    fn automatic_grid_minimum_accounts_for_margins_before_track_clamping() {
+        let rects = grid_item_rects(
+            "display:grid;width:0;grid-template-columns:minmax(auto,40px)",
+            &[("margin-left:20px", "xxxxxxxxxx"), ("grid-row:2", "")],
+        );
+        assert_eq!(rects[1].width, 40.);
+    }
+
+    #[test]
     fn specified_grid_row_minimum_overrides_fixed_growth_limit() {
         let rects = grid_item_rects(
             "display:grid;grid-auto-rows:minmax(auto,40px)",
