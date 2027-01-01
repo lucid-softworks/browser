@@ -2090,8 +2090,9 @@ pub(crate) fn compute_element_style<'a>(
     // Collect (specificity, source_order, declarations) from every matching rule across all
     // origins. We process origins lowest-precedence-first and rely on a stable sort that puts
     // later, higher-specificity entries last so they win when applied in order.
+    #[derive(Clone, Copy)]
     struct MatchEntry<'a> {
-        origin: u8, // 0 = UA, 1 = presentational hints, 2 = author, 3 = inline, 4 = outer ::part
+        origin: u8, // 0 = UA, 1 = hints, 2 = :host, 3 = author, 4 = inline, 5 = ::part
         specificity: u32,
         order: usize,
         decls: &'a [(String, String)],
@@ -2150,7 +2151,13 @@ pub(crate) fn compute_element_style<'a>(
                     .entry(entry.order)
                     .and_modify(|(_, spec, _, _)| *spec = (*spec).max(entry.compiled.specificity))
                     .or_insert((
-                        if entry.origin == 0 { 0 } else { 2 },
+                        if entry.origin == 0 {
+                            0
+                        } else if entry.compiled.targets_adopting_host() {
+                            2
+                        } else {
+                            3
+                        },
                         entry.compiled.specificity,
                         index.rules[entry.order].declarations.as_slice(),
                         index.rules[entry.order].base_url.as_deref(),
@@ -2215,7 +2222,7 @@ pub(crate) fn compute_element_style<'a>(
                             *spec = (*spec).max(entry.compiled.specificity)
                         })
                         .or_insert((
-                            if entry.origin == 0 { 0 } else { 4 },
+                            if entry.origin == 0 { 0 } else { 5 },
                             entry.compiled.specificity,
                             index.rules[entry.order].declarations.as_slice(),
                             index.rules[entry.order].base_url.as_deref(),
@@ -2251,7 +2258,7 @@ pub(crate) fn compute_element_style<'a>(
         });
     }
 
-    // Inline style is its own origin (level 3) with highest precedence.
+    // Inline style wins over rules within the same tree scope.
     let inline_decls: Vec<(String, String)> = el
         .attrs
         .get("style")
@@ -2282,7 +2289,7 @@ pub(crate) fn compute_element_style<'a>(
         // same origin/specificity, so the exact value is immaterial. Use MAX to keep the
         // "applied last" intent explicit.
         matches.push(MatchEntry {
-            origin: 3,
+            origin: 4,
             specificity: 0,
             order: usize::MAX,
             decls: &inline_decls,
@@ -2300,11 +2307,16 @@ pub(crate) fn compute_element_style<'a>(
 
     // Encapsulation order reverses for important declarations. Keep
     // specificity and source order intact within each tree scope.
-    let outer_start = matches.partition_point(|m| m.origin < 4);
-    let ordered = |important: bool| {
-        let split = if important { outer_start } else { 0 };
-        matches[split..].iter().chain(&matches[..split])
+    let important_order = |level: u8| match level {
+        5 => 2, // Outer ::part
+        2 => 5, // Inner :host
+        _ => level,
     };
+    let important_matches = matches.iter().any(|m| matches!(m.origin, 2 | 5)).then(|| {
+        let mut reversed = matches.clone();
+        reversed.sort_by_key(|m| important_order(m.origin));
+        reversed
+    });
 
     // Build this element's custom-property environment: inherit the ancestors' vars, then
     // override with any `--name: value` declared on this element (in cascade order, so the
@@ -2357,7 +2369,12 @@ pub(crate) fn compute_element_style<'a>(
     // (insets, line-height, edges…) compute against *this element's* font size regardless of
     // declaration order. Likewise light-dark() needs the final color-scheme.
     for important_pass in [false, true] {
-        for m in ordered(important_pass) {
+        let rules = if important_pass {
+            important_matches.as_ref().unwrap_or(&matches)
+        } else {
+            &matches
+        };
+        for m in rules {
             for (prop, val) in m.decls {
                 if prop.eq_ignore_ascii_case("color-scheme")
                     || prop.eq_ignore_ascii_case("font-family")
@@ -2486,7 +2503,6 @@ pub(crate) fn compute_element_style<'a>(
             );
         }
     };
-    let mut outer_important = Vec::new();
     for m in &matches {
         for (prop, val) in m.decls {
             if prop.starts_with("--")
@@ -2496,16 +2512,17 @@ pub(crate) fn compute_element_style<'a>(
                 continue;
             }
             let (val, important) = split_importance(val);
-            if important && m.origin == 4 {
-                outer_important.push((prop, val, m.base));
-            } else if important {
-                important_decls.push((prop, val, m.base));
+            if important {
+                important_decls.push((important_order(m.origin), prop, val, m.base));
             } else {
                 apply(prop, val, m.base);
             }
         }
     }
-    for (prop, val, base) in outer_important.into_iter().chain(important_decls) {
+    if important_matches.is_some() {
+        important_decls.sort_by_key(|item| item.0);
+    }
+    for (_, prop, val, base) in important_decls {
         apply(prop, val, base);
     }
     for (name, value) in scroll_padding {

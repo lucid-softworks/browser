@@ -7344,6 +7344,30 @@ mod tests {
     }
 
     #[test]
+    fn host_defaults_yield_to_outer_styles_and_reverse_for_important() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+        x-tile{display:block;width:268px;height:80px!important;--ink:blue}
+        </style><x-tile style="height:110px!important">Sample</x-tile><script>
+        const host=document.querySelector('x-tile'),root=host.attachShadow({mode:'open'});
+        root.innerHTML='<slot></slot>';
+        const sheet=new CSSStyleSheet();
+        sheet.replaceSync(':host{display:block;width:auto;height:136px!important;--ink:red;color:var(--ink)}');
+        root.adoptedStyleSheets=[sheet];
+        </script>"#,
+            "host-defaults.html",
+            500,
+            300,
+        );
+        assert_eq!(
+            e.console_eval(
+                "[host.offsetWidth,host.offsetHeight,getComputedStyle(host).color].join('/')"
+            ),
+            "268/136/rgb(0, 0, 255)"
+        );
+    }
+
+    #[test]
     fn light_children_inherit_from_their_assigned_slot() {
         let mut e = load_rendered(
             r#"<!doctype html><style>x-card::part(control){color:white;--size:57px}x-card > span{display:block;width:var(--size,11px)}</style>
