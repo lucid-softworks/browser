@@ -434,8 +434,11 @@ pub(crate) fn layout_grid(
         cs.gap_fractions.swap(0, 1);
         std::mem::swap(&mut cs.align_content_css, &mut cs.justify_content_css);
     }
-    cs.row_gap += cs.gap_fractions[0].unwrap_or_default() * container_h.unwrap_or_default();
-    cs.column_gap += cs.gap_fractions[1].unwrap_or_default() * content.width;
+    cs.row_gap = (cs.row_gap
+        + cs.gap_fractions[0].unwrap_or_default() * container_h.unwrap_or_default())
+    .max(0.);
+    cs.column_gap =
+        (cs.column_gap + cs.gap_fractions[1].unwrap_or_default() * content.width).max(0.);
     let mut subgrid = [boxx.subgrid_columns.is_some(), boxx.subgrid_rows.is_some()];
     if vertical {
         subgrid.swap(0, 1);
@@ -1892,6 +1895,7 @@ pub(crate) fn layout_grid(
 
     let positioned = cs.position != style::Position::Static || crate::sizing::captures_fixed(&cs);
     let mut geometry = GridGeometry {
+        container: boxx.node,
         tracks: if !positioned {
             Default::default()
         } else if vertical {
@@ -3334,12 +3338,33 @@ pub(crate) fn abspos_grid_containing_block(
 ) -> Option<Rect> {
     let cs = style_of(child, styles)?;
     let vertical = geometry.writing_mode != style::WritingMode::HorizontalTb;
-    let (left, right) = grid_axis_edges(
-        if vertical {
-            cs.grid_row
+    let placement = |columns: bool| {
+        let axis = usize::from(!columns);
+        let keys = if columns {
+            ["grid-column-start", "grid-column-end"]
         } else {
-            cs.grid_column
-        },
+            ["grid-row-start", "grid-row-end"]
+        };
+        if !keys
+            .iter()
+            .any(|key| cs.extra_properties.contains_key(*key))
+        {
+            return if columns { cs.grid_column } else { cs.grid_row };
+        }
+        let parent = geometry.container.and_then(|id| styles.get(&id));
+        let lines = parent
+            .and_then(|s| s.grid_patterns[axis].as_ref())
+            .map(|pattern| pattern.expanded_names(geometry.repetitions[axis]))
+            .unwrap_or_else(|| vec![Vec::new(); geometry.explicit_tracks[axis] + 1]);
+        named_placement(
+            cs,
+            columns,
+            &lines,
+            parent.and_then(|s| s.grid_areas.as_deref()),
+        )
+    };
+    let (left, right) = grid_axis_edges(
+        placement(!vertical),
         geometry,
         true,
         pad.x,
@@ -3351,11 +3376,7 @@ pub(crate) fn abspos_grid_containing_block(
         },
     );
     let (top, bottom) = grid_axis_edges(
-        if vertical {
-            cs.grid_column
-        } else {
-            cs.grid_row
-        },
+        placement(vertical),
         geometry,
         false,
         pad.y,

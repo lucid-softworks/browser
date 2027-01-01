@@ -924,7 +924,9 @@ impl ComputedStyle {
             "column-gap" if self.column_gap_normal => "normal".into(),
             "row-gap" | "column-gap" => {
                 let column = name == "column-gap";
+                let length=if column {self.column_gap} else {self.row_gap};
                 match self.gap_fractions[usize::from(column)] {
+                    Some(p) if p!=0. && length!=0. => InsetValue::Calc{pct:p*100.,px:length}.serialize_specified(),
                     Some(p) if p != 0. => size_constraint_str(SizeConstraint::Pct(p)),
                     _ => px(if column { self.column_gap } else { self.row_gap }),
                 }

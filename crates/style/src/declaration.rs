@@ -862,7 +862,9 @@ pub(crate) fn apply_flex_shorthand(style: &mut ComputedStyle, val: &str) {
 type Gap = (f32, Option<f32>);
 
 fn gap_length(value: &str, font_size: f32) -> Option<Gap> {
-    if value.eq_ignore_ascii_case("normal") {
+    if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(value, font_size) {
+        Some((px, Some(pct / 100.)))
+    } else if value.eq_ignore_ascii_case("normal") {
         Some((0., None))
     } else if let Some(percent) = value.strip_suffix('%') {
         let percent = percent.parse::<f32>().ok()?;
