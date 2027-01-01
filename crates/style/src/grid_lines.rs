@@ -259,7 +259,7 @@ impl GridPattern {
     }
 }
 
-fn tokens(value: &str) -> Option<Vec<&str>> {
+pub(crate) fn tokens(value: &str) -> Option<Vec<&str>> {
     let mut result = Vec::new();
     let mut depth = 0usize;
     let mut start = 0;

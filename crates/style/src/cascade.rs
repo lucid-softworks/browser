@@ -3117,6 +3117,13 @@ pub(crate) fn compute_element_style<'a>(
             apply(prop, value, None, true);
         }
     }
+    let effects = doc.keyframe_samples.get(&node_id);
+    let overrides = effects.map(|_| {
+        important_decls
+            .iter()
+            .map(|(_, prop, _, _)| *prop)
+            .collect::<Vec<_>>()
+    });
     important_decls.sort_by_key(|d| d.0);
     for (_, prop, val, base) in important_decls {
         apply(prop, val, base, false);
@@ -3124,6 +3131,56 @@ pub(crate) fn compute_element_style<'a>(
     if let Some(samples) = doc.transition_samples.get(&node_id) {
         for (prop, value) in samples {
             apply(prop, value, None, false);
+        }
+    }
+    if let Some(effects) = effects {
+        for (name, sample) in effects {
+            if overrides.as_ref().is_some_and(|keys| keys.contains(&name))
+                || doc
+                    .transition_samples
+                    .get(&node_id)
+                    .is_some_and(|m| m.contains_key(name))
+            {
+                continue;
+            }
+            let underlying = style.get_property(name);
+            let [a, b] = [0, 1].map(|i| {
+                let Some(value) = sample.endpoints[i].as_ref() else {
+                    return underlying.clone();
+                };
+                if value == "inherit" {
+                    return parent.get_property(name);
+                }
+                if sample.additive[i]
+                    && matches!(
+                        name.as_str(),
+                        "grid-template-columns" | "grid-template-rows"
+                    )
+                {
+                    if let Some(added) = crate::animations::mix_grid_tracks(
+                        &underlying,
+                        value,
+                        1.,
+                        style.font_size,
+                        true,
+                    ) {
+                        return added;
+                    }
+                }
+                value.clone()
+            });
+            let value = crate::interpolate_css(name, &a, &b, sample.progress, style.font_size)
+                .unwrap_or_else(|| if sample.progress < 0.5 { a } else { b });
+            let color = style.color;
+            apply_declaration(
+                &mut style,
+                name,
+                &value,
+                parent,
+                color,
+                inherited_color,
+                None,
+            );
         }
     }
     for (name, value) in scroll_padding {

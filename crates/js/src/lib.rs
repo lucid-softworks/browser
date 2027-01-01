@@ -7017,6 +7017,34 @@ mod tests {
     }
 
     #[test]
+    fn grid_neutral_animation_tracks_cascaded_value_until_cancelled() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const target=document.body;
+            target.style.gridTemplateColumns='1fr 200px';
+            const anim=target.animate([{}, {gridTemplateColumns:'30px 300px'}],1000);
+            anim.pause();
+            anim.currentTime=500;
+            const read=()=>getComputedStyle(target).gridTemplateColumns;
+            const before=read();
+            target.style.gridTemplateColumns='20px 200px';
+            const after=read();
+            anim.cancel();
+            [before,after,read()].join('|')
+        "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("30px 250px|25px 250px|20px 200px")
+        );
+    }
+
+    #[test]
     fn web_animation_exposes_prototypes_effect_and_interpolated_style() {
         let (doc, _) = doc_with_body("");
         let (_doc, out) = run_with_dom(
