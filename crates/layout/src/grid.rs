@@ -2017,7 +2017,28 @@ pub(crate) fn layout_grid(
             // Use their measured width when packing the final positions.
             if s.width.is_none() && s.width_pct.is_none() {
                 if let Some((_, packed_width)) = &mut p.lane {
-                    *packed_width = clamp_width(sub, width, content.width, styles);
+                    // An automatic packing-axis size is fit-content. A
+                    // definite lane container can constrain flexible columns
+                    // and cause the text in a shared row to wrap.
+                    let available = content.width
+                        - d.margin.left
+                        - d.margin.right
+                        - d.border.left
+                        - d.border.right
+                        - d.padding.left
+                        - d.padding.right;
+                    let fit = if width > available
+                        && !s.grid_template_columns.is_empty()
+                        && !cs.width_max_content
+                        && !s.width_max_content
+                    {
+                        let minimum =
+                            intrinsic_columns(sub, s, styles, measurer, true).unwrap_or(width);
+                        width.min(available.max(minimum))
+                    } else {
+                        width
+                    };
+                    *packed_width = clamp_width(sub, fit, content.width, styles);
                 }
             }
             let border_width =
@@ -3549,8 +3570,12 @@ pub(crate) fn layout_grid(
             for index in candidates {
                 let child = &boxx.children[index];
                 let border = child.dimensions.border_box();
-                let line = if style_of(child, styles)
-                    .is_some_and(|s| s.writing_mode != style::WritingMode::HorizontalTb)
+                // The line collector also synthesizes a margin-edge
+                // baseline for empty blocks. Keep it out of the natural set.
+                let empty = child.children.is_empty() && matches!(child.content, BoxContent::Block);
+                let line = if empty
+                    || style_of(child, styles)
+                        .is_some_and(|s| s.writing_mode != style::WritingMode::HorizontalTb)
                 {
                     None
                 } else {
@@ -4724,8 +4749,21 @@ pub(crate) fn resolve_row_heights(
                 contribution
             };
             let h = if span == 1 && lane_rows.is_some() {
-                single_shared_row_height(child, styles, measurer)
-                    .map(|height| height + m.top + m.bottom)
+                single_shared_row_height(child, styles, measurer).map(|height| {
+                    let outer = height + m.top + m.bottom;
+                    // Measurement includes wrapping in the standalone
+                    // columns. An authored size on the shared axis is
+                    // ignored and cannot supply this contribution.
+                    if specified.is_none()
+                        && style_of(child, styles).is_some_and(|s| {
+                            child.children.len() <= s.grid_template_columns.len().max(1)
+                        })
+                    {
+                        outer.max(measured + v_edges)
+                    } else {
+                        outer
+                    }
+                })
             } else {
                 None
             }
