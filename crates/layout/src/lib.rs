@@ -7435,6 +7435,15 @@ mod tests {
     }
 
     #[test]
+    fn implicit_column_adds_to_inline_grid_flex_fraction() {
+        let rects = grid_item_rects(
+            "display:inline-grid;grid-template-columns:minmax(0,1fr)",
+            &[("width:50px", ""), ("grid-column:2;width:25px", "")],
+        );
+        assert_eq!(rects[1].x - rects[0].x, 50.);
+    }
+
+    #[test]
     fn implicit_rows_contribute_after_auto_repeat_counting() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");

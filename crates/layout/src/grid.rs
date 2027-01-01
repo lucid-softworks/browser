@@ -2086,6 +2086,20 @@ pub(crate) fn layout_grid(
     };
     let (mut x_baselines, mut x_groups) = inline_baselines(&placed, boxx, &cs);
 
+    // Placement may add columns that were absent from the inline
+    // shrink-to-fit estimate. Include the max-content flex fraction
+    // before distributing space between explicit and implicit tracks.
+    let implicit_flex = flexible
+        && !cs.grid_lanes
+        && !vertical
+        && (before_cols > 0 || num_cols > col_start)
+        && cs.display == style::Display::InlineGrid
+        && cs.width.is_none()
+        && cs.width_pct.is_none()
+        && !cs.width_min_content
+        && !subgrid[0]
+        && !cs.contain_width;
+    let mut intrinsic_fraction = 0f32;
     // Collect each item's contribution once, after placement has created
     // implicit tracks. An intrinsic minimum may exceed a fixed maximum.
     for p in placed
@@ -2094,6 +2108,16 @@ pub(crate) fn layout_grid(
     {
         use style::TrackSize::*;
         let track = col_tracks[p.col];
+        if implicit_flex {
+            if let Fr(f) | MinFr(_, f) | MaxContentFr(f) = track {
+                let item = &boxx.children[p.idx];
+                let m = item.dimensions.margin;
+                let width = intrinsic_width(item, styles, measurer) + m.left + m.right;
+                if f > 0. {
+                    intrinsic_fraction = intrinsic_fraction.max(width / f.max(1.));
+                }
+            }
+        }
         let unplaced = intrinsic_lane
             && placement_to_cell(
                 style_of(&boxx.children[p.idx], styles).and_then(x_placement),
@@ -2646,7 +2670,7 @@ pub(crate) fn layout_grid(
         content.width = clamp_width(boxx, content.width.max(extent), content.width, styles);
         boxx.dimensions.content.width = content.width;
     }
-    if shared_columns
+    if (shared_columns || implicit_flex)
         && cs.display == style::Display::InlineGrid
         && cs.width.is_none()
         && cs.width_pct.is_none()
@@ -2661,6 +2685,12 @@ pub(crate) fn layout_grid(
                     Some(maxima[i].max(minima[i]))
                 }
                 style::TrackSize::MinContent => Some(minima[i]),
+                style::TrackSize::Fr(f) | style::TrackSize::MaxContentFr(f) if implicit_flex => {
+                    Some(minima[i].max(intrinsic_fraction * f))
+                }
+                style::TrackSize::MinFr(min, f) if implicit_flex => {
+                    Some(min.max(intrinsic_fraction * f))
+                }
                 _ => None,
             })
             .sum::<Option<f32>>();
