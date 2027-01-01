@@ -72,7 +72,9 @@ pub struct GridGeometry {
     pub subgrid: [bool; 2],
     pub implicit_before: [usize; 2],
     pub explicit_tracks: [usize; 2],
-    pub container: Option<dom::NodeId>,
+    /// Expanded logical line names, including inherited subgrid lines,
+    /// for absolutely positioned descendants of the grid.
+    pub line_names: [Box<[Vec<String>]>; 2],
     pub repetitions: [usize; 2],
     pub writing_mode: style::WritingMode,
     pub column_lines: Vec<f32>,

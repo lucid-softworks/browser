@@ -4007,7 +4007,24 @@ pub(crate) fn layout_grid(
                     .map(|p| p.idx),
             ]
         },
-        container: boxx.node,
+        line_names: if positioned {
+            let names = |lines: &[Vec<String>]| {
+                if lines.iter().any(|names| !names.is_empty()) {
+                    Box::from(lines)
+                } else {
+                    Box::default()
+                }
+            };
+            let x = names(x_placement_names.as_deref().unwrap_or(&x_names));
+            let y = names(y_placement_names.as_deref().unwrap_or(&y_names));
+            if vertical {
+                [y, x]
+            } else {
+                [x, y]
+            }
+        } else {
+            Default::default()
+        },
         tracks: if !positioned {
             Default::default()
         } else if vertical {
@@ -6270,24 +6287,12 @@ pub(crate) fn abspos_grid_containing_block(
         {
             return if columns { cs.grid_column } else { cs.grid_row };
         }
-        let parent = geometry.container.and_then(|id| styles.get(&id));
-        let lines = parent
-            .and_then(|s| s.grid_patterns[axis].as_ref())
-            .map(|pattern| pattern.expanded_names(geometry.repetitions[axis]))
-            .unwrap_or_else(|| vec![Vec::new(); geometry.explicit_tracks[axis] + 1]);
-        let lines = if let Some(areas) = parent.and_then(|s| s.grid_areas.as_deref()) {
-            inherited_names(
-                &lines,
-                Some(areas),
-                columns,
-                0,
-                0..geometry.explicit_tracks[axis],
-                false,
-            )
-        } else {
-            lines
-        };
-        named_placement(cs, columns, &lines, geometry.explicit_tracks[axis] + 1)
+        named_placement(
+            cs,
+            columns,
+            &geometry.line_names[axis],
+            geometry.explicit_tracks[axis] + 1,
+        )
     };
     let (left, right) = grid_axis_edges(
         placement(!vertical),

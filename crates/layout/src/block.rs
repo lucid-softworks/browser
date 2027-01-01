@@ -2732,11 +2732,11 @@ pub(crate) fn resolve_out_of_flow(
         match position_of(&boxx.children[i], styles) {
             position @ (style::Position::Absolute | style::Position::Fixed) => {
                 let fa = flex_align_for(&boxx.children[i]);
+                let owns_grid_cb = is_grid_parent
+                    && (position_of(boxx, styles) != style::Position::Static
+                        || style_of(boxx, styles).is_some_and(crate::sizing::captures_fixed));
                 let grid_cb = if position == style::Position::Absolute {
-                    let grid = if is_grid_parent
-                        && (position_of(boxx, styles) != style::Position::Static
-                            || style_of(boxx, styles).is_some_and(crate::sizing::captures_fixed))
-                    {
+                    let grid = if owns_grid_cb {
                         boxx.grid_geometry.as_ref()
                     } else {
                         ctx.positioned_grid
@@ -2759,7 +2759,9 @@ pub(crate) fn resolve_out_of_flow(
                 } else {
                     grid_cb.unwrap_or(ctx.positioned)
                 };
-                let static_rect = if is_grid_parent {
+                // An intervening static subgrid supplies the static position
+                // even when explicit insets resolve against an outer grid.
+                let static_rect = if owns_grid_cb {
                     grid_cb.unwrap_or(parent_content)
                 } else {
                     parent_content
