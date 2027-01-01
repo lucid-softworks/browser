@@ -1649,6 +1649,9 @@ pub(crate) fn layout_grid(
             for start in starts {
                 let range = start..start + p.col_span;
                 let tracks = &col_tracks[range.clone()];
+                if any_lane && tracks.contains(&Collapsed) {
+                    continue;
+                }
                 if tracks
                     .iter()
                     .any(|t| matches!(t, Fr(_) | MinFr(..) | MaxContentFr(_)))
@@ -4004,6 +4007,9 @@ pub(crate) fn resolve_row_heights(
                     let mut plan = vec![0.; span];
                     for start in 0..=num - span {
                         let range = start..start + span;
+                        if tracks[range.clone()].contains(&style::TrackSize::Collapsed) {
+                            continue;
+                        }
                         plan.copy_from_slice(&initial[range.clone()]);
                         distribute_flex_minimum(&tracks[range.clone()], &mut plan, minimum);
                         for (i, &value) in range.zip(&plan) {
@@ -4058,7 +4064,11 @@ pub(crate) fn resolve_row_heights(
         let mut deficit = height - gap * (span - 1) as f32;
         let weight = |track: &style::TrackSize| match track {
             Fr(f) | MinFr(_, f) | MaxContentFr(f) if flex => f.max(0.),
-            Auto | MinAuto(_) | MinContent | MaxContent if !flex => 1.,
+            Auto | MinAuto(_) | MinContent | MaxContent | MinIntrinsic(_) | MaxIntrinsic(_)
+                if !flex =>
+            {
+                1.
+            }
             Pct(_) if !flex && container_h.is_none() => 1.,
             _ => 0.,
         };
