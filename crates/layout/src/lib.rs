@@ -7464,6 +7464,18 @@ mod tests {
     }
 
     #[test]
+    fn spanning_auto_tracks_honor_a_minimum_larger_than_the_preferred_width() {
+        let rects = grid_item_rects(
+            "display:grid;width:10px;grid-template-columns:auto auto",
+            &[
+                ("grid-column:span 2;width:60px;min-width:70px", ""),
+                ("grid-column:1", ""),
+            ],
+        );
+        assert_eq!(rects[1].width, 35.);
+    }
+
+    #[test]
     fn spanning_subgrid_items_share_the_parent_tracks_in_both_axes() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");

@@ -2308,7 +2308,14 @@ pub(crate) fn layout_grid(
         let min = min.min(ceiling);
         // A definite minimum can exceed the intrinsic width of the icon
         // inside a control. Reserve its border box before sharing free space.
-        let floor = item_min_width(child, styles);
+        let floor = if style_of(child, styles)
+            .and_then(|s| s.extra_properties.get("min-width"))
+            .is_some_and(|v| v == "max-content")
+        {
+            intrinsic_width(child, styles, measurer)
+        } else {
+            item_min_width(child, styles)
+        };
         // An auto track takes the item's minimum contribution. A
         // scrollable item has no automatic content minimum, and an
         // explicit min-width replaces it. Keep the full intrinsic width
@@ -2699,7 +2706,11 @@ pub(crate) fn layout_grid(
                 }
                 let m = child.dimensions.margin;
                 let edges = m.left + m.right - cs.column_gap * gap_count(tracks) as f32;
-                let max = intrinsic_width(child, styles, measurer) + edges;
+                let floor = item_min_width(child, styles);
+                let max = intrinsic_width(child, styles, measurer)
+                    .min(item_max_width(child, styles))
+                    .max(floor)
+                    + edges;
                 let min = if explicit_width(child, styles).is_some() {
                     max
                 } else if s.is_some_and(|s| {
@@ -2711,7 +2722,7 @@ pub(crate) fn layout_grid(
                 }) {
                     item_min_width(child, styles) + edges
                 } else {
-                    crate::table::cell_min_content_width(child, styles, measurer) + edges
+                    crate::table::cell_min_content_width(child, styles, measurer).max(floor) + edges
                 };
                 // A fixed minimum with a min-content maximum can grow
                 // toward the item's min-content contribution. Preserve the
