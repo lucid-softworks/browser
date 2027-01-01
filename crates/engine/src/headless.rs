@@ -164,12 +164,13 @@ impl Engine {
                         };
                     }
                     _ => {
-                        if el
-                            .attrs
-                            .get("contenteditable")
-                            .is_some_and(|v| !v.eq_ignore_ascii_case("false"))
-                        {
-                            return CursorHint::Text;
+                        if let Some(value) = el.attrs.get("contenteditable") {
+                            if value.eq_ignore_ascii_case("false") {
+                                return CursorHint::Default;
+                            }
+                            if crate::traversal::is_editable_text_field(doc, id) {
+                                return CursorHint::Text;
+                            }
                         }
                     }
                 }
@@ -211,7 +212,12 @@ impl Engine {
 
     /// Returns whether viewport device-pixel `(x, y)` hits an editable text input or contenteditable element.
     pub fn is_editable_at(&self, x: f32, y: f32) -> bool {
-        self.cursor_at(x, y) == CursorHint::Text
+        let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
+            return false;
+        };
+        self.mouse_target(x, y)
+            .and_then(|node| crate::traversal::editable_text_ancestor(doc, node))
+            .is_some()
     }
 }
 
@@ -355,6 +361,62 @@ pub fn write_rgba_pages_pdf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editable_hits_follow_controls_and_editing_boundaries() {
+        let path = std::env::temp_dir().join(format!("headless-hits-{}.html", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"<style>input,textarea,p {display:block;width:180px;height:24px;margin:4px}</style>
+            <input id=editable><input id=readonly readonly>
+            <textarea id=disabled disabled></textarea>
+            <fieldset disabled><input id=grouped></fieldset>
+            <div contenteditable=true>
+                <p id=inherited>editable</p>
+                <div contenteditable=false><p id=blocked>blocked</p>
+                    <p id=nested contenteditable=plaintext-only>nested</p>
+                </div>
+            </div>"#,
+        )
+        .unwrap();
+        let mut engine = Engine::new();
+        assert_eq!(engine.load_url(&format!("file://{}", path.display())), 0);
+        std::fs::remove_file(path).unwrap();
+        let cases = [
+            ("editable", true),
+            ("readonly", false),
+            ("disabled", false),
+            ("grouped", false),
+            ("inherited", true),
+            ("blocked", false),
+            ("nested", true),
+        ]
+        .map(|(name, editable)| {
+            let id = engine
+                .console_eval(&format!("document.getElementById('{name}').__node"))
+                .parse()
+                .unwrap();
+            (name, id, editable)
+        });
+        engine.render();
+        for (name, id, editable) in cases {
+            let (x, y, w, h) = engine.node_viewport_rect(id).expect(name);
+            let center = (x as f32 + w as f32 / 2., y as f32 + h as f32 / 2.);
+            assert_eq!(
+                engine.mouse_target(center.0, center.1),
+                Some(dom::NodeId(id)),
+                "{name}"
+            );
+            assert_eq!(
+                engine.is_editable_at(center.0, center.1),
+                editable,
+                "{name}"
+            );
+            if name == "readonly" {
+                assert_eq!(engine.cursor_at(center.0, center.1), CursorHint::Text);
+            }
+        }
+    }
 
     #[test]
     fn ime_preserves_readonly_controls_and_sanitizes_single_line_edits() {
