@@ -65,6 +65,7 @@ struct HostData {
     interaction: (Option<usize>, Option<usize>),
     revision: u64,
     font: Option<Arc<fontdue::Font>>,
+    canvas_font: Option<Arc<dyn paint::GlyphRasterizer + Send + Sync>>,
     page_measurer: Option<Arc<dyn layout::TextMeasurer + Send + Sync>>,
 }
 
@@ -98,6 +99,7 @@ impl Default for HostContext {
             interaction: (None, None),
             revision: 0,
             font: None,
+            canvas_font: None,
             page_measurer: None,
             font_loader: None,
         })))
@@ -173,6 +175,11 @@ impl HostContext {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).font_loader = Some(loader);
     }
 
+    /// Canvas snapshots can be requested before the next engine paint.
+    pub fn set_canvas_font(&self, font: Arc<dyn paint::GlyphRasterizer + Send + Sync>) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).canvas_font = Some(font);
+    }
+
     /// Use this document's font selection for synchronous layout. Child
     /// documents have their own font sets and do not inherit this snapshot.
     pub fn set_page_measurer(&self, measurer: Option<Arc<dyn layout::TextMeasurer + Send + Sync>>) {
@@ -206,6 +213,7 @@ impl HostContext {
             data.forced_colors = parent.forced_colors;
             data.isolated = parent.isolated;
             data.font = parent.font.clone();
+            data.canvas_font = parent.canvas_font.clone();
             data.page_measurer = parent.page_measurer.clone();
         }
         child
@@ -542,6 +550,10 @@ pub fn set_font_data(bytes: Vec<u8>) -> bool {
     };
     set_parsed_font(Arc::new(font));
     true
+}
+
+pub(crate) fn canvas_font() -> Option<Arc<dyn paint::GlyphRasterizer + Send + Sync>> {
+    with_data(|d| d.canvas_font.clone())
 }
 
 /// Share the painter's immutable font for synchronous geometry queries.

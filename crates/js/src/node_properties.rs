@@ -12,7 +12,7 @@ fn call(ctx: &mut Ctx, key: &str, args: &[Value]) -> Result<Value, Value> {
     ctx.invoke(f, Value::Undefined, args)
 }
 
-fn connected(ctx: &mut Ctx, id: dom::NodeId) -> Result<Value, Value> {
+pub(crate) fn connected(ctx: &mut Ctx, id: dom::NodeId) -> Result<Value, Value> {
     let state = host_state(ctx);
     let mut current = Some(id);
     // A facade getter may reparent nodes while the chain is being walked.

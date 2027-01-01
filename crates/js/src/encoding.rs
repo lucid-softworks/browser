@@ -1,4 +1,4 @@
-//! Text codecs and BufferSource access shared with Web Crypto.
+//! Text codecs and BufferSource access shared with Web Crypto and WebGL.
 use super::*;
 use encoding_rs::{Decoder, Encoding, UTF_8};
 use lumen::embed::WeakObject;
@@ -13,6 +13,13 @@ pub(super) fn bytes(ctx: &mut Ctx, v: &Value) -> Result<Vec<u8>, Value> {
     if let Some(raw) = ctx.typed_array_bytes(v) {
         return Ok(raw);
     }
+    let view = byte_view(ctx, v)?;
+    ctx.typed_array_bytes(&view)
+        .ok_or_else(|| ctx.make_error("TypeError", "Expected a BufferSource"))
+}
+
+// Keep the view until the caller has checked its byte length against its budget.
+fn byte_view(ctx: &mut Ctx, v: &Value) -> Js {
     let args = if ctx.is_array_buffer(v) {
         vec![v.clone()]
     } else {
@@ -22,22 +29,103 @@ pub(super) fn bytes(ctx: &mut Ctx, v: &Value) -> Result<Vec<u8>, Value> {
         }
         fields
     };
-    let view = ctx.construct_value(intrinsic(ctx, "buffers.u8"), &args)?;
-    ctx.typed_array_bytes(&view)
-        .ok_or_else(|| ctx.make_error("TypeError", "Expected a BufferSource"))
+    ctx.construct_value(intrinsic(ctx, "buffers.u8"), &args)
 }
+// WebGL accepts shared storage. Use captured getters for shared views, since
+// they cannot expose a stable raw pointer. Fix the range before copying so a
+// concurrent grow cannot bypass the caller's length check.
+pub(super) fn upload_view(ctx: &mut Ctx, v: &Value) -> Js<(Value, usize)> {
+    if let Some((_, len, _)) = ctx.typed_array_raw(v) {
+        return Ok((v.clone(), len));
+    }
+    let view = if ctx.shared_buffer_handle(v).is_some() {
+        ctx.construct_value(intrinsic(ctx, "buffers.u8"), std::slice::from_ref(v))?
+    } else if ctx
+        .invoke(intrinsic(ctx, "buffers.typed.buffer"), v.clone(), &[])
+        .is_ok()
+    {
+        v.clone()
+    } else {
+        byte_view(ctx, v)?
+    };
+    if let Some((_, len, _)) = ctx.typed_array_raw(&view) {
+        return Ok((view, len));
+    }
+    let len = ctx.invoke(
+        intrinsic(ctx, "buffers.typed.byteLength"),
+        view.clone(),
+        &[],
+    )?;
+    let buffer = ctx.invoke(intrinsic(ctx, "buffers.typed.buffer"), view.clone(), &[])?;
+    let offset = ctx.invoke(intrinsic(ctx, "buffers.typed.byteOffset"), view, &[])?;
+    let n = len.as_num_opt().unwrap_or_default() as usize;
+    let fixed = ctx.construct_value(intrinsic(ctx, "buffers.u8"), &[buffer, offset, len])?;
+    Ok((fixed, n))
+}
+// A shared typed array has no stable raw pointer. Read its internal kind
+// through the original typed-array getter, then pin the byte range (not the
+// allocation) with a fixed-length view before reading or writing pixels.
+pub(super) fn pixel_view(ctx: &mut Ctx, value: &Value) -> Js<Option<(Value, u8, usize)>> {
+    if let Some((kind, len, _)) = ctx.typed_array_raw(value) {
+        return Ok(Some((value.clone(), kind, len)));
+    }
+    let tag = ctx.invoke(intrinsic(ctx, "buffers.typed.tag"), value.clone(), &[])?;
+    let kind = match ctx.coerce_string(&tag)?.as_ref() {
+        "Uint8Array" => 1,
+        "Uint8ClampedArray" => 2,
+        "Uint16Array" => 4,
+        "Float32Array" => 7,
+        _ => return Ok(None),
+    };
+    let buffer = ctx.invoke(intrinsic(ctx, "buffers.typed.buffer"), value.clone(), &[])?;
+    if ctx.shared_buffer_handle(&buffer).is_none() {
+        return Ok(None);
+    }
+    let (fixed, len) = upload_view(ctx, value)?;
+    Ok(Some((fixed, kind, len)))
+}
+
+pub(super) fn is_view(ctx: &mut Ctx, v: &Value) -> Js<bool> {
+    if ctx.typed_array_raw(v).is_some() {
+        return Ok(true);
+    }
+    let is_view = intrinsic(ctx, "buffers.isView");
+    Ok(ctx
+        .invoke(is_view, Undefined, std::slice::from_ref(v))?
+        .boolean_value(ctx))
+}
+
 pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let g = ctx.global_this();
+    let array_buffer = ctx.member_get(&g, "ArrayBuffer")?;
+    let is_view = ctx.member_get(&array_buffer, "isView")?;
+    ctx.set_realm_value_for_host(&g, "buffers.isView", is_view);
     let ctor = ctx.member_get(&g, "DataView")?;
     let data_view = ctx.member_get(&ctor, "prototype")?;
     let u8 = ctx.member_get(&g, "Uint8Array")?;
+    let u8_proto = ctx.member_get(&u8, "prototype")?;
     ctx.set_realm_value_for_host(&g, "buffers.u8", u8);
     let object = ctx.member_get(&g, "Object")?;
     let descriptor = ctx.member_get(&object, "getOwnPropertyDescriptor")?;
-    for (key, name) in [
-        ("buffers.buffer", "buffer"),
-        ("buffers.byteOffset", "byteOffset"),
-        ("buffers.byteLength", "byteLength"),
+    let get_proto = ctx.member_get(&object, "getPrototypeOf")?;
+    let typed = ctx.invoke(get_proto, object.clone(), &[u8_proto])?;
+    let symbol = ctx.member_get(&g, "Symbol")?;
+    let tag = ctx.member_get(&symbol, "toStringTag")?;
+    let desc = ctx.invoke(descriptor.clone(), object.clone(), &[typed.clone(), tag])?;
+    let getter = ctx.member_get(&desc, "get")?;
+    ctx.set_realm_value_for_host(&g, "buffers.typed.tag", getter);
+    for (key, typed_key, name) in [
+        ("buffers.buffer", "buffers.typed.buffer", "buffer"),
+        (
+            "buffers.byteOffset",
+            "buffers.typed.byteOffset",
+            "byteOffset",
+        ),
+        (
+            "buffers.byteLength",
+            "buffers.typed.byteLength",
+            "byteLength",
+        ),
     ] {
         let desc = ctx.invoke(
             descriptor.clone(),
@@ -46,6 +134,13 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         )?;
         let getter = ctx.member_get(&desc, "get")?;
         ctx.set_realm_value_for_host(&g, key, getter);
+        let desc = ctx.invoke(
+            descriptor.clone(),
+            object.clone(),
+            &[typed.clone(), Value::str(name)],
+        )?;
+        let getter = ctx.member_get(&desc, "get")?;
+        ctx.set_realm_value_for_host(&g, typed_key, getter);
     }
     ctx.set_realm_resource_for_host(&g, Rc::new(Codecs::default()));
     let api = wrappers::Interfaces::new(ctx)?;

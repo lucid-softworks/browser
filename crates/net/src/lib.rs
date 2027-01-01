@@ -1357,7 +1357,12 @@ pub fn open_media(url: &str) -> Option<Box<dyn Read + Send + Sync>> {
 /// Read a small HTTP resource, stopping at the first byte over budget.
 /// Never cache a partial response or materialize an unbounded cache hit.
 pub fn fetch_bounded_http(url: &str, limit: usize) -> Option<Vec<u8>> {
-    Some(bounded_response(url, limit, &[], RequestOpts::default())?.body)
+    Some(fetch_bounded_http_response(url, limit)?.body)
+}
+
+/// Preserve the final URL for media consumers that gate pixel access.
+pub fn fetch_bounded_http_response(url: &str, limit: usize) -> Option<Response> {
+    bounded_response(url, limit, &[], RequestOpts::default())
 }
 
 /// Fetch an anonymous icon. Never forward a validator to a redirect target.

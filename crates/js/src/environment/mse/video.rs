@@ -82,6 +82,20 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                     ));
                 }
                 let shared = stream(ctx, &video)?;
+                if shared.is_none() && matches!(key, "videoWidth" | "videoHeight" | "readyState") {
+                    let raw = ctx.member_get(&video, "__node")?;
+                    let id = wrappers::node_id(ctx, &raw).ok_or_else(|| invalid(ctx))?;
+                    let state = host_state(ctx);
+                    if state.image_readbacks.borrow().contains_key(&id.0) {
+                        if let Some(&(w, h)) = state.image_natural.borrow().get(&id.0) {
+                            return Ok(Num(match key {
+                                "videoWidth" => w as f64,
+                                "videoHeight" => h as f64,
+                                _ => 4.,
+                            }));
+                        }
+                    }
+                }
                 if key == "seekable" {
                     let Some(shared) = shared else {
                         return time_ranges(ctx, vec![]);

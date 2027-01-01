@@ -18,6 +18,7 @@ type Class = (
 );
 const CLASSES: &[Class] = &[
     ("Event", "", &[]),
+    ("WebGLContextEvent", "Event", &[("statusMessage", Empty)]),
     ("CustomEvent", "Event", &[("detail", Nil)]),
     (
         "ToggleEvent",
