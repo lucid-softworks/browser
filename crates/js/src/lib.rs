@@ -5545,13 +5545,16 @@ mod tests {
         let (_doc, out) = run_with_dom(
             doc,
             vec![
-                "var s=getComputedStyle(document.querySelector('div')); [s.gridTemplateColumns,s.gridTemplateRows].join('|')"
+                "var s=getComputedStyle(document.querySelector('div')); [s.gridTemplateColumns,s.gridTemplateRows,s.gridTemplate].join('|')"
                     .to_string(),
             ],
             "https://example.com/",
         );
         assert_eq!(out[0].error, None, "{:?}", out[0]);
-        assert_eq!(out[0].value.as_deref(), Some("100px 100px 100px|40px 80px"));
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("100px 100px 100px|40px 80px|1fr 2fr / repeat(3, 1fr)")
+        );
     }
 
     #[test]

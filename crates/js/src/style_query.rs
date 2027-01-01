@@ -849,6 +849,42 @@ pub(crate) fn resolved_property(
                     };
                     cs.resolved_transform_origin(width, height)
                 })
+            } else if name == "grid-template" {
+                crate::forced_layout::ensure_layout_fresh(&state);
+                with_computed_style(&state, n, |cs| {
+                    let Some(cs) = cs else { return String::new() };
+                    // Keep explicit track syntax together with the named
+                    // areas it describes. An entirely implicit template
+                    // can be serialized from the generated tracks.
+                    let template = cs.get_property(&name);
+                    if template != "none"
+                        || !matches!(
+                            cs.display,
+                            style::Display::Grid | style::Display::InlineGrid
+                        )
+                    {
+                        return template;
+                    }
+                    let grids = state.grid_tracks.borrow();
+                    let Some(grid) = grids.get(&n.0) else {
+                        return template;
+                    };
+                    if grid
+                        .iter()
+                        .any(|axis| axis.sizes.is_empty() || axis.subgrid)
+                    {
+                        return template;
+                    }
+                    let axis = |index: usize| {
+                        grid[index]
+                            .sizes
+                            .iter()
+                            .map(|v| style::serialize_px(*v))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    };
+                    format!("{} / {}", axis(1), axis(0))
+                })
             } else if let Some(columns) = grid_axis_is_columns {
                 crate::forced_layout::ensure_layout_fresh(&state);
                 let item_count = state.doc.borrow().get(n).children.len();
