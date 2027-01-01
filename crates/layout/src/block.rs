@@ -1465,6 +1465,22 @@ pub(crate) fn layout_multicol(
         };
         grow_stack(|| layout_block(&mut child, containing, ctx, styles, measurer));
         if fragment_rows {
+            // Move an indivisible box to a fresh column when it fits
+            // there. Oversized boxes may still fragment to make progress.
+            let border = child.dimensions.border_box();
+            if col_y[col] > col_top
+                && col < 1023
+                && border.y + border.height > end
+                && border.height <= end - col_top
+                && ccs
+                    .extra_properties
+                    .get("break-inside")
+                    .is_some_and(|v| matches!(v.as_str(), "avoid" | "avoid-column"))
+            {
+                col += 1;
+                col_y.push(col_top);
+                translate_layout_subtree(&mut child, col_width + gap, col_top - border.y);
+            }
             // Bound materialized overflow columns for extreme CSS lengths.
             while col < 1023 && child.dimensions.border_box().y < end {
                 let Some(mut next) = split_at_column(&mut child, end) else {

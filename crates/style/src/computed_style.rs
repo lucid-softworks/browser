@@ -953,6 +953,7 @@ impl ComputedStyle {
                 let values=crate::GRID_KEYS[..count].iter().map(|k|self.get_property(k)).collect::<Vec<_>>();
                 crate::serialize_grid(&values.iter().map(String::as_str).collect::<Vec<_>>())
             }
+            "break-inside" => "auto".into(),
             "grid-auto-flow" => "row".into(),
             "grid-area" | "grid-row" | "grid-column" => crate::grid_lines::shorthand(self,&name),
             "grid-row-start" | "grid-row-end" | "grid-column-start" | "grid-column-end" => "auto".into(),

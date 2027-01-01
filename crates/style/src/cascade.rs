@@ -2305,6 +2305,7 @@ pub(crate) fn compute_element_style<'a>(
             && !matches!(
                 name.as_str(),
                 "filter"
+                    | "break-inside"
                     | "min-width"
                     | "grid-template-columns"
                     | "grid-template-rows"

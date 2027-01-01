@@ -5399,6 +5399,22 @@ mod tests {
     }
 
     #[test]
+    fn avoided_column_break_moves_an_item_that_fits_a_fresh_column() {
+        let rects = grid_item_rects(
+            "width:210px;height:100px;column-count:2;column-gap:10px;column-fill:auto",
+            &[
+                ("height:80px", ""),
+                ("height:60px;break-inside:avoid", ""),
+                ("height:10px", ""),
+            ],
+        );
+        assert_eq!(rects.len(), 3);
+        assert_eq!(rects[1].x - rects[0].x, 110.);
+        assert_eq!(rects[1].y, rects[0].y);
+        assert_eq!(rects[2].y - rects[1].y, 60.);
+    }
+
+    #[test]
     fn multicol_places_children_in_side_by_side_columns() {
         // A `column-count: 2` box with two children separated by a column break lays them out side by
         // side (distinct x, same top), and its height is the tallest column (50), not the stacked sum.

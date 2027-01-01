@@ -3715,6 +3715,16 @@ pub(crate) fn apply_declaration(
                 .find_map(|t| t.parse::<u32>().ok())
                 .filter(|&n| n > 0);
         }
+        "break-inside" => {
+            let value = val.trim().to_ascii_lowercase();
+            let value = match value.as_str() {
+                "inherit" => parent.get_property(prop),
+                "initial" | "unset" | "revert" | "revert-layer" => "auto".into(),
+                "auto" | "avoid" | "avoid-column" | "avoid-page" | "avoid-region" => value,
+                _ => return,
+            };
+            style.extra_properties.insert(prop.into(), value);
+        }
         "break-before" => style.break_before_column = val.trim().eq_ignore_ascii_case("column"),
         "break-after" => style.break_after_column = val.trim().eq_ignore_ascii_case("column"),
         "column-span" => style.column_span_all = val.trim().eq_ignore_ascii_case("all"),
