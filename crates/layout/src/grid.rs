@@ -2944,6 +2944,20 @@ pub(crate) fn layout_grid(
         {
             child.dimensions.content.width = cw;
         }
+        // Relative positioning moves the finished subtree, leaving its
+        // original area and the placement of subsequent items unchanged.
+        crate::block::apply_relative_offset(
+            child,
+            Rect {
+                x: if row_lanes { content.x } else { cell_x },
+                y: if column_lanes { content.y } else { cell_y },
+                width: if row_lanes { content.width } else { w },
+                height: if column_lanes { total_h } else { h },
+            },
+            ctx.scrollport,
+            styles,
+            !column_lanes || container_h.is_some(),
+        );
     }
 
     // A fallback lane used to lay out an empty grid is not a CSS track.

@@ -7017,6 +7017,21 @@ mod tests {
     }
 
     #[test]
+    fn grid_relative_insets_resolve_against_the_area_after_placement() {
+        let rects = grid_item_rects(
+            "display:grid;grid-template-columns:40px 80px;grid-template-rows:60px 90px",
+            &[
+                ("position:relative;left:25%;top:-50%", ""),
+                ("", ""),
+                ("", ""),
+            ],
+        );
+        assert_eq!((rects[0].x, rects[0].y), (10., -30.));
+        assert_eq!((rects[1].x, rects[1].y), (40., 0.));
+        assert_eq!((rects[2].x, rects[2].y), (0., 60.));
+    }
+
+    #[test]
     fn grid_fractional_rows_resolve_against_their_intrinsic_extent() {
         let rects = grid_item_rects(
             "display:grid;grid-template-rows:repeat(2,minmax(0,0.4fr))",
