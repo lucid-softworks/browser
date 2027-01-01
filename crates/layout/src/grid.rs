@@ -1956,6 +1956,7 @@ pub(crate) fn layout_grid(
     let mut measured_h: Vec<f32> = vec![0.0; boxx.children.len()];
     // Per-item baseline offsets (first/last line baseline from the item's margin-box top) and
     // margin-box height — used for cross-axis (`align-items`) baseline alignment within cells.
+    let mut orthogonal_baselines = Vec::new();
     let mut first_bl: Vec<Option<f32>> = vec![None; boxx.children.len()];
     let mut last_bl: Vec<Option<f32>> = vec![None; boxx.children.len()];
     let mut mbox_h: Vec<f32> = vec![0.0; boxx.children.len()];
@@ -2164,7 +2165,36 @@ pub(crate) fn layout_grid(
                 style::AlignSelf::Baseline | style::AlignSelf::LastBaseline
             ) {
                 let last = align == style::AlignSelf::LastBaseline;
-                let height = explicit_height(child, styles).unwrap_or(laid);
+                // Orthogonal text can wrap along the row axis. Size the
+                // baseline group from its unbreakable runs, then fit the
+                // inline extent to the resolved row before final alignment.
+                let source = &boxx.children[p.idx];
+                let height = if !column_lanes
+                    && p.row_span == 1
+                    && ccs.writing_mode != style::WritingMode::HorizontalTb
+                    && explicit_height(child, styles).is_none()
+                    && ccs.height_pct.is_none()
+                    && !source.children.is_empty()
+                    && source
+                        .children
+                        .iter()
+                        .all(|c| matches!(c.content, BoxContent::Text(_)))
+                {
+                    let min = crate::table::cell_min_content_width(source, styles, measurer);
+                    let min = clamp_height(source, min.min(laid), 0., styles);
+                    orthogonal_baselines.push((
+                        p.idx,
+                        p.row,
+                        laid.max(min),
+                        edges_v,
+                        m.bottom,
+                        last,
+                    ));
+                    measured_h[p.idx] = min;
+                    min
+                } else {
+                    explicit_height(child, styles).unwrap_or(laid)
+                };
                 child.dimensions.content.height = height;
                 mbox_h[p.idx] = height + edges_v;
                 let baseline = if ccs.writing_mode != style::WritingMode::HorizontalTb
@@ -2404,6 +2434,15 @@ pub(crate) fn layout_grid(
             occupied_lanes.reserve(row..row + p.row_span, x..x + advance);
             lane_width = lane_width.max(x + outer);
         }
+    }
+
+    for (idx, row, max, edges, bottom, last) in orthogonal_baselines {
+        let height = (row_heights[row] - edges).min(max).max(measured_h[idx]);
+        let height = clamp_height(&boxx.children[idx], height, row_heights[row], styles);
+        measured_h[idx] = height;
+        mbox_h[idx] = height + edges;
+        let baseline = if last { &mut last_bl } else { &mut first_bl };
+        baseline[idx] = Some(mbox_h[idx] - bottom);
     }
 
     // Cross-axis (`align-items`/`align-self`) baseline references per row: the deepest first-line
