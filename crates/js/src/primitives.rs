@@ -1241,7 +1241,13 @@ fn reversed_scroll_axes(style: &style::ComputedStyle) -> ((bool, bool), (bool, b
     let (block, inline) = style.writing_mode.start_edges(style.direction);
     let mut leftward = matches!(block, EdgeSide::Right) || matches!(inline, EdgeSide::Right);
     let mut upward = matches!(block, EdgeSide::Bottom) || matches!(inline, EdgeSide::Bottom);
-    let mut placed_from_end = (false, false);
+    // Grid placement already maps logical tracks to physical coordinates
+    // on both axes, including overflow beyond a reversed start edge.
+    let mut placed_from_end = if matches!(style.display, Display::Grid | Display::InlineGrid) {
+        (leftward, upward)
+    } else {
+        (false, false)
+    };
     if matches!(style.display, Display::Flex | Display::InlineFlex) {
         let row = matches!(
             style.flex_direction,
