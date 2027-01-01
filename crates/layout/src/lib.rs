@@ -8059,6 +8059,13 @@ mod tests {
     }
 
     #[test]
+    fn positioned_grid_ends_exclude_the_following_gutter() {
+        let rects=grid_item_rects("display:grid;position:relative;width:300px;height:100px;grid:40px 40px / 100px 100px;gap:20px 50px",&[("position:absolute;inset:0;grid-area:1 / 1 / 2 / 2",""),("position:absolute;inset:0;grid-area:1 / 2 / 3 / 9","")]);
+        assert_eq!((rects[0].width, rects[0].height), (100., 40.));
+        assert_eq!((rects[1].x - rects[0].x, rects[1].width), (150., 150.));
+    }
+
+    #[test]
     fn abspos_grid_child_percentage_size_uses_grid_area_containing_block() {
         let mut doc = dom::Document::new();
         let root = doc.root();

@@ -65,6 +65,7 @@ pub struct GridGeometry {
     pub tracks: [Vec<f32>; 2],
     pub subgrid: [bool; 2],
     pub implicit_before: [usize; 2],
+    pub explicit_tracks: [usize; 2],
     pub repetitions: [usize; 2],
     pub writing_mode: style::WritingMode,
     pub column_lines: Vec<f32>,

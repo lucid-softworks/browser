@@ -1225,7 +1225,7 @@ pub(crate) fn layout_grid(
         } else if s.is_some_and(|s| s.overflow_scrollport) {
             item_min_width(child, styles) + edges
         } else {
-            intrinsic_width_for(child, styles, measurer, true) + edges
+            crate::table::cell_min_content_width(child, styles, measurer) + edges
         };
         distribute_column_span(
             tracks,
@@ -1890,8 +1890,26 @@ pub(crate) fn layout_grid(
         x_baselines[p.idx] = Some((column, direction, offset));
     }
 
+    let positioned = cs.position != style::Position::Static || crate::sizing::captures_fixed(&cs);
     let mut geometry = GridGeometry {
-        tracks: Default::default(),
+        tracks: if !positioned {
+            Default::default()
+        } else if vertical {
+            [row_heights.clone(), col_widths.clone()]
+        } else {
+            [col_widths.clone(), row_heights.clone()]
+        },
+        explicit_tracks: if vertical {
+            [
+                explicit_rows.len().saturating_sub(before_rows),
+                col_start.saturating_sub(before_cols),
+            ]
+        } else {
+            [
+                col_start.saturating_sub(before_cols),
+                explicit_rows.len().saturating_sub(before_rows),
+            ]
+        },
         subgrid,
         repetitions: if vertical {
             [row_count, col_count]
@@ -1918,7 +1936,7 @@ pub(crate) fn layout_grid(
         direction: cs.direction,
     };
 
-    let ctx = if cs.position != style::Position::Static || crate::sizing::captures_fixed(&cs) {
+    let ctx = if positioned {
         let mut pad = boxx.dimensions.padding_box();
         pad.height = total_h + boxx.dimensions.padding.top + boxx.dimensions.padding.bottom;
         Ctx {
@@ -3195,14 +3213,10 @@ pub(crate) fn placement_to_cell(
     )
 }
 
-fn line_pos(lines: &[f32], line: i32) -> Option<f32> {
-    let idx = line.clamp(1, lines.len() as i32) as usize - 1;
-    lines.get(idx).copied()
-}
-
 fn grid_axis_edges(
     placement: Option<style::GridPlacement>,
-    lines: &[f32],
+    geometry: &GridGeometry,
+    horizontal: bool,
     start_edge: f32,
     end_edge: f32,
     start_sets_min: bool,
@@ -3210,27 +3224,56 @@ fn grid_axis_edges(
     let Some(pl) = placement else {
         return (start_edge.min(end_edge), start_edge.max(end_edge));
     };
-    let pl = resolve_lines(pl, lines.len().saturating_sub(1));
-    let start_line = pl
-        .start
-        .or_else(|| match (pl.start_span, pl.end) {
-            (Some(span), style::GridEnd::Line(e)) => Some((e - span).max(1)),
-            _ => None,
-        })
-        .and_then(|line| line_pos(lines, line));
-    let end_line = match pl.end {
-        // Coincident explicit grid lines describe one occupied track. A
-        // missing end instead extends to the containing padding edge.
-        style::GridEnd::Line(line) if pl.start == Some(line) => {
-            line_pos(lines, line.saturating_add(1))
-        }
-        style::GridEnd::Line(line) => line_pos(lines, line),
-        style::GridEnd::Span(span) => pl
-            .start
-            .and_then(|start| line_pos(lines, start + span.max(1))),
+    let vertical = geometry.writing_mode != style::WritingMode::HorizontalTb;
+    let axis = usize::from(horizontal == vertical);
+    let lines = if horizontal {
+        &geometry.column_lines
+    } else {
+        &geometry.row_lines
+    };
+    let tracks = &geometry.tracks[axis];
+    // Both forward and backward line indices refer to the explicit grid.
+    // A positioned child cannot generate additional implicit tracks.
+    let index = |line: i32| {
+        let explicit = if line < 0 {
+            geometry.explicit_tracks[axis] as i64 + 1 + line as i64
+        } else {
+            line as i64 - 1
+        };
+        explicit + geometry.implicit_before[axis] as i64
+    };
+    let mut a = pl.start.map(index);
+    let mut b = match pl.end {
+        style::GridEnd::Line(line) => Some(index(line)),
+        style::GridEnd::Span(span) => a.map(|start| start + span.max(1) as i64),
         style::GridEnd::Auto => None,
     };
-
+    if let (Some(span), Some(end)) = (pl.start_span, b) {
+        a = Some(end - span.max(1) as i64);
+    }
+    if let (Some(start), Some(end)) = (a, b) {
+        if start == end {
+            b = Some(start + 1);
+        } else if start > end {
+            std::mem::swap(&mut a, &mut b);
+        }
+    }
+    let valid = |line: i64| usize::try_from(line).ok().filter(|&i| i <= tracks.len());
+    let start_line = a.and_then(valid).and_then(|i| lines.get(i)).copied();
+    // A gutter has two edges. An end line sits before the gutter,
+    // while a start line lies after it, including distributed alignment.
+    let end_line = b.and_then(valid).and_then(|i| {
+        if i == 0 {
+            return lines.first().copied();
+        }
+        let start = lines.get(i - 1)?;
+        let size = tracks.get(i - 1)?;
+        Some(if start_sets_min {
+            start + size
+        } else {
+            start - size
+        })
+    });
     let mut min_edge = start_edge.min(end_edge);
     let mut max_edge = start_edge.max(end_edge);
     if start_sets_min {
@@ -3265,7 +3308,8 @@ pub(crate) fn abspos_grid_containing_block(
         } else {
             cs.grid_column
         },
-        &geometry.column_lines,
+        geometry,
+        true,
         pad.x,
         pad.x + pad.width,
         if vertical {
@@ -3280,7 +3324,8 @@ pub(crate) fn abspos_grid_containing_block(
         } else {
             cs.grid_row
         },
-        &geometry.row_lines,
+        geometry,
+        false,
         pad.y,
         pad.y + pad.height,
         !vertical || !geometry.writing_mode.inline_reversed(geometry.direction),
