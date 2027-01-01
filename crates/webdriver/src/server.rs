@@ -1319,8 +1319,6 @@ fn perform_actions(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult
                 }
             }
         }
-        // Build layout so hit-testing in dispatch_* works (mirrors element_click).
-        let _ = s.engine.render();
         // Current pointer position in CSS px (viewport-relative); shared across pointer sources.
         let mut px = 0f64;
         let mut py = 0f64;
@@ -1328,6 +1326,12 @@ fn perform_actions(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult
             .iter()
             .flatten()
             .all(|a| matches!(a, Action::Wheel { .. }));
+        // Wheel actions require current geometry, but do not consume pixels.
+        if wheel_only {
+            s.engine.prepare_wheel_input();
+        } else {
+            s.engine.render();
+        }
         for tick in ticks {
             for action in tick {
                 let item = match action {
@@ -1362,7 +1366,7 @@ fn perform_actions(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult
                         s.engine
                             .wheel_at(x * s.scale, y * s.scale, dx * s.scale, dy * s.scale);
                         // Commit the clamped viewport offset before the next tick.
-                        s.engine.render();
+                        s.engine.prepare_wheel_input();
                         continue;
                     }
                     Action::Pointer(item) => item,

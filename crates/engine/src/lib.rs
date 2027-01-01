@@ -3465,6 +3465,26 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
     }
 
     #[test]
+    fn wheel_geometry_retargets_before_the_next_paint() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}div{height:200px}</style>
+            <div id="first"></div><div id="second"></div><script>
+            window.seen=[]; document.addEventListener("wheel",e=>seen.push(e.target.id+"@"+scrollY));
+            </script>"#,
+            "wheel-geometry.html",
+            300,
+            200,
+        );
+        e.wheel_at(40., 50., 0., 500.);
+        e.prepare_wheel_input();
+        assert!(e.framebuffer().is_none());
+        e.wheel_at(40., 50., 0., -100.);
+        e.prepare_wheel_input();
+        assert_eq!(e.console_eval("seen.join()"), "first@0,second@200");
+        assert_eq!(e.console_eval("scrollY"), "100");
+    }
+
+    #[test]
     fn wheel_scroll_chains_at_container_limits() {
         let mut e = load_rendered(
             r#"<html><body style="margin:0">
@@ -12248,6 +12268,7 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
         assert_eq!(bitmap(&e).rgba[3], 0);
         assert_eq!(&bitmap(&e).rgba[40..44], &[255, 0, 0, 255]);
         e.console_eval("tile.style.width = '120px'");
+        e.prepare_wheel_input();
         e.render();
         assert_eq!(bitmap(&e).w, 120);
     }

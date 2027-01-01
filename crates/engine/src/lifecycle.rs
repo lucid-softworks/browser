@@ -3068,16 +3068,34 @@ impl Engine {
         (layout_changed, element_scroll_changed)
     }
 
-    fn paint_frame(&mut self, pixels: Vec<u8>, mut layers: Option<&mut PageLayers>) -> Framebuffer {
+    /// Publish geometry between wheel actions without rasterizing a frame
+    /// that the next action would discard. Child documents still need their
+    /// own viewport updates for hit testing.
+    pub fn prepare_wheel_input(&mut self) {
         self.poll_lazy_images();
         self.framebuffer = None;
         let _host = self.js_context.enter();
         let _style_prefs = StylePreferenceGuard::enter(self);
-        let dw = ((self.vp_w as f32) * self.scale).round().max(1.0) as u32;
-        let dh = ((self.vp_h as f32) * self.scale).round().max(1.0) as u32;
-        // No engine inset: page paints flush at (0,0); margin/padding come from CSS.
-        let header_h = 0.0;
+        let dw = (self.vp_w as f32 * self.scale).round().max(1.) as u32;
+        let dh = (self.vp_h as f32 * self.scale).round().max(1.) as u32;
+        self.prepare_viewport(dw, dh, 0.);
+        self.update_frame_bitmaps();
+        self.publish_scroll();
+    }
 
+    fn publish_scroll(&mut self) {
+        if let (Some(session), Some(cache)) = (&self.session, &mut self.layout_cache) {
+            let y_css = self.scroll_y / self.scale;
+            let x_css = self.scroll_x / self.scale;
+            if cache.script_scroll_x != x_css || cache.script_scroll_y != y_css {
+                session.set_viewport_scroll(x_css, y_css);
+                cache.script_scroll_x = x_css;
+                cache.script_scroll_y = y_css;
+            }
+        }
+    }
+
+    fn prepare_viewport(&mut self, dw: u32, dh: u32, header_h: f32) -> bool {
         let (mut layout_changed, element_scrolled) = self.prepare_paint_layout(dw, dh, header_h);
         // Scroll moves content under a stationary pointer. Re-hit-test after
         // clamping and translating fixed, sticky and scrollable descendants.
@@ -3095,13 +3113,34 @@ impl Engine {
             }
         }
 
+        layout_changed
+    }
+
+    fn paint_frame(&mut self, pixels: Vec<u8>, mut layers: Option<&mut PageLayers>) -> Framebuffer {
+        self.poll_lazy_images();
+        self.framebuffer = None;
+        let _host = self.js_context.enter();
+        let _style_prefs = StylePreferenceGuard::enter(self);
+        let dw = ((self.vp_w as f32) * self.scale).round().max(1.0) as u32;
+        let dh = ((self.vp_h as f32) * self.scale).round().max(1.0) as u32;
+        // No engine inset: page paints flush at (0,0); margin/padding come from CSS.
+        let header_h = 0.0;
+
+        let layout_changed = self.prepare_viewport(dw, dh, header_h);
+
         // Pull each <canvas>'s JS display list and rasterize it into a bitmap (composited below
         // exactly like a decoded <img>). Guarded so script-free / canvas-free pages pay nothing.
         self.update_canvas_bitmaps();
         // Resolve CSS content replacements before rasterizing their SVGs.
         // Compose per-box `background-image` bitmaps. Only when layout was (re)built — these can be
         // large (full-page backgrounds), so we don't recompose on every scroll repaint.
-        if layout_changed || self.fixed_bg_scroll.is_some_and(|y| y != self.scroll_y) {
+        if layout_changed
+            || self
+                .layout_cache
+                .as_ref()
+                .is_some_and(|cache| !cache.bitmaps_ready)
+            || self.fixed_bg_scroll.is_some_and(|y| y != self.scroll_y)
+        {
             self.update_bg_image_bitmaps();
         }
 
@@ -3428,15 +3467,7 @@ impl Engine {
             c.finish(&mut fb);
         }
         self.scroll_y = scroll_y; // persist the clamped offset
-        if let (Some(session), Some(cache)) = (&self.session, &mut self.layout_cache) {
-            let y_css = scroll_y / self.scale;
-            let x_css = self.scroll_x / self.scale;
-            if cache.script_scroll_x != x_css || cache.script_scroll_y != y_css {
-                session.set_viewport_scroll(x_css, y_css);
-                cache.script_scroll_x = x_css;
-                cache.script_scroll_y = y_css;
-            }
-        }
+        self.publish_scroll();
         fb.finish_paint();
         self.videos.layer = video.and_then(|v| v.finish(&mut fb));
         fb
