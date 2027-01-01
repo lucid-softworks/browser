@@ -7,7 +7,7 @@ pub(crate) struct CachedCascade {
     scope: CascadeScope,
     additional_scopes: Vec<CascadeScope>,
     serialized: Option<(dom::NodeId, String, Value)>,
-    classes: Option<Rc<style::ClassDependencies>>,
+    classes: Option<std::sync::Arc<style::ClassDependencies>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]

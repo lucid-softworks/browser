@@ -1,7 +1,6 @@
 use crate::*;
 use std::collections::HashMap;
-use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 thread_local! {
     pub(crate) static PAINT_VISITED: std::cell::Cell<Option<dom::NodeId>> = const { std::cell::Cell::new(None) };
@@ -75,8 +74,8 @@ pub fn cascade_with_root_scheme(
 pub fn cascade_with_class_dependencies(
     doc: &dom::Document,
     sheets: &[css::Stylesheet],
-) -> (HashMap<dom::NodeId, ComputedStyle>, Rc<ClassDependencies>) {
-    let mut classes = Rc::default();
+) -> (HashMap<dom::NodeId, ComputedStyle>, Arc<ClassDependencies>) {
+    let mut classes = Arc::default();
     let styles = cascade_document(doc, sheets, None, Some(&mut classes)).0;
     (styles, classes)
 }
@@ -87,7 +86,7 @@ pub(crate) fn cascade_document(
     doc: &dom::Document,
     sheets: &[css::Stylesheet],
     os_dark: Option<bool>,
-    classes: Option<&mut Rc<ClassDependencies>>,
+    classes: Option<&mut Arc<ClassDependencies>>,
 ) -> (HashMap<dom::NodeId, ComputedStyle>, bool) {
     if let Some(dark) = os_dark {
         set_color_scheme_dark(dark);
@@ -415,7 +414,7 @@ pub fn cascade_ancestors_with_classes(
     doc: &dom::Document,
     sheets: &[css::Stylesheet],
     id: dom::NodeId,
-    classes: &mut Option<Rc<ClassDependencies>>,
+    classes: &mut Option<Arc<ClassDependencies>>,
 ) -> Option<HashMap<dom::NodeId, ComputedStyle>> {
     cascade_path(doc, sheets, id, false, Some(classes))
 }
@@ -436,7 +435,7 @@ fn cascade_path(
     sheets: &[css::Stylesheet],
     id: dom::NodeId,
     descendants: bool,
-    classes: Option<&mut Option<Rc<ClassDependencies>>>,
+    classes: Option<&mut Option<Arc<ClassDependencies>>>,
 ) -> Option<HashMap<dom::NodeId, ComputedStyle>> {
     if forced_colors_active()
         || id.0 >= doc.len()
@@ -863,7 +862,7 @@ pub(crate) struct Entry {
     pub(crate) order: usize,
     /// Keep the filter inline so rejected candidates never dereference the compiled selector.
     required: [u16; 3],
-    pub(crate) compiled: Rc<Compiled>,
+    pub(crate) compiled: Arc<Compiled>,
 }
 
 /// An index over all UA + author selectors, bucketed most-selective-key-first so a given
@@ -880,7 +879,7 @@ pub(crate) struct SelectorIndex<'a> {
     has_cache: HasCache,
     position_tries: HashMap<&'a str, &'a css::PositionTryRule>,
     pub(crate) rules: Vec<&'a css::Rule>,
-    buckets: Rc<SelectorBuckets>,
+    buckets: Arc<SelectorBuckets>,
 }
 
 impl std::ops::Deref for SelectorIndex<'_> {
@@ -895,8 +894,8 @@ impl std::ops::Deref for SelectorIndex<'_> {
 // :has match cache local to this document traversal.
 #[derive(Default)]
 pub(crate) struct SelectorBuckets {
-    nonlocal: std::cell::OnceCell<NonlocalSelectors>,
-    classes: std::cell::OnceCell<Rc<ClassDependencies>>,
+    nonlocal: OnceLock<NonlocalSelectors>,
+    classes: OnceLock<Arc<ClassDependencies>>,
     pub(crate) by_id: HashMap<String, Vec<Entry>>,
     pub(crate) by_class: HashMap<String, Vec<Entry>>,
     pub(crate) by_type: HashMap<String, Vec<Entry>>,
@@ -931,7 +930,7 @@ impl SelectorBuckets {
             .flatten()
     }
 
-    fn class_dependencies(&self) -> Rc<ClassDependencies> {
+    fn class_dependencies(&self) -> Arc<ClassDependencies> {
         self.classes
             .get_or_init(|| {
                 let mut deps = ClassDependencies::default();
@@ -946,7 +945,7 @@ impl SelectorBuckets {
                 {
                     deps.record(&entry.compiled.selector);
                 }
-                Rc::new(deps)
+                Arc::new(deps)
             })
             .clone()
     }
@@ -957,8 +956,8 @@ impl SelectorBuckets {
 // Declarations, media conditions and matching still use the current document.
 #[derive(Default)]
 struct SelectorCache {
-    entries: Vec<(Rc<str>, Option<Rc<Compiled>>)>,
-    buckets: Option<Rc<SelectorBuckets>>,
+    entries: Vec<(Arc<str>, Option<Arc<Compiled>>)>,
+    buckets: Option<Arc<SelectorBuckets>>,
     counts: Vec<usize>,
     ua_len: usize,
     next: usize,
@@ -966,9 +965,9 @@ struct SelectorCache {
 }
 
 impl SelectorCache {
-    fn compile(&mut self, source: &str) -> Option<Rc<Compiled>> {
+    fn compile(&mut self, source: &str) -> Option<Arc<Compiled>> {
         if self.next >= 32_768 || source.len() > 2 * 1024 * 1024 - self.bytes {
-            return compile_selector(source).map(Rc::new);
+            return compile_selector(source).map(Arc::new);
         }
         self.bytes += source.len();
         let i = self.next;
@@ -978,7 +977,7 @@ impl SelectorCache {
                 return parsed.clone();
             }
         }
-        let parsed = compile_selector(source).map(Rc::new);
+        let parsed = compile_selector(source).map(Arc::new);
         let entry = (source.into(), parsed.clone());
         if i == self.entries.len() {
             self.entries.push(entry);
@@ -992,8 +991,22 @@ impl SelectorCache {
 thread_local! {
     #[cfg(test)]
     static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static PREVIOUS_SELECTORS: std::cell::RefCell<Vec<SelectorCache>> = const { std::cell::RefCell::new(Vec::new()) };
-    static LAST_SELECTORS: std::cell::RefCell<SelectorCache> = std::cell::RefCell::default();
+    static PREVIOUS_SELECTORS: std::cell::RefCell<Vec<Arc<SelectorCache>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static LAST_SELECTORS: std::cell::RefCell<Arc<SelectorCache>> = std::cell::RefCell::default();
+}
+
+/// Immutable selector syntax from a layout pass. The receiving thread still
+/// validates rule order, origin, active media and selector text on every lookup.
+pub struct SelectorSnapshot(Arc<SelectorCache>);
+
+impl SelectorSnapshot {
+    pub fn capture() -> Option<Self> {
+        LAST_SELECTORS.with_borrow(|cache| cache.buckets.as_ref().map(|_| Self(cache.clone())))
+    }
+
+    pub fn install(self) {
+        LAST_SELECTORS.set(self.0);
+    }
 }
 
 #[cfg(test)]
@@ -1121,7 +1134,7 @@ mod selector_cache_tests {
         let second = [css::parse(".foo { color: blue } .baz { width: 3px }")];
         let before = SelectorIndex::build(&ua, &first);
         let after = SelectorIndex::build(&ua, &second);
-        assert!(Rc::ptr_eq(
+        assert!(Arc::ptr_eq(
             &before.by_class["foo"][0].compiled,
             &after.by_class["foo"][0].compiled
         ));
@@ -1146,7 +1159,7 @@ mod selector_cache_tests {
         let grouped = [css::parse(".a { width: 1px } .b, .c { width: 5px }")];
         let before = SelectorIndex::build(&ua, &first);
         let after = SelectorIndex::build(&ua, &edited);
-        assert!(Rc::ptr_eq(&before.buckets, &after.buckets));
+        assert!(Arc::ptr_eq(&before.buckets, &after.buckets));
         assert_eq!(
             after.rules[after.by_class["b"][0].order].declarations[0].1,
             "3px"
@@ -1156,6 +1169,30 @@ mod selector_cache_tests {
         assert_eq!(moved.by_class["b"][0].origin, 1);
         let as_ua = SelectorIndex::build(&grouped[0], &[]);
         assert_eq!(as_ua.by_class["b"][0].origin, 0);
+    }
+
+    #[test]
+    fn worker_reuses_selector_syntax_but_reads_its_own_rules() {
+        let ua = css::Stylesheet::default();
+        let sheets = [css::parse(".shared { width: 12px }")];
+        let original = SelectorIndex::build(&ua, &sheets);
+        let snapshot = SelectorSnapshot::capture().unwrap();
+        let buckets = original.buckets.clone();
+        std::thread::spawn(move || {
+            snapshot.install();
+            let ua = css::Stylesheet::default();
+            let current = [css::parse(".shared { width: 24px }")];
+            let reused = SelectorIndex::build(&ua, &current);
+            assert!(Arc::ptr_eq(&buckets, &reused.buckets));
+            assert_eq!(reused.rules[0].declarations[0].1, "24px");
+            let changed = [css::parse(".different { width: 24px }")];
+            let rebuilt = SelectorIndex::build(&ua, &changed);
+            assert!(!Arc::ptr_eq(&buckets, &rebuilt.buckets));
+            assert!(!rebuilt.by_class.contains_key("shared"));
+        })
+        .join()
+        .unwrap();
+        assert_eq!(original.rules[0].declarations[0].1, "12px");
     }
 
     #[test]
@@ -1171,7 +1208,7 @@ mod selector_cache_tests {
         SelectorIndex::build(&ua, &dynamic);
         let edited = [css::parse(".lead { color: purple }")];
         let again = SelectorIndex::build(&ua, &edited);
-        assert!(Rc::ptr_eq(&first.buckets, &again.buckets));
+        assert!(Arc::ptr_eq(&first.buckets, &again.buckets));
         assert_eq!(again.rules[0].declarations[0].1, "purple");
         assert!(!again.by_class.contains_key("footer"));
     }
@@ -1248,13 +1285,13 @@ impl<'a> SelectorIndex<'a> {
         // compiled syntax. Never cache declarations or DOM match results.
         if !matches(&cache) {
             PREVIOUS_SELECTORS.with_borrow_mut(|recent| {
-                let next = if let Some(i) = recent.iter().position(matches) {
+                let next = if let Some(i) = recent.iter().position(|entry| matches(entry)) {
                     recent.remove(i)
                 } else {
-                    SelectorCache {
+                    Arc::new(SelectorCache {
                         entries: cache.entries.clone(),
                         ..Default::default()
-                    }
+                    })
                 };
                 if cache.buckets.is_some() {
                     if recent.len() == 2 {
@@ -1266,20 +1303,22 @@ impl<'a> SelectorIndex<'a> {
             });
         }
         let buckets = if let Some(previous) = &cache.buckets {
-            Rc::clone(previous)
+            Arc::clone(previous)
         } else {
+            // A miss always creates a private cache before compiling.
+            let cache = Arc::get_mut(&mut cache).expect("new selector cache");
             cache.next = 0;
             cache.bytes = 0;
             let mut built = SelectorBuckets::default();
             for (order, (rule, &n)) in rules.iter().zip(&counts).enumerate() {
                 if n > 0 {
-                    built.add_rule(rule, u8::from(order >= ua.rules.len()), order, &mut cache);
+                    built.add_rule(rule, u8::from(order >= ua.rules.len()), order, cache);
                 }
             }
             cache.entries.truncate(cache.next);
-            let built = Rc::new(built);
+            let built = Arc::new(built);
             cache.buckets = (counts.len() <= 65536 && counts.iter().sum::<usize>() == cache.next)
-                .then(|| Rc::clone(&built));
+                .then(|| Arc::clone(&built));
             cache.counts = if cache.buckets.is_some() {
                 counts
             } else {
