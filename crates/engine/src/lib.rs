@@ -7324,6 +7324,25 @@ mod tests {
     }
 
     #[test]
+    fn light_children_inherit_from_their_assigned_slot() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>x-card::part(control){color:white;--size:57px}x-card > span{display:block;width:var(--size,11px)}</style>
+        <x-card style="color:black"><span>Today</span></x-card><script>
+        const card=document.querySelector('x-card'),day=card.querySelector('span');
+        card.attachShadow({mode:'open'}).innerHTML='<div part="control"><slot></slot></div><slot name="other"></slot>';
+        </script>"#,
+            "slot-inheritance.html",
+            400,
+            300,
+        );
+        assert_eq!(
+            e.console_eval("[getComputedStyle(day).color,day.offsetWidth].join('/')"),
+            "rgb(255, 255, 255)/57"
+        );
+        assert_eq!(e.console_eval("day.setAttribute('slot','other');[getComputedStyle(day).color,day.offsetWidth].join('/')"),"rgb(0, 0, 0)/11");
+    }
+
+    #[test]
     fn shadow_parts_match_the_host_in_the_enclosing_tree() {
         let mut e = load_rendered(
             r#"<!doctype html><style>x-card::part(Panel){width:210px!important}</style><section></section><script>

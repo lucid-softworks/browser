@@ -282,7 +282,12 @@ pub fn restyle_edits(
     }
     let mut updated = HashMap::new();
     for &id in &roots {
-        let parent_id = doc.get(id).parent?;
+        // A changed slot or its ancestors may affect light-DOM children
+        // outside the dirty subtree. Recompute those together.
+        if doc.containing_shadow_root(id).is_some() {
+            return None;
+        }
+        let parent_id = inheritance_parent(doc, id)?;
         let parent = styles.get(&parent_id)?;
         let mut cur = Some(parent_id);
         let mut hidden = false;
@@ -432,6 +437,32 @@ pub fn cascade_branch(
     cascade_path(doc, sheets, id, true, None)
 }
 
+// Inheritance follows the flattened tree. Selector matching continues to
+// use DOM parents, so a slot does not become a selector ancestor.
+fn inheritance_parent(doc: &dom::Document, id: dom::NodeId) -> Option<dom::NodeId> {
+    let parent = doc.get(id).parent?;
+    if !doc.get(id).is_shadow_root {
+        if let Some(root) = shadow_child(doc, parent) {
+            let mut slots = HashMap::new();
+            doc.assign_slots(root, &mut slots);
+            for (slot, children) in slots {
+                if children.contains(&id) {
+                    return Some(slot);
+                }
+            }
+        }
+    }
+    Some(parent)
+}
+
+fn shadow_child(doc: &dom::Document, id: dom::NodeId) -> Option<dom::NodeId> {
+    doc.get(id)
+        .children
+        .iter()
+        .copied()
+        .find(|n| n.0 < doc.len() && doc.get(*n).is_shadow_root)
+}
+
 fn cascade_path(
     doc: &dom::Document,
     sheets: &[css::Stylesheet],
@@ -452,7 +483,7 @@ fn cascade_path(
             return None;
         }
         path.push(current);
-        current = doc.get(current).parent?;
+        current = inheritance_parent(doc, current)?;
     }
     let index = prepare_document(doc, sheets);
     if let Some(classes) = classes {
@@ -1707,9 +1738,40 @@ pub(crate) fn cascade_node(
         .as_ref()
         .map_or((parent, parent_vars), |(s, v)| (s, v));
     let hidden = parent_hidden || computed.display_none;
-    for &child in &node.children {
-        if child.0 < doc.len() {
-            cascade_node(doc, child, ancestors, computed, vars, hidden, index, out);
+    if let Some(root) = shadow_child(doc, id) {
+        // Resolve the receiving slots first, including any slots forwarded
+        // through another host. Borrow each computed style outside the map
+        // while inserting its assigned children's styles.
+        cascade_node(doc, root, ancestors, computed, vars, hidden, index, out);
+        let mut slots = HashMap::new();
+        doc.assign_slots(root, &mut slots);
+        for (slot, children) in slots {
+            if let Some(style) = out.remove(&slot) {
+                for child in children {
+                    cascade_node(
+                        doc,
+                        child,
+                        ancestors,
+                        &style,
+                        &style.custom_props,
+                        hidden || style.display_none,
+                        index,
+                        out,
+                    );
+                }
+                out.insert(slot, style);
+            }
+        }
+        for &child in &node.children {
+            if child.0 < doc.len() && child != root && !out.contains_key(&child) {
+                cascade_node(doc, child, ancestors, computed, vars, hidden, index, out);
+            }
+        }
+    } else {
+        for &child in &node.children {
+            if child.0 < doc.len() {
+                cascade_node(doc, child, ancestors, computed, vars, hidden, index, out);
+            }
         }
     }
     if let Some((style, _)) = resolved {
