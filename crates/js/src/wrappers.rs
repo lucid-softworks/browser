@@ -858,7 +858,12 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
                     }
                 }
                 let metrics = host_get(ctx, "__elemMetrics");
-                let metrics = ctx.invoke(metrics, Value::Undefined, std::slice::from_ref(&id))?;
+                let overflow = matches!(field, "sw" | "sh");
+                let metrics = ctx.invoke(
+                    metrics,
+                    Value::Undefined,
+                    &[id.clone(), Value::Bool(overflow)],
+                )?;
                 let value = if metrics.as_obj().is_some() {
                     ctx.member_get(&metrics, field)?
                 } else if field == "op" {

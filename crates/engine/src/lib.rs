@@ -3274,6 +3274,23 @@ mod tests {
     }
 
     #[test]
+    fn scroll_extents_follow_descendant_edits_between_offset_reads() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}section{width:90px;height:40px;overflow:auto;border:3px solid}</style>
+            <section><div style="width:125px;height:60px"></div></section>"#,
+            "browser_scroll_extents_after_edit.html",
+            320,
+            200,
+        );
+        let read="(()=>{let s=document.querySelector('section');return [s.offsetWidth,s.clientWidth,s.scrollWidth,s.scrollHeight,s.offsetTop,s.scrollWidth].join()})()";
+        assert_eq!(e.console_eval(read), "96,90,125,60,0,125");
+        e.console_eval("document.querySelector('div').style.cssText='width:220px;height:75px'");
+        assert_eq!(e.console_eval(read), "96,90,220,75,0,220");
+        e.console_eval("document.querySelector('div').remove()");
+        assert_eq!(e.console_eval(read), "96,90,90,40,0,90");
+    }
+
+    #[test]
     fn body_scroll_area_excludes_overflow_positioned_outside_it() {
         let mut e = load_rendered(
             r#"<!doctype html><body style="margin:0;height:600px">

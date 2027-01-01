@@ -360,6 +360,7 @@ pub(crate) fn ensure_layout_fresh(state: &HostState) {
             layout::offset_sticky_boxes(&mut root, &mut sticky, styles, scroll);
         }
         *state.hit_regions.borrow_mut() = layout::HitRegions::from_layout(&root, 1.0);
+        state.scroll_extents.borrow_mut().clear();
         let mut rects = state.layout_rects.borrow_mut();
         // Synchronous layout produces unscrolled geometry.
         state.applied_scroll.borrow_mut().clear();

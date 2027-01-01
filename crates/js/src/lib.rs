@@ -187,6 +187,9 @@ struct HostState {
     /// `getBoundingClientRect` / `offsetWidth` / `scrollHeight` etc. The engine recomputes layout;
     /// the worker only serves what was pushed (it cannot reach the engine's layout from here).
     layout_rects: RefCell<HashMap<usize, (f32, f32, f32, f32)>>,
+    /// Overflow depends on both the composed tree and the published layout.
+    /// The DOM revision handles edits between geometry updates.
+    scroll_extents: RefCell<HashMap<dom::NodeId, (u64, f32, f32)>>,
     applied_scroll: RefCell<HashMap<usize, (f32, f32)>>,
     /// The `dom_version` at which `layout_rects` were last valid — either pushed by the engine
     /// (`SessionCmd::SetRects`) or recomputed in-Session ([`forced_layout::ensure_layout_fresh`]).
@@ -337,6 +340,7 @@ impl HostState {
             hit_regions: RefCell::default(),
             inline_fragments: RefCell::default(),
             layout_rects: RefCell::new(HashMap::new()),
+            scroll_extents: RefCell::default(),
             applied_scroll: RefCell::default(),
             // Geometry is stale until the host seeds rectangles or a read forces layout.
             rects_dom_version: Cell::new(u64::MAX),

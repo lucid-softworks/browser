@@ -74,6 +74,7 @@ impl LayoutSnapshot {
         *state.hit_regions.borrow_mut() = self.hit_regions;
         *state.applied_scroll.borrow_mut() = self.applied_scroll;
         {
+            state.scroll_extents.borrow_mut().clear();
             let mut map = state.layout_rects.borrow_mut();
             map.clear();
             for (id, x, y, w, h) in self.rects {
@@ -1523,6 +1524,7 @@ pub(crate) fn session_thread_main(
                 let state = host_state(engine.ctx());
                 *state.inline_fragments.borrow_mut() = geometry.fragments;
                 *state.hit_regions.borrow_mut() = hit_regions;
+                state.scroll_extents.borrow_mut().clear();
                 let mut rects = state.layout_rects.borrow_mut();
                 rects.clear();
                 rects.extend(

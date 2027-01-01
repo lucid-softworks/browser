@@ -1228,14 +1228,13 @@ fn reversed_scroll_axes(style: &style::ComputedStyle) -> ((bool, bool), (bool, b
     ((leftward, upward), placed_from_end)
 }
 
-/// `__elemMetrics(id) -> { ow, oh, ot, ol, op, sw, sh } | null`
+/// `__elemMetrics(id, includeOverflow = true) -> { ow, oh, ot, ol, op, sw, sh } | null`
 ///
 /// Box metrics for `offsetWidth/Height/Top/Left`, `clientWidth/Height`, `scrollWidth/Height`:
-/// - `ow`/`oh` = border-box width/height (offsetWidth/Height; clientWidth/Height ≈ same — we do
-///   not subtract borders/scrollbars).
+/// - `ow`/`oh` = border-box dimensions. Client dimensions exclude borders.
 /// - `ot`/`ol` = layout offsets, `op` = offset parent node id or -1.
 /// - `sw`/`sh` = the union of the element's client box and laid-out descendant border boxes.
-///   The document root / `<html>` / `<body>` use the full document height.
+///   The viewport owner uses the full document height. Omitted for non-scroll getters.
 /// Returns `null` when the node has no laid-out box.
 pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
     let node = arg_node(scope, &args, 0);
@@ -1309,8 +1308,17 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
         && node.is_some_and(|id| {
             id == state.doc.borrow().root() || crate::environment::scroll::viewport_owner(scope, id)
         });
-    let (sw, sh) = if viewport {
+    // Offset and client getters never need a walk of the composed subtree.
+    // Preserve the full result for callers that request all metrics.
+    let overflow = !matches!(args.get(1), Value::Bool(false));
+    let revision = state.dom_version.get();
+    let cached = node.and_then(|id| state.scroll_extents.borrow().get(&id).copied());
+    let (sw, sh) = if !overflow {
+        (0., 0.)
+    } else if viewport {
         (state.doc_width.get().max(w), state.doc_height.get().max(h))
+    } else if let Some((_, width, height)) = cached.filter(|(version, _, _)| *version == revision) {
+        (width, height)
     } else {
         // Count a clipping box itself, then propagate only the axes on which
         // its descendants can still contribute to the owner's scrolling area.
@@ -1472,6 +1480,10 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                     }
                 }
             });
+            state
+                .scroll_extents
+                .borrow_mut()
+                .insert(owner, (revision, width, height));
         }
         (width, height)
     };
@@ -1550,8 +1562,10 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
     put("ct", client_top.round());
     put("ot", ot.round());
     put("ol", ol.round());
-    put("sw", sw.round());
-    put("sh", sh.round());
+    if overflow {
+        put("sw", sw.round());
+        put("sh", sh.round());
+    }
     let _ = scope.member_set(
         &obj,
         "op",
