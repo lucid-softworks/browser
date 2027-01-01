@@ -405,6 +405,7 @@ pub enum WidgetKind {
     /// `<progress>`: a track with a fill = `fraction` (0..=1); `None` = indeterminate (full fill).
     Progress {
         fraction: Option<f32>,
+        native: bool,
     },
     /// `<meter>`: a track with a greenish fill = `fraction` (0..=1).
     Meter {

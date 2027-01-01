@@ -866,6 +866,19 @@ impl Engine {
         valid && self.focus_control(node)
     }
 
+    /// WebDriver sends keyboard input to editable fields and list boxes.
+    pub fn focus_keyboard_control(&mut self, node_id: usize) -> bool {
+        let node = dom::NodeId(node_id);
+        let list = matches!(&self.state, LoadState::Loaded { doc: Some(d), .. }
+            if node_id < d.len() && d.list_box_rows(node).is_some()
+                && !d.control_disabled(node) && !d.disabled_by_fieldset(node));
+        if list {
+            self.focus_control(node)
+        } else {
+            self.focus_text_field(node_id)
+        }
+    }
+
     fn focus_control(&mut self, node: dom::NodeId) -> bool {
         self.sync_script_focus();
         let _host = self.js_context.enter();

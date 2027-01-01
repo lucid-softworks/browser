@@ -148,6 +148,7 @@ struct Column<'a> {
     node: Option<dom::NodeId>,
     group: Option<dom::NodeId>,
     sizing: Option<&'a style::ComputedStyle>,
+    measured_width: Option<f32>,
     background: Option<style::Rgba>,
 }
 
@@ -158,7 +159,9 @@ impl Column<'_> {
             style::SizeConstraint::Px(px) => Some(px),
             _ => available.map(|w| v.resolve(w)),
         };
-        let mut width = available.map_or(s.width, |w| s.resolve_width(w));
+        let mut width = self
+            .measured_width
+            .or_else(|| available.map_or(s.width, |w| s.resolve_width(w)));
         if let Some(max) = s.max_width.and_then(resolve) {
             width = width.map(|w| w.min(max));
         }
@@ -196,6 +199,11 @@ fn columns<'a>(
     let column = |b: &LayoutBox, group: Column<'a>| Column {
         node: b.node,
         group: group.node,
+        measured_width: b.measured_ch_width.or_else(|| {
+            group
+                .measured_width
+                .filter(|_| explicit_width(b, styles).is_none())
+        }),
         sizing: style_of(b, styles)
             .filter(|s| s.resolve_width(0.).is_some() || s.min_width.is_some())
             .or(group.sizing),
@@ -745,8 +753,15 @@ fn column_widths(
         .iter()
         .all(|cell| cell.colspan == 1 && explicit_width(&cell.boxx, styles).is_some());
     let minimum = |cell: &LayoutBox| {
-        let content = cell_min_content_width(cell, styles, measurer)
-            .max(crate::intrinsic::definite_min_border_width(cell, styles));
+        let content = if cell.style.vertical_flow {
+            cell.dimensions
+                .border_box()
+                .width
+                .max(intrinsic_width(cell, styles, measurer))
+        } else {
+            cell_min_content_width(cell, styles, measurer)
+        }
+        .max(crate::intrinsic::definite_min_border_width(cell, styles));
         if constrained {
             return content;
         }
@@ -1242,12 +1257,17 @@ pub(crate) fn layout_table(
     if table_cs.writing_mode != style::WritingMode::HorizontalTb {
         let mode = table_cs.writing_mode;
         for cell in &mut cells {
+            // Column backgrounds follow logical source columns even when
+            // the physical placement is mirrored or the axes transpose.
+            if cell.boxx.style.row_background.is_none() {
+                cell.boxx.style.row_background = columns.get(cell.col).and_then(|c| c.background);
+            }
             let x = if mode.block_reversed() {
                 num_rows - cell.row - cell.rowspan
             } else {
                 cell.row
             };
-            let y = if mode.inline_reversed(table_cs.direction) {
+            let y = if mode.inline_reversed(table_cs.used_direction()) {
                 col_count - cell.col - cell.colspan
             } else {
                 cell.col
@@ -1265,7 +1285,7 @@ pub(crate) fn layout_table(
             boxx,
             cells,
             (num_rows, col_count),
-            (spacing, row_spacing),
+            (row_spacing, spacing),
             ctx,
             styles,
             measurer,
@@ -1287,6 +1307,20 @@ pub(crate) fn layout_table(
             boxx, styles, &origins, &columns, &mut cells, num_rows, col_count,
         );
         content = boxx.dimensions.content;
+    }
+
+    // A vertical cell with a definite inline extent wraps into columns
+    // before its physical width contributes to the horizontal table grid.
+    for cell in &mut cells {
+        let b = &mut cell.boxx;
+        if b.style.vertical_flow && explicit_width(b, styles).is_none() {
+            if let Some(height) = explicit_height(b, styles) {
+                let mut probe = b.clone();
+                probe.dimensions.content.height = height;
+                grow_stack(|| layout_flex_item_contents(&mut probe, ctx, styles, measurer));
+                b.dimensions.content.width = probe.dimensions.content.width;
+            }
+        }
     }
 
     // Total inter-cell + edge spacing consumed horizontally (separated model). `spacing` is 0 when
@@ -1587,6 +1621,10 @@ pub(crate) fn layout_table(
         cell.boxx.dimensions.content.x = cell_left(start, cell_border_w) + m.left + b.left + p.left;
         cell.boxx.dimensions.content.y = grid_top + m.top + b.top + p.top;
         cell.boxx.dimensions.content.width = cw;
+        if cell.boxx.style.vertical_flow {
+            cell.boxx.dimensions.content.height =
+                explicit_height(&cell.boxx, styles).unwrap_or_default();
+        }
         let reusable = can_move_cell_contents(&cell.boxx, styles);
         let mut probe;
         let measured = if reusable {
@@ -1611,9 +1649,7 @@ pub(crate) fn layout_table(
             None
         };
         // Honor an explicit cell height as a floor.
-        let explicit_h = style_of(&cell.boxx, styles)
-            .and_then(|cs| cs.height)
-            .unwrap_or(0.0);
+        let explicit_h = explicit_height(&cell.boxx, styles).unwrap_or(0.0);
         if cell.rowspan == 1 && explicit_h > 0. {
             definite_row[cell.row] = true;
         }

@@ -507,6 +507,12 @@ fn layout_block_beside_floats(
         let fraction = cs.height_pct?;
         if containing.height > 0. {
             Some((fraction * containing.height + cs.height_pct_offset).max(0.))
+        } else if cs.writing_mode != style::WritingMode::HorizontalTb
+            && ctx.parent_flow.0 == style::WritingMode::HorizontalTb
+        {
+            // An orthogonal flow with an indefinite percentage basis
+            // uses the available inline extent of its fallback containing block.
+            Some((fraction * ctx.orthogonal_height + cs.height_pct_offset).max(0.))
         } else if cs.display == style::Display::Table || cs.float != style::Float::None {
             ctx.quirks_table_basis
                 .map(|basis| (fraction * basis + cs.height_pct_offset).max(0.))
@@ -601,6 +607,7 @@ fn layout_block_beside_floats(
     let pb_v = padding.top + padding.bottom + border.top + border.bottom;
     let definite_content_h = explicit_h
         .map(|h| if border_box { (h - pb_v).max(0.0) } else { h })
+        .or_else(|| boxx.select_width.filter(|_| boxx.style.vertical_flow))
         .or_else(|| {
             // An in-flow block parallel to a vertical containing block fills
             // the available inline extent, just as horizontal blocks fill width.
@@ -788,6 +795,19 @@ fn layout_block_beside_floats(
             }
         }
     };
+
+    // An empty vertical block has no columns. Its auto block size is
+    // zero before min/max constraints, even with a definite inline size.
+    if child_ctx.parent_flow.0 != style::WritingMode::HorizontalTb
+        && boxx.node != ctx.document_element
+        && explicit_w.is_none()
+        && boxx.children.is_empty()
+        && !content_hidden
+        && style_of(boxx, styles)
+            .is_some_and(|s| s.display == style::Display::Block && s.aspect_ratio.is_none())
+    {
+        boxx.dimensions.content.width = clamp_width(boxx, 0., containing.width, styles);
+    }
 
     // A definite height (explicit px or resolved percentage, box-sizing already applied) wins over the
     // content-derived height.
@@ -1111,7 +1131,7 @@ fn vertical_block_children(
             continue;
         }
         last_line = None;
-        cursor = floats.clear_to(clear, cursor);
+
         if matches!(child.content, BoxContent::Anonymous) {
             cursor += pending.value();
             pending = CollapsingMargin::default();
@@ -1168,22 +1188,54 @@ fn vertical_block_children(
             (margin.left, margin.right)
         };
         pending.add(start);
-        cursor += pending.value();
+        // Clearance is measured from the hypothetical position after
+        // margin collapse. Applying the margin again would double count it.
+        let hypothetical = cursor + pending.value();
+        let mut block = floats.clear_to(clear, hypothetical);
+        let mut top = 0.;
+        let mut bottom = extent;
+        if !floats.is_empty()
+            && style_of(child, styles).is_some_and(|s| {
+                s.writing_mode != mode
+                    || s.overflow_scrollport
+                    || s.display == style::Display::Table
+            })
+        {
+            loop {
+                (top, bottom) = floats.band(block, border.width.max(1.));
+                if bottom - top >= border.height + margin.top + margin.bottom {
+                    break;
+                }
+                let Some(next) = floats.next_bottom_below(block) else {
+                    break;
+                };
+                block = next;
+            }
+        }
         let x = if rl {
-            content.width - cursor - border.width
+            content.width - block - border.width
         } else {
-            cursor
+            block
         };
         let y = if rtl && content.height > 0. {
-            content.height - margin.bottom - border.height
+            bottom - margin.bottom - border.height
         } else {
-            margin.top
+            top + margin.top
         };
         // Preserve any relative positioning already applied inside layout_block.
         shift_in_flow_box(child, x - margin.left, y - margin.top, false, styles);
         height = height.max(child.dimensions.margin_box().height);
-        cursor += border.width;
-        pending.replace(end);
+        if border.width == 0.
+            && block == hypothetical
+            && child.children.is_empty()
+            && matches!(child.content, BoxContent::Block)
+        {
+            // The two edges of an empty block adjoin both neighbours.
+            pending.add(end);
+        } else {
+            cursor = block + border.width;
+            pending.replace(end);
+        }
     }
     if parent.node.is_some()
         && style_of(parent, styles).is_some_and(|s| {
@@ -1191,7 +1243,9 @@ fn vertical_block_children(
                 && s.width_pct.is_none()
                 && matches!(
                     s.display,
-                    style::Display::Block | style::Display::InlineBlock
+                    style::Display::Block
+                        | style::Display::InlineBlock
+                        | style::Display::TableCaption
                 )
         })
     {
@@ -3063,6 +3117,16 @@ fn layout_position_candidate(
         {
             return anchors.inset(cs, cb, name, args);
         }
+        if expression.to_ascii_lowercase().contains("ch") {
+            let mut metrics = style::math::Metrics::current(cs.font_size);
+            metrics.ch = Some(f64::from(ch_advance(cs, measurer)));
+            let basis = if matches!(name, "left" | "right" | "width") {
+                cb.width
+            } else {
+                cb.height
+            };
+            return metrics.length(expression, Some(basis));
+        }
         style::eval_with_container_height(expression, cs.font_size, Some(ctx.query_height))
     };
     let inset_left = deferred("left")
@@ -3598,16 +3662,22 @@ pub(crate) fn apply_positioned_offset(
         };
         (dx, dy)
     } else {
-        // The containing block's direction decides which horizontal
-        // inset wins when relative positioning is overconstrained.
-        let dx = if ctx.parent_flow.1 == style::Direction::Rtl {
-            right.map(|r| -r).or(left)
-        } else {
-            left.or_else(|| right.map(|r| -r))
+        // The containing block's logical start side wins on each
+        // overconstrained axis, independent of the child's direction.
+        let (mode, direction) = ctx.parent_flow;
+        let (block, inline) = mode.start_edges(direction);
+        let offset = |near: Option<f32>, far: Option<f32>, edge| {
+            let far = far.map(|v| -v);
+            if block == edge || inline == edge {
+                far.or(near)
+            } else {
+                near.or(far)
+            }
+            .unwrap_or_default()
         };
         (
-            dx.unwrap_or(0.0),
-            top.or_else(|| bottom.map(|b| -b)).unwrap_or(0.0),
+            offset(left, right, style::EdgeSide::Right),
+            offset(top, bottom, style::EdgeSide::Bottom),
         )
     };
     if dx != 0.0 || dy != 0.0 {

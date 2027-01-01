@@ -1243,7 +1243,7 @@ pub(crate) fn prim_detach_array_buffer(scope: &mut Ctx, args: NativeArgs, rv: &m
 
 /// CSSOM View measures scrollable overflow from the start of each flow
 /// axis. Flex reversals flip the main and cross axes independently.
-fn reversed_scroll_axes(style: &style::ComputedStyle) -> ((bool, bool), (bool, bool)) {
+pub(crate) fn reversed_scroll_axes(style: &style::ComputedStyle) -> ((bool, bool), (bool, bool)) {
     use style::{Display, EdgeSide, FlexDirection, FlexWrap, WritingMode};
     let (block, inline) = style.writing_mode.start_edges(style.direction);
     let mut leftward = matches!(block, EdgeSide::Right) || matches!(inline, EdgeSide::Right);
@@ -1392,6 +1392,17 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                     )
                 });
                 let padding = container.map(|s| s.padding).unwrap_or_default();
+                if let (Some(cs), dom::NodeData::Element(el)) = (container, &doc.get(owner).data) {
+                    if el.tag == "input" && dom::is_editable_text_field(doc, owner) {
+                        let text = environment::input::value(el);
+                        let advance = crate::forced_layout::editor_advance(cs, &text);
+                        if cs.writing_mode == style::WritingMode::HorizontalTb {
+                            width = width.max(advance + padding.left + padding.right);
+                        } else {
+                            height = height.max(advance + padding.top + padding.bottom);
+                        }
+                    }
+                }
                 // Walk the same composed children as layout. A slotted
                 // card can extend its inner scroller but must not bypass
                 // the clipping boundary on its way to the host.

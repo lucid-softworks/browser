@@ -1146,6 +1146,11 @@ impl<'a> Parser<'a> {
                 );
                 self.close_p_in_button_scope();
             }
+            // A new row group ends any current cell, row and row group.
+            // The nearest table bounds this operation even inside a cell.
+            "thead" | "tbody" | "tfoot" => {
+                self.close_to(&["thead", "tbody", "tfoot"], &["table", "template", "html"])
+            }
             // Cell and row end tags are optional. Stop at the current table
             // so starting a nested row cannot close its enclosing cell.
             "td" | "th" => self.close_to(
@@ -2282,6 +2287,24 @@ mod tests {
         let row = children(&doc, parts[1])[0];
         assert_eq!(tag_of(&doc, row), "tr");
         assert_eq!(tag_of(&doc, children(&doc, row)[0]), "td");
+    }
+
+    #[test]
+    fn row_group_start_closes_the_previous_group_and_its_open_cell() {
+        let doc = parse(
+            "<table><thead><tr><td>A<tfoot><tr><td>B<tbody><tr><td>C<tbody><tr><td>D</table>",
+        );
+        let table = children(&doc, body_of(&doc))[0];
+        let parts = children(&doc, table);
+        assert_eq!(
+            parts.iter().map(|&id| tag_of(&doc, id)).collect::<Vec<_>>(),
+            ["thead", "tfoot", "tbody", "tbody"]
+        );
+        for group in parts {
+            let row = children(&doc, group)[0];
+            assert_eq!(tag_of(&doc, row), "tr");
+            assert_eq!(children(&doc, row).len(), 1);
+        }
     }
 
     #[test]

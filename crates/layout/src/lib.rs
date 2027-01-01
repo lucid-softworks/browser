@@ -219,7 +219,7 @@ fn layout_flow(
         (None, None)
     };
     let principal_flow = principal
-        .map(|cs| (cs.writing_mode, cs.direction))
+        .map(|cs| (cs.writing_mode, cs.used_direction()))
         .unwrap_or((style::WritingMode::HorizontalTb, style::Direction::Ltr));
     let initial_flow = principal
         .or_else(|| root.children.iter().find_map(|b| style_of(b, styles)))
@@ -5963,6 +5963,39 @@ mod tests {
             let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
             assert_eq!(rect_of(&root, first).x, first_x, "{flow:?}");
             assert_eq!(rect_of(&root, next).x, next_x, "{flow:?}");
+        }
+    }
+
+    #[test]
+    fn vertical_floats_pack_then_wrap_toward_block_end() {
+        for (mode, delta) in [("vertical-rl", -40.), ("vertical-lr", 40.)] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                parent,
+                "style",
+                &format!("width:100px;height:90px;writing-mode:{mode}"),
+            );
+            let children: Vec<_> = (0..3)
+                .map(|_| {
+                    let child = doc.append_element(parent, "div");
+                    set_attr(
+                        &mut doc,
+                        child,
+                        "style",
+                        "float:left;width:40px;height:40px",
+                    );
+                    child
+                })
+                .collect();
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let first = rect_of(&root, children[0]);
+            let second = rect_of(&root, children[1]);
+            let third = rect_of(&root, children[2]);
+            assert_eq!((second.x, second.y), (first.x, first.y + 40.));
+            assert_eq!((third.x, third.y), (first.x + delta, first.y));
         }
     }
 

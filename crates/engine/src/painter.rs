@@ -681,25 +681,36 @@ pub(crate) fn paint_box_opacity(
             // glyphs. Line height changes the half-leading, not the extent
             // of an inline's background, padding or border.
             let natural = b.style.normal_text_height.unwrap_or(b.style.font_size);
-            if let Some(height) = b.style.line_height {
-                // Use the same strut as the normal baseline. A named
-                // face includes its own leading, while the platform
-                // fallback uses the em box. Extra CSS leading is split
-                // equally above and below the painted content.
-                let strut = if b.style.normal_text_height.is_some()
-                    && fonts.family_face(b.style.font_family.as_deref()).is_some()
-                {
-                    natural
-                } else {
-                    b.style.font_size
-                };
-                border.y += (height - strut) * 0.5;
-            }
-            border.height += natural - b.dimensions.content.height;
-            // Use shared horizontal edges for adjacent inline backgrounds.
-            if axis && xf.a == 1. && b.style.background_color.is_some() {
-                let (x, _) = xf.apply(border.x, border.y);
-                border.width = (x + border.width).round() - x.round();
+            if b.style.vertical_flow {
+                // Half-leading belongs to the cross axis. Preserve the full
+                // inline advance even for a sideways run spanning many glyphs.
+                border.x += (b.dimensions.content.width - natural) * 0.5;
+                border.width += natural - b.dimensions.content.width;
+                if axis && xf.d == 1. && b.style.background_color.is_some() {
+                    let (_, y) = xf.apply(border.x, border.y);
+                    border.height = (y + border.height).round() - y.round();
+                }
+            } else {
+                if let Some(height) = b.style.line_height {
+                    // Use the same strut as the normal baseline. A named
+                    // face includes its own leading, while the platform
+                    // fallback uses the em box. Extra CSS leading is split
+                    // equally above and below the painted content.
+                    let strut = if b.style.normal_text_height.is_some()
+                        && fonts.family_face(b.style.font_family.as_deref()).is_some()
+                    {
+                        natural
+                    } else {
+                        b.style.font_size
+                    };
+                    border.y += (height - strut) * 0.5;
+                }
+                border.height += natural - b.dimensions.content.height;
+                // Use shared horizontal edges for adjacent inline backgrounds.
+                if axis && xf.a == 1. && b.style.background_color.is_some() {
+                    let (x, _) = xf.apply(border.x, border.y);
+                    border.width = (x + border.width).round() - x.round();
+                }
             }
         }
         if b.style.is_table_cell && axis && xf.a == 1. && xf.d == 1. {
@@ -1156,7 +1167,12 @@ pub(crate) fn paint_box_opacity(
             // would mis-render any web-font text (e.g. a fallback face whose 'F' glyph spells PASS).
             let font = fonts
                 .pick(b.style.font_family.as_deref(), b.style.font_weight)
-                .with_kerning(b.style.kerning);
+                .with_kerning(b.style.kerning)
+                .with_combination(
+                    b.style.vertical_flow
+                        && b.glyph_rotation == layout::GlyphRotation::None
+                        && b.style.text_combine_upright != style::TextCombineUpright::None,
+                );
             let (dx, dy) = xf.apply(content.x, content.y);
             if dy < clip_bottom {
                 // Scale font size by the affine's average linear magnitude so scale() enlarges text.
@@ -2546,7 +2562,22 @@ pub(crate) fn paint_widget(
         }
         layout::WidgetKind::Progress { .. } | layout::WidgetKind::Meter { .. } => {
             let (frac, color) = match kind {
-                layout::WidgetKind::Progress { fraction } => (
+                layout::WidgetKind::Progress {
+                    fraction,
+                    native: false,
+                } => (
+                    fraction.unwrap_or(1.),
+                    Color {
+                        r: 0,
+                        g: 128,
+                        b: 0,
+                        a,
+                    },
+                ),
+                layout::WidgetKind::Progress {
+                    fraction,
+                    native: true,
+                } => (
                     fraction.unwrap_or(1.),
                     Color {
                         r: 36,
@@ -2566,7 +2597,11 @@ pub(crate) fn paint_widget(
                 ),
                 _ => unreachable!(),
             };
-            let radius = (block as f32 / 2.).min(6.);
+            let radius = if matches!(kind, layout::WidgetKind::Progress { native: false, .. }) {
+                0.
+            } else {
+                (block as f32 / 2.).min(6.)
+            };
             fb.fill_round_rect(
                 r,
                 radius,

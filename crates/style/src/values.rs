@@ -574,6 +574,7 @@ pub struct ComputedStyle {
     pub max_height_ch: Option<f32>,
     pub max_width_ch: Option<f32>,
     pub margin_ch: [f32; 4],
+    pub padding_ch: [f32; 4],
     /// Percentage points, in top, right, bottom, left order.
     pub margin_pct: [Option<f32>; 4],
     pub margin_math: Option<Box<math::MarginExpressions>>,
@@ -728,6 +729,7 @@ pub struct ComputedStyle {
     pub line_height: Option<f32>,
     /// Unitless values inherit as a ratio, even through a zero-sized font.
     pub line_height_ratio: Option<f32>,
+    pub line_height_ch: Option<f32>,
     /// `-webkit-line-clamp` line count (`None` = unset). Truncates the box to N lines; here used so a
     /// clamped box's *last* baseline comes from its Nth line rather than its true final line.
     pub line_clamp: Option<u32>,

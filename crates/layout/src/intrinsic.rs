@@ -264,7 +264,7 @@ pub(crate) fn intrinsic_width_for(
     if let Some(w) = boxx.editor_width(measurer) {
         return w + edges;
     }
-    if let Some(width) = boxx.select_width {
+    if let Some(width) = boxx.select_width.filter(|_| !boxx.style.vertical_flow) {
         return edges + width;
     }
 

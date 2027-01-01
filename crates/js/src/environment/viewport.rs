@@ -389,6 +389,7 @@ pub(super) fn scroll(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
             state.viewport_scroll_x.set(target);
             crate::set_pending_scroll_x(target);
         } else {
+            host_state(ctx).viewport_scroll_y.set(target);
             set_pending_scroll(target);
         }
     }

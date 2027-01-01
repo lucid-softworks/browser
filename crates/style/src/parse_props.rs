@@ -152,11 +152,13 @@ pub(crate) fn apply_padding(style: &mut ComputedStyle, prop: &str, val: &str) {
     let px = &mut style.padding;
     let pct = &mut style.padding_pct;
     for (i, side) in sides.iter().enumerate() {
-        let value = values[if i == 3 && parts.len() == 3 {
+        let index = if i == 3 && parts.len() == 3 {
             1
         } else {
             i % parts.len()
-        }];
+        };
+        let value = values[index];
+        style.padding_ch[*side] = ch_count(&parts[index]).unwrap_or(0.);
         match side {
             0 => (px.top, pct.top) = value,
             1 => (px.right, pct.right) = value,

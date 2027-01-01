@@ -174,9 +174,11 @@ impl Paragraph {
                 InlineItem::Word {
                     text: word,
                     leads_space,
+                    style,
                     ..
                 } => {
                     *leads_space = space.is_some();
+                    let upright = style.text_orientation == Some(style::TextOrientation::Upright);
                     word.retain(|c| {
                         if matches!(c, '\u{2066}'..='\u{2069}') {
                             boundary = Some(text.len());
@@ -184,7 +186,9 @@ impl Paragraph {
                         if !control(c) {
                             offsets.push((text.len(), space.take(), boundary.take()));
                         }
-                        text.push(c);
+                        // Only the bidi resolution buffer uses the forced
+                        // strong L class. The source glyphs remain unchanged.
+                        text.push(if upright && !control(c) { 'A' } else { c });
                         !control(c)
                     });
                 }
@@ -225,13 +229,14 @@ impl Paragraph {
         &mut self,
         items: &mut Vec<(InlineItem, f32)>,
         measurer: &dyn TextMeasurer,
+        vertical: bool,
     ) -> f32 {
         let mirror = CodePointMapData::<BidiMirroringGlyph>::new();
         let mut pieces = Vec::new();
         let mut levels = Vec::new();
         let mut logical_x = 0.;
         for (item, off) in items.drain(..) {
-            let width = item.line_metrics(measurer, self.rtl_override).0;
+            let width = item.line_metrics(measurer, self.rtl_override, vertical).0;
             let leading = if let InlineItem::Word { leading, .. } = &item {
                 *leading
             } else {

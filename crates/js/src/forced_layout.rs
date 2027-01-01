@@ -81,6 +81,25 @@ struct Measurer<'a> {
     fonts: &'a FontCache,
 }
 
+/// Single-line editors have anonymous value text, so its inline overflow
+/// is absent from the DOM descendant rectangles used by CSSOM View.
+pub(crate) fn editor_advance(cs: &style::ComputedStyle, text: &str) -> f32 {
+    let fallback = Measurer {
+        primary: crate::host_context::font(),
+        fonts: font_cache(),
+    };
+    let page = crate::host_context::page_measurer();
+    let font = page
+        .as_deref()
+        .map_or(&fallback as &dyn layout::TextMeasurer, |m| m);
+    font.text_width(
+        text,
+        cs.font_size,
+        cs.font_weight,
+        cs.font_family.as_deref(),
+    ) + cs.letter_spacing * text.chars().count() as f32
+}
+
 struct FontSlot {
     path: &'static str,
     font: OnceLock<Option<fontdue::Font>>,

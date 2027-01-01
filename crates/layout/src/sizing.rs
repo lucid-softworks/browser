@@ -58,7 +58,7 @@ impl Ctx<'_> {
     ) -> Self {
         if let Some(cs) = style_of(parent, styles) {
             if parent.node != self.document_element {
-                self.parent_flow = (cs.writing_mode, cs.direction);
+                self.parent_flow = (cs.writing_mode, cs.used_direction());
             }
             if cs.position != style::Position::Static || captures_fixed(cs) {
                 self.positioned_flow = self.parent_flow;
@@ -432,7 +432,7 @@ pub(crate) fn text_align_of(
 ) -> TextAlignLocal {
     match node
         .and_then(|n| styles.get(&n))
-        .map(|cs| cs.text_align.resolve(cs.direction))
+        .map(|cs| cs.text_align.resolve(cs.used_direction()))
     {
         Some(style::TextAlign::Center | style::TextAlign::LegacyCenter) => TextAlignLocal::Center,
         Some(style::TextAlign::Right | style::TextAlign::LegacyRight) => TextAlignLocal::Right,

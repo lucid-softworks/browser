@@ -743,6 +743,7 @@ fn apply_font_shorthand_with_size(
             }
         }
         style.line_height_ratio = parent.line_height_ratio;
+        style.line_height_ch = parent.line_height_ch;
         style.line_height = parent
             .line_height_ratio
             .map(|r| r * used_size.unwrap_or(parent.font_size))
@@ -768,6 +769,7 @@ fn apply_font_shorthand_with_size(
         }
         style.line_height = None;
         style.line_height_ratio = None;
+        style.line_height_ch = None;
         return;
     }
 
@@ -791,6 +793,7 @@ fn apply_font_shorthand_with_size(
             }
         }
         style.line_height = parse_line_height(&f.line_height, used_size.unwrap_or(size));
+        style.line_height_ch = ch_count(&f.line_height);
         style.line_height_ratio = line_height_ratio(&f.line_height, used_size.unwrap_or(size));
     }
 }
@@ -1936,6 +1939,7 @@ fn inherit_spacing(style: &mut ComputedStyle, parent: &ComputedStyle, prop: &str
         if kind == "padding" {
             copy(&mut style.padding, parent.padding);
             copy(&mut style.padding_pct, parent.padding_pct);
+            style.padding_ch[side] = parent.padding_ch[side];
             continue;
         }
         copy(&mut style.margin, parent.margin);
@@ -2170,6 +2174,14 @@ pub(crate) fn apply_declaration(
             || (matches!(prop, "width" | "height")
                 && (val == "stretch" || val.starts_with("anchor-size(")))
         {
+            style.extra_properties.insert(prop.into(), val.into());
+        } else if matches!(prop, "left" | "right" | "top" | "bottom")
+            && val.to_ascii_lowercase().contains("ch")
+            && math::Metrics::current(style.font_size)
+                .length(val, Some(100.))
+                .is_some()
+        {
+            // Preserve font-relative insets until the selected face is known.
             style.extra_properties.insert(prop.into(), val.into());
         } else if val.to_ascii_lowercase().contains("cqh") {
             if eval_with_container_height(val, style.font_size, Some(100.0)).is_none() {
@@ -3207,6 +3219,20 @@ pub(crate) fn apply_declaration(
                 _ => return,
             };
             style.extra_properties.insert(prop.to_string(), value);
+        }
+        "appearance" | "-webkit-appearance" => {
+            let value = match val.trim().to_ascii_lowercase().as_str() {
+                "none" | "initial" | "unset" => "none",
+                "auto" => "auto",
+                "inherit" => parent
+                    .extra_properties
+                    .get("appearance")
+                    .map_or("none", String::as_str),
+                _ => return,
+            };
+            style
+                .extra_properties
+                .insert("appearance".into(), value.into());
         }
         "text-orientation" => {
             style.text_orientation = match val.trim().to_ascii_lowercase().as_str() {
@@ -4384,9 +4410,11 @@ pub(crate) fn apply_declaration(
             "normal" | "initial" => {
                 style.line_height = None;
                 style.line_height_ratio = None;
+                style.line_height_ch = None;
             }
             "inherit" | "unset" => {
                 style.line_height_ratio = parent.line_height_ratio;
+                style.line_height_ch = parent.line_height_ch;
                 style.line_height = parent
                     .line_height_ratio
                     .map(|r| r * style.font_size)
@@ -4396,7 +4424,16 @@ pub(crate) fn apply_declaration(
                 if let Some(px) =
                     parse_line_height(v, style.font_size).filter(|n| n.is_finite() && *n >= 0.)
                 {
-                    style.line_height = Some(px);
+                    let upright = matches!(
+                        style.writing_mode,
+                        WritingMode::VerticalRl | WritingMode::VerticalLr
+                    ) && style.text_orientation == TextOrientation::Upright;
+                    style.line_height = Some(
+                        ch_count(v)
+                            .filter(|_| upright)
+                            .map_or(px, |n| n * style.font_size),
+                    );
+                    style.line_height_ch = ch_count(v);
                     style.line_height_ratio = line_height_ratio(v, style.font_size);
                 }
             }

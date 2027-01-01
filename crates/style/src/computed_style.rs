@@ -66,6 +66,7 @@ impl Default for ComputedStyle {
             max_height_ch: None,
             max_width_ch: None,
             margin_ch: [0.; 4],
+            padding_ch: [0.; 4],
             margin_pct: [None; 4],
             margin_math: None,
             aspect_ratio_set: false,
@@ -144,6 +145,7 @@ impl Default for ComputedStyle {
             grid_row: None,
             line_height: None,
             line_height_ratio: None,
+            line_height_ch: None,
             line_clamp: None,
             text_transform: TextTransform::None,
             letter_spacing: 0.0,
@@ -316,6 +318,21 @@ impl ComputedStyle {
     /// Binary fallback for renderers without a variable font.
     pub fn is_bold(&self) -> bool {
         self.font_weight >= 600.
+    }
+
+    /// Upright vertical text has a strong left-to-right used direction.
+    /// Keep the computed direction for inheritance and CSSOM serialization.
+    pub fn used_direction(&self) -> Direction {
+        if self.text_orientation == TextOrientation::Upright
+            && matches!(
+                self.writing_mode,
+                WritingMode::VerticalLr | WritingMode::VerticalRl
+            )
+        {
+            Direction::Ltr
+        } else {
+            self.direction
+        }
     }
 
     /// Physical edge indices (top, right, bottom, left) in logical order.
