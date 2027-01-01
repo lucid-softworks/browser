@@ -150,6 +150,9 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     if name == "will-change" {
         return will_change(v);
     }
+    if matches!(name, "grid" | "grid-template") {
+        return style::expand_grid(name, value).is_some();
+    }
     if matches!(name, "grid-area" | "grid-row" | "grid-column") {
         return shorthand::grid::expand(name, value).is_some();
     }

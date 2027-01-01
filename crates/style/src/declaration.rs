@@ -3689,29 +3689,17 @@ pub(crate) fn apply_declaration(
             style.extra_properties.insert(prop.into(), computed);
         }
         "grid-template" | "grid" => {
-            if let Some((rows, cols)) = val.split_once('/') {
-                let c = parse_track_list_fs(cols, style.font_size);
-                let r = if rows.trim_start().starts_with(['"', '\'']) {
-                    let Some((areas, tracks)) = template_areas(rows, true) else {
-                        return;
-                    };
-                    if areas.columns != c.len() {
-                        return;
-                    }
-                    style.grid_areas = Some(areas.into());
-                    tracks
-                } else {
-                    style.grid_areas = None;
-                    parse_track_list_fs(rows, style.font_size)
-                };
-                if !r.is_empty() {
-                    style.grid_patterns[1] = None;
-                    style.grid_template_rows = r;
-                }
-                if !c.is_empty() {
-                    style.grid_patterns[0] = None;
-                    style.extra_properties.remove("grid-template-columns");
-                    style.grid_template_columns = c;
+            if let Some(fields) = crate::expand_grid(prop, val) {
+                for (key, field) in crate::GRID_KEYS.iter().zip(fields) {
+                    apply_declaration(
+                        style,
+                        key,
+                        &field,
+                        parent,
+                        current_color,
+                        inherited_color,
+                        base,
+                    );
                 }
             }
         }

@@ -941,6 +941,11 @@ impl ComputedStyle {
                 Some(InsetValue::Auto) => "normal".into(),
                 Some(value) => value.serialize_specified(),
             },
+            "grid" | "grid-template" => {
+                let count = if name == "grid" {6} else {3};
+                let values=crate::GRID_KEYS[..count].iter().map(|k|self.get_property(k)).collect::<Vec<_>>();
+                crate::serialize_grid(&values.iter().map(String::as_str).collect::<Vec<_>>())
+            }
             "grid-auto-flow" => "row".into(),
             "grid-area" | "grid-row" | "grid-column" => crate::grid_lines::shorthand(self,&name),
             "grid-row-start" | "grid-row-end" | "grid-column-start" | "grid-column-end" => "auto".into(),
