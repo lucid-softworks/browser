@@ -8,15 +8,22 @@ pub(crate) struct FontMeasurer<'a> {
     pub(crate) faces: &'a std::collections::HashMap<String, SystemFont>,
 }
 
-impl layout::TextMeasurer for FontMeasurer<'_> {
-    fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
+impl FontMeasurer<'_> {
+    fn measure_width(
+        &self,
+        text: &str,
+        px: f32,
+        weight: f32,
+        family: Option<&str>,
+        kerning: bool,
+    ) -> f32 {
         let font = Fonts {
             system: self.font,
             faces: self.faces,
         }
-        .pick(family, weight);
-        // Synthetic bold overpaints the same run at an offset. It changes ink
-        // bounds, not advances. Real weight axes are handled by the font.
+        .pick(family, weight)
+        .with_kerning(kerning);
+        // RunFont accounts for both synthetic strokes and real weight axes.
         let mut total = 0.;
         font::emoji::runs(text, |text, emoji| {
             if emoji.is_some() {
@@ -39,6 +46,50 @@ impl layout::TextMeasurer for FontMeasurer<'_> {
                 });
         });
         total
+    }
+}
+
+impl layout::TextMeasurer for FontMeasurer<'_> {
+    fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
+        self.measure_width(text, px, weight, family, true)
+    }
+
+    fn unkerned_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
+        self.measure_width(text, px, weight, family, false)
+    }
+
+    fn normal_font_extents(
+        &self,
+        text: &str,
+        px: f32,
+        weight: f32,
+        family: &str,
+    ) -> Option<(f32, f32)> {
+        Fonts {
+            system: self.font,
+            faces: self.faces,
+        }
+        .pick(Some(family), weight)
+        .normal_extents(text, px)
+    }
+
+    fn line_baseline(&self, px: f32, family: Option<&str>, height: Option<f32>) -> f32 {
+        Fonts {
+            system: self.font,
+            faces: self.faces,
+        }
+        .pick(family, 400.)
+        .line_baseline("", px, height)
+    }
+
+    fn normal_descent(&self, px: f32, family: Option<&str>) -> f32 {
+        Fonts {
+            system: self.font,
+            faces: self.faces,
+        }
+        .family_face(family)
+        .unwrap_or(self.font)
+        .normal_descent(px)
     }
 
     fn font_extents(&self, px: f32, family: Option<&str>) -> Option<(f32, f32)> {
@@ -172,6 +223,45 @@ impl layout::TextMeasurer for PageMeasurer {
         })
     }
 
+    fn unkerned_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
+        FontMeasurer {
+            font: &self.font,
+            faces: &self.faces,
+        }
+        .unkerned_width(text, px, weight, family)
+    }
+
+    fn normal_font_extents(
+        &self,
+        text: &str,
+        px: f32,
+        weight: f32,
+        family: &str,
+    ) -> Option<(f32, f32)> {
+        Fonts {
+            system: &self.font,
+            faces: &self.faces,
+        }
+        .pick(Some(family), weight)
+        .normal_extents(text, px)
+    }
+
+    fn line_baseline(&self, px: f32, family: Option<&str>, height: Option<f32>) -> f32 {
+        FontMeasurer {
+            font: &self.font,
+            faces: &self.faces,
+        }
+        .line_baseline(px, family, height)
+    }
+
+    fn normal_descent(&self, px: f32, family: Option<&str>) -> f32 {
+        FontMeasurer {
+            font: &self.font,
+            faces: &self.faces,
+        }
+        .normal_descent(px, family)
+    }
+
     fn font_extents(&self, px: f32, family: Option<&str>) -> Option<(f32, f32)> {
         FontMeasurer {
             font: &self.font,
@@ -263,7 +353,12 @@ pub(crate) fn translate_scroll_descendants(
     dx: f32,
     dy: f32,
 ) -> bool {
-    if b.node == Some(node) {
+    if b.node == Some(node)
+        || b.style
+            .extras
+            .as_ref()
+            .is_some_and(|e| e.scroll_owner == Some(node))
+    {
         if let Some((_, offset)) = b
             .style
             .extras
@@ -277,12 +372,12 @@ pub(crate) fn translate_scroll_descendants(
         }
         return true;
     }
+    // A scrollport can own both block and foreground paint fragments.
+    let mut changed = false;
     for child in &mut b.children {
-        if translate_scroll_descendants(child, node, dx, dy) {
-            return true;
-        }
+        changed |= translate_scroll_descendants(child, node, dx, dy);
     }
-    false
+    changed
 }
 
 /// Use the same ownership boundaries as the DOM collections and layout.
@@ -427,6 +522,7 @@ pub(crate) struct TextRun {
     pub(crate) text: String,
     pub(crate) font_size: f32,
     pub(crate) letter_spacing: f32,
+    pub(crate) word_spacing: f32,
     /// The originating element's node id (text boxes carry their element, not the text node), for
     /// mapping a programmatic (`getSelection()`) selection's element boundaries to painted runs.
     pub(crate) node: Option<dom::NodeId>,
@@ -445,6 +541,7 @@ pub(crate) fn collect_text_runs(root: &layout::LayoutBox) -> Vec<TextRun> {
                     text: s.clone(),
                     font_size: b.style.font_size,
                     letter_spacing: b.style.letter_spacing,
+                    word_spacing: b.style.word_spacing,
                     node: b.node,
                 });
             }
@@ -464,7 +561,13 @@ pub(crate) fn char_index_in_run(run: &TextRun, font: &SystemFont, x: f32) -> usi
     let px = run.font_size;
     let mut pen = run.rect.x;
     for (i, ch) in run.text.chars().enumerate() {
-        let adv = font.advance(ch, px) + run.letter_spacing;
+        let adv = font.advance(ch, px)
+            + run.letter_spacing
+            + if matches!(ch, ' ' | '\u{a0}') {
+                run.word_spacing
+            } else {
+                0.
+            };
         // Click lands in this glyph's first half -> caret before it; second half -> after it.
         if x < pen + adv * 0.5 {
             return i;
@@ -634,7 +737,20 @@ pub(crate) fn scale_layout_tree(b: &mut layout::LayoutBox, s: f32) {
         *height *= s;
     }
     b.style.font_size *= s;
+    if let Some(height) = &mut b.style.normal_text_height {
+        *height *= s;
+    }
     b.style.letter_spacing *= s;
+    b.style.word_spacing *= s;
+    if let style::VerticalAlign::Raise(value) = &mut b.style.vertical_align {
+        *value *= s;
+    }
+    if let Some(offset) = &mut b.style.underline_style.offset {
+        *offset *= s;
+    }
+    if let Some(thickness) = &mut b.style.underline_style.thickness {
+        *thickness *= s;
+    }
     if let Some(lh) = b.style.line_height.as_mut() {
         *lh *= s;
     }
@@ -736,7 +852,7 @@ pub(crate) fn compute_initial_rects(
         .collect();
     collect_canvas_intrinsics(doc, &mut intrinsic_sizes);
     let (computed, _root_scheme_dark) = style::cascade_with_root_scheme(doc, styles, is_dark);
-    let vector_ratios = vector_image_ratios(images);
+    let vector_sizes = vector_image_sizes(images);
     let mut root = layout::layout_document_with_images(
         doc,
         &computed,
@@ -744,9 +860,9 @@ pub(crate) fn compute_initial_rects(
         vh,
         &measurer,
         layout::ImageMetrics {
-            generated: &Default::default(),
             sizes: &intrinsic_sizes,
-            vector_ratios: &vector_ratios,
+            generated: &HashMap::new(),
+            vector_sizes: &vector_sizes,
         },
         None,
     );
@@ -788,9 +904,9 @@ pub(crate) fn compute_initial_rects(
         rects: rect_list,
         applied_scroll: HashMap::new(),
         naturals,
+        vector_sizes,
         generated_sizes: HashMap::new(),
         animation_samples: HashMap::new(),
-        vector_ratios,
         insets: inset_list,
         margins: margin_list,
         grid_tracks,
@@ -877,6 +993,88 @@ fn secure_backgrounds_upgrade_only_matching_origins() {
         background_request_url("http://example.org/", "tile.png").as_deref(),
         Some("http://example.org/tile.png")
     );
+}
+
+/// Generated content needs its natural size before line breaking. Keep each
+/// pseudo and marker distinct from the element's own replaced image.
+pub(crate) fn load_generated_images(
+    doc: &dom::Document,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    base: &str,
+    font: Option<&SystemFont>,
+    cache: &RasterCache,
+    sources: &mut HashMap<String, ImageSource>,
+) -> GeneratedImages {
+    use layout::BoxOrigin;
+    let mut requests = HashMap::<String, Vec<BoxOrigin>>::new();
+    for (&id, cs) in styles {
+        if cs.display_none {
+            continue;
+        }
+        let replacement = cs.content_image_url();
+        let before = cs.before.as_deref().filter(|s| !s.display_none);
+        let after = cs.after.as_deref().filter(|s| !s.display_none);
+        let marker = if cs.is_list_item() {
+            cs.list_style_image_url()
+        } else {
+            None
+        };
+        if replacement.is_none() && before.is_none() && after.is_none() && marker.is_none() {
+            continue;
+        }
+        let mut parent = doc.get(id).parent;
+        while let Some(p) = parent {
+            if styles.get(&p).is_some_and(|s| s.display_none) {
+                break;
+            }
+            parent = doc.get(p).parent;
+        }
+        if parent.is_some() {
+            continue;
+        }
+        if let Some(url) = replacement {
+            requests
+                .entry(url)
+                .or_default()
+                .push(BoxOrigin::Element(id));
+        }
+        for (pseudo, is_before) in [(before, true), (after, false)] {
+            let Some(pseudo) = pseudo else { continue };
+            let origin = |index| {
+                if is_before {
+                    BoxOrigin::BeforeImage(id, index)
+                } else {
+                    BoxOrigin::AfterImage(id, index)
+                }
+            };
+            if pseudo.generated_images.is_empty() {
+                if let Some(url) = pseudo.content_image_url() {
+                    requests.entry(url).or_default().push(origin(0));
+                }
+            } else {
+                for (index, (_, url)) in pseudo.generated_images.iter().enumerate() {
+                    requests.entry(url.clone()).or_default().push(origin(index));
+                }
+            }
+        }
+        if let Some(url) = marker {
+            requests.entry(url).or_default().push(BoxOrigin::Marker(id));
+        }
+    }
+    let missing = requests
+        .keys()
+        .filter(|url| !sources.contains_key(*url))
+        .collect::<Vec<_>>();
+    load_bg_sources(&missing, base, font, sources, cache);
+    let mut images = GeneratedImages::new();
+    for (url, origins) in requests {
+        if let Some(source) = sources.get(&url) {
+            for origin in origins {
+                images.insert(origin, (url.clone(), source.bitmap.clone()));
+            }
+        }
+    }
+    images
 }
 
 /// Overlap independent network reads, keeping at most one image batch in
@@ -1133,7 +1331,6 @@ pub(crate) fn bg_tile_size(
     box_h: u32,
     size: style::BgSize,
 ) -> (f32, f32) {
-    let (sw, sh) = (src.bitmap.w.max(1) as f32, src.bitmap.h.max(1) as f32);
     let (bw, bh) = (box_w as f32, box_h as f32);
     let dimensions = match size {
         style::BgSize::Auto => (None, None),
@@ -1143,18 +1340,20 @@ pub(crate) fn bg_tile_size(
     };
     // The decoded bitmap can be rounded or capped independently on each
     // axis. Auto sizing follows the source's intrinsic aspect ratio.
-    let ratio = src
-        .ratio
-        .filter(|r| r.is_finite() && *r > 0.)
-        .unwrap_or(sw / sh);
+    let ratio = src.ratio.filter(|r| r.is_finite() && *r > 0.);
+    let (nw, nh) = src.natural_size;
     match dimensions {
         (Some(w), Some(h)) => (w, h),
-        (Some(w), None) => (w, w / ratio),
-        (None, Some(h)) => (h * ratio, h),
-        // A viewBox supplies a ratio, not a CSS pixel size. Fit it into
-        // the positioning area when neither axis is specified.
-        (None, None) if src.ratio_only => fit_size(src.ratio, bw, bh, style::BgSize::Contain),
-        (None, None) => (sw, sh),
+        (Some(w), None) => (w, ratio.map_or_else(|| nh.unwrap_or(bh), |r| w / r)),
+        (None, Some(h)) => (ratio.map_or_else(|| nw.unwrap_or(bw), |r| h * r), h),
+        // With two auto axes, prefer the natural size. A viewBox alone
+        // supplies only a ratio. Missing axes without a ratio stretch.
+        (None, None) => match (nw, nh, ratio) {
+            (Some(w), None, Some(r)) => (w, w / r),
+            (None, Some(h), Some(r)) => (h * r, h),
+            (None, None, Some(_)) => fit_size(ratio, bw, bh, style::BgSize::Contain),
+            _ => (nw.unwrap_or(bw), nh.unwrap_or(bh)),
+        },
     }
 }
 
@@ -1176,7 +1375,7 @@ pub(crate) fn compose_layers(
     sources: &HashMap<String, ImageSource>,
     w: u32,
     h: u32,
-    border: layout::Edges,
+    border: impl Fn(&style::BgImage) -> layout::Edges,
     layers: &[style::BgImage],
 ) -> Option<DecodedImage> {
     let mut available = layers
@@ -1184,9 +1383,9 @@ pub(crate) fn compose_layers(
         .rev()
         .filter_map(|layer| Some((sources.get(&layer.url)?, layer)));
     let (source, back) = available.next()?;
-    let mut result = compose_background(source, w, h, border, back);
+    let mut result = compose_background(source, w, h, border(back), back);
     for (source, layer) in available {
-        paint_background_layer(&mut result, source, border, layer);
+        paint_background_layer(&mut result, source, border(layer), layer);
     }
     Some(result)
 }
@@ -1226,7 +1425,7 @@ pub(crate) fn compose_background(
     let h = box_h.clamp(1, 8192);
     let mut image = DecodedImage {
         half: Default::default(),
-        vector_ratio: None,
+        vector_size: None,
         svg_bytes: None,
         animation: None,
         rgba: vec![0; w as usize * h as usize * 4],
@@ -1359,7 +1558,7 @@ impl DecodedImage {
             half: Default::default(),
             animation: None,
             svg_bytes: None,
-            vector_ratio: None,
+            vector_size: None,
         }
     }
 }
@@ -1616,7 +1815,7 @@ pub(crate) fn rasterize_mask_coverage(
                 Some(id) => svg::rasterize_svg(&doc, id, out_w, out_h, font, None),
                 None => DecodedImage {
                     half: Default::default(),
-                    vector_ratio: None,
+                    vector_size: None,
                     svg_bytes: None,
                     animation: None,
                     rgba: vec![0; (out_w * out_h * 4) as usize],
@@ -1631,7 +1830,7 @@ pub(crate) fn rasterize_mask_coverage(
             if img.w == 0 || img.h == 0 {
                 return DecodedImage {
                     half: Default::default(),
-                    vector_ratio: None,
+                    vector_size: None,
                     svg_bytes: None,
                     animation: None,
                     rgba,
@@ -1674,7 +1873,7 @@ pub(crate) fn rasterize_mask_coverage(
             }
             DecodedImage {
                 half: Default::default(),
-                vector_ratio: None,
+                vector_size: None,
                 svg_bytes: None,
                 animation: None,
                 rgba,
@@ -1873,7 +2072,7 @@ mod background_tests {
     fn thumbnail_filter_averages_stripes_and_preserves_odd_edges() {
         let mut image = DecodedImage {
             half: Default::default(),
-            vector_ratio: None,
+            vector_size: None,
             svg_bytes: None,
             animation: None,
             w: 8,
@@ -1904,12 +2103,13 @@ mod background_tests {
     fn scaled_raster_background_filters_at_pixel_centers_in_premultiplied_alpha() {
         let source = ImageSource {
             is_svg: false,
+            natural_size: (Some(2.), Some(2.)),
             ratio_only: false,
             vector: None,
             ratio: Some(1.),
             bitmap: std::sync::Arc::new(DecodedImage {
                 half: Default::default(),
-                vector_ratio: None,
+                vector_size: None,
                 svg_bytes: None,
                 animation: None,
                 w: 2,
@@ -1941,12 +2141,13 @@ mod background_tests {
     fn cover_samples_both_axes_at_the_same_scale() {
         let source = ImageSource {
             is_svg: false,
+            natural_size: (Some(48.), Some(27.)),
             ratio_only: false,
             vector: None,
             ratio: Some(48. / 27.),
             bitmap: std::sync::Arc::new(DecodedImage {
                 half: Default::default(),
-                vector_ratio: None,
+                vector_size: None,
                 svg_bytes: None,
                 animation: None,
                 w: 48,
@@ -2019,6 +2220,26 @@ mod background_tests {
         let sized = br#"<svg width="100" height="100" viewBox="0 0 100 100"></svg>"#;
         let source = decode_image_source(sized, "image/svg+xml", "").unwrap();
         assert_eq!(bg_tile_size(&source, 48, 60, BgSize::Auto), (100., 100.));
+    }
+
+    #[test]
+    fn svg_background_resolves_missing_axes_independently() {
+        for (attrs, expected) in [
+            ("", (80., 100.)),
+            ("width='60'", (60., 100.)),
+            ("height='60'", (80., 60.)),
+            ("width='40%' height='60%'", (80., 100.)),
+            ("width='40' viewBox='0 0 4 6'", (40., 60.)),
+            ("height='60' viewBox='0 0 4 6'", (40., 60.)),
+        ] {
+            let svg = format!("<svg {attrs}></svg>");
+            let source = decode_image_source(svg.as_bytes(), "image/svg+xml", "").unwrap();
+            assert_eq!(
+                bg_tile_size(&source, 80, 100, BgSize::Auto),
+                expected,
+                "{attrs}"
+            );
+        }
     }
 
     #[test]

@@ -214,9 +214,9 @@ struct HostState {
     /// `layout_rects`. `(natural_width, natural_height)` in CSS px from the decoded bitmap. Read by
     /// the `__naturalSize` primitive backing `img.naturalWidth` / `img.naturalHeight`. Empty until
     /// the first push; a missing/broken image has no entry (reports 0).
-    generated_sizes: RefCell<HashMap<String, (f32, f32)>>,
+    vector_sizes: RefCell<HashMap<dom::NodeId, layout::VectorSize>>,
+    generated_sizes: RefCell<HashMap<layout::BoxOrigin, (f32, f32)>>,
     animation_samples: RefCell<HashMap<style::AnimationTarget, style::AnimationSample>>,
-    vector_ratios: RefCell<HashMap<dom::NodeId, f32>>,
     image_natural: RefCell<HashMap<usize, (f32, f32)>>,
     image_readbacks: RefCell<HashMap<usize, ImageReadback>>,
     failed_images: RefCell<std::collections::HashSet<usize>>,
@@ -353,9 +353,9 @@ impl HostState {
             used_insets: RefCell::new(HashMap::new()),
             grid_tracks: RefCell::default(),
             used_margins: RefCell::new(HashMap::new()),
+            vector_sizes: RefCell::default(),
             generated_sizes: RefCell::default(),
             animation_samples: RefCell::default(),
-            vector_ratios: RefCell::default(),
             image_natural: RefCell::new(HashMap::new()),
             image_readbacks: RefCell::default(),
             failed_images: RefCell::default(),
@@ -2182,6 +2182,48 @@ mod tests {
                 .repl_eval("[vp === window.visualViewport, ...sizes].join('|')")
                 .0,
             "true|731x429"
+        );
+    }
+
+    #[test]
+    fn parser_appends_later_head_styles_after_script_insertions() {
+        let doc = html::parse_xml(
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><head>
+                <script id="first"></script>
+                <style id="later">p {color: green}</style>
+                <link rel="stylesheet" id="linked"/>
+                <script id="last"></script>
+            </head><body/></html>"#,
+        );
+        let first = find_by_id(&doc, doc.root(), "first").unwrap();
+        let last = find_by_id(&doc, doc.root(), "last").unwrap();
+        let (session, _, outputs) = Session::new_with_script_nodes(
+            doc,
+            vec![
+                (Some(first.0), r#"
+                    var log = [document.querySelectorAll('style, link').length];
+                    var style = document.createElement('style');
+                    style.id = 'inserted';
+                    document.getElementsByTagName('head')[0].appendChild(style);
+                "#.into()),
+                (Some(last.0), r#"
+                    log.push(Array.from(document.querySelectorAll('style, link'), n => n.id).join(','));
+                "#.into()),
+            ],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.com/",
+            no_fetch(),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(outputs.iter().all(|o| o.error.is_none()), "{outputs:?}");
+        assert_eq!(
+            session.repl_eval("log.join('|')").0,
+            "0|inserted,later,linked"
         );
     }
 
@@ -6990,6 +7032,55 @@ mod tests {
             all.iter().any(|l| l == "finished:finished"),
             "animation finished promise did not resolve: {all:?}"
         );
+    }
+
+    #[test]
+    fn transition_uses_controls_written_after_last_style_flush() {
+        let doc = html::parse("<body><div></div></body>");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const el=document.querySelector('div');
+            el.style.clear='initial';
+            getComputedStyle(el).clear;
+            el.style.transitionDuration='100s';
+            el.style.transitionDelay='-50s';
+            el.style.transitionTimingFunction='steps(1, end)';
+            el.style.transitionProperty='all';
+            el.style.transitionBehavior='allow-discrete';
+            el.style.clear='both';
+            [el.style.clear, getComputedStyle(el).clear].join('|')
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("both|none"));
+    }
+
+    #[test]
+    fn discrete_transitions_require_opt_in_and_switch_at_half_time() {
+        let doc = html::parse("<style>div{transition:clear 1s linear allow-discrete, float 1s linear}</style><body><div></div></body>");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const el=document.querySelector('div');
+            void el.offsetWidth;
+            el.style.clear='both';
+            el.style.float='left';
+            const list=el.getAnimations();
+            const a=list[0];
+            a.pause();
+            a.currentTime=499;
+            const first=getComputedStyle(el).clear;
+            a.currentTime=500;
+            [list.length,first,getComputedStyle(el).clear].join('|')
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("1|none|both"));
     }
 
     #[test]

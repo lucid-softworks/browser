@@ -39,6 +39,24 @@ scripts/run-wpt.sh fetch/api/headers -- \
 product into the checkout's `wptrunner.browsers` package, builds `crates/webdriver`, and runs
 `wpt run lucid <tests>`.
 
+### CSS2 font prerequisites
+
+The CSS2 reftest `fonts/font-family-rule-002a.xht` requires the **White Space** family
+to be installed locally. WPT supplies the font in `fonts/ahem-extra`. Include `fonts`
+in the sparse checkout. On Linux, use a temporary user font directory for the run
+so the family is available only to the test processes.
+
+```sh
+(
+  set -e
+  font_data=$(mktemp -d)
+  trap 'rm -rf "$font_data"' EXIT
+  mkdir "$font_data/fonts"
+  cp wpt/fonts/ahem-extra/AHEM_WhiteSpace.TTF "$font_data/fonts/"
+  XDG_DATA_HOME="$font_data" scripts/run-wpt.sh css/CSS2
+)
+```
+
 ## CI
 
 [`.github/workflows/wpt-run.yml`](../.github/workflows/wpt-run.yml) runs the complete upstream WPT

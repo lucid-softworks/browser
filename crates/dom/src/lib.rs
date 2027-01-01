@@ -235,12 +235,19 @@ pub mod stream;
 pub struct Document {
     /// Current CSS transition samples, separate from author declarations.
     pub transition_samples: Arc<IndexMap<NodeId, IndexMap<String, String>>>,
+    /// CSSOM disabled flags on owner-backed stylesheets. Disabling a
+    /// sheet changes neither the owner's attributes nor its source text.
+    pub disabled_stylesheets: Arc<indexmap::IndexSet<NodeId>>,
     /// Script registrations take precedence over author @property rules.
     pub registered_properties: Arc<Vec<css::PropertyRule>>,
     /// Set by the HTML parser. Editing the doctype later cannot change the mode.
     pub quirks_mode: bool,
+    /// XML parsing preserves the case of element names, including in XHTML.
+    pub is_xml: bool,
     /// Encoding selected when parsing a byte stream, independent of later meta edits.
     pub source_encoding: Option<&'static str>,
+    /// A single language tag supplied by the HTTP Content-Language header.
+    pub content_language: Option<Arc<str>>,
     /// Referrer policy supplied by the navigation response.
     pub referrer_policy: Option<Arc<str>>,
     /// Image constructor nodes can request a resource before insertion. The
@@ -514,10 +521,13 @@ impl Document {
     fn same_document_state(&self, other: &Self) -> bool {
         self.fragment_target == other.fragment_target
             && Arc::ptr_eq(&self.registered_properties, &other.registered_properties)
+            && Arc::ptr_eq(&self.disabled_stylesheets, &other.disabled_stylesheets)
             && Arc::ptr_eq(&self.open_popovers, &other.open_popovers)
             && Arc::ptr_eq(&self.modal_dialogs, &other.modal_dialogs)
             && self.quirks_mode == other.quirks_mode
+            && self.is_xml == other.is_xml
             && self.source_encoding == other.source_encoding
+            && self.content_language == other.content_language
             && self.referrer_policy == other.referrer_policy
             && self.picture_in_picture == other.picture_in_picture
             && self.picture_in_picture_enabled == other.picture_in_picture_enabled
@@ -692,6 +702,17 @@ mod tests {
         };
         el.attrs.insert("class".into(), " a\u{a0}b\x0cc\td ".into());
         assert_eq!(el.classes().collect::<Vec<_>>(), ["a\u{a0}b", "c", "d"]);
+    }
+
+    #[test]
+    fn disabling_a_sheet_invalidates_layout_without_changing_node_pages() {
+        let mut doc = Document::new();
+        let sheet = doc.append_element(doc.root(), "style");
+        let enabled = doc.clone();
+        Arc::make_mut(&mut doc.disabled_stylesheets).insert(sheet);
+        assert!(Arc::ptr_eq(&doc.pages[0], &enabled.pages[0]));
+        assert!(!doc.shares_snapshot(&enabled));
+        assert!(doc.connected_changes(&enabled, 10).is_none());
     }
 
     #[test]

@@ -193,7 +193,7 @@ fn measure(
     let images = layout::ImageMetrics {
         generated: &state.generated_sizes.borrow(),
         sizes: &intrinsics,
-        vector_ratios: &state.vector_ratios.borrow(),
+        vector_sizes: &state.vector_sizes.borrow(),
     };
     if let Some(block) = branch {
         layout::measure_block_branch(doc, styles, (vw as f32, vh as f32), font, images, block)

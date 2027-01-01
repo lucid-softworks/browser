@@ -13,6 +13,7 @@ pub struct QueryIndex {
 
 #[derive(Default)]
 struct Postings {
+    is_xml: bool,
     tags: HashMap<String, Vec<NodeId>>,
     classes: HashMap<String, Vec<NodeId>>,
     ids: HashMap<String, Vec<NodeId>>,
@@ -75,6 +76,7 @@ fn eligible(group: &ComplexSelector) -> bool {
 impl Postings {
     fn build(doc: &Document) -> Self {
         let mut index = Self {
+            is_xml: doc.is_xml,
             previous: vec![None; doc.len()],
             ..Self::default()
         };
@@ -83,7 +85,11 @@ impl Postings {
             if let Some(el) = el_of(doc, id) {
                 index
                     .tags
-                    .entry(el.tag.to_ascii_lowercase())
+                    .entry(if doc.is_xml {
+                        el.tag.clone()
+                    } else {
+                        el.tag.to_ascii_lowercase()
+                    })
                     .or_default()
                     .push(id);
                 if let Some(key) = el.id() {
@@ -112,7 +118,11 @@ impl Postings {
 
     fn candidates(&self, c: &Compound) -> &[NodeId] {
         let ids = if let Some(tag) = &c.type_part {
-            self.tags.get(tag)
+            if self.is_xml {
+                self.tags.get(tag)
+            } else {
+                self.tags.get(&tag.to_ascii_lowercase())
+            }
         } else if let Some(class) = c.classes.first() {
             self.classes.get(class)
         } else {

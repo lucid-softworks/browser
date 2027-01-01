@@ -698,6 +698,7 @@ pub(super) const COLOR_LONGHANDS: &[&str] = &[
     "column-rule-color",
     "flood-color",
     "lighting-color",
+    "outline-color",
     "stop-color",
     "text-decoration-color",
     "text-emphasis-color",

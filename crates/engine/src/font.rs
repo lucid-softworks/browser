@@ -4,6 +4,7 @@
 mod bundled;
 pub(crate) mod emoji;
 mod hinted;
+mod local;
 mod metrics;
 pub(crate) mod script;
 mod shaping;
@@ -17,8 +18,7 @@ use paint::{GlyphBitmap, GlyphRasterizer};
 /// — a monospace default makes every page (e.g. wikipedia.org) render fixed-width. Prefer modern
 /// fonts with a proper UNICODE cmap: legacy fonts (e.g. macOS Monaco/Geneva) carry a Mac-Roman cmap
 /// where byte 0xB7 is `∑`, so `·` (U+00B7) and most non-ASCII glyphs map to the WRONG glyph.
-/// (A future upgrade is `font-kit` for true system font enumeration + per-`font-family` serif
-/// selection; this fixed list is dependency-free.)
+/// Named families use the separate installed font index in `local`.
 #[cfg(target_os = "macos")]
 const FONT_CANDIDATES: &[&str] = &[
     "/System/Library/Fonts/Supplemental/Arial.ttf", // proportional sans (reliable single-file TTF)
@@ -308,37 +308,48 @@ pub(crate) struct Fonts<'a> {
     pub(crate) faces: &'a std::collections::HashMap<String, SystemFont>,
 }
 
+// A generic family selects the platform font. If no family matches,
+// layout uses the fallback em strut even though that same platform font
+// supplies the ink. Keep these two metric choices distinct.
+#[derive(Clone, Copy)]
+enum Family<'a> {
+    Face(&'a SystemFont),
+    System,
+    FixedPitch,
+    Unmatched,
+}
+
+impl<'a> Family<'a> {
+    fn face(self) -> Option<&'a SystemFont> {
+        match self {
+            Self::Face(face) => Some(face),
+            _ => None,
+        }
+    }
+}
+
 impl<'a> Fonts<'a> {
     pub(crate) fn family_face(&self, family: Option<&str>) -> Option<&'a SystemFont> {
-        self.family(family).0.map(|f| f.for_weight(400.))
+        self.family(family).face().map(|f| f.for_weight(400.))
     }
 
-    // Return the selected face and whether to synthesize fixed pitch. A
-    // supported generic ends the search even when it uses the system font.
-    fn family(&self, family: Option<&str>) -> (Option<&'a SystemFont>, bool) {
-        for fam in family.unwrap_or_default().split(',').map(str::trim) {
+    fn family(&self, family: Option<&str>) -> Family<'a> {
+        let Some(family) = family else {
+            return Family::Unmatched;
+        };
+        for fam in family.split(',').map(str::trim) {
             if is_monospace_family(fam) {
-                let face = monospace_font();
-                return (face, face.is_none());
+                return monospace_font().map_or(Family::FixedPitch, Family::Face);
             }
-            if [
-                "sans-serif",
-                "serif",
-                "system-ui",
-                "ui-sans-serif",
-                "ui-serif",
-            ]
-            .iter()
-            .any(|name| fam.eq_ignore_ascii_case(name))
-            {
-                break;
+            if style::is_reserved_font_family_word(fam) {
+                return Family::System;
             }
             let name = fam.trim_matches(['"', '\'']).to_ascii_lowercase();
-            if let Some(face) = self.faces.get(&name) {
-                return (Some(face), false);
+            if let Some(face) = self.faces.get(&name).or_else(|| local::lookup(&name)) {
+                return Family::Face(face);
             }
         }
-        (None, false)
+        Family::Unmatched
     }
 
     pub(crate) fn x_height(
@@ -350,7 +361,7 @@ impl<'a> Fonts<'a> {
     ) -> f32 {
         let font = self
             .family(family)
-            .0
+            .face()
             .map_or(fallback, |face| face.for_weight(weight));
         let bounds = font.font_for('x').base.metrics('x', px).bounds;
         let height = bounds.ymin + bounds.height;
@@ -362,19 +373,46 @@ impl<'a> Fonts<'a> {
     }
 
     /// Pick the loaded font for a computed `font-family` list: the first comma-separated family that
-    /// names a loaded web font or a generic monospace face, else the system font.
+    /// names a web font, an installed family, or a supported generic.
     pub(crate) fn pick(&self, family: Option<&str>, weight: f32) -> RunFont<'a> {
-        let (face, synthesize) = self.family(family);
-        self.run_font(synthesize, weight, face.map(|f| f.for_weight(weight)))
+        let selected = self.family(family);
+        let face = selected.face();
+        let mut run = self.run_font(selected, weight);
+        // A unicode-range restricted face can supply only part of a run.
+        // Search the remaining named families before platform fallback.
+        if let Some(primary) = face.filter(|f| !f.ranges.is_empty() || !f.subsets.is_empty()) {
+            for name in family.unwrap_or_default().split(',').map(str::trim) {
+                if style::is_reserved_font_family_word(name) {
+                    break;
+                }
+                if let Some(other) = self
+                    .family(Some(name))
+                    .face()
+                    .filter(|f| !std::ptr::eq(*f, primary))
+                {
+                    run.alternates.push(other.for_weight(weight));
+                }
+            }
+        }
+        run
     }
 
-    fn run_font(&self, synthesize: bool, weight: f32, web: Option<&'a SystemFont>) -> RunFont<'a> {
+    fn run_font(&self, selected: Family<'a>, weight: f32) -> RunFont<'a> {
+        let web = selected.face().map(|f| f.for_weight(weight));
+        let synthesize = matches!(selected, Family::FixedPitch);
         // Some minimal systems supply only a proportional face. Honor the
         // generic monospace request there too, using the zero advance (1ch).
         let fixed_pitch =
             synthesize && self.system.advance('i', 16.) != self.system.advance('W', 16.);
         RunFont {
+            matched_family: !matches!(selected, Family::Unmatched),
+            widen_bold: weight > 600.
+                && web.is_none()
+                && !synthesize
+                && self.system.advance('i', 16.) != self.system.advance('W', 16.),
             fixed_pitch,
+            kerning: true,
+            alternates: Vec::new(),
             fallback: web.map_or(self.system, |face| face as &dyn GlyphRasterizer),
             web,
             coords: Default::default(),
@@ -388,6 +426,28 @@ impl SystemFont {
         js::set_parsed_font(self.font.base.clone());
     }
 
+    /// Position of the alphabetic baseline within an em-sized line.
+    /// Share positive or negative extra leading equally between both edges.
+    pub(crate) fn em_baseline(&self, px: f32) -> f32 {
+        self.font
+            .base
+            .horizontal_line_metrics(px)
+            // Some faces encode the depth below the baseline as a
+            // positive magnitude instead of a negative coordinate.
+            .map(|m| (px + m.ascent - m.descent.abs()) * 0.5)
+            .filter(|v| v.is_finite())
+            .unwrap_or(px * 0.8)
+    }
+
+    pub(crate) fn normal_descent(&self, px: f32) -> f32 {
+        self.font
+            .base
+            .horizontal_line_metrics(px)
+            .map(|metrics| (metrics.descent.abs() + metrics.line_gap * 0.5).ceil())
+            .filter(|d| d.is_finite() && *d >= 0.)
+            .unwrap_or(px * 0.2)
+    }
+
     pub(crate) fn normal_line_height(&self, px: f32) -> f32 {
         // Use the face's ascent, descent and line gap. Keep the previous fallback
         // for fonts without usable horizontal metrics.
@@ -397,7 +457,7 @@ impl SystemFont {
             // Align the alphabetic baseline and the bottom of the font
             // independently, as in text_baseline during painting.
             .map(|metrics| {
-                metrics.ascent.round() - metrics.descent.round() + metrics.line_gap.round()
+                metrics.ascent.round() + metrics.descent.abs().round() + metrics.line_gap.round()
             })
             .filter(|height| height.is_finite() && *height > 0.)
             .map(|height| height.round().max(1.))
@@ -539,6 +599,59 @@ impl SystemFont {
     }
 }
 
+/// Grid-fit solid rectangular outlines (e.g. block elements and rules).
+/// Fractional bearings otherwise leave a seam when adjoining glyphs
+/// tile a line. Preserve the advance and all non-rectangular outlines.
+fn grid_fit_rectangle(width: usize, coverage: &mut [u8]) {
+    if width < 2 || coverage.len() < width * 3 {
+        return;
+    }
+    let mut rows = coverage.chunks_exact(width);
+    let top = rows.next().unwrap();
+    let bottom = rows.next_back().unwrap();
+    if top.iter().all(|&a| a == top[0])
+        && bottom.iter().all(|&a| a == bottom[0])
+        && rows.all(|row| row.iter().all(|&a| a == 255))
+    {
+        for alpha in coverage {
+            *alpha = if *alpha >= 128 { 255 } else { 0 };
+        }
+    }
+}
+
+/// Hint an almost flush side bearing to the pen. Quantize the outline
+/// edge to eighths of a pixel before deciding whether it extends into the
+/// previous cell. Keep true overhangs, including italic strokes, intact.
+fn fit_left_bearing(xmin: f32, left: i32, width: usize, coverage: &mut [u8]) {
+    if left == -1 && width > 1 && (xmin * 8.).round() == 0. {
+        for row in coverage.chunks_exact_mut(width) {
+            row[1] = row[1].saturating_add(row[0]);
+            row[0] = 0;
+        }
+    }
+}
+
+#[test]
+fn side_bearing_hint_preserves_overhangs_and_thin_strokes() {
+    let mut edge = [8, 100, 255, 0, 0, 255];
+    fit_left_bearing(-0.03125, -1, 3, &mut edge);
+    assert_eq!(edge, [0, 108, 255, 0, 0, 255]);
+    let mut overhang = [80, 220, 0];
+    fit_left_bearing(-0.3125, -1, 3, &mut overhang);
+    assert_eq!(overhang, [80, 220, 0]);
+}
+
+#[test]
+fn rectangular_ink_snaps_to_device_rows_without_changing_curves() {
+    let mut rectangle = [204, 204, 255, 255, 51, 51];
+    grid_fit_rectangle(2, &mut rectangle);
+    assert_eq!(rectangle, [255, 255, 255, 255, 0, 0]);
+    let mut diagonal = [204, 121, 255, 255, 51, 51];
+    let original = diagonal;
+    grid_fit_rectangle(2, &mut diagonal);
+    assert_eq!(diagonal, original);
+}
+
 impl GlyphRasterizer for SystemFont {
     fn line_extents(&self, px: f32) -> Option<(f32, f32)> {
         let m = self.font.base.horizontal_line_metrics(px)?;
@@ -589,10 +702,12 @@ impl GlyphRasterizer for SystemFont {
                 return Some(bitmap);
             }
         }
-        let (m, coverage) = face.base.rasterize(ch, px);
+        let (m, mut coverage) = face.base.rasterize(ch, px);
         if m.width == 0 || m.height == 0 {
             return None;
         }
+        grid_fit_rectangle(m.width, &mut coverage);
+        fit_left_bearing(m.bounds.xmin, m.xmin, m.width, &mut coverage);
         Some(GlyphBitmap {
             width: m.width,
             height: m.height,
@@ -616,7 +731,11 @@ impl GlyphRasterizer for SystemFont {
 
 /// A run borrows its font family. Weight never mutates shared font state.
 pub(crate) struct RunFont<'a> {
+    matched_family: bool,
+    widen_bold: bool,
     fixed_pitch: bool,
+    kerning: bool,
+    alternates: Vec<&'a SystemFont>,
     fallback: &'a dyn GlyphRasterizer,
     web: Option<&'a SystemFont>,
     coords: variable::Coordinates,
@@ -624,6 +743,10 @@ pub(crate) struct RunFont<'a> {
 }
 
 impl RunFont<'_> {
+    pub(crate) fn with_kerning(mut self, enabled: bool) -> Self {
+        self.kerning = enabled;
+        self
+    }
     pub(crate) fn web_font(&self) -> Option<&SystemFont> {
         self.web
     }
@@ -640,22 +763,70 @@ impl RunFont<'_> {
             .is_some_and(|f| f.font.variable.is_some() || f.weight_range.0 >= 600)
     }
 
+    // For proportional system fallback, reserve the synthetic stroke in
+    // the advance. Preserve authored font metrics, fixed cells, spaces
+    // and zero-width combining marks.
+    fn bold_advance(&self, ch: char, advance: f32) -> f32 {
+        if self.widen_bold && advance > 0. && !ch.is_whitespace() {
+            advance + 1.
+        } else {
+            advance
+        }
+    }
+
+    fn alternate(&self, ch: char) -> Option<&SystemFont> {
+        if self.alternates.is_empty() || self.web?.matching_face(ch).is_some() {
+            return None;
+        }
+        self.alternates.iter().find_map(|f| f.matching_face(ch))
+    }
+
+    /// Normal line-height includes the primary font strut and the
+    /// extents of every additional face actually used by this run.
+    pub(crate) fn normal_extents(&self, text: &str, px: f32) -> Option<(f32, f32)> {
+        let extents = |face: &SystemFont| {
+            let height = face.normal_line_height(px);
+            let above = face.em_baseline(px) + (height - px) * 0.5;
+            (above, height - above)
+        };
+        let primary = self.web?;
+        let mut result = extents(primary);
+        if !self.alternates.is_empty() || !primary.subsets.is_empty() {
+            for ch in text.chars() {
+                if let Some(face) = primary.matching_face(ch).or_else(|| self.alternate(ch)) {
+                    let (above, below) = extents(face);
+                    result.0 = result.0.max(above);
+                    result.1 = result.1.max(below);
+                }
+            }
+        }
+        Some(result)
+    }
+
     fn variable_glyph(&self, ch: char) -> Option<(&OutlineFont, u16)> {
-        let face = self.web?.font_for(ch);
+        let face = self.alternate(ch).or(self.web)?.font_for(ch);
         face.scaled_outline(ch)
     }
 }
 
 impl GlyphRasterizer for RunFont<'_> {
     fn line_extents(&self, px: f32) -> Option<(f32, f32)> {
-        self.fallback.line_extents(px)
+        if self.matched_family {
+            self.fallback.line_extents(px)
+        } else {
+            None
+        }
     }
 
     fn kerning(&self, left: char, right: char, px: f32) -> f32 {
-        if self.fixed_pitch {
+        if self.fixed_pitch || !self.kerning {
             return 0.;
         }
-        self.fallback.kerning(left, right, px)
+        match (self.alternate(left), self.alternate(right)) {
+            (Some(a), Some(b)) if std::ptr::eq(a, b) => a.kerning(left, right, px),
+            (None, None) => self.fallback.kerning(left, right, px),
+            _ => 0.,
+        }
     }
 
     fn shape_run(
@@ -666,6 +837,14 @@ impl GlyphRasterizer for RunFont<'_> {
         spacing: f32,
         paint: Option<&mut dyn FnMut(f32, f32, GlyphBitmap)>,
     ) -> Option<f32> {
+        if !self.alternates.is_empty() && !text.is_ascii() {
+            if let Some(face) = text.chars().find_map(|ch| self.alternate(ch)) {
+                if !text.chars().all(|ch| face.matching_face(ch).is_some()) {
+                    return None;
+                }
+                return face.shape_run(text, px, self.weight, spacing, paint);
+            }
+        }
         self.fallback
             .shape_run(text, px, self.weight, spacing, paint)
     }
@@ -674,11 +853,14 @@ impl GlyphRasterizer for RunFont<'_> {
         if let Some((font, id)) = self.variable_glyph(ch) {
             return font.advance(id, px, self.weight, &self.coords);
         }
+        if let Some(face) = self.alternate(ch) {
+            return face.advance(ch, px);
+        }
         let advance = self.fallback.advance(ch, px);
         if self.fixed_pitch && advance > 0. {
             self.fallback.advance('0', px)
         } else {
-            advance
+            self.bold_advance(ch, advance)
         }
     }
 
@@ -690,18 +872,28 @@ impl GlyphRasterizer for RunFont<'_> {
         if self.fixed_pitch || self.variable_glyph(ch).is_some() {
             return None;
         }
-        self.fallback.rasterize_bold_offset(ch, px, dx)
+        if let Some(face) = self.alternate(ch) {
+            return face.rasterize_bold_offset(ch, px, dx);
+        }
+        let mut glyph = self.fallback.rasterize_bold_offset(ch, px, dx)?;
+        glyph.advance = self.bold_advance(ch, glyph.advance);
+        Some(glyph)
     }
 
     fn rasterize_offset(&self, ch: char, px: f32, dx: f32) -> Option<GlyphBitmap> {
         if let Some((font, id)) = self.variable_glyph(ch) {
             return font.rasterize(id, px, self.weight, &self.coords);
         }
+        if let Some(face) = self.alternate(ch) {
+            return face.rasterize_offset(ch, px, dx);
+        }
         let mut glyph = self.fallback.rasterize_offset(ch, px, dx)?;
         if self.fixed_pitch && glyph.advance > 0. {
             let cell = self.fallback.advance('0', px);
             glyph.left += ((cell - glyph.advance) / 2.).round() as i32;
             glyph.advance = cell;
+        } else {
+            glyph.advance = self.bold_advance(ch, glyph.advance);
         }
         Some(glyph)
     }
@@ -711,6 +903,12 @@ impl GlyphRasterizer for RunFont<'_> {
 fn monospace_fallback_uses_the_same_cell_for_measurement_and_paint() {
     struct Proportional;
     impl GlyphRasterizer for Proportional {
+        fn line_extents(&self, _: f32) -> Option<(f32, f32)> {
+            Some((15., 4.))
+        }
+        fn kerning(&self, _: char, _: char, _: f32) -> f32 {
+            -2.
+        }
         fn advance(&self, c: char, _: f32) -> f32 {
             match c {
                 'i' => 4.,
@@ -735,9 +933,27 @@ fn monospace_fallback_uses_the_same_cell_for_measurement_and_paint() {
     };
     assert!(!fonts.pick(Some("sans-serif"), 600.).synthetic_bold());
     assert!(fonts.pick(Some("sans-serif"), 601.).synthetic_bold());
-    let mono = fonts.run_font(true, 400., None);
+    assert_eq!(fonts.pick(Some("sans-serif"), 600.).advance('i', 16.), 4.);
+    assert_eq!(fonts.pick(Some("sans-serif"), 601.).advance('i', 16.), 5.);
+    assert_eq!(fonts.pick(None, 400.).line_extents(16.), None);
+    assert_eq!(
+        fonts
+            .pick(Some("missing-face-for-test"), 400.)
+            .line_extents(16.),
+        None
+    );
+    let mono = fonts.run_font(Family::FixedPitch, 400.);
     let proportional = fonts.pick(Some("sans-serif, monospace"), 400.);
+    assert_eq!(proportional.line_extents(16.), Some((15., 4.)));
     assert_eq!(proportional.advance('i', 16.), 4.);
+    assert_eq!(proportional.kerning('A', 'V', 16.), -2.);
+    assert_eq!(
+        fonts
+            .pick(None, 400.)
+            .with_kerning(false)
+            .kerning('A', 'V', 16.),
+        0.
+    );
     assert_eq!(proportional.rasterize('W', 16.).unwrap().advance, 14.);
     let fixed = fonts.pick(Some("Missing, monospace, sans-serif"), 400.);
     assert_eq!(fixed.advance('i', 16.), fixed.advance('W', 16.));
@@ -764,6 +980,34 @@ fn static_weights_keep_independent_subsets_and_css_fallback_order() {
     assert_eq!(family.for_weight(600.).weight_range, (700, 700));
     assert!(family.for_weight(700.).has_subset(&[(32, 127)]));
     assert!(!family.for_weight(300.).has_subset(&[(32, 127)]));
+}
+
+#[test]
+fn family_list_uses_the_next_named_face_outside_a_unicode_range() {
+    let Some(system) = SystemFont::load() else {
+        return;
+    };
+    let faces = std::collections::HashMap::from([
+        (
+            "first".to_string(),
+            system.clone().with_ranges(vec![(65, 65)]),
+        ),
+        (
+            "second".to_string(),
+            system.clone().with_ranges(vec![(66, 66)]),
+        ),
+    ]);
+    let fonts = Fonts {
+        system: &system,
+        faces: &faces,
+    };
+    let run = fonts.pick(Some("first, second, serif"), 400.);
+    assert!(run.alternate('A').is_none());
+    assert!(std::ptr::eq(run.alternate('B').unwrap(), &faces["second"]));
+    assert!(run.alternate('C').is_none());
+    assert_eq!(run.kerning('A', 'B', 16.), 0.);
+    let (above, below) = run.normal_extents("AB", 16.).unwrap();
+    assert_eq!(above + below, system.normal_line_height(16.));
 }
 
 #[test]

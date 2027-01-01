@@ -1,5 +1,57 @@
 use crate::*;
 
+/// An unknown shorthand component invalidates the entire decoration,
+/// including otherwise valid line keywords earlier in the declaration.
+fn valid_decoration(value: &str, shorthand: bool, font_size: f32) -> bool {
+    if text_decoration_line(value).is_some() {
+        return true;
+    }
+    if !shorthand {
+        return false;
+    }
+    let lower = value.to_ascii_lowercase();
+    let mut lines = Vec::new();
+    let mut components = [false; 3];
+    for (_, token) in tokens_with_offsets(&lower) {
+        let category = match token {
+            "underline" | "overline" | "line-through" | "blink" | "none" | "spelling-error"
+            | "grammar-error" => {
+                lines.push(token);
+                continue;
+            }
+            "solid" | "double" | "dotted" | "dashed" | "wavy" => 0,
+            "auto" | "from-font" => 1,
+            _ if parse_percent(token)
+                .or_else(|| parse_length_fs(token, font_size))
+                .is_some_and(|n| n >= 0.) =>
+            {
+                1
+            }
+            _ if parse_rgba_ctx(token, (0, 0, 0), (0, 0, 0)).is_some() => 2,
+            _ => return false,
+        };
+        if std::mem::replace(&mut components[category], true) {
+            return false;
+        }
+    }
+    if lines.is_empty() {
+        components.contains(&true)
+    } else {
+        text_decoration_line(&lines.join(" ")).is_some()
+    }
+}
+
+/// A string is never a sizing keyword. Invalid dimensions must leave the
+/// previous declaration in effect, including when tokens contain spaces.
+fn invalid_size_literal(value: &str, font_size: f32) -> bool {
+    value.starts_with(['\'', '"'])
+        || (value.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '+' | '.'))
+            && !value.contains('(')
+            && parse_percent(value)
+                .or_else(|| parse_length_fs(value, font_size))
+                .is_none_or(|n| !n.is_finite() || n < 0.))
+}
+
 /// A later visibility declaration can release the size containment imposed
 /// by hidden content without changing the independent contain declaration.
 fn update_size_containment(style: &mut ComputedStyle) {
@@ -189,7 +241,7 @@ fn canonicalize_text_value(
             if value.starts_with("calc(") && value.contains('%') {
                 return value;
             }
-            if let Some(px_value) = eval_length(&value, style.font_size) {
+            if let Some(px_value) = parse_length_fs(&value, style.font_size) {
                 return if prop == "letter-spacing" && px_value == 0.0 {
                     "normal".to_string()
                 } else {
@@ -636,7 +688,12 @@ pub fn parse_font_shorthand(trimmed: &str) -> Option<FontShorthand> {
     })
 }
 
-const FONT_EXTRAS: [&str; 3] = ["font-style", "font-variant-caps", "font-stretch"];
+const FONT_EXTRAS: [&str; 4] = [
+    "font-style",
+    "font-variant-caps",
+    "font-stretch",
+    "font-kerning",
+];
 
 /// Apply the `font` shorthand, or a `<system-family-name>`.
 ///
@@ -654,10 +711,12 @@ pub(crate) fn apply_font_shorthand_preserving_size(
     parent: &ComputedStyle,
 ) {
     let medium = style.font_size_medium;
+    let keyword = style.font_size_keyword;
     let size = style.font_size;
     apply_font_shorthand_with_size(style, val, parent, Some(size));
     style.font_size = size;
     style.font_size_medium = medium;
+    style.font_size_keyword = keyword;
 }
 
 fn apply_font_shorthand_with_size(
@@ -673,6 +732,7 @@ fn apply_font_shorthand_with_size(
     if lower == "inherit" || lower == "unset" {
         style.font_size = parent.font_size;
         style.font_size_medium = parent.font_size_medium;
+        style.font_size_keyword = parent.font_size_keyword;
         style.font_family = parent.font_family.clone();
         style.font_weight = parent.font_weight;
         style.italic = parent.italic;
@@ -699,6 +759,7 @@ fn apply_font_shorthand_with_size(
     {
         style.font_size = ComputedStyle::default().font_size;
         style.font_size_medium = true;
+        style.font_size_keyword = false;
         style.font_family = None;
         style.font_weight = 400.;
         style.italic = false;
@@ -711,14 +772,17 @@ fn apply_font_shorthand_with_size(
     }
 
     if let Some(f) = parse_font_shorthand(trimmed) {
-        let Some(size) = parse_font_size(&f.size, parent.font_size) else {
+        let Some((size, keyword)) = resolve_font_size(&f.size, parent) else {
             return;
         };
         style.font_size = size;
         style.font_size_medium = f.size.eq_ignore_ascii_case("medium");
+        style.font_size_keyword = keyword;
         style.font_family = Some(f.family);
         style.font_weight = parse_font_weight(&f.weight, parent.font_weight).unwrap_or(400.);
         style.italic = matches!(f.style.as_str(), "italic" | "oblique");
+        // Kerning is a reset-only subproperty of the font shorthand.
+        style.extra_properties.remove("font-kerning");
         for (key, value) in FONT_EXTRAS.into_iter().zip([f.style, f.caps, f.stretch]) {
             if value == "normal" {
                 style.extra_properties.remove(key);
@@ -1583,6 +1647,15 @@ pub(crate) fn presentational_hints(
         None | Some("http://www.w3.org/1999/xhtml")
     ) {
         dimension_hints(doc, node_id, el, &tag, &mut out);
+        if tag == "br" {
+            if let Some(clear) = attr("clear").map(|s| s.to_ascii_lowercase()) {
+                match clear.as_str() {
+                    "all" => out.push(("clear".into(), "both".into())),
+                    "left" | "right" | "both" => out.push(("clear".into(), clear)),
+                    _ => {}
+                }
+            }
+        }
     }
 
     match tag.as_str() {
@@ -1837,6 +1910,60 @@ fn contain_intrinsic_cascade_value(val: &str, parent: &ComputedStyle, name: &str
     }
 }
 
+/// Inherit computed absolute lengths, but retain percentages for the
+/// child's own containing block. A longhand must not reset other edges.
+fn inherit_spacing(style: &mut ComputedStyle, parent: &ComputedStyle, prop: &str) -> bool {
+    let (kind, edge) = prop.split_once('-').unwrap_or((prop, ""));
+    if !matches!(kind, "margin" | "padding") {
+        return false;
+    }
+    let sides: &[usize] = match edge {
+        "" => &[0, 1, 2, 3],
+        "top" | "block-start" => &[0],
+        "right" | "inline-end" => &[1],
+        "bottom" | "block-end" => &[2],
+        "left" | "inline-start" => &[3],
+        "block" => &[0, 2],
+        "inline" => &[1, 3],
+        _ => return false,
+    };
+    for &side in sides {
+        let copy = |dest: &mut Edges, source: Edges| match side {
+            0 => dest.top = source.top,
+            1 => dest.right = source.right,
+            2 => dest.bottom = source.bottom,
+            _ => dest.left = source.left,
+        };
+        if kind == "padding" {
+            copy(&mut style.padding, parent.padding);
+            copy(&mut style.padding_pct, parent.padding_pct);
+            continue;
+        }
+        copy(&mut style.margin, parent.margin);
+        style.margin_auto[side] = parent.margin_auto[side];
+        style.margin_pct[side] = parent.margin_pct[side];
+        style.margin_ch[side] = parent.margin_ch[side];
+        if let Some(source) = parent
+            .margin_math
+            .as_ref()
+            .filter(|m| m.values[side].is_some())
+        {
+            let target = style.margin_math.get_or_insert_with(|| {
+                Box::new(math::MarginExpressions {
+                    uses_ch: false,
+                    metrics: source.metrics,
+                    values: Default::default(),
+                })
+            });
+            target.values[side].clone_from(&source.values[side]);
+            target.uses_ch |= source.uses_ch;
+        } else if let Some(target) = &mut style.margin_math {
+            target.values[side] = None;
+        }
+    }
+    true
+}
+
 pub(crate) fn apply_declaration(
     style: &mut ComputedStyle,
     prop: &str,
@@ -1846,6 +1973,97 @@ pub(crate) fn apply_declaration(
     inherited_color: (u8, u8, u8),
     base: Option<&str>,
 ) {
+    if val.eq_ignore_ascii_case("inherit")
+        && (inherit_border(style, parent, prop) || inherit_spacing(style, parent, prop))
+    {
+        return;
+    }
+    if val.eq_ignore_ascii_case("inherit")
+        && matches!(
+            prop,
+            "background-image"
+                | "background-size"
+                | "background-repeat"
+                | "background-position"
+                | "background-attachment"
+                | "background-clip"
+        )
+    {
+        match prop {
+            "background-image" => {
+                style
+                    .background_image_url
+                    .clone_from(&parent.background_image_url);
+                style
+                    .background_gradient
+                    .clone_from(&parent.background_gradient);
+            }
+            "background-size" => style.background_size = parent.background_size.clone(),
+            "background-repeat" => style.background_repeat = parent.background_repeat,
+            "background-position" => style.background_position = parent.background_position,
+            _ => {}
+        }
+        if let Some(value) = parent.extra_properties.get(prop) {
+            style.extra_properties.insert(prop.into(), value.clone());
+        } else {
+            style.extra_properties.remove(prop);
+        }
+        return;
+    }
+    // Resolve top-level ex dimensions in longhands and shorthands
+    // against the selected face. Preserve function and URL contents.
+    let mut measured = None;
+    let val = if val
+        .as_bytes()
+        .windows(2)
+        .any(|s| s.eq_ignore_ascii_case(b"ex"))
+        && (prop.starts_with("border")
+            || prop.starts_with("margin")
+            || prop.starts_with("padding")
+            || matches!(
+                prop,
+                "background"
+                    | "background-position"
+                    | "background-size"
+                    | "outline"
+                    | "inset"
+                    | "width"
+                    | "height"
+                    | "min-width"
+                    | "max-width"
+                    | "min-height"
+                    | "max-height"
+                    | "line-height"
+                    | "left"
+                    | "top"
+                    | "bottom"
+                    | "right"
+                    | "word-spacing"
+                    | "letter-spacing"
+                    | "text-indent"
+                    | "vertical-align"
+                    | "font-size"
+            )) {
+        let font = if prop == "font-size" { parent } else { &*style };
+        let metric = std::cell::OnceCell::new();
+        for (offset, token) in tokens_with_offsets(val).into_iter().rev() {
+            if let Some((n, _)) = math::numeric(token).filter(|(_, u)| u.eq_ignore_ascii_case("ex"))
+            {
+                let Some(x) = metric.get_or_init(|| crate::shapes::font_unit(font, "ex")) else {
+                    break;
+                };
+                measured
+                    .get_or_insert_with(|| val.to_owned())
+                    .replace_range(
+                        offset..offset + token.len(),
+                        &format!("{}px", n * *x as f64),
+                    );
+            }
+        }
+        measured.as_deref().unwrap_or(val)
+    } else {
+        val
+    };
     let resolved;
     let val = if val.contains("cq") && !val.contains('(') {
         let (vw, vh, _) = viewport_metrics();
@@ -2441,6 +2659,7 @@ pub(crate) fn apply_declaration(
                         .clone_from(&parent.background_gradient);
                     for key in [
                         "background-clip",
+                        "background-attachment",
                         "background-image",
                         "background-clip",
                         "background-origin",
@@ -2569,6 +2788,14 @@ pub(crate) fn apply_declaration(
             }
         }
         "background-image" => {
+            // A URL must occupy its entire image layer. Repeat and
+            // position tokens are only permitted in the shorthand.
+            if val.get(..4).is_some_and(|v| v.eq_ignore_ascii_case("url("))
+                && split_first_comma(val).1.is_none()
+                && single_content_url(val).is_none()
+            {
+                return;
+            }
             // Keep the URL fallback for unsupported stacks. A gradient listed
             // before a URL paints over it, never the other way around.
             if let Some(u) = extract_css_url(val) {
@@ -2740,7 +2967,9 @@ pub(crate) fn apply_declaration(
             if matches!(keyword.as_str(), "inherit" | "unset") {
                 style.font_size = parent.font_size;
                 style.font_size_medium = parent.font_size_medium;
-            } else if let Some(sz) = parse_font_size(val, parent.font_size) {
+                style.font_size_keyword = parent.font_size_keyword;
+            } else if let Some((sz, on_scale)) = resolve_font_size(&keyword, parent) {
+                style.font_size_keyword = on_scale;
                 style.font_size = sz;
                 style.font_size_medium = matches!(keyword.as_str(), "initial" | "medium");
             }
@@ -2848,7 +3077,9 @@ pub(crate) fn apply_declaration(
             "inherit" => style.vertical_align = parent.vertical_align,
             "baseline" | "initial" | "unset" => style.vertical_align = VerticalAlign::Baseline,
             length => {
-                if let Some(px) = parse_length_fs(length, style.font_size) {
+                if let Some(percent) = parse_percent(length).filter(|v| v.is_finite()) {
+                    style.vertical_align = VerticalAlign::Percent(percent);
+                } else if let Some(px) = parse_length_fs(length, style.font_size) {
                     style.vertical_align = VerticalAlign::Raise(px);
                 }
             }
@@ -2963,8 +3194,9 @@ pub(crate) fn apply_declaration(
             }
         }
         "direction" => match val.trim().to_ascii_lowercase().as_str() {
-            "ltr" => style.direction = Direction::Ltr,
+            "ltr" | "initial" => style.direction = Direction::Ltr,
             "rtl" => style.direction = Direction::Rtl,
+            "inherit" | "unset" => style.direction = parent.direction,
             _ => {}
         },
         "unicode-bidi" => {
@@ -3001,7 +3233,6 @@ pub(crate) fn apply_declaration(
                 style.extra_properties.insert(prop.into(), value);
             }
         }
-        "min-height" if val.eq_ignore_ascii_case("inherit") => style.min_height = parent.min_height,
         "position" => match val.trim().to_ascii_lowercase().as_str() {
             "static" | "initial" | "unset" => style.position = Position::Static,
             "inherit" => style.position = parent.position,
@@ -3013,7 +3244,7 @@ pub(crate) fn apply_declaration(
         },
         "float" => match val.trim().to_ascii_lowercase().as_str() {
             "inherit" => style.float = parent.float,
-            "none" => style.float = Float::None,
+            "none" | "initial" | "unset" => style.float = Float::None,
             "left" => style.float = Float::Left,
             "right" => style.float = Float::Right,
             // `inline-start`/`inline-end` map per the (LTR) writing mode we assume.
@@ -3022,7 +3253,8 @@ pub(crate) fn apply_declaration(
             _ => {}
         },
         "clear" => match val.trim().to_ascii_lowercase().as_str() {
-            "none" => style.clear = Clear::None,
+            "inherit" => style.clear = parent.clear,
+            "none" | "initial" | "unset" => style.clear = Clear::None,
             "left" => style.clear = Clear::Left,
             "right" => style.clear = Clear::Right,
             "both" => style.clear = Clear::Both,
@@ -3133,20 +3365,40 @@ pub(crate) fn apply_declaration(
                 .insert(prop.into(), val.trim().into());
         }
         "top" => {
-            style.top = parse_length_fs(val, style.font_size);
-            style.top_spec = parse_inset_value(val, style.font_size);
+            if val.eq_ignore_ascii_case("inherit") {
+                style.top = parent.top;
+                style.top_spec = parent.top_spec;
+            } else {
+                style.top = parse_length_fs(val, style.font_size);
+                style.top_spec = parse_inset_value(val, style.font_size);
+            }
         }
         "right" => {
-            style.right = parse_length_fs(val, style.font_size);
-            style.right_spec = parse_inset_value(val, style.font_size);
+            if val.eq_ignore_ascii_case("inherit") {
+                style.right = parent.right;
+                style.right_spec = parent.right_spec;
+            } else {
+                style.right = parse_length_fs(val, style.font_size);
+                style.right_spec = parse_inset_value(val, style.font_size);
+            }
         }
         "bottom" => {
-            style.bottom = parse_length_fs(val, style.font_size);
-            style.bottom_spec = parse_inset_value(val, style.font_size);
+            if val.eq_ignore_ascii_case("inherit") {
+                style.bottom = parent.bottom;
+                style.bottom_spec = parent.bottom_spec;
+            } else {
+                style.bottom = parse_length_fs(val, style.font_size);
+                style.bottom_spec = parse_inset_value(val, style.font_size);
+            }
         }
         "left" => {
-            style.left = parse_length_fs(val, style.font_size);
-            style.left_spec = parse_inset_value(val, style.font_size);
+            if val.eq_ignore_ascii_case("inherit") {
+                style.left = parent.left;
+                style.left_spec = parent.left_spec;
+            } else {
+                style.left = parse_length_fs(val, style.font_size);
+                style.left_spec = parse_inset_value(val, style.font_size);
+            }
         }
         "rotate" | "transition-delay" | "image-resolution" => {
             if let Some(value) =
@@ -3163,7 +3415,9 @@ pub(crate) fn apply_declaration(
         }
         "z-index" => {
             let v = val.trim().to_ascii_lowercase();
-            if v == "auto" {
+            if v == "inherit" {
+                style.z_index = parent.z_index;
+            } else if matches!(v.as_str(), "auto" | "initial" | "unset") {
                 style.z_index = None;
             } else if v.contains('(') {
                 if let Some(n) = math::Metrics::current(style.font_size).number(&v, parent.width) {
@@ -3707,12 +3961,8 @@ pub(crate) fn apply_declaration(
                 style.outline_offset = offset;
             }
         }
-        "outline" => {
-            if let Some(stroke) = parse_stroke(val, style.font_size, current_color, inherited_color)
-            {
-                style.outline =
-                    (stroke.visible && stroke.width > 0.).then_some((stroke.width, stroke.color));
-            }
+        "outline" | "outline-width" | "outline-style" | "outline-color" => {
+            apply_outline(style, parent, prop, val, current_color, inherited_color)
         }
         "border" => {
             apply_border_shorthand(style, val, EdgeSide::All, current_color, inherited_color);
@@ -3730,67 +3980,18 @@ pub(crate) fn apply_declaration(
         "border-left" => {
             apply_border_shorthand(style, val, EdgeSide::Left, current_color, inherited_color)
         }
-        "border-style" | "border-width" => {
-            if prop == "border-style" {
-                let mut values = [false; 4];
-                let mut count = 0;
-                for token in val.split_whitespace() {
-                    if count == 4 {
-                        return;
-                    }
-                    values[count] = match token.to_ascii_lowercase().as_str() {
-                        "none" | "hidden" => true,
-                        "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset"
-                        | "outset" => false,
-                        _ => return,
-                    };
-                    count += 1;
-                }
-                if count == 0 {
-                    return;
-                }
-                if count == 1 {
-                    values[1] = values[0];
-                }
-                if count < 3 {
-                    values[2] = values[0];
-                }
-                if count < 4 {
-                    values[3] = values[1];
-                }
-                style.hidden_border_edges = values
-                    .into_iter()
-                    .enumerate()
-                    .fold(0, |mask, (i, hidden)| mask | ((hidden as u8) << i));
-            } else if let Some(e) = parse_edges_shorthand(val, style.font_size) {
-                style.specified_border_widths = e;
-            }
-            style.border = style.specified_border_widths;
-            for (i, edge) in [
-                &mut style.border.top,
-                &mut style.border.right,
-                &mut style.border.bottom,
-                &mut style.border.left,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if style.hidden_border_edges & (1 << i) != 0 {
-                    *edge = 0.;
-                }
-            }
-        }
-        "border-top-width" => set_edge(&mut style.border, EdgeSide::Top, val, style.font_size),
-        "border-right-width" => set_edge(&mut style.border, EdgeSide::Right, val, style.font_size),
-        "border-bottom-width" => {
-            set_edge(&mut style.border, EdgeSide::Bottom, val, style.font_size)
-        }
-        "border-left-width" => set_edge(&mut style.border, EdgeSide::Left, val, style.font_size),
-        "border-block-width" => {
-            if let Some(px) = parse_length_fs(val, style.font_size) {
-                style.border.top = px;
-                style.border.bottom = px;
-            }
+        "border-style"
+        | "border-width"
+        | "border-top-width"
+        | "border-right-width"
+        | "border-bottom-width"
+        | "border-left-width"
+        | "border-block-width"
+        | "border-top-style"
+        | "border-right-style"
+        | "border-bottom-style"
+        | "border-left-style" => {
+            apply_border_component(style, prop, val);
         }
         "border-color" => {
             // Split only at top-level whitespace so rgb() and color-mix() remain intact.
@@ -3811,6 +4012,17 @@ pub(crate) fn apply_declaration(
                 *slot = c;
             }
             set_border_color(style, EdgeSide::All, sides[0]);
+            let indexes = match tokens.len() {
+                1 => [0, 0, 0, 0],
+                2 => [0, 1, 0, 1],
+                3 => [0, 1, 2, 1],
+                _ => [0, 1, 2, 3],
+            };
+            for (side, index) in indexes.into_iter().enumerate() {
+                if tokens[index].1.eq_ignore_ascii_case("currentcolor") {
+                    style.border_current |= 1 << side;
+                }
+            }
             if tokens.len() > 1 {
                 if tokens.len() == 2 {
                     sides[2] = sides[0];
@@ -3840,10 +4052,45 @@ pub(crate) fn apply_declaration(
                     _ => EdgeSide::All,
                 };
                 set_border_color(style, side, c);
+                if val.eq_ignore_ascii_case("currentcolor") {
+                    style.border_current |= match prop {
+                        "border-top-color" => 1,
+                        "border-right-color" => 2,
+                        "border-bottom-color" => 4,
+                        "border-left-color" => 8,
+                        _ => 5,
+                    };
+                }
                 style.border_is_system = has_system_color(val);
             }
         }
 
+        // Fixed layout requires a definite used width. Leave that decision
+        // to layout so that CSSOM preserves the author's computed keyword.
+        "table-layout" => {
+            let value = match val.trim().to_ascii_lowercase().as_str() {
+                "auto" | "initial" | "unset" => "auto",
+                "fixed" => "fixed",
+                "inherit" => parent
+                    .extra_properties
+                    .get(prop)
+                    .map_or("auto", String::as_str),
+                _ => return,
+            };
+            style.extra_properties.insert(prop.into(), value.into());
+        }
+        "empty-cells" => {
+            let value = match val.trim().to_ascii_lowercase().as_str() {
+                "show" | "initial" => "show",
+                "hide" => "hide",
+                "inherit" | "unset" => parent
+                    .extra_properties
+                    .get(prop)
+                    .map_or("show", String::as_str),
+                _ => return,
+            };
+            style.extra_properties.insert(prop.into(), value.into());
+        }
         // --- Table: border-collapse / border-spacing ---
         "border-collapse" => {
             style.border_collapse = match val.trim().to_ascii_lowercase().as_str() {
@@ -3852,13 +4099,56 @@ pub(crate) fn apply_declaration(
             };
         }
         "border-spacing" => {
-            // We model border-spacing as a single scalar (the first length; the row/col
-            // distinction is collapsed to one value — a documented simplification).
-            if let Some(v) = val.split_whitespace().next().and_then(parse_length) {
-                style.border_spacing = v.max(0.0);
-            }
+            let length =
+                |v: &str| parse_length_fs(v, style.font_size).filter(|n| n.is_finite() && *n >= 0.);
+            let (x, y) = match tokenize_paren_aware(val).as_slice() {
+                [v] if v == "inherit" || v == "unset" => {
+                    (parent.border_spacing, parent.border_spacing_y)
+                }
+                [v] if v == "initial" => (0., None),
+                [v] => {
+                    let Some(x) = length(v) else { return };
+                    (x, None)
+                }
+                [a, b] => {
+                    let (Some(x), Some(y)) = (length(a), length(b)) else {
+                        return;
+                    };
+                    (x, Some(y))
+                }
+                _ => return,
+            };
+            style.border_spacing = x;
+            style.border_spacing_y = y;
         }
 
+        // Inherit the computed size, including unresolved percentages.
+        // The child's own containing block supplies their used basis.
+        "width" if val.eq_ignore_ascii_case("inherit") => {
+            style.width_authored = true;
+            style.width = parent.width;
+            style.width_pct = parent.width_pct;
+            style.width_pct_offset = parent.width_pct_offset;
+            style.width_math.clone_from(&parent.width_math);
+            style.width_ch = parent.width_ch;
+            style.width_min_content = parent.width_min_content;
+            style.width_max_content = parent.width_max_content;
+        }
+        "height" if val.eq_ignore_ascii_case("inherit") => {
+            style.height_authored = true;
+            style.height = parent.height;
+            style.height_pct = parent.height_pct;
+            style.height_pct_offset = parent.height_pct_offset;
+        }
+        "min-height" if val.eq_ignore_ascii_case("inherit") => style.min_height = parent.min_height,
+        "min-width" if val.eq_ignore_ascii_case("inherit") => style.min_width = parent.min_width,
+        "max-height" if val.eq_ignore_ascii_case("inherit") => style.max_height = parent.max_height,
+        "max-width" if val.eq_ignore_ascii_case("inherit") => {
+            style.max_width = parent.max_width;
+            style.max_width_ch = parent.max_width_ch;
+        }
+        "max-height" | "min-height" | "max-width" | "min-width"
+            if invalid_size_literal(val, style.font_size) => {}
         // --- Box model: width / height ---
         "width" if val.eq_ignore_ascii_case("inherit") => {
             style.width_authored = true;
@@ -3872,13 +4162,7 @@ pub(crate) fn apply_declaration(
             style.width_math.clone_from(&parent.width_math);
         }
         "width" => {
-            // Invalid literal dimensions do not participate in the cascade.
-            if val.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '+' | '.'))
-                && !val.contains('(')
-                && parse_percent(val)
-                    .or_else(|| parse_length_fs(val, style.font_size))
-                    .is_none_or(|n| n < 0.)
-            {
+            if invalid_size_literal(val, style.font_size) {
                 return;
             }
             if val.starts_with("calc(")
@@ -3926,6 +4210,9 @@ pub(crate) fn apply_declaration(
             style.height_pct_offset = parent.height_pct_offset;
         }
         "height" => {
+            if invalid_size_literal(val, style.font_size) {
+                return;
+            }
             style.height_authored = true;
             // Percentage heights depend on the containing block, not the viewport width.
             if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(val, style.font_size) {
@@ -4090,31 +4377,49 @@ pub(crate) fn apply_declaration(
             style.line_clamp = val.trim().parse::<u32>().ok().filter(|&n| n > 0);
         }
         "text-transform" => match val.trim().to_ascii_lowercase().as_str() {
-            "none" => style.text_transform = TextTransform::None,
+            "none" | "initial" => style.text_transform = TextTransform::None,
+            "inherit" | "unset" => style.text_transform = parent.text_transform,
             "uppercase" => style.text_transform = TextTransform::Uppercase,
             "lowercase" => style.text_transform = TextTransform::Lowercase,
             "capitalize" => style.text_transform = TextTransform::Capitalize,
             "math-auto" => style.text_transform = TextTransform::MathAuto,
             _ => {}
         },
-        "letter-spacing" => {
-            let v = val.trim().to_ascii_lowercase();
-            match v.as_str() {
-                "normal" | "initial" => style.letter_spacing = 0.,
-                "inherit" | "unset" => style.letter_spacing = parent.letter_spacing,
+        "font-kerning" => {
+            let value = match val.trim().to_ascii_lowercase().as_str() {
+                "inherit" | "unset" => parent.get_property(prop),
+                "initial" | "auto" => "auto".into(),
+                "normal" => "normal".into(),
+                "none" => "none".into(),
+                _ => return,
+            };
+            style.extra_properties.insert(prop.into(), value);
+        }
+        "letter-spacing" | "word-spacing" => {
+            let (spacing, inherited) = if prop == "letter-spacing" {
+                (&mut style.letter_spacing, parent.letter_spacing)
+            } else {
+                (&mut style.word_spacing, parent.word_spacing)
+            };
+            match val.trim().to_ascii_lowercase().as_str() {
+                "normal" | "initial" => *spacing = 0.,
+                "inherit" | "unset" => *spacing = inherited,
                 _ => {
                     if let Some(px) = parse_length_fs(val, style.font_size) {
-                        style.letter_spacing = px;
+                        *spacing = px;
                     }
                 }
             }
         }
-        // `text-indent`: length applied to the first line of a block container. Percentages
-        // (resolved against the containing block width at layout time) are not yet supported, so a
-        // `%` value is ignored. The `each-line`/`hanging` keywords are likewise not handled.
         "text-indent" => {
-            if let Some(px) = parse_length(val) {
-                style.text_indent = px;
+            if let Some(computed) = style.extra_properties.get(prop) {
+                let length = computed
+                    .trim_end_matches(" each-line")
+                    .trim_end_matches(" hanging");
+                let indent = parse_inset_value(length, style.font_size);
+                if indent != InsetValue::Auto {
+                    style.text_indent = indent;
+                }
             }
         }
         "word-break" => match val.trim().to_ascii_lowercase().as_str() {
@@ -4181,15 +4486,101 @@ pub(crate) fn apply_declaration(
             "collapse" => style.visibility = Visibility::Collapse,
             _ => {}
         },
+        "list-style-image" => {
+            let image = match val.trim().to_ascii_lowercase().as_str() {
+                "none" | "initial" => None,
+                "inherit" | "unset" => parent.extra_properties.get(prop).cloned(),
+                _ => {
+                    let Some(url) = single_content_url(val.trim()) else {
+                        return;
+                    };
+                    Some(format!(
+                        "url({})",
+                        serialize_css_string(&resolve_css_url(&url, base))
+                    ))
+                }
+            };
+            if let Some(image) = image {
+                style.extra_properties.insert(prop.into(), image);
+            } else {
+                style.extra_properties.remove(prop);
+            }
+        }
+        "list-style-position" => match val.trim().to_ascii_lowercase().as_str() {
+            "inside" => {
+                style.extra_properties.insert(prop.into(), "inside".into());
+            }
+            "initial" | "outside" => {
+                style.extra_properties.remove(prop);
+            }
+            "inherit" | "unset" => {
+                if let Some(v) = parent.extra_properties.get(prop) {
+                    style.extra_properties.insert(prop.into(), v.clone());
+                } else {
+                    style.extra_properties.remove(prop);
+                }
+            }
+            _ => {}
+        },
         "list-style-type" | "list-style" => {
             let value = if prop == "list-style" {
-                tokenize_paren_aware(val)
-                    .into_iter()
-                    .find(|v| {
-                        let word = v.to_ascii_lowercase();
-                        !matches!(word.as_str(), "inside" | "outside") && !word.starts_with("url(")
-                    })
-                    .unwrap_or_else(|| "disc".into())
+                // A single none can fill either the image or the type
+                // slot. Defer assigning it until both slots are known.
+                let mut position = None;
+                let mut marker = None;
+                let mut image = None;
+                let mut none = 0;
+                for v in tokenize_paren_aware(val) {
+                    match v.to_ascii_lowercase().as_str() {
+                        "inside" | "outside" if position.is_none() => {
+                            position = Some(v.to_ascii_lowercase())
+                        }
+                        "inside" | "outside" => return,
+                        "none" => none += 1,
+                        word if word.starts_with("url(") => {
+                            if image.is_some() {
+                                return;
+                            }
+                            let Some(url) = single_content_url(&v) else {
+                                return;
+                            };
+                            image = Some(format!(
+                                "url({})",
+                                serialize_css_string(&resolve_css_url(&url, base))
+                            ));
+                        }
+                        _ if marker.is_none() => marker = Some(v),
+                        _ => return,
+                    }
+                }
+                if usize::from(marker.is_some()) + usize::from(image.is_some()) + none > 2 {
+                    return;
+                }
+                if matches!(val.trim(), "inherit" | "unset") {
+                    position = parent.extra_properties.get("list-style-position").cloned();
+                    image = parent.extra_properties.get("list-style-image").cloned();
+                }
+                if let Some(image) = image {
+                    style
+                        .extra_properties
+                        .insert("list-style-image".into(), image);
+                } else {
+                    style.extra_properties.remove("list-style-image");
+                }
+                if position.as_deref() == Some("inside") {
+                    style
+                        .extra_properties
+                        .insert("list-style-position".into(), "inside".into());
+                } else {
+                    style.extra_properties.remove("list-style-position");
+                }
+                marker.unwrap_or_else(|| {
+                    if none > 0 {
+                        "none".into()
+                    } else {
+                        "disc".into()
+                    }
+                })
             } else {
                 val.trim().into()
             };
@@ -4248,6 +4639,14 @@ pub(crate) fn apply_declaration(
         }
         // --- text-decoration (underline / line-through) ---
         "text-decoration" | "text-decoration-line" => {
+            if !matches!(
+                val.trim().to_ascii_lowercase().as_str(),
+                "initial" | "inherit" | "unset"
+            ) && !valid_decoration(val, prop == "text-decoration", style.font_size)
+            {
+                return;
+            }
+            style.underline_style.propagated = false;
             // An explicit inherit replaces earlier declarations, including the
             // UA underline on links. The offset is separate from the shorthand.
             let inherit = val.trim().eq_ignore_ascii_case("inherit");
@@ -4379,25 +4778,78 @@ pub(crate) fn apply_declaration(
             }
         }
 
+        "quotes" => {
+            let value = match val.trim() {
+                "inherit" | "unset" => parent
+                    .extra_properties
+                    .get("quotes")
+                    .map_or("auto", String::as_str),
+                "initial" => "auto",
+                v => v,
+            };
+            if crate::counters::quote_pairs(value).is_some() {
+                style.extra_properties.insert(prop.into(), value.into());
+            }
+        }
+        "counter-reset" | "counter-increment" => {
+            let value = val.trim();
+            if value.eq_ignore_ascii_case("inherit") {
+                if let Some(list) = parent.extra_properties.get(prop) {
+                    style.extra_properties.insert(prop.into(), list.clone());
+                } else {
+                    style.extra_properties.remove(prop);
+                }
+            } else if matches!(value, "initial" | "unset" | "none") {
+                style.extra_properties.remove(prop);
+            } else if crate::counters::operations(value, 0).is_some() {
+                style.extra_properties.insert(prop.into(), value.into());
+            }
+        }
+
         // --- generated content (only meaningful on ::before/::after pseudo-elements) ---
         // `attr(name)` references can't be resolved here (we lack the originating element), so they
         // are stored verbatim and resolved by the pseudo cascade via `resolve_content_attr`.
         "content" => {
             // Keep CSSOM tokens separate from the generated text used by layout.
             let value = val.trim();
-            if value.is_empty() {
+            if value == "inherit" {
+                style.content = parent.content.clone();
+                if let Some(raw) = parent.extra_properties.get(prop) {
+                    style.extra_properties.insert(prop.into(), raw.clone());
+                } else {
+                    style.extra_properties.remove(prop);
+                }
+                return;
+            }
+            if matches!(value, "" | "unset" | "initial") {
                 // An invalid substitution resets this non-inherited property.
                 style.content = None;
                 style.extra_properties.remove(prop);
                 return;
             }
-            style.content = parse_content(value);
-            if let Some(url) = single_content_url(value) {
-                let url = resolve_css_url(&url, base);
-                style
-                    .extra_properties
-                    .insert(prop.into(), format!("url({})", serialize_css_string(&url)));
+            if !crate::counters::valid_content(value) {
                 return;
+            }
+            style.content = parse_content(value);
+            if value.to_ascii_lowercase().contains("url(") {
+                let mut changed = false;
+                let tokens: Vec<_> = crate::counters::content_items(value)
+                    .map(|token| {
+                        if let Some(url) = single_content_url(token) {
+                            changed = true;
+                            format!(
+                                "url({})",
+                                serialize_css_string(&resolve_css_url(&url, base))
+                            )
+                        } else {
+                            token.to_owned()
+                        }
+                    })
+                    .collect();
+                if changed {
+                    style.extra_properties.insert(prop.into(), tokens.join(" "));
+                    return;
+                }
             }
             let serialized = crate::gradient::computed_gradient(
                 value,

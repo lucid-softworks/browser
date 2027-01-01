@@ -353,7 +353,9 @@ pub fn parse_fragment(html: &str, context: &str, unwrap_tables: bool) -> Documen
 
 mod decoding;
 mod entities;
-pub use decoding::{parse_bytes, parse_frame_bytes};
+pub use decoding::{
+    decode_stylesheet, encoding_name, parse_bytes, parse_frame_bytes, parse_xml_bytes,
+};
 
 /// Retain original bytes until the response headers and encoding declaration are available.
 /// A snapshot can end inside a multibyte character without affecting the final parse.
@@ -1182,6 +1184,15 @@ impl<'a> Parser<'a> {
 
         if tag == "br" {
             self.reconstruct_formatting();
+        }
+        // In the column-group insertion mode, table content other
+        // than a column implicitly closes the current column group.
+        if matches!(
+            tag.as_str(),
+            "caption" | "colgroup" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th"
+        ) && self.tag_of(self.current_parent()) == "colgroup"
+        {
+            self.open.pop();
         }
         self.fragment_table_start(&tag);
         if matches!(tag.as_str(), "tr" | "td" | "th")
@@ -2258,6 +2269,19 @@ mod tests {
             ["br", "br", "br", "table"]
         );
         assert_eq!(tag_of(&doc, child(child(child(child(nodes[3]))))), "br");
+    }
+
+    #[test]
+    fn cell_after_an_open_column_group_implies_a_body_and_row() {
+        let doc = parse("<table><colgroup><col><td>cell</table>");
+        let table = children(&doc, body_of(&doc))[0];
+        let parts = children(&doc, table);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(tag_of(&doc, parts[0]), "colgroup");
+        assert_eq!(tag_of(&doc, parts[1]), "tbody");
+        let row = children(&doc, parts[1])[0];
+        assert_eq!(tag_of(&doc, row), "tr");
+        assert_eq!(tag_of(&doc, children(&doc, row)[0]), "td");
     }
 
     #[test]

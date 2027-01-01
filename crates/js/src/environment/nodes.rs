@@ -7,7 +7,7 @@ use dom::{NodeData, NodeId};
 fn illegal(ctx: &mut Ctx) -> Value {
     ctx.make_error("TypeError", "Expected a Node")
 }
-fn check(ctx: &mut Ctx, node: &Value) -> Js<Option<NodeId>> {
+pub(super) fn check(ctx: &mut Ctx, node: &Value) -> Js<Option<NodeId>> {
     if let Some(id) = native_node(ctx, node) {
         return Ok(Some(id));
     }

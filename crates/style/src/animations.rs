@@ -265,7 +265,11 @@ pub fn ease(x: f32, name: &str) -> f32 {
     let (mut lo, mut hi) = (0., 1.);
     for _ in 0..16 {
         let t = (lo + hi) * 0.5;
-        if cubic(x1, x2, t) < x {
+        let sample = cubic(x1, x2, t);
+        if sample == x {
+            return cubic(y1, y2, t);
+        }
+        if sample < x {
             lo = t;
         } else {
             hi = t;
@@ -331,9 +335,55 @@ fn mix_functions(a: &str, b: &str, t: f32) -> Option<String> {
     Some(result.join(" "))
 }
 
+/// Discrete properties switch endpoints at the midpoint of eased progress.
+pub fn discrete_animation_property(prop: &str, a: &str, b: &str) -> bool {
+    if prop == "line-height" {
+        let kind = |v: &str| {
+            if matches!(v, "normal" | "initial") {
+                0
+            } else if v.parse::<f32>().is_ok() {
+                1
+            } else {
+                2
+            }
+        };
+        return kind(a) != kind(b);
+    }
+    if prop == "visibility" {
+        return a != "visible" && b != "visible";
+    }
+    matches!(
+        prop,
+        "clear"
+            | "float"
+            | "border-collapse"
+            | "empty-cells"
+            | "table-layout"
+            | "border-top-style"
+            | "border-right-style"
+            | "border-bottom-style"
+            | "border-left-style"
+    )
+}
+
 /// Interpolate CSS values shared by keyframe samples and Web Animations seeks.
 pub fn interpolate_css(prop: &str, a: &str, b: &str, t: f32, font_size: f32) -> Option<String> {
     match prop {
+        _ if discrete_animation_property(prop, a, b) => {
+            Some(if t < 0.5 { a } else { b }.to_owned())
+        }
+        "line-height" => {
+            if matches!(a, "normal" | "initial") {
+                return Some("normal".into());
+            }
+            // Unitless ratios inherit differently from resolved lengths.
+            if let (Ok(x), Ok(y)) = (a.parse::<f32>(), b.parse::<f32>()) {
+                return Some((x + (y - x) * t).max(0.).to_string());
+            }
+            let x = crate::parse_line_height(a, font_size)?;
+            let y = crate::parse_line_height(b, font_size)?;
+            Some(crate::computed_style::px((x + (y - x) * t).max(0.)))
+        }
         "transform" => {
             if let Some(value) = mix_functions(a, b, t) {
                 return Some(value);
@@ -374,9 +424,16 @@ pub fn interpolate_css(prop: &str, a: &str, b: &str, t: f32, font_size: f32) -> 
             let (x, y) = (a.parse::<f32>().ok()?, b.parse::<f32>().ok()?);
             Some((x + (y - x) * t + 0.5).floor().to_string())
         }
-        "visibility" if (a == "visible" || b == "visible") && t > 0. && t < 1. => {
-            Some("visible".into())
-        }
+        "visibility" => Some(
+            if t <= 0. {
+                a
+            } else if t >= 1. {
+                b
+            } else {
+                "visible"
+            }
+            .to_owned(),
+        ),
         "opacity" | "font-weight" | "scale" | "rotate" | "translate" | "transform-origin" => {
             let (x, y) = (
                 crate::tokenize_paren_aware(a),
@@ -471,12 +528,60 @@ fn endpoints(frames: &[css::Rule]) -> Option<(&css::Rule, &css::Rule)> {
     .then_some((from, to))
 }
 
-/// A paused animation starts at local time zero. Sample registered length
-/// variables before resolving declarations that reference them.
-pub(crate) fn paused_values(
+impl ComputedStyle {
+    /// Unlike resolved CSSOM values, animation endpoints retain unitless ratios.
+    pub fn animation_line_height(&self) -> String {
+        self.line_height_ratio
+            .map_or_else(|| self.get_property("line-height"), |v| v.to_string())
+    }
+}
+
+/// Resolve inherited and omitted endpoints against the unanimated cascade.
+pub(crate) fn initial_line_height(
+    style: &ComputedStyle,
+    parent: &ComputedStyle,
+    frames: &[css::Rule],
+) -> Option<String> {
+    let progress = progress(style, 0.)?;
+    let endpoint = |which: &str, offset: &str| {
+        frames
+            .iter()
+            .rev()
+            .find(|r| r.selectors.iter().any(|s| s == which || s == offset))
+            .and_then(|rule| {
+                rule.declarations
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == "line-height")
+            })
+            .map(|(_, v)| v.as_str())
+    };
+    let (a, b) = (endpoint("from", "0%"), endpoint("to", "100%"));
+    if a.is_none() && b.is_none() {
+        return None;
+    }
+    let resolve = |s: Option<&str>| match s {
+        None => style.animation_line_height(),
+        Some("inherit" | "unset") => parent.animation_line_height(),
+        Some("initial") => "normal".into(),
+        Some(v) => v.to_owned(),
+    };
+    interpolate_css(
+        "line-height",
+        &resolve(a),
+        &resolve(b),
+        progress,
+        style.font_size,
+    )
+}
+
+/// Sample at local time zero, accounting for negative delays. Running
+/// animations can already be past the discrete midpoint on their first frame.
+pub(crate) fn initial_values(
     style: &ComputedStyle,
     frames: &[css::Rule],
     registered: &[css::PropertyRule],
+    paused: bool,
 ) -> Vec<(String, String)> {
     let (Some((from, to)), Some(t)) = (endpoints(frames), progress(style, 0.)) else {
         return Vec::new();
@@ -485,6 +590,12 @@ pub(crate) fn paused_values(
         .iter()
         .filter_map(|(prop, a)| {
             let b = &to.declarations.iter().rev().find(|(p, _)| p == prop)?.1;
+            if prop == "line-height" {
+                return None;
+            }
+            if !paused && prop != "visibility" && !discrete_animation_property(prop, a, b) {
+                return None;
+            }
             let value = if registered
                 .iter()
                 .any(|r| r.name == *prop && r.syntax.trim() == "<length>")
@@ -499,6 +610,29 @@ pub(crate) fn paused_values(
 }
 
 fn interpolate(style: &mut ComputedStyle, from: &css::Rule, to: &css::Rule, t: f32) {
+    for (name, a) in &from.declarations {
+        let Some((_, b)) = to.declarations.iter().rev().find(|(p, _)| p == name) else {
+            continue;
+        };
+        if (matches!(name.as_str(), "visibility" | "line-height")
+            || discrete_animation_property(name, a, b))
+            && !a.ends_with("!important")
+            && !b.ends_with("!important")
+        {
+            if let Some(value) = interpolate_css(name, a, b, t, style.font_size) {
+                let parent = style.clone();
+                apply_declaration(
+                    style,
+                    name,
+                    &value,
+                    &parent,
+                    parent.color,
+                    parent.color,
+                    None,
+                );
+            }
+        }
+    }
     let endpoint = |rule: &css::Rule| {
         let mut frame = style.clone();
         for (key, value) in &rule.declarations {
@@ -1002,6 +1136,37 @@ fn paused_animation_composes_before_important_declarations() {
             .find(|s| s.extra_properties.contains_key("animation-name"))
             .unwrap();
         assert_eq!(target.width, Some(expected), "{control}");
+    }
+}
+
+#[test]
+fn line_height_interpolation_keeps_ratios_distinct_from_lengths() {
+    for (a, b, t, want) in [
+        ("4", "14", 0.3, "7"),
+        ("4px", "14px", -1., "0px"),
+        ("100%", "200%", 0.5, "30px"),
+        ("4", "14px", 0.4, "4"),
+        ("4", "14px", 0.5, "14px"),
+    ] {
+        assert_eq!(
+            interpolate_css("line-height", a, b, t, 20.).as_deref(),
+            Some(want)
+        );
+    }
+}
+
+#[test]
+fn discrete_keyframes_sample_the_initial_delay_and_midpoint() {
+    for (delay, expected, cells) in [("-1s", "none", "show"), ("-2s", "both", "hide")] {
+        let doc = html::parse("<div></div>");
+        let sheet = css::parse(&format!("@keyframes shift {{from{{clear:initial;empty-cells:initial}}to{{clear:both;empty-cells:hide}}}}div{{animation:shift 4s linear {delay}}}"));
+        let styles = crate::cascade(&doc, &[sheet]);
+        let target = styles
+            .values()
+            .find(|s| s.extra_properties.contains_key("animation-name"))
+            .unwrap();
+        assert_eq!(target.get_property("clear"), expected);
+        assert_eq!(target.get_property("empty-cells"), cells);
     }
 }
 

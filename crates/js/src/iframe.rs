@@ -1250,34 +1250,14 @@ pub(super) fn decode_data_url(url: &str) -> Option<(String, Option<String>)> {
         })
         .filter(|s| !s.is_empty());
     let bytes = if meta_l.trim_end().ends_with(";base64") {
-        crate::primitives::base64_decode(std::str::from_utf8(&percent_decode_bytes(data)).ok()?)?
+        crate::primitives::base64_decode(
+            std::str::from_utf8(&crate::primitives::percent_decode_bytes(data)).ok()?,
+        )?
     } else {
         // application/x-www-form-urlencoded-style spaces aren't special here; just percent-decode.
-        percent_decode_bytes(data)
+        crate::primitives::percent_decode_bytes(data)
     };
     Some((String::from_utf8_lossy(&bytes).into_owned(), charset))
-}
-
-fn percent_decode_bytes(input: &str) -> Vec<u8> {
-    let b = input.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && (b[i + 1] as char).is_ascii_hexdigit()
-            && (b[i + 2] as char).is_ascii_hexdigit()
-        {
-            let h = (b[i + 1] as char).to_digit(16).unwrap() as u8;
-            let l = (b[i + 2] as char).to_digit(16).unwrap() as u8;
-            out.push(h * 16 + l);
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    out
 }
 
 fn parse_frame_text(text: &str) -> dom::Document {

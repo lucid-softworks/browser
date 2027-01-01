@@ -47,13 +47,33 @@ impl Selection {
         start.map(|i| i..end)
     }
 
-    fn visit(&mut self, boxes: &mut Vec<LayoutBox>, letter: &style::ComputedStyle) {
+    fn visit(
+        &mut self,
+        boxes: &mut Vec<LayoutBox>,
+        letter: &style::ComputedStyle,
+        parent: &style::ComputedStyle,
+        styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    ) {
         let mut index = 0;
         while index < boxes.len() && !matches!(self, Self::Done) {
             let bx = &mut boxes[index];
+            if is_out_of_flow(bx, styles) || float_of(bx, styles) != style::Float::None {
+                index += 1;
+                continue;
+            }
             match &bx.content {
                 BoxContent::Marker(_) => {}
-                BoxContent::Inline => grow_stack(|| self.visit(&mut bx.children, letter)),
+                BoxContent::Inline | BoxContent::Anonymous | BoxContent::Block
+                    if style_of(bx, styles).is_none_or(|s| {
+                        matches!(s.display, style::Display::Block | style::Display::Inline)
+                    }) =>
+                {
+                    grow_stack(|| self.visit(&mut bx.children, letter, parent, styles));
+                    // Punctuation cannot extend across a block boundary.
+                    if !matches!(bx.content, BoxContent::Inline) {
+                        *self = Self::Done;
+                    }
+                }
                 BoxContent::Text(text) => {
                     if let Some(range) = self.range(text) {
                         let mut runs = Vec::with_capacity(3);
@@ -66,11 +86,15 @@ impl Selection {
                         }
                         let selected =
                             apply_text_transform(&text[range.clone()], letter.text_transform);
-                        runs.push(LayoutBox::new(
-                            BoxContent::Text(selected),
-                            paint_style_of(letter),
-                            bx.node,
-                        ));
+                        // Inherit the actual inline run's foreground, including
+                        // generated content, when the pseudo only changes metrics.
+                        let mut paint = paint_style_of(letter);
+                        if letter.color == parent.color && letter.color_alpha == parent.color_alpha
+                        {
+                            paint.color = bx.style.color;
+                            paint.color_alpha = bx.style.color_alpha;
+                        }
+                        runs.push(LayoutBox::new(BoxContent::Text(selected), paint, bx.node));
                         if range.end != text.len() {
                             runs.push(LayoutBox::new(
                                 BoxContent::Text(text[range.end..].into()),
@@ -91,8 +115,13 @@ impl Selection {
     }
 }
 
-pub(super) fn apply(boxes: &mut Vec<LayoutBox>, letter: &style::ComputedStyle) {
-    Selection::default().visit(boxes, letter);
+pub(super) fn apply(
+    boxes: &mut Vec<LayoutBox>,
+    letter: &style::ComputedStyle,
+    parent: &style::ComputedStyle,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) {
+    Selection::default().visit(boxes, letter, parent, styles);
 }
 
 #[cfg(test)]
@@ -122,7 +151,12 @@ mod tests {
                 color: (0, 128, 0),
                 ..Default::default()
             };
-            apply(&mut boxes, &letter);
+            apply(
+                &mut boxes,
+                &letter,
+                &style::ComputedStyle::default(),
+                &HashMap::new(),
+            );
             assert_eq!(boxes.len(), 2);
             assert_eq!(boxes[0].content, BoxContent::Text(selected.into()));
             assert_eq!(boxes[0].style.color, letter.color);
@@ -130,6 +164,46 @@ mod tests {
             assert_eq!(boxes[1].style.color, PaintStyle::default().color);
             assert_eq!(boxes[0].node, boxes[1].node);
         }
+    }
+
+    #[test]
+    fn first_letter_skips_absolute_content_and_finds_the_first_in_flow_block() {
+        let mut absolute = LayoutBox::new(
+            BoxContent::Block,
+            PaintStyle::default(),
+            Some(dom::NodeId(9)),
+        );
+        absolute.children.push(text("skip"));
+        let mut block = LayoutBox::new(BoxContent::Block, PaintStyle::default(), None);
+        let mut run = text("Text");
+        run.style.color = (0, 128, 0);
+        block.children.push(run);
+        let mut boxes = vec![absolute, block];
+        let styles = HashMap::from([(
+            dom::NodeId(9),
+            style::ComputedStyle {
+                position: style::Position::Absolute,
+                ..Default::default()
+            },
+        )]);
+        let letter = style::ComputedStyle {
+            font_size: 36.,
+            ..Default::default()
+        };
+        apply(
+            &mut boxes,
+            &letter,
+            &style::ComputedStyle::default(),
+            &styles,
+        );
+        assert_eq!(
+            boxes[0].children[0].content,
+            BoxContent::Text("skip".into())
+        );
+        let selected = &boxes[1].children[0];
+        assert_eq!(selected.content, BoxContent::Text("T".into()));
+        assert_eq!(selected.style.color, (0, 128, 0));
+        assert_eq!(selected.style.font_size, 36.);
     }
 
     #[test]
@@ -141,7 +215,12 @@ mod tests {
             font_size: 36.,
             ..Default::default()
         };
-        apply(&mut boxes, &letter);
+        apply(
+            &mut boxes,
+            &letter,
+            &style::ComputedStyle::default(),
+            &HashMap::new(),
+        );
         assert_eq!(boxes.len(), 5);
         assert_eq!(boxes[0].style.font_size, PaintStyle::default().font_size);
         assert_eq!(boxes[1].style.font_size, 36.);

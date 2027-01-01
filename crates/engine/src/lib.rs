@@ -78,9 +78,8 @@ pub struct Favicon {
 struct DecodedImage {
     /// Lazily filtered half-size raster, shared across paints.
     half: std::sync::OnceLock<std::sync::Arc<DecodedImage>>,
-    /// SVG with a viewBox but neither intrinsic dimension. The sampled
-    /// bitmap size must not become its natural CSS width and height.
-    vector_ratio: Option<f32>,
+    /// Intrinsic geometry when the sample dimensions cannot describe the SVG.
+    vector_size: Option<layout::VectorSize>,
     /// Standalone SVG artwork can be redrawn for layout or WebGL without refetching.
     svg_bytes: Option<std::sync::Arc<[u8]>>,
     animation: Option<gif::Playback>,
@@ -106,10 +105,10 @@ struct CanvasBackground {
 type GeneratedImages = HashMap<layout::BoxOrigin, (String, std::sync::Arc<DecodedImage>)>;
 type PageImages = HashMap<dom::NodeId, std::sync::Arc<DecodedImage>>;
 
-fn vector_image_ratios(images: &PageImages) -> HashMap<dom::NodeId, f32> {
+fn vector_image_sizes(images: &PageImages) -> HashMap<dom::NodeId, layout::VectorSize> {
     images
         .iter()
-        .filter_map(|(&id, image)| image.vector_ratio.map(|ratio| (id, ratio)))
+        .filter_map(|(&id, image)| image.vector_size.map(|ratio| (id, ratio)))
         .collect()
 }
 
@@ -1013,6 +1012,16 @@ mod tests {
                 style::serialize_px(fonts.x_height(Some("TestFace"), 700., face, 20.))
             )
         );
+        let ex = fonts.x_height(Some("TestFace"), 700., face, 20.);
+        e.console_eval("label.style.paddingTop='2ex'");
+        e.ensure_layout(800, 600, 0.);
+        let cache = e.layout_cache.as_ref().unwrap();
+        let label = cache
+            .styles
+            .values()
+            .find(|s| s.font_family.as_deref() == Some("TestFace"))
+            .unwrap();
+        assert!((label.padding.top - 2. * ex).abs() < 0.01);
         let forced = e.console_eval(
             "label.textContent='Privacy settings and controls';label.getBoundingClientRect().width",
         );
@@ -4717,6 +4726,12 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
     }
 
     #[test]
+    fn negative_float_does_not_supply_canvas_color() {
+        let html = r#"<html><body style="background:lime"><div style="float:left;position:relative;z-index:-1;background:red;width:20px;height:20px"></div></body></html>"#;
+        assert_eq!(canvas_top_left(html, false), (0, 255, 0));
+    }
+
+    #[test]
     fn light_dark_background_paints_the_root_canvas() {
         let html = "<style>html {color-scheme:light dark;background:light-dark(#eee,#222)}</style>";
         assert_eq!(canvas_top_left(html, false), (238, 238, 238));
@@ -6394,10 +6409,11 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
         for (markup, expected) in [
             ("<header><title>T</title></header><h1>First</h1>", "8"),
             ("<body><b><font> </font></b><h1>First</h1>", "8"),
-            ("<h1 style='margin-top:13px'>First</h1>", "21"),
+            // Author margins collapse with the body's 8px margin.
+            ("<h1 style='margin-top:13px'>First</h1>", "13"),
             (
                 "<style>h1 { margin-block-start: 14px !important }</style><h1>First</h1>",
-                "22",
+                "14",
             ),
             ("<!doctype html><h1>First</h1>", "21"),
             ("<div style='height:10px'></div><h1>Second</h1>", "39"),
@@ -9154,6 +9170,16 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
     }
 
     #[test]
+    fn propagated_body_color_paints_once_below_negative_stack_levels() {
+        for (root, expected) in [("", (0, 128, 0)), ("html{background:white}", (255, 0, 0))] {
+            let html = format!("<!doctype html><style>{root}body{{margin:0;height:60px;background:red}}div{{position:absolute;width:30px;height:30px;background:green;z-index:-1}}</style><div></div>");
+            let e = load_rendered(&html, "body-propagated-color.html", 80, 80);
+            assert_eq!(px_at(&e, 10, 10), expected);
+            assert_eq!(px_at(&e, 40, 10), (255, 0, 0));
+        }
+    }
+
+    #[test]
     fn generated_background_filters_apply_in_order_over_the_backdrop() {
         let e = load_rendered(
             r#"<style>body{margin:0;background:lime}
@@ -9204,6 +9230,45 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
     }
 
     #[test]
+    fn generated_images_keep_separate_pseudo_and_marker_boxes() {
+        let red = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let e = load_rendered(
+            &format!(
+                r#"<style>
+                body {{ margin: 0; background: white }}
+                div {{ display:list-item; list-style:none inside; list-style-image:url("{red}") }}
+                div::before, div::after {{ content:url("{red}") }}
+                </style><div></div>"#
+            ),
+            "browser_generated_images.html",
+            64,
+            64,
+        );
+        let red_pixels = (0..64)
+            .flat_map(|y| (0..64).map(move |x| (x, y)))
+            .filter(|&(x, y)| px_at(&e, x, y) == (255, 0, 0))
+            .count();
+        assert_eq!(red_pixels, 3);
+    }
+
+    #[test]
+    fn fractional_image_bottom_meets_the_next_block() {
+        let red = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let e = load_rendered(
+            &format!(
+                r#"<body style="margin:0;background:white"><div style="height:5.4px"></div>
+                <img style="display:block;width:10px;height:5.4px" src="{red}">
+                <div style="height:5px;background:blue"></div>"#
+            ),
+            "fractional_image_edge.html",
+            32,
+            32,
+        );
+        assert_eq!(px_at(&e, 2, 10), (255, 0, 0));
+        assert_eq!(px_at(&e, 2, 11), (0, 0, 255));
+    }
+
+    #[test]
     fn inline_wrapper_filters_apply_after_nested_image_filters() {
         let red = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
         let e = load_rendered(
@@ -9229,6 +9294,24 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
             64,
         );
         assert_eq!(px_at(&e, 8, 8), (64, 191, 191));
+    }
+
+    #[test]
+    fn unpainted_canvas_is_transparent_over_padding_box_gradient() {
+        let e = load_rendered(
+            r#"<style>body {margin:0} div {border:4px solid black;width:24px;height:24px;
+            background-image:linear-gradient(red 12px,blue 12px)} canvas {display:block;width:24px;height:24px}</style>
+            <div><canvas></canvas></div>"#,
+            "blank_canvas_over_gradient.html",
+            64,
+            64,
+        );
+        for y in 4..28 {
+            assert_eq!(
+                px_at(&e, 8, y),
+                if y < 16 { (255, 0, 0) } else { (0, 0, 255) }
+            );
+        }
     }
 
     #[test]
@@ -10771,6 +10854,14 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
         let e = load_rendered(html, "browser-fixed-tile.html", 120, 90);
         assert_eq!(px_at(&e, 35, 15), (0, 255, 0));
         assert_eq!(px_at(&e, 55, 15), (0, 0, 0));
+    }
+
+    #[test]
+    fn html_object_paints_its_child_document_without_any_iframe() {
+        let html = r#"<body style="margin:0"><object type="text/html" width="40" height="40"
+            data="data:text/html,%3Cbody%20style='background:lime'%3E">missing</object>"#;
+        let e = load_rendered(html, "browser-object-html.html", 120, 90);
+        assert_eq!(px_at(&e, 15, 15), (0, 255, 0));
     }
 
     #[test]
@@ -13467,6 +13558,65 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
     }
 
     #[test]
+    fn xhtml_load_can_disable_the_only_author_stylesheet() {
+        let mut engine = load_rendered(
+            r#"<!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml">
+                <head><style id="sheet" type="text/css">span { display: block ! important }</style>
+                <script type="text/javascript"><![CDATA[
+                function disableSheet() {
+                    document.getElementById('sheet').disabled = true;
+                }
+                ]]></script></head>
+                <body onload="disableSheet()"><span id="cell" style="display:table-cell">a</span></body>
+            </html>"#,
+            "browser-xhtml-disable-sheet.xht",
+            800,
+            600,
+        );
+        assert_eq!(
+            engine.console_eval("document.getElementById('sheet').disabled"),
+            "true"
+        );
+        assert_eq!(
+            engine.console_eval("getComputedStyle(document.getElementById('cell')).display"),
+            "table-cell"
+        );
+        // Console evaluation invalidates the cached layout.
+        engine.render();
+        let id = engine.node_by_attr_id("cell").unwrap();
+        let width = engine.node_device_rect(id).unwrap().width;
+        assert!(width > 0. && width < 100., "{width}");
+    }
+
+    #[test]
+    fn toggling_stylesheet_disabled_updates_layout_without_editing_the_source() {
+        let mut engine = load_rendered(
+            "<style>div{width:40px}</style><style id='s'>div{width:80px}</style><div id='box'></div>",
+            "browser-cssom-sheet-disabled.html",
+            800,
+            600,
+        );
+        let id = engine.node_by_attr_id("box").unwrap();
+        let width = |engine: &mut Engine| {
+            engine.render();
+            engine.node_device_rect(id).unwrap().width
+        };
+        assert_eq!(width(&mut engine), 80.);
+        engine.console_eval("document.getElementById('s').disabled = true");
+        assert_eq!(
+            engine.console_eval("document.getElementById('s').textContent"),
+            "div{width:80px}"
+        );
+        assert_eq!(
+            engine.console_eval("getComputedStyle(document.getElementById('box')).width"),
+            "40px"
+        );
+        assert_eq!(width(&mut engine), 40.);
+        engine.console_eval("document.getElementById('s').sheet.disabled = false");
+        assert_eq!(width(&mut engine), 80.);
+    }
+
+    #[test]
     fn cssom_edits_after_navigation_resize_gallery_cards() {
         let mut e = load_rendered(
             "<style>.card { width: 90px }</style><body><div id='box' class='card'>item</div>",
@@ -14242,7 +14392,7 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
             28.0,
             300.0,
             &images,
-            &HashMap::new(),
+            &GeneratedImages::new(),
             &mut None,
             &no_canvas,
             &no_canvas,
@@ -14311,7 +14461,7 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
                 0.0,
                 200.0,
                 &imgs,
-                &HashMap::new(),
+                &GeneratedImages::new(),
                 &mut None,
                 &no_canvas,
                 &no_canvas,
@@ -14398,7 +14548,7 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
             0.0,
             h as f32,
             &imgs,
-            &HashMap::new(),
+            &GeneratedImages::new(),
             &mut None,
             &no_canvas,
             &no_canvas,
@@ -14635,6 +14785,46 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
         let at_50_of_200 = sample_stops(&stops, 0.25, 200.0);
         assert_eq!(at_50_of_100, at_50_of_200);
         assert!(at_50_of_100.r > 100 && at_50_of_100.b > 100);
+    }
+
+    #[test]
+    fn inline_vertical_decorations_exclude_half_leading() {
+        for edges in [
+            "padding:10px 0",
+            "border-top:10px solid blue;border-bottom:10px solid blue",
+        ] {
+            let e = load_rendered(
+                &format!("<!doctype html><body style='margin:0;background:white'><span style='font:40px/80px serif;{edges};color:blue;background:blue'>MMMM</span>"),
+                "browser-inline-decoration-height.html", 180, 100,
+            );
+            // Half-leading offsets the content by (80 - 40) / 2. The
+            // selected font's natural height can exceed the 40px em.
+            let natural = e.font.as_ref().expect("font").normal_line_height(40.);
+            let top = (80 - 40) / 2 - 10;
+            let bottom = top + natural.round() as i32 + 20;
+            assert_eq!(px_at(&e, 5, top - 1), (255, 255, 255), "{edges}");
+            assert_eq!(px_at(&e, 5, top), (0, 0, 255), "{edges}");
+            assert_eq!(px_at(&e, 5, bottom - 1), (0, 0, 255), "{edges}");
+            assert_eq!(px_at(&e, 5, bottom), (255, 255, 255), "{edges}");
+        }
+    }
+
+    #[test]
+    fn missing_side_color_does_not_change_border_snapping() {
+        let e = load_rendered(
+            r#"<!doctype html><style>
+            body { margin:0; background:white }
+            div { position:absolute; top:2.5px; width:20px; height:10px;
+                  border:4px solid blue; border-right-width:0 }
+            #other { left:30px; border-right-color:red }
+            </style><div></div><div id=other></div>"#,
+            "browser_missing_border_color.html",
+            60,
+            30,
+        );
+        for y in 0..24 {
+            assert_eq!(px_at(&e, 12, y), px_at(&e, 42, y), "row {y}");
+        }
     }
 
     #[test]
@@ -16005,6 +16195,23 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
             assert_eq!(red(2 + usize::from(italic), 0), 255);
             assert_eq!(red(2 - usize::from(italic), 8), 255);
             assert_eq!(red(3, 2), if italic { 128 } else { 0 });
+            let mut fb = Framebuffer::new(16, 9);
+            let end = draw_run(
+                &mut fb,
+                &Stroke,
+                "II",
+                1.75,
+                4.,
+                9.,
+                Color::WHITE,
+                false,
+                italic,
+                0.875,
+            );
+            assert_eq!(end, 15.5);
+            for x in [2, 9] {
+                assert_eq!(fb.pixels[4 * (16 * 4 + x)], 255);
+            }
         }
     }
 
@@ -16044,6 +16251,47 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
     }
 
     #[test]
+    fn bold_overlapping_glyphs_do_not_depend_on_run_boundaries() {
+        struct Overhang;
+        impl GlyphRasterizer for Overhang {
+            fn advance(&self, _: char, _: f32) -> f32 {
+                2.
+            }
+            fn rasterize(&self, _: char, _: f32) -> Option<paint::GlyphBitmap> {
+                Some(paint::GlyphBitmap {
+                    width: 3,
+                    height: 1,
+                    left: 0,
+                    top: 0,
+                    advance: 2.,
+                    coverage: vec![79, 115, 130],
+                })
+            }
+        }
+        let draw = |runs: &[&str]| {
+            let mut fb = Framebuffer::new(8, 1);
+            fb.clear(Color::WHITE);
+            let mut x = 0.;
+            for run in runs {
+                x = draw_run(
+                    &mut fb,
+                    &Overhang,
+                    run,
+                    x,
+                    0.,
+                    10.,
+                    Color::BLACK,
+                    true,
+                    false,
+                    0.,
+                );
+            }
+            fb.pixels
+        };
+        assert_eq!(draw(&["ab"]), draw(&["a", "b"]));
+    }
+
+    #[test]
     fn synthetic_bold_measurement_matches_painted_advance() {
         use layout::TextMeasurer;
         let font = SystemFont::from_bytes(
@@ -16061,6 +16309,12 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
         }
         .pick(None, 700.);
         assert!(run.synthetic_bold());
+        assert_eq!(run.advance('A', 24.), font.advance('A', 24.) + 1.);
+        assert_eq!(run.advance(' ', 24.), font.advance(' ', 24.));
+        assert_eq!(
+            run.rasterize('A', 24.).unwrap().advance,
+            run.advance('A', 24.)
+        );
         let mut fb = Framebuffer::new(400, 50);
         let text = "A heading with spaces";
         let end = draw_run(

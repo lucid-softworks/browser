@@ -12,6 +12,7 @@ style = { path = "../style" }
 stacker = "0.1"
 icu_properties = "2.4"
 unicode-segmentation = "1.13.3"
+unicode-bidi = "0.3.18"
 
 [lints]
 workspace = true
