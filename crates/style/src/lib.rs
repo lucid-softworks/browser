@@ -2127,6 +2127,15 @@ mod tests {
     }
 
     #[test]
+    fn inherited_custom_property_keeps_the_parent_fallback() {
+        let doc = html::parse("<div><section></section></div>");
+        let map=cascade(&doc,&[css::parse("div { --gap:var(--override,12px) } section { --override:14px; padding-left:var(--gap) }")]);
+        let child = &map[&elem(&doc, |e| e.tag == "section")];
+        assert_eq!(child.get_property("--gap"), "12px");
+        assert_eq!(child.padding.left, 12.);
+    }
+
+    #[test]
     fn empty_and_initial_custom_properties_select_one_fallback() {
         let sheet = css::parse(
             ":root { --light: initial; --dark: ; --bg: var(--light,#fffbf4)var(--dark,#100f12) }

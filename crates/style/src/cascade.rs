@@ -2345,12 +2345,12 @@ pub(crate) fn compute_element_style<'a>(
     // map only when a declaration or a reset actually changes an entry.
     let mut vars = Arc::clone(parent_vars);
     let has_registered = REGISTERED_PROPERTIES.with(|c| !c.borrow().is_empty());
-    let mut has_conditionals = false;
+    let mut needs_substitution = false;
     let mut declared_here = std::collections::HashSet::new();
     for m in &matches {
         for (prop, val) in m.decls {
             if prop.starts_with("--") {
-                has_conditionals |= val.contains("if(");
+                needs_substitution |= val.contains("if(") || val.contains("var(");
                 if has_registered {
                     declared_here.insert(prop.as_str());
                 }
@@ -2467,13 +2467,13 @@ pub(crate) fn compute_element_style<'a>(
     if let Some(ratio) = style.line_height_ratio {
         style.line_height = Some(ratio * style.font_size);
     }
-    // Resolve conditional custom properties against the same cascade snapshot.
-    // Children inherit the selected value, not the condition in the parent.
-    if has_conditionals {
+    // Compute substitutions against a single cascade snapshot. Inherited
+    // values retain the references and fallbacks selected on the parent.
+    if needs_substitution {
         let env = Environment::element(&vars, parent_vars, el, style.font_size);
         let changes: Vec<_> = vars
             .iter()
-            .filter(|(_, value)| value.contains("if("))
+            .filter(|(_, value)| value.contains("if(") || value.contains("var("))
             .map(|(name, value)| (name.clone(), env.custom(name, value)))
             .collect();
         for (name, value) in changes {
