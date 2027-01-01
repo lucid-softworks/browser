@@ -155,9 +155,15 @@ fn layout_flow(
         focused,
     };
     if let Some(block) = branch {
-        build_box(doc, block, &bx_ctx, &mut root.children);
+        build_box(
+            doc,
+            block,
+            doc.get(block).parent,
+            &bx_ctx,
+            &mut root.children,
+        );
     } else {
-        root.children = build_children(doc, doc.root(), &bx_ctx);
+        root.children = build_children(doc, doc.root(), Some(doc.root()), &bx_ctx);
     }
 
     // 2. The root is the viewport block. Lay it out against a containing block that is the
@@ -5835,6 +5841,41 @@ mod tests {
             assert_eq!(rect_of(&tree, span).width, 10.);
             assert_eq!(rect_of(&tree, after).y, 50.);
         }
+    }
+
+    #[test]
+    fn inline_at_shadow_boundary_keeps_host_percentage_height_basis() {
+        let mut doc = dom::Document::new();
+        doc.quirks_mode = false;
+        let host = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, host, "style", "height:304px");
+        let shadow = doc.append_element(host, "shadow-root");
+        doc.get_mut(shadow).is_shadow_root = true;
+        let wrapper = doc.append_element(shadow, "span");
+        let grid = doc.append_element(wrapper, "div");
+        set_attr(&mut doc, grid, "style", "display:grid;height:100%");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 400., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, grid).height, 304.);
+    }
+
+    #[test]
+    fn assigned_inline_splits_inside_slot_formatting_context() {
+        let mut doc = dom::Document::new();
+        doc.quirks_mode = false;
+        let host = doc.append_element(doc.root(), "div");
+        let wrapper = doc.append_element(host, "span");
+        let list = doc.append_element(wrapper, "div");
+        set_attr(&mut doc, list, "style", "height:100%");
+        let shadow = doc.append_element(host, "shadow-root");
+        doc.get_mut(shadow).is_shadow_root = true;
+        let content = doc.append_element(shadow, "div");
+        set_attr(&mut doc, content, "style", "height:224px");
+        let slot = doc.append_element(content, "slot");
+        set_attr(&mut doc, slot, "style", "display:contents");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 400., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, list).height, 224.);
     }
 
     #[test]

@@ -470,6 +470,7 @@ pub(crate) struct BuildCtx<'a> {
 pub(crate) fn build_children(
     doc: &dom::Document,
     parent_id: dom::NodeId,
+    layout_parent: Option<dom::NodeId>,
     bx: &BuildCtx,
 ) -> Vec<LayoutBox> {
     let styles = bx.styles;
@@ -522,12 +523,12 @@ pub(crate) fn build_children(
         }
         if closed {
             if matches!(&doc.get(child).data, dom::NodeData::Element(el) if el.tag == "summary") {
-                build_box(doc, child, bx, &mut flat);
+                build_box(doc, child, layout_parent, bx, &mut flat);
                 break;
             }
             continue;
         }
-        build_box(doc, child, bx, &mut flat);
+        build_box(doc, child, layout_parent, bx, &mut flat);
     }
 
     if let Some(after) = parent_style.and_then(|s| s.after.as_deref()) {
@@ -1254,6 +1255,7 @@ fn apply_ch_lengths(bx: &mut LayoutBox, cs: &style::ComputedStyle, measurer: &dy
 pub(crate) fn build_box(
     doc: &dom::Document,
     id: dom::NodeId,
+    layout_parent: Option<dom::NodeId>,
     bx_ctx: &BuildCtx,
     out: &mut Vec<LayoutBox>,
 ) {
@@ -1335,7 +1337,9 @@ pub(crate) fn build_box(
                 return;
             }
             if cs.display == style::Display::Contents {
-                out.extend(grow_stack(|| build_children(doc, id, bx_ctx)));
+                out.extend(grow_stack(|| {
+                    build_children(doc, id, layout_parent, bx_ctx)
+                }));
                 return;
             }
             // <br>: a forced line break. Emit a LineBreak box (inline-level, no glyphs); inline
@@ -1438,7 +1442,7 @@ pub(crate) fn build_box(
             };
             // Build children FIRST (the deep recursion happens here) so this element's large
             // `LayoutBox` is not alive on the stack during descent — keeps the recursive frame small.
-            let mut children = grow_stack(|| build_children(doc, id, bx_ctx));
+            let mut children = grow_stack(|| build_children(doc, id, Some(id), bx_ctx));
             // Lift leading floats through plain inline wrappers so the surrounding
             // block can wrap text alongside them, including linked images.
             if cs.display == style::Display::Inline
@@ -1596,8 +1600,9 @@ pub(crate) fn build_box(
                 && cs.writing_mode == style::WritingMode::HorizontalTb
                 && cs.position == style::Position::Static
                 && cs.float == style::Float::None
-                && node
-                    .parent
+                // A shadow fragment has no box. Split in the host's formatting
+                // context so a synthetic wrapper cannot swallow percentage heights.
+                && layout_parent
                     .and_then(|id| styles.get(&id))
                     .is_some_and(|parent| {
                         matches!(
