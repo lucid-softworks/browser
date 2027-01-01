@@ -464,6 +464,10 @@ fn cascade_path(
     let mut hidden = false;
     let mut ancestors = PathFilter::default();
     for node in path.into_iter().rev() {
+        // The fragment backing a shadow root has no computed style of its own.
+        if doc.get(node).is_shadow_root {
+            continue;
+        }
         if descendants && node == id {
             cascade_node(
                 doc, node, ancestors, &parent, &vars, hidden, &index, &mut out,
@@ -1666,7 +1670,9 @@ pub(crate) fn cascade_node(
     // Borrow the inherited style through non-elements and move each resolved
     // style into the map only after its children have finished borrowing it.
     let resolved = match &node.data {
-        dom::NodeData::Element(el) => Some(compute_element_style(
+        // Direct children of a shadow root inherit from the host, just as
+        // they participate in its formatting context during layout.
+        dom::NodeData::Element(el) if !node.is_shadow_root => Some(compute_element_style(
             doc,
             id,
             el,

@@ -7308,6 +7308,28 @@ mod tests {
     }
 
     #[test]
+    fn shadow_root_children_inherit_host_dimensions() {
+        let mut e = load_rendered(
+            r#"<!doctype html><div style="width:300px;height:304px"></div><script>
+            const host = document.querySelector("div");
+            const root = host.attachShadow({mode:"open"});
+            root.innerHTML = "<article>Title</article>";
+            const sheet = new CSSStyleSheet();
+            sheet.replaceSync("article{width:inherit;height:inherit;box-sizing:border-box;padding-bottom:10px}");
+            root.adoptedStyleSheets = [sheet];
+            </script>"#,
+            "shadow_inherited_dimensions.html",
+            400,
+            400,
+        );
+        assert_eq!(e.console_eval("var item=root.querySelector('article'); [item.offsetWidth,item.offsetHeight].join('|')"), "300|304");
+        assert_eq!(
+            e.console_eval("host.style.height='240px';item.offsetHeight"),
+            "240"
+        );
+    }
+
+    #[test]
     fn adopted_styles_keep_their_scope_beside_an_unrelated_shadow_style() {
         let mut e = load_rendered(
             r#"<!doctype html><style>.item{color:red}</style>
