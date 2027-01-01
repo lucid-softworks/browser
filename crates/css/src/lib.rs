@@ -63,7 +63,8 @@ pub struct Stylesheet {
     pub owner_media: Option<String>,
     /// Media lists on the import path. Each list must match independently.
     pub import_media: Vec<std::sync::Arc<str>>,
-    pub rules: Vec<Rule>,
+    /// Immutable rule bodies shared by layout and script-side style queries.
+    pub rules: std::sync::Arc<[Rule]>,
     /// Keyframe selectors are offsets, never selectors in the document cascade.
     pub keyframes: Vec<(String, Vec<Rule>)>,
     /// `@property --name { … }` registrations, in source order.
@@ -170,7 +171,7 @@ fn parse_inner(css: &str, base_url: Option<&str>) -> Stylesheet {
         }
     }
     let mut sheet = Stylesheet {
-        rules,
+        rules: rules.into(),
         ..Default::default()
     };
     extract_top_level_at_rules(&bytes, &mut sheet);
@@ -2083,7 +2084,7 @@ mod tests {
             "https://example.com/css/app.css",
         );
         assert_eq!(sheet.rules.len(), 2);
-        for r in &sheet.rules {
+        for r in sheet.rules.iter() {
             assert_eq!(
                 r.base_url.as_deref(),
                 Some("https://example.com/css/app.css")
