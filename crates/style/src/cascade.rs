@@ -2110,7 +2110,7 @@ pub(crate) fn compute_element_style<'a>(
     // later, higher-specificity entries last so they win when applied in order.
     #[derive(Clone, Copy)]
     struct MatchEntry<'a> {
-        origin: u8, // 0 = UA, 1 = hints, 2 = :host, 3 = author, 4 = inline, 5 = ::part
+        origin: u8, // 0 = UA, 1 = hints, 2 = :host, 3 = author, 4 = inline, 5+ = ::part
         specificity: u32,
         order: usize,
         decls: &'a [(String, String)],
@@ -2221,16 +2221,19 @@ pub(crate) fn compute_element_style<'a>(
         consider(e);
     }
 
-    // Match in the host's tree scope. Do not cross a second shadow
-    // boundary implicitly or expose elements with a light-DOM part attribute.
-    if let Some(names) = el.attrs.get("part") {
-        if let Some(host) = doc
-            .containing_shadow_root(node_id)
+    // At each shadow boundary only explicitly forwarded names remain
+    // visible. An alias can expose one inner part under several outer names.
+    if let Some(parts) = el.attrs.get("part").filter(|_| !index.by_part.is_empty()) {
+        let mut names: std::collections::HashSet<_> = parts.split_ascii_whitespace().collect();
+        let mut current = node_id;
+        let mut level = 5u8;
+        while let Some(host) = doc
+            .containing_shadow_root(current)
             .and_then(|r| doc.get(r).parent)
         {
             for entry in names
-                .split_ascii_whitespace()
-                .filter_map(|name| index.by_part.get(name))
+                .iter()
+                .filter_map(|name| index.by_part.get(*name))
                 .flatten()
             {
                 if index.matches(doc, host, entry) {
@@ -2240,13 +2243,36 @@ pub(crate) fn compute_element_style<'a>(
                             *spec = (*spec).max(entry.compiled.specificity)
                         })
                         .or_insert((
-                            if entry.origin == 0 { 0 } else { 5 },
+                            if entry.origin == 0 { 0 } else { level },
                             entry.compiled.specificity,
                             index.rules[entry.order].declarations.as_slice(),
                             index.rules[entry.order].base_url.as_deref(),
                         ));
                 }
             }
+            let dom::NodeData::Element(element) = &doc.get(host).data else {
+                break;
+            };
+            let Some(export) = element.attrs.get("exportparts") else {
+                break;
+            };
+            names = export
+                .split(',')
+                .filter_map(|pair| {
+                    let (inner, outer) = pair.split_once(':').unwrap_or((pair, pair));
+                    let outer = outer.trim();
+                    (names.contains(inner.trim())
+                        && !outer.is_empty()
+                        && !outer.contains(':')
+                        && !outer.contains(char::is_whitespace))
+                    .then_some(outer)
+                })
+                .collect();
+            if names.is_empty() {
+                break;
+            }
+            current = host;
+            level = level.saturating_add(1);
         }
     }
 
@@ -2326,15 +2352,18 @@ pub(crate) fn compute_element_style<'a>(
     // Encapsulation order reverses for important declarations. Keep
     // specificity and source order intact within each tree scope.
     let important_order = |level: u8| match level {
-        5 => 2, // Outer ::part
-        2 => 5, // Inner :host
-        _ => level,
+        5.. => (2, u8::MAX - level), // Outermost exposed parts first.
+        2 => (5, 0),                 // Inner :host
+        _ => (level, 0),
     };
-    let important_matches = matches.iter().any(|m| matches!(m.origin, 2 | 5)).then(|| {
-        let mut reversed = matches.clone();
-        reversed.sort_by_key(|m| important_order(m.origin));
-        reversed
-    });
+    let important_matches = matches
+        .iter()
+        .any(|m| matches!(m.origin, 2 | 5..))
+        .then(|| {
+            let mut reversed = matches.clone();
+            reversed.sort_by_key(|m| important_order(m.origin));
+            reversed
+        });
 
     // Build this element's custom-property environment: inherit the ancestors' vars, then
     // override with any `--name: value` declared on this element (in cascade order, so the

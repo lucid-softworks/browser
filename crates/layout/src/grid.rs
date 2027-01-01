@@ -455,11 +455,27 @@ pub(crate) fn layout_grid(
     placed.sort_by_key(|p| p.idx);
 
     // Column x offsets (cumulative + gaps).
-    let col_x = track_offsets(&col_tracks, &col_widths, cs.column_gap);
+    let mut col_x = track_offsets(&col_tracks, &col_widths, cs.column_gap);
 
     if cs.width_max_content && !row_lanes {
         content.width = clamp_width(boxx, col_x[num_cols], content.width, styles);
         boxx.dimensions.content.width = content.width;
+    }
+
+    // Align the tracks as a group, independently of the justification of
+    // the grid items within their individual cells.
+    let free = content.width - col_x[num_cols];
+    if !row_lanes && free != 0. {
+        let offset = match cs.justify_content {
+            style::JustifyContent::Center => free * 0.5,
+            style::JustifyContent::FlexEnd => free,
+            _ => 0.,
+        };
+        if offset != 0. && (offset > 0. || !cs.justify_content_css.starts_with("safe ")) {
+            for x in &mut col_x {
+                *x += offset;
+            }
+        }
     }
 
     // Regular grids resolve widths inside a column span. Lane widths were

@@ -7497,6 +7497,26 @@ mod tests {
     }
 
     #[test]
+    fn exported_parts_follow_names_aliases_and_encapsulation_order() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            x-outer::part(label){width:130px;height:70px!important}
+            x-outer::part(control){padding-left:5px}
+            x-outer::part(secret){display:none}
+            </style><x-outer><template shadowrootmode="open">
+              <style>x-inner::part(inner){width:80px;height:30px!important}</style>
+              <x-inner exportparts="inner: label, control, invalid:foo:bar">
+                <template shadowrootmode="open"><div part="inner secret control"></div></template>
+              </x-inner>
+            </template></x-outer>"#,
+            "exported_shadow_part.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval("var part=document.querySelector('x-outer').shadowRoot.querySelector('x-inner').shadowRoot.querySelector('div'); [part.offsetWidth,part.offsetHeight].join('|')"),"135|30");
+    }
+
+    #[test]
     fn ordinary_shadow_sheets_only_match_their_own_host() {
         let mut e = load_rendered(
             r#"<!doctype html><style>:host{height:80px}</style>

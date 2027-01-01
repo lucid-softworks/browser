@@ -3362,7 +3362,27 @@ pub(crate) fn apply_declaration(
             }
         }
         "grid-column" => {
-            style.grid_column = parse_grid_placement(val);
+            style.grid_column = parse_grid_placement(val).or_else(|| {
+                let name = custom_ident(val.trim())?;
+                if name.eq_ignore_ascii_case("auto") || name.eq_ignore_ascii_case("span") {
+                    return None;
+                }
+                if let Some(&(_, column)) = parent
+                    .grid_areas
+                    .as_ref()
+                    .and_then(|areas| areas.placements.get(&name))
+                {
+                    return Some(column);
+                }
+                // For an absent name, implicit lines beyond the explicit
+                // grid count as having the requested name. N tracks end at
+                // line N+1, so the first such line is N+2.
+                let tracks = parent.grid_template_columns.len();
+                Some(GridPlacement {
+                    start: Some(tracks as i32 + 2),
+                    ..Default::default()
+                })
+            });
         }
         "grid-column-start" => set_grid_start(&mut style.grid_column, val),
         "grid-column-end" => set_grid_end(&mut style.grid_column, val),

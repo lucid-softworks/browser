@@ -2271,6 +2271,40 @@ mod tests {
     }
 
     #[test]
+    fn centered_grid_tracks_and_implicit_named_column() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;width:268px;grid-template-columns:auto;justify-content:center",
+        );
+        let button = doc.append_element(grid, "div");
+        set_attr(&mut doc, button, "style", "width:123px;height:24px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, button).x - rect_of(&tree, grid).x, 72.5);
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;width:268px;grid-template-columns:auto 1fr",
+        );
+        let link = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            link,
+            "style",
+            "grid-column:tail;width:67px;height:24px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        assert_eq!(styles[&link].grid_column.unwrap().start, Some(4));
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, link).x - rect_of(&tree, grid).x, 201.);
+    }
+
+    #[test]
     fn nested_middle_inline_keeps_the_inner_line_baseline() {
         let mut doc = dom::Document::new();
         let parent = doc.append_element(doc.root(), "div");
