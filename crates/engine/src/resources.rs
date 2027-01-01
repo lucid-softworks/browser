@@ -2310,7 +2310,9 @@ pub(crate) enum BackgroundDownload {
 
 impl BackgroundDownload {
     pub(crate) fn fetch(url: &str, cache: &RasterCache) -> Option<Self> {
-        let response = net::fetch(url).ok()?;
+        // Reuse idle parser image connections without taking the document's
+        // stylesheet and font socket during a preview.
+        let response = net::fetch_batch_image(url).ok()?;
         let path = url.split(['?', '#']).next()?.to_ascii_lowercase();
         if is_svg_source(
             &response.content_type.to_ascii_lowercase(),
@@ -3216,18 +3218,19 @@ mod sheet_parser_tests {
         ));
     }
 
-    #[test]
-    fn independent_sheet_reuses_the_document_connection() {
+    fn serve_on_one_connection(
+        responses: [(&'static str, &'static str); 2],
+    ) -> (String, std::thread::JoinHandle<()>) {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}/", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            drop(listener); // Only the original connection can serve the sheet.
+            drop(listener); // Only the original connection can serve the second request.
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                 .unwrap();
-            for (path, body) in [("/", "document"), ("/site.css", "p{color:red}")] {
+            for (path, body) in responses {
                 let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
                 assert_eq!(lines.next().unwrap().split_whitespace().nth(1), Some(path));
                 lines.take_while(|line| !line.is_empty()).for_each(drop);
@@ -3239,6 +3242,23 @@ mod sheet_parser_tests {
                 .unwrap();
             }
         });
+        (base, server)
+    }
+
+    #[test]
+    fn css_background_reuses_a_batch_image_connection() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="3"/>"#;
+        let (base, server) = serve_on_one_connection([("/first.svg", svg), ("/tile.svg", svg)]);
+        net::fetch_batch_image(&format!("{base}first.svg")).unwrap();
+        let tile = BackgroundDownload::fetch(&format!("{base}tile.svg"), &RasterCache::default());
+        server.join().unwrap();
+        assert!(matches!(tile, Some(BackgroundDownload::Svg(bytes)) if bytes == svg.as_bytes()));
+    }
+
+    #[test]
+    fn independent_sheet_reuses_the_document_connection() {
+        let (base, server) =
+            serve_on_one_connection([("/", "document"), ("/site.css", "p{color:red}")]);
         assert!(net::navigate_with_body(&base, None, None, &mut |_, _| {}).is_ok());
         let url = format!("{base}site.css");
         std::thread::scope(|scope| {
