@@ -2781,14 +2781,14 @@ mod tests {
         e.render();
         assert_eq!(
             e.console_eval(&format!("target.scrollIntoView(false);{offsets}")),
-            "152,80,0"
+            "152,68,0"
         );
         e.render();
         assert_eq!(
             e.console_eval("target.getBoundingClientRect().bottom"),
-            "88"
+            "100"
         );
-        assert_eq!(e.console_eval(&format!("target.scrollIntoView({{block:'center',inline:'end',container:'nearest'}});{offsets}")), "166,80,92");
+        assert_eq!(e.console_eval(&format!("target.scrollIntoView({{block:'center',inline:'end',container:'nearest'}});{offsets}")), "166,68,92");
         e.render();
         assert_eq!(
             e.console_eval("target.scrollIntoView();inner.scrollTop"),
@@ -2843,6 +2843,26 @@ mod tests {
         e.console_eval("port.scrollTop=20");
         e.tick();
         assert_eq!(e.console_eval("seen.join(';')"), "true,40,20");
+    }
+
+    #[test]
+    fn overflow_columns_generate_one_marker_per_fragment() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+          #port {height:40px;width:300px;columns:3;gap:0;column-fill:auto;line-height:20px;overflow:hidden;scroll-marker-group:before}
+          #port::scroll-marker-group {display:flex;height:20px;width:300px;justify-content:space-between}
+          #port::column::scroll-marker {display:flex;background:green;width:20px;height:20px;content:"*"}
+          </style><div id="port">A<br>B<br>C<br>D<br>E<br>F<br>G<br>H<br>I</div>"#,
+            "column-fragments.html",
+            400,
+            250,
+        );
+        assert_eq!(e.console_eval("port.scrollWidth"), "500");
+        for x in [10, 80, 150, 220, 290] {
+            assert_eq!(px_at(&e, x, 10), (0, 128, 0), "marker at {x}");
+        }
+        e.dispatch_click(85., 12.);
+        assert_eq!(e.console_eval("port.scrollLeft"), "100");
     }
 
     #[test]

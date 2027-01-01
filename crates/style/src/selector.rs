@@ -3100,6 +3100,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          blockquote { display: block; margin: 1em 40px }
          pre { display: block; margin: 1em 0; white-space: pre }
          nobr { white-space: nowrap }
+         textarea { overflow: auto }
          pre, code, kbd, samp, tt, textarea { font-family: monospace }
          noframes { display: none }
          frameset, frame { display: block }

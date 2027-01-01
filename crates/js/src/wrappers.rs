@@ -888,8 +888,8 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
                                     _ => state.doc_height.get().max(h),
                                 }
                                 .round();
-                                // Keep the existing document/body fallback for zero sizes.
-                                if size != 0. {
+                                // A laid-out empty body has a real zero offset height.
+                                if offset || size != 0. {
                                     return Ok(Value::Num(size as f64));
                                 }
                             }

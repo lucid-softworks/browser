@@ -3486,6 +3486,13 @@ pub(crate) fn compute_element_style<'a>(
         }
     }
     if !column_markers.is_empty() || !current_columns.is_empty() {
+        static LINK: std::sync::LazyLock<Vec<(String, String)>> = std::sync::LazyLock::new(|| {
+            vec![
+                ("color".into(), "#0000ee".into()),
+                ("text-decoration".into(), "underline".into()),
+            ]
+        });
+        column_markers.push((0, 0, 0, LINK.as_slice(), None));
         let base = cascade_pseudo(&style, Some(el), &column_markers, &vars);
         let active = if current_columns.is_empty() {
             None
@@ -3676,6 +3683,12 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.scroll_marker = None;
     ps.current_marker = None;
     ps.column_markers = None;
+    ps.column_count = None;
+    ps.column_width = None;
+    ps.column_span_all = false;
+    ps.contain_height = false;
+    ps.contain_width = false;
+    ps.extra_properties.remove("contain");
     ps.extra_properties.remove("scroll-marker-group");
     ps.background_color = None;
     ps.background_alpha = 255;

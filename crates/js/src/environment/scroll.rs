@@ -562,7 +562,7 @@ pub(crate) fn activate(ctx: &mut Ctx, origin: layout::BoxOrigin) -> Js {
             metric(ctx, &r, "top") - metric(ctx, &p, "top") - metric(ctx, &port, "clientTop"),
         )
     };
-    scroll(ctx, port, "scrollBy", &[Num(dx), Num(dy)])?;
+    scroll(ctx, port, "scrollBy", &[Num(dx.round()), Num(dy.round())])?;
     if button.is_none() {
         let mut doc = state.doc.borrow_mut();
         if doc.scroll_marker_targets.get(&owner) != Some(&target) {

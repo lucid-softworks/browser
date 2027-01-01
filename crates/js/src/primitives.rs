@@ -1419,8 +1419,9 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                     (left + client_w, top + client_h),
                     true,
                     ContainingBlocks::default(),
+                    (f32::INFINITY, f32::INFINITY),
                 )];
-                while let Some((parent, (x, y), (origin_x, origin_y), direct, mut blocks)) =
+                while let Some((parent, (x, y), (origin_x, origin_y), direct, mut blocks, limits)) =
                     pending.pop()
                 {
                     if let Some(cs) = map.get(&parent).filter(|_| rects.contains_key(&parent.0)) {
@@ -1454,6 +1455,7 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                             _ => {}
                         }
                         let mut axes = (x, y);
+                        let mut clip = limits;
                         let (mut start_x, mut start_y) = (origin_x, origin_y);
                         if let Some(&(rx, ry, rw, rh)) = rects.get(&child.0) {
                             let (rx, ry) = (rx + dx, ry + dy);
@@ -1488,7 +1490,18 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                                     }
                                 }
                             }
-                            if x {
+                            // Empty border boxes and boxes wholly beyond either
+                            // scroll origin cannot enlarge the reachable region.
+                            // Their visible descendants can still contribute.
+                            let reachable = rw > 0.
+                                && rh > 0.
+                                && (if leftward {
+                                    rx < start_x
+                                } else {
+                                    rx + rw > left
+                                })
+                                && (if upward { ry < start_y } else { ry + rh > top });
+                            if x && reachable {
                                 width = width.max(if leftward {
                                     start_x - rx
                                 } else {
@@ -1505,21 +1518,62 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                                                 )
                                         })
                                         .map_or(0., |s| s.margin.right.max(0.));
-                                    rx + rw + end - left
+                                    (rx + rw + end).min(limits.0) - left
                                 });
                             }
-                            if y {
-                                height =
-                                    height.max(if upward { start_y - ry } else { ry + rh - top });
+                            if y && reachable {
+                                height = height.max(if upward {
+                                    start_y - ry
+                                } else {
+                                    (ry + rh).min(limits.1) - top
+                                });
                             }
                             if let Some(style) = map.get(&child) {
-                                let clips = |axis: &str| {
-                                    matches!(
-                                        style.extra_properties.get(axis).map(String::as_str),
-                                        Some("hidden" | "clip" | "scroll" | "auto")
-                                    )
-                                };
-                                axes = (x && !clips("overflow-x"), y && !clips("overflow-y"));
+                                if style.overflow_scrollport {
+                                    axes = (false, false);
+                                } else {
+                                    let margin = style
+                                        .extra_properties
+                                        .get("overflow-clip-margin")
+                                        .map_or("", String::as_str);
+                                    let extra = margin
+                                        .split_ascii_whitespace()
+                                        .last()
+                                        .and_then(|n| n.strip_suffix("px"))
+                                        .and_then(|n| n.parse::<f32>().ok())
+                                        .unwrap_or(0.);
+                                    let inset = |border: f32, padding: f32| {
+                                        if margin.starts_with("border-box") {
+                                            0.
+                                        } else if margin.starts_with("content-box") {
+                                            border + padding
+                                        } else {
+                                            border
+                                        }
+                                    };
+                                    if style
+                                        .extra_properties
+                                        .get("overflow-x")
+                                        .is_some_and(|v| v == "clip")
+                                    {
+                                        clip.0 = clip.0.min(
+                                            rx + rw + extra
+                                                - inset(style.border.right, style.padding.right),
+                                        );
+                                        axes.0 &= clip.0 > rx + rw;
+                                    }
+                                    if style
+                                        .extra_properties
+                                        .get("overflow-y")
+                                        .is_some_and(|v| v == "clip")
+                                    {
+                                        clip.1 = clip.1.min(
+                                            ry + rh + extra
+                                                - inset(style.border.bottom, style.padding.bottom),
+                                        );
+                                        axes.1 &= clip.1 > ry + rh;
+                                    }
+                                }
                             }
                         }
                         let node = doc.get(child);
@@ -1530,7 +1584,7 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                             // A boxless wrapper forwards the direct block's
                             // end margin to the same scrolling area.
                             let direct = direct && !rects.contains_key(&child.0);
-                            pending.push((child, axes, (start_x, start_y), direct, blocks));
+                            pending.push((child, axes, (start_x, start_y), direct, blocks, clip));
                         }
                     }
                 }

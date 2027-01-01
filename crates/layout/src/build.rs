@@ -1807,6 +1807,25 @@ pub(crate) fn build_pseudo_box(
         bx.children.push(image);
     }
     push_text(&content_str[start..], &mut bx.children);
+    // Direct text in generated flex and grid containers gets an
+    // anonymous item, just as in a DOM-backed formatting context.
+    if matches!(
+        cs.display,
+        style::Display::Flex
+            | style::Display::InlineFlex
+            | style::Display::Grid
+            | style::Display::InlineGrid
+    ) && !bx.children.is_empty()
+        && bx
+            .children
+            .iter()
+            .all(|c| matches!(c.content, BoxContent::Text(_) | BoxContent::LineBreak))
+    {
+        let children = std::mem::take(&mut bx.children);
+        let mut item = make_anonymous(children);
+        item.style = ps;
+        bx.children.push(item);
+    }
     Some(bx)
 }
 

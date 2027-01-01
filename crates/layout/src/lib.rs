@@ -261,14 +261,42 @@ fn layout_flow(
             let gutter = cs.scrollbar_gutters(false, axes);
             let mut port = b.dimensions.content;
             block::inset_scrollport(&mut port, gutter);
+            if port.width <= 0. || port.height <= 0. {
+                continue;
+            }
+            let (block, inline) = cs.writing_mode.start_edges(cs.direction);
+            let reverse_x = [block, inline].contains(&style::EdgeSide::Right);
+            let reverse_y = [block, inline].contains(&style::EdgeSide::Bottom);
             let mut children: Vec<_> = b.children.iter().map(|c| (c, [true; 2])).collect();
             while let Some((child, visible)) = children.pop() {
                 let edge = child.dimensions.margin_box();
-                axes[0] |= visible[0]
-                    && (edge.x + edge.width > port.x + port.width + 0.01
-                        || (edge.x < port.x - 0.01
-                            && cs.writing_mode == style::WritingMode::VerticalRl));
-                axes[1] |= visible[1] && edge.y + edge.height > port.y + port.height + 0.01;
+                let rect = child.dimensions.border_box();
+                if rect.width > 0.
+                    && rect.height > 0.
+                    && (if reverse_x {
+                        rect.x < port.x + port.width
+                    } else {
+                        rect.x + rect.width > port.x
+                    })
+                    && (if reverse_y {
+                        rect.y < port.y + port.height
+                    } else {
+                        rect.y + rect.height > port.y
+                    })
+                {
+                    axes[0] |= visible[0]
+                        && if reverse_x {
+                            edge.x < port.x - 0.01
+                        } else {
+                            edge.x + edge.width > port.x + port.width + 0.01
+                        };
+                    axes[1] |= visible[1]
+                        && if reverse_y {
+                            edge.y < port.y - 0.01
+                        } else {
+                            edge.y + edge.height > port.y + port.height + 0.01
+                        };
+                }
                 if child.style.clips_overflow && child.style.clip_axes == [false; 2] {
                     continue;
                 }

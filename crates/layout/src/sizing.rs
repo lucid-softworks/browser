@@ -457,8 +457,11 @@ pub(crate) fn text_indent_of(
 /// Paint containment clips to the padding edge without making the element
 /// a scroll container. Both the content and strict shorthands include paint.
 pub(crate) fn contains_paint(cs: &style::ComputedStyle) -> bool {
-    cs.extra_properties.get("contain").is_some_and(|v| {
-        v.split_ascii_whitespace()
-            .any(|t| matches!(t, "content" | "strict" | "paint"))
-    })
+    cs.extra_properties
+        .get("content-visibility")
+        .is_some_and(|v| matches!(v.as_str(), "auto" | "hidden"))
+        || cs.extra_properties.get("contain").is_some_and(|v| {
+            v.split_ascii_whitespace()
+                .any(|t| matches!(t, "content" | "strict" | "paint"))
+        })
 }
