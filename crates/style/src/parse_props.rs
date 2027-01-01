@@ -7,7 +7,15 @@ use crate::*;
 /// known. Other functional values (`counter(...)`, `url(...)`, multiple tokens, …) are simplified
 /// to an empty string (a box with no text).
 pub(crate) fn parse_content(val: &str) -> Option<String> {
-    let v = val.trim();
+    // Only the content before a top-level slash is painted. Quoted
+    // slashes and URL path separators belong to the content itself.
+    let parts;
+    let v = if val.contains('/') {
+        parts = css::split_top_level(val, '/');
+        parts[0].trim()
+    } else {
+        val.trim()
+    };
     let lower = v.to_ascii_lowercase();
     if lower == "none" || lower == "normal" {
         return None;

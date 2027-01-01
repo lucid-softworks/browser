@@ -3730,6 +3730,22 @@ mod tests {
     }
 
     #[test]
+    fn generated_text_excludes_alternative_text_but_retains_quoted_slashes() {
+        let sheet = css::parse(
+            r#"div::before { content: "✦"/"" }
+               div::after { content: "1/2" / "one half" }"#,
+        );
+        let doc = html::parse("<div></div>");
+        let styles = cascade(&doc, &[sheet]);
+        let style = &styles[&elem(&doc, |e| e.tag == "div")];
+        assert_eq!(style.before.as_ref().unwrap().content.as_deref(), Some("✦"));
+        assert_eq!(
+            style.after.as_ref().unwrap().content.as_deref(),
+            Some("1/2")
+        );
+    }
+
+    #[test]
     fn pseudo_element_content_attr() {
         let sheet = css::parse("div::before { content: attr(data-label) }");
         let doc = html::parse(r#"<html><body><div data-label="Note">x</div></body></html>"#);
