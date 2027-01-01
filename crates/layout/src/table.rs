@@ -737,10 +737,9 @@ fn column_widths(
     // In a fully constrained row the requested widths compete for the
     // available space. They set preferred widths, while content still sets
     // the floor. Keep fixed cells reserved alongside auto-sized neighbors.
-    let constrained = col_count > 1
-        && cells
-            .iter()
-            .all(|cell| cell.colspan == 1 && explicit_width(&cell.boxx, styles).is_some());
+    let constrained = cells
+        .iter()
+        .all(|cell| cell.colspan == 1 && explicit_width(&cell.boxx, styles).is_some());
     let minimum = |cell: &LayoutBox| {
         let content = cell_min_content_width(cell, styles, measurer)
             .max(crate::intrinsic::definite_min_border_width(cell, styles));

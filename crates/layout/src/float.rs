@@ -20,6 +20,9 @@ pub(crate) struct FloatCtx {
     left_edge: f32,
     /// Right content edge of the formatting context (floats can't go right of this).
     right_edge: f32,
+    /// A negative inline margin can reach beyond an ordinary parent
+    /// without leaving the enclosing formatting context's float band.
+    pub(crate) context_edges: (f32, f32),
     lefts: Vec<FloatRect>,
     rights: Vec<FloatRect>,
     /// Prefix borrowed from ancestor blocks for line wrapping and clearance.
@@ -33,6 +36,7 @@ impl FloatCtx {
         FloatCtx {
             left_edge,
             right_edge,
+            context_edges: (left_edge, right_edge),
             lefts: Vec::new(),
             rights: Vec::new(),
             inherited_left: 0,
@@ -41,6 +45,7 @@ impl FloatCtx {
     }
 
     pub(crate) fn inherit_floats(&mut self, outer: &Self) {
+        self.context_edges = outer.context_edges;
         self.lefts.extend_from_slice(&outer.lefts);
         self.rights.extend_from_slice(&outer.rights);
         self.inherited_left = self.lefts.len();

@@ -1601,7 +1601,6 @@ pub(crate) fn text_baseline(b: &LayoutBox) -> f32 {
     let half_leading = b
         .style
         .line_height
-        .or(b.style.normal_text_height)
         .map_or(0., |height| (height - size) * 0.5);
     half_leading + size * 0.8
 }

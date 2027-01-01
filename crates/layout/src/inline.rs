@@ -994,9 +994,23 @@ pub(crate) fn layout_inline_children(
                 wrapper,
                 inner_left,
                 inner_right,
+                ends_in_space,
             } = decoration;
             let line = &new_children[first_child..];
-            let inside = |b: &LayoutBox| fragment_node(b).is_some_and(|n| members.contains(&n));
+            // Earlier decorations have already wrapped their text runs.
+            // An outer fragment still owns those original inline items.
+            // Keep atomic boxes opaque because they form a separate line.
+            let inside = |mut b: &LayoutBox| {
+                while matches!(b.content, BoxContent::Inline)
+                    && !b.node.is_some_and(|id| members.contains(&id))
+                {
+                    let Some(first) = b.children.first() else {
+                        break;
+                    };
+                    b = first;
+                }
+                fragment_node(b).is_some_and(|n| members.contains(&n))
+            };
             let Some(first) = line.iter().position(inside) else {
                 continue;
             };
@@ -1022,7 +1036,13 @@ pub(crate) fn layout_inline_children(
             let left =
                 line[first].dimensions.border_box().x - if left_edge { *inner_left } else { 0. };
             let right = line[last].dimensions.border_box();
-            let right = right.x + right.width + if right_edge { *inner_right } else { 0. };
+            let mut right = right.x + right.width + if right_edge { *inner_right } else { 0. };
+            // The collapsed separator after an atomic child belongs to
+            // the inline that supplied it. It contributes to the outline
+            // and the containing block only if retained on this line.
+            if *ends_in_space && last_line && !rtl && last + 1 < line.len() {
+                right += run_width(measurer, " ", &boxx.style);
+            }
             let natural = measurer.line_height(
                 fragment.style.font_size,
                 fragment.style.font_family.as_deref(),
@@ -1719,6 +1739,7 @@ struct InlineDecoration {
     wrapper: Box<LayoutBox>,
     inner_left: f32,
     inner_right: f32,
+    ends_in_space: bool,
 }
 
 /// A single text run can carry its inline ancestor's edges through
@@ -2350,6 +2371,7 @@ fn collect_inline_items(
                                 wrapper: Box::new(child.clone()),
                                 inner_left: *leading,
                                 inner_right: *trailing,
+                                ends_in_space: false,
                             });
                         }
                     }
@@ -2398,6 +2420,7 @@ fn collect_inline_items(
                                 wrapper: Box::new(child.clone()),
                                 inner_left: 0.,
                                 inner_right: 0.,
+                                ends_in_space: matches!(out.last(), Some(InlineItem::Atomic(b)) if b.trailing_space),
                             });
                         }
                     }

@@ -3104,10 +3104,8 @@ mod tests {
         let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
         let normal_y = rect_of(&tree, normal).y;
         let explicit_y = rect_of(&tree, explicit).y;
-        assert_eq!(
-            normal_y - explicit_y,
-            (60. - Stub.line_height(20., None)) * 0.5
-        );
+        // The painter centers the em box inside the explicit line.
+        assert_eq!(normal_y, explicit_y + (60. - 20.) * 0.5);
     }
 
     #[test]
@@ -3390,7 +3388,60 @@ mod tests {
         );
         let styles = style::cascade(&doc, &[]);
         let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
-        assert_eq!(rect_of(&tree, table).y, rect_of(&tree, root).y + 100.);
+        // With no unbreakable content the requested cell width is a
+        // preference. The lower float leaves just 50px for the grid.
+        assert_eq!(rect_of(&tree, table).y, rect_of(&tree, root).y);
+        assert_eq!(rect_of(&tree, table).width, 50.);
+        assert_eq!(rect_of(&tree, cell).width, 50.);
+    }
+
+    #[test]
+    fn negative_margin_can_use_the_space_outside_an_indented_block() {
+        for width in ["auto", "75px"] {
+            let mut doc = dom::Document::new();
+            let root = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, root, "style", "width:100px");
+            let wrapper = doc.append_element(root, "div");
+            set_attr(&mut doc, wrapper, "style", "width:50px;margin-left:50px");
+            let float = doc.append_element(wrapper, "div");
+            set_attr(
+                &mut doc,
+                float,
+                "style",
+                "float:right;width:25px;height:50px",
+            );
+            let child = doc.append_element(wrapper, "div");
+            set_attr(
+                &mut doc,
+                child,
+                "style",
+                &format!("overflow:hidden;width:{width};height:50px;margin-left:-50px"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let b = rect_of(&tree, child);
+            assert_eq!(b.x, rect_of(&tree, root).x);
+            assert_eq!(b.y, rect_of(&tree, float).y);
+            assert_eq!(b.x + b.width, rect_of(&tree, float).x);
+        }
+    }
+
+    #[test]
+    fn a_negative_margin_float_cannot_precede_a_forced_break() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, parent, "style", "line-height:15px");
+        doc.append_element(parent, "br");
+        let float = doc.append_element(parent, "div");
+        set_attr(
+            &mut doc,
+            float,
+            "style",
+            "float:left;width:20px;height:10px;margin-left:-40px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, float).y, rect_of(&tree, parent).y + 15.);
     }
 
     #[test]
@@ -7938,6 +7989,27 @@ mod tests {
                 "{css}"
             );
         }
+    }
+
+    #[test]
+    fn nested_decorated_inline_wraps_both_text_nodes() {
+        let mut doc = dom::Document::new();
+        let root = doc.append_element(doc.root(), "div");
+        let outer = doc.append_element(root, "span");
+        let inner = doc.append_element(outer, "span");
+        for span in [outer, inner] {
+            set_attr(&mut doc, span, "style", "border:3px solid");
+        }
+        for text in ["Nine", "Ten"] {
+            let span = doc.append_element(inner, "span");
+            doc.append_child(span, dom::NodeData::Text(text.into()));
+        }
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let a = rect_of(&tree, outer);
+        let b = rect_of(&tree, inner);
+        assert_eq!(a.x + 3., b.x);
+        assert!((a.width - b.width - 6.).abs() < 0.001);
     }
 
     #[test]

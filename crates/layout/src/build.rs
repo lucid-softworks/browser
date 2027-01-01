@@ -988,6 +988,9 @@ pub(crate) fn build_children(
             // does not break the adjacent inline run into separate lines.
             // Place it beside the run so both sides share a line box.
             let zero_width_float = !run.is_empty()
+                && !run
+                    .iter()
+                    .any(|item| matches!(item.content, BoxContent::LineBreak))
                 && style_of(&b, styles).is_some_and(|s| {
                     s.float != style::Float::None
                         && s.clear == style::Clear::None

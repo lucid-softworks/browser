@@ -13415,10 +13415,33 @@ mod tests {
                 &format!("<!doctype html><body style='margin:0;background:white'><span style='font:40px/80px serif;{edges};color:blue;background:blue'>MMMM</span>"),
                 "browser-inline-decoration-height.html", 180, 100,
             );
-            assert_eq!(px_at(&e, 5, 9), (255, 255, 255), "{edges}");
-            assert_eq!(px_at(&e, 5, 10), (0, 0, 255), "{edges}");
-            assert_eq!(px_at(&e, 5, 69), (0, 0, 255), "{edges}");
-            assert_eq!(px_at(&e, 5, 70), (255, 255, 255), "{edges}");
+            // Half-leading offsets the content by (80 - 40) / 2. The
+            // selected font's natural height can exceed the 40px em.
+            let natural = e.font.as_ref().expect("font").normal_line_height(40.);
+            let top = (80 - 40) / 2 - 10;
+            let bottom = top + natural.round() as i32 + 20;
+            assert_eq!(px_at(&e, 5, top - 1), (255, 255, 255), "{edges}");
+            assert_eq!(px_at(&e, 5, top), (0, 0, 255), "{edges}");
+            assert_eq!(px_at(&e, 5, bottom - 1), (0, 0, 255), "{edges}");
+            assert_eq!(px_at(&e, 5, bottom), (255, 255, 255), "{edges}");
+        }
+    }
+
+    #[test]
+    fn missing_side_color_does_not_change_border_snapping() {
+        let e = load_rendered(
+            r#"<!doctype html><style>
+            body { margin:0; background:white }
+            div { position:absolute; top:2.5px; width:20px; height:10px;
+                  border:4px solid blue; border-right-width:0 }
+            #other { left:30px; border-right-color:red }
+            </style><div></div><div id=other></div>"#,
+            "browser_missing_border_color.html",
+            60,
+            30,
+        );
+        for y in 0..24 {
+            assert_eq!(px_at(&e, 12, y), px_at(&e, 42, y), "row {y}");
         }
     }
 

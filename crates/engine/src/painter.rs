@@ -883,22 +883,31 @@ pub(crate) fn paint_box_opacity(
                     a: scale_alpha(c.a, opacity),
                 }
             });
-        let bc = colors[0];
+        // A missing side (including a sliced inline edge) has no join.
+        // Its computed color must not change how the other sides snap.
+        let widths = [e.top, e.right, e.bottom, e.left];
+        let mut painted = colors.iter().zip(widths).filter(|(_, w)| *w > 0.);
+        let bc = painted.next().map_or(colors[0], |(color, _)| *color);
         let collapsed_cell = b.style.is_table_cell
             && b.style.border_collapse == style::BorderCollapse::Collapse
             && (e.top > 0.0 || e.right > 0.0 || e.bottom > 0.0 || e.left > 0.0);
         if collapsed_cell {
             grid_colors = Some(colors);
         } else if radius == 0.
-            && (colors.iter().any(|c| *c != bc)
-                || b.style.border_styles.iter().any(|kind| {
-                    matches!(
-                        kind,
-                        style::BorderStyle::Groove
-                            | style::BorderStyle::Ridge
-                            | style::BorderStyle::Double
-                    )
-                }))
+            && (painted.any(|(c, _)| *c != bc)
+                || b.style
+                    .border_styles
+                    .iter()
+                    .zip(widths)
+                    .any(|(kind, width)| {
+                        width > 0.
+                            && matches!(
+                                kind,
+                                style::BorderStyle::Groove
+                                    | style::BorderStyle::Ridge
+                                    | style::BorderStyle::Double
+                            )
+                    }))
         {
             // Adjacent differently colored borders meet along the diagonal between
             // outer and inner corners. A zero-size box collapses each side into a
@@ -917,7 +926,7 @@ pub(crate) fn paint_box_opacity(
                 xf.apply(right - e.right, bottom - e.bottom),
                 xf.apply(x + e.left, bottom - e.bottom),
             ];
-            for (i, thickness) in [e.top, e.right, e.bottom, e.left].into_iter().enumerate() {
+            for (i, thickness) in widths.into_iter().enumerate() {
                 if thickness > 0. && colors[i].a != 0 {
                     let j = (i + 1) % 4;
                     let point = |k: usize, t: f32| {

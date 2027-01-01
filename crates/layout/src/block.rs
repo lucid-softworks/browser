@@ -2033,8 +2033,14 @@ fn avoid_floats(
         if left <= area.x && right >= far && outside {
             return;
         }
-        let mut start = natural_start.max(left).max(area.x);
-        let mut end = natural_end.min(right).min(far);
+        // A negative margin opposite the float can use the extra space
+        // between the containing block and the formatting context edge.
+        // The border box must still avoid floats from the entire context.
+        let (context_left, context_right) = floats.context_edges;
+        let limit_left = context_left.min(area.x);
+        let limit_right = context_right.max(far);
+        let mut start = natural_start.max(left).max(limit_left);
+        let mut end = natural_end.min(right).min(limit_right);
         let margin_floor = if specified.is_none() {
             -(d.margin.left + d.margin.right)
         } else {
