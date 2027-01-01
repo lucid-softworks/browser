@@ -95,27 +95,161 @@ fn decode(bytes: &[u8]) -> Option<Bitmap> {
         .flatten()
         .and_then(|p| ColorProfile::new_from_slice(&p).ok())
         .filter(|p| matches!(p.color_space, DataColorSpace::Rgb | DataColorSpace::Cmyk));
-    let pixels = if icc
+    let orientation = decoder.orientation().ok();
+    let mut image = if icc
         .as_ref()
         .is_some_and(|p| p.color_space == DataColorSpace::Cmyk)
     {
-        jpeg_inks(bytes)?
+        // Orient the four ink channels as a unit before color conversion.
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, jpeg_inks(bytes)?)?)
     } else {
-        image::DynamicImage::from_decoder(decoder)
-            .ok()?
-            .into_rgba8()
-            .into_raw()
+        image::DynamicImage::from_decoder(decoder).ok()?
     };
+    if let Some(orientation) = orientation {
+        image.apply_orientation(orientation);
+    }
     Some(Bitmap {
-        pixels,
+        size: [image.width() as usize, image.height() as usize],
+        pixels: image.into_rgba8().into_raw(),
         icc,
-        size: [w as usize, h as usize],
     })
+}
+/// Read a loaded HTML image by native wrapper identity. Neither a custom
+/// currentSrc nor a forged node property can select another image's pixels.
+pub(super) fn loaded(
+    ctx: &mut Ctx,
+    source: &Value,
+    max_pixels: usize,
+    texture: bool,
+) -> Js<Option<(i32, i32, Value)>> {
+    let raw = ctx.member_get(source, "__node")?;
+    let Some(id) = wrappers::node_id(ctx, &raw) else {
+        return Ok(None);
+    };
+    let state = host_state(ctx);
+    let valid = state
+        .node_wrappers
+        .borrow()
+        .get(&id)
+        .and_then(|w| w.upgrade())
+        .is_some_and(|v| ctx.values_strict_equal(&v, source));
+    if !valid {
+        return Ok(None);
+    }
+    let frame = match state.image_readbacks.borrow().get(&id.0) {
+        Some(crate::ImageReadback::Clean(frame)) => Some(frame.clone()),
+        Some(crate::ImageReadback::Restricted) => None,
+        None => return Ok(None),
+    };
+    let frame =
+        frame.ok_or_else(|| exception(ctx, "SecurityError", "Image is not origin-clean"))?;
+    let (pixels, w, h) = frame.rgba();
+    // A vector image can be rendered at the requested size. A raster
+    // image always supplies its intrinsic pixels, regardless of CSS size.
+    if texture {
+        let dimensions = match &state.doc.borrow().get(id).data {
+            dom::NodeData::Element(el) => ["width", "height"]
+                .map(|key| el.attrs.get(key).and_then(|v| v.trim().parse::<u32>().ok())),
+            _ => [None, None],
+        };
+        if let Some([tw, th]) = frame.svg_texture_size(dimensions) {
+            if tw == 0 || th == 0 {
+                return Ok(Some((0, 0, ctx.make_uint8array(&[])?)));
+            }
+            if tw > 4096 || th > 4096 || tw as u64 * th as u64 > max_pixels as u64 {
+                return Ok(Some((-1, -1, Null)));
+            }
+            if (tw, th) != (w, h) {
+                let Some(bytes) = frame.rasterize_svg(tw, th) else {
+                    return Ok(Some((-1, -1, Null)));
+                };
+                return Ok(Some((tw as i32, th as i32, ctx.make_uint8array(&bytes)?)));
+            }
+        }
+    }
+    if w as u64 * h as u64 > max_pixels as u64 || pixels.len() != w as usize * h as usize * 4 {
+        return Err(exception(
+            ctx,
+            "InvalidStateError",
+            "Invalid image dimensions",
+        ));
+    }
+    Ok(Some((w as i32, h as i32, ctx.make_uint8array(pixels)?)))
+}
+
+fn from_source(ctx: &mut Ctx, source: &Value) -> Js<Bitmap> {
+    if flag(ctx, source, "__blobBytes")? {
+        return decode(&blob::bytes(ctx, source)?)
+            .ok_or_else(|| exception(ctx, "InvalidStateError", "Cannot decode the image"));
+    }
+    let (w, h, raw) = if let Some(loaded) = loaded(ctx, source, 8192 * 8192, false)? {
+        loaded
+    } else {
+        let w = int(number(ctx, source, "width")?);
+        let h = int(number(ctx, source, "height")?);
+        if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > 8192 * 8192 {
+            return Err(exception(
+                ctx,
+                "InvalidStateError",
+                "Invalid image dimensions",
+            ));
+        }
+        let data = ctx.member_get(source, "data")?;
+        let rgba = if ctx.member_get(source, "__bitmapSnapshot")?.is_callable() {
+            let encoded = invoke(ctx, source, "__bitmapSnapshot", &[Value::str("srgb")])?;
+            let bytes = primitives::base64_decode(&ctx.coerce_string(&encoded)?)
+                .ok_or_else(|| exception(ctx, "InvalidStateError", "Invalid bitmap"))?;
+            ctx.make_uint8array(&bytes)?
+        } else if !matches!(data, Undefined) {
+            data
+        } else if let Some(bytes) = webgl::snapshot(ctx, source)? {
+            ctx.make_uint8array(&bytes)?
+        } else if flag(ctx, source, "__rgba")? {
+            ctx.member_get(source, "__rgba")?
+        } else {
+            let canvas = global(ctx, "HTMLCanvasElement")?;
+            let offscreen = global(ctx, "OffscreenCanvas")?;
+            if !ctx.instance_of_value(source, &canvas)?
+                && !ctx.instance_of_value(source, &offscreen)?
+            {
+                return Err(ctx.make_error("TypeError", "Expected an image source"));
+            }
+            let context = ctx.member_get(source, "__ctx2d")?;
+            pixels::bitmap(ctx, &context, w, h)?
+        };
+        (w, h, rgba)
+    };
+    if !matches!(ctx.typed_array_raw(&raw),Some((1|2,n,_)) if n==w as usize*h as usize*4) {
+        return Err(exception(ctx, "InvalidStateError", "Invalid image data"));
+    }
+    let pixels = ctx
+        .typed_array_bytes(&raw)
+        .ok_or_else(|| exception(ctx, "InvalidStateError", "Detached image data"))?;
+    Ok(Bitmap {
+        pixels,
+        size: [w as usize, h as usize],
+        icc: None,
+    })
+}
+
+fn option(ctx: &mut Ctx, options: &Value, key: &str, allowed: &[&str]) -> Js<usize> {
+    if matches!(options, Undefined | Null) {
+        return Ok(0);
+    }
+    let value = ctx.member_get(options, key)?;
+    if matches!(value, Undefined) {
+        return Ok(0);
+    }
+    let text = ctx.coerce_string(&value)?;
+    allowed
+        .iter()
+        .position(|s| *s == text.as_ref())
+        .ok_or_else(|| ctx.make_error("TypeError", "Invalid image bitmap option"))
 }
 fn create(ctx: &mut Ctx, args: &[Value]) -> Js {
     let source = arg(args, 0);
-    if source.as_obj().is_none() || !flag(ctx, source, "__blobBytes")? {
-        return Err(ctx.make_error("TypeError", "Expected an image Blob"));
+    if source.as_obj().is_none() {
+        return Err(ctx.make_error("TypeError", "Expected an image source"));
     }
     let rect = match args.len() {
         1 | 2 => None,
@@ -137,14 +271,53 @@ fn create(ctx: &mut Ctx, args: &[Value]) -> Js {
             ))
         }
     };
-    let bytes = blob::bytes(ctx, source)?;
-    let image = decode(&bytes)
-        .ok_or_else(|| exception(ctx, "InvalidStateError", "Cannot decode the image"))?;
+    let opts = arg(args, if rect.is_some() { 5 } else { 1 });
+    let flip = option(
+        ctx,
+        opts,
+        "imageOrientation",
+        &["from-image", "flipY", "none"],
+    )? == 1;
+    let premultiply = option(
+        ctx,
+        opts,
+        "premultiplyAlpha",
+        &["default", "premultiply", "none"],
+    )? != 2;
+    let image = from_source(ctx, source)?;
     let size = rect.map_or(image.size, |(_, size)| size);
     if size[0].checked_mul(size[1]).is_none_or(|n| n > 8192 * 8192) {
         return Err(ctx.make_error("RangeError", "Image bitmap is too large"));
     }
+    make_bitmap(ctx, image, rect, size, flip, premultiply)
+}
+
+pub(super) fn transfer(ctx: &mut Ctx, rgba: Vec<u8>, size: [usize; 2]) -> Js {
+    make_bitmap(
+        ctx,
+        Bitmap {
+            pixels: rgba,
+            icc: None,
+            size,
+        },
+        None,
+        size,
+        false,
+        true,
+    )
+}
+
+fn make_bitmap(
+    ctx: &mut Ctx,
+    image: Bitmap,
+    rect: Option<([i32; 2], [usize; 2])>,
+    size: [usize; 2],
+    flip: bool,
+    premultiply: bool,
+) -> Js {
     let bitmap = instance(ctx, "ImageBitmap")?;
+    webgl::lifetime::mark(ctx, &bitmap, "ImageBitmap");
+    hidden(ctx, &bitmap, "__bitmapPremultiplied", Bool(premultiply))?;
     let state = Rc::new(RefCell::new(Some(image)));
     for (i, name) in ["width", "height"].into_iter().enumerate() {
         let image = state.clone();
@@ -175,6 +348,7 @@ fn create(ctx: &mut Ctx, args: &[Value]) -> Js {
                 .as_ref()
                 .ok_or_else(|| exception(ctx, "InvalidStateError", "The bitmap is closed"))?;
             let converted = match &b.icc {
+                _ if &*dest == "none" => None,
                 Some(profile) => transform(&b.pixels, profile, &dest),
                 None if &*dest != "srgb" => transform(&b.pixels, &profile("srgb"), &dest),
                 None => None,
@@ -188,6 +362,13 @@ fn create(ctx: &mut Ctx, args: &[Value]) -> Js {
             } else {
                 bytes
             };
+            if flip {
+                let mut flipped = Vec::with_capacity(snapshot.len());
+                for row in snapshot.chunks_exact(size[0] * 4).rev() {
+                    flipped.extend_from_slice(row);
+                }
+                return Ok(Value::str(primitives::base64_encode(&flipped)));
+            }
             Ok(Value::str(primitives::base64_encode(snapshot)))
         }),
     );

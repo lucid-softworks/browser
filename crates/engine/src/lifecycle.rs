@@ -1184,7 +1184,7 @@ impl Engine {
                 let (mut navigation_css, mut early_styles) =
                     prefix_styles.unwrap_or((next_css, Vec::new()));
                 let mut images = HashMap::new();
-                let mut sources = ImageSources::for_viewport();
+                let mut sources = ImageSources::for_document(&meta.final_url);
                 let mut prefetched = HashMap::new();
                 let doc = if scriptable {
                     // Start parser-discovered images before stylesheet loading and initial
@@ -2404,7 +2404,9 @@ impl Engine {
         let mut budget = None;
         for (node, r) in rects {
             let id = dom::NodeId(node);
-            if let Some(image) = images.get(&id) {
+            // Match the image selected for painting. A scaled SVG from
+            // the original src must never cover a CSS content replacement.
+            if let Some(image) = cache.content_images.get(&id).or_else(|| images.get(&id)) {
                 let Some(bytes) = &image.svg_bytes else {
                     continue;
                 };
@@ -2787,6 +2789,7 @@ impl Engine {
         if self.session.is_some() {
             if let Some(snapshot) = self.layout_snapshot() {
                 self.session.as_ref().unwrap().set_layout_rects(snapshot);
+                self.publish_video_frames();
             }
         }
     }
@@ -2853,6 +2856,16 @@ impl Engine {
             _ => Vec::new(),
         };
         Some(js::LayoutSnapshot {
+            image_readbacks: match &self.state {
+                LoadState::Loaded {
+                    url,
+                    images,
+                    image_sources: Some(sources),
+                    doc: Some(doc),
+                    ..
+                } => sources.readbacks(url, doc, images),
+                _ => Default::default(),
+            },
             failed_images: match &self.state {
                 LoadState::Loaded {
                     images,
@@ -3064,6 +3077,13 @@ impl Engine {
         // Pull each <canvas>'s JS display list and rasterize it into a bitmap (composited below
         // exactly like a decoded <img>). Guarded so script-free / canvas-free pages pay nothing.
         self.update_canvas_bitmaps();
+        // Resolve CSS content replacements before rasterizing their SVGs.
+        // Compose per-box `background-image` bitmaps. Only when layout was (re)built — these can be
+        // large (full-page backgrounds), so we don't recompose on every scroll repaint.
+        if layout_changed || self.fixed_bg_scroll.is_some_and(|y| y != self.scroll_y) {
+            self.update_bg_image_bitmaps();
+        }
+
         // Rasterize each inline <svg> subtree to a bitmap (also composited like a decoded <img>).
         // After ensure_layout so each SVG's content-box device size is known for crisp output.
         if !self
@@ -3077,12 +3097,6 @@ impl Engine {
                 cache.bitmaps_ready = true;
             }
         }
-        // Compose per-box `background-image` bitmaps. Only when layout was (re)built — these can be
-        // large (full-page backgrounds), so we don't recompose on every scroll repaint.
-        if layout_changed || self.fixed_bg_scroll.is_some_and(|y| y != self.scroll_y) {
-            self.update_bg_image_bitmaps();
-        }
-
         self.update_frame_bitmaps();
 
         let mut video = self.videos.capture(self.video_waker.as_ref());

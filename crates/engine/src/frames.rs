@@ -120,6 +120,9 @@ impl Engine {
 
     pub(crate) fn advance_videos(&mut self, now: Instant) -> bool {
         let mut dirty = self.videos.advance(now);
+        if dirty {
+            self.publish_video_frames();
+        }
         if let LoadState::Loaded { images, .. } = &mut self.state {
             for image in images.values_mut() {
                 dirty |= gif::advance(image, now);

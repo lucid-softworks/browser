@@ -6,6 +6,7 @@ use rust_h264::nal::SpsInfo;
 use std::sync::Mutex;
 
 pub(super) struct Live {
+    pub rotation: Option<u8>,
     pub stream: Arc<Mutex<Stream>>,
     pub audio: audio::Audio,
     pub feed: Option<audio::Feed>,
@@ -17,8 +18,21 @@ pub(super) struct Live {
 }
 
 impl Live {
+    pub fn progressive(&self) -> bool {
+        self.rotation.is_some()
+    }
+
+    pub fn running(&self) -> bool {
+        if !self.progressive() {
+            return true;
+        }
+        let stream = self.stream.lock().unwrap();
+        !stream.failed && (self.next < stream.samples.len() || !self.pending.is_empty())
+    }
+
     pub fn new(stream: Arc<Mutex<Stream>>, open: Option<audio::AudioFactory>) -> Self {
         Self {
+            rotation: None,
             stream,
             audio: audio::Audio::new(open),
             feed: None,
@@ -152,7 +166,13 @@ impl Live {
         // actually be displayed after reordering and catching up.
         let (pts, frame, full, hd) = self.pending.drain(..count).next_back()?;
         frames.clear();
-        frames.push((pts, Arc::new(rgb(frame, full, hd)?)));
+        frames.push((
+            pts,
+            Arc::new(orient(
+                rgb(frame, full, hd)?,
+                self.rotation.unwrap_or_default(),
+            )),
+        ));
         Some(true)
     }
 

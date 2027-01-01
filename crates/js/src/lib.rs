@@ -109,6 +109,7 @@ struct HostState {
     node_wrappers: RefCell<HashMap<dom::NodeId, lumen::embed::WeakObject>>,
     // Keep a detached image alive until its current request dispatches.
     pending_image_wrappers: RefCell<HashMap<dom::NodeId, Value>>,
+    pending_video_plays: RefCell<HashMap<dom::NodeId, environment::media::Play>>,
     console: RefCell<Vec<String>>,
     /// Host network fetcher (the same one the engine passes into `run_modules`). Called on the
     /// isolate's own worker thread by the `__fetch` native primitive that backs JS `fetch()`.
@@ -217,6 +218,7 @@ struct HostState {
     animation_samples: RefCell<HashMap<style::AnimationTarget, style::AnimationSample>>,
     vector_ratios: RefCell<HashMap<dom::NodeId, f32>>,
     image_natural: RefCell<HashMap<usize, (f32, f32)>>,
+    image_readbacks: RefCell<HashMap<usize, ImageReadback>>,
     failed_images: RefCell<std::collections::HashSet<usize>>,
     /// Child-frame image completions queued for the next event-loop turn.
     frame_image_loads: RefCell<Vec<usize>>,
@@ -316,6 +318,7 @@ impl HostState {
             pending_blank_frames: Default::default(),
             node_wrappers: RefCell::new(HashMap::new()),
             pending_image_wrappers: RefCell::new(HashMap::new()),
+            pending_video_plays: RefCell::default(),
             clock_origin: Cell::new(std::time::Instant::now()),
             doc,
             console: RefCell::new(Vec::new()),
@@ -354,6 +357,7 @@ impl HostState {
             animation_samples: RefCell::default(),
             vector_ratios: RefCell::default(),
             image_natural: RefCell::new(HashMap::new()),
+            image_readbacks: RefCell::default(),
             failed_images: RefCell::default(),
             frame_image_loads: RefCell::default(),
             canvas_pixels: RefCell::default(),

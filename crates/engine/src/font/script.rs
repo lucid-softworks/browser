@@ -46,6 +46,7 @@ impl ScriptFonts {
             .take()
     }
     pub(crate) fn install(&self, host: &js::HostContext, font: &SystemFont, css: &Faces) {
+        host.set_canvas_font(Arc::new(font.clone()));
         let state = self.0.clone();
         let font = font.clone();
         let css = css.clone();

@@ -22,9 +22,29 @@ pub enum WebDriverClearError {
     Script(String),
 }
 
+/// An engine-owned straight RGBA8 frame. A layout snapshot shares its
+/// storage with paint, without copying unrelated images on every tick.
+pub trait ImagePixels: Send + Sync {
+    fn rgba(&self) -> (&[u8], u32, u32);
+    fn svg_texture_size(&self, _dimensions: [Option<u32>; 2]) -> Option<[u32; 2]> {
+        None
+    }
+    fn rasterize_svg(&self, _width: u32, _height: u32) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+pub type VideoFrames = HashMap<dom::NodeId, Option<(ImageReadback, u32, u32)>>;
+
+pub enum ImageReadback {
+    Clean(std::sync::Arc<dyn ImagePixels>),
+    Restricted,
+}
+
 /// Geometry from one layout pass, shared by initial script execution and later renders.
 #[derive(Default)]
 pub struct LayoutSnapshot {
+    pub image_readbacks: HashMap<usize, ImageReadback>,
     pub failed_images: std::collections::HashSet<usize>,
     /// Navigation stylesheet responses for the initial script cascade.
     pub linked_styles: Vec<(dom::NodeId, String, String, std::sync::Arc<str>)>,
@@ -68,6 +88,7 @@ impl LayoutSnapshot {
 
     fn install(mut self, state: &HostState) {
         self.seed_links(state);
+        *state.image_readbacks.borrow_mut() = self.image_readbacks;
         *state.failed_images.borrow_mut() = self.failed_images;
         *state.inline_fragments.borrow_mut() = self.inline_fragments;
         *state.grid_tracks.borrow_mut() = self.grid_tracks;
@@ -177,6 +198,7 @@ pub(crate) enum SessionCmd {
     /// Push the engine's freshly-laid-out element rects (CSS px, document-absolute, top-origin)
     /// onto `HostState` so `getBoundingClientRect()` / `offsetWidth` / `scrollHeight` etc. can read
     /// real geometry. Fire-and-forget: no reply (the engine does not block on this).
+    SetVideoFrames(VideoFrames),
     SetRects(Box<LayoutSnapshot>),
     SetScrollRects {
         geometry: layout::ClientRects,
@@ -496,6 +518,9 @@ impl Session {
         let prompt = host_context.script_prompt();
         let execution = host_context.new_execution();
         let thread_execution = execution.clone();
+        let selectors = initial_rects
+            .as_ref()
+            .and_then(|_| style::SelectorSnapshot::capture());
         let spawn = Spare::launch(
             host_context.take_spare(),
             Box::new(move |prepared| {
@@ -503,6 +528,9 @@ impl Session {
                 // Catch any panic so it never crosses the thread boundary; on panic the init
                 // channel is dropped and the caller falls back to an empty snapshot.
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    if let Some(snapshot) = selectors {
+                        snapshot.install();
+                    }
                     session_thread_main(
                         prepared,
                         doc,
@@ -718,6 +746,11 @@ impl Session {
             vec![EXECUTION_STOPPED.to_string()],
             key == "Tab",
         )
+    }
+
+    /// Publish the progressive video frames currently available to canvas.
+    pub fn set_video_frames(&self, frames: VideoFrames) {
+        let _ = self.tx.send(SessionCmd::SetVideoFrames(frames));
     }
 
     /// Push the engine's laid-out element rects (CSS px, document-absolute, top-origin) to the
@@ -1323,6 +1356,7 @@ pub(crate) fn session_thread_main(
     }
     engine.ctx().op_state().put(crate::eval_loop::RenderTurns);
     let mut last_scroll = (0., 0.);
+    let mut pending_videos = HashMap::new();
     let mut pending_images: Vec<(dom::NodeId, u64)> = Vec::new();
     // Commands reuse the persistent Lumen page realm.
     let mut stopped = None;
@@ -1484,6 +1518,15 @@ pub(crate) fn session_thread_main(
                         environment::mse::notify(ctx, id, stream, kind)
                     }));
                 }
+                for (id, ready) in pending_videos.drain() {
+                    let job = state.pending_video_plays.borrow_mut().remove(&id);
+                    if let Some(job) = job {
+                        delivered = true;
+                        results.push(run_operation(engine.ctx(), |ctx| {
+                            job.finish(ctx, id, ready)
+                        }));
+                    }
+                }
                 for (id, rev) in pending_images.drain(..) {
                     if shared.borrow().constructed_images.get(&id) != Some(&rev) {
                         continue;
@@ -1510,6 +1553,24 @@ pub(crate) fn session_thread_main(
                     let _ = reply.send(Some((shared.borrow().clone(), console)));
                 } else {
                     let _ = reply.send(None);
+                }
+            }
+            SessionCmd::SetVideoFrames(frames) => {
+                let state = host_state(engine.ctx());
+                for (id, frame) in frames {
+                    if state.pending_video_plays.borrow().contains_key(&id) {
+                        pending_videos.insert(id, frame.is_some());
+                    }
+                    if let Some((image, width, height)) = frame {
+                        state.image_readbacks.borrow_mut().insert(id.0, image);
+                        state
+                            .image_natural
+                            .borrow_mut()
+                            .insert(id.0, (width as f32, height as f32));
+                    } else {
+                        state.image_readbacks.borrow_mut().remove(&id.0);
+                        state.image_natural.borrow_mut().remove(&id.0);
+                    }
                 }
             }
             SessionCmd::SetRects(mut snapshot) => {

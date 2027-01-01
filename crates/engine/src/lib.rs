@@ -81,7 +81,7 @@ struct DecodedImage {
     /// SVG with a viewBox but neither intrinsic dimension. The sampled
     /// bitmap size must not become its natural CSS width and height.
     vector_ratio: Option<f32>,
-    /// Standalone viewBox artwork can be redrawn after layout without refetching.
+    /// Standalone SVG artwork can be redrawn for layout or WebGL without refetching.
     svg_bytes: Option<std::sync::Arc<[u8]>>,
     animation: Option<gif::Playback>,
     rgba: Vec<u8>,
@@ -16864,17 +16864,1345 @@ mod tests {
         assert_eq!(at(e.render(), 0, 0), [255, 0, 0, 255]);
     }
 
-    #[cfg(not(feature = "experimental-webgl"))]
     #[test]
-    fn webgl_default_build_does_not_offer_contexts() {
-        let (mut e, _) = canvas_render_px("<canvas></canvas>", "browser_no_webgl.html");
-        assert_eq!(e.console_eval("var c=document.querySelector('canvas'); [typeof WebGLRenderingContext,c.getContext('webgl')===null,c.getContext('experimental-webgl')===null,!!c.getContext('2d')].join()"), "undefined,true,true,true");
+    fn webgl_textured_quad_blends_once_and_paints_top_down() {
+        let html = r#"<body style="margin:0"><canvas width="8" height="8"></canvas><script>
+        var c=document.querySelector('canvas'),g=c.getContext('webgl'),p=g.createProgram();
+        function attach(type,src){
+            const s=g.createShader(type);
+            g.shaderSource(s,src);g.compileShader(s);
+            if(!g.getShaderParameter(s,g.COMPILE_STATUS))throw Error(g.getShaderInfoLog(s));
+            g.attachShader(p,s);
+            g.deleteShader(s);
+        }
+        attach(g.VERTEX_SHADER,'attribute vec2 pos; uniform mat4 transform; varying vec2 uv; void main(){uv=pos*0.5+0.5;gl_Position=transform*vec4(pos,0.,1.);}');
+        attach(g.FRAGMENT_SHADER,'precision mediump float; varying vec2 uv; uniform sampler2D image; uniform vec4 tint; void main(){vec4 c=texture2D(image,uv);gl_FragColor=c*tint;}');
+        g.bindAttribLocation(p,3,'pos');g.linkProgram(p);g.useProgram(p);
+        g.uniformMatrix4fv(g.getUniformLocation(p,'transform'),false,new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]));
+        g.uniform4fv(g.getUniformLocation(p,'tint'),[1,1,1,0.5]);
+        g.uniform1i(g.getUniformLocation(p,'image'),1);
+        var buf=g.createBuffer();g.bindBuffer(g.ARRAY_BUFFER,buf);
+        g.bufferData(g.ARRAY_BUFFER,32,g.STATIC_DRAW);
+        g.bufferSubData(g.ARRAY_BUFFER,0,new Float32Array([-1,-1,1,-1,-1,1,1,1]));
+        g.enableVertexAttribArray(3);g.vertexAttribPointer(3,2,g.FLOAT,false,0,0);
+        var tex=g.createTexture();g.activeTexture(g.TEXTURE1);g.bindTexture(g.TEXTURE_2D,tex);
+        g.texParameteri(g.TEXTURE_2D,g.TEXTURE_MIN_FILTER,g.NEAREST);
+        g.texParameteri(g.TEXTURE_2D,g.TEXTURE_MAG_FILTER,g.NEAREST);
+        g.texImage2D(g.TEXTURE_2D,0,g.RGBA,2,2,0,g.RGBA,g.UNSIGNED_BYTE,new Uint8Array([
+            255,0,0,255,0,255,0,255,255,255,0,255,255,255,255,255
+        ]));
+        g.clearColor(0,0,1,1);g.clear(g.COLOR_BUFFER_BIT);
+        g.enable(g.BLEND);g.blendFuncSeparate(g.SRC_ALPHA,g.ONE_MINUS_SRC_ALPHA,g.ONE,g.ONE_MINUS_SRC_ALPHA);
+        g.drawArrays(g.TRIANGLE_STRIP,0,4);
+        function pixel(x,y){const a=new Uint8Array(4);g.readPixels(x,y,1,1,g.RGBA,g.UNSIGNED_BYTE,a);return a.join()}
+        var readback=[pixel(1,1),pixel(6,1),pixel(1,6),pixel(6,6),g.getError()].join();
+        </script>"#;
+        let (mut e, at) = canvas_render_px(html, "webgl_quad.html");
+        assert_eq!(e.console_eval("[g.getProgramParameter(p,g.LINK_STATUS),g.getAttribLocation(p,'pos'),g.getError()].join()"),"true,3,0");
+        assert_eq!(
+            e.console_eval("readback"),
+            "128,0,128,255,0,128,128,255,128,128,128,255,128,128,255,255,0"
+        );
+        assert_eq!(e.console_eval("pixel(1,1)"), "0,0,0,0");
+        let fb = e.render();
+        assert_eq!(at(fb, 1, 6), [128, 0, 128, 255]);
+        assert_eq!(at(fb, 6, 1), [128, 128, 255, 255]);
+        assert_eq!(e.console_eval("g.deleteTexture(tex);g.deleteBuffer(buf);[g.isTexture(tex),g.isBuffer(buf),g.getParameter(g.TEXTURE_BINDING_2D)===null,g.getParameter(g.ARRAY_BUFFER_BINDING)===null].join()"),"false,false,true,true");
+        assert_eq!(e.console_eval("g.bindTexture(g.TEXTURE_2D,tex);g.deleteTexture(tex);[g.getError()===g.INVALID_OPERATION,g.getError()].join()"),"true,0");
+        assert_eq!(e.console_eval("var shader=g.getAttachedShaders(p)[0];g.deleteProgram(p);var pending=g.getProgramParameter(p,g.DELETE_STATUS);g.useProgram(null);[pending,g.isProgram(p),g.isShader(shader),g.getError()].join()"),"true,false,false,0");
+    }
+
+    #[test]
+    fn webgl_drawing_buffer_storage_format_and_object_labels() {
+        let (mut e, _) = canvas_render_px(
+            r#"<canvas width="8" height="8"></canvas><script>
+            const gl=document.querySelector("canvas").getContext("webgl",{preserveDrawingBuffer:true});
+            const opaque=document.createElement("canvas").getContext("webgl",{alpha:false});
+            function size(g){return [g.drawingBufferWidth,g.drawingBufferHeight,g.drawingBufferFormat,g.getError()].join()}
+            const label=Object.getOwnPropertyDescriptor(WebGLObject.prototype,"label");
+        </script>"#,
+            "webgl-storage.html",
+        );
+        assert_eq!(e.console_eval("size(gl)"), "8,8,32856,0");
+        assert_eq!(
+            e.console_eval("gl.drawingBufferStorage(gl.RGBA8,16,32);size(gl)"),
+            "16,32,32856,0"
+        );
+        assert_eq!(
+            e.console_eval("gl.drawingBufferStorage(gl.RGBA8,4097,32);size(gl)"),
+            "16,32,32856,1281"
+        );
+        assert_eq!(
+            e.console_eval("gl.drawingBufferStorage(0,16,16);size(gl)"),
+            "16,32,32856,1280"
+        );
+        assert_eq!(e.console_eval("opaque.drawingBufferStorage(opaque.RGBA8,1,1);[opaque.drawingBufferFormat===opaque.RGB8,opaque.getError()===opaque.INVALID_OPERATION].join()"),"true,true");
+        assert_eq!(e.console_eval(r#"
+            const buf=gl.createBuffer(), before=buf.label;buf.label="positions";gl.deleteBuffer(buf);
+            const fresh=gl.createBuffer();fresh.label=123;
+            let rejected=false;try{label.get.call({})}catch(e){rejected=e instanceof TypeError}
+            [before,buf.label,fresh.label,rejected,gl.getError()].join()
+        "#),",positions,123,true,0");
+    }
+
+    #[test]
+    fn webgl_drawing_and_unpack_spaces_convert_only_at_image_boundaries() {
+        let (mut e, at) = canvas_render_px(
+            r#"<body style="margin:0"><canvas width="4" height="4"></canvas><script>
+            const c=document.querySelector("canvas"),gl=c.getContext("webgl",{preserveDrawingBuffer:true});
+            const tex=gl.createTexture(),fb=gl.createFramebuffer();
+            gl.bindTexture(gl.TEXTURE_2D,tex);
+            function pixel(){
+                const bytes=new Uint8Array(4);
+                gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,bytes);
+                return bytes.join();
+            }
+            function upload(source){
+                gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,source);
+                gl.bindFramebuffer(gl.FRAMEBUFFER,fb);
+                gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,tex,0);
+                const result=pixel();
+                gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+                return result;
+            }
+            gl.clearColor(1,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT);
+        </script>"#,
+            "webgl-color-spaces.html",
+        );
+        assert_eq!(
+            e.console_eval("[gl.drawingBufferColorSpace,gl.unpackColorSpace,pixel()].join()"),
+            "srgb,srgb,255,0,0,255"
+        );
+        assert_eq!(
+            e.console_eval(r#"gl.unpackColorSpace="display-p3";pixel()"#),
+            "255,0,0,255"
+        );
+        assert_eq!(
+            e.console_eval("upload(c).split(',').every((x,i)=>Math.abs(x-[234,51,35,255][i])<=2)"),
+            "true"
+        );
+        assert_eq!(
+            e.console_eval(
+                "gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL,gl.NONE);upload(c)"
+            ),
+            "255,0,0,255"
+        );
+        assert_eq!(
+            e.console_eval(r#"gl.drawingBufferColorSpace="display-p3";pixel()"#),
+            "0,0,0,0"
+        );
+        assert_eq!(e.console_eval(r#"gl.clearColor(234/255,51/255,35/255,1);gl.clear(gl.COLOR_BUFFER_BIT);gl.drawingBufferColorSpace="display-p3";pixel()"#),"234,51,35,255");
+        assert_eq!(e.console_eval(r#"let error;try{gl.unpackColorSpace="invalid"}catch(e){error=e.name}[error,gl.unpackColorSpace,gl.getError()].join()"#),"TypeError,display-p3,0");
+        assert_eq!(e.console_eval(r#"gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL,gl.BROWSER_DEFAULT_WEBGL);gl.unpackColorSpace="srgb";upload(c).split(',').every((x,i)=>Math.abs(x-[255,0,0,255][i])<=3)"#),"true");
+        let rgba = at(e.render(), 2, 2);
+        assert!(
+            rgba[0] >= 252 && rgba[1] <= 3 && rgba[2] <= 3 && rgba[3] == 255,
+            "{rgba:?}"
+        );
+    }
+
+    #[test]
+    fn webgl_framebuffer_bits_and_precision_follow_attachments() {
+        let (mut e, _) = canvas_render_px("<canvas></canvas>", "webgl_attachment_bits.html");
+        assert_eq!(e.console_eval(r#"
+            const g=document.querySelector('canvas').getContext('webgl');
+            function bits(){
+                return [g.RED_BITS,g.GREEN_BITS,g.BLUE_BITS,g.ALPHA_BITS,g.DEPTH_BITS,g.STENCIL_BITS].map(k=>g.getParameter(k)).join();
+            }
+            function attach(slot,format){
+                const rb=g.createRenderbuffer();
+                g.bindRenderbuffer(g.RENDERBUFFER,rb);
+                g.renderbufferStorage(g.RENDERBUFFER,format,2,2);
+                g.framebufferRenderbuffer(g.FRAMEBUFFER,slot,g.RENDERBUFFER,rb);
+            }
+            const result=[bits()];
+            g.bindFramebuffer(g.FRAMEBUFFER,g.createFramebuffer());
+            attach(g.DEPTH_ATTACHMENT,g.DEPTH_COMPONENT16);
+            const data=new Uint8Array(4);
+            g.readPixels(0,0,1,1,g.RGBA,g.UNSIGNED_BYTE,data);
+            result.push(g.getError()===g.INVALID_OPERATION);
+            attach(g.COLOR_ATTACHMENT0,g.RGBA4);
+            g.clearColor(0.5,0.25,1,0.75);g.clear(g.COLOR_BUFFER_BIT);
+            g.readPixels(0,0,1,1,g.RGBA,g.UNSIGNED_BYTE,data);
+            result.push(bits(),data.join());
+            attach(g.STENCIL_ATTACHMENT,g.STENCIL_INDEX8);
+            result.push(g.checkFramebufferStatus(g.FRAMEBUFFER)===g.FRAMEBUFFER_UNSUPPORTED);
+            g.framebufferRenderbuffer(g.FRAMEBUFFER,g.DEPTH_ATTACHMENT,g.RENDERBUFFER,null);
+            result.push(bits());
+            g.bindFramebuffer(g.FRAMEBUFFER,null);
+            result.push(bits(),g.getError());
+            result.join('|')
+        "#),"8,8,8,8,32,0|true|4,4,4,4,16,0|136,68,255,187|true|4,4,4,4,0,8|8,8,8,8,32,0|0");
+    }
+
+    #[test]
+    fn webgl_resource_types_survive_deletion_and_prototype_changes() {
+        let (mut e, _) = canvas_render_px("<canvas width=2 height=2></canvas>", "webgl_types.html");
+        assert_eq!(e.console_eval(r#"
+            const g=document.querySelector('canvas').getContext('webgl');
+            const other=new OffscreenCanvas(1,1).getContext('webgl');
+            const b=g.createBuffer(), t=g.createTexture(), p=g.createProgram();
+            const forged=Object.create(WebGLBuffer.prototype);
+            function typeError(fn){
+                try { fn(); return false; } catch (e) { return e instanceof TypeError && g.getError()===g.NO_ERROR; }
+            }
+            const checks=[
+                ()=>g.deleteBuffer(1), ()=>g.isBuffer(t), ()=>g.isBuffer(forged),
+                ()=>g.bindBuffer(g.ARRAY_BUFFER,t), ()=>g.attachShader(p,b),
+                ()=>g.useProgram(b), ()=>g.getAttachedShaders(t), ()=>g.uniform1f(1,0),
+                ()=>g.framebufferTexture2D(g.FRAMEBUFFER,g.COLOR_ATTACHMENT0,g.TEXTURE_2D,b,0)
+            ];
+            const result=[checks.map(typeError).join()];
+            Object.setPrototypeOf(b,WebGLTexture.prototype);
+            g.bindBuffer(g.ARRAY_BUFFER,b);
+            result.push(g.isBuffer(b),typeError(()=>g.isTexture(b)),other.isBuffer(b));
+            other.deleteBuffer(b);
+            result.push(other.getError()===other.INVALID_OPERATION,g.isBuffer(b));
+            g.deleteBuffer(b); g.deleteBuffer(b); g.bindBuffer(g.ARRAY_BUFFER,undefined);
+            result.push(g.isBuffer(b),g.isBuffer(undefined),g.getError());
+            result.join('|')
+        "#),"true,true,true,true,true,true,true,true,true|true|true|false|true|true|false|false|0");
+    }
+
+    #[test]
+    fn webgl_blank_canvas_upload_and_mipmap_copy_validation() {
+        let (mut e, _) =
+            canvas_render_px("<canvas width=4 height=4></canvas>", "webgl_mipcopy.html");
+        assert_eq!(e.console_eval(r#"
+            const g=document.querySelector('canvas').getContext('webgl');
+            const c=document.createElement('canvas'); c.width=4;c.height=4;
+            const target=g.TEXTURE_2D,t=g.createTexture(),fb=g.createFramebuffer();
+            g.bindTexture(target,t);
+            g.texImage2D(target,0,g.RGBA,g.RGBA,g.UNSIGNED_BYTE,c);
+            g.bindFramebuffer(g.FRAMEBUFFER,fb);
+            g.framebufferTexture2D(g.FRAMEBUFFER,g.COLOR_ATTACHMENT0,target,t,0);
+            function read(x){
+                const a=new Uint8Array(4); g.readPixels(x,0,1,1,g.RGBA,g.UNSIGNED_BYTE,a);return a.join();
+            }
+            const result=[read(0),g.getError(),!!c.getContext('webgl')];
+            g.clearColor(1,0,0,1);g.clear(g.COLOR_BUFFER_BIT);
+            g.copyTexImage2D(target,1,g.RGBA,0,0,2,2,0);
+            g.copyTexSubImage2D(target,1,0,0,0,0,1,1);
+            result.push(g.getError());
+            g.copyTexImage2D(target,0,g.RGBA,0,0,4,4,0);
+            result.push(g.getError()===g.INVALID_OPERATION);
+            g.texImage2D(target,1,g.RGBA,3,2,0,g.RGBA,g.UNSIGNED_BYTE,null);
+            result.push(g.getError()===g.INVALID_VALUE);
+            g.texSubImage2D(target,0,0,0,g.RGBA,g.UNSIGNED_BYTE,new OffscreenCanvas(2,2));
+            result.push(read(0),read(3),g.getError());
+            result.join('|')
+        "#),"0,0,0,0|0|true|0|true|true|0,0,0,0|255,0,0,255|0");
+    }
+
+    #[test]
+    fn webgl_invalid_views_and_getters_preserve_error_semantics() {
+        let (mut e, _) =
+            canvas_render_px("<canvas width=2 height=2></canvas>", "webgl_getters.html");
+        assert_eq!(e.console_eval(r#"
+            const g=document.querySelector('canvas').getContext('webgl');
+            const result=[];
+            g.bindTexture(g.TEXTURE_2D,g.createTexture());
+            function upload(src){g.texImage2D(g.TEXTURE_2D,0,g.RGBA,2,2,0,g.RGBA,g.UNSIGNED_BYTE,src);}
+            for(const src of [1,"x",{},new ArrayBuffer(16)]) {
+                try {upload(src);result.push(false);} catch(e){result.push(e instanceof TypeError && !g.getError());}
+            }
+            for(const source of [document.createElement("div"),{width:1,height:1,data:new Uint8Array(4)}]){
+                try {g.texImage2D(g.TEXTURE_2D,0,g.RGBA,g.RGBA,g.UNSIGNED_BYTE,source);result.push(false);}
+                catch(e){result.push(e instanceof TypeError && !g.getError());}
+            }
+            upload(new Uint8Array(15));result.push(g.getError()===g.INVALID_OPERATION);
+            result.push(g.getTexParameter(g.TEXTURE_2D,0)===null,g.getError()===g.INVALID_ENUM);
+            result.push(g.getVertexAttrib(8,g.CURRENT_VERTEX_ATTRIB)===null,g.getError()===g.INVALID_VALUE);
+            g.bindRenderbuffer(g.RENDERBUFFER,g.createRenderbuffer());
+            result.push(g.getRenderbufferParameter(g.RENDERBUFFER,0)===null,g.getError()===g.INVALID_ENUM);
+            g.bindFramebuffer(g.FRAMEBUFFER,g.createFramebuffer());
+            result.push(g.getFramebufferAttachmentParameter(g.FRAMEBUFFER,0,0)===null,g.getError()===g.INVALID_ENUM);
+            result.every(Boolean) && result.length
+        "#),"15");
+    }
+
+    #[test]
+    fn webgl_framebuffer_context_loss_and_resource_isolation() {
+        let (mut e, _) = canvas_render_px(
+            "<canvas width=4 height=4></canvas>",
+            "webgl_framebuffer.html",
+        );
+        assert_eq!(e.console_eval(r#"
+            var c=document.querySelector('canvas'),g=c.getContext('webgl'),t=g.createTexture(),f=g.createFramebuffer();
+            g.bindFramebuffer(g.FRAMEBUFFER,f);
+            var missing=g.checkFramebufferStatus(g.FRAMEBUFFER)===g.FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
+            g.clear(g.COLOR_BUFFER_BIT);
+            var invalid=g.getError()===g.INVALID_FRAMEBUFFER_OPERATION;
+            g.bindTexture(g.TEXTURE_2D,t);g.texImage2D(g.TEXTURE_2D,0,g.RGBA,2,2,0,g.RGBA,g.UNSIGNED_BYTE,null);
+            g.framebufferTexture2D(g.FRAMEBUFFER,g.COLOR_ATTACHMENT0,g.TEXTURE_2D,t,0);
+            g.clearColor(1,0,0,1);g.clear(g.COLOR_BUFFER_BIT);
+            function read(){let a=new Uint8Array(4);g.readPixels(0,0,1,1,g.RGBA,g.UNSIGNED_BYTE,a);return a.join()}
+            var off=read();g.bindFramebuffer(g.FRAMEBUFFER,null);
+            [missing,invalid,off,read(),g.getError()].join()
+        "#),"true,true,255,0,0,255,0,0,0,0,0");
+        assert_eq!(e.console_eval(r#"
+            const prog=g.createProgram();
+            for (const [kind,text] of [[g.VERTEX_SHADER,'void main(){gl_Position=vec4(0.,0.,0.,1.);}'],
+               [g.FRAGMENT_SHADER,'precision mediump float;uniform sampler2D s;void main(){gl_FragColor=texture2D(s,vec2(0.));}']]) {
+                const stage=g.createShader(kind);
+                g.shaderSource(stage,text);g.compileShader(stage);g.attachShader(prog,stage);
+            }
+            g.linkProgram(prog);g.useProgram(prog);
+            g.bindFramebuffer(g.FRAMEBUFFER,f);
+            g.drawArrays(g.POINTS,0,1);
+            const incomplete=g.getError();
+            g.texParameteri(g.TEXTURE_2D,g.TEXTURE_MIN_FILTER,g.NEAREST);
+            g.drawArrays(g.POINTS,0,1);
+            const feedback=g.getError();
+            g.bindFramebuffer(g.FRAMEBUFFER,null);
+            [incomplete,feedback===g.INVALID_OPERATION,g.getError()].join()
+        "#),"0,true,0");
+        assert_eq!(e.console_eval(r#"
+            const floats=g.getExtension('OES_texture_float'), arrays=g.getExtension('OES_vertex_array_object');
+            const oldArray=arrays.createVertexArrayOES();arrays.bindVertexArrayOES(oldArray);
+            var ext=g.getExtension('WEBGL_lose_context'),events=[];
+            c.addEventListener('webglcontextlost',e=>{events.push(e.type);e.preventDefault()});
+            c.addEventListener('webglcontextrestored',e=>events.push(e.type));
+            ext.loseContext();
+            [g.isContextLost(),g.getError()===g.CONTEXT_LOST_WEBGL,g.getError(),g.createTexture() instanceof WebGLTexture&&!g.isTexture(g.createTexture()),g.drawingBufferWidth].join()
+        "#),"true,true,0,true,0");
+        e.tick();
+        assert_eq!(
+            e.console_eval(
+                "ext.restoreContext();ext.restoreContext();[g.isContextLost(),g.getError()].join()"
+            ),
+            "true,0"
+        );
+        e.tick();
+        assert_eq!(e.console_eval("[events.join(),g.isContextLost(),g.isTexture(t),g.isFramebuffer(f),g.drawingBufferWidth,read(),g.getError()].join()"),"webglcontextlost,webglcontextrestored,false,false,false,4,0,0,0,0,0");
+        assert_eq!(e.console_eval(r#"
+            g.bindTexture(g.TEXTURE_2D,g.createTexture());
+            g.texImage2D(g.TEXTURE_2D,0,g.RGBA,1,1,0,g.RGBA,g.FLOAT,null);
+            const disabled=g.getError()===g.INVALID_ENUM;
+            const fresh=g.getExtension('OES_vertex_array_object');
+            [disabled,floats!==g.getExtension('OES_texture_float'),fresh!==arrays,
+              fresh.isVertexArrayOES(oldArray),g.getParameter(fresh.VERTEX_ARRAY_BINDING_OES)===null,g.getError()].join()
+        "#),"true,true,true,false,true,0");
+    }
+
+    #[test]
+    fn webgl_image_upload_checks_origin_and_rasterizes_svg_at_requested_size() {
+        use std::io::{BufRead, BufReader, Write};
+        let same = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let foreign = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let page = format!("http://{}/", same.local_addr().unwrap());
+        let other = format!("http://{}", foreign.local_addr().unwrap());
+        let html = format!(
+            r#"<canvas></canvas><img id="local" src="/image.svg" width="30" height="20"><img id="restricted" src="{other}/gl-1817/image.svg"><img id="allowed" crossorigin="anonymous" src="{other}/gl-1817/image.svg">"#
+        );
+        let cookie_url = format!("{other}/gl-1817/image.svg");
+        assert!(net::set_cookie(
+            &cookie_url,
+            "webgl_upload=present; Path=/gl-1817"
+        ));
+        let serve = |listener: std::net::TcpListener, count: usize, html: String| {
+            std::thread::spawn(move || {
+                let mut headers = Vec::new();
+                for mut socket in listener.incoming().take(count).map(Result::unwrap) {
+                    let mut lines = BufReader::new(&socket).lines().map_while(Result::ok);
+                    let request = lines.next().unwrap();
+                    let fields = lines
+                        .take_while(|line| !line.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        .to_ascii_lowercase();
+                    headers.push((
+                        fields.contains("origin: http://127.0.0.1:"),
+                        fields.contains("webgl_upload=present"),
+                    ));
+                    let (mime, body) = if request.starts_with("GET / ") {
+                        ("text/html", html.as_str())
+                    } else {
+                        (
+                            "image/svg+xml",
+                            r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="1"><rect x="1" width="1" height="1" fill="red"/></svg>"#,
+                        )
+                    };
+                    write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                }
+                headers
+            })
+        };
+        let local = serve(same, 2, html);
+        let remote = serve(foreign, 2, String::new());
+        let mut e = Engine::new();
+        assert_eq!(e.load_url(&page), 0);
+        e.render();
+        e.tick();
+        assert_eq!(e.console_eval(r#"
+            var gl=document.querySelector("canvas").getContext("webgl");
+            var t=gl.createTexture(),f=gl.createFramebuffer();
+            gl.bindTexture(gl.TEXTURE_2D,t);gl.bindFramebuffer(gl.FRAMEBUFFER,f);
+            function upload(id){
+                try{
+                    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,document.getElementById(id));
+                    gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,0);
+                    let a=new Uint8Array(8);
+                    // The local SVG requests 30x20, the allowed one uses
+                    // its 2x1 intrinsic size. Read the edge and one pixel beyond.
+                    const [w,h]=id==="local"?[30,20]:[2,1];
+                    gl.readPixels(w-1,h-1,2,1,gl.RGBA,gl.UNSIGNED_BYTE,a);
+                    return a.join();
+                } catch(e) {return e.name}
+            }
+            [upload("local"),upload("restricted"),upload("allowed"),gl.getError()].join("|")
+        "#),"255,0,0,255,0,0,0,0|SecurityError|255,0,0,255,0,0,0,0|0");
+        assert_eq!(e.console_eval(r#"
+            const staging=document.createElement('canvas'),ctx=staging.getContext('2d');
+            staging.width=2;staging.height=1;
+            ctx.drawImage(document.getElementById("restricted"),0,0);
+            ctx.clearRect(0,0,2,1);
+            function tryCanvas(){
+                try {gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,staging);return gl.getError()}
+                catch(e){return e.name}
+            }
+            var tainted=tryCanvas();
+            function sub(src) {
+                try {gl.texSubImage2D(gl.TEXTURE_2D,1,0,0,gl.RGBA,gl.UNSIGNED_BYTE,src);return gl.getError()}
+                catch(e){return e.name}
+            }
+            var restrictedSub=[sub(document.getElementById("restricted")),sub(staging),gl.getError()].join();
+            staging.width=2;
+            ctx.drawImage(document.getElementById('allowed'),0,0);
+            [tainted,restrictedSub,tryCanvas(),ctx.getImageData(1,0,1,1).data.join()].join('|')
+        "#),"SecurityError|SecurityError,SecurityError,0|0|255,0,0,255");
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const image=document.getElementById("local");
+            image.src="data:image/png;base64,bad";
+            gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,image);
+            gl.getError()===gl.INVALID_VALUE
+        "#
+            ),
+            "true"
+        );
+        local.join().unwrap();
+        let mut requests = remote.join().unwrap();
+        requests.sort();
+        net::set_cookie(&cookie_url, "webgl_upload=; Max-Age=0; Path=/gl-1817");
+        assert_eq!(requests, [(false, true), (true, false)]);
+    }
+
+    #[test]
+    fn webgl_upload_sees_text_before_first_paint() {
+        let mut e = Engine::new();
+        assert!(e.ensure_default_font(include_bytes!("../../desktop/assets/Inter-Regular.ttf")));
+        let path = std::env::temp_dir().join("webgl_text_upload.html");
+        std::fs::write(
+            &path,
+            r#"<canvas></canvas><script>
+            const g=document.querySelector('canvas').getContext('webgl');
+            const c=document.createElement("canvas");
+            c.width=64;c.height=32;
+            const ctx=c.getContext('2d');
+            ctx.fillStyle='white';ctx.fillRect(0,0,64,32);
+            ctx.fillStyle='black';ctx.font='20px sans-serif';ctx.fillText('GL',4,24);
+            const t=g.createTexture();g.bindTexture(g.TEXTURE_2D,t);
+            g.texImage2D(g.TEXTURE_2D,0,g.RGBA,g.RGBA,g.UNSIGNED_BYTE,c);
+            g.bindFramebuffer(g.FRAMEBUFFER,g.createFramebuffer());
+            g.framebufferTexture2D(g.FRAMEBUFFER,g.COLOR_ATTACHMENT0,g.TEXTURE_2D,t,0);
+            const pixels=new Uint8Array(64*32*4);
+            g.readPixels(0,0,64,32,g.RGBA,g.UNSIGNED_BYTE,pixels);
+            window.ink=pixels.some((v,i)=>i%4===0 && v<128) && pixels[0]===255 && g.getError()===0;
+        </script>"#,
+        )
+        .unwrap();
+        assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(e.console_eval("ink"), "true");
+    }
+
+    #[test]
+    fn webgl_svg_with_only_viewbox_uses_explicit_upload_dimensions() {
+        let (mut e, _) = canvas_render_px(
+            r#"<canvas></canvas><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 2 2'%3E%3Crect width='1' height='2' fill='blue'/%3E%3C/svg%3E">"#,
+            "webgl_svg_size.html",
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const g=document.querySelector("canvas").getContext("webgl");
+            const img=document.querySelector("img");
+            img.remove();
+            const result=[img.width,img.height];
+            const t=g.createTexture();
+            g.bindTexture(g.TEXTURE_2D,t);
+            function upload(){
+                g.texImage2D(g.TEXTURE_2D,0,g.RGBA,g.RGBA,g.UNSIGNED_BYTE,img);
+            }
+            upload();
+            g.texSubImage2D(g.TEXTURE_2D,0,0,0,1,1,g.RGBA,g.UNSIGNED_BYTE,new Uint8Array(4));
+            result.push(g.getError()===g.INVALID_VALUE);
+            img.width=6;img.height=6;upload();
+            g.bindFramebuffer(g.FRAMEBUFFER,g.createFramebuffer());
+            g.framebufferTexture2D(g.FRAMEBUFFER,g.COLOR_ATTACHMENT0,g.TEXTURE_2D,t,0);
+            const pixels=new Uint8Array(8);
+            g.readPixels(2,4,2,1,g.RGBA,g.UNSIGNED_BYTE,pixels);
+            result.push(pixels.join(),g.getError());
+            result.join("|")
+        "#
+            ),
+            "0|0|true|0,0,255,255,0,0,0,0|0"
+        );
+    }
+
+    #[test]
+    fn webgl_depth_range_is_active_but_has_no_uniform_location() {
+        let (mut e, _) = canvas_render_px(
+            "<canvas width=1 height=1></canvas>",
+            "webgl_depth_range.html",
+        );
+        assert_eq!(e.console_eval(r#"
+            const gl=document.querySelector('canvas').getContext('webgl'), p=gl.createProgram();
+            function attach(type, source) {
+                const s=gl.createShader(type);
+                gl.shaderSource(s, source);
+                gl.compileShader(s);
+                gl.attachShader(p,s);
+            }
+            attach(gl.VERTEX_SHADER, 'void main(){gl_Position=vec4(0.,0.,gl_DepthRange.near,1.);}');
+            attach(gl.FRAGMENT_SHADER, 'precision mediump float; void main(){gl_FragColor=vec4(gl_DepthRange.near,gl_DepthRange.far,gl_DepthRange.diff,1.);}');
+            gl.linkProgram(p);
+            gl.useProgram(p);
+            const result=[];
+            for (let i=0;i<gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);i++) {
+                const u=gl.getActiveUniform(p,i);
+                if (u.type===gl.FLOAT && u.size===1 && gl.getUniformLocation(p,u.name)===null) result.push(u.name);
+            }
+            gl.depthRange(0.25,0.75);
+            gl.drawArrays(gl.POINTS,0,1);
+            const pixel=new Uint8Array(4);
+            gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel);
+            result.push(pixel.join(),gl.getError());
+            result.join();
+        "#), "gl_DepthRange.near,gl_DepthRange.far,gl_DepthRange.diff,64,191,128,255,0");
+    }
+
+    #[test]
+    fn webgl_float_textures_preserve_range_and_require_nearest_sampling() {
+        let (mut e, _) = canvas_render_px("<canvas width=1 height=1></canvas>", "webgl_float.html");
+        assert_eq!(e.console_eval(r#"
+            const g=document.querySelector("canvas").getContext("webgl"),p=g.createProgram();
+            const target=g.TEXTURE_2D;
+            g.bindTexture(target,g.createTexture());
+            function allocate(){g.texImage2D(target,0,g.RGBA,1,1,0,g.RGBA,g.FLOAT,null);return g.getError()}
+            const disabled=allocate()===g.INVALID_ENUM;
+            const ext=g.getExtension("OES_texture_float");
+            const enabled=allocate();
+            g.texSubImage2D(target,0,0,0,1,1,g.RGBA,g.FLOAT,new Uint8Array(16));
+            const refused=g.getError()===g.INVALID_OPERATION;
+            g.texSubImage2D(target,0,0,0,1,1,g.RGBA,g.FLOAT,new Float32Array([-2,10000,0.5,1]));
+            g.texParameteri(target,g.TEXTURE_MIN_FILTER,g.NEAREST);
+            for(const [kind,src] of [
+                [g.VERTEX_SHADER,"void main(){gl_Position=vec4(0.,0.,0.,1.);gl_PointSize=1.;}"],
+                [g.FRAGMENT_SHADER,"precision highp float; uniform sampler2D s; void main(){gl_FragColor=texture2D(s,vec2(0.5))+vec4(3.,-9999.,0.,0.);}"]]){
+                const stage=g.createShader(kind);g.shaderSource(stage,src);g.compileShader(stage);g.attachShader(p,stage);
+            }
+            g.linkProgram(p);g.useProgram(p);
+            function sample(filter){
+                g.texParameteri(target,g.TEXTURE_MAG_FILTER,filter);
+                g.drawArrays(g.POINTS,0,1);
+                const a=new Uint8Array(4);g.readPixels(0,0,1,1,g.RGBA,g.UNSIGNED_BYTE,a);
+                return a.join()
+            }
+            [disabled,enabled,refused,sample(g.NEAREST),sample(g.LINEAR),g.getError()].join()
+        "#),"true,0,true,255,255,128,255,255,0,0,255,0");
+    }
+
+    #[test]
+    fn webgl_vertex_arrays_retain_deleted_buffers_and_restore_default_bindings() {
+        let (mut e, _) = canvas_render_px("<canvas></canvas>", "webgl_vertex_arrays.html");
+        assert_eq!(e.console_eval(r#"
+            const g=document.querySelector("canvas").getContext("webgl");
+            const before=g.getParameter(0x85B5), err=g.getError();
+            const ext=g.getExtension("oes_vertex_array_object"), va=ext.createVertexArrayOES();
+            const out=[before===null,err===g.INVALID_ENUM,!ext.isVertexArrayOES(va)];
+            const v=g.createBuffer(),i=g.createBuffer();
+            g.bindBuffer(g.ARRAY_BUFFER,v);
+            ext.bindVertexArrayOES(va);
+            g.enableVertexAttribArray(0);g.vertexAttribPointer(0,2,g.FLOAT,false,0,0);
+            g.bindBuffer(g.ELEMENT_ARRAY_BUFFER,i);
+            g.vertexAttrib4f(1,4,3,2,1);
+            ext.bindVertexArrayOES(null);
+            out.push(ext.isVertexArrayOES(va),g.getParameter(g.ARRAY_BUFFER_BINDING)===v,
+                g.getParameter(g.ELEMENT_ARRAY_BUFFER_BINDING)===null,
+                !g.getVertexAttrib(0,g.VERTEX_ATTRIB_ARRAY_ENABLED),
+                g.getVertexAttrib(1,g.CURRENT_VERTEX_ATTRIB)[0]===4);
+            g.deleteBuffer(v);g.deleteBuffer(i);
+            ext.bindVertexArrayOES(va);
+            g.deleteBuffer(v);
+            out.push(!g.isBuffer(v),g.getVertexAttrib(0,g.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING)===v,
+                g.getParameter(g.ELEMENT_ARRAY_BUFFER_BINDING)===i,
+                g.getParameter(ext.VERTEX_ARRAY_BINDING_OES)===va,g.getError()===0);
+            g.bindBuffer(g.ARRAY_BUFFER,v);
+            out.push(g.getError()===g.INVALID_OPERATION);
+            ext.deleteVertexArrayOES(va);
+            out.push(!ext.isVertexArrayOES(va),g.getParameter(ext.VERTEX_ARRAY_BINDING_OES)===null,g.getError()===0);
+            out.map((ok,i)=>ok?'':i+'!').join('')
+        "#),"");
+    }
+
+    #[test]
+    fn webgl_parser_image_decode_shares_texture_request() {
+        let mut e = load_rendered(
+            r#"<img id="source"><canvas></canvas><script>
+            const img=document.getElementById('source'),gl=document.querySelector('canvas').getContext('webgl');
+            img.src='data:image/svg+xml,%3Csvg%20width=%227%22%20height=%223%22%20xmlns=%22http://www.w3.org/2000/svg%22%3E%3C/svg%3E';
+            var result='pending';
+            Promise.all([img.decode(),img.decode()]).then(()=>{
+                gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());
+                gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);
+                result=[img.naturalWidth,img.naturalHeight,gl.getError()].join();
+            },e=>result=e.name);
+        </script>"#,
+            "webgl_parser_image.html",
+            64,
+            64,
+        );
+        e.tick();
+        e.tick();
+        assert_eq!(e.console_eval("result"), "7,3,0");
+    }
+
+    #[test]
+    fn webgl_transferred_canvas_presents_before_discard() {
+        let (mut e, at) = canvas_render_px(
+            r#"<body style="margin:0"><canvas width=8 height=8></canvas>
+        <script>
+        const oc=document.querySelector("canvas").transferControlToOffscreen();
+        const gl=oc.getContext("webgl");
+        gl.clearColor(1,0,1,1);gl.clear(gl.COLOR_BUFFER_BIT);
+        </script>"#,
+            "webgl_offscreen_present.html",
+        );
+        assert_eq!(at(e.render(), 4, 4), [255, 0, 255, 255]);
+        assert_eq!(e.console_eval("const px=new Uint8Array(4);gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,px);px.join()"),"0,0,0,0");
+    }
+
+    #[test]
+    fn webgl_jpeg_sources_apply_exif_orientation() {
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode(
+                &[255, 0, 0, 0, 255, 0],
+                2,
+                1,
+                image::ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        // APP1 with a single little-endian orientation tag (90 degrees clockwise).
+        let mut bytes = vec![0xff, 0xd8, 0xff, 0xe1, 0, 34];
+        bytes.extend_from_slice(
+            b"Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0",
+        );
+        bytes.extend_from_slice(&jpeg[2..]);
+        let decoded = super::resources::decode_image(&bytes).unwrap();
+        assert_eq!((decoded.w, decoded.h), (1, 2));
+        let mut e = load_rendered(
+            &format!(
+                r#"<script>var size='';createImageBitmap(new Blob([new Uint8Array({bytes:?})],{{type:'image/jpeg'}})).then(b=>size=[b.width,b.height].join());</script>"#
+            ),
+            "webgl_oriented.html",
+            64,
+            64,
+        );
+        assert_eq!(e.console_eval("size"), "1,2");
+    }
+
+    #[test]
+    fn webgl_video_frames_follow_play_lifetime_and_intrinsic_size() {
+        let mut src = "data:video/mp4;base64,".to_owned();
+        append_base64(include_bytes!("../tests/fixtures/red-blue.mp4"), &mut src);
+        let mut e = load_rendered(
+            &format!(
+                r#"<canvas></canvas><script>
+            const video=document.createElement('video');
+            video.width=4;video.height=3;
+            const source=document.createElement('source');
+            source.type="video/mp4";source.src="{src}";video.appendChild(source);
+            const gl=document.querySelector('canvas').getContext('webgl');
+            const tex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,tex);
+            gl.bindFramebuffer(gl.FRAMEBUFFER,gl.createFramebuffer());
+            function upload(sub){{
+                if(sub)gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,gl.RGBA,gl.UNSIGNED_BYTE,video);
+                else gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,video);
+                gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,tex,0);
+                const px=new Uint8Array(4);
+                gl.readPixels(15,15,1,1,gl.RGBA,gl.UNSIGNED_BYTE,px);
+                return [video.videoWidth,video.videoHeight,px[0]>245,px[2]>245,px[3],gl.getError()].join();
+            }}
+            window.first="pending";video.play().then(()=>window.first=upload(false),e=>window.first=e.name);
+        </script>"#
+            ),
+            "webgl_video_source.html",
+            32,
+            32,
+        );
+        e.tick();
+        assert_eq!(e.console_eval("window.first"), "16,16,true,false,255,0");
+        assert!(e.advance_videos(Instant::now() + std::time::Duration::from_millis(1100)));
+        assert_eq!(e.console_eval("upload(true)"), "16,16,false,true,255,0");
+        assert_eq!(
+            e.console_eval("video.src='data:video/mp4,broken';video.videoWidth"),
+            "0"
+        );
+    }
+
+    #[test]
+    fn webgl_restricts_readback_from_cross_origin_video() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/clip.mp4", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 && !line.ends_with("\r\n\r\n") {}
+            let body = include_bytes!("../tests/fixtures/red-blue.mp4");
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
+            socket.write_all(body).unwrap();
+        });
+        let mut e = load_rendered(
+            &format!(
+                r#"<canvas></canvas><video src="{url}"></video>
+            <script>const v=document.querySelector('video');v.play();</script>"#
+            ),
+            "webgl_foreign_video.html",
+            32,
+            32,
+        );
+        e.tick();
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const gl=document.querySelector('canvas').getContext('webgl');
+            gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());
+            let result='';
+            try{gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,v);}
+            catch(error){result=error.name;}
+            [v.videoWidth,result].join()
+        "#
+            ),
+            "16,SecurityError"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn webgl_canvas_image_data_has_native_identity_and_uploads() {
+        let (mut e, _) = canvas_render_px("<canvas></canvas>", "webgl_image_data.html");
+        assert_eq!(
+            e.console_eval(r#"
+            const gl=document.querySelector("canvas").getContext("webgl");
+            const source=document.createElement("canvas").getContext("2d");
+            const image=source.createImageData(1,1);
+            image.data.set([1,2,3,255]);
+            source.putImageData(image,0,0);
+            const copy=source.getImageData(0,0,1,1);
+            const texture=gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D,texture);
+            gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,image);
+            gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,gl.RGBA,gl.UNSIGNED_BYTE,copy);
+            gl.bindFramebuffer(gl.FRAMEBUFFER,gl.createFramebuffer());
+            gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,texture,0);
+            const bytes=new Uint8Array(4);
+            gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,bytes);
+            [image instanceof ImageData,copy instanceof ImageData,bytes.join(),gl.getError()].join('|')
+            "#),
+            "true|true|1,2,3,255|0"
+        );
+    }
+
+    #[test]
+    fn webgl_clipped_texture_copy_and_shared_pixel_views() {
+        let (mut e, _) = canvas_render_px(
+            "<canvas width=1 height=1></canvas>",
+            "webgl_copy_shared.html",
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const gl=document.querySelector("canvas").getContext("webgl");
+            const tex=gl.createTexture(), fb=gl.createFramebuffer(), t=gl.TEXTURE_2D;
+            gl.bindTexture(t,tex);
+            const data=new Uint8ClampedArray(new SharedArrayBuffer(16),4,8);
+            data.fill(23);
+            gl.texImage2D(t,0,gl.RGBA,2,1,0,gl.RGBA,gl.UNSIGNED_BYTE,data);
+            gl.clearColor(1,0,0,1); gl.clear(gl.COLOR_BUFFER_BIT);
+            gl.copyTexSubImage2D(t,0,0,0,-1,0,2,1);
+            function read(){
+                const buffer=new SharedArrayBuffer(10);
+                const dst=new Uint8Array(buffer,1,8);
+                gl.bindFramebuffer(gl.FRAMEBUFFER,fb);
+                gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,t,tex,0);
+                gl.readPixels(0,0,2,1,gl.RGBA,gl.UNSIGNED_BYTE,dst);
+                gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+                return new Uint8Array(buffer).join();
+            }
+            const partial=read();
+            gl.copyTexImage2D(t,0,gl.RGBA,-1,0,2,1,0);
+            const replaced=read();
+            const bad=new Int8Array(new SharedArrayBuffer(4));
+            Object.defineProperty(bad,Symbol.toStringTag,{value:"Uint8Array"});
+            const ok=gl.getError();
+            gl.texSubImage2D(t,0,0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,bad);
+            [partial,replaced,ok,gl.getError()===gl.INVALID_OPERATION].join('|')
+        "#
+            ),
+            "0,23,23,23,23,255,0,0,255,0|0,0,0,0,0,255,0,0,255,0|0|true"
+        );
+    }
+
+    #[test]
+    fn webgl_shader_source_errors_are_compile_diagnostics_and_compressed_views_are_required() {
+        let (mut e, _) = canvas_render_px("<canvas></canvas>", "webgl_validation.html");
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const gl=document.querySelector("canvas").getContext("webgl");
+            const s=gl.createShader(gl.VERTEX_SHADER),src="void main(){float x$=1.;}";
+            gl.shaderSource(s,src);
+            const checks=[gl.getError()===0,gl.getShaderSource(s)===src];
+            gl.compileShader(s);
+            checks.push(!gl.getShaderParameter(s,gl.COMPILE_STATUS),!!gl.getShaderInfoLog(s));
+            gl.shaderSource(s,"void main(){gl_Position=vec4(1.);} // $");
+            gl.compileShader(s);
+            checks.push(gl.getShaderParameter(s,gl.COMPILE_STATUS));
+            for(const call of [()=>gl.compressedTexImage2D(gl.TEXTURE_2D,0,0x9270,4,4,0,null),
+                ()=>gl.compressedTexSubImage2D(gl.TEXTURE_2D,0,0,0,4,4,0x9270,{})]){
+                try {call();checks.push(false)}catch(e){checks.push(e.name==='TypeError')}
+            }
+            checks.push(gl.getError()===0);
+            checks.join()
+        "#
+            ),
+            "true,true,true,true,true,true,true,true"
+        );
+    }
+
+    #[test]
+    fn webgl_draw_validates_stencil_and_reserved_attribute_names() {
+        let (mut e, _) = canvas_render_px(
+            "<canvas width=2 height=2></canvas>",
+            "webgl_stencil_state.html",
+        );
+        assert_eq!(e.console_eval(r#"
+            const g=document.querySelector('canvas').getContext('webgl',{stencil:true}),p=g.createProgram();
+            const errors=[];
+            for(const name of ['gl_a','webgl_a','_webgl_a']) {
+                g.bindAttribLocation(p,0,name);errors.push(g.getError()===g.INVALID_OPERATION);
+            }
+            for(const [stage,src] of [[g.VERTEX_SHADER,'void main(){gl_Position=vec4(1.);}'],
+                [g.FRAGMENT_SHADER,'precision mediump float;void main(){gl_FragColor=vec4(1.);}']]){
+                const s=g.createShader(stage);g.shaderSource(s,src);g.compileShader(s);g.attachShader(p,s);
+            }
+            g.linkProgram(p);g.useProgram(p);
+            function check(expected){
+                g.drawArrays(g.TRIANGLES,0,0);errors.push(g.getError()===expected);
+            }
+            g.stencilMaskSeparate(g.FRONT,1);g.stencilMaskSeparate(g.BACK,258);
+            check(g.NO_ERROR);
+            g.enable(g.STENCIL_TEST);check(g.INVALID_OPERATION);
+            g.stencilMaskSeparate(g.BACK,257);check(g.NO_ERROR);
+            g.stencilFuncSeparate(g.FRONT,g.ALWAYS,256,1);
+            g.stencilFuncSeparate(g.BACK,g.NEVER,255,257);check(g.NO_ERROR);
+            g.stencilFuncSeparate(g.BACK,g.NEVER,1,257);check(g.INVALID_OPERATION);
+            errors.join()
+        "#), "true,true,true,true,true,true,true,true");
+    }
+
+    #[test]
+    fn webgl_canvas_upload_snapshots_clipped_and_flipped_draw_images() {
+        let (mut e, _) = canvas_render_px(
+            "<canvas width=1 height=1></canvas>",
+            "webgl_draw_image_chain.html",
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            function canvas(w,h){
+                const el=document.createElement('canvas');el.width=w;el.height=h;
+                return el.getContext('2d');
+            }
+            const a=canvas(2,2), b=canvas(2,2), c=canvas(1,1);
+            a.fillStyle='red';a.fillRect(0,0,2,2);
+            a.fillStyle='#00ff00';a.fillRect(1,1,1,1);
+            b.translate(0,2);b.scale(1,-1);b.drawImage(a.canvas,0,0);
+            a.clearRect(0,0,2,2);
+            c.drawImage(b.canvas,-1,0);
+            b.clearRect(0,0,2,2);
+            const g=document.querySelector("canvas").getContext("webgl");
+            const tex=g.createTexture();
+            g.bindTexture(g.TEXTURE_2D,tex);
+            g.texImage2D(g.TEXTURE_2D,0,g.RGBA,g.RGBA,g.UNSIGNED_BYTE,c.canvas);
+            g.bindFramebuffer(g.FRAMEBUFFER,g.createFramebuffer());
+            g.framebufferTexture2D(g.FRAMEBUFFER,g.COLOR_ATTACHMENT0,g.TEXTURE_2D,tex,0);
+            const out=new Uint8Array(4);g.readPixels(0,0,1,1,g.RGBA,g.UNSIGNED_BYTE,out);
+            [out.join(),g.getError()].join()
+        "#
+            ),
+            "0,255,0,255,0"
+        );
+    }
+
+    #[test]
+    fn webgl_accepts_image_bitmap_transferred_from_worker() {
+        let mut e = load_rendered(
+            r#"<canvas></canvas><script>
+            var result = "waiting";
+            const worker = new Worker(URL.createObjectURL(new Blob([`
+                onmessage = () => {
+                    const canvas = new OffscreenCanvas(2, 2);
+                    const gl = canvas.getContext("webgl");
+                    gl.clearColor(1, 1, 0, 1);
+                    gl.clear(gl.COLOR_BUFFER_BIT);
+                    const bitmap = canvas.transferToImageBitmap();
+                    postMessage({bitmap}, [bitmap]);
+                };
+            `], {type:"text/javascript"})));
+            worker.onmessage = event => {
+                const gl = document.querySelector("canvas").getContext("webgl");
+                const texture = gl.createTexture();
+                gl.bindTexture(gl.TEXTURE_2D, texture);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, event.data.bitmap);
+                gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+                gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+                const pixel = new Uint8Array(4);
+                gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+                result = [pixel.join(), gl.getError()].join();
+            };
+            worker.postMessage(null);
+            </script>"#,
+            "webgl_worker_bitmap.html",
+            320,
+            240,
+        );
+        for _ in 0..12 {
+            e.tick();
+        }
+        assert_eq!(e.console_eval("result"), "255,255,0,255,0");
+    }
+
+    #[test]
+    fn webgl_image_bitmap_snapshots_ignore_unpack_overrides() {
+        let mut e = load_rendered(
+            r#"<canvas></canvas><script>
+            var g=document.querySelector('canvas').getContext('webgl'),results=[];
+            var t=g.createTexture(),f=g.createFramebuffer();
+            g.bindTexture(g.TEXTURE_2D,t);g.bindFramebuffer(g.FRAMEBUFFER,f);
+            function read(source){
+                g.texImage2D(g.TEXTURE_2D,0,g.RGBA,g.RGBA,g.UNSIGNED_BYTE,source);
+                g.framebufferTexture2D(g.FRAMEBUFFER,g.COLOR_ATTACHMENT0,g.TEXTURE_2D,t,0);
+                let a=new Uint8Array(8);g.readPixels(0,0,1,2,g.RGBA,g.UNSIGNED_BYTE,a);return a.join();
+            }
+            var data=new ImageData(new Uint8ClampedArray([200,0,0,128,0,200,0,255]),1,2);
+            var canvas=document.createElement('canvas');canvas.width=1;canvas.height=2;
+            var ctx=canvas.getContext('2d');ctx.putImageData(data,0,0);
+            var a=createImageBitmap(data,{imageOrientation:"flipY",premultiplyAlpha:"premultiply"});
+            var b=createImageBitmap(canvas,{premultiplyAlpha:"none"});
+            data.data.fill(0);ctx.clearRect(0,0,1,2);
+            Promise.all([a,b]).then(([x,y])=>{
+                results.push(read(x));
+                g.pixelStorei(g.UNPACK_FLIP_Y_WEBGL,true);
+                g.pixelStorei(g.UNPACK_PREMULTIPLY_ALPHA_WEBGL,true);
+                results.push(read(y));
+                var copy=createImageBitmap(y,{premultiplyAlpha:"none"});
+                y.close();
+                copy.then(z=>results.push(read(z),g.getError()));
+            }).catch(e=>results.push(e.message));
+        </script>"#,
+            "webgl_image_bitmap.html",
+            320,
+            240,
+        );
+        assert_eq!(
+            e.console_eval("results.join('|')"),
+            "0,200,0,255,100,0,0,128|200,0,0,128,0,200,0,255|200,0,0,128,0,200,0,255|0"
+        );
+    }
+
+    #[test]
+    fn webgl_projected_coordinates_and_vertex_texture_levels() {
+        let (mut e, _) = canvas_render_px("<canvas width=1 height=1></canvas>", "webgl_mip.html");
+        assert_eq!(e.console_eval(r#"
+            const gl=document.querySelector('canvas').getContext('webgl'), p=gl.createProgram();
+            function attach(type,src) {
+                const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);
+                if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(s));
+                gl.attachShader(p,s);
+            }
+            attach(gl.VERTEX_SHADER,'uniform sampler2D image; varying vec4 tint; void main(){ gl_Position=vec4(0.,0.,0.,1.);gl_PointSize=1.;tint=texture2DProjLod(image,vec3(0.5,0.5,2.),1.);}');
+            attach(gl.FRAGMENT_SHADER,'precision mediump float;uniform sampler2D image;varying vec4 tint;void main(){gl_FragColor=tint*texture2DProj(image,vec4(1.5,0.5,0.,2.));}');
+            gl.linkProgram(p);gl.useProgram(p);
+            const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);
+            gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST_MIPMAP_NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+            gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,2,2,0,gl.RGBA,gl.UNSIGNED_BYTE,
+                new Uint8Array([255,0,0,255, 128,255,0,255, 255,0,0,255, 255,0,0,255]));
+            gl.texImage2D(gl.TEXTURE_2D,1,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,
+                new Uint8Array([255,64,255,255]));
+            gl.drawArrays(gl.POINTS,0,1);
+            const a=new Uint8Array(4);gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,a);
+            [a.join(),gl.getError()].join()
+        "#),"128,64,0,255,0");
+    }
+
+    #[test]
+    fn webgl_bindings_and_attachments_keep_wrappers_alive() {
+        let (mut e, _) = canvas_render_px("<canvas></canvas>", "webgl_binding_roots.html");
+        assert_eq!(e.console_eval(r#"
+            var gl=document.querySelector('canvas').getContext('webgl');
+            (function setup(){
+                const p=gl.createProgram();
+                for (const [stage,source] of [
+                    [gl.VERTEX_SHADER,'void main(){gl_Position=vec4(1.);}'],
+                    [gl.FRAGMENT_SHADER,'precision mediump float;uniform vec4 color;void main(){gl_FragColor=color;}']
+                ]) {
+                    const s=gl.createShader(stage);
+                    gl.shaderSource(s,source);gl.compileShader(s);gl.attachShader(p,s);gl.deleteShader(s);
+                }
+                gl.linkProgram(p);gl.useProgram(p);
+                gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+                gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+                gl.bindBuffer(gl.ARRAY_BUFFER,null);
+                gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());
+                gl.bindFramebuffer(gl.FRAMEBUFFER,gl.createFramebuffer());
+                gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,gl.getParameter(gl.TEXTURE_BINDING_2D),0);
+                gl.bindTexture(gl.TEXTURE_2D,null);
+            })();
+            gl.getError()
+        "#),"0");
+        assert_eq!(e.console_eval(r#"
+            var p=gl.getParameter(gl.CURRENT_PROGRAM);
+            var t=gl.getFramebufferAttachmentParameter(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME);
+            var b=gl.getVertexAttrib(0,gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING);
+            var stages=gl.getAttachedShaders(p);
+            for(let i=0;i<1100;++i){
+                gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+                gl.bufferData(gl.ARRAY_BUFFER,64,gl.STATIC_DRAW);
+                gl.bindBuffer(gl.ARRAY_BUFFER,null);
+            }
+            const locations=[];
+            for(let i=0;i<1030;++i) {
+                const loc=gl.getUniformLocation(p,'color');
+                locations.push(loc);
+                gl.uniform4f(loc,1,0,0,1);
+            }
+            gl.uniform4f(locations[0],0,1,0,1);
+            const retained=gl.getUniform(p,locations[1029]).join()==='0,1,0,1';
+            gl.linkProgram(p);
+            gl.uniform4f(locations[0],0,0,1,1);
+            const stale=gl.getError()===gl.INVALID_OPERATION;
+            var valid=retained&&stale&&gl.isProgram(p)&&gl.isTexture(t)&&gl.isBuffer(b)&&stages.length===2&&stages.every(s=>gl.isShader(s));
+            gl.deleteProgram(p);gl.deleteTexture(t);gl.deleteBuffer(b);gl.useProgram(null);
+            [valid,gl.isProgram(p),stages.some(s=>gl.isShader(s)),gl.isBuffer(b),gl.isTexture(t),gl.getError()].join()
+        "#),"true,false,false,false,false,0");
+    }
+
+    #[test]
+    fn webgl_clipped_readback_preserves_destination_bytes_and_padding() {
+        let (mut e, _) = canvas_render_px(
+            "<canvas width=2 height=2></canvas>",
+            "webgl_clipped_read.html",
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const gl=document.querySelector('canvas').getContext('webgl');
+            gl.clearColor(1,0,0,1); gl.clear(gl.COLOR_BUFFER_BIT);
+            gl.enable(gl.SCISSOR_TEST); gl.scissor(0,1,2,1);
+            gl.clearColor(0,1,0,1); gl.clear(gl.COLOR_BUFFER_BIT);
+            gl.pixelStorei(gl.PACK_ALIGNMENT,8);
+            const data=new Uint8ClampedArray(52); data.fill(17);
+            const view=data.subarray(4,48);
+            gl.readPixels(-1,-1,3,3,gl.RGBA,gl.UNSIGNED_BYTE,view);
+            const expected=new Uint8Array(52); expected.fill(17);
+            expected.set([255,0,0,255,255,0,0,255],24);
+            expected.set([0,255,0,255,0,255,0,255],40);
+            gl.readPixels(-2147483648,2147483647,3,3,gl.RGBA,gl.UNSIGNED_BYTE,view);
+            const ok=data.every((v,i)=>v===expected[i]) && gl.getError()===0;
+            gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,null);
+            [ok,gl.getError()===gl.INVALID_VALUE].join()
+        "#
+            ),
+            "true,true"
+        );
+    }
+
+    #[test]
+    fn webgl_viewport_fill_respects_shader_inputs_and_render_state() {
+        let (mut e, _) = canvas_render_px(
+            "<canvas width=7 height=5></canvas>",
+            "webgl_viewport_fill.html",
+        );
+        assert_eq!(e.console_eval(r#"
+            const g=document.querySelector('canvas').getContext('webgl'), p=g.createProgram();
+            function stage(type,src) {
+                const s=g.createShader(type);g.shaderSource(s,src);g.compileShader(s);
+                if(!g.getShaderParameter(s,g.COMPILE_STATUS))throw Error(g.getShaderInfoLog(s));
+                g.attachShader(p,s);
+            }
+            stage(g.VERTEX_SHADER,'attribute vec2 a;varying vec2 uv;void main(){uv=a*.5+.5;gl_Position=vec4(a,0.,1.);}');
+            stage(g.FRAGMENT_SHADER,'precision mediump float;varying vec2 uv;uniform sampler2D tex;void main(){gl_FragColor=texture2D(tex,uv);}');
+            g.bindAttribLocation(p,0,'a');g.linkProgram(p);g.useProgram(p);
+            g.bindBuffer(g.ARRAY_BUFFER,g.createBuffer());
+            g.bufferData(g.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),g.STATIC_DRAW);
+            g.vertexAttribPointer(0,2,g.FLOAT,false,0,0);g.enableVertexAttribArray(0);
+            g.bindTexture(g.TEXTURE_2D,g.createTexture());
+            g.texParameteri(g.TEXTURE_2D,g.TEXTURE_MIN_FILTER,g.NEAREST);
+            g.texParameteri(g.TEXTURE_2D,g.TEXTURE_MAG_FILTER,g.NEAREST);
+            function draw(colors){
+                g.texImage2D(g.TEXTURE_2D,0,g.RGBA,colors.length/4,1,0,g.RGBA,g.UNSIGNED_BYTE,new Uint8Array(colors));
+                g.drawArrays(g.TRIANGLE_STRIP,0,4);
+            }
+            function sample(x,y){
+                const dest=new Uint8Array(4);g.readPixels(x,y,1,1,g.RGBA,g.UNSIGNED_BYTE,dest);
+                return dest.join();
+            }
+            draw([0,0,255,255]);
+            g.enable(g.SCISSOR_TEST);g.scissor(2,1,5,4);g.viewport(1,0,4,3);
+            draw([255,0,0,255]);
+            const a=[sample(1,1),sample(2,1),sample(4,2),sample(5,2),sample(2,3)];
+            g.colorMask(false,true,false,false);draw([0,255,255,0]);a.push(sample(3,1));
+            g.colorMask(true,true,true,true);g.enable(g.BLEND);g.blendFunc(g.ONE,g.ONE);
+            draw([0,0,255,0]);a.push(sample(3,1));
+            g.disable(g.BLEND);g.disable(g.SCISSOR_TEST);g.viewport(0,0,7,5);
+            draw([255,0,0,255,0,255,0,255]);a.push(sample(0,0),sample(6,4),g.getError());
+            a.join('|')
+        "#),"0,0,255,255|255,0,0,255|255,0,0,255|0,0,255,255|0,0,255,255|255,255,0,255|255,255,255,255|255,0,0,255|0,255,0,255|0");
+    }
+
+    #[test]
+    fn webgl_expensive_vertex_loops_reuse_matching_inputs_within_one_draw() {
+        let (mut e, _) = canvas_render_px(
+            "<canvas width=2 height=1></canvas>",
+            "webgl_vertex_loops.html",
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const g=document.querySelector('canvas').getContext('webgl'), p=g.createProgram();
+            function stage(type,source) {
+                const s=g.createShader(type);
+                g.shaderSource(s,source);
+                g.compileShader(s);
+                if(!g.getShaderParameter(s,g.COMPILE_STATUS))throw Error(g.getShaderInfoLog(s));
+                g.attachShader(p,s);
+            }
+            stage(g.VERTEX_SHADER,`attribute float x; uniform float scale;
+                varying vec2 color;
+                void main(){
+                    float v=0.;
+                    for(int i=0;i<8192;i++) v+=scale;
+                    color=x<0.?vec2(v,0.):vec2(0.,v);
+                    gl_Position=vec4(x,0.,0.,1.);
+                }`);
+            stage(g.FRAGMENT_SHADER,`precision mediump float; varying vec2 color;
+                void main(){gl_FragColor=vec4(color,0.,1.);}`);
+            g.bindAttribLocation(p,0,'x');
+            g.linkProgram(p);
+            g.useProgram(p);
+            const data=new Float32Array(16384);
+            for(let i=0;i<data.length;i++)data[i]=i%2?0.5:-0.5;
+            g.bindBuffer(g.ARRAY_BUFFER,g.createBuffer());
+            g.bufferData(g.ARRAY_BUFFER,data,g.STATIC_DRAW);
+            g.enableVertexAttribArray(0);
+            g.vertexAttribPointer(0,1,g.FLOAT,false,0,0);
+            const pixels=new Uint8Array(8);
+            function draw(value) {
+                g.uniform1f(g.getUniformLocation(p,'scale'),value/8192);
+                g.drawArrays(g.POINTS,0,data.length);
+                g.readPixels(0,0,2,1,g.RGBA,g.UNSIGNED_BYTE,pixels);
+                return pixels.join();
+            }
+            [draw(1),draw(0.5),g.getError()].join('|')
+        "#
+            ),
+            "255,0,0,255,0,255,0,255|128,0,0,255,0,128,0,255|0"
+        );
+    }
+
+    #[test]
+    fn webgl_uniform_fragment_work_is_per_draw_with_overlapping_triangles() {
+        let (mut e, _) = canvas_render_px(
+            "<canvas width=512 height=512></canvas>",
+            "webgl_uniform_fragment.html",
+        );
+        assert_eq!(e.console_eval(r#"
+            const g=document.querySelector('canvas').getContext('webgl'), p=g.createProgram();
+            function stage(type,src) {
+                const s=g.createShader(type);g.shaderSource(s,src);g.compileShader(s);
+                if(!g.getShaderParameter(s,g.COMPILE_STATUS))throw Error(g.getShaderInfoLog(s));
+                g.attachShader(p,s);
+            }
+            stage(g.VERTEX_SHADER,'attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}');
+            stage(g.FRAGMENT_SHADER,`precision mediump float;
+                uniform float delta;
+                void sum(inout float value) {
+                    for(int i=0;i<100;i++){value+=delta;}
+                }
+                void main(){
+                    float x=0.;
+                    sum(x);
+                    if(delta<0.) discard;
+                    gl_FragColor=vec4(x,0.,0.,0.5);
+                }`);
+            g.bindAttribLocation(p,0,'a');g.linkProgram(p);g.useProgram(p);
+            g.bindBuffer(g.ARRAY_BUFFER,g.createBuffer());
+            g.bufferData(g.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,-1,-1,1,-1,-1,1]),g.STATIC_DRAW);
+            g.vertexAttribPointer(0,2,g.FLOAT,false,0,0);g.enableVertexAttribArray(0);
+            g.enable(g.BLEND);g.blendFunc(g.ONE,g.ONE);
+            const loc=g.getUniformLocation(p,'delta');
+            function draw(delta){
+                g.uniform1f(loc,delta);g.drawArrays(g.TRIANGLES,0,6);
+                const dest=new Uint8Array(4);g.readPixels(12,12,1,1,g.RGBA,g.UNSIGNED_BYTE,dest);
+                return dest.join();
+            }
+            const pixels=[draw(1/512),draw(-1),draw(1/1024)];
+            const outside=new Uint8Array(4);g.readPixels(500,500,1,1,g.RGBA,g.UNSIGNED_BYTE,outside);
+            pixels.concat([outside.join(),g.getError()]).join('|')
+        "#),"100,0,0,255|100,0,0,255|150,0,0,255|0,0,0,0|0");
+    }
+
+    #[test]
+    fn webgl_point_size_and_fragment_coordinates() {
+        let (mut e, _) = canvas_render_px("<canvas width=8 height=8></canvas>", "webgl_point.html");
+        assert_eq!(e.console_eval(r#"
+            var g=document.querySelector('canvas').getContext('webgl'), p=g.createProgram();
+            function stage(type,src) {
+                let s=g.createShader(type);g.shaderSource(s,src);g.compileShader(s);
+                if(!g.getShaderParameter(s,g.COMPILE_STATUS)) throw Error(g.getShaderInfoLog(s));
+                g.attachShader(p,s);
+            }
+            stage(g.VERTEX_SHADER,'void main(){gl_Position=vec4(0.,0.,0.,1.);gl_PointSize=4.;}');
+            stage(g.FRAGMENT_SHADER,'precision mediump float; void main(){gl_FragColor=vec4(gl_PointCoord,gl_FrontFacing?1.:0.,1.);}');
+            g.linkProgram(p);g.useProgram(p);g.drawArrays(g.POINTS,0,1);
+            function pixel(x,y){
+                const a=new Uint8Array(4);g.readPixels(x,y,1,1,g.RGBA,g.UNSIGNED_BYTE,a);return a.join();
+            }
+            [pixel(1,2),pixel(2,2),pixel(5,5),pixel(6,5),g.getError()].join()
+        "#),"0,0,0,0,32,223,255,255,223,32,255,255,0,0,0,0,0");
+    }
+
+    #[test]
+    fn webgl_buffer_source_overloads() {
+        let (mut e, _) = canvas_render_px("<canvas></canvas>", "webgl_buffer_sources.html");
+        assert_eq!(
+            e.console_eval(
+                r#"
+            var g=document.querySelector('canvas').getContext('webgl'), target=g.ARRAY_BUFFER;
+            g.bindBuffer(target,g.createBuffer());
+            function size(source) {
+                g.bufferData(target,source,g.STATIC_DRAW);
+                return g.getBufferParameter(target,g.BUFFER_SIZE);
+            }
+            var view=new DataView(new ArrayBuffer(30),5,7);
+            Object.defineProperty(view,'byteLength',{value:1});
+            var shared=new SharedArrayBuffer(18);
+            var sizes=[size(shared),size(new Float32Array(shared,4,2)),size(new DataView(shared,2,6)),size("4.5"),size([3]),size(view)];
+            g.bufferSubData(target,0,view);
+            var error=false;
+            try {g.bufferSubData(target,0,[4])} catch(e) {error=e instanceof TypeError}
+            [sizes.join(),error,g.getError()].join()
+        "#
+            ),
+            "18,8,6,4,3,7,true,0"
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            var names=[];
+            for (const key in g) names.push(key);
+            [names.includes('bufferData'),names.includes('drawingBufferWidth'),
+             names.includes('ARRAY_BUFFER'),names.includes('__list')].join()
+        "#
+            ),
+            "true,true,true,false"
+        );
+    }
+
+    #[test]
+    fn webgl_uploads_subimages_preserve_padding_and_reuse_deleted_storage() {
+        let (mut e, _) =
+            canvas_render_px("<canvas width=2 height=2></canvas>", "webgl_uploads.html");
+        assert_eq!(e.console_eval(r#"
+            var g=document.querySelector('canvas').getContext('webgl');
+            var t=g.createTexture(),f=g.createFramebuffer();
+            g.bindTexture(g.TEXTURE_2D,t);
+            g.pixelStorei(g.UNPACK_FLIP_Y_WEBGL,true);
+            g.texImage2D(g.TEXTURE_2D,0,g.RGBA,1,2,0,g.RGBA,g.UNSIGNED_BYTE,new Uint8Array([255,0,0,255,0,0,255,255]));
+            g.texSubImage2D(g.TEXTURE_2D,0,0,1,1,1,g.RGBA,g.UNSIGNED_BYTE,new Uint8Array([0,255,0,255]));
+            g.bindFramebuffer(g.FRAMEBUFFER,f);
+            g.framebufferTexture2D(g.FRAMEBUFFER,g.COLOR_ATTACHMENT0,g.TEXTURE_2D,t,0);
+            g.pixelStorei(g.PACK_ALIGNMENT,8);
+            var a=new Uint8Array(12);a.fill(17);
+            g.readPixels(0,0,1,2,g.RGBA,g.UNSIGNED_BYTE,a);
+            [a.join(),g.getError()].join()
+        "#),"0,0,255,255,17,17,17,17,0,255,0,255,0");
+        assert_eq!(e.console_eval(r#"
+            g.bindFramebuffer(g.FRAMEBUFFER,null);g.deleteTexture(t);
+            for(let i=0;i<1030;i++){let tmp=g.createTexture();g.deleteTexture(tmp)}
+            g.bindFramebuffer(g.FRAMEBUFFER,f);
+            var same=g.getFramebufferAttachmentParameter(g.FRAMEBUFFER,g.COLOR_ATTACHMENT0,g.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME)===t;
+            [g.isTexture(t),same,g.checkFramebufferStatus(g.FRAMEBUFFER)===g.FRAMEBUFFER_COMPLETE,g.getError()].join()
+        "#),"false,true,true,0");
+        assert_eq!(
+            e.console_eval(
+                r#"
+            var second=document.createElement("canvas").getContext("webgl");
+            second.deleteFramebuffer(f);
+            g.deleteFramebuffer(f);g.deleteFramebuffer(f);
+            [second.getError()===second.INVALID_OPERATION,g.isFramebuffer(f),g.getError()].join()
+        "#
+            ),
+            "true,false,0"
+        );
+    }
+
+    #[test]
+    fn webgl_options_zero_size_and_canvas_snapshots() {
+        let (mut e, _) =
+            canvas_render_px("<canvas width=0 height=0></canvas>", "webgl_snapshots.html");
+        assert_eq!(e.console_eval(r#"
+            var c=document.querySelector('canvas'),g=c.getContext('webgl',{alpha:false,depth:false,stencil:true});
+            var opts=g.getContextAttributes();
+            [g.drawingBufferWidth,g.drawingBufferHeight,opts.alpha,opts.depth,opts.stencil,g.getParameter(g.STENCIL_BITS)].join()
+        "#),"1,1,false,false,true,8");
+        assert_eq!(e.console_eval(r#"
+            c.width=2;c.height=2;
+            g.clearColor(1,0,0,0);g.clear(g.COLOR_BUFFER_BIT);
+            var dest=document.createElement("canvas").getContext("2d");
+            dest.drawImage(c,0,0);
+            var url=c.toDataURL();
+            g.clearColor(0,1,0,1);g.clear(g.COLOR_BUFFER_BIT);
+            [url.startsWith('data:image/png;base64,'),dest.getImageData(0,0,1,1).data.join(),g.getError()].join()
+        "#),"true,255,0,0,255,0");
+        assert_eq!(
+            e.console_eval(
+                r#"
+            c.width=c.width;
+            var pixel=new Uint8Array(4);
+            g.readPixels(0,0,1,1,g.RGBA,g.UNSIGNED_BYTE,pixel);
+            const unchanged=pixel.join();
+            c.width=3;
+            g.readPixels(0,0,1,1,g.RGBA,g.UNSIGNED_BYTE,pixel);
+            [unchanged,pixel.join(),g.getParameter(g.COLOR_CLEAR_VALUE).join()].join()
+        "#
+            ),
+            "0,255,0,255,0,0,0,255,0,1,0,1"
+        );
     }
 
     #[cfg(feature = "experimental-webgl")]
     fn webgl_depth_fixture(name: &str) -> Engine {
         let html = r#"<canvas width="17" height="13"></canvas><script>
-            var c=document.querySelector('canvas'), g=c.getContext('webgl'), p=g.createProgram();
+            var c=document.querySelector('canvas'), g=c.getContext('webgl',{preserveDrawingBuffer:true}), p=g.createProgram();
             function stage(kind, source) {
                 var s=g.createShader(kind);
                 g.shaderSource(s,source);
@@ -16922,7 +18250,7 @@ mod tests {
             "24,24,0,255,0,0,0,0,0,0,0,0,false,0");
         assert_eq!(e.console_eval("g.enable(g.SCISSOR_TEST);g.scissor(3,2,1,1);g.clear(g.DEPTH_BUFFER_BIT);g.disable(g.SCISSOR_TEST);upload(.5,1);draw();[pixel(3,2),pixel(4,2),g.getError()].join()"),
             "24,24,255,255,40,24,0,255,0");
-        assert_eq!(e.console_eval("g.drawElements(g.TRIANGLES,65537,g.UNSIGNED_BYTE,0);[g.getError()===g.OUT_OF_MEMORY,pixel(3,2)].join()"), "true,24,24,255,255");
+        assert_eq!(e.console_eval("g.bufferData(g.ELEMENT_ARRAY_BUFFER,1048577,g.STATIC_DRAW);g.drawElements(g.TRIANGLES,1048577,g.UNSIGNED_BYTE,0);[g.getError()===g.OUT_OF_MEMORY,pixel(3,2)].join()"), "true,24,24,255,255");
     }
 
     #[cfg(feature = "experimental-webgl")]
@@ -16947,11 +18275,10 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "experimental-webgl")]
     #[test]
     fn webgl_triangle_matches_canvas_and_lower_left_readback() {
         let html = r#"<body style="margin:0"><canvas width="32" height="32"></canvas><script>
-          var c=document.querySelector('canvas'), g=c.getContext('webgl');
+          var c=document.querySelector('canvas'), g=c.getContext('webgl',{preserveDrawingBuffer:true});
           function shader(type,src){
             const shader=g.createShader(type);
             g.shaderSource(shader,src);
@@ -16997,7 +18324,6 @@ mod tests {
         assert_eq!(e.console_eval("var bad=g.createShader(g.VERTEX_SHADER);g.shaderSource(bad,'void main(){gl_Position=unknown;}');g.compileShader(bad);[g.getShaderParameter(bad,g.COMPILE_STATUS),!!g.getShaderInfoLog(bad)].join()"),"false,true");
     }
 
-    #[cfg(feature = "experimental-webgl")]
     #[test]
     fn webgl_indexed_draws_validate_offsets_and_enable_uint_per_context() {
         let html = r#"<canvas width="8" height="8"></canvas><script>
@@ -17041,9 +18367,27 @@ mod tests {
             ),
             "true"
         );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const many=new Uint8Array(65538);
+            many.set([0,1,2,2,1,3],65532);
+            indices(many);
+            g.clear(g.COLOR_BUFFER_BIT);
+            g.drawElements(g.TRIANGLES,many.length,g.UNSIGNED_BYTE,0);
+            const drawn=[red(1),red(6),g.getError()];
+            g.drawElements(g.TRIANGLES,2147483647,g.UNSIGNED_SHORT,0);
+            drawn.push(g.getError()===g.INVALID_OPERATION);
+            g.bindBuffer(g.ELEMENT_ARRAY_BUFFER,null);
+            g.drawElements(g.TRIANGLES,0,g.UNSIGNED_BYTE,0);
+            drawn.push(g.getError()===g.INVALID_OPERATION);
+            drawn.join()
+        "#
+            ),
+            "255,255,0,true,true"
+        );
     }
 
-    #[cfg(feature = "experimental-webgl")]
     #[test]
     fn webgl_rejects_excessive_allocations_and_missing_arguments() {
         let (mut e, _) = canvas_render_px(
@@ -17074,19 +18418,27 @@ mod tests {
                 r#"
             g.readPixels(0,0,2147483647,2147483647,g.RGBA,g.UNSIGNED_BYTE,new Uint8Array(4));
             c.width=8192; c.height=8192;
-            [g.getError()===g.INVALID_OPERATION,g.drawingBufferWidth].join()
+            [g.getError()===g.INVALID_OPERATION,g.drawingBufferWidth,g.drawingBufferHeight].join()
         "#
             ),
-            "true,0"
+            "true,2048,2048"
         );
-        // Canvas snapshots are a host-only operation.
-        assert_eq!(e.session.as_ref().unwrap().canvas_lists(), "[]");
+        assert_eq!(e.console_eval("c.height=8;[c.width,c.height,g.drawingBufferWidth,g.drawingBufferHeight,g.getParameter(g.VIEWPORT).join()].join()"),"8192,8,4096,4,0,0,4,4");
+        let lists = paint::canvas::parse_canvas_lists(&e.session.as_ref().unwrap().canvas_lists());
+        assert_eq!(lists.len(), 1);
+        assert_eq!((lists[0].width, lists[0].height), (4096, 4));
         assert_eq!(e.console_eval(r#"
             c.width=4; c.height=4;
-            var contexts=[g];
+            var contexts=[g],lost=[];
+            c.addEventListener("webglcontextlost",e=>{lost.push(e.type);e.preventDefault()});
             for(let i=0;i<4;i++) contexts.push(document.createElement('canvas').getContext('webgl'));
-            [g.drawingBufferWidth,contexts.filter(Boolean).length,contexts[4]===null,c.getContext('webgl')===g].join()
-        "#),"4,4,true,true");
+            [g.drawingBufferWidth,contexts.filter(q=>!q.isContextLost()).length,g.isContextLost(),c.getContext('webgl')===g].join()
+        "#),"0,4,true,true");
+        e.tick();
+        assert_eq!(e.console_eval("lost.join()"), "webglcontextlost");
+        e.console_eval("contexts[4].clearColor(1,0,0,1);contexts[4].clear(g.COLOR_BUFFER_BIT)");
+        e.render();
+        assert_eq!(e.console_eval("var v=new Uint8Array(4);contexts[4].readPixels(0,0,1,1,g.RGBA,g.UNSIGNED_BYTE,v);v.join()"),"255,0,0,255");
     }
 
     #[test]

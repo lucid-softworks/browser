@@ -7,12 +7,13 @@ use std::time::Duration;
 #[derive(Default)]
 pub(super) struct Exchange {
     request: Option<Vec<Source>>,
-    ready: Option<PageImages>,
+    ready: Option<(PageImages, HashMap<NodeId, Arc<str>>)>,
     audio: bool,
     pub(super) feed: Option<super::layer::Feed>,
 }
 
 pub(super) struct Worker {
+    direct: HashMap<NodeId, Arc<str>>,
     sources: Vec<Source>,
     pub(super) exchange: Arc<Mutex<Exchange>>,
     wake: mpsc::SyncSender<()>,
@@ -34,6 +35,7 @@ impl Worker {
             })
             .ok()?;
         Some(Self {
+            direct: HashMap::new(),
             sources: vec![],
             exchange,
             wake,
@@ -72,9 +74,11 @@ impl Worker {
     }
 
     pub(super) fn poll(&mut self, presented: &mut PageImages) -> bool {
-        let Some(next) = self.exchange.lock().unwrap().ready.take() else {
+        let Some((next, direct)) = self.exchange.lock().unwrap().ready.take() else {
             return false;
         };
+        self.direct = direct;
+        let starting = self.starting;
         self.starting = false;
         let changed = next.len() != presented.len()
             || next
@@ -87,9 +91,12 @@ impl Worker {
                     .is_none_or(|old| (old.w, old.h) != (image.w, image.h))
             });
         *presented = next;
-        changed
+        changed || starting
     }
 
+    pub(super) fn direct_url(&self, id: NodeId) -> Option<&str> {
+        self.direct.get(&id).map(AsRef::as_ref)
+    }
     pub(super) fn contains(&self, id: NodeId) -> bool {
         self.sources.iter().any(|s| s.id == id)
     }
@@ -138,10 +145,10 @@ fn run(
             players.sync(sources, open.clone());
         }
         let changed = players.advance(Instant::now());
-        playing = players
-            .0
-            .values()
-            .any(|p| p.last.is_some() && (p.live.is_some() || p.index + 1 < p.frames.len()));
+        playing = players.0.values().any(|p| {
+            p.last.is_some()
+                && (p.live.as_ref().is_some_and(|l| l.running()) || p.index + 1 < p.frames.len())
+        });
         let mut slot = exchange.lock().unwrap();
         if slot.request.is_some() {
             continue;
@@ -153,7 +160,13 @@ fn run(
         if changed || sync {
             let frames: PageImages = players.frames().map(|(id, f)| (id, f.clone())).collect();
             let wake = slot.feed.as_mut().and_then(|feed| feed.update(&frames));
-            slot.ready = Some(frames);
+            let direct = players
+                .0
+                .iter()
+                .filter(|(_, p)| p.direct)
+                .map(|(&id, p)| (id, p.url.clone()))
+                .collect();
+            slot.ready = Some((frames, direct));
             drop(slot);
             if let Some(wake) = wake {
                 wake();

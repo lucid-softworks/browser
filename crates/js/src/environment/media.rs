@@ -1,5 +1,50 @@
 //! Native media constructors, playback ranges and image decode callbacks.
 use super::*;
+// Retain the element until the decoder publishes its first frame. The
+// promise reaction may immediately upload it, including for detached video.
+pub(crate) struct Play {
+    element: Value,
+    job: Deferred,
+}
+impl Play {
+    pub(crate) fn finish(self, ctx: &mut Ctx, id: dom::NodeId, ready: bool) -> Js {
+        let state = host_state(ctx);
+        let playing = state.doc.borrow().media_playing.get(&id) == Some(&true);
+        let ready = ready && state.image_readbacks.borrow().contains_key(&id.0);
+        if playing && ready {
+            let event = event(ctx, "Event", "playing", &[])?;
+            invoke(ctx, &self.element, "dispatchEvent", &[event])?;
+            ctx.invoke(self.job.resolve, Undefined, &[])
+        } else {
+            let error = if playing {
+                exception(ctx, "NotSupportedError", "Video could not be decoded")
+            } else {
+                exception(ctx, "AbortError", "Playback interrupted")
+            };
+            ctx.invoke(self.job.reject, Undefined, &[error])
+        }
+    }
+}
+pub(super) fn play(ctx: &mut Ctx, element: &Value, id: dom::NodeId) -> Js {
+    let state = host_state(ctx);
+    if state.image_readbacks.borrow().contains_key(&id.0) {
+        return promise(ctx, Ok(Undefined));
+    }
+    if let Some(pending) = state.pending_video_plays.borrow().get(&id) {
+        return Ok(pending.job.promise.clone());
+    }
+    let job = deferred(ctx)?;
+    let result = job.promise.clone();
+    state.pending_video_plays.borrow_mut().insert(
+        id,
+        Play {
+            element: element.clone(),
+            job,
+        },
+    );
+    Ok(result)
+}
+
 fn error(ctx: &mut Ctx) -> Value {
     exception(ctx, "EncodingError", "Image decoding failed")
 }
@@ -64,6 +109,20 @@ fn decode(ctx: &mut Ctx, img: Value, _: &[Value]) -> Js {
         };
         return promise(ctx, result);
     }
+    // Parser-created images can also be used as canvas texture sources.
+    // Enrol a pending request once so repeated decode calls share its revision.
+    let info = if ctx.member_get(&info, "request")?.as_num_opt().is_none() {
+        let raw = ctx.member_get(&img, "__node")?;
+        let id = wrappers::node_id(ctx, &raw)
+            .ok_or_else(|| ctx.make_error("TypeError", "Expected an image"))?;
+        init_image(ctx, &img)?;
+        let state = host_state(ctx);
+        state.bump_dom_version();
+        crate::style_query::update_image_request(&state, id, "src");
+        size(ctx, &img)?
+    } else {
+        info
+    };
     let waiting = ctx.member_get(&img, "__decodes")?;
     let job = deferred(ctx)?;
     let request = ctx.member_get(&info, "request")?;
@@ -96,9 +155,7 @@ pub(crate) fn init_image(ctx: &mut Ctx, img: &Value) -> Js<()> {
     call(ctx, "__registerImage", &[id])?;
     hidden(ctx, img, "__finished", Num(0.))?;
     let waiting = ctx.make_array(vec![]);
-    hidden(ctx, img, "__decodes", waiting)?;
-    let f = ctx.new_native_fn("decode", 0, Rc::new(decode));
-    hidden(ctx, img, "decode", f)
+    hidden(ctx, img, "__decodes", waiting)
 }
 fn finish(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     let img = call(ctx, "__nodeById", args)?;
@@ -140,6 +197,8 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     ctx.define_accessor_value(&proto, "currentSrc", Some(getter), None, true);
     let get = ctx.new_native_fn("get complete", 0, Rc::new(complete));
     ctx.define_accessor_value(&proto, "complete", Some(get), None, true);
+    let f = ctx.new_native_fn("decode", 0, Rc::new(decode));
+    hidden(ctx, &proto, "decode", f)?;
     ctx.set_constructor_prototype(&ctor, &proto);
     hidden(ctx, &g, "Image", ctor)?;
     let f = ctx.new_native_fn("__finishImage", 1, Rc::new(finish));
