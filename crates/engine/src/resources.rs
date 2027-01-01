@@ -2797,6 +2797,7 @@ pub(crate) fn draw_run(
         letter_spacing,
         None,
         None,
+        false,
     )
 }
 
@@ -2814,6 +2815,7 @@ pub(crate) fn draw_run_with_fill(
     letter_spacing: f32,
     fill: Option<&dyn Fn(i32, i32) -> Color>,
     mut underline: Option<&mut Underline>,
+    mask: bool,
 ) -> f32 {
     let mut pen = x;
     font::emoji::runs(text, |text, emoji| {
@@ -2835,6 +2837,7 @@ pub(crate) fn draw_run_with_fill(
             letter_spacing,
             fill,
             underline.as_deref_mut(),
+            mask,
         );
     });
     pen

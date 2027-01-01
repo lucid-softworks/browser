@@ -1167,6 +1167,7 @@ pub(crate) fn paint_box_opacity(
                                 b.style.letter_spacing * scale,
                                 None,
                                 None,
+                                shadow.blur > 0.,
                             );
                         };
                         if shadow.blur > 0. {
@@ -1200,6 +1201,7 @@ pub(crate) fn paint_box_opacity(
                     b.style.letter_spacing * scale,
                     text_background,
                     underline.as_mut().filter(|_| b.style.skip_ink),
+                    false,
                 );
                 let run_w = (end_x - x).max(0.0);
                 // A highlight pseudo (`::highlight(name)`/`::selection`) may carry its own underline.
@@ -3261,6 +3263,41 @@ fn synthetic_weight_expands_coverage_symmetrically_without_changing_advance() {
     assert_eq!(bold.coverage, [0, edge, 0, edge, 255, edge, 0, edge, 0]);
 }
 
+/// Correct antialiased edges for the contrast of the foreground against
+/// an assumed complementary background. Only the coverage changes, so
+/// metrics, solid interiors, and the alpha of translucent text are stable.
+fn glyph_contrast(color: Color) -> &'static [u8; 256] {
+    static TABLES: std::sync::LazyLock<[[u8; 256]; 8]> = std::sync::LazyLock::new(|| {
+        const GAMMA: f32 = 1.2;
+        const CONTRAST: f32 = 0.2;
+        std::array::from_fn(|i| {
+            let fg = i as f32 / 7.;
+            let bg = 1. - fg;
+            let light = fg.powf(GAMMA);
+            let backdrop = bg.powf(GAMMA);
+            std::array::from_fn(|j| {
+                let a = j as f32 / 255.;
+                let weight = a + CONTRAST * bg * a * (1. - a);
+                let value = (light * weight + backdrop * (1. - weight)).powf(1. / GAMMA);
+                ((value - bg) / (fg - bg) * 255.).round() as u8
+            })
+        })
+    });
+    let luma = 54 * color.r as usize + 183 * color.g as usize + 19 * color.b as usize;
+    &TABLES[luma >> 13]
+}
+
+#[test]
+fn glyph_contrast_keeps_solid_interiors_and_adjusts_light_edges() {
+    for shade in (0..=255).step_by(32) {
+        let curve = glyph_contrast(Color::rgb(shade, shade, shade));
+        assert_eq!((curve[0], curve[255]), (0, 255));
+        assert!(curve.windows(2).all(|w| w[0] <= w[1]));
+    }
+    assert!(glyph_contrast(Color::WHITE)[128] > 128);
+    assert!(glyph_contrast(Color::BLACK)[128] < 128);
+}
+
 /// Like [`draw_text`] but adds `letter_spacing` px to the pen after each character. Returns the
 /// final pen x (after the last glyph's advance + spacing), used to size text-decoration lines.
 #[allow(clippy::too_many_arguments)]
@@ -3277,10 +3314,19 @@ pub(crate) fn draw_text_spaced(
     letter_spacing: f32,
     fill: Option<&dyn Fn(i32, i32) -> Color>,
     mut underline: Option<&mut Underline>,
+    mask: bool,
 ) -> f32 {
-    let mut draw = |pen: f32, baseline_y: f32, g: &paint::GlyphBitmap| {
-        let thick = (bold && g.width > 0 && g.height > 0).then(|| embolden(g, px));
-        let g = thick.as_ref().unwrap_or(g);
+    let curve = (fill.is_none() && !mask).then(|| glyph_contrast(color));
+    let mut draw = |pen: f32, baseline_y: f32, mut glyph: paint::GlyphBitmap| {
+        if bold && glyph.width > 0 && glyph.height > 0 {
+            glyph = embolden(&glyph, px);
+        }
+        if let Some(table) = curve {
+            for coverage in &mut glyph.coverage {
+                *coverage = table[*coverage as usize];
+            }
+        }
+        let g = &glyph;
         if let Some(line) = underline.as_deref_mut() {
             line.intersect(pen, baseline_y, g, italic);
         }
@@ -3330,7 +3376,7 @@ pub(crate) fn draw_text_spaced(
         px,
         400.,
         letter_spacing,
-        Some(&mut |dx, dy, g| draw(x + dx, baseline_y + dy, &g)),
+        Some(&mut |dx, dy, g| draw(x + dx, baseline_y + dy, g)),
     ) {
         return x + width;
     }
@@ -3344,8 +3390,9 @@ pub(crate) fn draw_text_spaced(
         // Select one of four horizontal phases without rounding the advance.
         let dx = (pen * 4.).round() * 0.25 - pen.round();
         if let Some(g) = font.rasterize_offset(ch, px, dx) {
-            draw(pen, baseline_y, &g);
-            pen += g.advance;
+            let advance = g.advance;
+            draw(pen, baseline_y, g);
+            pen += advance;
         } else {
             pen += font.advance(ch, px);
         }
