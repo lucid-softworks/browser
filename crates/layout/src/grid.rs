@@ -762,7 +762,8 @@ fn intrinsic_row_lane_width(
         }
         let (row, x) = select_lane(&[], &ends, span, cursor, fixed, tolerance, reverse);
         let m = child.dimensions.margin;
-        let width = intrinsic_width_for(child, styles, measurer, minimum);
+        let width = intrinsic_width_for(child, styles, measurer, minimum)
+            .max(crate::intrinsic::definite_min_border_width(child, styles));
         let end = x + (width + m.left + m.right + cs.column_gap).max(0.);
         ends[row..row + span].fill(end);
         if fixed.is_none() {
@@ -1931,19 +1932,18 @@ pub(crate) fn layout_grid(
                         widths.resize(column + 1, 0.);
                     }
                     let margin = item.dimensions.margin;
-                    widths[column] = widths[column]
-                        .max(intrinsic_width(item, styles, measurer) + margin.left + margin.right);
+                    let preferred = intrinsic_width(item, styles, measurer)
+                        .max(crate::intrinsic::definite_min_border_width(item, styles));
+                    widths[column] = widths[column].max(preferred + margin.left + margin.right);
                 }
                 widths.iter().sum::<f32>() + s.column_gap * widths.len().saturating_sub(1) as f32
             });
             let d = &sub.dimensions;
-            let size = width
+            let border_width =
+                width + d.padding.left + d.padding.right + d.border.left + d.border.right;
+            let size = border_width.max(crate::intrinsic::definite_min_border_width(sub, styles))
                 + d.margin.left
-                + d.margin.right
-                + d.padding.left
-                + d.padding.right
-                + d.border.left
-                + d.border.right;
+                + d.margin.right;
             minima[p.col] = minima[p.col].max(size);
             maxima[p.col] = maxima[p.col].max(size);
         }
@@ -2150,6 +2150,14 @@ pub(crate) fn layout_grid(
             })
             .sum::<Option<f32>>();
         if let Some(width) = width {
+            // A standalone column inside a row subgrid describes that
+            // item's width only. Other items can pack before or after it.
+            let width = if row_lanes {
+                let extent = lane_ends.iter().copied().fold(0f32, f32::max) - cs.column_gap;
+                width.max(extent)
+            } else {
+                width
+            };
             content.width = clamp_width(
                 boxx,
                 width + cs.column_gap * gap_count(&col_tracks) as f32,

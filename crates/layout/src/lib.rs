@@ -7026,6 +7026,33 @@ mod tests {
     }
 
     #[test]
+    fn inline_row_lanes_include_items_packed_before_a_subgrid() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:inline-grid-lanes;grid-template-rows:40px 40px;column-gap:5px",
+        );
+        let first = doc.append_element(grid, "div");
+        set_attr(&mut doc, first, "style", "width:20px;grid-row:1");
+        let sub = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            sub,
+            "style",
+            "display:grid;grid-template-rows:subgrid;grid-template-columns:auto;grid-row:1/3",
+        );
+        let item = doc.append_element(sub, "div");
+        set_attr(&mut doc, item, "style", "width:30px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let grid = find_box(&tree, &|b| b.node == Some(grid)).unwrap();
+        assert_eq!(grid.dimensions.content.width, 55.);
+    }
+
+    #[test]
     fn inline_column_flow_includes_implicit_columns_created_by_spans() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");
