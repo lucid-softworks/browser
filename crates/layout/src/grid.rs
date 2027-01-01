@@ -1209,6 +1209,7 @@ pub(crate) fn layout_grid(
         };
         value.resolve_px(basis).unwrap_or(cs.font_size).max(0.)
     });
+    let mut wrapped_lane_item = false;
     let mut lane_ends = if row_lanes {
         vec![
             0f32;
@@ -1294,7 +1295,17 @@ pub(crate) fn layout_grid(
             let d = &child.dimensions;
             let margins = d.margin.left + d.margin.right;
             let edges = d.padding.left + d.padding.right + d.border.left + d.border.right;
-            let width = grid_item_width(child, &ccs, content.width, &cs, styles, measurer)
+            let wrapped = if ccs.writing_mode != style::WritingMode::HorizontalTb
+                && ccs.width_pct.is_none()
+            {
+                orthogonal_contribution(child, None, ctx, styles, measurer)
+                    .map(|width| (width - edges).max(0.))
+            } else {
+                None
+            };
+            wrapped_lane_item |= wrapped.is_some();
+            let width = wrapped
+                .or_else(|| grid_item_width(child, &ccs, content.width, &cs, styles, measurer))
                 .unwrap_or_else(|| (intrinsic_width(child, styles, measurer) - edges).max(0.));
             lane_ends[row..row + row_span]
                 .fill(x + (width + edges + margins + cs.column_gap).max(0.));
@@ -2130,6 +2141,21 @@ pub(crate) fn layout_grid(
                 }
             }
         }
+    }
+    // The packing pass now knows the block size of orthogonal text
+    // wrapped at a definite height. Include any extra lines in the
+    // shrink-to-fit width, without feeding percentage items back into it.
+    if wrapped_lane_item
+        && cs.display == style::Display::InlineGrid
+        && cs.width.is_none()
+        && cs.width_pct.is_none()
+        && placed
+            .iter()
+            .all(|p| style_of(&boxx.children[p.idx], styles).is_none_or(|s| s.width_pct.is_none()))
+    {
+        let extent = lane_ends.iter().copied().fold(0f32, f32::max) - cs.column_gap;
+        content.width = clamp_width(boxx, content.width.max(extent), content.width, styles);
+        boxx.dimensions.content.width = content.width;
     }
     if shared_columns
         && cs.display == style::Display::InlineGrid
