@@ -8315,6 +8315,22 @@ mod tests {
     }
 
     #[test]
+    fn computed_opacity_tracks_a_filled_fade_until_its_removal() {
+        let mut e = load_rendered(
+            r#"<style>@keyframes fade { from{opacity:1} to{opacity:0} }
+            .cover{animation:fade 0s both}</style><div class="cover">cover</div>"#,
+            "filled_animation_style.html",
+            80,
+            40,
+        );
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('div')).opacity"),
+            "0"
+        );
+        assert_eq!(e.console_eval("const cover = document.querySelector('div'); cover.className = ''; getComputedStyle(cover).opacity"), "1");
+    }
+
+    #[test]
     fn css_content_replaces_inline_children_and_supplies_intrinsic_size() {
         let mut e = load_rendered(
             r#"<style>body{margin:0;background:white;line-height:0}

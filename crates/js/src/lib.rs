@@ -210,6 +210,7 @@ struct HostState {
     /// the `__naturalSize` primitive backing `img.naturalWidth` / `img.naturalHeight`. Empty until
     /// the first push; a missing/broken image has no entry (reports 0).
     generated_sizes: RefCell<HashMap<String, (f32, f32)>>,
+    animation_samples: RefCell<HashMap<dom::NodeId, style::AnimationSample>>,
     vector_ratios: RefCell<HashMap<dom::NodeId, f32>>,
     image_natural: RefCell<HashMap<usize, (f32, f32)>>,
     failed_images: RefCell<std::collections::HashSet<usize>>,
@@ -344,6 +345,7 @@ impl HostState {
             grid_tracks: RefCell::default(),
             used_margins: RefCell::new(HashMap::new()),
             generated_sizes: RefCell::default(),
+            animation_samples: RefCell::default(),
             vector_ratios: RefCell::default(),
             image_natural: RefCell::new(HashMap::new()),
             failed_images: RefCell::default(),

@@ -691,6 +691,11 @@ pub(crate) fn prim_computed_style_prop(scope: &mut Ctx, args: NativeArgs, rv: &m
 /// A serialized value needs no thread-local CSS setup. Only properties
 /// independent of geometry are stored by resolved_property below.
 pub(crate) fn cached_property(state: &HostState, id: dom::NodeId, name: &str) -> Option<Value> {
+    // Animation samples can advance without a DOM version change.
+    if matches!(name, "opacity" | "transform") && state.animation_samples.borrow().contains_key(&id)
+    {
+        return None;
+    }
     let cache = state.computed_cache.borrow();
     let current = cache.as_ref()?;
     let (node, key, value) = current.serialized.as_ref()?;
@@ -722,6 +727,15 @@ pub(crate) fn resolved_property(
             with_pseudo_style(&state, n, key, |cs| cs.map(get).unwrap_or_default())
         }
         (Some(n), style::GcsPseudo::Element) => {
+            if matches!(name.as_str(), "opacity" | "transform") {
+                if let Some(sample) = state.animation_samples.borrow().get(&n) {
+                    if let Some(value) =
+                        with_computed_style(&state, n, |cs| sample.property(cs?, &name))
+                    {
+                        return js_str(scope, value);
+                    }
+                }
+            }
             let grid_axis_is_columns = match name.as_str() {
                 "grid-template-columns" => Some(true),
                 "grid-template-rows" => Some(false),

@@ -29,7 +29,7 @@ pub use gradient::serialize_gradient;
 mod animations;
 mod lengths;
 pub mod math;
-pub use animations::Animations;
+pub use animations::{AnimationSample, Animations};
 mod parse_props;
 mod position_area;
 mod property;

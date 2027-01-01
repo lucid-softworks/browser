@@ -2775,6 +2775,7 @@ impl Engine {
                 .values()
                 .map(|(url, bitmap)| (url.clone(), (bitmap.w as f32, bitmap.h as f32)))
                 .collect(),
+            animation_samples: self.animations.sampled().clone(),
             vector_ratios: match &self.state {
                 LoadState::Loaded { images, .. } => vector_image_ratios(images),
                 _ => HashMap::new(),

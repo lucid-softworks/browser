@@ -5,7 +5,29 @@ use std::{collections::HashMap, time::Instant};
 #[derive(Default)]
 pub struct Animations {
     starts: HashMap<dom::NodeId, (String, Instant)>,
+    sampled: HashMap<dom::NodeId, AnimationSample>,
     running: bool,
+}
+
+/// Values contributed by the active keyframes at the last rendering update.
+#[derive(Clone)]
+pub struct AnimationSample {
+    name: String,
+    opacity: Option<String>,
+    transform: Option<String>,
+}
+
+impl AnimationSample {
+    pub fn property(&self, style: &ComputedStyle, key: &str) -> Option<&str> {
+        if style.extra_properties.get("animation-name")? != &self.name {
+            return None;
+        }
+        match key {
+            "opacity" => self.opacity.as_deref(),
+            "transform" => self.transform.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 fn seconds(value: &str) -> Option<f32> {
@@ -113,6 +135,10 @@ fn ease(x: f32, name: &str) -> f32 {
 }
 
 impl Animations {
+    pub fn sampled(&self) -> &HashMap<dom::NodeId, AnimationSample> {
+        &self.sampled
+    }
+
     pub fn running(&self) -> bool {
         self.running
     }
@@ -129,6 +155,7 @@ impl Animations {
         now: Instant,
     ) {
         self.running = false;
+        self.sampled.clear();
         if !sheets.iter().any(|s| !s.keyframes.is_empty()) {
             self.starts.clear();
             return;
@@ -216,7 +243,21 @@ impl Animations {
                 frame
             };
             let (a, b) = (endpoint(from), endpoint(to));
+            let mut sample = AnimationSample {
+                name: name.to_owned(),
+                opacity: None,
+                transform: None,
+            };
             style.opacity = a.opacity + (b.opacity - a.opacity) * t;
+            if a.opacity != b.opacity
+                || from
+                    .declarations
+                    .iter()
+                    .chain(&to.declarations)
+                    .any(|(key, _)| key == "opacity")
+            {
+                sample.opacity = Some(style.get_property("opacity"));
+            }
             let matrix = |s: &ComputedStyle| s.transform.unwrap_or([1., 0., 0., 1., 0., 0.]);
             let (m, n) = (matrix(&a), matrix(&b));
             if (a.transform.is_some() || b.transform.is_some())
@@ -225,7 +266,9 @@ impl Animations {
             {
                 style.transform = Some(std::array::from_fn(|i| m[i] + (n[i] - m[i]) * t));
                 style.transform_percent = a.transform_percent;
+                sample.transform = Some(style.get_property("transform"));
             }
+            self.sampled.insert(id, sample);
         }
     }
 }
