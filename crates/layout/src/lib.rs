@@ -7050,6 +7050,31 @@ mod tests {
     }
 
     #[test]
+    fn grid_lanes_dense_rows_backfill_openings_before_aligning_neighbors() {
+        for (packing, x, first_x) in [("normal", 100., 20.), ("dense", 30., 0.)] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, grid, "style", &format!(
+                "display:grid-lanes;grid-template-rows:40px 40px;gap:10px;grid-lanes-pack:{packing};fit-tolerance:0"
+            ));
+            for rule in [
+                "width:20px;justify-self:center",
+                "width:60px",
+                "width:20px;grid-row:span 2",
+                "width:10px",
+            ] {
+                let child = doc.append_element(grid, "div");
+                set_attr(&mut doc, child, "style", rule);
+            }
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 300., &Stub, &HashMap::new(), None);
+            let grid = find_box(&tree, &|b| b.node == Some(grid)).unwrap();
+            assert_eq!(grid.children[3].dimensions.content.x, x, "{packing}");
+            assert_eq!(grid.children[0].dimensions.content.x, first_x, "{packing}");
+        }
+    }
+
+    #[test]
     fn grid_lane_columns_pack_after_measurement_and_clear_spans() {
         for (tolerance, third_x, third_y) in
             [("0", 60., 40.), ("normal", 0., 50.), ("10px", 0., 50.)]

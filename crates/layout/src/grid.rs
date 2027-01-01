@@ -1181,6 +1181,70 @@ pub(crate) fn layout_grid(
     cs.row_gap += distributed;
     let row_y = track_offsets(&row_tmpl, &row_heights, cs.row_gap, lead);
 
+    // Only now are intrinsic row sizes known. Repack in source order so
+    // dense backfilling can compare actual track extents and later items
+    // see the changed cursor. A move preserves the item's cross size.
+    let mut lane_width = 0f32;
+    if row_lanes {
+        lane_ends.resize(row_heights.len(), 0.);
+        lane_ends.fill(0.);
+        cursor_r = 0;
+        for p in &mut placed {
+            let Some((_, width)) = p.lane else { continue };
+            let child = &boxx.children[p.idx];
+            let placement = style_of(child, styles).and_then(y_placement);
+            let fixed =
+                placement_to_cell(shift_positive(placement, before_rows), num_rows.max(1)).0;
+            let (mut row, mut x) = select_lane(
+                &lane_ends,
+                p.row_span,
+                cursor_r,
+                fixed,
+                tolerance,
+                track_reverse,
+            );
+            let d = &child.dimensions;
+            let outer = width
+                + d.margin.left
+                + d.margin.right
+                + d.padding.left
+                + d.padding.right
+                + d.border.left
+                + d.border.right;
+            let advance = (outer + cs.column_gap).max(0.);
+            let opening = if dense_lanes && x > 0. {
+                occupied_lanes.opening(
+                    row..row + p.row_span,
+                    &row_heights,
+                    advance,
+                    x,
+                    tolerance,
+                    track_reverse,
+                    fixed.is_some(),
+                )
+            } else {
+                None
+            };
+            if let Some((start, offset)) = opening {
+                row = start;
+                x = offset;
+            } else if fixed.is_none() {
+                cursor_r = (if track_reverse {
+                    lane_ends.len() - row
+                } else {
+                    row + p.row_span
+                }) % lane_ends.len();
+            }
+            p.row = row;
+            p.lane = Some((x, width));
+            for end in &mut lane_ends[row..row + p.row_span] {
+                *end = end.max(x + advance);
+            }
+            occupied_lanes.reserve(row..row + p.row_span, x..x + advance);
+            lane_width = lane_width.max(x + outer);
+        }
+    }
+
     // Cross-axis (`align-items`/`align-self`) baseline references per row: the deepest first-line
     // ascent for `baseline` groups, and the deepest descent (margin box below the last baseline) for
     // `last baseline` groups. Items in a group then share a baseline line within their cells.
@@ -1305,7 +1369,26 @@ pub(crate) fn layout_grid(
         let edges_v = m.top + m.bottom + b.top + b.bottom + pad.top + pad.bottom;
         let available = (w - edges_h).max(0.);
         let cw = item_width.unwrap_or_else(|| clamp_width(child, available, w, styles));
-        let inline_off = if p.lane.is_some() || ccs.margin_auto[1] || ccs.margin_auto[3] {
+        let inline_off = if let Some((x, _)) = p.lane {
+            let end = occupied_lanes
+                .next_start(p.row..p.row + p.row_span, x)
+                .map_or(lane_width, |next| next - cs.column_gap);
+            let free = (end - x - cw - edges_h).max(0.);
+            match item_alignment(&ccs, &cs, true) {
+                "normal" | "auto" | "flow-start" => 0.,
+                "flow-end" => {
+                    if rtl ^ fill_reverse {
+                        -free
+                    } else {
+                        free
+                    }
+                }
+                _ => {
+                    alignment_offset(&ccs, &cs, true, free)
+                        - if rtl ^ fill_reverse { free } else { 0. }
+                }
+            }
+        } else if ccs.margin_auto[1] || ccs.margin_auto[3] {
             0.
         } else {
             alignment_offset(&ccs, &cs, true, w - edges_h - cw)
