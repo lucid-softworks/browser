@@ -263,7 +263,7 @@ impl Location {
             // that sends Back straight to the destination again.
             let redirect = !fragment
                 && !mail
-                && !matches!(lifecycle::document_ready_state(ctx)?, Value::Str(s) if &*s == "complete")
+                && lifecycle::load_in_progress(ctx)
                 && !navigator::activation(ctx, false)?.boolean_value(ctx);
             set_pending_navigation(
                 href,

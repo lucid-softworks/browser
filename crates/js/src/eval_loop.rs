@@ -180,6 +180,7 @@ pub(crate) fn eval_classic(scope: &mut Ctx, source: &str, external: bool) -> Eva
 /// only once the entire queue (including nested promise jobs) has drained.
 pub(crate) fn microtask_checkpoint(ctx: &mut Ctx) {
     ctx.drain_microtasks_for_host();
+    crate::environment::lifecycle::end_checkpoint(ctx);
     indexeddb::end_checkpoint(ctx);
 }
 

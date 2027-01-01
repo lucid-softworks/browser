@@ -1680,6 +1680,36 @@ mod tests {
     }
 
     #[test]
+    fn load_handler_redirects_replace_history_until_the_next_task() {
+        for (index, (code, replace)) in [
+            ("onload = () => location.assign('/end')", true),
+            ("onpageshow = () => location.href = '/end'", true),
+            (
+                "onload = () => queueMicrotask(() => location.href = '/end')",
+                true,
+            ),
+            (
+                "onload = () => setTimeout(() => location.href = '/end', 0)",
+                false,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut e = load_rendered(
+                &format!("<script>window.addEventListener('load', () => window.phase = document.readyState); {code}</script>"),
+                &format!("browser_load_navigation_{index}.html"),
+                320, 200,
+            );
+            e.tick();
+            assert_eq!(e.console_eval("window.phase"), "complete", "{code}");
+            let (url, actual) = e.take_navigation_request().expect(code);
+            assert!(url.ends_with("/end"), "{url}");
+            assert_eq!(actual, replace, "{code}");
+        }
+    }
+
+    #[test]
     fn location_reload_requests_current_url_without_appending_history() {
         let mut e = load_rendered(
             "<body><script>window.ready = true</script></body>",
