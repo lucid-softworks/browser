@@ -64,6 +64,8 @@ pub struct UsedGridAxis {
 pub struct GridGeometry {
     /// Physical stacking-axis baselines relative to the grid content top.
     pub lane_baselines: [Option<f32>; 2],
+    /// Child indices in grid order for fallback baseline synthesis.
+    pub baseline_items: [Option<usize>; 2],
     pub tracks: [Vec<f32>; 2],
     pub subgrid: [bool; 2],
     pub implicit_before: [usize; 2],

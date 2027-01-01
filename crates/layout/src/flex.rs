@@ -1664,6 +1664,23 @@ pub(crate) fn grid_baseline(
         };
         rows.push((border.y, baseline.unwrap_or(border.y + border.height)));
     }
+    if rows.is_empty() {
+        let index = item.grid_geometry.as_ref()?.baseline_items[usize::from(last)]?;
+        let child = item.children.get(index)?;
+        let border = child.dimensions.border_box();
+        // Empty and orthogonal boxes synthesize the baseline at the
+        // border edge. Margins move the box but are outside its baseline.
+        if child.children.is_empty() && matches!(child.content, BoxContent::Block)
+            || style_of(child, styles)
+                .is_some_and(|s| s.writing_mode != style::WritingMode::HorizontalTb)
+        {
+            return Some(border.y + border.height);
+        }
+        return Some(
+            nth_line_baseline(child, if last { u32::MAX } else { 1 }, styles)
+                .unwrap_or(border.y + border.height),
+        );
+    }
     let row_top = if last {
         rows.iter().map(|r| r.0).fold(f32::MIN, f32::max)
     } else {

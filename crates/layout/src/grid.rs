@@ -3152,6 +3152,19 @@ pub(crate) fn layout_grid(
     let positioned = cs.position != style::Position::Static || crate::sizing::captures_fixed(&cs);
     let mut geometry = GridGeometry {
         lane_baselines: [None; 2],
+        baseline_items: if cs.grid_lanes || vertical {
+            [None; 2]
+        } else {
+            // Placement is already in order-modified document order.
+            // Preserve that ordering when multiple items share a cell.
+            [
+                placed.iter().min_by_key(|p| (p.row, p.col)).map(|p| p.idx),
+                placed
+                    .iter()
+                    .max_by_key(|p| (p.row + p.row_span, p.col + p.col_span))
+                    .map(|p| p.idx),
+            ]
+        },
         container: boxx.node,
         tracks: if !positioned {
             Default::default()
