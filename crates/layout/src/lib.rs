@@ -9747,6 +9747,21 @@ mod tests {
     }
 
     #[test]
+    fn spanning_items_redistribute_after_cyclic_rows_resolve() {
+        for middle in ["60%", "calc(50% + 4px)"] {
+            let rects = grid_item_rects(
+                &format!("display:grid;grid-template-columns:30px 30px;grid-template-rows:auto {middle} auto"),
+                &[("grid-area:1/1/4/2;height:40px", ""),
+                  ("grid-area:1/2", ""), ("grid-area:2/2", ""), ("grid-area:3/2", "")],
+            );
+            assert_eq!(
+                [rects[1].height, rects[2].height, rects[3].height],
+                [8., 24., 8.]
+            );
+        }
+    }
+
+    #[test]
     fn overlapping_row_spans_plan_against_the_same_track_sizes() {
         let items = [
             ("grid-area:1/1/3/2;height:80px", ""),

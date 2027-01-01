@@ -2057,7 +2057,15 @@ pub(crate) fn layout_grid(
     for track in &mut col_tracks {
         *track = resolve_relative_track(*track, Some(content.width));
     }
-    for track in &mut row_tmpl {
+    let mut cyclic_rows = Vec::new();
+    for (index, track) in row_tmpl.iter_mut().enumerate() {
+        if container_h.is_none() && !column_lanes {
+            match *track {
+                style::TrackSize::Calc { pct, offset } => cyclic_rows.push((index, pct, offset)),
+                style::TrackSize::Pct(pct) => cyclic_rows.push((index, pct, 0.)),
+                _ => {}
+            }
+        }
         *track = resolve_relative_track(*track, container_h);
     }
     finish_repeats(
@@ -3610,13 +3618,9 @@ pub(crate) fn layout_grid(
     // Row heights: resolve. For auto rows, use an equal share of explicit container height if
     // set, else the tallest measured item (margin-box) in that row.
     let placed_rows: Vec<_> = placed.iter().map(|p| (p.row, p.row_span, p.idx)).collect();
-    let mut row_heights = if column_lanes {
-        let extent = (lane_ends.iter().copied().fold(0f32, f32::max) - cs.row_gap).max(0.);
-        row_tmpl = vec![style::TrackSize::Px(extent)];
-        vec![extent]
-    } else {
+    let size_rows = |tracks: &[style::TrackSize], cs: &style::ComputedStyle| {
         resolve_row_heights(
-            &row_tmpl,
+            tracks,
             container_h,
             cs.row_gap,
             used_rows,
@@ -3637,13 +3641,20 @@ pub(crate) fn layout_grid(
                     range,
                     ambiguous,
                 );
-                if reversed_axis(sub, false) != reversed_axis(&cs, false) {
+                if reversed_axis(sub, false) != reversed_axis(cs, false) {
                     names.reverse();
                 }
                 add_local_names(&mut names, sub, false);
                 names
             },
         )
+    };
+    let mut row_heights = if column_lanes {
+        let extent = (lane_ends.iter().copied().fold(0f32, f32::max) - cs.row_gap).max(0.);
+        row_tmpl = vec![style::TrackSize::Px(extent)];
+        vec![extent]
+    } else {
+        size_rows(&row_tmpl, &cs)
     };
 
     // Baseline alignment may need more space than the tallest individual
@@ -3763,10 +3774,24 @@ pub(crate) fn layout_grid(
         if shared_y.is_none() && !column_lanes {
             cs.row_gap = (cs.row_gap + cs.gap_fractions[0].unwrap_or_default() * total_h).max(0.);
         }
-        for (height, track) in row_heights.iter_mut().zip(&row_tmpl) {
-            if let style::TrackSize::Pct(percent) = track {
-                *height = total_h * percent / 100.;
-            }
+        cyclic_rows.retain(|&(i, _, _)| row_tmpl[i] != style::TrackSize::Collapsed);
+        for &(index, pct, offset) in &cyclic_rows {
+            let px = (total_h * pct / 100. + offset).max(0.);
+            row_tmpl[index] = style::TrackSize::Px(px);
+            row_heights[index] = px;
+        }
+        // Spanning items distribute their deficit again after the percentage
+        // tracks have become definite. Keep the original container height.
+        if !cyclic_rows.is_empty()
+            && placed_rows.iter().any(|&(start, span, _)| {
+                let first = cyclic_rows.partition_point(|&(i, _, _)| i < start);
+                span > 1
+                    && cyclic_rows
+                        .get(first)
+                        .is_some_and(|&(i, _, _)| i < start + span)
+            })
+        {
+            row_heights = size_rows(&row_tmpl, &cs);
         }
     }
     // Under normal alignment, auto tracks share any remaining block space.
@@ -4906,7 +4931,7 @@ pub(crate) fn intrinsic_repeat_extent(
     for (i, t) in tracks.iter().enumerate() {
         let size = match *t {
             Px(v) | MinFr(v, _) | MinAuto(v) | Capped(v) => v,
-            FixedRange(_, v) => v,
+            FixedRange(_, v) | MinContentCapped(v) | MaxContentCapped(v) | AutoCapped(v) => v,
             Pct(p) => basis * p / 100.,
             Auto | MinContent | MaxContent => intrinsic(),
             _ => return 0.,

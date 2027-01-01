@@ -314,6 +314,9 @@ pub(crate) fn intrinsic_width_for(
                 .iter()
                 .map(|t| match &crate::grid::font_track(*t, cs, measurer) {
                     style::TrackSize::Px(w) => Some(*w),
+                    // Under a min-content constraint a fixed track minimum
+                    // does not grow to accommodate a spanning item.
+                    style::TrackSize::MinAuto(min) if minimum => Some(*min),
                     style::TrackSize::FixedRange(min, max) => Some(
                         if minimum && cs.writing_mode == style::WritingMode::HorizontalTb {
                             *min
