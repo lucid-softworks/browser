@@ -1755,6 +1755,9 @@ pub(crate) fn intrinsic_cross_height(
     if let Some(h) = explicit_height(boxx, styles).or_else(|| boxx.textarea_height(measurer)) {
         return h;
     }
+    if let Some(cs) = style_of(boxx, styles).filter(|cs| cs.contain_height) {
+        return cs.contain_intrinsic_height.unwrap_or(0.);
+    }
     // Vertical writing mode: the physical height (a row flex item's cross extent) is the INLINE size
     // — the longest line's inline extent (inline-block / replaced heights summed per line, lines split
     // by forced breaks) — not a single horizontal line-height.
@@ -1899,6 +1902,15 @@ pub(crate) fn layout_item_contents_with_height(
     measurer: &dyn TextMeasurer,
     definite_height: Option<f32>,
 ) -> f32 {
+    // Skipped contents have no fragments. A definite cross size still
+    // wins over the intrinsic placeholder in the outer sizing algorithm.
+    if let Some(cs) = style_of(boxx, styles).filter(|cs| {
+        cs.extra_properties
+            .get("content-visibility")
+            .is_some_and(|v| v == "hidden")
+    }) {
+        return cs.contain_intrinsic_height.unwrap_or(0.);
+    }
     let ctx = ctx.for_children(boxx, styles);
     let child_ctx = if !matches!(position_of(boxx, styles), style::Position::Static) {
         Ctx {

@@ -447,6 +447,7 @@ impl Engine {
             contrast: style::ContrastPreference::NoPreference,
             forced_colors: false,
             layout_cache: None,
+            skipped_content: HashMap::new(),
             element_scroll_offsets: HashMap::new(),
             framebuffer: None,
             session: None,
@@ -923,6 +924,7 @@ impl Engine {
         self.scroll_x = 0.;
         self.scrollbars = OverlayScrollbars::default();
         self.fragment_anchor = None;
+        self.skipped_content.clear();
         self.scroll_y = 0.0; // new navigation starts at the top
         self.element_scroll_offsets.clear();
         self.layout_cache = None; // invalidate cached layout for the previous page
@@ -1926,7 +1928,8 @@ impl Engine {
     pub(crate) fn ensure_layout(&mut self, dw: u32, dh: u32, header_h: f32) -> bool {
         let _style_prefs = StylePreferenceGuard::enter(self);
         let changed = self.layout_pass(dw, dh, header_h, None);
-        self.layout_nearby_images(dw, dh, header_h, changed) || changed
+        let changed = self.layout_nearby_images(dw, dh, header_h, changed) || changed;
+        self.update_auto_visibility(dw, dh, header_h) || changed
     }
 
     // Return true only if an immediately available image required another layout.
@@ -2105,7 +2108,7 @@ impl Engine {
         self.rebuild_boxes(dw, dh, header_h, patched)
     }
 
-    fn rebuild_boxes(
+    pub(super) fn rebuild_boxes(
         &mut self,
         dw: u32,
         dh: u32,
@@ -2217,6 +2220,14 @@ impl Engine {
                 }
             }
             let vector_ratios = vector_image_ratios(images);
+            // The remembered size survives image, script and font reflows.
+            // Only layout sees the placeholder. CSSOM still reports auto.
+            let saved = visibility::apply_skipped(
+                &mut computed,
+                &mut self.skipped_content,
+                d,
+                self.focused_node,
+            );
             let mut root = layout::layout_document_with_images(
                 d,
                 &computed,
@@ -2230,6 +2241,7 @@ impl Engine {
                 },
                 self.focused_node,
             );
+            computed.extend(saved);
             if let Some(id) = self
                 .focused_node
                 .filter(|id| id.0 < d.len() && is_editable_text_field(d, *id))
@@ -2280,6 +2292,7 @@ impl Engine {
                 viewport_scroll_hidden,
                 generated_images,
             )| LayoutCache {
+                auto_boxes: visibility::collect(&root, &styles, self.scale),
                 generated_images,
                 before_edits: None,
                 images_changed: false,

@@ -153,6 +153,7 @@ enum LoadState {
 /// Cached cascade+layout result, reused across renders when only the scroll offset changes.
 /// Invalidated on navigation (`load_url`) and when the device viewport size changes.
 struct LayoutCache {
+    auto_boxes: Vec<visibility::AutoBox>,
     /// CSS content supplies replacement pixels without mutating currentSrc or canvas data.
     generated_images: GeneratedImages,
     /// Keep the original snapshot until the next layout opportunity, even
@@ -278,6 +279,7 @@ pub struct Engine {
     forced_colors: bool,
     /// Cached layout tree so scrolling only re-paints (no re-cascade / re-layout).
     layout_cache: Option<LayoutCache>,
+    skipped_content: HashMap<dom::NodeId, (f32, f32)>,
     /// Element scroll offsets already applied to the cached layout tree, in device pixels.
     /// The JS session owns the CSSOM values; before paint we translate each scroll container's
     /// descendants by the delta from this map.
@@ -388,6 +390,7 @@ mod resources;
 mod scripting;
 mod text_helpers;
 mod traversal;
+mod visibility;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use js::ScriptAllocator;
@@ -11314,6 +11317,66 @@ mod tests {
             None,
         );
         assert_eq!(images.len(), MAX_IMAGES + 2);
+    }
+
+    #[test]
+    fn scrolling_past_auto_content_anchors_once_across_reflows() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body { margin:0;height:2400px }
+            section { display:flex }
+            article { padding-bottom:10px;overflow:hidden;font:16px/20px Arial }
+            main { height:100%;display:inline-flex;align-items:center }
+            div { width:200px;height:246px;contain:content }
+            aside { content-visibility:auto;display:flex;width:240px;height:100%;
+                    flex-direction:column;justify-content:center }
+            </style><section><article><main><div></div><aside>more</aside></main></article></section><p>next</p>"#,
+            "scroll-auto-visibility.html",
+            800,
+            600,
+        );
+        let height = "document.querySelector('main').getBoundingClientRect().height";
+        assert_eq!(e.console_eval(height), "251");
+        e.scroll_by(260.);
+        e.render();
+        assert_eq!(e.console_eval(height), "251");
+        e.scroll_by(20.);
+        e.render();
+        assert_eq!(e.console_eval(height), "253.5");
+        assert_eq!(e.scroll_y, 283.);
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('aside')).contentVisibility"),
+            "auto"
+        );
+        e.layout_cache = None;
+        e.render();
+        assert_eq!(e.scroll_y, 283.);
+        e.scroll_by(-283.);
+        e.render();
+        assert_eq!(e.console_eval(height), "251");
+        assert_eq!(e.scroll_y, 0.);
+    }
+
+    #[test]
+    fn skipped_flex_items_supply_intrinsic_height_until_percentages_resolve() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body { margin:0 }
+            section { display:flex }
+            article { padding-bottom:10px;overflow:hidden;font:16px/20px Arial }
+            main { height:100%;display:inline-flex;align-items:center }
+            div { width:200px;height:246px;contain:content }
+            aside { content-visibility:hidden;contain-intrinsic-size:240px 251px;
+                    display:flex;width:240px;height:100%;flex-direction:column }
+            </style><section><article><main><div></div><aside>more</aside></main></article></section>"#,
+            "skipped-flex-height.html",
+            800,
+            600,
+        );
+        assert_eq!(
+            e.console_eval("Array.from(document.querySelectorAll('section,main,div,aside'), el => el.getBoundingClientRect().height).join(',')"),
+            "263.5,253.5,246,253.5"
+        );
     }
 
     #[test]
