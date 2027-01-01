@@ -215,6 +215,7 @@ impl InterruptHandle {
     }
 }
 
+pub use js::passkeys;
 pub use js::{ScriptDecision, ScriptPrompt};
 
 impl Engine {

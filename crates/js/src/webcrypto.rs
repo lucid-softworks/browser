@@ -62,7 +62,7 @@ fn algorithm(ctx: &mut Ctx, value: &Value) -> Result<String, Value> {
     };
     Ok(ctx.coerce_string(&v)?.to_ascii_uppercase())
 }
-fn buffer(ctx: &mut Ctx, data: &[u8]) -> ResultJs {
+pub(super) fn buffer(ctx: &mut Ctx, data: &[u8]) -> ResultJs {
     let array = ctx.construct_value(
         intrinsic(ctx, "buffers.u8"),
         &[Value::Num(data.len() as f64)],

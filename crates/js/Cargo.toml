@@ -49,6 +49,7 @@ getrandom = "0.4"
 # Preserve insertion order when saving and restoring Web Storage buckets.
 indexmap = { version = "2", features = ["serde"] }
 serde_json = "1"
+psl = "2"
 # Web Crypto algorithms stay behind the webcrypto module.
 aes = { version = "0.9", features = ["zeroize"] }
 cbc = { version = "0.2", features = ["alloc", "zeroize"] }

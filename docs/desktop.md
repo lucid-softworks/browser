@@ -147,14 +147,14 @@ binutils; Rune's [installation notes](https://github.com/anomalyco/rune#add-it) 
 
 ### Linux
 
-Install the Wayland and XKB development libraries before building. For Debian/Ubuntu:
+Install the Wayland, XKB and udev development libraries before building. For Debian/Ubuntu:
 
 ```sh
-sudo apt-get install pkg-config libxkbcommon-dev libwayland-dev \
+sudo apt-get install pkg-config libudev-dev libxkbcommon-dev libwayland-dev \
   libxkbcommon-x11-0 mesa-vulkan-drivers fonts-dejavu-core
 ```
 
-Fedora uses `libxkbcommon-devel` and `wayland-devel`; Arch uses `libxkbcommon` and `wayland`.
+Fedora uses `systemd-devel`, `libxkbcommon-devel` and `wayland-devel`. Arch uses `systemd-libs`, `libxkbcommon` and `wayland`.
 Run the window from an X11 or Wayland desktop session. Rune presents through Vulkan, so
 install the Vulkan driver appropriate to your GPU, or Mesa's software Vulkan driver.
 The desktop app bundles Inter as its default page font. Installed fonts still provide
@@ -194,6 +194,23 @@ For a local build instead:
 
 Install the Xcode command-line tools (`xcode-select --install`) and Rust. The shared desktop
 app is a Rust executable and uses Rune's Metal presentation.
+
+## Passkeys
+
+On a top-level HTTPS page or HTTP localhost, choose the site's passkey registration
+or sign-in action. Windows uses the Windows WebAuthn picker, including Windows Hello
+and supported security keys. The browser must be in the foreground.
+
+On Linux and macOS, use a USB FIDO2 security key with discoverable credential support.
+Install a graphical Pinentry executable on the browser's PATH (`pinentry` on Linux,
+`pinentry-mac` or `pinentry` on macOS). Linux also needs permission to access the
+key's hidraw device. Confirm the site and relying party in the native prompt, then
+touch the key and enter its PIN in Pinentry if asked. Private keys stay on the
+authenticator. The browser does not synchronize credentials.
+
+This implementation supports interactive registration and sign-in. It does not
+provide conditional autofill, WebAuthn extensions, direct attestation, iframe
+requests or access to iCloud Keychain. Headless clients have no provider by default.
 
 ## Experimental decentralized navigation
 
