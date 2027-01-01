@@ -11200,6 +11200,33 @@ mod tests {
     }
 
     #[test]
+    fn capped_auto_tracks_preserve_image_decoration_when_stretched() {
+        for display in ["inline-grid", "inline grid-lanes"] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                grid,
+                "style",
+                &format!("display:{display};grid-template-columns:minmax(auto,0)"),
+            );
+            let img = doc.append_element(grid, "img");
+            set_attr(
+                &mut doc,
+                img,
+                "style",
+                "place-self:stretch;border:2px solid",
+            );
+            let styles = style::cascade(&doc, &[]);
+            let sizes = HashMap::from([(img, (100., 100.))]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &sizes, None);
+            for node in [img, grid] {
+                assert_eq!(rect_of(&tree, node).width, 4., "{display}");
+            }
+        }
+    }
+
+    #[test]
     fn grid_image_uses_the_clamped_preferred_height_for_auto_width() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");

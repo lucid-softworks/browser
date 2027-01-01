@@ -865,6 +865,7 @@ pub(crate) fn intrinsic_columns(
     let mut cursor = 0;
     let mut spans = Vec::new();
     let mut lanes = (0f32, 0f32);
+    let mut lane_floor = 0f32;
     for child in grid
         .children
         .iter()
@@ -899,6 +900,16 @@ pub(crate) fn intrinsic_columns(
                 if minimum { min } else { max },
             ));
         } else if start.is_none() && cs.grid_lanes {
+            // The fixed track maximum cannot absorb item decoration
+            // or a definite preferred or minimum width.
+            let d = child.dimensions;
+            let decoration = d.padding.left + d.padding.right + d.border.left + d.border.right;
+            let outer = if explicit_width(child, styles).is_some() {
+                max
+            } else {
+                floor.max(decoration) + edges
+            };
+            lane_floor = lane_floor.max(outer);
             lanes.0 = lanes.0.max(min);
             lanes.1 = lanes.1.max(max);
         } else {
@@ -936,8 +947,8 @@ pub(crate) fn intrinsic_columns(
     for (size, t) in sizes.iter_mut().zip(tracks) {
         let amount = match t {
             Px(_) | Ch { .. } => continue,
-            AutoCapped(limit) if !minimum => *limit,
-            AutoCapped(limit) => lanes.0.min(*limit),
+            AutoCapped(limit) if !minimum => limit.max(lane_floor),
+            AutoCapped(limit) => lanes.0.min(*limit).max(lane_floor),
             MinContent => lanes.0,
             MaxContent => lanes.1,
             _ if minimum => lanes.0,
@@ -2526,7 +2537,9 @@ pub(crate) fn layout_grid(
         let min = match track {
             Auto | AutoCapped(_) if cyclic_image => floor,
             AutoCapped(limit)
-                if !definite
+                if (!definite
+                    || (matches!(child.content, BoxContent::Image(_))
+                        && explicit_width(child, styles).is_none()))
                     && !style_of(child, styles)
                         .is_some_and(|s| s.width_min_content || s.width_fit_content) =>
             {
