@@ -2406,7 +2406,12 @@ impl Engine {
             let id = dom::NodeId(node);
             // Match the image selected for painting. A scaled SVG from
             // the original src must never cover a CSS content replacement.
-            if let Some(image) = cache.content_images.get(&id).or_else(|| images.get(&id)) {
+            if let Some(image) = cache
+                .generated_images
+                .get(&layout::BoxOrigin::Element(id))
+                .map(|(_, image)| image)
+                .or_else(|| images.get(&id))
+            {
                 let Some(bytes) = &image.svg_bytes else {
                     continue;
                 };

@@ -1373,11 +1373,14 @@ pub(crate) fn paint_box_opacity(
                     Some(origin @ (layout::BoxOrigin::Before(_) | layout::BoxOrigin::After(_))) => {
                         generated.get(&origin).map(|(_, image)| image.as_ref())
                     }
-                    _ => generated
-                        .get(&layout::BoxOrigin::Element(*node))
-                        .map(|(_, image)| image.as_ref())
+                    _ => svg_bitmaps
+                        .get(node)
+                        .or_else(|| {
+                            generated
+                                .get(&layout::BoxOrigin::Element(*node))
+                                .map(|(_, image)| image.as_ref())
+                        })
                         .or_else(|| canvas_bitmaps.get(node))
-                        .or_else(|| svg_bitmaps.get(node))
                         .or_else(|| images.get(node).map(AsRef::as_ref)),
                 };
                 match bitmap {
