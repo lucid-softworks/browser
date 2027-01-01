@@ -64,6 +64,7 @@ pub(crate) fn native_file(ctx: &mut Ctx, name: String, mime: String, bytes: &[u8
     let file = ctx.new_object_with_proto(&collections::root(ctx, "blob.filePrototype"));
     init(ctx, &file, bytes, Value::str(mime))?;
     let name = js_str(ctx, &name);
+    collections::files::remember_name(ctx, &file, &name)?;
     readonly(ctx, &file, "name", name)?;
     readonly(ctx, &file, "lastModified", Num(0.))?;
     Ok(file)
@@ -223,6 +224,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
                     } else {
                         Value::str("")
                     };
+                    collections::files::remember_name(ctx, obj, &name)?;
                     ctx.member_set(obj, "name", name)?;
                     ctx.member_set(obj, "lastModified", Num(0.))?;
                 }

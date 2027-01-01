@@ -40,9 +40,32 @@ pub(crate) fn selected_items(ctx: &mut Ctx, obj: &Value) -> Js<Option<Value>> {
     let Some(list) = list else {
         return Ok(None);
     };
+    list_items(ctx, list).map(Some)
+}
+
+fn list_items(ctx: &mut Ctx, list: Value) -> Js {
     let target = ctx.proxy_target_value(&list).unwrap_or(list);
     let bag = record(ctx, "collections.map", &target)?;
-    ctx.member_get(&bag, "items").map(Some)
+    ctx.member_get(&bag, "items")
+}
+
+pub(crate) fn remember_name(ctx: &mut Ctx, file: &Value, name: &Value) -> Js<()> {
+    remember(ctx, "collections.fileNames", file, name)?;
+    Ok(())
+}
+
+/// Derive the fake path from the live selection, including shared DataTransfer
+/// lists. Neither the input's files property nor File.name is trusted.
+pub(crate) fn value(ctx: &mut Ctx, list: Value) -> Js {
+    let files = list_items(ctx, list)?;
+    if len(ctx, &files)? == 0 {
+        return Ok(Value::str(""));
+    }
+    let first = ctx.member_get(&files, "0")?;
+    let Value::Str(name) = record(ctx, "collections.fileNames", &first)? else {
+        return Ok(Value::str(""));
+    };
+    Ok(Value::str(format!("C:\\fakepath\\{name}")))
 }
 
 fn get(ctx: &mut Ctx, obj: Value, _: &[Value]) -> Js {
@@ -79,7 +102,11 @@ fn set(ctx: &mut Ctx, obj: Value, args: &[Value]) -> Js {
 }
 
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
-    let ctor = ctx.member_get(&ctx.global_this(), "HTMLInputElement")?;
+    let global = ctx.global_this();
+    let weak = ctx.member_get(&global, "WeakMap")?;
+    let names = ctx.construct_value(weak, &[])?;
+    ctx.set_realm_value_for_host(&global, "collections.fileNames", names);
+    let ctor = ctx.member_get(&global, "HTMLInputElement")?;
     let proto = ctx.member_get(&ctor, "prototype")?;
     let get = ctx.new_native_fn("get files", 0, Rc::new(get));
     let set = ctx.new_native_fn("set files", 1, Rc::new(set));

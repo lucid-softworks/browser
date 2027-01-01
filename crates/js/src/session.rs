@@ -861,7 +861,6 @@ impl Session {
     ) -> (bool, dom::Document, Vec<String>) {
         let (out, doc, console) = self.run(move |ctx| {
             let id = dom::NodeId(node_id);
-            let first_name = files.first().map(|(name, _, _)| name.clone());
             let mut selected = Vec::with_capacity(files.len());
             for (name, mime, bytes) in files {
                 selected.push(environment::blob::native_file(ctx, name, mime, &bytes)?);
@@ -869,16 +868,10 @@ impl Session {
             let arr = ctx.make_array(selected);
             let list = collections::files::file_list(ctx, arr)?;
             let state = host_state(ctx);
-            {
-                let mut doc = state.doc.borrow_mut();
-                if !is_live_file_input(&doc, id) {
-                    return Ok(Value::Bool(false));
-                }
-                collections::files::store(ctx, id, &list);
-                if let dom::NodeData::Element(data) = &mut doc.get_mut(id).data {
-                    data.value = first_name.map(|name| format!("C:\\fakepath\\{name}"));
-                }
+            if !is_live_file_input(&state.doc.borrow(), id) {
+                return Ok(Value::Bool(false));
             }
+            collections::files::store(ctx, id, &list);
             state.bump_dom_version();
             let el = creation::document::wrap(ctx, id)?;
             for ev_name in ["input", "change"] {

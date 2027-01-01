@@ -354,6 +354,10 @@ pub(crate) fn prim_get_attr(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeRe
 fn prim_input_value(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
     let node = arg_node(scope, &args, 0);
     let state = host_state(scope);
+    if let Some(list) = node.and_then(|id| state.file_lists.borrow().get(&id).cloned()) {
+        rv.set(collections::files::value(scope, list).unwrap_or_else(|_| Value::str("")));
+        return;
+    }
     let value = node
         .and_then(|node| match &state.doc.borrow().get(node).data {
             dom::NodeData::Element(element) => Some(environment::input::value(element)),

@@ -25,7 +25,7 @@ pub(crate) fn value(el: &ElementData) -> String {
             .get("value")
             .cloned()
             .unwrap_or_else(|| "on".into()),
-        "file" => el.value.clone().unwrap_or_default(),
+        "file" => String::new(),
         _ => el
             .value
             .clone()

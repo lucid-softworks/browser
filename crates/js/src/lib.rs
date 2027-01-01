@@ -3906,6 +3906,40 @@ mod tests {
     }
 
     #[test]
+    fn file_input_value_tracks_the_first_native_file_in_a_shared_list() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const a = document.createElement("input");
+            const b = document.createElement("input");
+            a.type = b.type = "file";
+            const transfer = new DataTransfer();
+            const first = new File(["a"], "first.txt");
+            transfer.items.add(first);
+            transfer.items.add(new File(["b"], "second.txt"));
+            Object.defineProperty(first, "name", {get() { throw Error("shadowed name"); }});
+            a.files = transfer.files;
+            b.files = a.files;
+            const values = [a.value, b.value];
+            transfer.items.remove(0);
+            values.push(a.value, b.value);
+            a.value = "";
+            values.push(a.value, b.value);
+            transfer.items.clear();
+            values.push(b.value);
+            values.join("|")
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.value.as_deref(),
+            Some(
+                r"C:\fakepath\first.txt|C:\fakepath\first.txt|C:\fakepath\second.txt|C:\fakepath\second.txt||C:\fakepath\second.txt|"
+            )
+        );
+    }
+
+    #[test]
     fn reflection_input_enum_boolean_limited_long() {
         let (doc, _) = doc_with_body("");
         let (_doc, out) = run_with_dom(

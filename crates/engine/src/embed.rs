@@ -446,6 +446,7 @@ mod tests {
             upload.addEventListener('input', () => fileEvents.push('input'));
             upload.addEventListener('change', () => fileEvents.push('change'));
             Object.defineProperty(upload, 'files', {configurable: true, set() { fileEvents.push('setter'); }});
+            window.originalFile = window.File;
             window.File = function() { fileEvents.push('constructor'); };
         "#,
         );
@@ -486,6 +487,44 @@ mod tests {
             engine.console_eval("document.getElementById('f').files[0].name"),
             sample.file_name().unwrap().to_str().unwrap()
         );
+
+        // Native FileList assignment updates the fake path without chooser events.
+        assert_eq!(
+            engine.console_eval("document.getElementById('f').value"),
+            format!(
+                r"C:\fakepath\{}",
+                sample.file_name().unwrap().to_str().unwrap()
+            )
+        );
+        assert_eq!(
+            engine.console_eval(
+                r#"(() => {
+                    const f = document.getElementById('f');
+                    const empty = document.createElement('input');
+                    empty.type = 'file';
+                    f.files = empty.files;
+                    return f.files === empty.files && f.files.length === 0 && f.value === '' &&
+                        !new FormData(document.getElementById('login')).has('upload');
+                })()"#
+            ),
+            "true"
+        );
+        assert_eq!(
+            engine.console_eval(
+                r#"(() => {
+                    window.File = window.originalFile;
+                    const f = document.getElementById('f');
+                    const transfer = new DataTransfer();
+                    const other = new File(['data'], 'other.txt');
+                    transfer.items.add(other);
+                    f.files = transfer.files;
+                    return f.files[0] === other && f.value === 'C:\\fakepath\\other.txt' &&
+                        new FormData(document.getElementById('login')).get('upload') === other;
+                })()"#
+            ),
+            "true"
+        );
+        assert_eq!(engine.console_eval("fileEvents.join(',')"), "input,change");
 
         // Removing or disabling the input after click must reject completion.
         let _ = engine.render();
