@@ -148,6 +148,7 @@ pub struct PaintStyle {
     pub text_ellipsis: bool,
     /// Extra px advance added per character (`letter-spacing`). Painter uses it to space glyphs.
     pub letter_spacing: f32,
+    pub word_spacing: f32,
     /// Resolved `line-height` in px (`None` = use the font metric). Drives inline line advance.
     pub line_height: Option<f32>,
     /// The computed `font-family` list (CSSOM-serialized), used to pick a loaded `@font-face` web
@@ -247,6 +248,7 @@ impl Default for PaintStyle {
             clips_overflow: false,
             text_ellipsis: false,
             letter_spacing: 0.0,
+            word_spacing: 0.0,
             line_height: None,
             font_family: None,
             extras: None,

@@ -15,6 +15,7 @@ mod cascade;
 mod color_mix;
 mod colors;
 mod computed_style;
+mod counters;
 mod cursor;
 pub use cursor::serialize_cursor;
 mod declaration;
@@ -30,7 +31,9 @@ pub use gradient::serialize_gradient;
 mod animations;
 mod lengths;
 pub mod math;
-pub use animations::{ease as animation_ease, interpolate_css, Animations};
+pub use animations::{
+    discrete_animation_property, ease as animation_ease, interpolate_css, Animations,
+};
 mod parse_props;
 mod position_area;
 mod property;
@@ -49,8 +52,8 @@ pub use cascade::*;
 pub use color_mix::serialize_color_mix;
 pub use colors::is_system_color_keyword;
 pub use colors::named_color;
-pub use colors::parse_rgba_ctx;
 pub use colors::system_color;
+pub use colors::{parse_rgba_ctx, serialize_legacy_rgb};
 pub use computed_style::*;
 pub use declaration::{
     canvas_font, parse_font_shorthand, selected_image_source, FontShorthand, MAX_GRID_TRACKS,
@@ -890,6 +893,19 @@ mod tests {
             (map[&span].font_size - 99.0).abs() > 0.5,
             ":lang(tr) must not match"
         );
+    }
+
+    #[test]
+    fn word_spacing_inherits_resolved_absolute_and_relative_lengths() {
+        for unit in ["6pc", "1in", "2.54cm", "25.4mm", "6em"] {
+            let s = cs_of(
+                "<div><span>x</span></div>",
+                &format!("div{{font-size:16px;word-spacing:{unit}}}span{{font-size:12px}}"),
+                |e| e.tag == "span",
+            );
+            assert!((s.word_spacing - 96.).abs() < 0.001, "{unit}");
+            assert_eq!(s.get_property("word-spacing"), "96px", "{unit}");
+        }
     }
 
     #[test]
@@ -4032,6 +4048,23 @@ mod tests {
     }
 
     #[test]
+    fn clear_is_non_inherited_but_accepts_explicit_inheritance() {
+        for (value, expected) in [
+            ("inherit", "both"),
+            ("unset", "none"),
+            ("left", "left"),
+            ("initial", "none"),
+        ] {
+            let cs = cs_of(
+                "<html><body><p></p></body></html>",
+                &format!("body {{ clear: both }} p {{ clear: right; clear: {value} }}"),
+                |e| e.tag == "p",
+            );
+            assert_eq!(cs.get_property("clear"), expected);
+        }
+    }
+
+    #[test]
     fn get_property_color_serializes_rgb() {
         let cs = cs_of(
             "<html><body><p style='color:red'>t</p></body></html>",
@@ -4244,6 +4277,59 @@ mod tests {
         assert!(!media_applies(Some(
             "(max-color: 0) and (max-monochrome: 0)"
         )));
+    }
+
+    #[test]
+    fn outline_longhands_preserve_other_components_and_zero_suppresses_paint() {
+        for zero in ["-0px", "+0pt", "0cm", "0"] {
+            let s = cs_of(
+                "<p></p>",
+                &format!("p {{outline:solid red;outline-width:{zero}}}"),
+                |e| e.tag == "p",
+            );
+            assert_eq!(s.outline, None);
+            assert_eq!(s.get_property("outline-width"), "0px");
+            assert_eq!(s.get_property("outline-style"), "solid");
+            assert_eq!(s.get_property("outline-color"), "rgb(255, 0, 0)");
+        }
+        let s = cs_of(
+            "<p></p>",
+            "p {outline-width:thick;outline-color:blue;outline-style:solid;outline-width:-2px}",
+            |e| e.tag == "p",
+        );
+        assert_eq!(
+            s.outline,
+            Some((
+                5.,
+                Rgba {
+                    r: 0,
+                    g: 0,
+                    b: 255,
+                    a: 255
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn border_longhands_resolve_width_and_visibility_independently() {
+        let cs = cs_of(
+            "<p></p>",
+            "p {border-width: thin medium thick 7px; border-width: -1px;
+            border-right-style: solid; border-right-width: -2px; border-bottom-style:solid;
+            border-left-style: solid; border-left-style: hidden; border-left-width: 4px}",
+            |e| e.tag == "p",
+        );
+        assert_eq!(
+            cs.border,
+            Edges {
+                top: 0.,
+                right: 3.,
+                bottom: 5.,
+                left: 0.
+            }
+        );
+        assert_eq!(cs.specified_border_widths.left, 4.);
     }
 
     #[test]

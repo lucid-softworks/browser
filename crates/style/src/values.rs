@@ -566,6 +566,8 @@ pub struct ComputedStyle {
     /// `border-spacing` in px (the gap between adjacent cells in the separated-borders model).
     /// Inherits. Ignored when `border_collapse == Collapse`.
     pub border_spacing: f32,
+    /// Second length, when specified. Otherwise both axes use border_spacing.
+    pub border_spacing_y: Option<f32>,
 
     // --- Flex container properties ---
     pub flex_direction: FlexDirection,
@@ -645,6 +647,7 @@ pub struct ComputedStyle {
     pub text_transform: TextTransform,
     /// `letter-spacing` in px added per character (0 = normal). Inherits.
     pub letter_spacing: f32,
+    pub word_spacing: f32,
     /// `text-indent` in px applied to the first line of a block container (0 = none). Inherits.
     pub text_indent: f32,
     /// `white-space` processing mode (collapse vs preserve spaces/newlines). Inherits.
@@ -689,6 +692,10 @@ pub struct ComputedStyle {
     pub box_shadows: Vec<BoxShadow>,
     /// Uniform outline painted outside the border without affecting layout.
     pub outline: Option<(f32, Rgba)>,
+    /// Width and color survive a temporarily invisible outline.
+    pub outline_width: f32,
+    pub outline_color: Option<Rgba>,
+    pub outline_style: &'static str,
     pub text_shadows: Option<std::sync::Arc<[BoxShadow]>>,
     /// A composed 2D affine `transform` `[a b c d e f]` (maps (x,y)→(a*x+c*y+e, b*x+d*y+f)),
     /// expressed in the box's local coordinate space *before* origin adjustment. `None` = identity

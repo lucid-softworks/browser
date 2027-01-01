@@ -395,6 +395,7 @@ pub(crate) struct TextRun {
     pub(crate) text: String,
     pub(crate) font_size: f32,
     pub(crate) letter_spacing: f32,
+    pub(crate) word_spacing: f32,
     /// The originating element's node id (text boxes carry their element, not the text node), for
     /// mapping a programmatic (`getSelection()`) selection's element boundaries to painted runs.
     pub(crate) node: Option<dom::NodeId>,
@@ -413,6 +414,7 @@ pub(crate) fn collect_text_runs(root: &layout::LayoutBox) -> Vec<TextRun> {
                     text: s.clone(),
                     font_size: b.style.font_size,
                     letter_spacing: b.style.letter_spacing,
+                    word_spacing: b.style.word_spacing,
                     node: b.node,
                 });
             }
@@ -432,7 +434,13 @@ pub(crate) fn char_index_in_run(run: &TextRun, font: &SystemFont, x: f32) -> usi
     let px = run.font_size;
     let mut pen = run.rect.x;
     for (i, ch) in run.text.chars().enumerate() {
-        let adv = font.advance(ch, px) + run.letter_spacing;
+        let adv = font.advance(ch, px)
+            + run.letter_spacing
+            + if matches!(ch, ' ' | '\u{a0}') {
+                run.word_spacing
+            } else {
+                0.
+            };
         // Click lands in this glyph's first half -> caret before it; second half -> after it.
         if x < pen + adv * 0.5 {
             return i;
@@ -599,6 +607,7 @@ pub(crate) fn scale_layout_tree(b: &mut layout::LayoutBox, s: f32) {
 
     b.style.font_size *= s;
     b.style.letter_spacing *= s;
+    b.style.word_spacing *= s;
     if let Some(lh) = b.style.line_height.as_mut() {
         *lh *= s;
     }

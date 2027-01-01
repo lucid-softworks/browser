@@ -2,12 +2,21 @@ use super::*;
 use block::{Block, Kind};
 
 /// CSS Transitions matches the last applicable property and repeats the other lists.
-fn transition_timing(before: &style::ComputedStyle, name: &str) -> Option<(f64, f64, String)> {
+fn transition_timing(
+    before: &style::ComputedStyle,
+    inline: &Block,
+    name: &str,
+    from: &str,
+    to: &str,
+) -> Option<(f64, f64, String)> {
     let get = |key: &str, default: &str| {
-        before
-            .extra_properties
+        // Transition controls come from the after-change style. The last
+        // flush may predate several inline writes in this same style change.
+        inline
+            .entries
             .get(key)
-            .cloned()
+            .map(|(value, _)| value.clone())
+            .or_else(|| before.extra_properties.get(key).cloned())
             .unwrap_or_else(|| default.to_string())
     };
     let properties = get("transition-property", "all");
@@ -22,9 +31,17 @@ fn transition_timing(before: &style::ComputedStyle, name: &str) -> Option<(f64, 
             .unwrap_or(default)
             .to_string()
     };
+    if style::discrete_animation_property(name, from, to)
+        && pick("transition-behavior", "normal") != "allow-discrete"
+    {
+        return None;
+    }
     let ms = |key: &str| {
-        pick(key, "0s")
-            .strip_suffix('s')?
+        let time = pick(key, "0s");
+        if let Some(ms) = time.strip_suffix("ms") {
+            return ms.parse::<f64>().ok();
+        }
+        time.strip_suffix('s')?
             .parse::<f64>()
             .ok()
             .map(|n| n * 1000.)
@@ -82,7 +99,9 @@ impl Declaration {
             let mut transitions = Vec::new();
             if let Some(node) = wrappers::node_id(ctx, &id) {
                 before_change_style(&host_state(ctx), node, |before| {
-                    if !before.extra_properties.contains_key("transition-duration") {
+                    if !before.extra_properties.contains_key("transition-duration")
+                        && !block.entries.contains_key("transition-duration")
+                    {
                         return;
                     }
                     let previous = self.cache.borrow();
@@ -95,9 +114,14 @@ impl Declaration {
                         {
                             continue;
                         }
-                        if let Some(timing) = transition_timing(before, name) {
-                            let from = before.get_property(name);
-                            if !from.is_empty() && &from != to {
+                        let from = if name == "line-height" {
+                            before.animation_line_height()
+                        } else {
+                            before.get_property(name)
+                        };
+                        if !from.is_empty() && &from != to {
+                            if let Some(timing) = transition_timing(before, &block, name, &from, to)
+                            {
                                 transitions.push((name, from, to, timing));
                             }
                         }

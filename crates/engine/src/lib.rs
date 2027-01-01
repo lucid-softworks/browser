@@ -4392,6 +4392,12 @@ mod tests {
     }
 
     #[test]
+    fn negative_float_does_not_supply_canvas_color() {
+        let html = r#"<html><body style="background:lime"><div style="float:left;position:relative;z-index:-1;background:red;width:20px;height:20px"></div></body></html>"#;
+        assert_eq!(canvas_top_left(html, false), (0, 255, 0));
+    }
+
+    #[test]
     fn light_dark_background_paints_the_root_canvas() {
         let html = "<style>html {color-scheme:light dark;background:light-dark(#eee,#222)}</style>";
         assert_eq!(canvas_top_left(html, false), (238, 238, 238));

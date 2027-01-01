@@ -729,23 +729,33 @@ pub(crate) fn parse_margin_shorthand(val: &str, font_size: f32) -> (Edges, [bool
     )
 }
 
-/// Parse a `margin`/`padding`/`border-width` shorthand of 1–4 values.
+fn border_width(token: &str, font_size: f32) -> Option<f32> {
+    match token.to_ascii_lowercase().as_str() {
+        "thin" => Some(1.),
+        "medium" => Some(3.),
+        "thick" => Some(5.),
+        v if v.parse::<f32>().is_ok_and(|n| n != 0.) => None,
+        v => parse_length_fs(v, font_size).filter(|n| n.is_finite() && *n >= 0.),
+    }
+}
+
+/// Parse a `border-width` shorthand of 1–4 values.
 /// CSS order: `all` / `vert horiz` / `top horiz bottom` / `top right bottom left`.
-/// Returns `None` if no token parsed (leaves the existing value untouched).
+/// Invalid components invalidate the entire declaration.
 pub(crate) fn parse_edges_shorthand(val: &str, font_size: f32) -> Option<Edges> {
     let mut parts = Vec::with_capacity(4);
-    for token in val.split_whitespace() {
+    for token in tokenize_paren_aware(val) {
         // A decimal point after a unit starts another CSS dimension even
         // without whitespace, e.g. minified `.3em.3em 0` dropdown borders.
         let mut start = 0;
         for (i, bytes) in token.as_bytes().windows(3).enumerate() {
             if bytes[0].is_ascii_alphabetic() && bytes[1] == b'.' && bytes[2].is_ascii_digit() {
-                let width = parse_edge_length(&token[start..=i], font_size)?;
+                let width = border_width(&token[start..=i], font_size)?;
                 parts.push(width);
                 start = i + 1;
             }
         }
-        parts.push(parse_edge_length(&token[start..], font_size).unwrap_or(0.0));
+        parts.push(border_width(&token[start..], font_size)?);
     }
     match parts.len() {
         1 => Some(Edges::all(parts[0])),
@@ -761,7 +771,7 @@ pub(crate) fn parse_edges_shorthand(val: &str, font_size: f32) -> Option<Edges> 
             left: parts[1],
             bottom: parts[2],
         }),
-        n if n >= 4 => Some(Edges {
+        4 => Some(Edges {
             top: parts[0],
             right: parts[1],
             bottom: parts[2],
@@ -771,44 +781,124 @@ pub(crate) fn parse_edges_shorthand(val: &str, font_size: f32) -> Option<Edges> 
     }
 }
 
-pub(crate) struct Stroke {
-    pub width: f32,
-    pub visible: bool,
-    pub color: Rgba,
+/// Keep specified widths while a side is hidden. Changing its style later
+/// reveals the stored width, independent of declaration order.
+pub(crate) fn apply_border_component(style: &mut ComputedStyle, prop: &str, val: &str) {
+    let mask = match prop {
+        "border-top-width" | "border-top-style" => 1,
+        "border-right-width" | "border-right-style" => 2,
+        "border-bottom-width" | "border-bottom-style" => 4,
+        "border-left-width" | "border-left-style" => 8,
+        "border-block-width" if style.writing_mode == WritingMode::HorizontalTb => 5,
+        "border-block-width" => 10,
+        _ => 15,
+    };
+    if prop.ends_with("-style") {
+        let mut values = [false; 4];
+        let mut n = 0;
+        for token in val.split_whitespace() {
+            if n == 4 || (n > 0 && mask != 15) {
+                return;
+            }
+            values[n] = match token.to_ascii_lowercase().as_str() {
+                "none" | "hidden" | "initial" | "unset" => true,
+                "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset"
+                | "outset" => false,
+                _ => return,
+            };
+            n += 1;
+        }
+        if n == 0 {
+            return;
+        }
+        if n == 1 {
+            values[1] = values[0];
+        }
+        if n < 3 {
+            values[2] = values[0];
+        }
+        if n < 4 {
+            values[3] = values[1];
+        }
+        let hidden = values
+            .into_iter()
+            .enumerate()
+            .fold(0, |bits, (i, hide)| bits | ((hide as u8) << i));
+        style.hidden_border_edges = (style.hidden_border_edges & !mask) | (hidden & mask);
+    } else if mask == 15 {
+        let Some(widths) = parse_edges_shorthand(val, style.font_size) else {
+            return;
+        };
+        style.specified_border_widths = widths;
+    } else {
+        let Some(px) = border_width(val.trim(), style.font_size) else {
+            return;
+        };
+        let e = &mut style.specified_border_widths;
+        for (i, width) in [&mut e.top, &mut e.right, &mut e.bottom, &mut e.left]
+            .into_iter()
+            .enumerate()
+        {
+            if mask & (1 << i) != 0 {
+                *width = px;
+            }
+        }
+    }
+    let e = &mut style.border;
+    let specified = style.specified_border_widths;
+    for (i, (edge, width)) in [
+        (&mut e.top, specified.top),
+        (&mut e.right, specified.right),
+        (&mut e.bottom, specified.bottom),
+        (&mut e.left, specified.left),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if mask & (1 << i) != 0 {
+            *edge = if style.hidden_border_edges & (1 << i) == 0 {
+                width
+            } else {
+                0.
+            };
+        }
+    }
 }
 
-pub(crate) fn parse_stroke(
+fn stroke_keyword(value: &str) -> Option<&'static str> {
+    [
+        "none", "hidden", "solid", "dashed", "dotted", "double", "groove", "ridge", "inset",
+        "outset",
+    ]
+    .into_iter()
+    .find(|&keyword| keyword == value)
+}
+
+struct Stroke {
+    pub width: f32,
+    line_style: &'static str,
+    color: Option<Rgba>,
+}
+
+fn parse_stroke(
     val: &str,
     font_size: f32,
     current_color: (u8, u8, u8),
     inherited_color: (u8, u8, u8),
 ) -> Option<Stroke> {
     let mut width = None;
-    let mut visible = None;
+    let mut line_style = None;
     let mut color = None;
     for token in tokenize_paren_aware(val) {
         let lower = token.to_ascii_lowercase();
-        let line_style = match lower.as_str() {
-            "none" | "hidden" => Some(false),
-            "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset" => {
-                Some(true)
-            }
-            _ => None,
-        };
-        if let Some(show) = line_style {
-            if visible.replace(show).is_some() {
+        if let Some(keyword) = stroke_keyword(&lower) {
+            if line_style.replace(keyword).is_some() {
                 return None;
             }
             continue;
         }
-        let length = match lower.as_str() {
-            "thin" => Some(1.0),
-            "medium" => Some(3.0),
-            "thick" => Some(5.0),
-            _ => parse_length_fs(&token, font_size),
-        };
-        if let Some(px) = length {
-            if px < 0.0 || width.replace(px).is_some() {
+        if let Some(px) = border_width(&token, font_size) {
+            if width.replace(px).is_some() {
                 return None;
             }
             continue;
@@ -818,15 +908,92 @@ pub(crate) fn parse_stroke(
             return None;
         }
     }
-    if width.is_none() && visible.is_none() && color.is_none() {
+    if width.is_none() && line_style.is_none() && color.is_none() {
         return None;
     }
-    let (r, g, b) = current_color;
     Some(Stroke {
         width: width.unwrap_or(3.),
-        visible: visible == Some(true),
-        color: color.unwrap_or(Rgba { r, g, b, a: 255 }),
+        line_style: line_style.unwrap_or("none"),
+        color,
     })
+}
+
+pub(crate) fn apply_outline(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    prop: &str,
+    val: &str,
+    current: (u8, u8, u8),
+    inherited: (u8, u8, u8),
+) {
+    let lower = val.trim().to_ascii_lowercase();
+    let value = lower.as_str();
+    match prop {
+        "outline" => {
+            let (width, line, color) = match value {
+                "initial" | "unset" => (3., "none", None),
+                "inherit" => (
+                    parent.outline_width,
+                    parent.outline_style,
+                    parent.outline_color,
+                ),
+                _ => {
+                    let Some(stroke) = parse_stroke(value, style.font_size, current, inherited)
+                    else {
+                        return;
+                    };
+                    (stroke.width, stroke.line_style, stroke.color)
+                }
+            };
+            style.outline_width = width;
+            style.outline_style = line;
+            style.outline_color = color;
+        }
+        "outline-width" => {
+            style.outline_width = match value {
+                "initial" | "unset" => 3.,
+                "inherit" => parent.outline_width,
+                _ => {
+                    let Some(width) = border_width(value, style.font_size) else {
+                        return;
+                    };
+                    width
+                }
+            }
+        }
+        "outline-style" => {
+            style.outline_style = match value {
+                "initial" | "unset" => "none",
+                "inherit" => parent.outline_style,
+                "auto" => "auto",
+                _ => {
+                    let Some(keyword) = stroke_keyword(value) else {
+                        return;
+                    };
+                    keyword
+                }
+            }
+        }
+        "outline-color" => {
+            style.outline_color = match value {
+                "initial" | "unset" | "currentcolor" => None,
+                "inherit" => parent.outline_color,
+                _ => {
+                    let Some(c) = parse_border_color(value, current, inherited) else {
+                        return;
+                    };
+                    Some(c)
+                }
+            }
+        }
+        _ => return,
+    }
+    let (r, g, b) = current;
+    style.outline = (style.outline_width > 0. && !matches!(style.outline_style, "none" | "hidden"))
+        .then_some((
+            style.outline_width,
+            style.outline_color.unwrap_or(Rgba { r, g, b, a: 255 }),
+        ));
 }
 
 /// Apply a border shorthand only after validating all its components.
@@ -839,12 +1006,15 @@ pub(crate) fn apply_border_shorthand(
 ) {
     let Some(Stroke {
         width: specified,
-        visible,
+        line_style,
         color,
     }) = parse_stroke(val, style.font_size, current_color, inherited_color)
     else {
         return;
     };
+    let visible = !matches!(line_style, "none" | "hidden");
+    let (r, g, b) = current_color;
+    let color = color.unwrap_or(Rgba { r, g, b, a: 255 });
     // Omitted style resets to none, even over an existing UA border. A visible
     // style without an explicit width gets the initial width (medium).
     let mask = match side {

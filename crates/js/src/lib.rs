@@ -6781,6 +6781,55 @@ mod tests {
     }
 
     #[test]
+    fn transition_uses_controls_written_after_last_style_flush() {
+        let doc = html::parse("<body><div></div></body>");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const el=document.querySelector('div');
+            el.style.clear='initial';
+            getComputedStyle(el).clear;
+            el.style.transitionDuration='100s';
+            el.style.transitionDelay='-50s';
+            el.style.transitionTimingFunction='steps(1, end)';
+            el.style.transitionProperty='all';
+            el.style.transitionBehavior='allow-discrete';
+            el.style.clear='both';
+            [el.style.clear, getComputedStyle(el).clear].join('|')
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("both|none"));
+    }
+
+    #[test]
+    fn discrete_transitions_require_opt_in_and_switch_at_half_time() {
+        let doc = html::parse("<style>div{transition:clear 1s linear allow-discrete, float 1s linear}</style><body><div></div></body>");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const el=document.querySelector('div');
+            void el.offsetWidth;
+            el.style.clear='both';
+            el.style.float='left';
+            const list=el.getAnimations();
+            const a=list[0];
+            a.pause();
+            a.currentTime=499;
+            const first=getComputedStyle(el).clear;
+            a.currentTime=500;
+            [list.length,first,getComputedStyle(el).clear].join('|')
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("1|none|both"));
+    }
+
+    #[test]
     fn inline_css_transitions_can_be_sought_without_rewriting_the_destination() {
         let doc = html::parse("<style>div{transition: width 1s linear, transform 2s linear; width:10px; transform:translateX(4px)}</style><body><div></div></body>");
         let (_,out)=run_with_dom(doc,vec![r#"

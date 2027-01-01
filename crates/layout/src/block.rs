@@ -914,6 +914,7 @@ fn layout_block_children_with_floats(
                     definite_height: definite_cb_height,
                     fit_button: child.style.is_button && (block || flex_or_grid),
                 };
+                let full = containing;
                 let mut containing = containing;
                 if (flex_or_grid || (block && independent)) && !floats.is_empty() {
                     avoid_floats(child, &mut containing, &floats, styles);
@@ -926,7 +927,22 @@ fn layout_block_children_with_floats(
                     layout_block_beside_floats(
                         child, containing, ctx, styles, measurer, adjacent, basis,
                     )
-                })
+                });
+                // Auto margins are resolved in the available band, but CSSOM
+                // reports the distance to the containing block's edge.
+                if containing.width < full.width {
+                    if let Some(cs) = style_of(child, styles) {
+                        let auto = cs.margin_auto;
+                        if let Some(used) = &mut child.used_margins {
+                            if auto[3] {
+                                used[3] += containing.x - full.x;
+                            }
+                            if auto[1] {
+                                used[1] += full.x + full.width - containing.x - containing.width;
+                            }
+                        }
+                    }
+                }
             }
             BoxContent::Image(_) | BoxContent::Widget(_) => {
                 layout_replaced_block(child, containing, styles)
@@ -1454,7 +1470,8 @@ fn avoid_floats(
 ) {
     let d = &child.dimensions;
     let edges = d.padding.left + d.padding.right + d.border.left + d.border.right;
-    let width = resolved_width(child, styles, area.width).unwrap_or(0.);
+    let specified = resolved_width(child, styles, area.width);
+    let width = specified.unwrap_or(0.);
     let content = if box_sizing_of(child, styles) == style::BoxSizing::BorderBox {
         (width - edges).max(0.)
     } else {
@@ -1470,7 +1487,9 @@ fn avoid_floats(
         if left <= area.x && right >= area.x + area.width {
             return;
         }
-        if end > start && end - start >= required {
+        // A definite zero-width border box fits even where floats touch.
+        // An auto width still needs a positive layout opportunity.
+        if (end > start || specified.is_some()) && end - start >= required {
             area.x = start - d.margin.left;
             area.width = end - start + d.margin.left + d.margin.right;
             return;

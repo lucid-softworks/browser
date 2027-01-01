@@ -2528,14 +2528,8 @@ impl Engine {
             let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
                 return None;
             };
-            let mut node = &cache.root;
-            for _ in 0..3 {
+            for node in canvas_boxes(&cache.root, doc) {
                 if let Some(nid) = node.node {
-                    if let dom::NodeData::Element(el) = &doc.get(nid).data {
-                        if !matches!(el.tag.as_str(), "html" | "body") {
-                            break;
-                        }
-                    }
                     if targets
                         .iter()
                         .any(|(n, _, _)| *n == layout::BoxOrigin::Element(nid))
@@ -2545,10 +2539,6 @@ impl Engine {
                     if node.style.background_color.is_some() && node.style.background_alpha != 0 {
                         break;
                     }
-                }
-                match node.children.first() {
-                    Some(c) => node = c,
-                    None => break,
                 }
             }
             None
@@ -2953,9 +2943,13 @@ impl Engine {
         // A loaded HTML page paints on a real document canvas (white by default, or the html/body
         // background). The splash / non-HTML / error states (no layout tree) keep the chrome gradient.
         match (&self.state, &self.layout_cache) {
-            (LoadState::Loaded { .. }, Some(cache)) => {
-                let background =
-                    page_background(&cache.root, cache.root_scheme_dark, self.transparent_canvas);
+            (LoadState::Loaded { doc, .. }, Some(cache)) => {
+                let background = page_background(
+                    &cache.root,
+                    doc.as_ref(),
+                    cache.root_scheme_dark,
+                    self.transparent_canvas,
+                );
                 fb = Framebuffer::page_reusing(dw, dh, background, pixels, self.gpu_paint);
                 // Then the propagated root/body background image (CSS background propagation), at the
                 // canvas origin, scrolled with the page.

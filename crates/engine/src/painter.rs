@@ -369,6 +369,7 @@ fn ellipsize(
     font: &dyn GlyphRasterizer,
     px: f32,
     spacing: f32,
+    word_spacing: f32,
 ) -> String {
     let mut width = font.advance('…', px);
     let mut previous = None;
@@ -377,7 +378,13 @@ fn ellipsize(
             if let Some(left) = previous {
                 width += font.kerning(left, ch, px);
             }
-            width += font.advance(ch, px) + spacing;
+            width += font.advance(ch, px)
+                + spacing
+                + if matches!(ch, ' ' | '\u{a0}') {
+                    word_spacing
+                } else {
+                    0.
+                };
             previous = Some(ch);
         }
         if width > available {
@@ -1049,7 +1056,13 @@ pub(crate) fn paint_box_opacity(
                             if i == cs {
                                 hx0 = pen;
                             }
-                            pen += font.advance(ch, fs) + ls;
+                            pen += font.advance(ch, fs)
+                                + ls
+                                + if matches!(ch, ' ' | '\u{a0}') {
+                                    b.style.word_spacing * scale
+                                } else {
+                                    0.
+                                };
                             if i + 1 == ce {
                                 break;
                             }
@@ -1101,7 +1114,16 @@ pub(crate) fn paint_box_opacity(
                 // continue to use the original text and its full advance.
                 let shortened = ellipsis_end
                     .filter(|end| dx + content.width * sx > *end)
-                    .map(|end| ellipsize(s, end - dx, &font, fs, b.style.letter_spacing * scale));
+                    .map(|end| {
+                        ellipsize(
+                            s,
+                            end - dx,
+                            &font,
+                            fs,
+                            b.style.letter_spacing * scale,
+                            b.style.word_spacing * scale,
+                        )
+                    });
                 // Hard-edged shadows share the run's glyphs and advances.
                 // Blurred layers require a separate mask compositor.
                 if let Some(layers) = &b.style.text_shadows {
@@ -1123,6 +1145,7 @@ pub(crate) fn paint_box_opacity(
                             font.synthetic_bold(),
                             b.style.italic,
                             b.style.letter_spacing * scale,
+                            b.style.word_spacing * scale,
                             None,
                         );
                     }
@@ -1138,6 +1161,7 @@ pub(crate) fn paint_box_opacity(
                     font.synthetic_bold(),
                     b.style.italic,
                     b.style.letter_spacing * scale,
+                    b.style.word_spacing * scale,
                     text_background,
                 );
                 let run_w = (end_x - x).max(0.0);
@@ -2747,31 +2771,45 @@ pub(crate) fn paint_box_shadow(
     }
 }
 
-/// A simple computed vertical gradient — proof the pixels came from our code.
-/// The page canvas background. CSS "background propagation": the canvas takes the root element's
-/// (`<html>`) background; if that's transparent, the `<body>`'s background propagates up. Defaults
-/// to white when neither sets one. Walks the first-child chain (html → body) so it never picks up a
-/// content element's background.
+/// Stacking can put positioned descendants ahead of the document element
+/// or body in paint order. Only the actual root and body can propagate.
+pub(crate) fn canvas_boxes<'a>(
+    root: &'a layout::LayoutBox,
+    doc: &dom::Document,
+) -> impl Iterator<Item = &'a layout::LayoutBox> {
+    let element = |b: &layout::LayoutBox, name: &str, parent: dom::NodeId| {
+        b.node.is_some_and(|id| {
+            let node = doc.get(id);
+            node.parent == Some(parent)
+                && matches!(&node.data, dom::NodeData::Element(el) if el.tag.eq_ignore_ascii_case(name))
+        })
+    };
+    let html = root
+        .children
+        .iter()
+        .find(|b| element(b, "html", doc.root()));
+    let body = html.and_then(|h| {
+        let id = h.node?;
+        h.children.iter().find(|b| element(b, "body", id))
+    });
+    html.into_iter().chain(body)
+}
+
 pub(crate) fn page_background(
     root: &layout::LayoutBox,
+    doc: Option<&dom::Document>,
     root_scheme_dark: bool,
     transparent: bool,
 ) -> Color {
-    // In forced colors mode the viewport background comes only from the root element (`<html>`) —
-    // `<body>`'s background (and its `forced-color-adjust`) does NOT propagate to the viewport — and
-    // defaults to Canvas (white) otherwise.
     let forced = style::forced_colors_active();
-    let mut node = root;
-    for _ in 0..3 {
-        if let Some((r, g, b)) = node.style.background_color {
-            return Color::rgb(r, g, b);
-        }
-        if forced {
-            break;
-        }
-        match node.children.first() {
-            Some(c) => node = c,
-            None => break,
+    if let Some(doc) = doc {
+        for node in canvas_boxes(root, doc) {
+            if let Some((r, g, b)) = node.style.background_color {
+                return Color::rgb(r, g, b);
+            }
+            if forced {
+                break;
+            }
         }
     }
     if forced {

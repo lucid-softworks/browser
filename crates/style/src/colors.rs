@@ -135,6 +135,36 @@ pub fn parse_rgba_ctx(val: &str, current: (u8, u8, u8), inherited: (u8, u8, u8))
     parse_named_color(&lower).map(|(r, g, b)| Rgba { r, g, b, a: 255 })
 }
 
+/// CSSOM serializes hex and absolute numeric RGB colors as sRGB. Preserve
+/// keywords, substitutions, relative channels and math for their own serializers.
+pub fn serialize_legacy_rgb(value: &str) -> Option<String> {
+    let color = if let Some(hex) = value.strip_prefix('#') {
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        parse_hex_alpha(hex)?
+    } else {
+        let (name, args) = value.split_once('(')?;
+        if !name.eq_ignore_ascii_case("rgb") && !name.eq_ignore_ascii_case("rgba") {
+            return None;
+        }
+        let args = args.strip_suffix(')')?;
+        if !args
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_whitespace() || b"+-.,/%eE".contains(&b))
+        {
+            return None;
+        }
+        let (r, g, b) = parse_color_function("rgb", args)?;
+        let a = parse_func_alpha(args).unwrap_or(255);
+        Rgba { r, g, b, a }
+    };
+    Some(crate::computed_style::rgba_str(
+        (color.r, color.g, color.b),
+        color.a,
+    ))
+}
+
 /// Extract the alpha byte from a functional color's argument body (between the parens). Looks for
 /// either a `/ <alpha>` segment or a 4th comma/space-separated component. `None` if no alpha.
 pub(crate) fn parse_func_alpha(inner: &str) -> Option<u8> {

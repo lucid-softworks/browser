@@ -16,6 +16,7 @@ impl LayoutBox {
             s.font_size,
             s.font_weight,
             s.letter_spacing,
+            s.word_spacing,
             s.font_family.as_deref(),
         );
         Some(f32::from(cols) * advance.max(0.0))
@@ -222,6 +223,7 @@ pub(crate) fn intrinsic_width_for(
                 s.font_size,
                 s.font_weight,
                 s.letter_spacing,
+                s.word_spacing,
                 s.font_family.as_deref(),
             )
         };
@@ -322,6 +324,7 @@ pub(crate) fn intrinsic_width_for(
                             s.font_size,
                             s.font_weight,
                             s.letter_spacing,
+                            s.word_spacing,
                             s.font_family.as_deref(),
                         )
                     }
@@ -362,10 +365,13 @@ pub(crate) fn intrinsic_width_for(
         }
     }
 
-    // A row group sized independently (e.g. as a flex item) contains rows
-    // whose cells sit side by side. Reserve each column's widest contribution.
-    if crate::table::wraps_rows(boxx, styles) {
-        return edges + crate::table::row_group_width(boxx, styles, measurer);
+    // A shrink-to-fit ancestor needs the sum of column contributions,
+    // even when the rows sit inside separate row groups.
+    if style_of(boxx, styles).is_some_and(|s| {
+        s.display == style::Display::Table || s.display_detail == Some("inline-table")
+    }) || crate::table::wraps_rows(boxx, styles)
+    {
+        return edges + crate::table::intrinsic_grid_width(boxx, styles, measurer, minimum);
     }
 
     // Forced breaks separate independent max-content contributions. Soft
@@ -400,6 +406,7 @@ fn intrinsic_line_width(
             s.font_size,
             s.font_weight,
             s.letter_spacing,
+            s.word_spacing,
             s.font_family.as_deref(),
         )
     };

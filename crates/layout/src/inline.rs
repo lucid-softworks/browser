@@ -6,12 +6,10 @@ use std::rc::Rc;
 // Inline layout (line boxes + text wrapping)
 // ---------------------------------------------------------------------------------------------
 
-/// Whether `c` is a whitespace character at which a line may break (so word-splitting separates on
-/// it). Unicode whitespace qualifies EXCEPT the non-breaking spaces — `&nbsp;` (U+00A0), narrow
-/// NBSP (U+202F), figure space (U+2007), and ZWNBSP/BOM (U+FEFF) — which stay glued into their word
-/// and contribute width, per CSS white-space processing.
-fn is_breaking_space(c: char) -> bool {
-    c.is_whitespace() && !matches!(c, '\u{00A0}' | '\u{202F}' | '\u{2007}' | '\u{FEFF}')
+/// CSS white-space processing only collapses document spaces, tabs and
+/// segment breaks. Fixed-width Unicode spaces must retain their advances.
+fn is_collapsible_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
 /// Lay out the inline/text children of `boxx` into line boxes, replacing `boxx.children` with a
@@ -177,6 +175,7 @@ pub(crate) fn layout_inline_children(
             s.font_size,
             s.font_weight,
             s.letter_spacing,
+            s.word_spacing,
             s.font_family.as_deref(),
         )
     };
@@ -254,6 +253,7 @@ pub(crate) fn layout_inline_children(
                 style.font_size,
                 style.font_weight,
                 style.letter_spacing,
+                style.word_spacing,
                 style.font_family.as_deref(),
             )
         });
@@ -415,9 +415,12 @@ pub(crate) fn layout_inline_children(
     // along physical Y (the inline axis). The element's physical width becomes the block size (Σ line
     // heights) and its physical height the inline size (longest line). One `Text` box is emitted per
     // line as a vertical strip, which is enough for the box-geometry the tests assert.
+    // Zero is a valid computed line height. Glyphs may overflow the line
+    // box without pushing the next line down by a fallback font metric.
+    let zero_strut = boxx.style.line_height == Some(0.);
     if vertical {
         let line_h = |l: &PlacedLine| -> f32 {
-            if l.height > 0.0 {
+            if l.height > 0.0 || zero_strut {
                 l.height
             } else {
                 measurer.line_height(
@@ -498,7 +501,7 @@ pub(crate) fn layout_inline_children(
         };
         // The line advance is the tallest item's preferred line-height (its computed
         // `line-height` if set, else the font metric — both already folded into `line.height`).
-        let lh = if line.height > 0.0 {
+        let lh = if line.height > 0.0 || zero_strut {
             line.height
         } else {
             measurer.line_height(line_font, None)
@@ -585,6 +588,7 @@ pub(crate) fn layout_inline_children(
                     run_fs,
                     r.style.font_weight,
                     ls,
+                    r.style.word_spacing,
                     r.style.font_family.as_deref(),
                 );
                 let mut tb =
@@ -815,16 +819,20 @@ fn joined_text<'a>(words: impl Iterator<Item = (&'a str, bool)>) -> String {
     out
 }
 
-/// Advance width of a text run including `letter-spacing` (added once per character).
+/// Advance width of a text run including per-character and inter-word spacing.
 pub(crate) fn run_width(
     measurer: &dyn TextMeasurer,
     text: &str,
     px: f32,
     weight: f32,
     letter_spacing: f32,
+    word_spacing: f32,
     family: Option<&str>,
 ) -> f32 {
-    let base = measurer.text_width(text, px, weight, family);
+    let mut base = measurer.text_width(text, px, weight, family);
+    if word_spacing != 0. {
+        base += word_spacing * text.matches([' ', '\u{a0}']).count() as f32;
+    }
     if letter_spacing != 0.0 {
         base + letter_spacing * text.chars().count() as f32
     } else {
@@ -967,6 +975,7 @@ fn balanced_width(items: &[InlineItem], width: f32, measurer: &dyn TextMeasurer)
                 style.font_size,
                 style.font_weight,
                 style.letter_spacing,
+                style.word_spacing,
                 style.font_family.as_deref(),
             )
         } else {
@@ -1027,6 +1036,7 @@ impl InlineItem {
                     style.font_size,
                     style.font_weight,
                     style.letter_spacing,
+                    style.word_spacing,
                     style.font_family.as_deref(),
                 );
                 let lh = style.line_height.unwrap_or_else(|| {
@@ -1138,6 +1148,7 @@ fn nowrap_width(items: &[InlineItem], measurer: &dyn TextMeasurer) -> Option<f32
                 style.font_size,
                 style.font_weight,
                 style.letter_spacing,
+                style.word_spacing,
                 style.font_family.as_deref(),
             );
         }
@@ -1312,7 +1323,7 @@ fn collect_inline_items(
                     // `split_whitespace`.
                     let start = out.len();
                     // A text-node boundary (for example a comment) is not whitespace.
-                    let separated = text.starts_with(is_breaking_space)
+                    let separated = text.starts_with(is_collapsible_space)
                         || matches!(
                             out.last(),
                             Some(InlineItem::Word {
@@ -1320,7 +1331,7 @@ fn collect_inline_items(
                                 ..
                             })
                         );
-                    for word in text.split(is_breaking_space).filter(|w| !w.is_empty()) {
+                    for word in text.split(is_collapsible_space).filter(|w| !w.is_empty()) {
                         // A word is the atomic unit the line-filling loop wraps between, so any
                         // break opportunity *inside* it has to be expressed by emitting several
                         // words. Ideographic text has no spaces and would otherwise be one
@@ -1349,7 +1360,7 @@ fn collect_inline_items(
                     if text.ends_with('\u{200b}') {
                         spans.soft_breaks.insert(out.len());
                     }
-                    if text.ends_with(is_breaking_space) {
+                    if text.ends_with(is_collapsible_space) {
                         if let Some(InlineItem::Word { ends_space, .. }) = out[start..].last_mut() {
                             *ends_space = true;
                         }
@@ -1562,9 +1573,9 @@ fn collect_word_runs(
                 // the whole run. Sizing that consults min-content (grid, flex, tables) depends on
                 // this matching.
                 let start = out.len();
-                let separated =
-                    text.starts_with(is_breaking_space) || out.last().is_some_and(|w| w.ends_space);
-                for word in text.split(is_breaking_space).filter(|w| !w.is_empty()) {
+                let separated = text.starts_with(is_collapsible_space)
+                    || out.last().is_some_and(|w| w.ends_space);
+                for word in text.split(is_collapsible_space).filter(|w| !w.is_empty()) {
                     for (i, seg) in crate::linebreak::segments(word, child.style.word_break)
                         .into_iter()
                         .enumerate()
@@ -1580,10 +1591,10 @@ fn collect_word_runs(
                     }
                 }
                 if let Some(last) = out[start..].last_mut() {
-                    last.ends_space = text.ends_with(is_breaking_space);
+                    last.ends_space = text.ends_with(is_collapsible_space);
                 }
                 if !text.is_empty() {
-                    can_join = !text.ends_with(is_breaking_space);
+                    can_join = !text.ends_with(is_collapsible_space);
                 }
             }
             BoxContent::Inline if descend(child) => {

@@ -3035,6 +3035,7 @@ pub(crate) fn draw_run(
         bold,
         italic,
         letter_spacing,
+        0.,
         None,
     )
 }
@@ -3051,6 +3052,7 @@ pub(crate) fn draw_run_with_fill(
     bold: bool,
     italic: bool,
     letter_spacing: f32,
+    word_spacing: f32,
     fill: Option<&dyn Fn(i32, i32) -> Color>,
 ) -> f32 {
     let mut pen = x;
@@ -3060,25 +3062,13 @@ pub(crate) fn draw_run_with_fill(
             pen += px + letter_spacing;
             return;
         }
-        let start = pen;
-        pen = draw_text_spaced(
-            fb,
-            font,
-            text,
-            start,
-            baseline_y,
-            px,
-            color,
-            italic,
-            letter_spacing,
-            fill,
-        );
-        if bold {
-            draw_text_spaced(
+        // Split only at spaced separators so shaping within words stays intact.
+        let mut draw_part = |text: &str, start: f32| {
+            let end = draw_text_spaced(
                 fb,
                 font,
                 text,
-                start + 1.,
+                start,
                 baseline_y,
                 px,
                 color,
@@ -3086,6 +3076,31 @@ pub(crate) fn draw_run_with_fill(
                 letter_spacing,
                 fill,
             );
+            if bold {
+                draw_text_spaced(
+                    fb,
+                    font,
+                    text,
+                    start + 1.,
+                    baseline_y,
+                    px,
+                    color,
+                    italic,
+                    letter_spacing,
+                    fill,
+                );
+            }
+            end
+        };
+        if word_spacing == 0. {
+            pen = draw_part(text, pen);
+        } else {
+            for part in text.split_inclusive([' ', '\u{a0}']) {
+                pen = draw_part(part, pen);
+                if part.ends_with([' ', '\u{a0}']) {
+                    pen += word_spacing;
+                }
+            }
         }
     });
     pen

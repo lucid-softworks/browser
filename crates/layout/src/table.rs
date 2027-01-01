@@ -97,23 +97,10 @@ fn collect_table_rows(
 
     // Drain the table's children so we can move cells out by value.
     let children = std::mem::take(&mut table.children);
-    // Direct cells and ordinary content need an anonymous row. Each run
-    // of non-cell siblings within that row shares one anonymous cell.
-    let mut row = Vec::new();
-    let mut loose = Vec::new();
-    let flush_cell = |row: &mut Vec<LayoutBox>, loose: &mut Vec<LayoutBox>| {
-        if !loose.is_empty() {
-            row.push(make_anonymous(std::mem::take(loose)));
-        }
-    };
+    let mut implicit = AnonymousRow::default();
     for child in children {
         let d = display_of(&child, styles);
         match d {
-            style::Display::TableCell => {
-                flush_cell(&mut row, &mut loose);
-                row.push(child);
-                continue;
-            }
             style::Display::TableRow
             | style::Display::TableHeaderGroup
             | style::Display::TableFooterGroup
@@ -122,21 +109,11 @@ fn collect_table_rows(
             | style::Display::TableColumn
             | style::Display::TableColumnGroup => {}
             _ => {
-                if !is_out_of_flow(&child, styles)
-                    && !matches!(&child.content,BoxContent::Text(text) if text.chars().all(|c| c.is_ascii_whitespace()))
-                {
-                    loose.push(child);
-                }
+                implicit.push(child, styles);
                 continue;
             }
         }
-        flush_cell(&mut row, &mut loose);
-        if !row.is_empty() {
-            bodies.push(TableRow {
-                cells: std::mem::take(&mut row),
-                ..Default::default()
-            });
-        }
+        implicit.finish(&mut bodies);
         match d {
             style::Display::TableRow => {
                 bodies.push(extract_cells(child, styles));
@@ -153,13 +130,7 @@ fn collect_table_rows(
             _ => {}
         }
     }
-    flush_cell(&mut row, &mut loose);
-    if !row.is_empty() {
-        bodies.push(TableRow {
-            cells: row,
-            ..Default::default()
-        });
-    }
+    implicit.finish(&mut bodies);
     let mut rows = headers;
     rows.append(&mut bodies);
     rows.append(&mut footers);
@@ -227,17 +198,61 @@ pub(crate) fn col_span_attr(col: &LayoutBox) -> usize {
     TABLE_SPANS.with(|t| t.borrow().get(&node).map(|(c, _)| (*c).max(1)).unwrap_or(1))
 }
 
-/// Append the `<tr>` rows found inside a row-group box (`thead`/`tbody`/`tfoot`) to `out`.
+/// CSS 2.1 §17.2.1. Misparented cells share an implicit row. Within a
+/// row, contiguous non-cell content shares a single anonymous cell.
+#[derive(Default)]
+struct AnonymousRow {
+    cells: Vec<LayoutBox>,
+    loose: Vec<LayoutBox>,
+}
+
+impl AnonymousRow {
+    fn flush_cell(&mut self) {
+        if !self.loose.is_empty() {
+            self.cells
+                .push(make_anonymous(std::mem::take(&mut self.loose)));
+        }
+    }
+
+    fn push(&mut self, child: LayoutBox, styles: &HashMap<dom::NodeId, style::ComputedStyle>) {
+        if is_out_of_flow(&child, styles) {
+            return;
+        }
+        if display_of(&child, styles) == style::Display::TableCell {
+            self.flush_cell();
+            self.cells.push(child);
+        } else if !matches!(&child.content, BoxContent::Text(text) if text.chars().all(|c| c.is_ascii_whitespace()))
+        {
+            self.loose.push(child);
+        }
+    }
+
+    fn finish(&mut self, rows: &mut Vec<TableRow>) {
+        self.flush_cell();
+        if !self.cells.is_empty() {
+            rows.push(TableRow {
+                cells: std::mem::take(&mut self.cells),
+                ..Default::default()
+            });
+        }
+    }
+}
+
 fn collect_group_rows(
     group: LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     out: &mut Vec<TableRow>,
 ) {
-    for row in group.children {
-        if style_of(&row, styles).map(|cs| cs.display) == Some(style::Display::TableRow) {
-            out.push(extract_cells(row, styles));
+    let mut implicit = AnonymousRow::default();
+    for child in group.children {
+        if display_of(&child, styles) == style::Display::TableRow {
+            implicit.finish(out);
+            out.push(extract_cells(child, styles));
+        } else {
+            implicit.push(child, styles);
         }
     }
+    implicit.finish(out);
 }
 
 /// Extract the cell boxes (`display: table-cell`) that are children of one `<tr>` box.
@@ -251,15 +266,15 @@ fn extract_cells(row: LayoutBox, styles: &HashMap<dom::NodeId, style::ComputedSt
         b,
         a: row.style.background_alpha,
     });
-    let cells = row
-        .children
-        .into_iter()
-        .filter(|c| style_of(c, styles).map(|cs| cs.display) == Some(style::Display::TableCell))
-        .map(|mut cell| {
-            cell.style.row_background = background;
-            cell
-        })
-        .collect();
+    let mut contents = AnonymousRow::default();
+    for child in row.children {
+        contents.push(child, styles);
+    }
+    contents.flush_cell();
+    let mut cells = contents.cells;
+    for cell in &mut cells {
+        cell.style.row_background = background;
+    }
     TableRow { cells, min_height }
 }
 
@@ -317,6 +332,7 @@ fn nested_table_floor(
                                 s.font_size,
                                 s.font_weight,
                                 s.letter_spacing,
+                                s.word_spacing,
                                 s.font_family.as_deref(),
                             ),
                     );
@@ -368,6 +384,7 @@ pub(crate) fn cell_min_content_width(
             w.style.font_size,
             w.style.font_weight,
             w.style.letter_spacing,
+            w.style.word_spacing,
             w.style.font_family.as_deref(),
         );
         max_word = max_word.max(run);
@@ -572,29 +589,68 @@ pub(crate) fn wraps_rows(
         | style::Display::TableHeaderGroup
         | style::Display::TableFooterGroup => true,
         style::Display::Block => {
-            let mut rows = item
-                .children
-                .iter()
-                .filter(|child| !is_out_of_flow(child, styles))
-                .peekable();
-            rows.peek().is_some()
-                && rows.all(|child| display_of(child, styles) == style::Display::TableRow)
+            let mut has_grid = false;
+            for child in &item.children {
+                if is_out_of_flow(child, styles) {
+                    continue;
+                }
+                match display_of(child, styles) {
+                    style::Display::TableCaption => {}
+                    style::Display::TableRow
+                    | style::Display::TableRowGroup
+                    | style::Display::TableHeaderGroup
+                    | style::Display::TableFooterGroup
+                    | style::Display::TableColumn
+                    | style::Display::TableColumnGroup
+                    | style::Display::TableCell => has_grid = true,
+                    _ => return false,
+                }
+            }
+            has_grid
         }
         _ => false,
     }
 }
 
-/// Row groups used as independent items need the same column and span
-/// accounting as the final table layout. Preserve the original tree for it.
-pub(crate) fn row_group_width(
+/// Measure the same column grid as final layout without draining the original tree.
+pub(crate) fn intrinsic_grid_width(
     group: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
+    minimum: bool,
 ) -> f32 {
     let rows = collect_table_rows(&mut group.clone(), styles);
     let (cells, count) = position_cells(rows);
     let (min, pref) = column_widths(&cells, count, styles, measurer);
-    min.into_iter().zip(pref).map(|(a, b)| a.max(b)).sum()
+    let columns = collect_col_widths(group, styles);
+    let spacing = style_of(group, styles)
+        .filter(|s| count > 0 && s.border_collapse != style::BorderCollapse::Collapse)
+        .map_or(0., |s| s.border_spacing.max(0.) * (count + 1) as f32);
+    let tracks = min
+        .into_iter()
+        .zip(pref)
+        .enumerate()
+        .map(|(i, (min, pref))| {
+            let width = if minimum { min } else { min.max(pref) };
+            width.max(columns.get(i).copied().flatten().unwrap_or_default())
+        })
+        .sum::<f32>();
+    // A caption belongs to the table wrapper. Its outer width competes
+    // with the grid instead of forming a column.
+    group
+        .children
+        .iter()
+        .filter(|child| display_of(child, styles) == style::Display::TableCaption)
+        .map(|caption| {
+            let margins = caption.dimensions.margin;
+            let width = if minimum {
+                cell_min_content_width(caption, styles, measurer)
+            } else {
+                intrinsic_width(caption, styles, measurer)
+            };
+            width + margins.left + margins.right
+        })
+        .fold(tracks + spacing, f32::max)
 }
 
 // At final placement the column width is unchanged. Static content can
@@ -651,10 +707,16 @@ pub(crate) fn layout_table(
 
     // Border model. In the SEPARATE model, `border-spacing` opens a gap between adjacent cells (and
     // a margin between the cells and the table edge). In the COLLAPSE model cells are flush (no
-    // spacing) and adjacent borders resolve to a single shared line (drawn by the painter). We thread
-    // a single `spacing` scalar (0 when collapsed) through the column/row offset maths so the
-    // geometry adapts; the painter reads `border_collapse` off each cell to draw single lines.
+    // spacing) and adjacent borders resolve to a single shared line (drawn by the painter).
     let collapsed = table_cs.border_collapse == style::BorderCollapse::Collapse;
+    let row_spacing = if collapsed {
+        0.
+    } else {
+        table_cs
+            .border_spacing_y
+            .unwrap_or(table_cs.border_spacing)
+            .max(0.)
+    };
     let spacing = if collapsed {
         0.0
     } else {
@@ -711,7 +773,7 @@ pub(crate) fn layout_table(
         return h
             + row_h.iter().sum::<f32>()
             + if num_rows > 0 {
-                spacing * (num_rows + 1) as f32
+                row_spacing * (num_rows + 1) as f32
             } else {
                 0.0
             };
@@ -970,7 +1032,7 @@ pub(crate) fn layout_table(
     // content height (set by `layout_block` for a `height`-constrained table; 0 when auto), so the
     // extra space above what the content needs is shared evenly across the rows — letting cells fill
     // a `height: 100px` table instead of shrinking to their content.
-    let rows_total = row_h.iter().sum::<f32>() + spacing * (num_rows as f32 + 1.0);
+    let rows_total = row_h.iter().sum::<f32>() + row_spacing * (num_rows as f32 + 1.0);
     if num_rows > 0 && content.height > rows_total + 0.5 {
         let per = (content.height - rows_total) / num_rows as f32;
         for h in row_h.iter_mut() {
@@ -981,10 +1043,10 @@ pub(crate) fn layout_table(
     // Row y offsets. Like columns, each row is preceded by `spacing` in the separated model (with a
     // leading `spacing` above row 0); collapsed → flush. `row_y[r]` is row r's top.
     let mut row_y = vec![0.0f32; num_rows + 1];
-    let mut y = spacing;
+    let mut y = row_spacing;
     for r in 0..num_rows {
         row_y[r] = y;
-        y += row_h[r] + spacing;
+        y += row_h[r] + row_spacing;
     }
     row_y[num_rows] = y;
     let grid_h: f32 = y; // includes leading + trailing + inter-row spacing

@@ -90,12 +90,13 @@ impl Default for ComputedStyle {
             padding_pct: Edges::default(),
             border: Edges::default(),
             specified_border_widths: Edges::all(3.),
-            hidden_border_edges: 0,
+            hidden_border_edges: 0b1111,
             border_colors: None,
             border_color: (0, 0, 0), // initial border-color is currentColor (black)
             overflow_scrollport: false,
             border_collapse: BorderCollapse::Separate,
             border_spacing: 0.0,
+            border_spacing_y: None,
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::NoWrap,
             justify_content: JustifyContent::FlexStart,
@@ -137,6 +138,7 @@ impl Default for ComputedStyle {
             line_clamp: None,
             text_transform: TextTransform::None,
             letter_spacing: 0.0,
+            word_spacing: 0.0,
             text_indent: 0.0,
             white_space: WhiteSpace::Normal,
             word_break: WordBreak::Normal,
@@ -157,6 +159,9 @@ impl Default for ComputedStyle {
             background_position: (BgLen::Pct(0.0), BgLen::Pct(0.0)),
             box_shadows: Vec::new(),
             outline: None,
+            outline_width: 3.,
+            outline_color: None,
+            outline_style: "none",
             text_shadows: None,
             transform: None,
             transform_percent: [0.; 4],
@@ -593,6 +598,13 @@ impl ComputedStyle {
             .to_string(),
             "position-area" | "position-try-fallbacks" | "anchor-name" => "none".into(),
             "position-anchor" => "auto".into(),
+            "clear" => match self.clear {
+                Clear::None => "none",
+                Clear::Left => "left",
+                Clear::Right => "right",
+                Clear::Both => "both",
+            }
+            .to_string(),
             "float" => match self.float {
                 Float::None => "none",
                 Float::Left => "left",
@@ -646,8 +658,10 @@ impl ComputedStyle {
                     rgba_str((c.r,c.g,c.b),c.a)
                 } else {rgb_str(self.border_color)}
             },
-            // caret-color (auto) and outline-color (currentColor) resolve to the used color value.
-            "caret-color" | "outline-color" => rgb_str(self.color),
+            "caret-color" => rgb_str(self.color),
+            "outline-width" => px(self.outline.map_or(0., |(width, _)| width)),
+            "outline-style" => self.outline_style.to_owned(),
+            "outline-color" => self.outline_color.map_or_else(|| rgb_str(self.color), |c| rgba_str((c.r, c.g, c.b), c.a)),
             "color-scheme" => match self.color_scheme {
                 ColorScheme::Normal => "normal",
                 ColorScheme::Light => "light",
@@ -860,7 +874,10 @@ impl ComputedStyle {
                 BorderCollapse::Collapse => "collapse",
             }
             .to_string(),
-            "border-spacing" => px(self.border_spacing),
+            "border-spacing" => match self.border_spacing_y {
+                Some(y) if y != self.border_spacing => format!("{} {}",px(self.border_spacing),px(y)),
+                _ => px(self.border_spacing),
+            },
 
             // --- flex container ---
             "flex-direction" => match self.flex_direction {

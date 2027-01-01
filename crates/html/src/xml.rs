@@ -82,6 +82,7 @@ pub fn parse_xml(src: &str) -> Document {
     }];
     // The element stack (parents). When empty, new elements attach to the document root.
     let mut open: Vec<NodeId> = Vec::new();
+    let mut xhtml_entities = false;
 
     while p.i < p.b.len() {
         if p.starts_with(b"<?") {
@@ -110,7 +111,11 @@ pub fn parse_xml(src: &str) -> Document {
             continue;
         }
         if p.starts_with(b"<!") {
-            // DOCTYPE or other declaration — skip to the matching '>'.
+            // Recognize the public identifier locally, without fetching a DTD.
+            if p.starts_with(b"<!DOCTYPE") && open.is_empty() {
+                let end = p.find(b">").unwrap_or(p.b.len());
+                xhtml_entities = has_xhtml_entities(&p.slice(p.i + 9, end));
+            }
             p.skip_until(b">");
             continue;
         }
@@ -162,7 +167,7 @@ pub fn parse_xml(src: &str) -> Document {
                             p.skip_ws();
                             aval = p.read_attr_value();
                         }
-                        raw_attrs.push((aname, decode_entities(&aval)));
+                        raw_attrs.push((aname, decode_entities(&aval, xhtml_entities)));
                     }
                 }
             }
@@ -213,7 +218,7 @@ pub fn parse_xml(src: &str) -> Document {
         let text = p.slice(start, end);
         p.i = end;
         if let Some(&parent) = open.last() {
-            let decoded = decode_entities(&text);
+            let decoded = decode_entities(&text, xhtml_entities);
             // Skip whitespace-only text directly under the document root (between PIs/the root).
             doc.append_child(parent, NodeData::Text(decoded));
         }
@@ -329,8 +334,31 @@ fn split_qname(qname: &str) -> (Option<&str>, &str) {
     }
 }
 
+fn has_xhtml_entities(declaration: &str) -> bool {
+    let Some((root, rest)) = declaration.trim_start().split_once(char::is_whitespace) else {
+        return false;
+    };
+    let Some(public) = rest.trim_start().strip_prefix("PUBLIC") else {
+        return false;
+    };
+    let id = public.trim_start();
+    let Some(quote @ ('\'' | '"')) = id.chars().next() else {
+        return false;
+    };
+    root == "html"
+        && matches!(
+            id[1..].split_once(quote).map(|(name, _)| name),
+            Some(
+                "-//W3C//DTD XHTML 1.0 Strict//EN"
+                    | "-//W3C//DTD XHTML 1.0 Transitional//EN"
+                    | "-//W3C//DTD XHTML 1.0 Frameset//EN"
+                    | "-//W3C//DTD XHTML 1.1//EN"
+            )
+        )
+}
+
 /// Decode the XML predefined entities and numeric character references.
-fn decode_entities(s: &str) -> String {
+fn decode_entities(s: &str, xhtml: bool) -> String {
     if !s.contains('&') {
         return s.to_string();
     }
@@ -341,6 +369,16 @@ fn decode_entities(s: &str) -> String {
         if b[i] == b'&' {
             if let Some(semi) = s[i + 1..].find(';') {
                 let ent = &s[i + 1..i + 1 + semi];
+                if xhtml {
+                    if let Some((len, value)) = crate::entities::lookup(&b[i + 1..], false) {
+                        // XML always requires the semicolon, even for legacy names.
+                        if len == semi + 1 {
+                            out.push_str(value);
+                            i += 1 + len;
+                            continue;
+                        }
+                    }
+                }
                 let decoded = match ent {
                     "lt" => Some('<'),
                     "gt" => Some('>'),
@@ -392,6 +430,17 @@ const _ASSERT_NS: &[&str] = &[SVG_NS, XHTML_NS];
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xhtml_public_id_enables_complete_character_references() {
+        let doc = parse_xml(
+            r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "xhtml1-strict.dtd"><html title="&copy;">&nbsp;&nbsp &amp;</html>"#,
+        );
+        let html = doc.get(first_elem(&doc, doc.root()));
+        assert!(matches!(&html.data, NodeData::Element(el) if el.attrs["title"]=="©"));
+        assert!(matches!(&doc.get(html.children[0]).data, NodeData::Text(t) if t=="\u{a0}&nbsp &"));
+        assert_eq!(decode_entities("&nbsp;", false), "&nbsp;");
+    }
 
     #[test]
     fn comment_terminator_must_start_after_the_opener() {

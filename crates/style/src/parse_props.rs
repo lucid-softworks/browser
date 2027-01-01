@@ -216,7 +216,10 @@ pub(crate) fn parse_line_height(val: &str, font_size: f32) -> Option<f32> {
         return pt.trim().parse::<f32>().ok().map(|x| x * 4.0 / 3.0);
     }
     // Unitless: a multiple of the font size.
-    v.parse::<f32>().ok().map(|x| x * font_size)
+    v.parse::<f32>()
+        .ok()
+        .map(|x| x * font_size)
+        .or_else(|| parse_length_fs(&v, font_size))
 }
 
 /// Apply a `text-decoration`/`text-decoration-line` value: detect `underline` / `line-through` /

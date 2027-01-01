@@ -146,7 +146,7 @@ fn canonicalize_text_value(
             if value.starts_with("calc(") && value.contains('%') {
                 return value;
             }
-            if let Some(px_value) = eval_length(&value, style.font_size) {
+            if let Some(px_value) = parse_length_fs(&value, style.font_size) {
                 return if prop == "letter-spacing" && px_value == 0.0 {
                     "normal".to_string()
                 } else {
@@ -2972,7 +2972,7 @@ pub(crate) fn apply_declaration(
         },
         "float" => match val.trim().to_ascii_lowercase().as_str() {
             "inherit" => style.float = parent.float,
-            "none" => style.float = Float::None,
+            "none" | "initial" | "unset" => style.float = Float::None,
             "left" => style.float = Float::Left,
             "right" => style.float = Float::Right,
             // `inline-start`/`inline-end` map per the (LTR) writing mode we assume.
@@ -2981,7 +2981,8 @@ pub(crate) fn apply_declaration(
             _ => {}
         },
         "clear" => match val.trim().to_ascii_lowercase().as_str() {
-            "none" => style.clear = Clear::None,
+            "inherit" => style.clear = parent.clear,
+            "none" | "initial" | "unset" => style.clear = Clear::None,
             "left" => style.clear = Clear::Left,
             "right" => style.clear = Clear::Right,
             "both" => style.clear = Clear::Both,
@@ -3596,12 +3597,8 @@ pub(crate) fn apply_declaration(
         | "padding-inline-end" => apply_padding(style, prop, val),
 
         // --- Box model: border ---
-        "outline" => {
-            if let Some(stroke) = parse_stroke(val, style.font_size, current_color, inherited_color)
-            {
-                style.outline =
-                    (stroke.visible && stroke.width > 0.).then_some((stroke.width, stroke.color));
-            }
+        "outline" | "outline-width" | "outline-style" | "outline-color" => {
+            apply_outline(style, parent, prop, val, current_color, inherited_color)
         }
         "border" => {
             apply_border_shorthand(style, val, EdgeSide::All, current_color, inherited_color);
@@ -3619,67 +3616,18 @@ pub(crate) fn apply_declaration(
         "border-left" => {
             apply_border_shorthand(style, val, EdgeSide::Left, current_color, inherited_color)
         }
-        "border-style" | "border-width" => {
-            if prop == "border-style" {
-                let mut values = [false; 4];
-                let mut count = 0;
-                for token in val.split_whitespace() {
-                    if count == 4 {
-                        return;
-                    }
-                    values[count] = match token.to_ascii_lowercase().as_str() {
-                        "none" | "hidden" => true,
-                        "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset"
-                        | "outset" => false,
-                        _ => return,
-                    };
-                    count += 1;
-                }
-                if count == 0 {
-                    return;
-                }
-                if count == 1 {
-                    values[1] = values[0];
-                }
-                if count < 3 {
-                    values[2] = values[0];
-                }
-                if count < 4 {
-                    values[3] = values[1];
-                }
-                style.hidden_border_edges = values
-                    .into_iter()
-                    .enumerate()
-                    .fold(0, |mask, (i, hidden)| mask | ((hidden as u8) << i));
-            } else if let Some(e) = parse_edges_shorthand(val, style.font_size) {
-                style.specified_border_widths = e;
-            }
-            style.border = style.specified_border_widths;
-            for (i, edge) in [
-                &mut style.border.top,
-                &mut style.border.right,
-                &mut style.border.bottom,
-                &mut style.border.left,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if style.hidden_border_edges & (1 << i) != 0 {
-                    *edge = 0.;
-                }
-            }
-        }
-        "border-top-width" => set_edge(&mut style.border, EdgeSide::Top, val, style.font_size),
-        "border-right-width" => set_edge(&mut style.border, EdgeSide::Right, val, style.font_size),
-        "border-bottom-width" => {
-            set_edge(&mut style.border, EdgeSide::Bottom, val, style.font_size)
-        }
-        "border-left-width" => set_edge(&mut style.border, EdgeSide::Left, val, style.font_size),
-        "border-block-width" => {
-            if let Some(px) = parse_length_fs(val, style.font_size) {
-                style.border.top = px;
-                style.border.bottom = px;
-            }
+        "border-style"
+        | "border-width"
+        | "border-top-width"
+        | "border-right-width"
+        | "border-bottom-width"
+        | "border-left-width"
+        | "border-block-width"
+        | "border-top-style"
+        | "border-right-style"
+        | "border-bottom-style"
+        | "border-left-style" => {
+            apply_border_component(style, prop, val);
         }
         "border-color" => {
             // Split only at top-level whitespace so rgb() and color-mix() remain intact.
@@ -3741,11 +3689,27 @@ pub(crate) fn apply_declaration(
             };
         }
         "border-spacing" => {
-            // We model border-spacing as a single scalar (the first length; the row/col
-            // distinction is collapsed to one value — a documented simplification).
-            if let Some(v) = val.split_whitespace().next().and_then(parse_length) {
-                style.border_spacing = v.max(0.0);
-            }
+            let length =
+                |v: &str| parse_length_fs(v, style.font_size).filter(|n| n.is_finite() && *n >= 0.);
+            let (x, y) = match tokenize_paren_aware(val).as_slice() {
+                [v] if v == "inherit" || v == "unset" => {
+                    (parent.border_spacing, parent.border_spacing_y)
+                }
+                [v] if v == "initial" => (0., None),
+                [v] => {
+                    let Some(x) = length(v) else { return };
+                    (x, None)
+                }
+                [a, b] => {
+                    let (Some(x), Some(y)) = (length(a), length(b)) else {
+                        return;
+                    };
+                    (x, Some(y))
+                }
+                _ => return,
+            };
+            style.border_spacing = x;
+            style.border_spacing_y = y;
         }
 
         // --- Box model: width / height ---
@@ -3968,14 +3932,18 @@ pub(crate) fn apply_declaration(
             "math-auto" => style.text_transform = TextTransform::MathAuto,
             _ => {}
         },
-        "letter-spacing" => {
-            let v = val.trim().to_ascii_lowercase();
-            match v.as_str() {
-                "normal" | "initial" => style.letter_spacing = 0.,
-                "inherit" | "unset" => style.letter_spacing = parent.letter_spacing,
+        "letter-spacing" | "word-spacing" => {
+            let (spacing, inherited) = if prop == "letter-spacing" {
+                (&mut style.letter_spacing, parent.letter_spacing)
+            } else {
+                (&mut style.word_spacing, parent.word_spacing)
+            };
+            match val.trim().to_ascii_lowercase().as_str() {
+                "normal" | "initial" => *spacing = 0.,
+                "inherit" | "unset" => *spacing = inherited,
                 _ => {
                     if let Some(px) = parse_length_fs(val, style.font_size) {
-                        style.letter_spacing = px;
+                        *spacing = px;
                     }
                 }
             }
@@ -4239,6 +4207,21 @@ pub(crate) fn apply_declaration(
             }
         }
 
+        "counter-reset" | "counter-increment" => {
+            let value = val.trim();
+            if value.eq_ignore_ascii_case("inherit") {
+                if let Some(list) = parent.extra_properties.get(prop) {
+                    style.extra_properties.insert(prop.into(), list.clone());
+                } else {
+                    style.extra_properties.remove(prop);
+                }
+            } else if matches!(value, "initial" | "unset" | "none") {
+                style.extra_properties.remove(prop);
+            } else if crate::counters::operations(value, 0).is_some() {
+                style.extra_properties.insert(prop.into(), value.into());
+            }
+        }
+
         // --- generated content (only meaningful on ::before/::after pseudo-elements) ---
         // `attr(name)` references can't be resolved here (we lack the originating element), so they
         // are stored verbatim and resolved by the pseudo cascade via `resolve_content_attr`.
@@ -4249,6 +4232,9 @@ pub(crate) fn apply_declaration(
                 // An invalid substitution resets this non-inherited property.
                 style.content = None;
                 style.extra_properties.remove(prop);
+                return;
+            }
+            if !crate::counters::valid_content(value) {
                 return;
             }
             style.content = parse_content(value);

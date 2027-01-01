@@ -529,6 +529,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             .get("text-overflow")
             .is_some_and(|v| v == "ellipsis"),
         letter_spacing: cs.letter_spacing,
+        word_spacing: cs.word_spacing,
         line_height: cs.line_height,
         font_family: cs.font_family.as_deref().map(Box::from),
         // Only allocate the extras box when the element actually has a gradient/shadow/transform/
@@ -861,9 +862,11 @@ pub(crate) fn build_children(
         if let Some(parent) = parent_style {
             // Spaces between atomic inlines use the surrounding font.
             anon.style.font_size = parent.font_size;
+            anon.style.line_height = parent.line_height;
             anon.style.font_weight = parent.font_weight;
             anon.style.font_family = parent.font_family.as_deref().map(Box::from);
             anon.style.letter_spacing = parent.letter_spacing;
+            anon.style.word_spacing = parent.word_spacing;
             anon.style.white_space = parent.white_space;
         }
         anon
@@ -1579,6 +1582,7 @@ pub(crate) fn build_box(
                                 cs.font_size,
                                 cs.font_weight,
                                 cs.letter_spacing,
+                                cs.word_spacing,
                                 cs.font_family.as_deref(),
                             )
                         };

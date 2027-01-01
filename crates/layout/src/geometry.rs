@@ -68,6 +68,7 @@ pub fn position_control_caret(
                             style.font_size,
                             style.font_weight,
                             style.letter_spacing,
+                            style.word_spacing,
                             style.font_family.as_deref(),
                         );
                         position = Some((b.dimensions.content.x + advance, b.dimensions.content.y));
@@ -331,6 +332,9 @@ fn order_subtree(
             clipped.push(boxx.children.remove(index));
             continue;
         }
+        // Positioned floats with a negative stack level paint behind the
+        // in-flow blocks of their stacking context. Keep split inline boxes
+        // together so their originating links retain their hit regions.
         if !is_context
             && style.is_some_and(|s| {
                 (s.position == Position::Fixed
@@ -338,7 +342,8 @@ fn order_subtree(
                     || ((matches!(s.position, Position::Sticky | Position::Relative)
                         || child.stacked_item)
                         && !clips.sticky))
-                    && s.z_index.unwrap_or(0) > 0
+                    && (s.z_index.unwrap_or(0) > 0
+                        || (s.z_index.unwrap_or(0) < 0 && s.float != style::Float::None))
             })
         {
             overlays.push(boxx.children.remove(index));

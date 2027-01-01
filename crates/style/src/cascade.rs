@@ -126,6 +126,7 @@ pub(crate) fn cascade_document(
     if forced_colors_active() {
         apply_forced_colors(doc, doc.root(), false, (0, 0, 0), false, &mut out);
     }
+    crate::counters::resolve(doc, &mut out);
     (out, root_used_scheme_dark())
 }
 
@@ -320,6 +321,9 @@ pub fn restyle_edits(
             styles.insert(id, next);
             reflow = true;
         }
+    }
+    if reflow {
+        crate::counters::resolve(doc, styles);
     }
     Some(reflow)
 }
@@ -2107,13 +2111,14 @@ pub(crate) fn compute_element_style<'a>(
         padding_pct: Edges::default(),
         border: Edges::default(),
         specified_border_widths: Edges::all(3.),
-        hidden_border_edges: 0,
+        hidden_border_edges: 0b1111,
         border_colors: None,
         border_color: parent.color, // initial border-color is currentColor
         overflow_scrollport: false, // not inherited; initial overflow is `visible`
         // border-collapse / border-spacing inherit (set on the table, read by cells).
         border_collapse: parent.border_collapse,
         border_spacing: parent.border_spacing,
+        border_spacing_y: parent.border_spacing_y,
         flex_direction: FlexDirection::Row,
         flex_wrap: FlexWrap::NoWrap,
         justify_content: JustifyContent::FlexStart,
@@ -2162,6 +2167,7 @@ pub(crate) fn compute_element_style<'a>(
         line_clamp: None, // not inherited
         text_transform: parent.text_transform,
         letter_spacing: parent.letter_spacing,
+        word_spacing: parent.word_spacing,
         text_indent: parent.text_indent,
         white_space: parent.white_space,
         word_break: parent.word_break,
@@ -2191,6 +2197,9 @@ pub(crate) fn compute_element_style<'a>(
         background_position: (BgLen::Pct(0.0), BgLen::Pct(0.0)),
         box_shadows: Vec::new(),
         outline: None,
+        outline_width: 3.,
+        outline_color: None,
+        outline_style: "none",
         text_shadows: parent.text_shadows.clone(),
         transform: None,
         transform_percent: [0.; 4],
@@ -2217,6 +2226,8 @@ pub(crate) fn compute_element_style<'a>(
             && !matches!(
                 name.as_str(),
                 "filter"
+                    | "counter-reset"
+                    | "counter-increment"
                     | "grid-template-columns"
                     | "grid-template-rows"
                     | "backdrop-filter"
@@ -2775,18 +2786,19 @@ pub(crate) fn compute_element_style<'a>(
                 }
             }
         }
-        if style
+        let paused = style
             .extra_properties
             .get("animation-play-state")
-            .is_some_and(|s| s == "paused")
-        {
+            .is_some_and(|s| s == "paused");
+        if paused || style.extra_properties.contains_key("animation-delay") {
             if let Some(frames) = style
                 .extra_properties
                 .get("animation-name")
                 .and_then(|n| index.keyframes.get(n.as_str()))
             {
-                animated = REGISTERED_PROPERTIES
-                    .with(|c| crate::animations::paused_values(&style, frames, &c.borrow()));
+                animated = REGISTERED_PROPERTIES.with(|c| {
+                    crate::animations::initial_values(&style, frames, &c.borrow(), paused)
+                });
                 for (prop, value) in &animated {
                     if prop.starts_with("--") {
                         update_custom_property(&mut vars, prop, Some(value));
@@ -2799,7 +2811,11 @@ pub(crate) fn compute_element_style<'a>(
     // declarations for replay, in cascade order, with their original URL bases.
     let mut important_decls = Vec::new();
     let mut scroll_padding = Vec::new();
-    let mut apply = |prop: &str, val: &str, base: Option<&str>, animated: bool| {
+    let mut apply = |style: &mut ComputedStyle,
+                     prop: &str,
+                     val: &str,
+                     base: Option<&str>,
+                     animated: bool| {
         let sum;
         let val = if animated
             && matches!(
@@ -2853,11 +2869,11 @@ pub(crate) fn compute_element_style<'a>(
             // Logical edges need the final writing mode and direction.
             scroll_padding.push((prop.to_owned(), resolved.into_owned()));
         } else if prop.eq_ignore_ascii_case("font") {
-            crate::declaration::apply_font_shorthand_preserving_size(&mut style, &resolved, parent);
+            crate::declaration::apply_font_shorthand_preserving_size(style, &resolved, parent);
         } else {
             let current_color = style.color;
             apply_declaration(
-                &mut style,
+                style,
                 prop,
                 &resolved,
                 parent,
@@ -2897,22 +2913,31 @@ pub(crate) fn compute_element_style<'a>(
                     m.base,
                 ));
             } else {
-                apply(prop, val, m.base, false);
+                apply(&mut style, prop, val, m.base, false);
             }
+        }
+    }
+    if let Some(frames) = style
+        .extra_properties
+        .get("animation-name")
+        .and_then(|name| index.keyframes.get(name.as_str()))
+    {
+        if let Some(value) = crate::animations::initial_line_height(&style, parent, frames) {
+            apply(&mut style, "line-height", &value, None, true);
         }
     }
     for (prop, value) in &animated {
         if !prop.starts_with("--") {
-            apply(prop, value, None, true);
+            apply(&mut style, prop, value, None, true);
         }
     }
     important_decls.sort_by_key(|d| d.0);
     for (_, prop, val, base) in important_decls {
-        apply(prop, val, base, false);
+        apply(&mut style, prop, val, base, false);
     }
     if let Some(samples) = doc.transition_samples.get(&node_id) {
         for (prop, value) in samples {
-            apply(prop, value, None, false);
+            apply(&mut style, prop, value, None, false);
         }
     }
     for (name, value) in scroll_padding {
@@ -3145,6 +3170,9 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.mask_image = None;
     ps.box_shadows = Vec::new();
     ps.outline = None;
+    ps.outline_width = 3.;
+    ps.outline_style = "none";
+    ps.outline_color = None;
     ps.transform = None;
     ps.transform_percent = [0.; 4];
     ps.translate = None;
@@ -3155,6 +3183,8 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.float = Float::None;
     ps.clear = Clear::None;
     ps.border = Edges::default();
+    ps.specified_border_widths = Edges::all(3.);
+    ps.hidden_border_edges = 0b1111;
     ps.border_color = element_style.color;
     ps.width = None;
     ps.width_pct = None;
@@ -3189,6 +3219,8 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.display_block = false;
     ps.content = None;
     ps.extra_properties.remove("content");
+    ps.extra_properties.remove("counter-reset");
+    ps.extra_properties.remove("counter-increment");
     ps.first_letter = None;
     ps.before = None;
     ps.after = None;
