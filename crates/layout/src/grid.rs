@@ -1889,7 +1889,7 @@ pub(crate) fn layout_grid(
     // A subgrid's children participate directly in the shared tracks.
     // Its outer edges are extra margins only for the outermost tracks.
     let mut shared_columns = false;
-    for p in &placed {
+    for p in &mut placed {
         let sub = &boxx.children[p.idx];
         let Some(s) = style_of(sub, styles) else {
             continue;
@@ -1950,6 +1950,14 @@ pub(crate) fn layout_grid(
                 widths.iter().sum::<f32>() + s.column_gap * widths.len().saturating_sub(1) as f32
             });
             let d = &sub.dimensions;
+            // The initial lane packing pass cannot see how the shared
+            // rows constrain auto-placement in the standalone columns.
+            // Use their measured width when packing the final positions.
+            if s.width.is_none() && s.width_pct.is_none() {
+                if let Some((_, packed_width)) = &mut p.lane {
+                    *packed_width = clamp_width(sub, width, content.width, styles);
+                }
+            }
             let border_width =
                 width + d.padding.left + d.padding.right + d.border.left + d.border.right;
             let size = border_width.max(crate::intrinsic::definite_min_border_width(sub, styles))
