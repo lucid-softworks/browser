@@ -1139,7 +1139,7 @@ pub fn request_ext(
     buffered_request(method, url, body, headers, RequestKind::Resource, opts)
 }
 
-/// Fetch blocking stylesheets and page images in the document pool.
+/// Fetch stylesheets, CSS fonts and page images in the document pool.
 /// Conditional GETs require explicit redirects, so using this pool on
 /// the initial request also leaves its connection available to validators.
 pub fn fetch_page_resource(url: &str) -> Result<Response, String> {

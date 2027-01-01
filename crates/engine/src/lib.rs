@@ -702,6 +702,50 @@ mod tests {
     }
 
     #[test]
+    fn css_font_reuses_the_stylesheet_connection() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            // Only this connection can serve the font. Fail a second dial promptly.
+            drop(listener);
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let mut stream = BufReader::new(socket);
+            let sheet = b"@font-face{font-family:Demo;src:url(face.ttf)} p{font-family:Demo}";
+            let font = include_bytes!("../../desktop/assets/Inter-Regular.ttf");
+            for (path, mime, body) in [
+                ("site.css", "text/css", sheet.as_slice()),
+                ("face.ttf", "font/ttf", font.as_slice()),
+            ] {
+                let mut lines = (&mut stream).lines();
+                assert!(lines
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .starts_with(&format!("GET /{path} ")));
+                while !lines.next().unwrap().unwrap().is_empty() {}
+                write!(
+                    stream.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.get_mut().write_all(body).unwrap();
+            }
+        });
+        let response = net::fetch_page_resource(&format!("{base}site.css")).unwrap();
+        let sheet = css::parse(std::str::from_utf8(&response.body).unwrap());
+        let mut engine = Engine::new();
+        engine.load_web_fonts(&[sheet], &base, &html::parse("<p>hello"));
+        server.join().unwrap();
+        assert!(engine.font_faces.contains_key("demo"));
+    }
+
+    #[test]
     fn independent_fonts_overlap_and_failed_sources_retry_only_on_navigation() {
         check_font_batch(false);
     }
