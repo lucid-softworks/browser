@@ -3162,8 +3162,9 @@ mod tests {
         for (setting, expected, width) in [
             ("", "none", 20.),
             ("font-kerning:invalid", "none", 20.),
-            ("font-kerning:initial", "auto", 18.),
-            ("font:16px serif", "auto", 18.),
+            ("font-kerning:initial", "auto", 20.),
+            ("font:16px serif", "auto", 20.),
+            ("font:20px serif", "auto", 18.),
             ("font:inherit", "none", 20.),
             ("font-kerning:normal", "normal", 18.),
         ] {
@@ -3178,7 +3179,7 @@ mod tests {
             let tree = layout_document(&doc, &styles, 300., 200., &Pairs, &HashMap::new(), None);
             let run = collect_text_box_list(&tree)[0];
             assert_eq!(run.dimensions.content.width, width, "{setting}");
-            assert_eq!(run.style.kerning, expected != "none");
+            assert_eq!(run.style.kerning, width == 18.);
         }
     }
 

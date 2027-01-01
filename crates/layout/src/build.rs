@@ -543,10 +543,13 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             .extra_properties
             .get("text-overflow")
             .is_some_and(|v| v == "ellipsis"),
-        kerning: !cs
-            .extra_properties
-            .get("font-kerning")
-            .is_some_and(|value| value == "none"),
+        // At small sizes prefer the font's unadjusted spacing for
+        // legibility. Explicit normal always requests pair positioning.
+        kerning: match cs.extra_properties.get("font-kerning").map(String::as_str) {
+            Some("none") => false,
+            Some("normal") => true,
+            _ => cs.font_size >= 20.,
+        },
         letter_spacing: cs.letter_spacing,
         word_spacing: cs.word_spacing,
         line_height: cs.line_height,

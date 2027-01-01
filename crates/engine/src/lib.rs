@@ -14880,6 +14880,12 @@ mod tests {
         }
         .pick(None, 700.);
         assert!(run.synthetic_bold());
+        assert_eq!(run.advance('A', 24.), font.advance('A', 24.) + 1.);
+        assert_eq!(run.advance(' ', 24.), font.advance(' ', 24.));
+        assert_eq!(
+            run.rasterize('A', 24.).unwrap().advance,
+            run.advance('A', 24.)
+        );
         let mut fb = Framebuffer::new(400, 50);
         let text = "A heading with spaces";
         let end = draw_run(

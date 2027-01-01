@@ -23,8 +23,7 @@ impl FontMeasurer<'_> {
         }
         .pick(family, weight)
         .with_kerning(kerning);
-        // Synthetic bold overpaints the same run at an offset. It changes ink
-        // bounds, not advances. Real weight axes are handled by the font.
+        // RunFont accounts for both synthetic strokes and real weight axes.
         let mut total = 0.;
         font::emoji::runs(text, |text, emoji| {
             if emoji.is_some() {

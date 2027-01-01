@@ -381,6 +381,10 @@ impl<'a> Fonts<'a> {
         let fixed_pitch =
             synthesize && self.system.advance('i', 16.) != self.system.advance('W', 16.);
         RunFont {
+            widen_bold: weight >= 600.
+                && web.is_none()
+                && !synthesize
+                && self.system.advance('i', 16.) != self.system.advance('W', 16.),
             fixed_pitch,
             kerning: true,
             alternates: Vec::new(),
@@ -674,6 +678,7 @@ impl GlyphRasterizer for SystemFont {
 
 /// A run borrows its font family. Weight never mutates shared font state.
 pub(crate) struct RunFont<'a> {
+    widen_bold: bool,
     fixed_pitch: bool,
     kerning: bool,
     alternates: Vec<&'a SystemFont>,
@@ -696,6 +701,17 @@ impl RunFont<'_> {
             && !self
                 .web
                 .is_some_and(|f| f.font.variable.is_some() || f.weight_range.0 >= 600)
+    }
+
+    // For proportional system fallback, reserve the synthetic stroke in
+    // the advance. Preserve authored font metrics, fixed cells, spaces
+    // and zero-width combining marks.
+    fn bold_advance(&self, ch: char, advance: f32) -> f32 {
+        if self.widen_bold && advance > 0. && !ch.is_whitespace() {
+            advance + 1.
+        } else {
+            advance
+        }
     }
 
     fn alternate(&self, ch: char) -> Option<&SystemFont> {
@@ -776,7 +792,7 @@ impl GlyphRasterizer for RunFont<'_> {
         if self.fixed_pitch && advance > 0. {
             self.fallback.advance('0', px)
         } else {
-            advance
+            self.bold_advance(ch, advance)
         }
     }
 
@@ -792,6 +808,8 @@ impl GlyphRasterizer for RunFont<'_> {
             let cell = self.fallback.advance('0', px);
             glyph.left += ((cell - glyph.advance) / 2.).round() as i32;
             glyph.advance = cell;
+        } else {
+            glyph.advance = self.bold_advance(ch, glyph.advance);
         }
         Some(glyph)
     }
