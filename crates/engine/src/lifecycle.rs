@@ -450,6 +450,7 @@ impl Engine {
             reduced_motion: false,
             contrast: style::ContrastPreference::NoPreference,
             forced_colors: false,
+            last_navigation_was_download: false,
             layout_cache: None,
             skipped_content: HashMap::new(),
             element_scroll_offsets: HashMap::new(),
@@ -742,12 +743,24 @@ impl Engine {
     pub fn load_page(&mut self, url: &str, preview: impl FnMut(Framebuffer)) -> i32 {
         self.load_page_with_body(url, None, preview)
     }
+    /// Returns `true` if the most recent navigation handed off its response to the active
+    /// `net::DownloadHandler` instead of replacing the current document.
+    pub fn last_navigation_was_download(&self) -> bool {
+        self.last_navigation_was_download
+    }
+
     pub fn load_page_with_body(
         &mut self,
         url: &str,
         body: Option<&str>,
         mut preview: impl FnMut(Framebuffer),
     ) -> i32 {
+        // When a download handler is active, preserve the current document and session until the
+        // response commits body chunks so attachment downloads leave the active page intact.
+        if net::has_download_handler() {
+            self.prepare_navigation();
+            return self.load_url_inner(url, false, Some(&mut preview), None, body);
+        }
         // Wait for author code and child realms to stop, but allow one old
         // heap to be released in parallel. Join it by the next load or close.
         self.retiring = self.session.take().map(js::Session::retire);
@@ -909,15 +922,7 @@ impl Engine {
         }
     }
 
-    fn load_url_inner(
-        &mut self,
-        url: &str,
-        fetch_icon: bool,
-        mut preview: Option<&mut dyn FnMut(Framebuffer)>,
-        deadline: Option<Instant>,
-        body: Option<&str>,
-    ) -> i32 {
-        let _host = self.js_context.enter();
+    fn reset_for_navigation(&mut self) {
         self.font_faces.clear();
         self.animations = Default::default();
         self.web_font_cache.begin_navigation();
@@ -944,7 +949,7 @@ impl Engine {
         self.frame_snapshots = None;
         self.frame_canvas_lists = None;
         self.frame_scroll_offsets = None;
-        self.session = None; // drop the previous page's runtime (stops its thread)
+        self.retiring = self.session.take().map(js::Session::retire);
         self.selection = None; // a new page starts with nothing selected
         js::set_active_selection(None); // and no programmatic (::selection) selection
         self.js_context.set_pointer_focus(false);
@@ -958,12 +963,27 @@ impl Engine {
         self.verified_ipfs = false;
         self.favicon = None; // and no site icon until this page's loads
         net::clear_network_log(); // devtools Network tab tracks this navigation's requests
+    }
+
+    fn load_url_inner(
+        &mut self,
+        url: &str,
+        fetch_icon: bool,
+        mut preview: Option<&mut dyn FnMut(Framebuffer)>,
+        deadline: Option<Instant>,
+        body: Option<&str>,
+    ) -> i32 {
+        let _host = self.js_context.enter();
+        self.last_navigation_was_download = false;
 
         // URL fixup (shared with every other shell via `net::fixup_url`): a schemeless address-bar
         // entry becomes `https://…`; authority-less schemes (`about:blank`, `data:…`) pass through.
         let fixup = match net::navigation_target(url) {
             Ok(fixup) => fixup,
-            Err(error) => return self.navigation_failed(url.to_owned(), error),
+            Err(error) => {
+                self.reset_for_navigation();
+                return self.navigation_failed(url.to_owned(), error);
+            }
         };
         let streaming = self.frame_cb.is_some();
 
@@ -978,10 +998,15 @@ impl Engine {
         let mut prefix_styles = None;
         let mut pending_css: Option<PendingCss> = None;
         let navigation_start = Instant::now();
+        let mut reset_done = false;
         let (parser, result) = loop {
             let mut parser = html::StreamParser::new();
             let mut last_paint: Option<Instant> = None;
             let result = net::navigate_with_body(&target, deadline, body, &mut |chunk, hint| {
+                if !reset_done {
+                    self.reset_for_navigation();
+                    reset_done = true;
+                }
                 // Try an early screen of text, then retry at bounded prefix boundaries. The full
                 // parse will check the base URL and stylesheet list again.
                 let before = parser.bytes().len();
@@ -1071,6 +1096,15 @@ impl Engine {
             break (parser, result);
         };
 
+        if let Err(ref e) = result {
+            if e.category == net::DOWNLOAD_HANDOFF_CATEGORY {
+                self.last_navigation_was_download = true;
+                return 0;
+            }
+        }
+        if !reset_done {
+            self.reset_for_navigation();
+        }
         // Small documents can reach EOF before a prefix paint. Give
         // them the same source-validated stylesheet reuse as a preview.
         let next_css = self.take_navigation_css();
@@ -4004,4 +4038,133 @@ fn desktop_page_paint_matches_headless_across_repaints() {
         .all(|(&a, &b)| a.abs_diff(b) <= 2));
     engine.set_gpu_paint(false);
     assert_eq!(engine.render_reusing(gpu.pixels).pixels, reference.pixels);
+}
+
+#[cfg(test)]
+#[test]
+fn attachment_download_preserves_active_document_and_js_session() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    // Isolate the process-wide proxy and disk cache from other tests.
+    const CHILD: &str = "BROWSER_TEST_CACHED_ATTACHMENT";
+    if std::env::var_os(CHILD).is_none() {
+        let cache = std::env::temp_dir().join(format!("attachment-cache-{}", std::process::id()));
+        std::fs::create_dir(&cache).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .env("NET_CACHE_DIR", &cache)
+            .status();
+        std::fs::remove_dir_all(cache).unwrap();
+        assert!(status.unwrap().success());
+        return;
+    }
+
+    struct CaptureSink {
+        buf: Arc<Mutex<Vec<u8>>>,
+        done: Arc<Mutex<Option<Result<(), String>>>>,
+    }
+    impl net::DownloadSink for CaptureSink {
+        fn write(&mut self, chunk: &[u8]) -> bool {
+            self.buf.lock().unwrap().extend_from_slice(chunk);
+            true
+        }
+        fn finish(self: Box<Self>, result: Result<(), String>) {
+            *self.done.lock().unwrap() = Some(result);
+        }
+    }
+    struct CaptureHandler {
+        starts: AtomicUsize,
+        buf: Arc<Mutex<Vec<u8>>>,
+        done: Arc<Mutex<Option<Result<(), String>>>>,
+    }
+    impl net::DownloadHandler for CaptureHandler {
+        fn start(&self, info: net::DownloadInfo) -> Option<Box<dyn net::DownloadSink>> {
+            self.starts.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(info.suggested_name, "doc.html");
+            Some(Box::new(CaptureSink {
+                buf: Arc::clone(&self.buf),
+                done: Arc::clone(&self.done),
+            }))
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Loopback URLs are deliberately uncacheable. Use the local listener as
+    // an HTTP proxy for a cache-eligible URL without relying on external DNS.
+    net::set_proxy(Some(format!("http://{addr}")), Some("127.0.0.1".into())).unwrap();
+    let file_url = "http://download.test/file";
+    let server = std::thread::spawn(move || {
+        let attachment = "Content-Disposition: attachment; filename=\"doc.html\"\r\n";
+        let page = r#"<!doctype html><p id="status">init</p><script>window.__alive = 41; document.getElementById('status').textContent = 'ready';</script>"#;
+        for (target, disposition, body) in [
+            (file_url, attachment, "cached"),
+            ("/page", "", page),
+            (file_url, attachment, "live"),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+            let request = lines.next().unwrap();
+            assert!(request.starts_with(&format!("GET {target} ")), "{request}");
+            for line in lines.take_while(|line| !line.is_empty()) {
+                assert!(!line.to_ascii_lowercase().starts_with("if-none-match:"));
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{disposition}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ).unwrap();
+        }
+    });
+
+    assert_eq!(net::fetch(file_url).unwrap().body, b"cached");
+    assert_eq!(
+        net::cached_body_with_type(file_url),
+        Some((b"cached".to_vec(), "text/html".into()))
+    );
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let done = Arc::new(Mutex::new(None));
+    let handler = Arc::new(CaptureHandler {
+        starts: AtomicUsize::new(0),
+        buf: Arc::clone(&buf),
+        done: Arc::clone(&done),
+    });
+    let _dl_guard = net::with_thread_download_handler(Some(handler.clone()));
+    // Ordinary subresource requests still use the cached body.
+    assert_eq!(net::fetch(file_url).unwrap().body, b"cached");
+
+    let mut engine = Engine::new();
+    engine.set_viewport(320, 240, 1.0);
+    let page_url = format!("http://{addr}/page");
+
+    assert_eq!(engine.load_page(&page_url, |_| {}), 0);
+    assert!(!engine.last_navigation_was_download());
+    assert_eq!(engine.current_url(), Some(page_url.as_str()));
+    assert_eq!(
+        engine.console_eval("window.__alive += 1; window.__alive + ':' + document.getElementById('status').textContent"),
+        "42:ready"
+    );
+
+    assert_eq!(engine.load_page(file_url, |_| {}), 0);
+    assert!(engine.last_navigation_was_download());
+    assert_eq!(handler.starts.load(Ordering::Relaxed), 1);
+    assert_eq!(buf.lock().unwrap().as_slice(), b"live");
+    let log = net::network_log();
+    let handoff = log
+        .iter()
+        .find(|entry| entry.url == file_url && entry.error == Some(net::DOWNLOAD_HANDOFF_CATEGORY))
+        .unwrap();
+    assert_eq!(handoff.size, 0, "no body bytes sent to the document parser");
+    assert_eq!(done.lock().unwrap().as_ref(), Some(&Ok(())));
+    assert_eq!(engine.current_url(), Some(page_url.as_str()));
+    assert_eq!(
+        engine.console_eval("window.__alive += 1; window.__alive + ':' + document.getElementById('status').textContent"),
+        "43:ready"
+    );
+
+    server.join().unwrap();
 }
