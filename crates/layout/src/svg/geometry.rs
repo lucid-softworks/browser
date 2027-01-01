@@ -729,6 +729,8 @@ pub fn flatten_rect(
             pts.push(m.apply(ccx + rx * c, ccy + ry * s));
         }
     }
+    // Dashes start at the left end of the top edge, where the last corner stops.
+    pts.rotate_right(1);
     pts
 }
 

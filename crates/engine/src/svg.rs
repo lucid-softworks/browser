@@ -20,7 +20,7 @@
 //! - Grouping: `<g>` applies its `transform` + inherited paint to children; paint inherits down the
 //!   whole tree. `transform="translate|scale|rotate|matrix|skewX|skewY"` on any element.
 //! - Paint: `fill` (color | `none`, default black), `stroke` (color | `none`), `stroke-width`
-//!   (default 1), `fill-opacity` / `stroke-opacity` / `opacity`, `fill-rule` (nonzero | evenodd).
+//!   (default 1), `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`, `stroke-dasharray`, `fill-opacity` / `stroke-opacity` / `opacity`, `fill-rule` (nonzero | evenodd).
 //!
 //! - Pattern fills with user-space tile coordinates, including patternTransform.
 //!
@@ -44,6 +44,82 @@ pub(crate) const MAX_DIM: u32 = 4096;
 // Inherited paint state (cloned + overridden per element).
 // ----------------------------------------------------------------------------------------------
 
+#[derive(Clone, Copy, PartialEq)]
+enum Cap {
+    Butt,
+    Round,
+    Square,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Join {
+    Miter,
+    Round,
+    Bevel,
+}
+
+/// How a stroke ends, turns and repeats. Dash lengths are in user units.
+#[derive(Clone)]
+struct StrokeStyle {
+    cap: Cap,
+    join: Join,
+    miter_limit: f32,
+    dashes: std::rc::Rc<[f32]>,
+    dash_offset: f32,
+}
+
+impl Default for StrokeStyle {
+    fn default() -> Self {
+        Self {
+            cap: Cap::Butt,
+            join: Join::Miter,
+            miter_limit: 4.,
+            dashes: [].into(),
+            dash_offset: 0.,
+        }
+    }
+}
+
+impl StrokeStyle {
+    fn apply(&mut self, prop: impl Fn(&str) -> Option<String>) {
+        match prop("stroke-linecap").as_deref() {
+            Some("butt") => self.cap = Cap::Butt,
+            Some("round") => self.cap = Cap::Round,
+            Some("square") => self.cap = Cap::Square,
+            _ => {}
+        }
+        match prop("stroke-linejoin").as_deref() {
+            Some("miter") => self.join = Join::Miter,
+            Some("round") => self.join = Join::Round,
+            Some("bevel") => self.join = Join::Bevel,
+            _ => {}
+        }
+        if let Some(limit) = prop("stroke-miterlimit").and_then(|v| v.parse::<f32>().ok()) {
+            if limit >= 1. {
+                self.miter_limit = limit;
+            }
+        }
+        if let Some(offset) = prop("stroke-dashoffset").as_deref().and_then(parse_len) {
+            self.dash_offset = offset;
+        }
+        if let Some(value) = prop("stroke-dasharray").filter(|v| v != "inherit") {
+            let lengths: Option<Vec<f32>> = value
+                .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                .filter(|v| !v.is_empty())
+                .map(|v| parse_len(v).filter(|v| *v >= 0.))
+                .collect();
+            // `none`, an invalid list and a list without ink all give a solid line.
+            let mut lengths = lengths.unwrap_or_default();
+            if lengths.iter().sum::<f32>() <= 0. {
+                lengths.clear();
+            } else if lengths.len() % 2 == 1 {
+                lengths.extend_from_within(..);
+            }
+            self.dashes = lengths.into();
+        }
+    }
+}
+
 #[derive(Clone)]
 struct PaintState {
     fill: Option<Color>,   // None => fill:none
@@ -53,6 +129,7 @@ struct PaintState {
     fill_url: Option<String>,
     stroke_url: Option<String>,
     stroke_width: f32,
+    stroke_style: StrokeStyle,
     fill_opacity: f32,
     stroke_opacity: f32,
     /// Group/element `opacity` accumulates multiplicatively down the tree.
@@ -79,6 +156,7 @@ impl Default for PaintState {
             fill_url: None,
             stroke_url: None,
             stroke_width: 1.0,
+            stroke_style: StrokeStyle::default(),
             fill_opacity: 1.0,
             stroke_opacity: 1.0,
             opacity: 1.0,
@@ -273,76 +351,216 @@ fn span(surf: &mut Surface, sx: f32, ex: f32, y: i32, sample: &impl Fn(i32, i32)
     }
 }
 
-/// Fill all segments and joins together with the same winding. This covers
-/// gaps on the outside of curves without blending translucent overlaps twice.
-fn stroke_polyline(surf: &mut Surface, pts: &[(f32, f32)], width: f32, color: Color, closed: bool) {
-    if color.a != 0 {
-        fill_subpaths(surf, &stroke_outline(pts, width, closed), color, false);
-    }
+/// A stroke in device space. `scale` maps user units to device pixels.
+struct Stroker<'a> {
+    style: &'a StrokeStyle,
+    half_width: f32,
+    scale: f32,
 }
 
-fn stroke_outline(pts: &[(f32, f32)], width: f32, closed: bool) -> Vec<Vec<(f32, f32)>> {
-    if pts.len() < 2 {
-        return Vec::new();
-    }
-    let hw = width.max(0.1) / 2.0;
-    let mut parts = Vec::new();
-    let mut first = None;
-    let mut previous = None;
-    for k in 0..pts.len() - usize::from(!closed) {
-        let (ax, ay) = pts[k];
-        let (bx, by) = pts[(k + 1) % pts.len()];
-        let dx = bx - ax;
-        let dy = by - ay;
-        let len = (dx * dx + dy * dy).sqrt();
-        if len <= 1e-4 {
-            continue;
+impl Stroker<'_> {
+    /// Outline all segments, joins and caps with the same winding. Filled together they cover
+    /// gaps on the outside of curves without blending translucent overlaps twice.
+    fn outline(&self, pts: &[(f32, f32)], closed: bool) -> Vec<Vec<(f32, f32)>> {
+        let mut parts = Vec::new();
+        if self.style.dashes.is_empty() {
+            self.line(&mut parts, pts, closed);
+        } else {
+            for (dash, closed) in self.dashes(pts, closed) {
+                self.line(&mut parts, &dash, closed);
+            }
         }
-        let normal = (-dy / len, dx / len);
-        first.get_or_insert(normal);
-        if let Some(prev) = previous {
-            stroke_join(&mut parts, (ax, ay), prev, normal, hw);
-        }
-        previous = Some(normal);
-        let (nx, ny) = (normal.0 * hw, normal.1 * hw);
-        parts.push(vec![
-            (ax + nx, ay + ny),
-            (bx + nx, by + ny),
-            (bx - nx, by - ny),
-            (ax - nx, ay - ny),
-        ]);
+        parts
     }
-    if let (true, Some(last), Some(start)) = (closed, previous, first) {
-        stroke_join(&mut parts, pts[0], last, start, hw);
-    }
-    parts
-}
 
-fn stroke_join(
-    parts: &mut Vec<Vec<(f32, f32)>>,
-    (x, y): (f32, f32),
-    a: (f32, f32),
-    b: (f32, f32),
-    hw: f32,
-) {
-    let turn = a.0 * b.1 - a.1 * b.0;
-    if turn == 0.0 {
-        return;
+    /// Cut a line into its visible dashes. One that covers a whole closed line stays closed.
+    fn dashes(&self, pts: &[(f32, f32)], closed: bool) -> Vec<(Vec<(f32, f32)>, bool)> {
+        let lengths: Vec<f32> = self.style.dashes.iter().map(|v| v * self.scale).collect();
+        let period: f32 = lengths.iter().sum();
+        let close = closed.then(|| pts.first()).flatten();
+        let line = || pts.iter().chain(close).copied();
+        let total: f32 = line()
+            .zip(line().skip(1))
+            .map(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1))
+            .sum();
+        // Dashes shorter than a fraction of a pixel look solid. Do not cut millions of them.
+        if !(total / period).is_finite() || total / period * lengths.len() as f32 > 100_000. {
+            return vec![(pts.to_vec(), closed)];
+        }
+        let mut left = (self.style.dash_offset * self.scale).rem_euclid(period);
+        let mut index = 0;
+        // A zero-length dash at the start is still a dot.
+        while left > lengths[index] || left > 0. && left == lengths[index] {
+            left -= lengths[index];
+            index = (index + 1) % lengths.len();
+        }
+        let mut left = lengths[index] - left;
+        let mut dashes = Vec::new();
+        let mut dash: Vec<(f32, f32)> = Vec::new();
+        for (a, b) in line().zip(line().skip(1)) {
+            let length = (b.0 - a.0).hypot(b.1 - a.1);
+            let mut at = 0.;
+            let point = |at: f32| {
+                let t = if length > 0. { at / length } else { 0. };
+                (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+            };
+            while length - at > left {
+                at += left;
+                if index % 2 == 0 {
+                    if dash.is_empty() {
+                        dash.push(point(at - left));
+                    }
+                    // A dot keeps a trace of the direction, which its caps follow.
+                    let end = if lengths[index] > 0. || self.style.cap == Cap::Butt {
+                        at
+                    } else {
+                        (at + 0.01).min(length)
+                    };
+                    dash.push(point(end));
+                    dashes.push((std::mem::take(&mut dash), false));
+                }
+                index = (index + 1) % lengths.len();
+                left = lengths[index];
+            }
+            left -= length - at;
+            if index % 2 == 0 {
+                if dash.is_empty() {
+                    dash.push(point(at));
+                }
+                dash.push(b);
+            }
+        }
+        if dash.len() > 1 {
+            // On a closed line, a dash that reaches the start turns the corner into the first one.
+            let start = closed.then(|| pts.first()).flatten();
+            match dashes.first() {
+                Some((first, _)) if first.first() == start => dash.extend(dashes.remove(0).0),
+                None if dash.first() == start => return vec![(pts.to_vec(), true)],
+                _ => {}
+            }
+            dashes.push((dash, false));
+        }
+        dashes
     }
-    let offset = -turn.signum() * hw;
-    let mut join = vec![(x, y), (x + a.0 * offset, y + a.1 * offset)];
-    // The squared miter ratio is 2 / (1 + cos(turn)). Bevel beyond
-    // SVG's default miter limit of 4, including near-reversals.
-    let denom = 1.0 + a.0 * b.0 + a.1 * b.1;
-    if denom >= 2.0 / 16.0 {
-        let scale = offset / denom;
-        join.push((x + (a.0 + b.0) * scale, y + (a.1 + b.1) * scale));
+
+    fn line(&self, parts: &mut Vec<Vec<(f32, f32)>>, pts: &[(f32, f32)], closed: bool) {
+        let hw = self.half_width;
+        let mut first = None;
+        let mut previous = None;
+        for k in 0..pts.len().saturating_sub(usize::from(!closed)) {
+            let (ax, ay) = pts[k];
+            let (bx, by) = pts[(k + 1) % pts.len()];
+            let dx = bx - ax;
+            let dy = by - ay;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len <= 1e-4 {
+                continue;
+            }
+            let normal = (-dy / len, dx / len);
+            first.get_or_insert(((ax, ay), normal));
+            if let Some((_, prev)) = previous {
+                self.join(parts, (ax, ay), prev, normal);
+            }
+            previous = Some(((bx, by), normal));
+            let (nx, ny) = (normal.0 * hw, normal.1 * hw);
+            parts.push(vec![
+                (ax + nx, ay + ny),
+                (bx + nx, by + ny),
+                (bx - nx, by - ny),
+                (ax - nx, ay - ny),
+            ]);
+        }
+        match (first, previous) {
+            (Some((_, start)), Some((_, last))) if closed => self.join(parts, pts[0], last, start),
+            (Some((start, normal)), Some((end, last))) => {
+                self.cap(parts, end, last);
+                self.cap(parts, start, (-normal.0, -normal.1));
+            }
+            // A zero-length line has no direction, but its caps still draw a dot.
+            _ => {
+                if let Some(&dot) = pts.first().filter(|_| closed || pts.len() > 1) {
+                    self.cap(parts, dot, (0., 1.));
+                    self.cap(parts, dot, (0., -1.));
+                }
+            }
+        }
     }
-    join.push((x + b.0 * offset, y + b.1 * offset));
-    if turn > 0.0 {
-        join.reverse();
+
+    /// Extend the end of a line. `n` is the unit normal of a segment that points out of the line.
+    fn cap(&self, parts: &mut Vec<Vec<(f32, f32)>>, (x, y): (f32, f32), n: (f32, f32)) {
+        let hw = self.half_width;
+        let at = |u: f32, v: f32| (x + (n.0 * u + n.1 * v) * hw, y + (n.1 * u - n.0 * v) * hw);
+        match self.style.cap {
+            Cap::Butt => {}
+            Cap::Square => parts.push(vec![at(1., 0.), at(1., 1.), at(-1., 1.), at(-1., 0.)]),
+            Cap::Round => {
+                let steps = self.arc_steps(std::f32::consts::PI);
+                parts.push(
+                    (0..=steps)
+                        .map(|i| {
+                            let angle = std::f32::consts::PI * i as f32 / steps as f32;
+                            at(angle.cos(), angle.sin())
+                        })
+                        .collect(),
+                );
+            }
+        }
     }
-    parts.push(join);
+
+    /// Segments that keep a round edge within a tenth of a pixel of the true arc.
+    fn arc_steps(&self, angle: f32) -> usize {
+        let step = 2. * (1. - 0.1 / self.half_width.max(0.2)).acos();
+        (angle / step).ceil().clamp(2., 64.) as usize
+    }
+
+    fn join(
+        &self,
+        parts: &mut Vec<Vec<(f32, f32)>>,
+        (x, y): (f32, f32),
+        a: (f32, f32),
+        b: (f32, f32),
+    ) {
+        let turn = a.0 * b.1 - a.1 * b.0;
+        let cos = a.0 * b.0 + a.1 * b.1;
+        if turn == 0.0 && cos > 0. {
+            return;
+        }
+        let offset = if turn > 0. {
+            -self.half_width
+        } else {
+            self.half_width
+        };
+        let mut join = vec![(x, y), (x + a.0 * offset, y + a.1 * offset)];
+        // The squared miter ratio is 2 / (1 + cos(turn)). Flattened curves meet at
+        // shallow angles, where a miter and an arc cover the same pixels.
+        let denom = 1.0 + cos;
+        let shallow = cos > 0.97;
+        let limit = self.style.miter_limit;
+        if self.style.join == Join::Round && !shallow {
+            // An exact reversal has no side. Go around the end of the line, as `offset` does.
+            let angle = if turn == 0. {
+                -std::f32::consts::PI
+            } else {
+                turn.atan2(cos)
+            };
+            let steps = self.arc_steps(angle.abs());
+            for i in 1..steps {
+                let (sin, cos) = (angle * i as f32 / steps as f32).sin_cos();
+                let n = (a.0 * cos - a.1 * sin, a.0 * sin + a.1 * cos);
+                join.push((x + n.0 * offset, y + n.1 * offset));
+            }
+        } else if shallow
+            || self.style.join == Join::Miter && denom > 0. && 2. <= denom * limit * limit
+        {
+            let scale = offset / denom;
+            join.push((x + (a.0 + b.0) * scale, y + (a.1 + b.1) * scale));
+        }
+        join.push((x + b.0 * offset, y + b.1 * offset));
+        if turn > 0.0 {
+            join.reverse();
+        }
+        parts.push(join);
+    }
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -470,6 +688,7 @@ fn apply_paint(
             st.stroke_width = w;
         }
     }
+    st.stroke_style.apply(|name| prop(el, name, &style));
     if let Some(v) = prop(el, "fill-opacity", &style) {
         if let Ok(o) = v.trim().parse::<f32>() {
             st.fill_opacity = o.clamp(0.0, 1.0);
@@ -2164,27 +2383,32 @@ fn paint_shape(
     } else if let Some(col) = state.fill_color() {
         fill_subpaths(surf, subpaths, col, state.evenodd);
     }
+    if state.stroke_width <= 0. {
+        return;
+    }
+    let scale = m.mean_scale();
+    let stroker = Stroker {
+        style: &state.stroke_style,
+        half_width: (state.stroke_width * scale).max(0.1) / 2.,
+        scale,
+    };
+    let outlines = subpaths
+        .iter()
+        .enumerate()
+        .map(|(i, sp)| stroker.outline(sp, closed.get(i).copied().unwrap_or(false)));
     if let Some(g) = stroke {
-        let width = state.stroke_width * m.mean_scale();
-        let outline: Vec<_> = subpaths
-            .iter()
-            .enumerate()
-            .flat_map(|(i, sp)| stroke_outline(sp, width, closed.get(i).copied().unwrap_or(false)))
-            .collect();
         fill_subpaths_gradient(
             surf,
-            &outline,
+            &outlines.flatten().collect::<Vec<_>>(),
             subpaths,
             &g,
             m,
             false,
             state.stroke_opacity * state.opacity,
         );
-    } else if let Some(col) = state.stroke_color() {
-        let w = state.stroke_width * m.mean_scale();
-        for (i, sp) in subpaths.iter().enumerate() {
-            let is_closed = closed.get(i).copied().unwrap_or(false);
-            stroke_polyline(surf, sp, w, col, is_closed);
+    } else if let Some(col) = state.stroke_color().filter(|c| c.a != 0) {
+        for outline in outlines {
+            fill_subpaths(surf, &outline, col, false);
         }
     }
 }
@@ -2326,6 +2550,130 @@ fn collect_text(doc: &Document, node: NodeId) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stroke_polyline(
+        surf: &mut Surface,
+        pts: &[(f32, f32)],
+        width: f32,
+        color: Color,
+        closed: bool,
+    ) {
+        let stroker = Stroker {
+            style: &StrokeStyle::default(),
+            half_width: width / 2.,
+            scale: 1.,
+        };
+        fill_subpaths(surf, &stroker.outline(pts, closed), color, false);
+    }
+
+    #[test]
+    fn stroke_caps_extend_open_ends_and_draw_dots() {
+        let alpha = |attrs: &str, d: &str, x, y| {
+            let html = format!(
+                r#"<svg width="200" height="200"><path d="{d}" stroke="red" stroke-width="40" {attrs}/></svg>"#
+            );
+            px(&render(&html, 200, 200), x, y).3
+        };
+        let line = "M60 100H140";
+        for (cap, middle, corner) in [
+            ("", 0, 0),
+            (r#"stroke-linecap="butt""#, 0, 0),
+            (r#"stroke-linecap="round""#, 255, 0),
+            (r#"stroke-linecap="square""#, 255, 255),
+        ] {
+            for x in [44, 155] {
+                assert_eq!(alpha(cap, line, x, 100), middle, "{cap} {x}");
+                assert_eq!(alpha(cap, line, x, 82), corner, "{cap} {x}");
+            }
+            // Closed lines have no ends, and a move alone draws nothing.
+            assert_eq!(alpha(cap, "M100 100", 100, 100), 0);
+            assert_eq!(alpha(cap, "M100 100z", 110, 100), middle, "{cap}");
+        }
+        // A line that turns straight back ends in an arc, and a square dot follows its line.
+        let round = r#"stroke-linejoin="round""#;
+        assert_eq!(alpha(round, "M60 100H140L60 100", 155, 100), 255);
+        let dots = r#"stroke-linecap="square" stroke-dasharray="0 1000""#;
+        assert_eq!(alpha(dots, "M100 100l50 50", 100, 75), 255);
+        assert_eq!(alpha(dots, "M100 100l50 50", 118, 82), 0);
+    }
+
+    #[test]
+    fn stroke_joins_follow_the_style_and_miter_limit() {
+        let alpha = |attrs: &str, y| {
+            let html = format!(
+                r#"<svg width="200" height="200"><path d="M40 160L100 100L160 160" fill="none" stroke="red" stroke-width="40" {attrs}/></svg>"#
+            );
+            px(&render(&html, 200, 200), 100, y).3
+        };
+        // The outer corner reaches 28px for a miter, 20px for an arc and 14px for a bevel.
+        for (join, miter, arc) in [
+            ("", 255, 255),
+            (r#"stroke-linejoin="round""#, 0, 255),
+            (r#"stroke-linejoin="bevel""#, 0, 0),
+            (r#"stroke-miterlimit="1""#, 0, 0),
+        ] {
+            assert_eq!(alpha(join, 75), miter, "{join}");
+            assert_eq!(alpha(join, 82), arc, "{join}");
+            assert_eq!(alpha(join, 88), 255, "{join}");
+        }
+    }
+
+    #[test]
+    fn dashes_join_only_the_corners_they_cross() {
+        let alpha = |dashes: &str, x, y| {
+            let html = format!(
+                r#"<svg width="200" height="200"><path d="M50 50H150V100H50z" fill="none" stroke="red" stroke-width="40" stroke-dasharray="{dashes}"/></svg>"#
+            );
+            px(&render(&html, 200, 200), x, y).3
+        };
+        // The corner squares outside the line: its start, and the end of a 100 unit dash.
+        assert_eq!((alpha("1000", 35, 35), alpha("1000", 165, 35)), (255, 255));
+        assert_eq!(alpha("100 50", 165, 35), 0);
+        assert_eq!(alpha("100 150 50 1", 35, 35), 255);
+    }
+
+    #[test]
+    fn dashes_repeat_from_the_offset_and_scale_with_the_viewbox() {
+        let row = |attrs: &str| {
+            let html = format!(
+                r#"<svg viewBox="0 0 100 10"><path d="M0 5H100" stroke="red" stroke-width="10" {attrs}/></svg>"#
+            );
+            let image = render(&html, 200, 20);
+            [5, 25, 45, 65, 85].map(|x| px(&image, x, 10).3 != 0)
+        };
+        let solid = [true; 5];
+        assert_eq!(row(""), solid);
+        assert_eq!(
+            row(r#"stroke-dasharray="10""#),
+            [true, false, true, false, true]
+        );
+        assert_eq!(
+            row(r#"stroke-dasharray="10 10" stroke-dashoffset="10""#),
+            [false, true, false, true, false]
+        );
+        assert_eq!(
+            row(r#"stroke-dasharray="20,10""#),
+            [true, true, false, true, true]
+        );
+        for list in ["none", "0", "5 -5", "a"] {
+            assert_eq!(
+                row(&format!(r#"stroke-dasharray="{list}""#)),
+                solid,
+                "{list}"
+            );
+        }
+    }
+
+    #[test]
+    fn dashes_on_a_rounded_rect_start_on_the_top_left() {
+        let image = render(
+            r#"<svg width="100" height="100"><rect x="10" y="10" width="80" height="80" rx="20" fill="none" stroke="red" stroke-width="4" stroke-dasharray="20 1000"/></svg>"#,
+            200,
+            200,
+        );
+        assert!(px(&image, 80, 20).3 != 0);
+        assert_eq!(px(&image, 120, 20).3, 0);
+    }
 
     #[test]
     fn stroke_joins_cover_outer_corners_and_blend_once() {
