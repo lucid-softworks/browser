@@ -4557,6 +4557,22 @@ mod tests {
     }
 
     #[test]
+    fn place_shorthands_inherit_both_alignment_axes() {
+        let sheet = css::parse("div { place-items:baseline start;place-self:end center } span { place-items:inherit;place-self:inherit }");
+        let doc = html::parse("<div><span></span></div>");
+        let map = cascade(&doc, &[sheet]);
+        let child = elem(&doc, |e| e.tag == "span");
+        for (name, value) in [
+            ("align-items", "baseline"),
+            ("justify-items", "start"),
+            ("align-self", "end"),
+            ("justify-self", "center"),
+        ] {
+            assert_eq!(map[&child].get_property(name), value, "{name}");
+        }
+    }
+
+    #[test]
     fn alignment_items_keep_cssom_values_and_legacy_inheritance() {
         let sheet = css::parse(
             "#a { align-items: safe self-end; justify-items: legacy center } #b { align-items: first baseline }",

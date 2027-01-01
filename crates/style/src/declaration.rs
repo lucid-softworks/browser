@@ -3714,7 +3714,11 @@ pub(crate) fn apply_declaration(
                 parse_items_value(a, false, is_self, false).is_some()
                     && parse_items_value(j, true, is_self, !is_self).is_some()
             };
-            let pair = if valid(v, v) {
+            let pair = if matches!(
+                v.to_ascii_lowercase().as_str(),
+                "inherit" | "initial" | "unset"
+            ) || valid(v, v)
+            {
                 Some((v, v))
             } else {
                 v.match_indices(char::is_whitespace)
