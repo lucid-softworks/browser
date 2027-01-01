@@ -504,6 +504,7 @@ pub struct ComputedStyle {
     /// distinguish CSS `height:auto` from a missing declaration that may use the HTML attribute.
     pub width_authored: bool,
     pub width_min_content: bool,
+    pub width_fit_content: bool,
     pub width_max_content: bool,
     pub height_authored: bool,
     /// Physical intrinsic-size substitutes used when size containment suppresses an axis.

@@ -70,6 +70,7 @@ impl Default for ComputedStyle {
             height: None,
             width_authored: false,
             width_min_content: false,
+            width_fit_content: false,
             width_max_content: false,
             height_authored: false,
             contain_intrinsic_width: None,
@@ -780,6 +781,7 @@ impl ComputedStyle {
 
             // --- sizing ---
             "box-sizing" => if self.box_sizing == BoxSizing::BorderBox { "border-box".into() } else { "content-box".into() },
+            "width" if self.width_fit_content => "fit-content".into(),
             "width" => size_value(self.width, self.width_pct, self.width_pct_offset),
             "height" => size_value(self.height, self.height_pct, self.height_pct_offset),
             "min-width" => self.min_width.map(size_constraint_str).unwrap_or_else(|| "auto".to_string()),

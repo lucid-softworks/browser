@@ -2271,6 +2271,36 @@ mod tests {
     }
 
     #[test]
+    fn zero_flex_basis_preserves_nonwrapping_text_minimum() {
+        let mut doc = dom::Document::new();
+        let view = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            view,
+            "style",
+            "display:flex;width:48px;font-size:10px",
+        );
+        let strip = doc.append_element(view, "div");
+        set_attr(
+            &mut doc,
+            strip,
+            "style",
+            "display:flex;gap:4px;white-space:nowrap",
+        );
+        let label = doc.append_element(strip, "span");
+        set_attr(&mut doc, label, "style", "flex:1 1 0%;overflow:hidden");
+        doc.append_child(label, dom::NodeData::Text("Publisher".into()));
+        let time = doc.append_element(strip, "span");
+        set_attr(&mut doc, time, "style", "flex:0 1 0%");
+        doc.append_child(time, dom::NodeData::Text("11m".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, strip).width, 76.);
+        assert_eq!(rect_of(&tree, time).width, 18.);
+        assert_eq!(rect_of(&tree, time).x - rect_of(&tree, label).x, 58.);
+    }
+
+    #[test]
     fn centered_percentage_item_fills_stretched_inline_flex() {
         let mut doc = dom::Document::new();
         let row = doc.append_element(doc.root(), "section");
@@ -2291,6 +2321,14 @@ mod tests {
         );
         let card = doc.append_element(strip, "b");
         set_attr(&mut doc, card, "style", "width:200px;height:246px");
+        let contained = doc.append_element(card, "strong");
+        set_attr(
+            &mut doc,
+            contained,
+            "style",
+            "display:flex;contain:content;height:100%",
+        );
+        doc.append_child(contained, dom::NodeData::Text("Title".into()));
         let last = doc.append_element(strip, "span");
         set_attr(&mut doc, last, "style", "width:240px;height:100%");
         let styles = style::cascade(&doc, &[]);
@@ -2299,6 +2337,32 @@ mod tests {
         assert_eq!(rect_of(&tree, row).height, 263.);
         assert_eq!(rect_of(&tree, last).height, 253.);
         assert_eq!(rect_of(&tree, card).y - rect_of(&tree, last).y, 3.5);
+    }
+
+    #[test]
+    fn fit_content_does_not_stretch_a_nested_grid_across_the_track() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;width:200px;font-size:10px",
+        );
+        let badge = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            badge,
+            "style",
+            "display:grid;grid-auto-flow:column;width:fit-content;margin-left:16px",
+        );
+        let label = doc.append_element(badge, "div");
+        set_attr(&mut doc, label, "style", "padding:0 4px");
+        doc.append_child(label, dom::NodeData::Text("15:01".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, badge).width, 38.);
+        assert_eq!(rect_of(&tree, badge).x - rect_of(&tree, grid).x, 16.);
     }
 
     #[test]

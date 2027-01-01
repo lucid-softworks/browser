@@ -61,7 +61,8 @@ fn grid_item_width(
         intrinsic_width(child, styles, measurer) - edges
     } else if cs.width_min_content {
         crate::table::cell_min_content_width(child, styles, measurer) - edges
-    } else if auto_margin
+    } else if cs.width_fit_content
+        || auto_margin
         || !matches!(
             inline_alignment(cs, parent),
             "stretch" | "normal" | "legacy"

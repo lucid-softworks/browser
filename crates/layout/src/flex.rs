@@ -439,6 +439,26 @@ pub(crate) fn layout_flex_with_height(
         };
         let auto_min = if main_horizontal
             && ccs.min_width.is_none()
+            && ccs.width_pct.is_none()
+            && !ccs.contain_width
+            && !ccs.overflow_scrollport
+            && ((matches!(child.content, BoxContent::Image(_)) && ccs.width.is_some())
+                || (child.style.white_space == style::WhiteSpace::Nowrap
+                    && ccs.width.is_none()
+                    && (crate::intrinsic::is_flex_row(&ccs)
+                        && ccs.flex_wrap == style::FlexWrap::NoWrap
+                        || (base_content == 0.
+                            && child
+                                .children
+                                .iter()
+                                .all(|c| matches!(c.content, BoxContent::Text(_)))))))
+        {
+            // In a single unbreakable run, even a zero flex basis leaves the
+            // text's automatic minimum intact. Clipping with overflow:hidden
+            // or opting into min-width:0 still permits a label to shrink.
+            content_width()
+        } else if main_horizontal
+            && ccs.min_width.is_none()
             && ccs.width.is_some()
             && (basis.is_some()
                 || ccs.flex_basis_pct.is_some()
@@ -797,8 +817,13 @@ pub(crate) fn layout_flex_with_height(
                             layout_flex_item_contents(&mut probe, probe_ctx, styles, measurer);
                         if baseline {
                             let last = resolved == style::AlignSelf::LastBaseline;
-                            item_baseline[mi] =
-                                Some(flex_item_baseline(&probe, last, vertical_wm, styles));
+                            item_baseline[mi] = Some(flex_item_baseline(
+                                &probe,
+                                last,
+                                vertical_wm,
+                                styles,
+                                &text_baseline,
+                            ));
                         }
                         let result = FlexProbe {
                             constraints,
@@ -1273,16 +1298,18 @@ pub(crate) fn flex_item_baseline(
     last: bool,
     container_vertical: bool,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    line_baseline: &dyn Fn(&LayoutBox) -> f32,
 ) -> f32 {
     fn leaf_baseline_abs(
         b: &LayoutBox,
         last: bool,
         styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+        line_baseline: &dyn Fn(&LayoutBox) -> f32,
     ) -> f32 {
         if let BoxContent::Text(_) | BoxContent::Marker(_) = &b.content {
             // Match the line box's half-leading when aligning text with
             // an atomic sibling, including generated flex items.
-            return b.dimensions.content.y + text_baseline(b);
+            return b.dimensions.content.y + line_baseline(b);
         }
         // A fieldset `<legend>` is laid out in the border, and a table `<caption>` is outside the
         // table grid — neither contributes to the box's baseline (a table's baseline is its rows').
@@ -1295,6 +1322,20 @@ pub(crate) fn flex_item_baseline(
                 )
         };
         let bcs = style_of(b, styles);
+        // Layout containment prevents exporting a descendant baseline.
+        // Synthesize one at the contained box's block-end border edge.
+        if bcs.is_some_and(|s| {
+            s.extra_properties.get("contain").is_some_and(|v| {
+                v.split_ascii_whitespace()
+                    .any(|token| matches!(token, "layout" | "content" | "strict"))
+            }) || s
+                .extra_properties
+                .get("content-visibility")
+                .is_some_and(|v| matches!(v.as_str(), "auto" | "hidden"))
+        }) {
+            let border = b.dimensions.border_box();
+            return border.y + border.height;
+        }
         let dir = bcs.map(|cs| cs.flex_direction);
         let is_flex = matches!(
             bcs.map(|cs| cs.display),
@@ -1359,7 +1400,7 @@ pub(crate) fn flex_item_baseline(
         match next {
             // A childless box is the leaf (atomic / empty), whose synthesized baseline is its bottom
             // margin edge.
-            Some(c) => leaf_baseline_abs(c, last, styles),
+            Some(c) => leaf_baseline_abs(c, last, styles, line_baseline),
             None => b.dimensions.margin_box().y + b.dimensions.margin_box().height,
         }
     }
@@ -1413,7 +1454,7 @@ pub(crate) fn flex_item_baseline(
             }
         }
     }
-    let mut abs = leaf_baseline_abs(item, last, styles);
+    let mut abs = leaf_baseline_abs(item, last, styles, line_baseline);
     // A scroll container (overflow != visible) clamps its propagated baseline to its own border box:
     // content scrolled or pushed (e.g. a negative margin) out of the scrollport doesn't drag the
     // baseline outside the box — it pins to the near border edge instead (CSS scroll-container

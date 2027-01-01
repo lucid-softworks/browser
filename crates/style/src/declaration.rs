@@ -3635,6 +3635,7 @@ pub(crate) fn apply_declaration(
             style.width_pct = parent.width_pct;
             style.width_pct_offset = parent.width_pct_offset;
             style.width_min_content = parent.width_min_content;
+            style.width_fit_content = parent.width_fit_content;
             style.width_max_content = parent.width_max_content;
             style.width_ch = parent.width_ch;
             style.width_math.clone_from(&parent.width_math);
@@ -3642,6 +3643,7 @@ pub(crate) fn apply_declaration(
         "width" => {
             style.width_authored = true;
             style.width_min_content = val.trim().eq_ignore_ascii_case("min-content");
+            style.width_fit_content = val.trim().eq_ignore_ascii_case("fit-content");
             style.width_max_content = val.trim().eq_ignore_ascii_case("max-content");
             style.width_math = (val.contains('%')
                 && (val.contains("min(")

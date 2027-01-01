@@ -812,6 +812,18 @@ fn align_inline_blocks(
     } else {
         crate::flex::text_baseline(parent)
     };
+    // Use the same font strut for text in a flex item and adjacent runs.
+    let line_baseline = |b: &LayoutBox| {
+        if b.style.font_size == fs && b.style.font_family == s.font_family && measured {
+            let lh = b
+                .style
+                .line_height
+                .unwrap_or_else(|| measurer.line_height(fs, family));
+            above + ((lh - above - below) * 0.5).floor()
+        } else {
+            crate::flex::text_baseline(b)
+        }
+    };
     let mut ascent = middle_baseline.unwrap_or(baseline);
     let mut descent = strut - baseline;
     let mut aligned = Vec::new();
@@ -822,7 +834,7 @@ fn align_inline_blocks(
                 && !matches!(b.content, BoxContent::Text(_))
             {
                 // Inline flex containers export their first flex baseline.
-                crate::flex::flex_item_baseline(b, false, false, styles)
+                crate::flex::flex_item_baseline(b, false, false, styles, &line_baseline)
             } else if inline_block(b) && !b.style.clips_overflow {
                 b.middle_baseline
                     .map(|v| v + b.dimensions.content.y - mb.y)
@@ -849,11 +861,7 @@ fn align_inline_blocks(
                     .or_else(|| nth_line_baseline(b, u32::MAX, styles).map(|y| y - mb.y))
                     .unwrap_or(mb.height)
             } else if matches!(b.content, BoxContent::Text(_)) {
-                if b.style.font_size == fs && b.style.line_height == s.line_height {
-                    baseline
-                } else {
-                    crate::flex::text_baseline(b)
-                }
+                line_baseline(b)
             } else {
                 mb.height
             }
@@ -1318,7 +1326,20 @@ fn collect_inline_items(
                 // still resolve against the containing block's definite height.
                 height: cb_height,
             };
-            layout_block(&mut child, containing, ctx, styles, measurer);
+            // A flex measurement normally skips final descendant layout.
+            // Baseline alignment needs the first item's actual fragments.
+            let atomic_ctx = if ctx.measuring_flex
+                && display_of(&child, styles) == style::Display::InlineFlex
+                && child.style.vertical_align == style::VerticalAlign::Baseline
+            {
+                Ctx {
+                    measuring_flex: false,
+                    ..ctx
+                }
+            } else {
+                ctx
+            };
+            layout_block(&mut child, containing, atomic_ctx, styles, measurer);
             // CSS 2.2 §10.3.9–10.3.10: inline-level auto margins are zero.
             // Undo block centering before measuring the line. Placement below
             // translates the whole subtree from its resulting margin box.

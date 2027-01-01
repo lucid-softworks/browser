@@ -325,6 +325,12 @@ fn layout_block_beside_floats(
     let tentative_width = match explicit_w {
         Some(w) if border_box => (w - pb_h).max(0.0),
         Some(w) => w,
+        None if style_of(boxx, styles).is_some_and(|s| s.width_fit_content) => {
+            let min = crate::table::cell_min_content_width(boxx, styles, measurer);
+            let max = intrinsic_width(boxx, styles, measurer);
+            let available = containing.width - margin.left - margin.right;
+            (available.max(min).min(max) - pb_h).max(0.)
+        }
         None => intrinsic_row
             .map(|cs| {
                 (intrinsic_width_for(boxx, styles, measurer, cs.width_min_content) - pb_h).max(0.)
@@ -342,7 +348,10 @@ fn layout_block_beside_floats(
         styles,
         containing.width,
         content_width,
-        explicit_w.is_some() || boxx.textarea_grid.is_some() || content_width != tentative_width,
+        explicit_w.is_some()
+            || boxx.textarea_grid.is_some()
+            || style_of(boxx, styles).is_some_and(|s| s.width_fit_content)
+            || content_width != tentative_width,
     );
     margin = boxx.dimensions.margin;
 
