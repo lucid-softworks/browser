@@ -693,6 +693,11 @@ pub trait GlyphRasterizer {
     fn rasterize_offset(&self, ch: char, px: f32, _dx: f32) -> Option<GlyphBitmap> {
         self.rasterize(ch, px)
     }
+    /// Try synthesizing weight on the outline before rasterization.
+    /// Returning None asks the painter to expand bitmap coverage instead.
+    fn rasterize_bold_offset(&self, _ch: char, _px: f32, _dx: f32) -> Option<GlyphBitmap> {
+        None
+    }
     /// Horizontal advance for a character at `px` pixels (used for spaces / metrics).
     fn advance(&self, ch: char, px: f32) -> f32;
 }

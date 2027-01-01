@@ -564,6 +564,14 @@ impl GlyphRasterizer for SystemFont {
         self.rasterize_offset(ch, px, 0.)
     }
 
+    fn rasterize_bold_offset(&self, ch: char, px: f32, dx: f32) -> Option<GlyphBitmap> {
+        let face = self.font_for(ch);
+        let outline = face.outline.as_deref()?;
+        let id = face.lookup_glyph_index(ch);
+        let advance = face.base.metrics_indexed(id, px).advance_width;
+        hinted::rasterize(outline, id, px, advance, dx, true)
+    }
+
     fn rasterize_offset(&self, ch: char, px: f32, dx: f32) -> Option<GlyphBitmap> {
         let face = self.font_for(ch);
         // Variable CFF2 collections can have valid cmap entries but no static outlines.
@@ -573,7 +581,7 @@ impl GlyphRasterizer for SystemFont {
         if let Some(outline) = face.outline.as_deref() {
             let id = face.lookup_glyph_index(ch);
             let advance = face.base.metrics_indexed(id, px).advance_width;
-            if let Some(bitmap) = hinted::rasterize(outline, id, px, advance, dx) {
+            if let Some(bitmap) = hinted::rasterize(outline, id, px, advance, dx, false) {
                 return Some(bitmap);
             }
         }
@@ -672,6 +680,13 @@ impl GlyphRasterizer for RunFont<'_> {
 
     fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap> {
         self.rasterize_offset(ch, px, 0.)
+    }
+
+    fn rasterize_bold_offset(&self, ch: char, px: f32, dx: f32) -> Option<GlyphBitmap> {
+        if self.fixed_pitch || self.variable_glyph(ch).is_some() {
+            return None;
+        }
+        self.fallback.rasterize_bold_offset(ch, px, dx)
     }
 
     fn rasterize_offset(&self, ch: char, px: f32, dx: f32) -> Option<GlyphBitmap> {

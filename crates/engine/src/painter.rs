@@ -3317,8 +3317,8 @@ pub(crate) fn draw_text_spaced(
     mask: bool,
 ) -> f32 {
     let curve = (fill.is_none() && !mask).then(|| glyph_contrast(color));
-    let mut draw = |pen: f32, baseline_y: f32, mut glyph: paint::GlyphBitmap| {
-        if bold && glyph.width > 0 && glyph.height > 0 {
+    let mut draw = |pen: f32, baseline_y: f32, mut glyph: paint::GlyphBitmap, thicken: bool| {
+        if thicken && glyph.width > 0 && glyph.height > 0 {
             glyph = embolden(&glyph, px);
         }
         if let Some(table) = curve {
@@ -3376,7 +3376,7 @@ pub(crate) fn draw_text_spaced(
         px,
         400.,
         letter_spacing,
-        Some(&mut |dx, dy, g| draw(x + dx, baseline_y + dy, g)),
+        Some(&mut |dx, dy, g| draw(x + dx, baseline_y + dy, g, bold)),
     ) {
         return x + width;
     }
@@ -3389,9 +3389,16 @@ pub(crate) fn draw_text_spaced(
         prev = Some(ch);
         // Select one of four horizontal phases without rounding the advance.
         let dx = (pen * 4.).round() * 0.25 - pen.round();
-        if let Some(g) = font.rasterize_offset(ch, px, dx) {
+        if let Some(g) = bold
+            .then(|| font.rasterize_bold_offset(ch, px, dx))
+            .flatten()
+        {
             let advance = g.advance;
-            draw(pen, baseline_y, g);
+            draw(pen, baseline_y, g, false);
+            pen += advance;
+        } else if let Some(g) = font.rasterize_offset(ch, px, dx) {
+            let advance = g.advance;
+            draw(pen, baseline_y, g, bold);
             pen += advance;
         } else {
             pen += font.advance(ch, px);

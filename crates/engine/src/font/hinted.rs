@@ -50,11 +50,15 @@ pub(super) fn rasterize(
     px: f32,
     advance: f32,
     dx: f32,
+    bold: bool,
 ) -> Option<GlyphBitmap> {
     let data = source.font_ref();
     let font = FontRef::from_index(data.data, 0).ok()?;
     let outlines = font.outline_glyphs();
     let glyph = outlines.get(GlyphId::new(id.into()))?;
+    if bold && glyph.format() != skrifa::outline::OutlineGlyphFormat::Glyf {
+        return None;
+    }
     let mut path = Pen::default();
     // Keep the per-face style map and a bounded set of scaled hints across
     // adjacent runs. CacheKey distinguishes even faces with identical names.
@@ -92,6 +96,11 @@ pub(super) fn rasterize(
             .draw(DrawSettings::hinted(instance, false), &mut path)
             .ok()
     })?;
+    if bold {
+        // Taper the stroke from 1/24 em for small print to 1/32 em for display sizes.
+        let t = ((px - 9.) / 27.).clamp(0., 1.);
+        expand_contours(&mut path.0, px * ((1. - t) / 48. + t / 64.));
+    }
     let mut mask = Mask::new(&path.0[..]);
     let mut len = 0;
     mask.origin(Origin::BottomLeft)
@@ -110,6 +119,69 @@ pub(super) fn rasterize(
         top: -p.top,
         advance,
     })
+}
+
+/// TrueType contours keep ink on the right, including the reversed loops
+/// around counters. Shift each vertex along the bisector of its two outward
+/// normals so straight stems gain the same thickness at any angle.
+fn expand_contours(path: &mut [Command], radius: f32) {
+    let mut points = Vec::new();
+    for cmd in path {
+        match cmd {
+            Command::MoveTo(a) | Command::LineTo(a) => points.push(a),
+            Command::QuadTo(a, b) => points.extend([a, b]),
+            Command::CurveTo(a, b, c) => points.extend([a, b, c]),
+            Command::Close => {
+                expand_loop(&mut points, radius);
+                points.clear();
+            }
+        }
+    }
+}
+
+fn expand_loop(points: &mut [&mut Point], radius: f32) {
+    fn normal(a: Point, b: Point) -> Point {
+        let d = b - a;
+        Point::new(-d.y, d.x) * (1. / d.x.hypot(d.y).max(f32::EPSILON))
+    }
+    if points.len() < 3 {
+        return;
+    }
+    let first = *points[0];
+    // Some outlines explicitly repeat their starting point before Close.
+    let n = points.len() - usize::from(*points[points.len() - 1] == first);
+    let mut prev = normal(*points[n - 1], first);
+    for i in 0..n {
+        let p = *points[i];
+        let q = if i + 1 < n { *points[i + 1] } else { first };
+        let next = normal(p, q);
+        // Limit the join to avoid spikes at acute corners.
+        let scale = radius / (1. + prev.x * next.x + prev.y * next.y).max(0.5);
+        *points[i] = p + (prev + next) * scale;
+        prev = next;
+    }
+    if n < points.len() {
+        *points[n] = *points[0];
+    }
+}
+
+#[test]
+fn synthetic_stroke_expands_outer_loop_and_contracts_counter() {
+    let p = Point::new;
+    for (mut vertices, expected) in [
+        (
+            [p(0., 0.), p(0., 4.), p(4., 4.), p(4., 0.), p(0., 0.)],
+            p(-0.5, -0.5),
+        ),
+        (
+            [p(0., 0.), p(4., 0.), p(4., 4.), p(0., 4.), p(0., 0.)],
+            p(0.5, 0.5),
+        ),
+    ] {
+        expand_loop(&mut vertices.each_mut(), 0.5);
+        assert_eq!(vertices[0], expected);
+        assert_eq!(vertices[4], expected);
+    }
 }
 
 #[test]
