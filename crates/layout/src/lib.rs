@@ -8079,6 +8079,32 @@ mod tests {
     }
 
     #[test]
+    fn grid_item_edges_use_the_area_inline_size() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;width:500px;grid: auto / 80px 100px;gap:20px",
+        );
+        let item = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            item,
+            "style",
+            "grid-column:span 2;margin:10%;padding:5%;height:10px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 600., 400., &Stub, &HashMap::new(), None);
+        let b = find_box(&tree, &|b| b.node == Some(item)).unwrap();
+        assert_eq!(b.used_margins, Some([20.; 4]));
+        assert_eq!(b.dimensions.padding.top, 10.);
+        assert_eq!(b.dimensions.content.width, 140.);
+        assert_eq!(rect_of(&tree, grid).height, 70.);
+    }
+
+    #[test]
     fn grid_placement_counts_named_lines_between_auto_repeats() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");

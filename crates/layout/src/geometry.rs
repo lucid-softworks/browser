@@ -7,6 +7,7 @@ pub fn collect_used_geometry(
     b: &LayoutBox,
     out: &mut HashMap<usize, [f32; 4]>,
     tracks: &mut HashMap<usize, [crate::UsedGridAxis; 2]>,
+    paddings: &mut HashMap<usize, [f32; 4]>,
     inv: f32,
 ) {
     if let (Some(node), Some(grid)) = (b.node, &b.grid_geometry) {
@@ -20,11 +21,22 @@ pub fn collect_used_geometry(
             }),
         );
     }
+    if let Some(node) = b.node {
+        let p = b.dimensions.padding;
+        if p.top != 0. || p.right != 0. || p.bottom != 0. || p.left != 0. {
+            paddings.entry(node.0).or_insert([
+                p.top * inv,
+                p.right * inv,
+                p.bottom * inv,
+                p.left * inv,
+            ]);
+        }
+    }
     if let (Some(node), Some(margins)) = (b.node, b.used_margins) {
         out.entry(node.0).or_insert(margins);
     }
     for c in &b.children {
-        collect_used_geometry(c, out, tracks, inv);
+        collect_used_geometry(c, out, tracks, paddings, inv);
     }
 }
 

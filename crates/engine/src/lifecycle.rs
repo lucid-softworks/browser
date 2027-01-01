@@ -2894,7 +2894,14 @@ impl Engine {
         // CSSOM used margin values (device px -> CSS px), for getComputedStyle's resolved margins.
         let mut margins: HashMap<usize, [f32; 4]> = HashMap::new();
         let mut grid_tracks = HashMap::new();
-        collect_used_geometry(&cache.root, &mut margins, &mut grid_tracks, inv);
+        let mut paddings = HashMap::new();
+        collect_used_geometry(
+            &cache.root,
+            &mut margins,
+            &mut grid_tracks,
+            &mut paddings,
+            inv,
+        );
         let margin_list: Vec<(usize, f32, f32, f32, f32)> = margins
             .iter()
             .map(|(&id, v)| (id, v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv))
@@ -2954,6 +2961,7 @@ impl Engine {
             insets: inset_list,
             margins: margin_list,
             grid_tracks,
+            paddings,
             scroll_x_css: cache.script_scroll_x,
             doc_width_css: cache.content_w * inv,
             scroll_y_css,

@@ -1011,6 +1011,36 @@ pub(crate) fn resolved_property(
                 } else {
                     computed
                 }
+            } else if let Some(idx) = [
+                "padding-top",
+                "padding-right",
+                "padding-bottom",
+                "padding-left",
+            ]
+            .iter()
+            .position(|k| *k == name)
+            {
+                let (computed, pct) = with_computed_style(&state, n, |cs| {
+                    let Some(cs) = cs else {
+                        return (String::new(), false);
+                    };
+                    let p = cs.padding_pct;
+                    (
+                        cs.get_property(&name),
+                        [p.top, p.right, p.bottom, p.left][idx] != 0.,
+                    )
+                });
+                if pct && !raw {
+                    crate::forced_layout::ensure_layout_fresh(&state);
+                    state
+                        .used_paddings
+                        .borrow()
+                        .get(&n.0)
+                        .map(|p| style::serialize_px(p[idx]))
+                        .unwrap_or(computed)
+                } else {
+                    computed
+                }
             } else if let Some(idx) = margin_idx {
                 let (computed, needs_layout) = with_computed_style(&state, n, |cs| {
                     let Some(cs) = cs else {

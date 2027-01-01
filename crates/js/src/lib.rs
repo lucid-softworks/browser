@@ -205,6 +205,7 @@ struct HostState {
     /// box-less / non-positioned elements (those fall back to the computed value).
     used_insets: RefCell<HashMap<usize, (f32, f32, f32, f32)>>,
     /// Measured grid columns and rows in CSS pixels.
+    used_paddings: RefCell<HashMap<usize, [f32; 4]>>,
     grid_tracks: RefCell<HashMap<usize, [layout::UsedGridAxis; 2]>>,
     /// CSSOM *used* margin values per box, keyed by node id, pushed by the engine alongside
     /// `layout_rects`. `(top, right, bottom, left)` in CSS px. Read by `getComputedStyle(el).margin*`
@@ -351,6 +352,7 @@ impl HostState {
             rects_dom_version: Cell::new(u64::MAX),
             style_context_revision: Cell::new(0),
             used_insets: RefCell::new(HashMap::new()),
+            used_paddings: RefCell::default(),
             grid_tracks: RefCell::default(),
             used_margins: RefCell::new(HashMap::new()),
             generated_sizes: RefCell::default(),

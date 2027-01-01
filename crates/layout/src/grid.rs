@@ -1037,6 +1037,20 @@ pub(crate) fn layout_grid(
         }
         let w = cell_width(p);
         let item = &mut boxx.children[p.idx];
+        if let Some(s) = style_of(item, styles) {
+            let basis = if vertical {
+                match row_tmpl.get(p.row) {
+                    Some(style::TrackSize::Px(height)) => *height,
+                    _ => container_h.unwrap_or_default(),
+                }
+            } else {
+                w
+            };
+            crate::block::resolve_margin_percentages(item, s, basis, measurer);
+            crate::block::resolve_padding(item, s, basis);
+            let m = item.dimensions.margin;
+            item.used_margins = Some([m.top, m.right, m.bottom, m.left]);
+        }
         if !row_lanes
             && style_of(item, styles).is_some_and(|s| {
                 s.extra_properties
@@ -1488,6 +1502,12 @@ pub(crate) fn layout_grid(
         }
         let child = &mut boxx.children[p.idx];
         let ccs = style_of(child, styles).cloned().unwrap_or_default();
+        if vertical {
+            crate::block::resolve_margin_percentages(child, &ccs, h, measurer);
+            crate::block::resolve_padding(child, &ccs, h);
+            let m = child.dimensions.margin;
+            child.used_margins = Some([m.top, m.right, m.bottom, m.left]);
+        }
         let item_width = p
             .lane
             .map(|(_, width)| width)
