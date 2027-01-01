@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 maudio = "0.1.16"
+wgpu = { version = "30", default-features = false, features = ["wgsl"] }
 browser-identity = { path = "../identity" }
 engine = { path = "../engine", features = ["gpu-paint"] }
 # The reusable window/input/GPU toolkit stays behind this desktop-shell boundary.

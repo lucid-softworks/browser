@@ -2156,6 +2156,7 @@ impl Engine {
                 fixed_scroll_y: 0.,
                 fixed_geometry: Default::default(),
                 fixed_paths: layout::viewport_fixed_paths(&root, &styles),
+                reads_backdrop: reads_backdrop(&root),
                 sticky_paths: layout::viewport_sticky_paths(
                     &root,
                     &styles,
@@ -2791,6 +2792,17 @@ impl Engine {
 
     /// Render into pixel storage returned by a previous shell frame.
     pub fn render_reusing(&mut self, pixels: Vec<u8>) -> Framebuffer {
+        self.paint_frame(pixels, None)
+    }
+
+    /// Complete base and ordered overlays, independent of dropped frames.
+    pub fn render_layers(&mut self, pixels: Vec<u8>) -> (Framebuffer, PageLayers) {
+        let mut layers = PageLayers::default();
+        let base = self.paint_frame(pixels, Some(&mut layers));
+        (base, layers)
+    }
+
+    fn paint_frame(&mut self, pixels: Vec<u8>, mut layers: Option<&mut PageLayers>) -> Framebuffer {
         self.poll_lazy_images();
         self.framebuffer = None;
         let _host = self.js_context.enter();
@@ -2885,6 +2897,7 @@ impl Engine {
         self.update_frame_bitmaps();
 
         let mut video = self.videos.capture(self.video_waker.as_ref());
+        let mut collector = None;
         let mut fb;
         let mut scroll_y = self.scroll_y;
 
@@ -3033,6 +3046,19 @@ impl Engine {
                                     .map(|(&id, img)| (id, img.clone())),
                             );
                         }
+                        if let Some(page) = layers.as_mut() {
+                            page.scroll = [self.scroll_x.round() as i32, scroll_y.round() as i32];
+                        }
+                        if let Some(page) = layers.filter(|_| {
+                            video.is_none() && !cache.reads_backdrop && dw.max(dh) <= 8192
+                        }) {
+                            collector = Some(Collector {
+                                styles: &cache.styles,
+                                page,
+                                base: None,
+                                budget: fb.pixels.len().saturating_mul(8).min(128 * 1024 * 1024),
+                            });
+                        }
                         paint_box(
                             &mut fb,
                             Fonts {
@@ -3054,6 +3080,7 @@ impl Engine {
                             &sel_ranges,
                             &mut run_idx,
                             &sel_styles,
+                            collector.as_mut(),
                         );
                         if !cache.viewport_x_hidden {
                             paint_scrollbar(
@@ -3160,6 +3187,9 @@ impl Engine {
             }
         }
 
+        if let Some(c) = collector {
+            c.finish(&mut fb);
+        }
         self.scroll_y = scroll_y; // persist the clamped offset
         if let (Some(session), Some(cache)) = (&self.session, &mut self.layout_cache) {
             let y_css = scroll_y / self.scale;

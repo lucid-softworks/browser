@@ -33,6 +33,38 @@ The release executable is `target/release/browser` on Linux/macOS and
 .\scripts\run-browser.ps1 --url https://example.com
 ```
 
+### Page compositing
+
+The engine rasterizes page content on the CPU. It can return a base image and
+ordered surfaces for fixed, transformed or translucent groups. The desktop
+draws them in Rune's page slot with GPU textures. Scrolling changes the sampling
+origin in the base texture. The shell checks the actual pixels against its last
+upload, so skipped frames, newly exposed strips and changes within the visible
+area all use the same damage tracking.
+
+The cache belongs to the current device and viewport. A resize repopulates it.
+Groups that depend on an ancestor's saved backdrop, exceed the surface budget
+or contain nested effects can still paint together on the CPU. Video capture
+and backdrop filters keep the flattened page. Set `BROWSER_SOFTWARE_COMPOSITOR=1`
+before launching to use the original framebuffer and Rune Pixels path throughout.
+Rune still handles window presentation.
+
+Run these checks on a machine with a working graphics adapter.
+
+```sh
+cargo test -p browser-desktop gpu_page_readback -- --ignored
+cargo test --release -p browser-desktop gpu_page_benchmark -- --ignored --nocapture
+```
+
+The benchmark scrolls a 1024 × 640 viewport by 13 pixels per frame over 200
+coloured rows, with a fixed header and a moving, fading blue square. It alternates
+the order of the old and new paths, discards five warm-up pairs and prints 60
+pairs as CSV. Bytes count RGBA texture payloads, excluding uniforms and driver
+padding. Times run from engine rendering through Rune submission and GPU
+completion in microseconds. They exclude script setup, readback, window chrome
+and display refresh. The readback test separately checks zero texture uploads
+for cached movement, opacity and stacking changes, plus clipping and resize.
+
 ### Workspace
 
 Use the sidebar button to hide or show tabs. The sidebar closes automatically below
