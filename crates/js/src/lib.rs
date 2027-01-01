@@ -15855,6 +15855,88 @@ mod tests {
     }
 
     #[test]
+    fn form_controls_sharing_a_name_return_a_live_radio_node_list() {
+        let doc = html::parse(
+            "<input form=f name=b id=outside><form id=f><input name=b><input id=b><input name=solo></form>",
+        );
+        let script = r#"
+            const f = document.getElementById('f'), list = f.elements, b = list.b;
+            const a = [Object.prototype.toString.call(list), list instanceof HTMLCollection,
+                Object.prototype.toString.call(b), b instanceof NodeList, b.length,
+                b[0] === list.outside, b.item(2) === list[2], b[3], [...b].length,
+                list.namedItem('b') instanceof RadioNodeList, list.namedItem('solo') === list[3],
+                list.namedItem(''), list.namedItem('none'), list.none,
+                Object.getOwnPropertyDescriptor(list, 'b').value.length];
+            b[0].remove();
+            a.push(b.length, b[0] === list[0]);
+            const extra = f.appendChild(document.createElement('select'));
+            extra.name = 'b';
+            a.push(b.length, b[2] === extra);
+            list[0].name = '';
+            extra.remove();
+            a.push(b.length, list.b === b[0]);
+            a.join('|')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(out[0].error, None, "{out:?}");
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some(concat!(
+                "[object HTMLFormControlsCollection]|true|[object RadioNodeList]|true|3|",
+                "true|true||3|true|true||||3|2|true|3|true|1|true"
+            ))
+        );
+    }
+
+    #[test]
+    fn radio_node_list_value_reads_and_checks_radio_buttons() {
+        let doc = html::parse(
+            "<form id=f><input type=checkbox name=r value=box checked><input type=radio name=r>\
+             <input type=radio name=r value=2><input type=radio name=r value=\u{e9}></form>",
+        );
+        let script = r#"
+            const list = document.getElementById('f').elements, r = list.r, a = [r.value];
+            const state = () => a.push(r.value + [...r].map(e => +e.checked).join(''));
+            list[1].checked = true; state();
+            r.value = '2'; state();
+            r.value = 'box'; state();
+            r.value = '\u00e9'; state();
+            r.value = 'on'; state();
+            const thrown = f => { try { f(); return 'none' } catch (e) { return e.name } };
+            const value = Object.getOwnPropertyDescriptor(RadioNodeList.prototype, 'value');
+            a.push(thrown(() => value.get.call(document.querySelectorAll('input'))),
+                thrown(() => HTMLFormControlsCollection.prototype.namedItem.call(document.forms, 'f')),
+                thrown(() => new RadioNodeList()));
+            a.join('|')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(out[0].error, None, "{out:?}");
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("|on1100|21010|21010|\u{e9}1001|on1100|TypeError|TypeError|TypeError")
+        );
+    }
+
+    #[test]
+    fn fieldset_elements_lists_descendant_controls() {
+        let doc = html::parse(
+            "<form id=f></form><fieldset id=s><input type=image name=a><div><input form=f name=a>\
+             <fieldset name=inner><output name=o></output></fieldset></div></fieldset><input name=a>",
+        );
+        let script = r#"
+            const s = document.getElementById('s'), list = s.elements;
+            const a = [list === s.elements, list instanceof HTMLFormControlsCollection,
+                list.length, list.a.length, list.o === list.inner.elements[0]];
+            list.inner.remove();
+            a.push(list.length, s.length);
+            a.join('|')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(out[0].error, None, "{out:?}");
+        assert_eq!(out[0].value.as_deref(), Some("true|true|4|2|true|2|"));
+    }
+
+    #[test]
     fn live_table_collections_follow_section_and_cell_moves() {
         let doc = html::parse("<body><table id=t><tfoot><tr></tr></tfoot><tbody><tr><th>A</th><td>B</td></tr></tbody><thead><tr></tr></thead></table>");
         let script = r#"
