@@ -679,14 +679,10 @@ pub(crate) fn rasterize_with_ids(
         clipping: false,
         pattern_pixels: MAX_DIM * MAX_DIM,
     };
-    // Bound supersampling to small inline artwork. Magnify the final
+    // Bound supersampling to small inline and standalone artwork. Magnify the final
     // transform, keeping SVG lengths and the viewport in user space.
     let base = Affine::translate(region.offset.0, region.offset.1).then(base);
-    if !standalone
-        && out_w <= 128
-        && out_h <= 128
-        && attr(el, "shape-rendering") != Some("crispEdges")
-    {
+    if out_w <= 128 && out_h <= 128 && attr(el, "shape-rendering") != Some("crispEdges") {
         let mut high = Surface::new(out_w * 4, out_h * 4);
         let magnified = Affine::scale(4., 4.).then(base);
         render_children(
@@ -2485,6 +2481,23 @@ mod tests {
         assert_eq!(px(&image, 0, 0), (255, 0, 0, 128));
         assert_eq!(px(&image, 1, 0), (255, 0, 0, 128));
         assert_eq!(px(&image, 2, 0).3, 0);
+    }
+
+    #[test]
+    fn standalone_icon_preserves_partial_coverage_unless_crisp_edges_are_requested() {
+        let icon = render(
+            r#"<svg viewBox="0 0 3 1"><rect x=".5" width="1" height="1" fill="red"/></svg>"#,
+            3,
+            1,
+        );
+        assert_eq!(px(&icon, 0, 0), (255, 0, 0, 128));
+        assert_eq!(px(&icon, 1, 0), (255, 0, 0, 128));
+        let crisp = render(
+            r#"<svg shape-rendering="crispEdges" viewBox="0 0 3 1"><rect x=".5" width="1" height="1" fill="red"/></svg>"#,
+            3,
+            1,
+        );
+        assert!((0..3).all(|x| matches!(px(&crisp, x, 0).3, 0 | 255)));
     }
 
     #[test]
