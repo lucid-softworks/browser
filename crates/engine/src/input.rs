@@ -2,19 +2,23 @@ use crate::*;
 mod image_map;
 
 fn mouse_focus_control(doc: &dom::Document, mut node: dom::NodeId) -> Option<dom::NodeId> {
-    let mut button = None;
+    let mut target = None;
     while node.0 < doc.len() {
         let current = doc.get(node);
         if let dom::NodeData::Element(el) = &current.data {
             if el.attrs.contains_key("inert") {
                 return None;
             }
-            if (el.tag == "button" || doc.list_box_rows(node).is_some()) && button.is_none() {
-                button = Some(node);
+            if target.is_none()
+                && (el.tag == "button"
+                    || (el.tag == "a" && el.attrs.contains_key("href"))
+                    || doc.list_box_rows(node).is_some())
+            {
+                target = Some(node);
             }
         }
         if node == doc.root() {
-            return button;
+            return target;
         }
         node = current.parent?;
     }
@@ -373,7 +377,7 @@ impl Engine {
         };
         let (mut snapshot, lines, allowed) =
             session.dispatch_mouse_with_default(frame, node.0, kind, cx, cy);
-        let button = if frame.is_none() && allowed && kind == "mousedown" {
+        let focus_target = if frame.is_none() && allowed && kind == "mousedown" {
             mouse_focus_control(&snapshot, node)
                 .filter(|&id| !snapshot.control_disabled(id) && !snapshot.disabled_by_fieldset(id))
         } else {
@@ -384,8 +388,8 @@ impl Engine {
             *doc = Some(snapshot);
             console.extend(lines);
             self.layout_cache = None;
-            if let Some(button) = button {
-                self.focus_control(button);
+            if let Some(target) = focus_target {
+                self.focus_control(target);
             }
             return true;
         }

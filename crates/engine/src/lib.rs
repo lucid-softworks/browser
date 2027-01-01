@@ -5819,6 +5819,34 @@ mod tests {
     }
 
     #[test]
+    fn pressing_link_contents_focuses_the_anchor_before_mouseup() {
+        for (attrs, expected) in [
+            ("href='#'", "focus,mouseup:menu,click:menu"),
+            (
+                "href='#' onmousedown='event.preventDefault()'",
+                "mouseup:,click:",
+            ),
+            ("", "mouseup:,click:"),
+        ] {
+            let html = format!(
+                r#"<style>body{{margin:0}}a,span{{display:block;width:90px;height:40px}}</style>
+                <a id="menu" {attrs}><span>Open</span></a><script>
+                let log = [];
+                const link = document.querySelector('a');
+                link.onfocus = () => log.push('focus');
+                link.onmouseup = () => log.push('mouseup:' + document.activeElement.id);
+                link.onclick = e => {{ e.preventDefault(); log.push('click:' + document.activeElement.id) }};
+                </script>"#
+            );
+            let mut e = load_rendered(&html, "anchor-press-focus.html", 240, 140);
+            e.dispatch_mouse("mousedown", 20., 20.);
+            e.dispatch_mouse("mouseup", 20., 20.);
+            e.dispatch_click(20., 20.);
+            assert_eq!(e.console_eval("log.join(',')"), expected);
+        }
+    }
+
+    #[test]
     fn pressing_a_button_focuses_before_click_unless_canceled_or_disabled() {
         for (extra, expected) in [
             ("", "focus,click:b"),
