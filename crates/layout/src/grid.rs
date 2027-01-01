@@ -153,6 +153,28 @@ fn shares_grid_axis(s: &style::ComputedStyle, columns: bool) -> bool {
             .is_some_and(|v| matches!(v.as_str(), "auto" | "hidden"))
 }
 
+// A single row with a definite available height can wrap an
+// orthogonal item even before intrinsic columns have been measured.
+fn text_wrap_limit(track: style::TrackSize, count: usize, available: Option<f32>) -> Option<f32> {
+    use style::TrackSize::*;
+    if let FitContent(cap) = track {
+        return Some(available.filter(|_| count == 1).map_or(cap, |h| h.min(cap)));
+    }
+    if count != 1 {
+        return None;
+    }
+    let h = available?;
+    match track {
+        Auto => Some(h),
+        AutoCapped(max) => Some(h.min(max)),
+        FixedRange(min, max) => Some(h.min(max).max(min)),
+        MinAuto(min) => Some(h.max(min)),
+        MinFr(min, f) if f > 0. => Some((h * f.min(1.)).max(min)),
+        Fr(f) if f > 0. => Some(h * f.min(1.)),
+        _ => None,
+    }
+}
+
 // The longest unbreakable run sets the automatic minimum of an
 // orthogonal text item. Use the same cap for wrapping and row sizing.
 fn fit_vertical_text(
@@ -2436,12 +2458,11 @@ pub(crate) fn layout_grid(
         transferred_columns |= transferred.is_some();
         // A definite inline extent fixes the wrapping of orthogonal text
         // for both min-content and max-content block contributions.
-        let fit_height = match row_tmpl.get(p.row) {
-            Some(FitContent(limit)) if p.row_span == 1 => {
-                fit_vertical_text(child, *limit, styles, measurer)
-            }
-            _ => None,
-        };
+        let fit_height = row_tmpl
+            .get(p.row)
+            .filter(|_| p.row_span == 1 && !column_lanes && !vertical)
+            .and_then(|&track| text_wrap_limit(track, row_tmpl.len(), container_h))
+            .and_then(|limit| fit_vertical_text(child, limit, styles, measurer));
         let orthogonal =
             orthogonal_contribution(child, row_height.or(fit_height), ctx, styles, measurer);
         transferred_columns |= fit_height.is_some() && orthogonal.is_some();
@@ -5683,15 +5704,22 @@ pub(crate) fn resolve_row_heights(
                 }
             });
             let contribution = specified.unwrap_or_else(|| match tracks[r] {
-                style::TrackSize::FitContent(limit) if span == 1 => {
-                    fit_vertical_text(child, limit, styles, measurer)
-                        .map_or(contribution, |h| contribution.min(h))
-                }
                 style::TrackSize::AutoCapped(limit) if span == 1 => {
                     contribution.min((limit - v_edges).max(0.))
                 }
                 _ => contribution,
             });
+            let contribution = if span == 1
+                && specified.is_none()
+                && style_of(boxx, styles)
+                    .is_some_and(|grid| grid.writing_mode == style::WritingMode::HorizontalTb)
+            {
+                text_wrap_limit(tracks[r], num, container_h)
+                    .and_then(|limit| fit_vertical_text(child, limit, styles, measurer))
+                    .map_or(contribution, |h| contribution.min(h))
+            } else {
+                contribution
+            };
             if span > 1
                 && tracks[r..r + span]
                     .iter()
