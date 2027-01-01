@@ -6973,6 +6973,32 @@ mod tests {
     }
 
     #[test]
+    fn automatic_grid_canvas_transfers_percentage_constraints_across_axes() {
+        for (constraint, expected) in [
+            ("max-width:50%", (150., 75.)),
+            ("max-height:50%", (200., 100.)),
+        ] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                grid,
+                "style",
+                "display:grid;width:300px;grid-template-rows:200px;align-items:baseline",
+            );
+            let canvas = doc.append_element(grid, "canvas");
+            set_attr(&mut doc, canvas, "style", constraint);
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let rect = find_box(&tree, &|b| b.node == Some(canvas))
+                .unwrap()
+                .dimensions
+                .content;
+            assert_eq!((rect.width, rect.height), expected, "{constraint}");
+        }
+    }
+
+    #[test]
     fn grid_measures_only_the_requested_baseline_for_wrapped_text() {
         let items = [
             ("font-size:10px;line-height:10px", "one two"),

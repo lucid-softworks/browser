@@ -2511,6 +2511,8 @@ pub(crate) fn layout_grid(
             } else {
                 None
             };
+            let constrained_width = cw != child.dimensions.content.width
+                && (ccs.max_width.is_some() || ccs.min_width.is_some());
             child.dimensions.content.width = cw;
             let laid = if matches!(child.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
                 // A percentage width was indefinite when the image was built.
@@ -2523,6 +2525,7 @@ pub(crate) fn layout_grid(
                     .filter(|ratio| {
                         *ratio > 0.
                             && (ccs.width_pct.is_some()
+                                || constrained_width
                                 || item_alignment(&ccs, &cs, true) == "stretch")
                             && ccs.height.is_none()
                             && ccs.height_pct.is_none()
@@ -3194,6 +3197,13 @@ pub(crate) fn layout_grid(
                         && !ccs.margin_auto[0]
                         && !ccs.margin_auto[2])
                         .then_some(h - edges_v)
+                })
+                .or_else(|| {
+                    // A block-axis constraint can also change the natural
+                    // width of an auto-sized replaced element.
+                    let natural = child.dimensions.content.height;
+                    let clamped = clamp_height(child, natural, h, styles);
+                    (ccs.height.is_none() && clamped != natural).then_some(clamped)
                 });
             if let Some(height) = height {
                 let height = clamp_height(child, height.max(0.), h, styles);
