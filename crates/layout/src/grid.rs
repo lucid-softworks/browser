@@ -1772,13 +1772,9 @@ pub(crate) fn layout_grid(
                 independent = false;
                 continue;
             }
-            let height = explicit_height(child, styles).or_else(|| {
-                if matches!(child.content, BoxContent::Image(_)) {
-                    Some(d.content.height)
-                } else {
-                    None
-                }
-            });
+            let image_height =
+                matches!(child.content, BoxContent::Image(_)).then_some(d.content.height);
+            let height = explicit_height(child, styles).or(image_height);
             if let Some(h) = height {
                 let edges = d.margin.top
                     + d.margin.bottom
@@ -3283,28 +3279,24 @@ pub(crate) fn layout_grid(
         baseline_items: if cs.grid_lanes || vertical {
             [None; 2]
         } else {
+            // A single-track item can supply either baseline of its
+            // track. A spanning item participates only at its aligned edge.
+            let priority = |p: &Placed, last: bool| match resolved_align[p.idx] {
+                style::AlignSelf::Baseline if !last => 2,
+                style::AlignSelf::LastBaseline if last => 2,
+                style::AlignSelf::Baseline | style::AlignSelf::LastBaseline if p.row_span == 1 => 1,
+                _ => 0,
+            };
             // Placement is already in order-modified document order.
             // Preserve that ordering when multiple items share a cell.
             [
                 placed
                     .iter()
-                    .min_by_key(|p| {
-                        (
-                            p.row,
-                            resolved_align[p.idx] != style::AlignSelf::Baseline,
-                            p.col,
-                        )
-                    })
+                    .min_by_key(|p| (p.row, std::cmp::Reverse(priority(p, false)), p.col))
                     .map(|p| p.idx),
                 placed
                     .iter()
-                    .max_by_key(|p| {
-                        (
-                            p.row + p.row_span,
-                            resolved_align[p.idx] == style::AlignSelf::LastBaseline,
-                            p.col + p.col_span,
-                        )
-                    })
+                    .max_by_key(|p| (p.row + p.row_span, priority(p, true), p.col + p.col_span))
                     .map(|p| p.idx),
             ]
         },
