@@ -191,6 +191,8 @@ pub struct PaintExtras {
     /// box's background through the mask's opaque (alpha) pixels. `None` = unmasked.
     pub mask_image: Option<style::MaskImage>,
     pub backdrop_blur: f32,
+    /// Ordered color operations applied after blurring the backdrop.
+    pub backdrop_colors: Box<[style::ColorMatrix]>,
     /// Ordered color operations applied to the rendered subtree.
     pub group_filters: Option<Box<[style::ColorMatrix]>>,
     pub mask_gradient: Option<Box<style::Gradient>>,

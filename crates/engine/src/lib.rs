@@ -6216,6 +6216,22 @@ mod tests {
     }
 
     #[test]
+    fn backdrop_color_filters_apply_after_blur_on_generated_boxes() {
+        let e = load_rendered(
+            r#"<style>body{margin:0;background:white}div{width:40px;height:60px;background:red}
+            header::after{content:"";position:fixed;left:10px;top:10px;width:60px;height:40px;backdrop-filter:blur(4px) saturate(0)}</style>
+            <div></div><header></header>"#,
+            "backdrop-colors.html",
+            80,
+            60,
+        );
+        assert_eq!(px_at(&e, 20, 5), (255, 0, 0));
+        let (r, g, b) = px_at(&e, 39, 30);
+        assert_eq!((r, g), (g, b));
+        assert!(r > 55 && r < px_at(&e, 40, 30).0 && px_at(&e, 40, 30).0 < 255);
+    }
+
+    #[test]
     fn backdrop_blur_softens_only_the_pixels_behind_the_panel() {
         let e = load_rendered(
             r#"<style>body{margin:0;background:white}div{width:40px;height:60px;background:black}

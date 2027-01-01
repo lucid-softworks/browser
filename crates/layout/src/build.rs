@@ -302,18 +302,7 @@ pub(crate) fn is_caret_field(el: &dom::ElementData) -> bool {
 /// Build the paint style for an element from its computed style.
 pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
     let group_filters = cs.image_filters();
-    // Only apply a single blur. Applying part of a filter chain changes its meaning.
-    let backdrop_blur = cs
-        .extra_properties
-        .get("backdrop-filter")
-        .and_then(|s| {
-            s.strip_prefix("blur(")?
-                .strip_suffix("px)")?
-                .parse::<f32>()
-                .ok()
-        })
-        .filter(|v| v.is_finite() && *v > 0.)
-        .unwrap_or_default();
+    let (backdrop_blur, backdrop_colors) = cs.backdrop_filters().unwrap_or_default();
     // Individual translation precedes the transform list in CSS matrix order.
     let mut transform = cs.transform;
     let mut percent = cs.transform_percent;
@@ -441,6 +430,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                 mask_image: cs.mask_image.clone(),
                 group_filters,
                 backdrop_blur,
+                backdrop_colors,
                 mask_gradient: cs.mask_gradient.clone(),
                 background_images: cs.background_images(),
             }))

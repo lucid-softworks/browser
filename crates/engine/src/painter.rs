@@ -650,6 +650,7 @@ pub(crate) fn paint_box_opacity(
                 dst,
                 radius * xf.a.abs(),
                 ex.backdrop_blur * xf.a.abs(),
+                &ex.backdrop_colors,
                 opacity,
             );
         }
@@ -1538,7 +1539,14 @@ pub(crate) fn paint_box_opacity(
 
 /// Blur only the visible portion of the border box. Sampling from the
 /// existing framebuffer before painting the panel keeps its children sharp.
-fn blur_backdrop(fb: &mut Framebuffer, dst: Rect, radius: f32, sigma: f32, opacity: f32) {
+fn blur_backdrop(
+    fb: &mut Framebuffer,
+    dst: Rect,
+    radius: f32,
+    sigma: f32,
+    filters: &[style::ColorMatrix],
+    opacity: f32,
+) {
     let area = intersect_clip(
         Some(intersect_clip(fb.clip, dst)),
         Rect {
@@ -1561,7 +1569,18 @@ fn blur_backdrop(fb: &mut Framebuffer, dst: Rect, radius: f32, sigma: f32, opaci
         source.extend_from_slice(&row[..row_bytes]);
     }
     let input = image::RgbaImage::from_raw(area.w as u32, area.h as u32, source).unwrap();
-    let blurred = image::imageops::fast_blur(&input, sigma.min(area.w.max(area.h) as f32));
+    let mut blurred = image::imageops::fast_blur(&input, sigma.min(area.w.max(area.h) as f32));
+    if !filters.is_empty() {
+        for pixel in blurred.pixels_mut() {
+            let [r, g, b, a] = pixel.0;
+            if a != 0 {
+                let alpha = f32::from(a);
+                let rgb = [r, g, b].map(|v| f32::from(v) / alpha);
+                let filtered = filter_rgb(rgb, filters).map(|v| (v * alpha).round() as u8);
+                pixel.0[..3].copy_from_slice(&filtered);
+            }
+        }
+    }
     for (row, samples) in fb.pixels[start..]
         .chunks_mut(stride)
         .zip(blurred.as_raw().chunks_exact(row_bytes))
