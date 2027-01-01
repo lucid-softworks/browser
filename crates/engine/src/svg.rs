@@ -683,8 +683,11 @@ pub(crate) fn rasterize_with_ids(
     // transform, keeping SVG lengths and the viewport in user space.
     let base = Affine::translate(region.offset.0, region.offset.1).then(base);
     if out_w <= 128 && out_h <= 128 && attr(el, "shape-rendering") != Some("crispEdges") {
-        let mut high = Surface::new(out_w * 4, out_h * 4);
-        let magnified = Affine::scale(4., 4.).then(base);
+        // An eighth-pixel step preserves narrow stems on toolbar icons.
+        // Keep their intermediate surfaces within the existing 512px cap.
+        let scale = if out_w.max(out_h) <= 32 { 8 } else { 4 };
+        let mut high = Surface::new(out_w * scale, out_h * scale);
+        let magnified = Affine::scale(scale as f32, scale as f32).then(base);
         render_children(
             doc,
             svg_id,
@@ -694,7 +697,7 @@ pub(crate) fn rasterize_with_ids(
             &mut context,
             0,
         );
-        resolve_coverage(&high, &mut surf);
+        resolve_coverage(&high, &mut surf, scale as usize);
     } else {
         render_children(doc, svg_id, base, &root_state, &mut surf, &mut context, 0);
     }
@@ -710,16 +713,17 @@ pub(crate) fn rasterize_with_ids(
     }
 }
 
-/// Average coverage and alpha-weighted colors over each 4×4 sample grid.
-fn resolve_coverage(high: &Surface, out: &mut Surface) {
+/// Average coverage and alpha-weighted colors over each sample grid.
+fn resolve_coverage(high: &Surface, out: &mut Surface, scale: usize) {
+    let samples = (scale * scale) as u32;
     let stride = high.w as usize * 4;
     for (y, row) in out.px.chunks_exact_mut(out.w as usize * 4).enumerate() {
         for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let mut rgb = [0u32; 3];
             let mut alpha = 0;
-            for dy in 0..4 {
-                let i = (y * 4 + dy) * stride + x * 16;
-                for sample in high.px[i..i + 16].as_chunks::<4>().0 {
+            for dy in 0..scale {
+                let i = (y * scale + dy) * stride + x * scale * 4;
+                for sample in high.px[i..i + scale * 4].as_chunks::<4>().0 {
                     let a = u32::from(sample[3]);
                     alpha += a;
                     for c in 0..3 {
@@ -727,12 +731,12 @@ fn resolve_coverage(high: &Surface, out: &mut Surface) {
                     }
                 }
             }
-            if alpha >= 8 {
+            if alpha >= samples / 2 {
                 // Smaller coverage rounds to transparent.
                 for c in 0..3 {
                     pixel[c] = ((rgb[c] + alpha / 2) / alpha) as u8;
                 }
-                pixel[3] = ((alpha + 8) / 16) as u8;
+                pixel[3] = ((alpha + samples / 2) / samples) as u8;
             }
         }
     }
@@ -2481,6 +2485,17 @@ mod tests {
         assert_eq!(px(&image, 0, 0), (255, 0, 0, 128));
         assert_eq!(px(&image, 1, 0), (255, 0, 0, 128));
         assert_eq!(px(&image, 2, 0).3, 0);
+    }
+
+    #[test]
+    fn small_icons_retain_eighth_pixel_strokes() {
+        let icon = render(
+            r#"<svg viewBox="0 0 24 24"><rect width=".125" height="24" fill="red"/></svg>"#,
+            24,
+            24,
+        );
+        assert_eq!(px(&icon, 0, 12), (255, 0, 0, 32));
+        assert_eq!(px(&icon, 1, 12).3, 0);
     }
 
     #[test]
