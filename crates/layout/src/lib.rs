@@ -8125,6 +8125,33 @@ mod tests {
     }
 
     #[test]
+    fn grid_shares_synthesized_vertical_baselines_across_rows() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;grid:50px 50px / 100px;justify-items:baseline",
+        );
+        let items = [20, 50].map(|width| {
+            let item = doc.append_element(grid, "div");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("writing-mode:vertical-rl;width:{width}px"),
+            );
+            item
+        });
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 600., 400., &Stub, &HashMap::new(), None);
+        for item in items {
+            assert_eq!(rect_of(&tree, item).x - rect_of(&tree, grid).x, 50.);
+        }
+    }
+
+    #[test]
     fn grid_item_edges_use_the_area_inline_size() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");

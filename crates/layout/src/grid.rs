@@ -1240,19 +1240,34 @@ pub(crate) fn layout_grid(
                     },
                 );
             }
-            // Only a baseline group needs to walk and sort the item's line fragments.
-            let mb_top = child.dimensions.margin_box().y;
-            match align {
-                style::AlignSelf::Baseline => {
-                    first_bl[p.idx] =
-                        crate::flex::nth_line_baseline(child, 1, styles).map(|x| x - mb_top);
+            if matches!(
+                align,
+                style::AlignSelf::Baseline | style::AlignSelf::LastBaseline
+            ) {
+                let last = align == style::AlignSelf::LastBaseline;
+                let height = ccs.height.unwrap_or(laid);
+                child.dimensions.content.height = height;
+                mbox_h[p.idx] = height + edges_v;
+                let baseline = if ccs.writing_mode != style::WritingMode::HorizontalTb
+                    || child.children.is_empty()
+                {
+                    // Incompatible writing modes have no parallel line box.
+                    // Synthesize an alphabetic baseline at the border edge.
+                    mbox_h[p.idx] - m.bottom
+                } else {
+                    crate::flex::flex_item_baseline(
+                        child,
+                        last,
+                        false,
+                        styles,
+                        &crate::flex::text_baseline,
+                    )
+                };
+                if last {
+                    last_bl[p.idx] = Some(baseline);
+                } else {
+                    first_bl[p.idx] = Some(baseline);
                 }
-                style::AlignSelf::LastBaseline => {
-                    last_bl[p.idx] =
-                        crate::flex::nth_line_baseline(child, u32::MAX, styles).map(|x| x - mb_top);
-                    mbox_h[p.idx] = ccs.height.unwrap_or(laid) + edges_v;
-                }
-                _ => {}
             }
         }
         if column_lanes {
@@ -1331,6 +1346,32 @@ pub(crate) fn layout_grid(
             &measured_h,
         )
     };
+
+    // Baseline alignment may need more space than the tallest individual
+    // item. Account for both sides of the shared baseline before stretching.
+    if !column_lanes {
+        let mut groups = vec![[[0f32; 2]; 2]; used_rows];
+        for p in placed.iter().filter(|p| p.row_span == 1) {
+            let Some(offset) = first_bl[p.idx].or(last_bl[p.idx]) else {
+                continue;
+            };
+            let group = &mut groups[p.row][usize::from(last_bl[p.idx].is_some())];
+            group[0] = group[0].max(offset);
+            group[1] = group[1].max(mbox_h[p.idx] - offset);
+        }
+        for ((height, track), pair) in row_heights.iter_mut().zip(&row_tmpl).zip(groups) {
+            if matches!(
+                track,
+                style::TrackSize::Auto
+                    | style::TrackSize::MinContent
+                    | style::TrackSize::MaxContent
+            ) {
+                for [above, below] in pair {
+                    *height = height.max(above + below);
+                }
+            }
+        }
+    }
 
     // For an indefinite block size, percentages contribute as auto tracks to
     // the intrinsic grid height. Resolve them once against that content box
@@ -1456,11 +1497,76 @@ pub(crate) fn layout_grid(
             }
             style::AlignSelf::LastBaseline => {
                 if let Some(o) = last_bl[p.idx] {
-                    row_descent[r] = row_descent[r].max(mbox_h[p.idx] - o);
+                    let end = (p.row + p.row_span - 1).min(used_rows);
+                    row_descent[end] = row_descent[end].max(mbox_h[p.idx] - o);
                 }
             }
             _ => {}
         }
+    }
+
+    // Share baselines along the physical x axis. Opposite block
+    // directions share a group when one requests the last baseline and
+    // the other the first. Measure distances from the common edge.
+    let mut x_baselines = vec![None; boxx.children.len()];
+    let mut x_groups = vec![[0f32; 2]; num_cols];
+    for p in &placed {
+        let child = &boxx.children[p.idx];
+        let Some(s) = style_of(child, styles) else {
+            continue;
+        };
+        let last = match item_alignment(s, &cs, true) {
+            "baseline" | "first baseline" => false,
+            "last baseline" => true,
+            _ => continue,
+        };
+        if s.margin_auto[1] || s.margin_auto[3] || p.lane.is_some() {
+            continue;
+        }
+        let parallel = s.writing_mode != style::WritingMode::HorizontalTb;
+        let from_right = (if parallel {
+            s.writing_mode.block_reversed()
+        } else {
+            rtl
+        }) ^ last;
+        let d = &child.dimensions;
+        let edge = if from_right {
+            d.margin.right + d.border.right + d.padding.right
+        } else {
+            d.margin.left + d.border.left + d.padding.left
+        };
+        let width = intrinsic_width(child, styles, measurer);
+        let offset = if parallel && !child.children.is_empty() {
+            let line = s
+                .line_height
+                .unwrap_or_else(|| measurer.line_height(s.font_size, s.font_family.as_deref()));
+            let central = vertical
+                && !s
+                    .extra_properties
+                    .get("text-orientation")
+                    .is_some_and(|v| v == "sideways");
+            let distance = if central {
+                line / 2.
+            } else {
+                (line - s.font_size) * 0.5 + s.font_size * if from_right ^ last { 0.8 } else { 0.2 }
+            };
+            edge + distance
+        } else {
+            width
+                + if from_right {
+                    d.margin.right
+                } else {
+                    d.margin.left
+                }
+        };
+        let column = if from_right ^ rtl {
+            p.col + p.col_span - 1
+        } else {
+            p.col
+        };
+        let direction = usize::from(from_right);
+        x_groups[column][direction] = x_groups[column][direction].max(offset);
+        x_baselines[p.idx] = Some((column, direction, offset));
     }
 
     let mut geometry = GridGeometry {
@@ -1613,7 +1719,14 @@ pub(crate) fn layout_grid(
             }
         }
         let m = child.dimensions.margin;
-        let inline_off = if let Some((x, _)) = p.lane {
+        let inline_off = if let Some((column, direction, offset)) = x_baselines[p.idx] {
+            let shift = x_groups[column][direction] - offset;
+            if direction == 1 {
+                w - edges_h - cw - shift
+            } else {
+                shift
+            }
+        } else if let Some((x, _)) = p.lane {
             let end = occupied_lanes
                 .next_start(p.row..p.row + p.row_span, x)
                 .map_or(lane_width, |next| next - cs.column_gap);
@@ -1702,9 +1815,12 @@ pub(crate) fn layout_grid(
                 style::AlignSelf::Baseline => first_bl[p.idx]
                     .filter(|_| row_ascent[r] > f32::MIN)
                     .map_or(0.0, |o| row_ascent[r] - o),
-                style::AlignSelf::LastBaseline => last_bl[p.idx]
-                    .filter(|_| row_descent[r] > f32::MIN)
-                    .map_or(0.0, |o| (h - row_descent[r]) - o),
+                style::AlignSelf::LastBaseline => {
+                    let end = (p.row + p.row_span - 1).min(used_rows);
+                    last_bl[p.idx]
+                        .filter(|_| row_descent[end] > f32::MIN)
+                        .map_or(0., |o| h - row_descent[end] - o)
+                }
                 _ => 0.,
             }
         };
