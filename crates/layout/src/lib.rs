@@ -9404,6 +9404,29 @@ mod tests {
     }
 
     #[test]
+    fn column_flex_basis_releases_only_the_scrollable_block_minimum() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            parent,
+            "style",
+            "display:flex;flex-direction:column",
+        );
+        let items=["hidden clip","clip hidden"].map(|overflow|{
+            let grid=doc.append_element(parent,"div");
+            set_attr(&mut doc,grid,"style",&format!("display:grid-lanes;grid-template-columns:auto;flex-basis:0px;width:100px;overflow:{overflow}"));
+            let content=doc.append_element(grid,"div");
+            set_attr(&mut doc,content,"style","height:100px");
+            grid
+        });
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, items[0]).height, 100.);
+        assert_eq!(rect_of(&tree, items[1]).height, 0.);
+    }
+
+    #[test]
     fn grid_automatic_minimum_tracks_the_scrollable_axis() {
         let rects = grid_item_rects(
             "display:grid;width:0;grid-template-columns:auto auto",

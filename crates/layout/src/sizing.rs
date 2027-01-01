@@ -1,6 +1,12 @@
 use crate::*;
 use std::collections::HashMap;
 
+// Visible computes to auto alongside a scrollable axis, but clip
+// retains a content-based automatic minimum on its own axis.
+pub(crate) fn scrollable_axis(s: &style::ComputedStyle, axis: &str) -> bool {
+    s.overflow_scrollport && !s.extra_properties.get(axis).is_some_and(|v| v == "clip")
+}
+
 /// Positioning context threaded through layout:
 /// - `positioned`: the padding box of the nearest positioned ancestor (the containing block for
 ///   `position: absolute` descendants). Starts as the viewport (the initial containing block).

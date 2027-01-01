@@ -5,12 +5,6 @@ use std::collections::HashMap;
 // Grid layout (explicit tracks and auto-placement)
 // ---------------------------------------------------------------------------------------------
 
-// Visible computes to auto alongside a scrollable axis, but clip
-// retains a content-based automatic minimum on its own axis.
-fn scrollable_axis(s: &style::ComputedStyle, axis: &str) -> bool {
-    s.overflow_scrollport && !s.extra_properties.get(axis).is_some_and(|v| v == "clip")
-}
-
 // Ancestor grids can measure the same item repeatedly. Only share the
 // natural height, never the flattened fragments or final coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]

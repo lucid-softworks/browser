@@ -780,7 +780,8 @@ pub(crate) fn layout_flex_with_height(
                 || explicit_height(child, styles).is_some()
                 || style_of(child, styles).is_some_and(|s| {
                     (definite_height.is_some() && s.height_pct.is_some())
-                        || (main_avail.is_finite() && s.overflow_scrollport)
+                        || ((main_avail.is_finite() || s.flex_basis.is_some())
+                            && scrollable_axis(s, "overflow-y"))
                 });
             let has_explicit_cross = if main_horizontal {
                 explicit_height(child, styles).is_some()
@@ -1299,7 +1300,11 @@ pub(crate) fn layout_flex_with_height(
                     || (definite_height.is_some()
                         && style_of(child, styles).is_some_and(|s| s.height_pct.is_some()))))
                 || (!main_horizontal
-                    && (main_avail.is_finite() || (meta.grow > 0. && cs.min_height.is_some())))
+                    && (main_avail.is_finite()
+                        || (meta.grow > 0. && cs.min_height.is_some())
+                        || style_of(child, styles).is_some_and(|s| {
+                            s.flex_basis.is_some() && scrollable_axis(s, "overflow-y")
+                        })))
                 || (main_horizontal
                     && matches!(align, style::AlignSelf::Stretch)
                     && cross_container.is_some())
