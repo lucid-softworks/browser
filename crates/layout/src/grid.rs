@@ -2465,7 +2465,17 @@ pub(crate) fn layout_grid(
                     .max(crate::intrinsic::definite_min_border_width(sub, styles))
                     + d.margin.left
                     + d.margin.right;
-                minima[p.col] = minima[p.col].max(size);
+                // A single implicit column has the ordinary item's
+                // min-content contribution already collected above.
+                // Raising it to max-content would prevent line wrapping.
+                if s.grid_lanes
+                    || !s.grid_template_columns.is_empty()
+                    || s.extra_properties
+                        .get("grid-auto-flow")
+                        .is_some_and(|v| v.starts_with("column"))
+                {
+                    minima[p.col] = minima[p.col].max(size);
+                }
                 maxima[p.col] = maxima[p.col].max(size);
             }
         }
