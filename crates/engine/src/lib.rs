@@ -94,6 +94,7 @@ struct CanvasBackground {
     repeat_y: bool,
 }
 
+type GeneratedImages = HashMap<layout::BoxOrigin, (String, std::sync::Arc<DecodedImage>)>;
 type PageImages = HashMap<dom::NodeId, std::sync::Arc<DecodedImage>>;
 
 fn vector_image_ratios(images: &PageImages) -> HashMap<dom::NodeId, f32> {
@@ -145,6 +146,7 @@ enum LoadState {
 struct LayoutCache {
     /// CSS content overrides only the painted pixels, never currentSrc or canvas reads.
     content_images: PageImages,
+    generated_images: GeneratedImages,
     /// Keep the original snapshot until the next layout opportunity, even
     /// when several observer callbacks supply edits in the same turn.
     before_edits: Option<dom::Document>,
@@ -8277,6 +8279,23 @@ mod tests {
     }
 
     #[test]
+    fn generated_images_use_separate_intrinsic_sizes_and_pixels() {
+        let e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}
+            div::before,div::after{display:inline-block;vertical-align:top}
+            div::before{content:url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='12'%20height='8'%3E%3Crect%20width='12'%20height='8'%20fill='red'/%3E%3C/svg%3E")}
+            div::after{content:url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='6'%20height='8'%3E%3Crect%20width='6'%20height='8'%20fill='blue'/%3E%3C/svg%3E")}
+            </style><div></div>"#,
+            "generated_image_sizes.html",
+            80,
+            40,
+        );
+        assert_eq!(px_at(&e, 11, 4), (255, 0, 0));
+        assert_eq!(px_at(&e, 12, 4), (0, 0, 255));
+        assert_eq!(px_at(&e, 18, 4), (255, 255, 255));
+    }
+
+    #[test]
     fn image_invert_filters_samples_without_mutating_shared_pixels() {
         let red = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
         let e = load_rendered(
@@ -12896,6 +12915,7 @@ mod tests {
             28.0,
             300.0,
             &images,
+            &HashMap::new(),
             &mut None,
             &no_canvas,
             &no_canvas,
@@ -12964,6 +12984,7 @@ mod tests {
                 0.0,
                 200.0,
                 &imgs,
+                &HashMap::new(),
                 &mut None,
                 &no_canvas,
                 &no_canvas,
@@ -13050,6 +13071,7 @@ mod tests {
             0.0,
             h as f32,
             &imgs,
+            &HashMap::new(),
             &mut None,
             &no_canvas,
             &no_canvas,

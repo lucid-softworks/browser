@@ -464,6 +464,7 @@ pub(crate) fn edges_of(e: style::Edges) -> Edges {
 /// one reference keeps the recursive `build_box`/`build_children` stack frames small (deep DOM
 /// nesting recurses here), and gives the caret/checkbox code access to the focused node id.
 pub(crate) struct BuildCtx<'a> {
+    pub(crate) generated: &'a HashMap<BoxOrigin, (f32, f32)>,
     pub(crate) slots: std::cell::RefCell<HashMap<dom::NodeId, Vec<dom::NodeId>>>,
     pub(crate) measurer: &'a dyn TextMeasurer,
     pub(crate) styles: &'a HashMap<dom::NodeId, style::ComputedStyle>,
@@ -530,8 +531,12 @@ pub(crate) fn build_children(
     let parent_style = styles.get(&parent_id);
     if let Some(cs) = parent_style {
         if let Some(before) = cs.before.as_deref() {
-            if let Some(b) = build_pseudo_box(parent_id, before, GeneratedPseudo::Before(parent_id))
-            {
+            if let Some(b) = build_pseudo_box(
+                parent_id,
+                before,
+                GeneratedPseudo::Before(parent_id),
+                bx.generated.get(&BoxOrigin::Before(parent_id)).copied(),
+            ) {
                 flat.push(b);
             }
         }
@@ -576,7 +581,12 @@ pub(crate) fn build_children(
     }
 
     if let Some(after) = parent_style.and_then(|s| s.after.as_deref()) {
-        if let Some(b) = build_pseudo_box(parent_id, after, GeneratedPseudo::After(parent_id)) {
+        if let Some(b) = build_pseudo_box(
+            parent_id,
+            after,
+            GeneratedPseudo::After(parent_id),
+            bx.generated.get(&BoxOrigin::After(parent_id)).copied(),
+        ) {
             flat.push(b);
         }
     }
@@ -1221,6 +1231,7 @@ pub(crate) fn build_pseudo_box(
     originating: dom::NodeId,
     cs: &style::ComputedStyle,
     pseudo: GeneratedPseudo,
+    image: Option<(f32, f32)>,
 ) -> Option<LayoutBox> {
     if cs.display_none {
         return None;
@@ -1242,6 +1253,15 @@ pub(crate) fn build_pseudo_box(
     let ps = paint_style_of(cs);
     let mut bx = LayoutBox::new(content, ps.clone(), None);
     bx.generated_pseudo = Some(pseudo);
+    if let Some(size) = image {
+        let (w, h) = image_content_size(cs.width, cs.height, Some(size));
+        bx.content = BoxContent::Image(originating);
+        bx.dimensions.content.width = w;
+        bx.dimensions.content.height = h;
+        if h > 0. {
+            bx.style.auto_image_ratio = Some(w / h);
+        }
+    }
     bx.dimensions.margin = edges_of(cs.margin);
     bx.dimensions.padding = edges_of(cs.padding);
     bx.dimensions.border = edges_of(cs.border);

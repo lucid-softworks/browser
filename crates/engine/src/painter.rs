@@ -18,6 +18,7 @@ pub(crate) fn paint_box(
     clip_top: f32,
     clip_bottom: f32,
     images: &PageImages,
+    generated: &GeneratedImages,
     video: &mut Option<media::Capture>,
     canvas_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     svg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
@@ -40,6 +41,7 @@ pub(crate) fn paint_box(
         clip_top,
         clip_bottom,
         images,
+        generated,
         video,
         canvas_bitmaps,
         svg_bitmaps,
@@ -404,6 +406,7 @@ pub(crate) fn paint_box_opacity(
     clip_top: f32,
     clip_bottom: f32,
     images: &PageImages,
+    generated: &GeneratedImages,
     video: &mut Option<media::Capture>,
     canvas_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     svg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
@@ -450,6 +453,7 @@ pub(crate) fn paint_box_opacity(
                 0.,
                 r.h as f32,
                 images,
+                generated,
                 video,
                 canvas_bitmaps,
                 svg_bitmaps,
@@ -1284,11 +1288,16 @@ pub(crate) fn paint_box_opacity(
                 // A <canvas> resolves to its rasterized display-list bitmap, an inline <svg> to its
                 // rasterized subtree bitmap, everything else to a decoded <img>. All composite
                 // identically.
-                match canvas_bitmaps
-                    .get(node)
-                    .or_else(|| svg_bitmaps.get(node))
-                    .or_else(|| images.get(node).map(AsRef::as_ref))
-                {
+                let bitmap = match b.origin() {
+                    Some(origin @ (layout::BoxOrigin::Before(_) | layout::BoxOrigin::After(_))) => {
+                        generated.get(&origin).map(|(_, image)| image.as_ref())
+                    }
+                    _ => canvas_bitmaps
+                        .get(node)
+                        .or_else(|| svg_bitmaps.get(node))
+                        .or_else(|| images.get(node).map(AsRef::as_ref)),
+                };
+                match bitmap {
                     Some(img) if transformed => paint_transformed_image(fb, xf, b, img, opacity),
                     Some(img) => {
                         let saved = fb.clip;
@@ -1419,6 +1428,7 @@ pub(crate) fn paint_box_opacity(
             clip_top,
             clip_bottom,
             images,
+            generated,
             video,
             canvas_bitmaps,
             svg_bitmaps,

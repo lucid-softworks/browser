@@ -703,6 +703,7 @@ pub(crate) fn compute_initial_rects(
         vh,
         &measurer,
         layout::ImageMetrics {
+            generated: &Default::default(),
             sizes: &intrinsic_sizes,
             vector_ratios: &vector_ratios,
         },

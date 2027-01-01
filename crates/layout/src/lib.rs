@@ -56,6 +56,8 @@ pub use types::*;
 
 /// Sample dimensions and the natural ratios of dimensionless SVG images.
 pub struct ImageMetrics<'a> {
+    /// Natural sizes for CSS content images, distinct from the host element.
+    pub generated: &'a HashMap<BoxOrigin, (f32, f32)>,
     pub sizes: &'a HashMap<dom::NodeId, (f32, f32)>,
     pub vector_ratios: &'a HashMap<dom::NodeId, f32>,
 }
@@ -79,6 +81,7 @@ pub fn layout_document(
         viewport_height,
         measurer,
         ImageMetrics {
+            generated: &HashMap::new(),
             sizes: intrinsic_sizes,
             vector_ratios: &HashMap::new(),
         },
@@ -147,6 +150,7 @@ fn layout_flow(
         measurer,
         styles,
         intrinsic_sizes: images.sizes,
+        generated: images.generated,
         vector_ratios: images.vector_ratios,
         focused,
     };

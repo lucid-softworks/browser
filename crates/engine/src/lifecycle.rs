@@ -2068,6 +2068,7 @@ impl Engine {
                 doc: Some(d),
                 styles,
                 console,
+                url,
                 images,
                 ..
             },
@@ -2122,6 +2123,52 @@ impl Engine {
             self.animations
                 .sample(styles, &mut computed, Instant::now());
             style::apply_embedded_link_colors(d, styles, &mut computed);
+            // Generated content takes part in intrinsic sizing. Load the
+            // sources before layout and share them with the CSS image cache.
+            let mut urls = Vec::new();
+            for (&id, cs) in &computed {
+                for (origin, pseudo) in [
+                    (layout::BoxOrigin::Before(id), cs.before.as_deref()),
+                    (layout::BoxOrigin::After(id), cs.after.as_deref()),
+                ] {
+                    if let Some(src) = pseudo
+                        .filter(|p| !p.display_none)
+                        .and_then(|p| p.content_image_url())
+                    {
+                        let mut parent = Some(id);
+                        while let Some(node) = parent {
+                            if computed.get(&node).is_some_and(|s| s.display_none) {
+                                break;
+                            }
+                            parent = d.get(node).parent;
+                        }
+                        if parent.is_none() {
+                            urls.push((origin, src));
+                        }
+                    }
+                }
+            }
+            let missing: std::collections::HashSet<_> = urls
+                .iter()
+                .map(|(_, src)| src)
+                .filter(|src| !self.bg_sources.contains_key(*src))
+                .collect();
+            load_bg_sources(
+                &missing.into_iter().collect::<Vec<_>>(),
+                url,
+                Some(font),
+                &mut self.bg_sources,
+                &self.raster_cache,
+            );
+            let mut generated_images = GeneratedImages::new();
+            let mut generated_sizes = HashMap::new();
+            for (origin, src) in urls {
+                if let Some(image) = self.bg_sources.get(&src) {
+                    let bitmap = &image.bitmap;
+                    generated_sizes.insert(origin, (bitmap.w as f32, bitmap.h as f32));
+                    generated_images.insert(origin, (src, bitmap.clone()));
+                }
+            }
             let vector_ratios = vector_image_ratios(images);
             let mut root = layout::layout_document_with_images(
                 d,
@@ -2130,6 +2177,7 @@ impl Engine {
                 vh,
                 measurer,
                 layout::ImageMetrics {
+                    generated: &generated_sizes,
                     sizes: &intrinsic_sizes,
                     vector_ratios: &vector_ratios,
                 },
@@ -2152,7 +2200,14 @@ impl Engine {
                 viewport_scroll_hidden("overflow-x", d, &computed),
                 viewport_scroll_hidden("overflow-y", d, &computed),
             );
-            Some((root, content_h, root_scheme_dark, computed, hidden))
+            Some((
+                root,
+                content_h,
+                root_scheme_dark,
+                computed,
+                hidden,
+                generated_images,
+            ))
         } else {
             None
         };
@@ -2161,7 +2216,15 @@ impl Engine {
         // fresh rectangles with translations applied to the discarded tree.
         self.element_scroll_offsets.clear();
         self.layout_cache = computed.map(
-            |(root, content_h, root_scheme_dark, styles, viewport_scroll_hidden)| LayoutCache {
+            |(
+                root,
+                content_h,
+                root_scheme_dark,
+                styles,
+                viewport_scroll_hidden,
+                generated_images,
+            )| LayoutCache {
+                generated_images,
                 content_images: PageImages::new(),
                 before_edits: None,
                 images_changed: false,
@@ -2460,7 +2523,12 @@ impl Engine {
                 }
             });
         }
-        if targets.is_empty() && replacements.is_empty() {
+        let generated = self
+            .layout_cache
+            .as_ref()
+            .map(|cache| &cache.generated_images);
+        if targets.is_empty() && replacements.is_empty() && generated.is_none_or(HashMap::is_empty)
+        {
             if !self.bg_bitmaps.is_empty() {
                 self.bg_bitmaps.clear();
             }
@@ -2483,6 +2551,11 @@ impl Engine {
             .flat_map(|(_, _, layers)| layers)
             .map(|bg| &bg.url)
             .chain(replacements.iter().map(|(_, url)| url))
+            .chain(
+                generated
+                    .into_iter()
+                    .flat_map(|images| images.values().map(|(url, _)| url)),
+            )
             .filter(|&url| live.insert(url) && !self.bg_sources.contains_key(url))
             .collect();
         load_bg_sources(
@@ -3091,6 +3164,7 @@ impl Engine {
                             header_h,
                             page_max_y,
                             &painted,
+                            &cache.generated_images,
                             &mut video,
                             &self.canvas_bitmaps,
                             &self.svg_bitmaps,
