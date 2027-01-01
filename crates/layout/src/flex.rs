@@ -1553,6 +1553,7 @@ pub(crate) fn flex_item_baseline(
     {
         let mut visited = std::collections::HashSet::new();
         let mut extreme: Option<f32> = None;
+        let mut fallback: Option<f32> = None;
         for index in 0..item.children.len() {
             let child = &item.children[if last {
                 item.children.len() - 1 - index
@@ -1564,14 +1565,17 @@ pub(crate) fn flex_item_baseline(
             {
                 continue;
             }
-            let baseline =
-                if child.children.is_empty() && matches!(child.content, BoxContent::Block) {
-                    let border = child.dimensions.border_box();
-                    border.y + border.height
-                } else {
-                    leaf_baseline_abs(child, last, styles, line_baseline)
-                };
-            extreme = Some(extreme.map_or(baseline, |old| {
+            // Prefer a column that exports a natural baseline. Only
+            // synthesize one when all the edge boxes are empty.
+            let empty = child.children.is_empty() && matches!(child.content, BoxContent::Block);
+            let baseline = if empty {
+                let border = child.dimensions.border_box();
+                border.y + border.height
+            } else {
+                leaf_baseline_abs(child, last, styles, line_baseline)
+            };
+            let target = if empty { &mut fallback } else { &mut extreme };
+            *target = Some(target.map_or(baseline, |old| {
                 if last {
                     old.max(baseline)
                 } else {
@@ -1579,7 +1583,7 @@ pub(crate) fn flex_item_baseline(
                 }
             }));
         }
-        if let Some(baseline) = extreme {
+        if let Some(baseline) = extreme.or(fallback) {
             return baseline - top;
         }
     }

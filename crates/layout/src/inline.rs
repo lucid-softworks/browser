@@ -1054,7 +1054,13 @@ fn align_inline_blocks(
             {
                 // Inline flex and grid containers export their first flex baseline.
                 crate::flex::flex_item_baseline(b, false, false, styles, &line_baseline)
-            } else if inline_block(b) && !b.style.clips_overflow {
+            } else if inline_block(b)
+                && !b.style.clips_overflow
+                && style_of(b, styles)
+                    .is_none_or(|s| s.writing_mode == style::WritingMode::HorizontalTb)
+            {
+                // An orthogonal inline block has no parallel text baseline.
+                // It uses the margin-box edge like other atomic inlines.
                 b.middle_baseline
                     .map(|v| v + b.dimensions.content.y - mb.y)
                     .or_else(|| {
