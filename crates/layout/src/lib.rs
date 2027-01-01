@@ -5973,6 +5973,31 @@ mod tests {
     }
 
     #[test]
+    fn absolute_inline_starts_after_empty_atomic_margin_box() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, row, "style", "position:relative;line-height:17px");
+        let icon = doc.append_element(row, "div");
+        set_attr(
+            &mut doc,
+            icon,
+            "style",
+            "display:inline-block;width:20px;height:17px;margin-right:3px",
+        );
+        let title = doc.append_element(row, "div");
+        set_attr(
+            &mut doc,
+            title,
+            "style",
+            "display:inline-block;position:absolute;margin-left:12px;height:17px;width:60px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, title).x, 35.);
+        assert_eq!(rect_of(&tree, title).y, 0.);
+    }
+
+    #[test]
     fn inline_block_sits_inline_with_intrinsic_width() {
         // body > p > [ "ab", inline-block span("XY"), "cd" ]
         let mut doc = dom::Document::new();

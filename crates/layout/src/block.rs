@@ -1685,6 +1685,14 @@ pub(crate) fn layout_image_box(boxx: &mut LayoutBox, containing: Rect) {
     // width/height already set at build time; leave them.
 }
 
+fn atomic_inline(b: &LayoutBox, styles: &HashMap<dom::NodeId, style::ComputedStyle>) -> bool {
+    matches!(b.content, BoxContent::Block | BoxContent::Inline)
+        && matches!(
+            display_of(b, styles),
+            style::Display::InlineBlock | style::Display::InlineFlex | style::Display::InlineGrid
+        )
+}
+
 /// The (right-edge x, top y) of the last line of inline content in `b`'s subtree, or `None` when
 /// `b` holds no inline content. Used as the static-position origin for an absolutely-positioned box
 /// that follows inline text among its siblings (CSS 2.2 §10.3.7): such a box's hypothetical in-flow
@@ -1692,6 +1700,7 @@ pub(crate) fn layout_image_box(boxx: &mut LayoutBox, containing: Rect) {
 fn inline_end_position(
     b: &LayoutBox,
     flow: (style::WritingMode, style::Direction),
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<(f32, f32)> {
     if matches!(b.content, BoxContent::Anonymous) && flow.0 != style::WritingMode::HorizontalTb {
         // Vertical strips are emitted in logical order. Use the last column's
@@ -1709,7 +1718,14 @@ fn inline_end_position(
         };
         return Some((x, y));
     }
-    fn visit(b: &LayoutBox, best: &mut Option<(f32, f32)>) {
+    fn visit(
+        b: &LayoutBox,
+        best: &mut Option<(f32, f32)>,
+        styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    ) {
+        // An atomic inline advances the line by its whole margin box. Its
+        // inner formatting context may be empty or have multiple lines.
+        let atomic = atomic_inline(b, styles);
         let is_inline_leaf = matches!(
             b.content,
             BoxContent::Text(_)
@@ -1718,8 +1734,12 @@ fn inline_end_position(
                 | BoxContent::Caret
                 | BoxContent::Marker(_)
         );
-        if is_inline_leaf {
-            let r = b.dimensions.border_box();
+        if is_inline_leaf || atomic {
+            let r = if atomic {
+                b.dimensions.margin_box()
+            } else {
+                b.dimensions.border_box()
+            };
             let cand = (r.x + r.width, r.y);
             // Prefer the lowest line (largest y); within the same line, the furthest-right edge.
             let take = match *best {
@@ -1731,13 +1751,16 @@ fn inline_end_position(
             if take {
                 *best = Some(cand);
             }
+            if atomic {
+                return;
+            }
         }
         for c in &b.children {
-            visit(c, best);
+            visit(c, best, styles);
         }
     }
     let mut best = None;
-    visit(b, &mut best);
+    visit(b, &mut best, styles);
     best
 }
 
@@ -1872,9 +1895,13 @@ pub(crate) fn resolve_out_of_flow(
             // In-flow sibling (static / relative / sticky): advance the inline cursor past its
             // inline content; a real block box resets it (the next abspos would start a new line).
             _ => match &boxx.children[i].content {
-                BoxContent::Block => inline_cursor = None,
+                BoxContent::Block if !atomic_inline(&boxx.children[i], styles) => {
+                    inline_cursor = None
+                }
                 _ => {
-                    if let Some(end) = inline_end_position(&boxx.children[i], ctx.parent_flow) {
+                    if let Some(end) =
+                        inline_end_position(&boxx.children[i], ctx.parent_flow, styles)
+                    {
                         inline_cursor = Some(end);
                     }
                 }
