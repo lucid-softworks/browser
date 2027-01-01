@@ -106,7 +106,60 @@ pub trait ClipboardBridge: Send + Sync {
 pub type FullscreenHandler = Arc<dyn Fn(bool) + Send + Sync>;
 pub type PrintHandler = Arc<dyn Fn() + Send + Sync>;
 
+/// Handle returned when a page opens a remote camera/microphone stream via `getUserMedia`.
+#[derive(Clone, Debug)]
+pub struct MediaStreamGrant {
+    pub stream_id: u64,
+    pub video: bool,
+    pub audio: bool,
+    pub video_label: String,
+    pub audio_label: String,
+}
+
+/// Bridge backing `navigator.mediaDevices.getUserMedia` and `enumerateDevices`.
+pub trait MediaDeviceBridge: Send + Sync {
+    fn open_stream(
+        &self,
+        origin: &str,
+        video: bool,
+        audio: bool,
+    ) -> Result<MediaStreamGrant, String>;
+    fn stop_stream(&self, stream_id: u64);
+    /// `(kind, device_id, label)` triples (`"videoinput"` / `"audioinput"`).
+    fn enumerate_devices(&self) -> Vec<(String, String, String)>;
+}
+
+/// Events sent to the shell by the current page. IDs are scoped to one notification.
+#[derive(Debug, Clone)]
+pub enum PageEvent {
+    Notification {
+        id: u64,
+        origin: String,
+        title: String,
+        body: String,
+        tag: String,
+        icon: String,
+        silent: bool,
+        require_interaction: bool,
+    },
+    CloseNotification(u64),
+    MediaSession {
+        state: String,
+        title: String,
+        artist: String,
+        album: String,
+        artwork_url: String,
+        actions: Vec<&'static str>,
+    },
+}
+
+pub type PageBridgeHandler = Arc<dyn Fn(PageEvent) + Send + Sync>;
+
 struct HostData {
+    page_bridge_handler: Option<PageBridgeHandler>,
+    media_device_bridge: Option<Arc<dyn MediaDeviceBridge>>,
+    passkey_provider: Option<Arc<dyn crate::passkeys::SessionProvider>>,
+
     dialog_handler: Option<DialogHandler>,
     permission_handler: Option<PermissionHandler>,
     geolocation: Option<GeolocationFix>,
@@ -154,6 +207,10 @@ impl Default for HostContext {
     fn default() -> Self {
         Self(Arc::new(Mutex::new(HostData {
             script_prompt: None,
+            page_bridge_handler: Default::default(),
+            media_device_bridge: Default::default(),
+            passkey_provider: Default::default(),
+
             dialog_handler: Default::default(),
             permission_handler: Default::default(),
             geolocation: Default::default(),
@@ -210,6 +267,30 @@ pub struct HostContextGuard {
 }
 
 impl HostContext {
+    pub fn set_page_bridge_handler(&self, handler: Option<PageBridgeHandler>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .page_bridge_handler = handler;
+    }
+
+    pub fn set_media_device_bridge(&self, bridge: Option<Arc<dyn MediaDeviceBridge>>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .media_device_bridge = bridge;
+    }
+
+    pub fn set_passkey_provider(
+        &self,
+        provider: Option<Arc<dyn crate::passkeys::SessionProvider>>,
+    ) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .passkey_provider = provider;
+    }
+
     pub fn set_dialog_handler(&self, handler: Option<DialogHandler>) {
         self.0
             .lock()
@@ -714,6 +795,16 @@ pub(crate) fn configured_timezone() -> Option<String> {
 }
 pub(crate) fn idle_state() -> Option<(bool, bool)> {
     with_data(|d| d.idle_state)
+}
+pub(crate) fn page_bridge_handler() -> Option<PageBridgeHandler> {
+    with_data(|d| d.page_bridge_handler.clone())
+}
+pub(crate) fn media_device_bridge() -> Option<Arc<dyn MediaDeviceBridge>> {
+    with_data(|d| d.media_device_bridge.clone())
+}
+
+pub(crate) fn passkey_provider() -> Option<Arc<dyn crate::passkeys::SessionProvider>> {
+    with_data(|d| d.passkey_provider.clone())
 }
 pub fn set_interaction_state(hover: Option<usize>, focus: Option<usize>) {
     with_data(|d| {

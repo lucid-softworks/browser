@@ -266,6 +266,7 @@ fn media(ctx: &mut Ctx, el: &Value, op: &str, v: &Value) -> Js {
                 if playing != (op == "play") {
                     call(ctx, "__mediaPlaying", &[raw, Bool(!playing)])?;
                     mse::playback_changed(ctx, el, !playing)?;
+                    remote::media::notify_media_playback(ctx, !playing);
                 }
                 if video
                     && op == "play"

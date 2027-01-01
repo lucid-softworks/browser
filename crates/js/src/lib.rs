@@ -8400,6 +8400,149 @@ mod tests {
     }
 
     #[test]
+    fn embedder_media_permissions_and_track_lifetimes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Default)]
+        struct Devices(AtomicUsize);
+        impl MediaDeviceBridge for Devices {
+            fn open_stream(
+                &self,
+                origin: &str,
+                video: bool,
+                audio: bool,
+            ) -> Result<MediaStreamGrant, String> {
+                assert_eq!(origin, "https://example.test");
+                Ok(MediaStreamGrant {
+                    stream_id: 5,
+                    video,
+                    audio,
+                    video_label: "Camera".into(),
+                    audio_label: "Microphone".into(),
+                })
+            }
+            fn stop_stream(&self, id: u64) {
+                assert_eq!(id, 5);
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn enumerate_devices(&self) -> Vec<(String, String, String)> {
+                vec![("videoinput".into(), "v".into(), "Camera".into())]
+            }
+        }
+        let devices = Arc::new(Devices::default());
+        let host = HostContext::default();
+        let _guard = host.enter();
+        host.set_media_device_bridge(Some(devices.clone()));
+        host.set_permission_handler(Some(Arc::new(|_, _, _| PermissionStatus::Granted)));
+        let script="var stream; navigator.mediaDevices.getUserMedia({video:true,audio:true}).then(s=>stream=s)";
+        let (session, _, outputs) = Session::new(
+            html::parse("<body></body>"),
+            vec![script.to_owned()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.test/",
+            no_fetch(),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(outputs[0].error.is_none(), "{:?}", outputs[0]);
+
+        assert_eq!(session.repl_eval("var first=stream.getTracks()[0];first.stop();first.stop();[first.readyState,stream.active].join()").0,"ended,true");
+        assert_eq!(devices.0.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            session
+                .repl_eval("stream.getAudioTracks()[0].stop();stream.active")
+                .0,
+            "false"
+        );
+        assert_eq!(devices.0.load(Ordering::SeqCst), 1);
+        host.set_permission_handler(None);
+        session.repl_eval(
+            "var count=-1;navigator.mediaDevices.enumerateDevices().then(d=>count=d.length)",
+        );
+        assert_eq!(session.repl_eval("count").0, "0");
+    }
+
+    #[test]
+    fn embedder_page_events_and_passkey_availability() {
+        struct Auth;
+        impl passkeys::SessionProvider for Auth {
+            fn platform_available(&self) -> bool {
+                true
+            }
+            fn perform(
+                &self,
+                _: &mut passkeys::Request,
+                _: std::sync::mpsc::Receiver<()>,
+            ) -> passkeys::Outcome {
+                Err(passkeys::DENIED)
+            }
+        }
+        let host = HostContext::default();
+        let _guard = host.enter();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent = events.clone();
+        host.set_page_bridge_handler(Some(Arc::new(move |event| {
+            sent.lock().unwrap().push(event)
+        })));
+        host.set_passkey_provider(Some(Arc::new(Auth)));
+        host.set_permission_handler(Some(Arc::new(|_, _, _| PermissionStatus::Granted)));
+        let script = r#"
+          var available=false,clicks=0,paused=false;
+          PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable().then(v=>available=v);
+          var n=new Notification('Hello');
+          n.onclick=()=>clicks++;
+          navigator.mediaSession.metadata=new MediaMetadata({title:'Song'});
+          navigator.mediaSession.setActionHandler('pause',()=>paused=true);
+        "#;
+        let (session, _, outputs) = Session::new(
+            html::parse("<body></body>"),
+            vec![script.to_owned()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.test/",
+            no_fetch(),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(outputs[0].error.is_none(), "{:?}", outputs[0]);
+
+        let id = events
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|event| match event {
+                PageEvent::Notification { id, title, .. } if title == "Hello" => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        assert!(events.lock().unwrap().iter().any(|event|matches!(event,PageEvent::MediaSession{title,actions,..} if title=="Song" && actions.contains(&"pause"))));
+        session.dispatch_notification_event(id, "click");
+        session.dispatch_media_action("pause");
+        assert_eq!(
+            session.repl_eval("[available,clicks,paused].join()").0,
+            "true,1,true"
+        );
+        session.repl_eval("n.close();n.close()");
+        session.dispatch_notification_event(id, "click");
+        assert_eq!(session.repl_eval("clicks").0, "1");
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| matches!(event, PageEvent::CloseNotification(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn media_time_ranges_are_independent_read_only_snapshots() {
         let mut engine = Engine::new();
         let ctx = engine.ctx();

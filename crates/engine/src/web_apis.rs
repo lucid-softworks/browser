@@ -4,8 +4,62 @@ pub use js::{
     ClipboardBridge, DialogAnswer, DialogHandler, DialogKind, FullscreenHandler, GeolocationFix,
     PermissionHandler, PermissionKind, PermissionStatus, PrintHandler,
 };
+pub use js::{MediaDeviceBridge, MediaStreamGrant, PageBridgeHandler, PageEvent};
 use std::sync::Arc;
 impl Engine {
+    pub fn set_page_bridge_handler(&self, handler: Option<js::PageBridgeHandler>) {
+        self.js_context.set_page_bridge_handler(handler);
+    }
+
+    pub fn set_media_device_bridge(&self, bridge: Option<Arc<dyn js::MediaDeviceBridge>>) {
+        self.js_context.set_media_device_bridge(bridge);
+    }
+
+    /// Set the authenticator for this engine before opening a secure page.
+    pub fn set_passkey_provider(&self, provider: Option<Arc<dyn js::passkeys::SessionProvider>>) {
+        self.js_context.set_passkey_provider(provider);
+    }
+    /// Dispatches a Web Notification event (`"click"`, `"close"`, `"show"`) to the page.
+    pub fn dispatch_notification_event(&mut self, id: u64, kind: &str) -> bool {
+        let _host = self.js_context.enter();
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let (mut snapshot, console) = session.dispatch_notification_event(id, kind);
+        snapshot.prune_invalid();
+        if let LoadState::Loaded {
+            doc, console: c, ..
+        } = &mut self.state
+        {
+            *doc = Some(snapshot);
+            c.extend(console);
+            self.layout_cache = None;
+            return true;
+        }
+        false
+    }
+
+    /// Dispatches a Media Session action (`"play"`, `"pause"`, `"seekbackward"`, `"seekforward"`,
+    /// `"previoustrack"`, `"nexttrack"`, `"stop"`) to the page.
+    pub fn dispatch_media_action(&mut self, action: &str) -> bool {
+        let _host = self.js_context.enter();
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let (mut snapshot, console) = session.dispatch_media_action(action);
+        snapshot.prune_invalid();
+        if let LoadState::Loaded {
+            doc, console: c, ..
+        } = &mut self.state
+        {
+            *doc = Some(snapshot);
+            c.extend(console);
+            self.layout_cache = None;
+            return true;
+        }
+        false
+    }
+
     pub fn set_dialog_handler(&self, handler: Option<js::DialogHandler>) {
         self.js_context.set_dialog_handler(handler);
     }

@@ -39,6 +39,13 @@ pub enum Response {
     },
 }
 
+/// Per-browser authenticator. Implementations may carry a session transport.
+/// The worker disconnects the cancellation channel on abort, timeout or navigation.
+pub trait SessionProvider: Send + Sync {
+    fn perform(&self, request: &mut Request, cancelled: std::sync::mpsc::Receiver<()>) -> Outcome;
+    fn platform_available(&self) -> bool;
+}
+
 pub struct Provider {
     /// Dropping the sender requests cancellation on abort or realm teardown.
     pub perform: fn(&mut Request, std::sync::mpsc::Receiver<()>) -> Outcome,

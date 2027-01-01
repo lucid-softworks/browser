@@ -838,6 +838,22 @@ impl Session {
         self.interact(environment::remote::exit_fullscreen)
     }
 
+    /// Dispatches a Web Notification event (`"click"`, `"close"`, `"show"`) to the registered
+    /// `Notification` instance with the given `id`.
+    pub fn dispatch_notification_event(&self, id: u64, kind: &str) -> (dom::Document, Vec<String>) {
+        let kind = kind.to_owned();
+        self.interact(move |ctx| {
+            environment::remote::media::dispatch_notification_event(ctx, id, &kind)
+        })
+    }
+
+    /// Dispatches a Media Session action (`"play"`, `"pause"`, `"seekbackward"`, `"seekforward"`,
+    /// `"previoustrack"`, `"nexttrack"`, `"stop"`).
+    pub fn dispatch_media_action(&self, action: &str) -> (dom::Document, Vec<String>) {
+        let action = action.to_owned();
+        self.interact(move |ctx| environment::remote::media::dispatch_media_action(ctx, &action))
+    }
+
     /// Notify the page that the OS appearance (prefers-color-scheme) changed: re-evaluates every
     /// live `MediaQueryList` and fires `change` on those whose `.matches` flipped. The session host
     /// flag is already updated via [`set_color_scheme_dark`]; this just dispatches the JS events and

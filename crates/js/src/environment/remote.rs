@@ -1,5 +1,6 @@
 //! Native page bindings for optional, per-browser host services.
 use super::*;
+pub(crate) mod media;
 use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_WATCH_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -603,6 +604,7 @@ pub(crate) fn install(ctx: &mut Ctx, url: &str) -> Js<()> {
     if !secure {
         return Ok(());
     }
+    media::install(ctx, &g, &nav)?;
     if host_context::clipboard_bridge().is_some() {
         install_clipboard_api(ctx, &nav)?;
     }
