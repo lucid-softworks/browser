@@ -451,3 +451,12 @@ pub(crate) fn observes_load(ctx: &Ctx) -> bool {
     ctx.realm_resource_for_host::<ObservedLoad>(&ctx.global_this())
         .is_some_and(|v| v.0.get())
 }
+
+#[cfg(feature = "experimental-webgl")]
+pub(crate) fn webgl_creation_error(ctx: &mut Ctx, target: &Value, message: &str) -> Js {
+    let init = ctx.new_object_with_proto(&Null);
+    ctx.member_set(&init, "cancelable", Bool(true))?;
+    ctx.member_set(&init, "statusMessage", Value::str(message.to_owned()))?;
+    let event = construct(ctx, "WebGLContextEvent", "webglcontextcreationerror", &init)?;
+    dispatch_with_trust(ctx, target, &event, true)
+}

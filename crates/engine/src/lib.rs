@@ -18653,6 +18653,16 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
         );
     }
 
+    #[cfg(feature = "experimental-webgl")]
+    mod webgl2;
+
+    #[cfg(not(feature = "experimental-webgl"))]
+    #[test]
+    fn webgl2_stays_experimental_alongside_default_webgl() {
+        let (mut e, _) = canvas_render_px("<canvas></canvas>", "browser_webgl2_disabled.html");
+        assert_eq!(e.console_eval("var c=document.querySelector('canvas');[typeof WebGL2RenderingContext,c.getContext('webgl2')===null,c.getContext('webgl') instanceof WebGLRenderingContext].join()"),"undefined,true,true");
+    }
+
     #[test]
     fn webgl_triangle_matches_canvas_and_lower_left_readback() {
         let html = r#"<body style="margin:0"><canvas width="32" height="32"></canvas><script>

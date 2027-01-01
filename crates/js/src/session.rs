@@ -920,7 +920,11 @@ impl Session {
     /// rasterize: `[{id,width,height,commands:[...]}, ...]`. Empty `[]` when no canvas has a
     /// context. The engine gates this on the DOM actually containing a `<canvas>`.
     pub fn canvas_lists(&self) -> String {
-        self.inspect(|ctx| environment::json_result(ctx, "__canvasLists"))
+        self.inspect(|ctx| {
+            #[cfg(feature = "experimental-webgl")]
+            environment::canvas::present(ctx);
+            environment::json_result(ctx, "__canvasLists")
+        })
     }
 
     /// Try the hit element and its scrollable ancestors in order, retaining scroll listener edits.

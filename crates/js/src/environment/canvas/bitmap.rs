@@ -386,3 +386,23 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     );
     hidden(ctx, &ctx.global_this(), "createImageBitmap", factory)
 }
+
+#[cfg(feature = "experimental-webgl")]
+pub(super) fn element_node(ctx: &mut Ctx, source: &Value, tag: &str) -> Js<Option<dom::NodeId>> {
+    let number = ctx.member_get(source, "__node")?;
+    let Some(id) = wrappers::node_id(ctx, &number) else {
+        return Ok(None);
+    };
+    let state = host_state(ctx);
+    if !state
+        .node_wrappers
+        .borrow()
+        .get(&id)
+        .and_then(|w| w.upgrade())
+        .is_some_and(|v| ctx.values_strict_equal(&v, source))
+        || !matches!(&state.doc.borrow().get(id).data,dom::NodeData::Element(el) if el.tag==tag)
+    {
+        return Ok(None);
+    }
+    Ok(Some(id))
+}

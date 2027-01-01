@@ -92,6 +92,11 @@ pub(super) fn install_label(ctx: &mut Ctx) -> Js<()> {
                             | "WebGLFramebuffer"
                             | "WebGLRenderbuffer"
                             | "WebGLVertexArrayObjectOES"
+                            | "WebGLVertexArrayObject"
+                            | "WebGLQuery"
+                            | "WebGLTransformFeedback"
+                            | "WebGLSampler"
+                            | "WebGLSync"
                     )
                 }) {
                     return Err(ctx.make_error("TypeError", "Invalid WebGLObject"));
@@ -129,7 +134,11 @@ pub(in crate::environment::canvas) fn mark(ctx: &Ctx, obj: &Value, interface: &'
     Registry::current(ctx).record(obj, interface, None);
 }
 
-pub(super) fn has_interface(ctx: &Ctx, obj: &Value, interface: &str) -> bool {
+pub(in crate::environment::canvas) fn has_interface(
+    ctx: &Ctx,
+    obj: &Value,
+    interface: &str,
+) -> bool {
     obj.as_obj().is_some_and(|o| {
         Registry::current(ctx)
             .entries

@@ -216,11 +216,11 @@ impl Interfaces {
         Ok(())
     }
 
-    pub(super) fn constants(
+    pub(super) fn constants<N: Copy + Into<f64>>(
         &self,
         ctx: &mut Ctx,
         name: &str,
-        constants: &[(&str, u8)],
+        constants: &[(&str, N)],
     ) -> Result<(), Value> {
         let ctor = ctx.member_get(&self.global, name)?;
         let proto = ctx.member_get(&ctor, "prototype")?;

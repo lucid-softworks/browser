@@ -7,10 +7,11 @@ license.workspace = true
 [features]
 # Compatibility flag for callers selecting the former experimental backend.
 default = ["backend-lumen"]
-experimental-webgl = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+experimental-webgl = ["dep:half", "dep:wgpu", "dep:pollster", "dep:bytemuck"]
 backend-lumen = []
 
 [dependencies]
+half = { version = "2.7", optional = true, default-features = false }
 wgpu = { version = "30", optional = true, default-features = false, features = ["std", "wgsl", "vulkan", "metal", "dx12"] }
 pollster = { version = "1", optional = true }
 bytemuck = { version = "1", optional = true }

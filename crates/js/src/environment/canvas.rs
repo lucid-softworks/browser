@@ -9,6 +9,10 @@ mod paint_ops;
 mod path2d;
 mod pixels;
 mod webgl;
+#[cfg(feature = "experimental-webgl")]
+mod webgl2;
+#[cfg(feature = "experimental-webgl")]
+pub(crate) use webgl2::present;
 
 pub(crate) fn reset_bitmap(ctx: &mut Ctx, canvas: &Value, resized: bool) -> Js<()> {
     // Reassigning the same dimension resets Canvas 2D. WebGL keeps its
@@ -16,6 +20,14 @@ pub(crate) fn reset_bitmap(ctx: &mut Ctx, canvas: &Value, resized: bool) -> Js<(
     if resized {
         let gl = ctx.member_get(canvas, "__webgl")?;
         webgl::discard(ctx, &gl);
+        #[cfg(feature = "experimental-webgl")]
+        if gl.as_obj().is_some() {
+            let dims = [
+                int(number(ctx, canvas, "width")?),
+                int(number(ctx, canvas, "height")?),
+            ];
+            webgl2::reset(ctx, &gl, Some(dims));
+        }
     }
     let drawing = ctx.member_get(canvas, "__ctx2d")?;
     if drawing.as_obj().is_some() {
@@ -470,6 +482,27 @@ fn lists(ctx: &mut Ctx, _: Value, _: &[Value]) -> Js {
             )?);
         }
     }
+    #[cfg(feature = "experimental-webgl")]
+    for (c, el) in webgl2::paint_contexts(ctx) {
+        let id = ctx.member_get(&c, "__nodeId")?;
+        if id.as_num_opt().is_none_or(|n| n < 0.) {
+            continue;
+        }
+        let [w, h] = dimensions(ctx, &el)?;
+        if webgl2::bounded_size([w, h]).is_none() {
+            continue;
+        }
+        let commands = ctx.member_get(&c, "__list")?;
+        out.push(object(
+            ctx,
+            &[
+                ("id", id),
+                ("width", Num(w.into())),
+                ("height", Num(h.into())),
+                ("commands", commands),
+            ],
+        )?);
+    }
     Ok(ctx.make_array(out))
 }
 fn canvas_pixels(ctx: &mut Ctx, el: &Value, w: i32, h: i32) -> Js<Vec<u8>> {
@@ -538,6 +571,10 @@ fn canvas(ctx: &mut Ctx, el: Value, op: &str, args: &[Value]) -> Js {
             Ok(Undefined)
         }
         "getContext" => {
+            #[cfg(feature = "experimental-webgl")]
+            if matches!(arg(args,0),Value::Str(s) if &**s=="webgl2") {
+                return webgl2::create(ctx, &el, arg(args, 1));
+            }
             if matches!(arg(args,0),Value::Str(s) if matches!(&**s,"webgl"|"experimental-webgl")) {
                 return webgl::create(ctx, &el, arg(args, 1), false);
             }
@@ -580,6 +617,8 @@ fn canvas(ctx: &mut Ctx, el: Value, op: &str, args: &[Value]) -> Js {
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     path2d::install(ctx)?;
     webgl::install(ctx)?;
+    #[cfg(feature = "experimental-webgl")]
+    webgl2::install(ctx)?;
     let ctor = global(ctx, "HTMLCanvasElement")?;
     let proto = ctx.member_get(&ctor, "prototype")?;
     for (op, n) in [
