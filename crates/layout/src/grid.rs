@@ -4754,6 +4754,8 @@ pub(crate) fn resolve_row_heights(
     // box edges, so the row track is tall enough to contain its items.
     let lane_rows = style_of(boxx, styles).filter(|s| s.grid_lanes);
     let mut auto_lane_height = 0f32;
+    let mut auto_lane_limit = 0f32;
+    let mut growth_limits = vec![0f32; num];
     let mut content_rows = vec![0.0f32; num];
     let mut spanning = Vec::new();
     for &(r, span, idx) in placed {
@@ -4965,6 +4967,22 @@ pub(crate) fn resolve_row_heights(
                 None
             }
             .unwrap_or_else(|| clamp_height(child, contribution, 0., styles) + v_edges);
+            // An explicit minimum replaces the automatic minimum for
+            // an auto or percentage-sized item. Keep its measured height
+            // as a growth limit so free space can still expand the row.
+            let limit = h;
+            let h = if span == 1
+                && container_h.is_some()
+                && tracks[r] == style::TrackSize::Auto
+                && specified.is_none()
+                && style_of(child, styles).is_some_and(|s| {
+                    (s.min_height.is_some() || s.overflow_scrollport) && !shares_grid_axis(s, false)
+                }) {
+                growth_limits[r] = growth_limits[r].max(limit);
+                clamp_height(child, 0., 0., styles) + v_edges
+            } else {
+                h
+            };
             if span == 1
                 && lane_rows.is_some_and(|grid| {
                     let placement = style_of(child, styles).and_then(|s| {
@@ -4978,6 +4996,7 @@ pub(crate) fn resolve_row_heights(
                 })
             {
                 auto_lane_height = auto_lane_height.max(h);
+                auto_lane_limit = auto_lane_limit.max(limit);
             }
             if span > 1
                 && container_h.is_some()
@@ -5146,6 +5165,14 @@ pub(crate) fn resolve_row_heights(
             .iter()
             .enumerate()
             .map(|(i, t)| match t {
+                style::TrackSize::Auto
+                    if growth_limits[i].max(auto_lane_limit) > content_rows[i] =>
+                {
+                    style::TrackSize::FixedRange(
+                        content_rows[i],
+                        growth_limits[i].max(auto_lane_limit),
+                    )
+                }
                 style::TrackSize::Auto | style::TrackSize::Fr(0.) => {
                     style::TrackSize::Px(content_rows[i])
                 }

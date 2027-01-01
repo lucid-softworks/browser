@@ -7159,6 +7159,15 @@ mod tests {
     }
 
     #[test]
+    fn definite_auto_rows_grow_from_explicit_minimum_to_content() {
+        for (height, expected) in [(10, 30.), (40, 40.), (100, 60.)] {
+            let rects=grid_item_rects(&format!("display:grid;grid-template-columns:100px 20px;grid-template-rows:auto;height:{height}px;align-content:start"),
+                &[("min-height:30px;line-height:60px","X"),("","")]);
+            assert_eq!(rects[1].height, expected, "{height}");
+        }
+    }
+
+    #[test]
     fn percentage_row_gap_resolves_after_intrinsic_height_and_constraints() {
         for (min_height, offset) in [(0, 61.2), (140, 66.)] {
             let rects = grid_item_rects(
