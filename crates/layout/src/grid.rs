@@ -4938,6 +4938,13 @@ pub(crate) fn intrinsic_repeat_extent(
     for (i, t) in tracks.iter().enumerate() {
         let size = match *t {
             Px(v) | MinFr(v, _) | MinAuto(v) | Capped(v) => v,
+            // The maximum determines the repeat count, but an intrinsic
+            // minimum can shrink below that cap under a min-content constraint.
+            MinContentCapped(_) | MaxContentCapped(_) | AutoCapped(_)
+                if horizontal && cs.width_min_content =>
+            {
+                return 0.
+            }
             FixedRange(_, v) | MinContentCapped(v) | MaxContentCapped(v) | AutoCapped(v) => v,
             Pct(p) => basis * p / 100.,
             Auto | MinContent | MaxContent => intrinsic(),
