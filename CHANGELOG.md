@@ -4,6 +4,89 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [0.1.11](https://github.com/lucid-softworks/browser/compare/v0.1.10...v0.1.11) - 2027-01-01
+
+### Added
+
+- *(desktop)* composite retained page surfaces on the GPU ([#1821](https://github.com/lucid-softworks/browser/pull/1821))
+- *(paint)* rasterize page primitives on the GPU ([#1824](https://github.com/lucid-softworks/browser/pull/1824))
+- *(js)* accelerate experimental WebGL draws with wgpu ([#1822](https://github.com/lucid-softworks/browser/pull/1822))
+- *(engine)* add pluggable AudioFactory and CSS/JS media preference emulation ([#1716](https://github.com/lucid-softworks/browser/pull/1716))
+- *(desktop)* add a themed tab workspace with groups, search and recovery ([#1756](https://github.com/lucid-softworks/browser/pull/1756))
+
+### Changed
+
+- *(webdriver)* replace generated JavaScript with native Rust commands ([#1796](https://github.com/lucid-softworks/browser/pull/1796))
+
+### Fixed
+
+- *(engine)* respect active rounded clips when collecting page layers ([#1828](https://github.com/lucid-softworks/browser/pull/1828))
+- *(engine)* render MediaWiki language indicators and overlap icon requests ([#1810](https://github.com/lucid-softworks/browser/pull/1810))
+- *(engine)* improve Acid2 and Acid3 rendering and DOM conformance ([#1761](https://github.com/lucid-softworks/browser/pull/1761))
+- *(engine)* paint CSS content images on img elements ([#1777](https://github.com/lucid-softworks/browser/pull/1777))
+- *(engine)* paint adjacent CSS color filters on generated backgrounds ([#1775](https://github.com/lucid-softworks/browser/pull/1775))
+- *(engine)* close gaps between SVG stroke segments on curl.se ([#1769](https://github.com/lucid-softworks/browser/pull/1769))
+- *(gauntlet)* restore Redis menu targeting and speed up HTML revisits ([#1764](https://github.com/lucid-softworks/browser/pull/1764))
+- *(engine)* redraw enlarged SVG images at layout resolution ([#1747](https://github.com/lucid-softworks/browser/pull/1747))
+- *(layout)* align crates.io subgrids and reduce SVG scanline work ([#1742](https://github.com/lucid-softworks/browser/pull/1742))
+- *(engine)* render and interact with multi-row select controls on Arch Linux ([#1726](https://github.com/lucid-softworks/browser/pull/1726))
+- *(engine)* size Apache search thumbnails and reuse decoded images after script updates ([#1720](https://github.com/lucid-softworks/browser/pull/1720))
+- *(engine)* show horizontal scroll position inside nested scrollports ([#1719](https://github.com/lucid-softworks/browser/pull/1719))
+- *(engine)* preserve PNG dimensions when frame decoding fails ([#1712](https://github.com/lucid-softworks/browser/pull/1712))
+- *(engine)* restore Slackware table headers and reuse permanent HTTP redirects ([#1733](https://github.com/lucid-softworks/browser/pull/1733))
+- *(js)* evaluate dedicated module worker entries in their own realm ([#1754](https://github.com/lucid-softworks/browser/pull/1754))
+- *(js)* expose complete readiness on initial blank and detached documents ([#1713](https://github.com/lucid-softworks/browser/pull/1713))
+- *(layout)* preserve zero font size when measuring inline runs ([#1748](https://github.com/lucid-softworks/browser/pull/1748))
+
+### Maintenance
+
+- *(js)* update Lumen to v0.2.0 ([#1801](https://github.com/lucid-softworks/browser/pull/1801))
+
+### Performance
+
+- *(engine)* reuse UTF-8 script downloads during decoding ([#1827](https://github.com/lucid-softworks/browser/pull/1827))
+- *(engine)* skip redundant pre-script layout after a streamed preview ([#1814](https://github.com/lucid-softworks/browser/pull/1814))
+- *(engine)* avoid early full layouts for lazy frames and web fonts ([#1813](https://github.com/lucid-softworks/browser/pull/1813))
+- *(engine)* defer redundant layout and restore the Wikivoyage panorama ([#1809](https://github.com/lucid-softworks/browser/pull/1809))
+- *(engine)* keep CSS imports downloading as earlier requests finish ([#1808](https://github.com/lucid-softworks/browser/pull/1808))
+- *(engine)* paint script-built pages sooner and reduce Internet Archive revisit time ([#1802](https://github.com/lucid-softworks/browser/pull/1802))
+- *(engine)* overlap background and font loads and preserve Inkscape navigation spacing ([#1795](https://github.com/lucid-softworks/browser/pull/1795))
+- *(engine)* sample horizontal gradients once per visible column ([#1794](https://github.com/lucid-softworks/browser/pull/1794))
+- *(js)* reuse cached HTTP scripts in child frames ([#1783](https://github.com/lucid-softworks/browser/pull/1783))
+- *(engine)* overlap ordered script downloads across inline scripts ([#1779](https://github.com/lucid-softworks/browser/pull/1779))
+- *(engine)* overlap image revalidation with blocking stylesheets ([#1773](https://github.com/lucid-softworks/browser/pull/1773))
+- *(engine)* reduce blocking resource requests on OpenSSL.org ([#1771](https://github.com/lucid-softworks/browser/pull/1771))
+- *(engine)* simplify sampling for two-stop gradients ([#1763](https://github.com/lucid-softworks/browser/pull/1763))
+- *(engine)* reuse decoded raster backgrounds across page visits ([#1762](https://github.com/lucid-softworks/browser/pull/1762))
+- *(engine)* overlap script-added images with a pending parser image ([#1760](https://github.com/lucid-softworks/browser/pull/1760))
+- *(engine)* retain smaller images alongside a dominant raster on revisits ([#1757](https://github.com/lucid-softworks/browser/pull/1757))
+- *(engine)* decode independent web fonts on download threads ([#1755](https://github.com/lucid-softworks/browser/pull/1755))
+- *(engine)* share web font downloads across weights on Elixir ([#1753](https://github.com/lucid-softworks/browser/pull/1753))
+- *(engine)* fetch adjacent blocking scripts concurrently on Erlang.org ([#1752](https://github.com/lucid-softworks/browser/pull/1752))
+- *(engine)* overlap parser downloads and scope flex measurements on Haskell.org ([#1751](https://github.com/lucid-softworks/browser/pull/1751))
+- *(engine)* speed up fresh Lua.org visits and align inline logos ([#1750](https://github.com/lucid-softworks/browser/pull/1750))
+- *(engine)* reuse document connections for parallel stylesheets ([#1746](https://github.com/lucid-softworks/browser/pull/1746))
+- *(engine)* overlap module downloads with layout and fix RubyGems button wrapping ([#1741](https://github.com/lucid-softworks/browser/pull/1741))
+- *(engine)* reuse large images and web fonts and reduce CSS allocations on PyPI ([#1740](https://github.com/lucid-softworks/browser/pull/1740))
+- *(engine)* reuse the stylesheet connection for a lone image on Linux From Scratch ([#1735](https://github.com/lucid-softworks/browser/pull/1735))
+- *(engine)* prioritize blocking stylesheets during NetBSD image loads ([#1732](https://github.com/lucid-softworks/browser/pull/1732))
+- *(net)* reuse page image connections for conditional requests on OpenBSD ([#1731](https://github.com/lucid-softworks/browser/pull/1731))
+- *(engine)* restrict SVG blur to painted bounds on FreeBSD ([#1730](https://github.com/lucid-softworks/browser/pull/1730))
+- *(engine)* reuse unchanged preview styles and overlap script startup ([#1729](https://github.com/lucid-softworks/browser/pull/1729))
+- *(net)* reuse navigation connections for blocking stylesheets on Arch Linux ([#1728](https://github.com/lucid-softworks/browser/pull/1728))
+- *(engine)* reuse fresh redirect destinations and cache larger images on Debian revisits ([#1724](https://github.com/lucid-softworks/browser/pull/1724))
+- *(layout)* isolate absolute measurement probes and localize VideoLAN carousel restyles ([#1800](https://github.com/lucid-softworks/browser/pull/1800))
+- *(engine)* overlap import discovery and reuse canonical redirects on Audacity ([#1798](https://github.com/lucid-softworks/browser/pull/1798))
+- *(engine)* reduce DOM and style overhead in Acid3 ([#1780](https://github.com/lucid-softworks/browser/pull/1780))
+- *(layout)* reuse inline child storage on long documents ([#1823](https://github.com/lucid-softworks/browser/pull/1823))
+- *(layout)* reuse grid measurements and table widths on the Unicode list ([#1812](https://github.com/lucid-softworks/browser/pull/1812))
+- *(layout)* share word styles and move inline runs into line boxes ([#1789](https://github.com/lucid-softworks/browser/pull/1789))
+- *(engine)* speed up RFC Editor revisits and restore clipped banner artwork ([#1718](https://github.com/lucid-softworks/browser/pull/1718))
+- *(net)* reuse fresh image targets and empty redirect connections ([#1767](https://github.com/lucid-softworks/browser/pull/1767))
+- *(engine)* speed up IETF revisits and avoid repainting backgrounds on overlays ([#1711](https://github.com/lucid-softworks/browser/pull/1711))
+- *(style)* index attribute selectors by subject name for the tmux wiki ([#1787](https://github.com/lucid-softworks/browser/pull/1787))
+- *(style)* avoid rescanning and copying ordinary CSS declarations on cppreference ([#1745](https://github.com/lucid-softworks/browser/pull/1745))
+
 ## [0.1.10](https://github.com/lucid-softworks/browser/compare/v0.1.9...v0.1.10) - 2026-12-30
 
 ### Added
