@@ -1967,7 +1967,11 @@ pub(crate) fn layout_grid(
             || explicit_width(child, styles).is_some()
             || matches!(child.content, BoxContent::Image(_) | BoxContent::Widget(_))
             || style_of(child, styles).is_some_and(|s| s.width_max_content);
-        let row_height = if p.row_span == 1 {
+        // In column lanes, block percentages refer to the container,
+        // since there is no row track on the packing axis.
+        let row_height = if column_lanes {
+            container_h
+        } else if p.row_span == 1 {
             match row_tmpl.get(p.row) {
                 Some(Px(v)) => Some(*v),
                 Some(Pct(p)) => container_h.map(|h| h * p / 100.),
@@ -2603,9 +2607,9 @@ pub(crate) fn layout_grid(
 
     // Regular grids resolve widths inside a column span. Lane widths were
     // already resolved against the container during packing.
-    let cell_width = |p: &Placed| {
+    let cell_width = |p: &Placed, container_width: f32| {
         if p.lane.is_some() {
-            return content.width;
+            return container_width;
         }
         let end_col = (p.col + p.col_span).min(num_cols);
         let mut w = 0.0;
@@ -2700,7 +2704,7 @@ pub(crate) fn layout_grid(
                 track_reverse,
             );
         }
-        let w = cell_width(p);
+        let w = cell_width(p, content.width);
         let item = &mut boxx.children[p.idx];
         if let Some(s) = style_of(item, styles) {
             let basis = if vertical {
@@ -3164,6 +3168,7 @@ pub(crate) fn layout_grid(
     // dense backfilling can compare actual track extents and later items
     // see the changed cursor. A move preserves the item's cross size.
     let mut lane_width = 0f32;
+    let mut transferred_lane_width = false;
     if row_lanes {
         lane_ends.resize(row_heights.len(), 0.);
         lane_ends.fill(0.);
@@ -3191,6 +3196,7 @@ pub(crate) fn layout_grid(
                     + cs.row_gap * (p.row_span - 1) as f32;
                 style_of(child, styles)
                     .and_then(|s| transferred_image_width(child, s, &cs, content.width, h, styles))
+                    .inspect(|_| transferred_lane_width = true)
                     .unwrap_or(width)
             } else {
                 width
@@ -3234,6 +3240,18 @@ pub(crate) fn layout_grid(
             occupied_lanes.reserve(row..row + p.row_span, x..x + advance);
             lane_width = lane_width.max(x + outer);
         }
+    }
+
+    // A replaced item's percentage height may only have acquired
+    // a basis after row sizing. Use the updated packed extent for the
+    // intrinsic inline size as well as for subsequent item positions.
+    if transferred_lane_width
+        && (cs.width_min_content || cs.width_max_content)
+        && !cs.contain_width
+        && !subgrid[0]
+    {
+        content.width = clamp_width(boxx, lane_width, content.width, styles);
+        boxx.dimensions.content.width = content.width;
     }
 
     for (idx, row, max, edges, bottom, last) in orthogonal_baselines {
@@ -3382,7 +3400,7 @@ pub(crate) fn layout_grid(
 
     for p in &placed {
         // Cell rect: from start column/row to span.
-        let w = cell_width(p);
+        let w = cell_width(p, content.width);
         let cell_x = content.x
             + lane_shift
             + if let Some((x, width)) = p.lane {

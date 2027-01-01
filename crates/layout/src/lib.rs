@@ -6973,6 +6973,21 @@ mod tests {
     }
 
     #[test]
+    fn lane_min_content_includes_the_resolved_image_ratio() {
+        for axis in ["columns", "rows"] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc,grid,"style",&format!("display:inline-grid-lanes;width:min-content;height:200px;grid-template-{axis}:auto"));
+            let canvas = doc.append_element(grid, "canvas");
+            set_attr(&mut doc, canvas, "style", "height:100%;width:auto");
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let grid = find_box(&root, &|b| b.node == Some(grid)).unwrap();
+            assert_eq!(grid.dimensions.content.width, 400., "{axis}");
+        }
+    }
+
+    #[test]
     fn row_lanes_advance_by_image_width_after_percentage_height_resolves() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");
