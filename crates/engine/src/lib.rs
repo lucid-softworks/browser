@@ -11317,6 +11317,23 @@ mod tests {
     }
 
     #[test]
+    fn reduced_svg_image_resolves_fractional_edges_at_device_size() {
+        let mut e = load_rendered(
+            r#"<img width="40" height="30" src="data:image/svg+xml,%3Csvg%20width='64'%20height='48'%20viewBox='0%200%2064%2048'%3E%3Crect%20width='4'%20height='48'/%3E%3C/svg%3E">"#,
+            "browser-reduced-svg-image.html",
+            100,
+            80,
+        );
+        let bitmap = e.svg_bitmaps.values().next().unwrap();
+        assert_eq!((bitmap.w, bitmap.h), (40, 30));
+        assert_eq!(bitmap.rgba[2 * 4 + 3], 128);
+        assert_eq!(
+            e.console_eval("document.querySelector('img').naturalWidth"),
+            "64"
+        );
+    }
+
+    #[test]
     fn enlarged_svg_image_resolves_subpixel_detail_without_changing_natural_size() {
         let mut e = load_rendered(
             r#"<img width="100" height="50" src="data:image/svg+xml,%3Csvg%20width='10'%20height='5'%20viewBox='0%200%2010%205'%3E%3Crect%20x='2.2'%20width='0.2'%20height='5'/%3E%3C/svg%3E">"#,

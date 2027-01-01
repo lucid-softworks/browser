@@ -2413,9 +2413,15 @@ impl Engine {
                 let factor = (r.width / image.w as f32)
                     .max(r.height / image.h as f32)
                     .min(resources::SVG_SAMPLE_EDGE as f32 / image.w.max(image.h) as f32);
-                if factor > 1. && r.width > 0. && r.height > 0. {
-                    let w = (image.w as f32 * factor).round() as u32;
-                    let h = (image.h as f32 * factor).round() as u32;
+                if r.width > 0. && r.height > 0. {
+                    let w = (image.w as f32 * factor).round().max(1.) as u32;
+                    let h = (image.h as f32 * factor).round().max(1.) as u32;
+                    // Redraw smaller viewBox artwork at device size too. Keep
+                    // the intrinsic sample if rounding would change its ratio
+                    // and therefore the object-fit crop.
+                    if (w, h) == (image.w, image.h) || (factor < 1. && w * image.h != h * image.w) {
+                        continue;
+                    }
                     let cost = (w * h * 4) as usize;
                     let remaining =
                         budget.get_or_insert_with(|| resources::remaining_image_bytes(images));
