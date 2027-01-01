@@ -3651,8 +3651,9 @@ fn desktop_page_paint_matches_headless_across_repaints() {
     assert!(!reference.accelerated());
     assert!(reference
         .pixels
-        .chunks_exact(4)
-        .any(|p| p == [12, 34, 56, 255]));
+        .as_chunks::<4>()
+        .0
+        .contains(&[12, 34, 56, 255]));
     engine.set_gpu_paint(true);
     let gpu = engine.render_owned();
     assert_eq!(gpu.accelerated(), paint::GpuPainter::shared().is_some());
