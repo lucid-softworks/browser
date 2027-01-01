@@ -1804,6 +1804,11 @@ pub(crate) fn layout_multicol(
     }
     let gap = cs.column_gap;
     let col_width = ((content.width - gap * n.saturating_sub(1) as f32) / n as f32).max(0.0);
+    let avoids_column_break = |s: &style::ComputedStyle| {
+        s.extra_properties
+            .get("break-inside")
+            .is_some_and(|v| matches!(v.as_str(), "avoid" | "avoid-column"))
+    };
     // Ordinary block siblings share a formatting context across column
     // breaks. Resolve adjoining margins, floats and clearance in continuous
     // coordinates before slicing their subtrees into column fragments.
@@ -1816,6 +1821,7 @@ pub(crate) fn layout_multicol(
                         && !s.column_span_all
                         && !s.break_before_column
                         && !s.break_after_column
+                        && !avoids_column_break(s)
                 })
         })
     {
@@ -1985,10 +1991,7 @@ pub(crate) fn layout_multicol(
                 && col < 1023
                 && border.y + border.height > end
                 && border.height <= end - col_top
-                && ccs
-                    .extra_properties
-                    .get("break-inside")
-                    .is_some_and(|v| matches!(v.as_str(), "avoid" | "avoid-column"))
+                && avoids_column_break(&ccs)
             {
                 col += 1;
                 col_y.push(col_top);
