@@ -2796,6 +2796,7 @@ pub(crate) fn draw_run(
         italic,
         letter_spacing,
         None,
+        None,
     )
 }
 
@@ -2812,6 +2813,7 @@ pub(crate) fn draw_run_with_fill(
     italic: bool,
     letter_spacing: f32,
     fill: Option<&dyn Fn(i32, i32) -> Color>,
+    mut underline: Option<&mut Underline>,
 ) -> f32 {
     let mut pen = x;
     font::emoji::runs(text, |text, emoji| {
@@ -2832,6 +2834,7 @@ pub(crate) fn draw_run_with_fill(
             italic,
             letter_spacing,
             fill,
+            underline.as_deref_mut(),
         );
         if bold {
             draw_text_spaced(
@@ -2845,6 +2848,7 @@ pub(crate) fn draw_run_with_fill(
                 italic,
                 letter_spacing,
                 fill,
+                underline.as_deref_mut(),
             );
         }
     });

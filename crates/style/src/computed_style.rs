@@ -745,6 +745,9 @@ impl ComputedStyle {
                 ListStyleType::None => "none",
             }
             .to_string(),
+            "text-decoration-skip-ink" => "auto".into(),
+            "text-decoration-thickness" => self.underline_style.thickness.map(px).unwrap_or_else(||"auto".into()),
+            "text-underline-offset" => self.underline_style.offset.map(px).unwrap_or_else(||"auto".into()),
             "text-decoration-line" | "text-decoration" => {
                 let mut parts = Vec::new();
                 if self.underline {

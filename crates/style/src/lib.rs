@@ -2678,6 +2678,20 @@ mod tests {
     }
 
     #[test]
+    fn underline_longhands_expose_auto_and_inherited_ink_skipping() {
+        let doc = html::parse(
+            r#"<div id="p" style="text-decoration:underline red 2px;text-decoration-skip-ink:none"><span id="c">word</span></div>"#,
+        );
+        let map = cascade(&doc, &[]);
+        let get = |id| &map[&elem(&doc, |e| e.id() == Some(id))];
+        assert_eq!(get("p").get_property("text-decoration-thickness"), "2px");
+        assert_eq!(get("c").get_property("text-decoration-thickness"), "auto");
+        assert_eq!(get("c").get_property("text-underline-offset"), "auto");
+        assert_eq!(get("c").get_property("text-decoration-skip-ink"), "none");
+        assert_eq!(get("c").propagated_underline.unwrap().color.unwrap().r, 255);
+    }
+
+    #[test]
     fn decoration_inheritance_replaces_link_defaults() {
         let doc = html::parse(
             r#"<a href="/" id="plain">Plain</a>

@@ -553,6 +553,7 @@ pub(crate) fn layout_inline_children(
         // A "run" accumulates the words' joined text, the run's start x offset (line-relative),
         // its node, the paint style of its first word, and the font size to measure at.
         struct Run {
+            underline_leading: f32,
             text: String,
             start_off: f32,
             node: Option<dom::NodeId>,
@@ -585,6 +586,7 @@ pub(crate) fn layout_inline_children(
                 );
                 let mut tb =
                     LayoutBox::new(BoxContent::Text(text), Rc::unwrap_or_clone(r.style), r.node);
+                tb.style.underline_leading = r.underline_leading;
                 tb.dimensions.content = Rect {
                     x: line_x + r.start_off,
                     y: y + text_offset + voff,
@@ -611,8 +613,24 @@ pub(crate) fn layout_inline_children(
                             r.text.push_str(&text);
                         }
                         _ => {
+                            let mut underline_leading = 0.;
+                            if leads_space
+                                && style.underline
+                                && run.as_ref().is_some_and(|r| r.style.underline)
+                            {
+                                let space = run_width(
+                                    measurer,
+                                    " ",
+                                    style.font_size,
+                                    style.font_weight,
+                                    style.letter_spacing,
+                                    style.font_family.as_deref(),
+                                );
+                                underline_leading = space;
+                            }
                             flush(&mut run, &mut new_children);
                             run = Some(Run {
+                                underline_leading,
                                 // A run's first word never carries a leading space: `start_off`
                                 // already positions it past any preceding one.
                                 text,

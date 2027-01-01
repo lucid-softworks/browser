@@ -113,6 +113,9 @@ pub struct PaintStyle {
     /// Draw an underline under text runs (`text-decoration: underline`).
     pub underline: bool,
     pub underline_style: style::UnderlineStyle,
+    pub skip_ink: bool,
+    /// Collapsed space before a separately painted run on the same decorated line.
+    pub underline_leading: f32,
     /// Draw a strike-through line over text runs (`text-decoration: line-through`).
     pub line_through: bool,
     /// Draw an overline above text runs (`text-decoration: overline`).
@@ -233,6 +236,8 @@ impl Default for PaintStyle {
             auto_image_ratio: None,
             underline: false,
             underline_style: Default::default(),
+            skip_ink: true,
+            underline_leading: 0.,
             line_through: false,
             overline: false,
             vertical_align: style::VerticalAlign::Baseline,

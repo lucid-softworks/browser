@@ -13481,6 +13481,32 @@ mod tests {
     }
 
     #[test]
+    fn automatic_underline_crosses_collapsed_spaces_and_skips_descenders() {
+        if SystemFont::load().is_none() {
+            return;
+        }
+        let rows = |skip: &str| {
+            let e=load_rendered(&format!("<body style='margin:0;background:white'><div style='color:black;font:20px/40px sans-serif;font-size:20px;text-decoration:underline red;text-decoration-skip-ink:{skip}'><span>egg</span> page</div>"), "browser_underline_skip_ink.html",180,60);
+            (0..60)
+                .map(|y| {
+                    (0..180)
+                        .filter(|&x| px_at(&e, x, y) == (255, 0, 0))
+                        .collect::<Vec<_>>()
+                })
+                .filter(|xs| !xs.is_empty())
+                .collect::<Vec<_>>()
+        };
+        let solid = rows("none");
+        assert_eq!(solid.len(), 2);
+        assert!(solid[0].windows(2).all(|pair| pair[0] + 1 == pair[1]));
+        let skipped = rows("auto");
+        assert_eq!(skipped.len(), 2);
+        assert!(skipped[0].len() < solid[0].len());
+        assert_eq!(skipped[0].first(), solid[0].first());
+        assert_eq!(skipped[0].last(), solid[0].last());
+    }
+
+    #[test]
     fn authored_underline_geometry_and_color() {
         if SystemFont::load().is_none() {
             return;

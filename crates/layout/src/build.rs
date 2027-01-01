@@ -344,6 +344,11 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         svg_ratio_only: false,
         auto_image_ratio: None,
         underline: cs.underline || cs.propagated_underline.is_some(),
+        skip_ink: cs
+            .extra_properties
+            .get("text-decoration-skip-ink")
+            .is_none_or(|v| v != "none"),
+        underline_leading: 0.,
         underline_style: if cs.underline {
             cs.underline_style
         } else {

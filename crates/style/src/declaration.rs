@@ -3912,6 +3912,15 @@ pub(crate) fn apply_declaration(
             }
         }
 
+        "text-decoration-skip-ink" => {
+            let value = match val.trim().to_ascii_lowercase().as_str() {
+                "inherit" | "unset" => parent.get_property(prop),
+                "initial" | "auto" | "revert" | "revert-layer" => "auto".into(),
+                "none" | "all" => val.trim().to_ascii_lowercase(),
+                _ => return,
+            };
+            style.extra_properties.insert(prop.into(), value);
+        }
         "text-underline-offset" | "text-decoration-thickness" => {
             let thickness = prop == "text-decoration-thickness";
             let target = if thickness {
@@ -3975,6 +3984,19 @@ pub(crate) fn apply_declaration(
                     .insert("text-decoration-line".into(), line);
             } else {
                 style.extra_properties.remove("text-decoration-line");
+            }
+            if prop == "text-decoration" {
+                style.underline_style.color = None;
+                style.underline_style.thickness = None;
+                for part in tokenize_paren_aware(val) {
+                    if let Some(color) = parse_rgba_ctx(&part, current_color, inherited_color) {
+                        style.underline_style.color = Some(color);
+                    } else if let Some(length) = parse_length_fs(&part, style.font_size)
+                        .filter(|v| v.is_finite() && *v >= 0.)
+                    {
+                        style.underline_style.thickness = Some(length);
+                    }
+                }
             }
             apply_text_decoration(style, val);
         }

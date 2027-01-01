@@ -1154,9 +1154,14 @@ pub(crate) fn paint_box_opacity(
                             b.style.italic,
                             b.style.letter_spacing * scale,
                             None,
+                            None,
                         );
                     }
                 }
+                let mut underline = b
+                    .style
+                    .underline
+                    .then(|| Underline::new(b.style.underline_style, baseline, fs, scale));
                 let end_x = draw_run_with_fill(
                     fb,
                     &font,
@@ -1169,6 +1174,7 @@ pub(crate) fn paint_box_opacity(
                     b.style.italic,
                     b.style.letter_spacing * scale,
                     text_background,
+                    underline.as_mut().filter(|_| b.style.skip_ink),
                 );
                 let run_w = (end_x - x).max(0.0);
                 // A highlight pseudo (`::highlight(name)`/`::selection`) may carry its own underline.
@@ -1193,27 +1199,14 @@ pub(crate) fn paint_box_opacity(
                 }
                 if run_w > 0.0 {
                     let thickness = (fs / 14.0).clamp(1.0, 2.0).round().max(1.0) as i32;
-                    if b.style.underline {
-                        let line = b.style.underline_style;
-                        let uy = (baseline + line.offset.map_or(1., |v| v * scale)).round() as i32;
-                        let thickness = line
-                            .thickness
-                            .map_or(thickness, |v| (v * scale).round().max(1.) as i32);
-                        let color = line.color.map_or(color, |c| Color {
+                    if let Some(line) = underline {
+                        let color = b.style.underline_style.color.map_or(color, |c| Color {
                             r: c.r,
                             g: c.g,
                             b: c.b,
                             a: scale_alpha(c.a, opacity),
                         });
-                        fb.fill_rect(
-                            Rect {
-                                x: x.round() as i32,
-                                y: uy,
-                                w: run_w.round() as i32,
-                                h: thickness,
-                            },
-                            color,
-                        );
+                        line.paint(fb, x - b.style.underline_leading * scale, end_x, color);
                     }
                     if b.style.line_through {
                         let my = (baseline - fs * 0.3).round() as i32;
@@ -2979,6 +2972,80 @@ pub(crate) fn draw_text(
     draw_run(fb, font, text, x, baseline_y, px, color, false, false, 0.0)
 }
 
+/// Collect intersections while painting the glyphs, so decorations use the
+/// same hinting, fractional phase and synthetic weight as the text.
+pub(crate) struct Underline {
+    y: i32,
+    thickness: i32,
+    gaps: Vec<(i32, i32)>,
+}
+
+impl Underline {
+    fn new(line: style::UnderlineStyle, baseline: f32, fs: f32, scale: f32) -> Self {
+        let thickness = line
+            .thickness
+            .map_or_else(|| (fs / 10.).floor(), |v| (v * scale).round())
+            .max(1.) as i32;
+        let offset = line.offset.map_or_else(|| (fs / 20.).ceil(), |v| v * scale);
+        Self {
+            y: (baseline + offset).round() as i32,
+            thickness,
+            gaps: Vec::new(),
+        }
+    }
+    fn intersect(&mut self, pen: f32, baseline: f32, glyph: &paint::GlyphBitmap, italic: bool) {
+        let top = baseline.round() as i32 + glyph.top;
+        let start = self.y.saturating_sub(top).max(0);
+        let end = self
+            .y
+            .saturating_add(self.thickness)
+            .saturating_sub(top)
+            .min(glyph.height as i32);
+        let (mut left, mut right) = (i32::MAX, i32::MIN);
+        for row in start..end {
+            let i = row as usize * glyph.width;
+            let coverage = &glyph.coverage[i..i + glyph.width];
+            if let Some(first) = coverage.iter().position(|&v| v >= 64) {
+                let last = coverage.iter().rposition(|&v| v >= 64).unwrap_or(first);
+                let shift = if italic {
+                    (-(glyph.top + row) as f32 * 0.25).round() as i32
+                } else {
+                    0
+                };
+                left = left.min(first as i32 + shift);
+                right = right.max(last as i32 + shift + 1);
+            }
+        }
+        if left < right {
+            let origin = pen.round() as i32 + glyph.left;
+            let pad = self.thickness.min(13);
+            self.gaps.push((origin + left - pad, origin + right + pad));
+        }
+    }
+    fn paint(mut self, fb: &mut Framebuffer, start: f32, end: f32, color: Color) {
+        let mut x = start.round() as i32;
+        let end = end.ceil() as i32;
+        self.gaps.sort_unstable();
+        for (left, right) in self.gaps.into_iter().chain(std::iter::once((end, end))) {
+            if x < left.min(end) {
+                fb.fill_rect(
+                    Rect {
+                        x,
+                        y: self.y,
+                        w: left.min(end) - x,
+                        h: self.thickness,
+                    },
+                    color,
+                );
+            }
+            x = x.max(right);
+            if x >= end {
+                break;
+            }
+        }
+    }
+}
+
 /// Like [`draw_text`] but adds `letter_spacing` px to the pen after each character. Returns the
 /// final pen x (after the last glyph's advance + spacing), used to size text-decoration lines.
 #[allow(clippy::too_many_arguments)]
@@ -2993,8 +3060,12 @@ pub(crate) fn draw_text_spaced(
     italic: bool,
     letter_spacing: f32,
     fill: Option<&dyn Fn(i32, i32) -> Color>,
+    mut underline: Option<&mut Underline>,
 ) -> f32 {
     let mut draw = |pen: f32, baseline_y: f32, g: &paint::GlyphBitmap| {
+        if let Some(line) = underline.as_deref_mut() {
+            line.intersect(pen, baseline_y, g, italic);
+        }
         if !italic && fill.is_none() {
             fb.draw_glyph(pen.round() as i32, baseline_y.round() as i32, g, color);
             return;
