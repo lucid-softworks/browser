@@ -724,7 +724,7 @@ fn collect_rects(
         }
         // Editor text and caret share the input's node for hit testing.
         // Scrolled text cannot enlarge the control's border box.
-        if boxx.style.is_single_line_input {
+        if boxx.style.is_single_line_input || boxx.textarea_grid.is_some() {
             return;
         }
         for child in &boxx.children {

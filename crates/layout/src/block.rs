@@ -421,7 +421,7 @@ fn layout_block_beside_floats(
                 layout_flex_with_height(boxx, child_ctx, styles, measurer, definite_content_h)
             }
             style::Display::Grid | style::Display::InlineGrid => {
-                layout_grid(boxx, child_ctx, styles, measurer)
+                layout_grid(boxx, child_ctx, styles, measurer, None)
             }
             style::Display::Table => {
                 layout_table(boxx, child_ctx, styles, measurer, Some(containing.width))
@@ -2097,7 +2097,6 @@ fn layout_position_candidate(
     // Opposing definite insets give a non-replaced auto-height box
     // a definite height before percentage descendants are laid out.
     let explicit_h = explicit_h
-        .or_else(|| boxx.textarea_height(measurer))
         .or_else(|| {
             // The UA sizes a modal dialog to its contents even with both
             // viewport insets specified. A definite author height still wins.
@@ -2109,6 +2108,7 @@ fn layout_position_candidate(
                     .max(0.0),
             )
         })
+        .or_else(|| boxx.textarea_height(measurer))
         .map(|h| clamp_height(boxx, h, cb.height, styles));
 
     // Content width:
@@ -2121,7 +2121,10 @@ fn layout_position_candidate(
         replaced_w
     } else if let Some(w) = explicit_w {
         w
-    } else if let Some(width) = boxx.textarea_width(measurer) {
+    } else if let Some(width) = boxx
+        .textarea_width(measurer)
+        .filter(|_| inset_left.is_none() || inset_right.is_none())
+    {
         width
     } else if let (Some(height), Some(ratio)) = (explicit_h, cs.aspect_ratio) {
         if border_box && !cs.aspect_ratio_auto {
@@ -2259,7 +2262,7 @@ fn layout_position_candidate(
                 layout_flex_with_height(boxx, child_ctx, styles, measurer, explicit_h)
             }
             style::Display::Grid | style::Display::InlineGrid => {
-                layout_grid(boxx, child_ctx, styles, measurer)
+                layout_grid(boxx, child_ctx, styles, measurer, None)
             }
             // The insets and origin have already been resolved here, so do
             // not apply the normal-flow table's auto-margin adjustment.

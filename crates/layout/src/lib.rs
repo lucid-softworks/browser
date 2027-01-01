@@ -6487,6 +6487,64 @@ mod tests {
     }
 
     #[test]
+    fn column_minimum_grows_grid_and_stretched_editor() {
+        let mut doc = dom::Document::new();
+        let root = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            root,
+            "style",
+            "display:flex;flex-direction:column;min-height:500px",
+        );
+        let header = doc.append_element(root, "div");
+        set_attr(&mut doc, header, "style", "height:40px");
+        let grid = doc.append_element(root, "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "flex:1;display:grid;grid-template-columns:1fr 1fr;padding:10px;min-height:0",
+        );
+        let pane = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            pane,
+            "style",
+            "display:flex;flex-direction:column;min-height:200px",
+        );
+        let editor = doc.append_element(pane, "div");
+        set_attr(&mut doc, editor, "style", "flex:1;position:relative");
+        let input = doc.append_element(editor, "textarea");
+        set_attr(
+            &mut doc,
+            input,
+            "style",
+            "position:absolute;inset:0;margin:0;white-space:pre",
+        );
+        set_attr(
+            &mut doc,
+            input,
+            "value",
+            &format!("first\n{}", "x".repeat(100)),
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 600., 500., &Stub, &HashMap::new(), None);
+        let area = find_box(&tree, &|b| b.node == Some(input)).unwrap();
+        assert_eq!(
+            node_rects(&tree, &doc, &styles)[&input.0],
+            area.dimensions.border_box()
+        );
+        assert!(area.children[1].dimensions.content.y > area.children[0].dimensions.content.y);
+        for id in [pane, editor, input] {
+            let bounds = find_box(&tree, &|b| b.node == Some(id))
+                .unwrap()
+                .dimensions
+                .border_box();
+            assert_eq!((bounds.width, bounds.height), (290., 440.), "{id:?}");
+        }
+    }
+
+    #[test]
     fn grid_stretches_only_auto_sizes_without_auto_margins() {
         for (rule, expected) in [
             ("place-self:stretch", (0., 0., 100., 80.)),
@@ -7960,7 +8018,13 @@ mod tests {
     fn layout_select(doc: &dom::Document, select: dom::NodeId, body: dom::NodeId) -> LayoutBox {
         let mut styles = HashMap::new();
         styles.insert(body, block_style(true));
-        styles.insert(select, style::ComputedStyle::default());
+        styles.insert(
+            select,
+            style::ComputedStyle {
+                display: style::Display::InlineBlock,
+                ..Default::default()
+            },
+        );
         // Style the options + their text so they would lay out if (wrongly) recursed into.
         for &child in &doc.get(select).children {
             styles.insert(child, style::ComputedStyle::default());
@@ -8004,11 +8068,14 @@ mod tests {
         let width = |doc: &dom::Document| {
             let styles = style::cascade(doc, &[]);
             let root = layout_document(doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
-            find_box(&root, &|b| b.node == Some(select))
-                .unwrap()
-                .dimensions
-                .content
-                .width
+            let dropdown = find_box(&root, &|b| b.node == Some(select)).unwrap();
+            let indicator = dropdown.children.last().unwrap().dimensions.content;
+            let control = dropdown.dimensions.content;
+            assert!(
+                (indicator.x + indicator.width - control.x - control.width).abs() < 0.01,
+                "{indicator:?} {control:?}"
+            );
+            control.width
         };
         let initial = width(&doc);
         assert!(initial > 100., "{initial}");

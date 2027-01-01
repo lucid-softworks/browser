@@ -701,6 +701,18 @@ pub(crate) fn layout_inline_children(
             }
         }
     }
+    if boxx.select_width.is_some() {
+        if let Some(indicator) = new_children
+            .last_mut()
+            .filter(|child| matches!(&child.content, BoxContent::Text(text) if text == "▾"))
+        {
+            let rect = &mut indicator.dimensions.content;
+            rect.x = match direction {
+                style::Direction::Ltr => content.x + content.width - rect.width,
+                style::Direction::Rtl => content.x,
+            };
+        }
+    }
     boxx.children = new_children;
     total_h
 }

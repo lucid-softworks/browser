@@ -904,9 +904,16 @@ pub(crate) fn layout_flex_with_height(
 
         // Column bases only estimate wrapped content. Distribute the remaining
         // height after measuring it, or a spacer can push the footer offscreen.
-        if !main_horizontal && main_avail.is_finite() {
+        if !main_horizontal && (main_avail.is_finite() || cs.min_height.is_some()) {
             let total_grow: f32 = line.iter().map(|&mi| metas[mi].grow).sum();
-            let remaining = main_box - total_gap - line.iter().map(|&mi| extents[mi]).sum::<f32>();
+            let used = total_gap + line.iter().map(|&mi| extents[mi]).sum::<f32>();
+            // An auto column can grow its children into a minimum without
+            // treating the minimum as a cap on intrinsic content.
+            let remaining = if main_avail.is_finite() {
+                main_box - used
+            } else {
+                (clamp_height(boxx, used, 0., styles) - used).max(0.)
+            };
             if remaining < 0. {
                 // An auto-sized sibling may have grown to its content minimum
                 // during measurement. Scrollports can absorb the extra deficit.
@@ -951,7 +958,7 @@ pub(crate) fn layout_flex_with_height(
                         break;
                     }
                 }
-            } else if free > 0. && total_grow > 0. && remaining > 0. {
+            } else if (free > 0. || !main_avail.is_finite()) && total_grow > 0. && remaining > 0. {
                 for &mi in line {
                     let meta = &metas[mi];
                     let grown = extents[mi] + remaining * meta.grow / total_grow;
@@ -1166,7 +1173,8 @@ pub(crate) fn layout_flex_with_height(
             // A definite flex main size, or stretch into a definite cross size, becomes the
             // nested flex container's available height. Do not replace it with intrinsic content.
             let child_height = if (main_horizontal && explicit_height(child, styles).is_some())
-                || (!main_horizontal && main_avail.is_finite())
+                || (!main_horizontal
+                    && (main_avail.is_finite() || (meta.grow > 0. && cs.min_height.is_some())))
                 || (main_horizontal
                     && matches!(align, style::AlignSelf::Stretch)
                     && cross_container.is_some())
@@ -1798,7 +1806,7 @@ pub(crate) fn layout_flex_item_contents(
     layout_item_contents_with_height(boxx, ctx, styles, measurer, None)
 }
 
-fn layout_item_contents_with_height(
+pub(crate) fn layout_item_contents_with_height(
     boxx: &mut LayoutBox,
     ctx: Ctx,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
@@ -1825,7 +1833,7 @@ fn layout_item_contents_with_height(
             }
         }
         style::Display::Grid | style::Display::InlineGrid => {
-            layout_grid(boxx, child_ctx, styles, measurer)
+            layout_grid(boxx, child_ctx, styles, measurer, definite_height)
         }
         _ if display == style::Display::Table || crate::table::wraps_rows(boxx, styles) => {
             crate::table::layout_table(boxx, child_ctx, styles, measurer, None)
