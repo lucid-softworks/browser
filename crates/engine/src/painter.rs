@@ -2538,7 +2538,10 @@ fn gradient_over(front: style::Rgba, back: style::Rgba) -> style::Rgba {
     }
 }
 
-fn single_gradient(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> style::Rgba + '_ {
+fn gradient_axis(
+    grad: &style::Gradient,
+    dst: Rect,
+) -> (&[style::GradientStop], f32, impl Fn(f32, f32) -> f32) {
     let dw = (dst.w.max(1)) as f32;
     let dh = (dst.h.max(1)) as f32;
     // Linear gradient axis direction in normalized box space (CSS angle: 0=up, 90=right).
@@ -2603,17 +2606,7 @@ fn single_gradient(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> st
     let cx = dst.x as f32 + dw * center[0];
     let cy = dst.y as f32 + dh * center[1];
     let line_len = if radial { half_len } else { half_len * 2.0 };
-    // Full-span gradients with constant alpha need no per-pixel stop
-    // resolution, span search or premultiplication.
-    let endpoints = match stops.as_slice() {
-        [a, b]
-            if a.pos == 0. && b.pos == 1. && a.px == 0. && b.px == 0. && a.color.a == b.color.a =>
-        {
-            Some((a.color, b.color))
-        }
-        _ => None,
-    };
-    move |px, py| {
+    let position = move |px: f32, py: f32| {
         let t = if let Some(from) = conic {
             ((px - cx).atan2(cy - py) / std::f32::consts::TAU - from).rem_euclid(1.)
         } else if half_len <= 0.0 {
@@ -2628,7 +2621,25 @@ fn single_gradient(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> st
             let proj = (px - cx) * dirx + (py - cy) * diry;
             (proj / half_len) * 0.5 + 0.5
         };
-        let t = t.clamp(0.0, 1.0);
+        t.clamp(0., 1.)
+    };
+    (stops, line_len, position)
+}
+
+fn single_gradient(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> style::Rgba + '_ {
+    let (stops, line_len, position) = gradient_axis(grad, dst);
+    // Full-span gradients with constant alpha need no per-pixel stop
+    // resolution, span search or premultiplication.
+    let endpoints = match stops {
+        [a, b]
+            if a.pos == 0. && b.pos == 1. && a.px == 0. && b.px == 0. && a.color.a == b.color.a =>
+        {
+            Some((a.color, b.color))
+        }
+        _ => None,
+    };
+    move |px, py| {
+        let t = position(px, py);
         if let Some((a, b)) = endpoints {
             style::Rgba {
                 r: lerp_u8(a.r, b.r, t),
@@ -2640,6 +2651,111 @@ fn single_gradient(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> st
             sample_stops(stops, t, line_len)
         }
     }
+}
+
+// An 8 by 8 ordered dither centered on zero. Interleave the reversed
+// coordinate bits to distribute adjacent quantization levels across a tile.
+fn gradient_dither(x: i32, y: i32) -> f32 {
+    let mut rank = 0;
+    for shift in 0..3 {
+        rank = rank * 4 + (((x ^ y) >> shift) & 1) * 2 + ((x >> shift) & 1);
+    }
+    (rank as f32 - 31.5) / 64.
+}
+
+// Preserve fractional coverage until the final blend. In particular, a
+// translucent fade must not quantize its alpha before multiplying the
+// destination. Dither premultiplied channels within their valid range.
+fn paint_fade(
+    fb: &mut Framebuffer,
+    grad: &style::Gradient,
+    dst: Rect,
+    clip: Rect,
+    radius: f32,
+) -> bool {
+    if matches!(grad, style::Gradient::Layers(_)) {
+        return false;
+    }
+    let (stops, length, position) = gradient_axis(grad, dst);
+    let [a, b] = stops else { return false };
+    if a.color.a == b.color.a || length <= 0. {
+        return false;
+    }
+    let first = a.pos + a.px / length;
+    let last = b.pos + b.px / length;
+    if last <= first {
+        return false;
+    }
+    let premultiply = |c: style::Rgba| {
+        let alpha = f32::from(c.a) / 255.;
+        [
+            f32::from(c.r) * alpha,
+            f32::from(c.g) * alpha,
+            f32::from(c.b) * alpha,
+            alpha,
+        ]
+    };
+    let start = premultiply(a.color);
+    let end = premultiply(b.color);
+    fb.finish_paint();
+    for y in clip.y..clip.y + clip.h {
+        let row = y as usize * fb.stride as usize;
+        let py = y as f32 + 0.5;
+        for x in clip.x..clip.x + clip.w {
+            let px = x as f32 + 0.5;
+            let t = ((position(px, py) - first) / (last - first)).clamp(0., 1.);
+            let alpha = start[3] + (end[3] - start[3]) * t;
+            if alpha <= 0. || (radius > 0. && !inside_round_rect(px, py, dst, radius)) {
+                continue;
+            }
+            let noise = gradient_dither(x, y);
+            let i = row + x as usize * 4;
+            let pixel = &mut fb.pixels[i..i + 4];
+            for k in 0..3 {
+                let source = start[k] + (end[k] - start[k]) * t;
+                pixel[k] = round_channel(
+                    (source + noise).clamp(0., alpha * 255.) + f32::from(pixel[k]) * (1. - alpha),
+                );
+            }
+            pixel[3] = round_channel(alpha * 255. + f32::from(pixel[3]) * (1. - alpha));
+        }
+    }
+    true
+}
+
+#[test]
+fn gradient_fade_keeps_fractional_alpha_and_device_phase_across_clips() {
+    let stop = |pos, alpha| style::GradientStop {
+        pos,
+        px: 0.,
+        color: style::Rgba {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: alpha,
+        },
+    };
+    let grad = style::Gradient::Linear {
+        angle_deg: 180.,
+        stops: vec![stop(0., 0), stop(1., 153)],
+    };
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        w: 8,
+        h: 256,
+    };
+    let mut fb = Framebuffer::solid(8, 256, Color::rgb(85, 85, 85));
+    for (x, w) in [(0, 3), (3, 5)] {
+        assert!(paint_fade(&mut fb, &grad, rect, Rect { x, w, ..rect }, 0.));
+    }
+    let row = &fb.pixels[4 * fb.stride as usize..][..32];
+    let levels: Vec<_> = row.chunks_exact(4).map(|p| p[0]).collect();
+    assert_eq!(levels, [84, 84, 84, 85, 84, 84, 84, 85]);
+    assert!(fb
+        .pixels
+        .chunks_exact(4)
+        .all(|p| p[0] == p[1] && p[0] == p[2] && p[3] == 255));
 }
 
 /// Fill a box's border-box with a gradient. Each device pixel inside the (axis-aligned) destination
@@ -2702,6 +2818,22 @@ pub(crate) fn paint_gradient_fill(
         .min(dst.w as f32 / 2.0)
         .min(dst.h as f32 / 2.0)
         .max(0.0);
+    if opacity == 1.
+        && paint_fade(
+            fb,
+            grad,
+            dst,
+            Rect {
+                x: x0,
+                y: y0,
+                w: x1 - x0,
+                h: y1 - y0,
+            },
+            r,
+        )
+    {
+        return;
+    }
     let sample = gradient_sampler(grad, dst);
     let vertical =
         matches!(grad, style::Gradient::Linear { angle_deg, .. } if angle_deg % 180.0 == 0.0);
