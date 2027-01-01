@@ -860,6 +860,47 @@ mod tests {
     }
 
     #[test]
+    fn streamed_document_measures_web_font_before_first_full_paint() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            BufReader::new(&stream)
+                .lines()
+                .map_while(Result::ok)
+                .take_while(|line| !line.is_empty())
+                .for_each(drop);
+            // Put the font outside the visible prefix and push the response
+            // past the full-preview limit without creating a huge layout tree.
+            let mut page = format!("<!doctype html><body>Intro<!--{}--><style>@font-face {{font-family: Embedded; src:url('data:font/ttf;base64,", " ".repeat(65536));
+            append_base64(
+                include_bytes!("../../desktop/assets/Inter-Regular.ttf"),
+                &mut page,
+            );
+            page.push_str(
+                "')} #label {display:inline-block;font:24px Embedded}</style>
+                <span id=label>Early measurement</span>
+                <script>window.beforePaint = label.getBoundingClientRect().width</script>",
+            );
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len()).unwrap();
+        });
+        let mut e = Engine::new();
+        e.set_viewport(800, 600, 1.);
+        let mut preview = false;
+        assert_eq!(
+            e.load_page(&format!("http://{addr}/"), |_| preview = true),
+            0
+        );
+        server.join().unwrap();
+        assert!(preview && e.font_faces.contains_key("embedded"));
+        e.render();
+        let painted = e.console_eval("label.getBoundingClientRect().width");
+        assert!(painted.parse::<f32>().unwrap() > 0.);
+        assert_eq!(e.console_eval("window.beforePaint"), painted);
+    }
+
+    #[test]
     fn forced_layout_uses_the_painted_web_font() {
         let dir = std::env::temp_dir().join(format!("browser_web_font_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

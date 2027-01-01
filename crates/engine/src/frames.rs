@@ -485,6 +485,7 @@ mod tests {
         e.render();
         e.tick();
         assert_eq!(e.body_attr("data-loaded"), None);
+        assert!(e.frame_renderers.is_empty());
         e.scroll_by(900.);
         for _ in 0..4 {
             e.render();
@@ -492,6 +493,25 @@ mod tests {
         }
         assert_eq!(e.body_attr("data-loaded").as_deref(), Some("x"));
         assert_eq!(pixel(e.render(), 30, 130), [0, 255, 0]);
+    }
+
+    #[test]
+    fn deferred_frame_exposes_initial_document_before_intersection() {
+        let mut e = page(
+            r#"<body><div style="height:900px"></div>
+            <iframe id="f" loading="lazy" srcdoc="loaded"></iframe>"#,
+        );
+        e.render();
+        assert_eq!(e.console_eval("var d = f.contentDocument; d.defaultView === f.contentWindow && d === f.contentDocument && d.body.textContent === ''"), "true");
+        e.scroll_by(900.);
+        for _ in 0..4 {
+            e.render();
+            e.tick();
+        }
+        assert_eq!(
+            e.console_eval("f.contentDocument.body.textContent"),
+            "loaded"
+        );
     }
 
     #[test]

@@ -1286,11 +1286,22 @@ impl Engine {
                                 &mut console,
                             );
                             self.load_web_fonts(&early_styles, &base, &final_doc);
-                            // The session cannot measure custom faces or size child
-                            // browsing contexts without the engine's geometry.
-                            let needs_geometry = !self.font_faces.is_empty() ||
-                                (0..final_doc.len()).any(|i| matches!(&final_doc.get(dom::NodeId(i)).data,
-                                    dom::NodeData::Element(el) if matches!(el.tag.as_str(), "iframe" | "frame")));
+                            // load_web_fonts publishes the page measurer to the session,
+                            // so even custom faces can be measured on the first script read.
+                            // Only eager child contexts need geometry before intersection.
+                            let needs_geometry = (0..final_doc.len()).any(|i| {
+                                let dom::NodeData::Element(el) =
+                                    &final_doc.get(dom::NodeId(i)).data
+                                else {
+                                    return false;
+                                };
+                                el.tag == "frame"
+                                    || (el.tag == "iframe"
+                                        && !el
+                                            .attrs
+                                            .get("loading")
+                                            .is_some_and(|v| v.eq_ignore_ascii_case("lazy")))
+                            });
                             let mut seed = if needs_geometry {
                                 compute_initial_rects(
                                     &final_doc,
