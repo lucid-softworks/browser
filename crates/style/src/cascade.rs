@@ -275,6 +275,10 @@ pub fn restyle_edits(
         {
             tests.record(&entry.compiled.selector, false);
         }
+        for (entry, argument) in &index.slotted {
+            tests.record(&entry.compiled.selector, false);
+            tests.record(argument, false);
+        }
         tests
     });
     if nonlocal.affected(old, doc, &roots, structural) {
@@ -914,6 +918,8 @@ pub(crate) struct Entry {
 pub(crate) struct SelectorIndex<'a> {
     // Keep live scope separate from reusable selector buckets.
     scopes: Vec<Option<usize>>,
+    slot_rules: HashMap<dom::NodeId, Vec<usize>>,
+    assignments: std::cell::OnceCell<HashMap<dom::NodeId, dom::NodeId>>,
     has_cache: HasCache,
     position_tries: HashMap<&'a str, &'a css::PositionTryRule>,
     pub(crate) rules: Vec<&'a css::Rule>,
@@ -939,6 +945,7 @@ pub(crate) struct SelectorBuckets {
     pub(crate) by_type: HashMap<String, Vec<Entry>>,
     by_attr: HashMap<String, Vec<Entry>>,
     by_part: HashMap<String, Vec<Entry>>,
+    slotted: Vec<(Entry, ComplexSelector)>,
     pub(crate) universal: Vec<Entry>,
 }
 
@@ -984,6 +991,10 @@ impl SelectorBuckets {
                     .chain(&self.universal)
                 {
                     deps.record(&entry.compiled.selector);
+                }
+                for (entry, argument) in &self.slotted {
+                    deps.record(&entry.compiled.selector);
+                    deps.record(argument);
                 }
                 Rc::new(deps)
             })
@@ -1348,8 +1359,18 @@ impl<'a> SelectorIndex<'a> {
             built
         };
         LAST_SELECTORS.set(cache);
+        // Keep live roots out of the reusable selector cache. Large feeds
+        // often repeat the same selector in hundreds of independent trees.
+        let mut slot_rules = HashMap::<_, Vec<usize>>::new();
+        for (i, (entry, _)) in buckets.slotted.iter().enumerate() {
+            if let Some(Some(root)) = scopes.get(entry.order) {
+                slot_rules.entry(dom::NodeId(*root)).or_default().push(i);
+            }
+        }
         SelectorIndex {
             scopes,
+            slot_rules,
+            assignments: Default::default(),
             has_cache: HasCache::default(),
             position_tries,
             rules,
@@ -1367,6 +1388,22 @@ impl SelectorBuckets {
             // The selector subject names the host, but declarations apply
             // to the element exposing this name in its shadow tree.
             if let Some(PseudoElement::Other(key)) = &compiled.pseudo_element {
+                if let Some(argument) = key
+                    .strip_prefix("slotted(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .and_then(parse_complex)
+                {
+                    self.slotted.push((
+                        Entry {
+                            origin,
+                            order,
+                            required: compiled.required,
+                            compiled,
+                        },
+                        argument,
+                    ));
+                    continue;
+                }
                 if let Some(name) = key.strip_prefix("part(").and_then(|s| s.strip_suffix(')')) {
                     self.by_part
                         .entry(name.to_owned())
@@ -2221,6 +2258,49 @@ pub(crate) fn compute_element_style<'a>(
         consider(e);
     }
 
+    // The selector before ::slotted() matches the receiving slot in the
+    // shadow tree. Its argument matches the distributed light-DOM element.
+    // Assigned slots can themselves be forwarded into another shadow tree.
+    if !index.slot_rules.is_empty() {
+        let assignments = index.assignments.get_or_init(|| {
+            let mut slots = HashMap::new();
+            for root in (0..doc.len())
+                .map(dom::NodeId)
+                .filter(|&id| doc.get(id).is_shadow_root)
+            {
+                doc.assign_slots(root, &mut slots);
+            }
+            slots
+                .into_iter()
+                .flat_map(|(slot, children)| children.into_iter().map(move |child| (child, slot)))
+                .collect()
+        });
+        let mut current = node_id;
+        while let Some(&slot) = assignments.get(&current) {
+            let rules = doc
+                .containing_shadow_root(slot)
+                .and_then(|root| index.slot_rules.get(&root));
+            for &i in rules.into_iter().flatten() {
+                let (entry, argument) = &index.slotted[i];
+                if index.matches(doc, slot, entry)
+                    && match_selector(doc, node_id, argument, Some(&index.has_cache))
+                {
+                    best_by_order
+                        .entry(entry.order)
+                        .and_modify(|(_, spec, _, _)| {
+                            *spec = (*spec).max(entry.compiled.specificity)
+                        })
+                        .or_insert((
+                            2,
+                            entry.compiled.specificity,
+                            index.rules[entry.order].declarations.as_slice(),
+                            index.rules[entry.order].base_url.as_deref(),
+                        ));
+                }
+            }
+            current = slot;
+        }
+    }
     // At each shadow boundary only explicitly forwarded names remain
     // visible. An alias can expose one inner part under several outer names.
     if let Some(parts) = el.attrs.get("part").filter(|_| !index.by_part.is_empty()) {

@@ -7497,6 +7497,24 @@ mod tests {
     }
 
     #[test]
+    fn slotted_rules_match_the_receiver_and_the_assigned_element() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>.icon{width:28px;height:12px}</style>
+        <x-strip><template shadowrootmode="open">
+          <style>slot[name=art]::slotted(.icon){width:80px;height:28px!important;display:flex}
+                 ::slotted([slot=other]){display:grid}
+                 slot[name=other]::slotted(.icon){width:70px!important}</style>
+          <slot name=art></slot><slot name=other></slot>
+        </template><a slot=art class=icon></a><a slot=other></a></x-strip>
+        <a class=icon></a>"#,
+            "slotted_geometry.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval("var a=document.querySelectorAll('a');[a[0].offsetWidth,a[0].offsetHeight,...Array.from(a,e=>getComputedStyle(e).display)].join('|')"),"28|28|flex|grid|inline");
+    }
+
+    #[test]
     fn exported_parts_follow_names_aliases_and_encapsulation_order() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
