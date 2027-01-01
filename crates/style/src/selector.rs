@@ -2816,6 +2816,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          h5 { font-size: 0.83em; font-weight: bold; display: block; margin: 1.67em 0 }
          h6 { font-size: 0.67em; font-weight: bold; display: block; margin: 2.33em 0 }
          p { display: block; margin: 1em 0 }
+         img, canvas, video { overflow: clip }
          svg { forced-color-adjust: none }
          div { display: block }
          section { display: block }

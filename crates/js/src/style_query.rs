@@ -879,11 +879,15 @@ pub(crate) fn resolved_property(
                     let computed = cs.get_property(&name);
                     if (computed != "auto" && !computed.ends_with('%'))
                         || cs.display_none
-                        || cs.display == style::Display::Inline
+                        || (cs.display == style::Display::Inline
+                            && !matches!(&state.doc.borrow().get(n).data, dom::NodeData::Element(e)
+                                if matches!(e.tag.as_str(), "img" | "video" | "canvas" | "iframe" | "embed" | "object" | "svg")))
                     {
                         return (computed, None);
                     }
-                    let edges = if is_width {
+                    let edges = if cs.box_sizing == style::BoxSizing::BorderBox {
+                        (0., 0., 0., 0.)
+                    } else if is_width {
                         (
                             cs.border.left,
                             cs.border.right,

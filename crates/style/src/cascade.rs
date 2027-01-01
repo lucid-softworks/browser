@@ -2032,6 +2032,8 @@ pub(crate) fn compute_element_style<'a>(
         align_self_css: "auto".to_string(),
         justify_self: "auto".to_string(),
         order: 0,
+        row_gap_normal: true,
+        column_gap_normal: true,
         row_gap: 0.0,
         column_gap: 0.0,
         column_width: None,

@@ -113,6 +113,8 @@ impl Default for ComputedStyle {
             align_self_css: "auto".to_string(),
             justify_self: "auto".to_string(),
             order: 0,
+            row_gap_normal: true,
+            column_gap_normal: true,
             row_gap: 0.0,
             column_gap: 0.0,
             column_width: None,
@@ -888,14 +890,14 @@ impl ComputedStyle {
             "order" => self.order.to_string(),
 
             // --- gaps ---
+            "row-gap" if self.row_gap_normal => "normal".into(),
+            "column-gap" if self.column_gap_normal => "normal".into(),
             "row-gap" => px(self.row_gap),
             "column-gap" => px(self.column_gap),
             "gap" => {
-                if self.row_gap == self.column_gap {
-                    px(self.row_gap)
-                } else {
-                    format!("{} {}", px(self.row_gap), px(self.column_gap))
-                }
+                let row = self.get_property("row-gap");
+                let column = self.get_property("column-gap");
+                if row == column { row } else { format!("{row} {column}") }
             }
 
             // --- grid ---

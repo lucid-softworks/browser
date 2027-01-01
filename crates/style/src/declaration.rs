@@ -3341,11 +3341,28 @@ pub(crate) fn apply_declaration(
                 _ => gap_length(val.trim(), style.font_size).map(|v| (v, v)),
             };
             if let Some((row, column)) = gaps {
+                let normal = |index: usize, inherited: bool| {
+                    if val.trim().eq_ignore_ascii_case("inherit") {
+                        return inherited;
+                    }
+                    let mut values = val.split_ascii_whitespace();
+                    let first = values.next().unwrap_or_default();
+                    let token = if index == 0 {
+                        first
+                    } else {
+                        values.next_back().unwrap_or(first)
+                    };
+                    ["normal", "initial", "unset"]
+                        .iter()
+                        .any(|v| token.eq_ignore_ascii_case(v))
+                };
                 if name != "column-gap" {
                     style.row_gap = row;
+                    style.row_gap_normal = row == 0. && normal(0, parent.row_gap_normal);
                 }
                 if name != "row-gap" {
                     style.column_gap = column;
+                    style.column_gap_normal = column == 0. && normal(1, parent.column_gap_normal);
                 }
             }
         }

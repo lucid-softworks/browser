@@ -600,6 +600,10 @@ pub struct ComputedStyle {
     pub order: i32,
 
     // --- Gaps (flex & grid) ---
+    /// Layout uses zero for normal flex/grid gaps. CSSOM distinguishes
+    /// that keyword from a specified zero length.
+    pub row_gap_normal: bool,
+    pub column_gap_normal: bool,
     pub row_gap: f32,
     pub column_gap: f32,
 

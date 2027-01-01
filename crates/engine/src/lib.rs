@@ -11320,6 +11320,24 @@ mod tests {
     }
 
     #[test]
+    fn computed_gaps_and_inline_replaced_sizes_preserve_cssom_distinctions() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>section{width:200px;height:100px}img,span,canvas{width:50%;height:80%}article{gap:normal 0px}div{gap:inherit}footer{gap:0}</style><section><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24'/%3E"><span>text</span><canvas style="box-sizing:border-box;border:2px solid"></canvas></section><article><div></div></article><footer></footer>"#,
+            "inline-image-cssom.html",
+            800,
+            600,
+        );
+        assert_eq!(
+            e.console_eval("Array.from(document.querySelectorAll('img,span,canvas'), e=>{let s=getComputedStyle(e);return [s.width,s.height,s.overflow].join('/')}).join(',')"),
+            "100px/80px/clip,50%/80%/visible,100px/80px/clip"
+        );
+        assert_eq!(
+            e.console_eval("Array.from(document.querySelectorAll('section,article,div,footer'), e=>getComputedStyle(e).gap).join(',')"),
+            "normal,normal 0px,normal 0px,0px"
+        );
+    }
+
+    #[test]
     fn scrolling_past_auto_content_anchors_once_across_reflows() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
