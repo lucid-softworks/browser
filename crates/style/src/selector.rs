@@ -2697,7 +2697,12 @@ fn sibling_position(
 ) -> Option<(usize, usize)> {
     let parent = parent_of(doc, id)?;
     let kids = &doc.get(parent).children;
-    let elements = kids.iter().copied().filter(|&c| el_of(doc, c).is_some());
+    // The internal shadow root is stored alongside light children,
+    // but is a document fragment, never an element sibling.
+    let elements = kids
+        .iter()
+        .copied()
+        .filter(|&c| el_of(doc, c).is_some() && !doc.get(c).is_shadow_root);
     // Wide tables can test :nth-child for every row. Index the parent once
     // per immutable selector pass. Short lists are cheaper to scan directly.
     if let Some(cache) = cache.filter(|_| kids.len() > 16) {
@@ -2757,7 +2762,7 @@ pub(crate) fn type_index(
 /// `:empty` — no element children and no nonempty text.
 pub(crate) fn is_empty_element(doc: &dom::Document, id: dom::NodeId) -> bool {
     for &c in &doc.get(id).children {
-        if c.0 >= doc.len() {
+        if c.0 >= doc.len() || doc.get(c).is_shadow_root {
             continue;
         }
         match &doc.get(c).data {

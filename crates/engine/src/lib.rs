@@ -6836,6 +6836,26 @@ mod tests {
     }
 
     #[test]
+    fn slotted_content_extends_only_the_inner_scrollport() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>#host > :only-child { margin-inline-end:16px }</style><div id="host" style="width:160px">
+            <template shadowrootmode="open"><div id="port" style="overflow:hidden">
+              <slot name="cards"><div style="width:700px"></div></slot>
+            </div></template>
+            <div slot="cards" style="width:420px;height:20px"></div></div>"#,
+            "browser_slot_scroll_width.html",
+            800,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                "[host.scrollWidth,host.shadowRoot.querySelector('#port').scrollWidth].join()"
+            ),
+            "160,436"
+        );
+    }
+
+    #[test]
     fn expanding_a_panel_can_unset_its_control_margin() {
         let mut e = load_rendered(
             r#"<!doctype html><style>

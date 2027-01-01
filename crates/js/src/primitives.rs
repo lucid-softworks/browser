@@ -1339,9 +1339,29 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                         )
                 });
                 let padding = container.map(|s| s.padding).unwrap_or_default();
-                let mut pending = vec![(owner, true, true, left + client_w, top + client_h)];
-                while let Some((parent, x, y, origin_x, origin_y)) = pending.pop() {
-                    for &child in &doc.get(parent).children {
+                // Walk the same composed children as layout. A slotted
+                // card can extend its inner scroller but must not bypass
+                // the clipping boundary on its way to the host.
+                let mut slots = std::collections::HashMap::new();
+                let mut roots = std::collections::HashSet::new();
+                let mut pending = vec![(owner, true, true, left + client_w, top + client_h, true)];
+                while let Some((parent, x, y, origin_x, origin_y, direct)) = pending.pop() {
+                    let node = doc.get(parent);
+                    let children = if let Some(&root) =
+                        node.children.iter().find(|&&id| doc.get(id).is_shadow_root)
+                    {
+                        &doc.get(root).children
+                    } else if matches!(&node.data, dom::NodeData::Element(el) if el.tag == "slot") {
+                        if let Some(root) = doc.containing_shadow_root(parent) {
+                            if roots.insert(root) {
+                                doc.assign_slots(root, &mut slots);
+                            }
+                        }
+                        slots.get(&parent).unwrap_or(&node.children)
+                    } else {
+                        &node.children
+                    };
+                    for &child in children {
                         let mut axes = (x, y);
                         let (mut start_x, mut start_y) = (origin_x, origin_y);
                         if let Some(&(rx, ry, rw, rh)) = rects.get(&child.0) {
@@ -1375,7 +1395,20 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                                 width = width.max(if leftward {
                                     start_x - rx
                                 } else {
-                                    rx + rw - left
+                                    let end = map
+                                        .get(&child)
+                                        .filter(|s| {
+                                            direct
+                                                && container.is_some_and(|s| s.overflow_scrollport)
+                                                && s.display == style::Display::Block
+                                                && !matches!(
+                                                    s.position,
+                                                    style::Position::Absolute
+                                                        | style::Position::Fixed
+                                                )
+                                        })
+                                        .map_or(0., |s| s.margin.right.max(0.));
+                                    rx + rw + end - left
                                 });
                             }
                             if y {
@@ -1392,8 +1425,15 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                                 axes = (x && !clips("overflow-x"), y && !clips("overflow-y"));
                             }
                         }
-                        if (axes.0 || axes.1) && !doc.get(child).children.is_empty() {
-                            pending.push((child, axes.0, axes.1, start_x, start_y));
+                        let node = doc.get(child);
+                        if (axes.0 || axes.1)
+                            && (!node.children.is_empty()
+                                || matches!(&node.data, dom::NodeData::Element(el) if el.tag == "slot"))
+                        {
+                            // A boxless wrapper forwards the direct block's
+                            // end margin to the same scrolling area.
+                            let direct = direct && !rects.contains_key(&child.0);
+                            pending.push((child, axes.0, axes.1, start_x, start_y, direct));
                         }
                     }
                 }
