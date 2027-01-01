@@ -1190,69 +1190,46 @@ pub(crate) fn parse_track_size_fs(tok: &str, font_size: f32) -> Option<TrackSize
     if let Some(inner) = t.strip_prefix("minmax(").and_then(|v| v.strip_suffix(')')) {
         let (min, max) = split_first_comma(inner);
         let max = max?;
-        if matches!(min.trim(), "auto" | "min-content" | "max-content") {
-            if let ("max-content", Some(factor)) = (min.trim(), max.trim().strip_suffix("fr")) {
-                let factor = factor.parse::<f32>().ok()?;
-                return (factor.is_finite() && factor >= 0.)
-                    .then_some(TrackSize::MaxContentFr(factor));
-            }
-            let limit = length(max.trim())?;
-            return (limit.is_finite() && limit >= 0.).then_some(match min.trim() {
-                "min-content" => TrackSize::MinContentCapped(limit),
-                "max-content" => TrackSize::MaxContentCapped(limit),
-                _ => TrackSize::AutoCapped(limit),
-            });
-        }
-        if max.trim() == "max-content" {
-            if let Some(p) = parse_percent(min.trim()) {
-                return (p >= 0. && p.is_finite()).then_some(TrackSize::MaxIntrinsicPct(p));
-            }
-        }
-        if (min.contains('%') || max.contains('%')) && !max.trim().ends_with("fr") {
-            let bound = |value: &str| {
-                let value = value.trim();
-                if let Some(p) = parse_percent(value) {
-                    return (p.is_finite() && p >= 0.).then_some(InsetValue::Percent(p));
+        use TrackBound as B;
+        let bound = |value: &str| {
+            let value = value.trim();
+            match value {
+                "min-content" => Some(B::MinContent),
+                "max-content" => Some(B::MaxContent),
+                "auto" => Some(B::Auto),
+                _ => {
+                    if let Some(fr) = value.strip_suffix("fr") {
+                        let f = fr.parse::<f32>().ok()?;
+                        return (f.is_finite() && f >= 0.).then_some(B::Flex(f));
+                    }
+                    if let Some(p) = parse_percent(value) {
+                        return (p.is_finite() && p >= 0.)
+                            .then_some(B::Length(InsetValue::Percent(p)));
+                    }
+                    if value.contains('%') {
+                        return parse_calc_percent(value, font_size).map(B::Length);
+                    }
+                    length(value).map(|v| B::Length(InsetValue::Length(v)))
                 }
-                if value.contains('%') {
-                    return crate::lengths::parse_calc_percent(value, font_size);
-                }
-                length(value).map(InsetValue::Length)
-            };
-            return Some(TrackSize::PercentRange(bound(min)?, bound(max)?));
-        }
-        let min = length(min.trim())?;
-        if !min.is_finite() || min < 0. {
-            return None;
-        }
-        if max.trim().eq_ignore_ascii_case("auto") {
-            return Some(TrackSize::MinAuto(min));
-        }
-        if max.trim() == "max-content" {
-            return Some(TrackSize::MaxIntrinsic(min));
-        }
-        if max.trim() == "min-content" {
-            return Some(TrackSize::MinIntrinsic(min));
-        }
-        if let Some(limit) = parse_length_fs(max.trim(), font_size) {
-            if !limit.is_finite() || limit < 0. {
-                return None;
             }
-            return Some(if min == 0. {
-                TrackSize::Capped(limit)
-            } else {
-                TrackSize::FixedRange(min, limit.max(min))
-            });
-        }
-        let fr = max.trim().strip_suffix("fr")?.parse::<f32>().ok()?;
-        if !fr.is_finite() || fr < 0. {
-            return None;
-        }
-        return Some(if fr == 0. {
-            // Unlike bare 0fr, minmax() has an explicit minimum.
-            TrackSize::Px(min)
-        } else {
-            TrackSize::MinFr(min, fr)
+        };
+        let lo = bound(min)?;
+        let hi = bound(max)?;
+        use InsetValue::Length as Absolute;
+        return Some(match (lo, hi) {
+            (B::Flex(_), _) => return None,
+            (B::MaxContent, B::Flex(f)) => TrackSize::MaxContentFr(f),
+            (B::MinContent, B::Length(Absolute(v))) => TrackSize::MinContentCapped(v),
+            (B::MaxContent, B::Length(Absolute(v))) => TrackSize::MaxContentCapped(v),
+            (B::Auto, B::Length(Absolute(v))) => TrackSize::AutoCapped(v),
+            (B::Length(Absolute(a)), B::Auto) => TrackSize::MinAuto(a),
+            (B::Length(Absolute(a)), B::MaxContent) => TrackSize::MaxIntrinsic(a),
+            (B::Length(Absolute(a)), B::MinContent) => TrackSize::MinIntrinsic(a),
+            (B::Length(Absolute(0.)), B::Length(Absolute(b))) => TrackSize::Capped(b),
+            (B::Length(Absolute(a)), B::Length(Absolute(b))) => TrackSize::FixedRange(a, b.max(a)),
+            (B::Length(Absolute(a)), B::Flex(0.)) => TrackSize::Px(a),
+            (B::Length(Absolute(a)), B::Flex(f)) => TrackSize::MinFr(a, f),
+            _ => TrackSize::MinMax(lo, hi),
         });
     }
     if t == "min-content" {
@@ -3845,11 +3822,11 @@ pub(crate) fn apply_declaration(
             } else {
                 value.as_deref().unwrap_or(val)
             };
-            if input.contains("repeat(auto-")
-                && crate::serialize_grid_template_tracks(input, Some(style.font_size)).is_none()
-            {
+            let Some(serialized) =
+                crate::serialize_grid_template_tracks(input, Some(style.font_size))
+            else {
                 return;
-            }
+            };
             let pattern = (input.contains('[')
                 || input.contains("repeat(auto-")
                 || input.contains("repeat(calc("))
@@ -3863,11 +3840,7 @@ pub(crate) fn apply_declaration(
                 style.grid_patterns[axis] = data;
                 style.extra_properties.remove(prop);
                 if input.contains('[') || input.contains('(') {
-                    if let Some(s) =
-                        crate::serialize_grid_template_tracks(input, Some(style.font_size))
-                    {
-                        style.extra_properties.insert(prop.into(), s);
-                    }
+                    style.extra_properties.insert(prop.into(), serialized);
                 }
                 if prop == "grid-template-columns" {
                     style.grid_template_columns = tracks;
@@ -4716,6 +4689,21 @@ mod grid_template_tests {
         assert_eq!(rows, [TrackSize::Px(30.), TrackSize::Auto]);
         assert_eq!(areas.placements["a"].0.end, GridEnd::Line(3));
         assert_ne!(areas.placements["b"].0, areas.placements["B"].0);
+    }
+
+    #[test]
+    fn intrinsic_and_percentage_bounds_survive_until_grid_sizing() {
+        for text in [
+            "minmax(35%, 10px)",
+            "minmax(min-content, 30%)",
+            "minmax(auto, min-content)",
+            "minmax(5%, calc(50% - 125px))",
+        ] {
+            let track = parse_track_size(text).unwrap();
+            assert_eq!(crate::serialize::track_str(track), text);
+        }
+        assert!(parse_track_size("minmax(1fr, 3fr)").is_none());
+        assert!(crate::serialize_grid_template_tracks("none auto", Some(16.)).is_none());
     }
 
     #[test]

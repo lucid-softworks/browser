@@ -2553,23 +2553,37 @@ fn resolve_relative_track(track: style::TrackSize, basis: Option<f32>) -> style:
     use style::TrackSize::*;
     match track {
         Calc { pct, offset } => basis.map_or(Auto, |size| Px((pct * size / 100. + offset).max(0.))),
-        PercentRange(min, max) => {
-            let floor = min
-                .resolve_px(basis.unwrap_or_default())
-                .unwrap_or_default()
-                .max(0.);
-            if basis.is_none() && !matches!(max, style::InsetValue::Length(_)) {
-                MinAuto(floor)
-            } else {
-                FixedRange(
-                    floor,
-                    max.resolve_px(basis.unwrap_or_default())
-                        .unwrap_or_default()
-                        .max(floor),
-                )
+        MinMax(min, max) => {
+            use style::TrackBound as B;
+            let resolve = |bound| match bound {
+                B::Length(v) if basis.is_some() || matches!(v, style::InsetValue::Length(_)) => {
+                    B::Length(style::InsetValue::Length(
+                        v.resolve_px(basis.unwrap_or_default())
+                            .unwrap_or_default()
+                            .max(0.),
+                    ))
+                }
+                B::Length(_) => B::Auto,
+                other => other,
+            };
+            use style::InsetValue::Length as PxValue;
+            match (resolve(min), resolve(max)) {
+                (B::Length(PxValue(a)), B::Length(PxValue(b))) => FixedRange(a, b.max(a)),
+                (B::Length(PxValue(a)), B::MinContent) => MinIntrinsic(a),
+                (B::Length(PxValue(a)), B::MaxContent) => MaxIntrinsic(a),
+                (B::Length(PxValue(a)), B::Flex(f)) => MinFr(a, f),
+                (B::Length(PxValue(a)), _) => MinAuto(a),
+                (B::MinContent, B::Length(PxValue(b))) => MinContentCapped(b),
+                (B::MaxContent, B::Length(PxValue(b))) => MaxContentCapped(b),
+                (_, B::Length(PxValue(b))) => AutoCapped(b),
+                (B::MaxContent, B::Flex(f)) => MaxContentFr(f),
+                (_, B::Flex(f)) => Fr(f),
+                (B::MaxContent, _) => MaxContent,
+                (_, B::MinContent) => MinContent,
+                (_, B::MaxContent) => FitContent(f32::MAX),
+                _ => Auto,
             }
         }
-        MaxIntrinsicPct(p) => MaxIntrinsic(basis.unwrap_or_default() * p / 100.),
         FitContentPct(p) => basis.map_or(MaxContent, |size| FitContent(size * p / 100.)),
         _ => track,
     }
@@ -2998,10 +3012,9 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
                 fixed += base;
                 caps.push((*limit - base).max(0.));
             }
-            style::TrackSize::PercentRange(..)
+            style::TrackSize::MinMax(..)
             | style::TrackSize::Calc { .. }
             | style::TrackSize::FitContentPct(_)
-            | style::TrackSize::MaxIntrinsicPct(_)
             | style::TrackSize::FitContent(_)
             | style::TrackSize::MinContent
             | style::TrackSize::MaxContent
@@ -3059,10 +3072,9 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
             style::TrackSize::MinFr(min, f) => min.max(fr_unit * f),
             style::TrackSize::Capped(limit) => share.min(*limit),
             style::TrackSize::FixedRange(min, max) => (min + share).min(*max),
-            style::TrackSize::PercentRange(..)
+            style::TrackSize::MinMax(..)
             | style::TrackSize::Calc { .. }
             | style::TrackSize::FitContentPct(_)
-            | style::TrackSize::MaxIntrinsicPct(_)
             | style::TrackSize::FitContent(_)
             | style::TrackSize::MinContent
             | style::TrackSize::MaxContent
@@ -3301,10 +3313,9 @@ pub(crate) fn resolve_row_heights(
             .enumerate()
             .map(|(i, t)| match t {
                 style::TrackSize::Px(v) => *v,
-                style::TrackSize::PercentRange(..)
+                style::TrackSize::MinMax(..)
                 | style::TrackSize::Calc { .. }
                 | style::TrackSize::FitContentPct(_)
-                | style::TrackSize::MaxIntrinsicPct(_)
                 | style::TrackSize::Pct(_) => content_rows[i],
                 style::TrackSize::Fr(_) | style::TrackSize::MaxContentFr(_) => content_rows[i],
                 style::TrackSize::MinFr(min, _) => min.max(content_rows[i]),
@@ -3605,15 +3616,15 @@ mod track_tests {
 
     #[test]
     fn percentage_bounds_use_the_content_box_before_gutters() {
-        use style::{InsetValue::Percent, TrackSize::*};
-        let tracks = [Pct(50.), PercentRange(Percent(5.), Percent(10.)), Fr(1.)];
+        use style::{InsetValue::Percent, TrackBound::Length as B, TrackSize::*};
+        let tracks = [Pct(50.), MinMax(B(Percent(5.)), B(Percent(10.))), Fr(1.)];
         assert_eq!(
             super::resolve_unmeasured_grid_tracks(&tracks, 200., 10., 3),
             [100., 20., 60.]
         );
         assert_eq!(
             super::resolve_relative_track(
-                PercentRange(style::InsetValue::Length(30.), Percent(6.5)),
+                MinMax(B(style::InsetValue::Length(30.)), B(Percent(6.5))),
                 Some(200.)
             ),
             FixedRange(30., 30.)

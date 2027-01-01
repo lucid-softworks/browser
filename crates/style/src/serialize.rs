@@ -219,7 +219,6 @@ pub(crate) fn track_str(t: TrackSize) -> String {
             px(offset.abs())
         ),
         TrackSize::FitContentPct(p) => format!("fit-content({}%)", num(p)),
-        TrackSize::MaxIntrinsicPct(p) => format!("minmax({}%, max-content)", num(p)),
         TrackSize::MaxIntrinsic(min) => format!("minmax({}, max-content)", px(min)),
         TrackSize::MinContentCapped(v) => format!("minmax(min-content, {})", px(v)),
         TrackSize::MaxContentCapped(v) => format!("minmax(max-content, {})", px(v)),
@@ -231,11 +230,7 @@ pub(crate) fn track_str(t: TrackSize) -> String {
         TrackSize::FitContent(v) => format!("fit-content({})", px(v)),
         TrackSize::AutoCapped(v) => format!("minmax(auto, {})", px(v)),
         TrackSize::FixedRange(min, max) => format!("minmax({}, {})", px(min), px(max)),
-        TrackSize::PercentRange(min, max) => format!(
-            "minmax({}, {})",
-            min.serialize_specified(),
-            max.serialize_specified()
-        ),
+        TrackSize::MinMax(min, max) => format!("minmax({}, {})", min.css(), max.css()),
         TrackSize::Capped(v) => format!("minmax(0px, {})", px(v)),
         TrackSize::Px(v) => px(v),
         TrackSize::Fr(v) => format!("{}fr", num(v)),

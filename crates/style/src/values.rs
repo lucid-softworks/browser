@@ -260,6 +260,28 @@ pub enum AlignSelf {
     LastBaseline,
 }
 
+/// A minmax() endpoint whose used size can depend on the grid container.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TrackBound {
+    Auto,
+    MinContent,
+    MaxContent,
+    Length(InsetValue),
+    Flex(f32),
+}
+
+impl TrackBound {
+    pub(crate) fn css(self) -> String {
+        match self {
+            Self::Auto => "auto".into(),
+            Self::MinContent => "min-content".into(),
+            Self::MaxContent => "max-content".into(),
+            Self::Flex(f) => format!("{}fr", num(f)),
+            Self::Length(value) => value.serialize_specified(),
+        }
+    }
+}
+
 /// A grid track size.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TrackSize {
@@ -285,9 +307,8 @@ pub enum TrackSize {
         offset: f32,
     },
     FitContentPct(f32),
-    MaxIntrinsicPct(f32),
-    /// A minmax track with one or two percentage-dependent bounds.
-    PercentRange(InsetValue, InsetValue),
+    /// Bounds awaiting a percentage basis or intrinsic measurement.
+    MinMax(TrackBound, TrackBound),
     /// minmax(<length>, <length>) with a nonzero minimum.
     FixedRange(f32, f32),
     /// minmax(auto, <length>)
