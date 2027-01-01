@@ -607,7 +607,20 @@ fn intrinsic_line_width(
     // A child contributes its constrained border box to its parent's
     // preferred width. Percentage limits still have an indefinite basis.
     let contribution = |child: &LayoutBox| {
-        let mut width = intrinsic_width(child, styles, measurer);
+        let mut width = style_of(child, styles)
+            .filter(|cs| {
+                matches!(
+                    cs.display,
+                    style::Display::Grid | style::Display::InlineGrid
+                ) && explicit_width(child, styles).is_none()
+                    && !cs.contain_width
+            })
+            .and_then(|cs| crate::grid::fixed_implicit_width(child, cs, height, styles, measurer))
+            .map(|width| {
+                let d = child.dimensions;
+                width + d.padding.left + d.padding.right + d.border.left + d.border.right
+            })
+            .unwrap_or_else(|| intrinsic_width(child, styles, measurer));
         if let Some(cs) = style_of(child, styles) {
             if let Some(style::SizeConstraint::Px(max)) = child.max_width(cs) {
                 let d = child.dimensions;

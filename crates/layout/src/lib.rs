@@ -10191,6 +10191,29 @@ mod tests {
     }
 
     #[test]
+    fn column_flow_intrinsic_width_tracks_the_definite_row_count() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let grid = doc.append_element(parent, "div");
+        set_attr(&mut doc, grid, "style", "display:grid;grid-auto-flow:column;height:100%;grid-template-rows:repeat(auto-fill,40px);grid-auto-columns:30px 50px;column-gap:5px");
+        for _ in 0..4 {
+            doc.append_element(grid, "div");
+        }
+        for (height, expected) in [(80, 85.), (160, 30.)] {
+            set_attr(
+                &mut doc,
+                parent,
+                "style",
+                &format!("width:max-content;height:{height}px"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let item = find_box(&root, &|b| b.node == Some(parent)).unwrap();
+            assert_eq!(item.dimensions.content.width, expected);
+        }
+    }
+
+    #[test]
     fn implicit_rows_contribute_after_auto_repeat_counting() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");

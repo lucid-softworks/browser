@@ -2974,6 +2974,7 @@ pub(crate) fn layout_grid(
     for group in spanning.chunk_by(|a, b| a.col_span == b.col_span) {
         let initial_min = minima.clone();
         let initial_max = maxima.clone();
+        let mut contributions = std::collections::BTreeMap::new();
         for p in group {
             use style::TrackSize::*;
             // An unplaced lane item contributes at every possible start.
@@ -3129,22 +3130,33 @@ pub(crate) fn layout_grid(
                         }
                     }
                 }
-                let mut planned_min = initial_min[range.clone()].to_vec();
-                let mut planned_max = initial_max[range.clone()].to_vec();
-                distribute_column_span(
-                    tracks,
-                    &mut planned_min,
-                    &mut planned_max,
-                    content.width,
-                    min,
-                    max,
-                );
-                for (local, i) in range.enumerate() {
-                    minima[i] = minima[i].max(planned_min[local]);
-                    maxima[i] = maxima[i].max(planned_max[local]);
-                }
+                // Items crossing the same tracks share a minimum-sizing
+                // phase. A larger minimum from one item reduces the space
+                // left to distribute for another item's max-content size.
+                let pair = contributions.entry(start).or_insert((min, max));
+                pair.0 = pair.0.max(min);
+                pair.1 = pair.1.max(max);
             }
         }
+        for (start, (min, max)) in contributions {
+            let range = start..start + group[0].col_span;
+            let tracks = &col_tracks[range.clone()];
+            let mut planned_min = initial_min[range.clone()].to_vec();
+            let mut planned_max = initial_max[range.clone()].to_vec();
+            distribute_column_span(
+                tracks,
+                &mut planned_min,
+                &mut planned_max,
+                content.width,
+                min,
+                max,
+            );
+            for (local, i) in range.enumerate() {
+                minima[i] = minima[i].max(planned_min[local]);
+                maxima[i] = maxima[i].max(planned_max[local]);
+            }
+        }
+
         // A spanning minimum distributed beyond the other tracks'
         // growth limits increases the base itself, even when the
         // container is too narrow to maximize the tracks later.
@@ -5128,6 +5140,79 @@ pub(crate) fn intrinsic_repeat_extent(
     fixed + unit * count - gap
 }
 
+/// Column auto-placement wraps at the expanded row count. When every
+/// implicit column has a fixed breadth we can measure the grid before
+/// its parent has chosen a width.
+pub(crate) fn fixed_implicit_width(
+    grid: &LayoutBox,
+    cs: &style::ComputedStyle,
+    cb_height: f32,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> Option<f32> {
+    use style::TrackSize::Px;
+    if !cs.grid_template_columns.is_empty()
+        || cs.grid_auto_columns.is_empty()
+        || !cs.grid_auto_columns.iter().all(|t| matches!(t, Px(_)))
+        || cs.grid_lanes
+        || cs.grid_areas.is_some()
+        || cs.writing_mode != style::WritingMode::HorizontalTb
+        || !cs
+            .extra_properties
+            .get("grid-auto-flow")
+            .is_some_and(|v| v.starts_with("column"))
+    {
+        return None;
+    }
+    let mut items = 0usize;
+    for child in grid.children.iter().filter(|c| !is_out_of_flow(c, styles)) {
+        if style_of(child, styles).is_some_and(|s| s.grid_row.is_some() || s.grid_column.is_some())
+        {
+            return None;
+        }
+        items += 1;
+    }
+    let height = explicit_height(grid, styles)
+        .or_else(|| {
+            cs.height_pct
+                .filter(|_| cb_height > 0.)
+                .map(|p| p * cb_height + cs.height_pct_offset)
+        })
+        .map(|h| clamp_height(grid, h, cb_height, styles))
+        .unwrap_or_else(|| {
+            intrinsic_repeat_extent(
+                cs,
+                false,
+                clamp_height(grid, 0., cb_height, styles),
+                (cb_height > 0.).then_some(cb_height),
+                grid,
+                styles,
+                measurer,
+            )
+        });
+    let (rows, _, _) = expand_pattern(
+        &cs.grid_template_rows,
+        cs.grid_patterns[1].as_deref(),
+        height,
+        cs.row_gap,
+        || 0.,
+    );
+    let count = items
+        .div_ceil(rows.len().max(1))
+        .min(style::MAX_GRID_TRACKS);
+    let tracks: f32 = cs
+        .grid_auto_columns
+        .iter()
+        .cycle()
+        .take(count)
+        .map(|t| match t {
+            Px(v) => *v,
+            _ => unreachable!(),
+        })
+        .sum();
+    Some(tracks + cs.column_gap * count.saturating_sub(1) as f32)
+}
+
 fn expand_pattern(
     tracks: &[style::TrackSize],
     pattern: Option<&style::GridPattern>,
@@ -5428,13 +5513,16 @@ fn distribute_column_span(
         .enumerate()
         .map(|(i, t)| match *t {
             MinContentCapped(v) | MaxContentCapped(v) | AutoCapped(v) => v,
-            FitContent(v) if maxima[i] == 0. => v,
+            FitContent(v) if maxima[i] > 0. => v.min(maxima[i]),
+            FitContent(v) => v,
             MinContent if minima[i] != 0. => minima[i],
             _ if maxima[i] > 0. => maxima[i],
             _ => f32::INFINITY,
         })
         .collect();
-    for (target, eligible) in [(min, intrinsic as fn(_) -> _), (max, max_min)] {
+    for (target, eligible, max_phase) in
+        [(min, intrinsic as fn(_) -> _, false), (max, max_min, true)]
+    {
         if !tracks.iter().copied().any(eligible) {
             continue;
         }
@@ -5470,7 +5558,8 @@ fn distribute_column_span(
                             | MinIntrinsic(_)
                             | MaxIntrinsic(_)
                             | MinAuto(_)
-                    ) && limits[i] > bases[i])
+                    ) && (!max_phase || !matches!(t, FitContent(_)))
+                        && limits[i] > bases[i])
                         .then_some(i)
                 })
                 .collect();
@@ -5494,6 +5583,7 @@ fn distribute_column_span(
     // has not reached that size. Preserve intrinsic bases separately.
     let mut deficit = max;
     let mut grow = Vec::new();
+    let unbounded: Vec<_> = maxima.iter().map(|&m| m == 0.).collect();
     for (i, t) in tracks.iter().enumerate() {
         if intrinsic(*t) || matches!(t, MinIntrinsic(_)) {
             minima[i] = bases[i];
@@ -5507,7 +5597,16 @@ fn distribute_column_span(
             | MinContentCapped(v)
             | MaxContentCapped(v)
             | AutoCapped(v) => v.max(bases[i]),
-            Auto | MaxContent | MaxIntrinsic(_) | MinAuto(_) | FitContent(_) => {
+            FitContent(cap) => {
+                // Charge only the capped growth limit against the span,
+                // leaving any excess for its other tracks.
+                maxima[i] = maxima[i].min(cap).max(bases[i]);
+                if maxima[i] < cap {
+                    grow.push(i);
+                }
+                maxima[i]
+            }
+            Auto | MaxContent | MaxIntrinsic(_) | MinAuto(_) => {
                 maxima[i] = maxima[i].max(bases[i]);
                 grow.push(i);
                 maxima[i]
@@ -5516,8 +5615,8 @@ fn distribute_column_span(
         };
     }
     if deficit > 0. && !grow.is_empty() {
-        if grow.iter().any(|&i| limits[i].is_infinite()) {
-            grow.retain(|&i| limits[i].is_infinite());
+        if grow.iter().any(|&i| unbounded[i]) {
+            grow.retain(|&i| unbounded[i]);
         }
         let share = deficit / grow.len() as f32;
         for i in grow {

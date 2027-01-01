@@ -539,8 +539,8 @@ pub(crate) fn cell_min_content_width(
     };
     max_word = max_word.max(nowrap_width(boxx, true));
     // A fixed-width block (including a nested table) cannot wrap like text.
-    let mut pending = vec![boxx.children.as_slice()];
-    while let Some(children) = pending.pop() {
+    let mut pending = vec![(boxx.children.as_slice(), explicit_height(boxx, styles))];
+    while let Some((children, cb_height)) = pending.pop() {
         for child in children {
             if is_out_of_flow(child, styles) {
                 continue;
@@ -582,8 +582,19 @@ pub(crate) fn cell_min_content_width(
                 }) {
                     // For a cyclic percentage padding, the intrinsic pass
                     // includes only the fixed part of each edge.
+                    // A definite block-axis minimum can set the repeat
+                    // count through the grid's preferred aspect ratio.
+                    let transferred = cs.aspect_ratio.map_or(0., |ratio| {
+                        ratio * clamp_height(child, 0., cb_height.unwrap_or(0.), styles)
+                    });
                     let extent = crate::grid::intrinsic_repeat_extent(
-                        cs, true, 0., None, child, styles, measurer,
+                        cs,
+                        true,
+                        transferred,
+                        None,
+                        child,
+                        styles,
+                        measurer,
                     );
                     let d = child.dimensions;
                     max_word = max_word.max(
@@ -607,7 +618,11 @@ pub(crate) fn cell_min_content_width(
                     .max(intrinsic_width(child, styles, measurer) + margin.left + margin.right);
             } else if !child.children.is_empty() {
                 max_word = max_word.max(nowrap_width(child, false));
-                pending.push(&child.children);
+                let height = explicit_height(child, styles).or_else(|| {
+                    let cs = style_of(child, styles)?;
+                    Some((cb_height? * cs.height_pct? + cs.height_pct_offset).max(0.))
+                });
+                pending.push((&child.children, height));
             }
         }
     }
