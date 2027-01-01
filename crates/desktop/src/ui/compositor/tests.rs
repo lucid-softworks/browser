@@ -348,6 +348,19 @@ fn ring_tracks_skipped_frames_wraps_and_interior_edits() {
 }
 
 #[test]
+fn rounded_overflow_keeps_transformed_children_in_the_clipped_buffer() {
+    let mut e = page("rounded-clip", 320, 240);
+    e.console_eval(r#"document.body.innerHTML =
+        '<div style="overflow:hidden;border-radius:20px;width:60px;height:50px"><div style="width:100px;height:80px;transform:translateX(-10px);background:blue"></div></div>'"#);
+    let (fb, layers) = e.render_layers(Vec::new());
+    assert!(layers.overlays.is_empty());
+    assert_eq!(fb.pixels, e.render_owned().pixels);
+    let center = 25 * fb.stride as usize + 30 * 4;
+    assert_eq!(&fb.pixels[center..center + 4], &[0, 0, 255, 255]);
+    assert_ne!(&fb.pixels[..4], &[0, 0, 255, 255]);
+}
+
+#[test]
 fn ancestor_clips_and_backdrop_dependent_paint_stay_in_order() {
     let mut e = page("clip", 320, 240);
     e.console_eval(r#"document.body.innerHTML =
