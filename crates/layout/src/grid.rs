@@ -4101,13 +4101,15 @@ pub(crate) fn resolve_row_heights(
             continue;
         }
         let mut deficit = height - gap * (span - 1) as f32;
+        // First grow tracks with intrinsic minima. A fixed minimum
+        // and intrinsic maximum only participates in the later phase.
+        let intrinsic_min = rows
+            .iter()
+            .any(|t| matches!(t, Auto | MinAuto(_) | MinContent | MaxContent));
         let weight = |track: &style::TrackSize| match track {
             Fr(f) | MinFr(_, f) | MaxContentFr(f) if flex => f.max(0.),
-            Auto | MinAuto(_) | MinContent | MaxContent | MinIntrinsic(_) | MaxIntrinsic(_)
-                if !flex =>
-            {
-                1.
-            }
+            MinIntrinsic(_) | MaxIntrinsic(_) if !flex && !intrinsic_min => 1.,
+            Auto | MinAuto(_) | MinContent | MaxContent if !flex => 1.,
             Pct(_) if !flex && container_h.is_none() => 1.,
             _ => 0.,
         };
