@@ -742,10 +742,9 @@ impl Engine {
         }
         self.sync_script_focus();
         let _host = self.js_context.enter();
-        let node = match self.layout_cache.as_ref() {
-            Some(cache) => deepest_node_at(&cache.root, x + self.scroll_x, y + self.scroll_y),
-            None => None,
-        };
+        // Text runs belong to their enclosing element. Non-bubbling enter
+        // and leave events must target the same element as the press.
+        let node = self.mouse_target(x, y);
         // Unchanged target: no-op (hover stays cheap; we avoid per-pixel churn).
         if node == self.hovered_node {
             return false;

@@ -1491,7 +1491,10 @@ fn element_click(id: &str, eid: &str, sessions: &Mutex<Sessions>) -> WdResult {
         let cy = ((top + bottom) / 2.).floor();
         // Element Click includes the pointer's down/up sequence. Controls such as
         // Closure's widgets arm on mousedown before handling the click.
-        for kind in ["mousemove", "mousedown", "mouseup"] {
+        // Use the same pointer transition as Actions. Menus can install their
+        // click handlers on mouseover before the button goes down.
+        s.engine.dispatch_move(cx * s.scale, cy * s.scale);
+        for kind in ["mousedown", "mouseup"] {
             let _ = s.engine.render();
             s.engine.dispatch_mouse(kind, cx * s.scale, cy * s.scale);
         }
@@ -1959,6 +1962,29 @@ mod tests {
                 execute(&id, r#"{"script":"throw new Error('boom')"}"#, &sessions).unwrap_err();
             assert_eq!(err.code, "javascript error");
         }
+    }
+
+    #[test]
+    fn element_click_enters_target_before_pressing() {
+        let sessions = Mutex::default();
+        let id = create_session(&sessions, r#"{"capabilities":{}}"#);
+        let el = execute_sync(
+            &id,
+            r#"{"script":"const a = document.createElement('button'); a.textContent = 'Menu'; window.events = []; for (const k of ['mouseover','mouseenter','mousemove','mousedown','mouseup','click']) a.addEventListener(k, () => events.push(k)); document.body.appendChild(a); return a;"}"#,
+            &sessions,
+        ).unwrap();
+        element_click(
+            &id,
+            el.get(ELEMENT_KEY).unwrap().as_str().unwrap(),
+            &sessions,
+        )
+        .unwrap();
+        let events =
+            execute_sync(&id, r#"{"script":"return events.join(',')"}"#, &sessions).unwrap();
+        assert_eq!(
+            events.as_str(),
+            Some("mouseover,mouseenter,mousemove,mousedown,mouseup,click")
+        );
     }
 
     #[test]
