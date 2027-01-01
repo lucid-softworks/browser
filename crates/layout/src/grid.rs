@@ -884,6 +884,42 @@ fn intrinsic_row_lane_width(
     Some((ends.into_iter().fold(0f32, f32::max) - cs.column_gap).max(0.))
 }
 
+/// Transfer a definite lane height to the content width used for packing.
+fn row_ratio_width(
+    child: &LayoutBox,
+    cs: &style::ComputedStyle,
+    h: f32,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> Option<f32> {
+    let item = style_of(child, styles)?;
+    let d = &child.dimensions;
+    let edges = d.border.left + d.border.right + d.padding.left + d.padding.right;
+
+    let ratio = item.aspect_ratio?;
+    if item.width.is_some()
+        || item.width_pct.is_some()
+        || item.height.is_some()
+        || item.height_pct.is_some()
+        || !matches!(item_alignment(item, cs, false), "normal" | "stretch")
+    {
+        return None;
+    }
+    let v = d.border.top + d.border.bottom + d.padding.top + d.padding.bottom;
+    let height = clamp_height(
+        child,
+        (h - d.margin.top - d.margin.bottom - v).max(0.),
+        h,
+        styles,
+    );
+    Some(
+        if item.box_sizing == style::BoxSizing::BorderBox && !item.aspect_ratio_auto {
+            ((height + v) * ratio - edges).max(0.)
+        } else {
+            height * ratio
+        },
+    )
+}
+
 /// After row placement a subgrid may have a new definite block size.
 /// Propagate it through inherited rows before packing standalone columns.
 /// Return a content width only when a descendant transfers a ratio.
@@ -953,31 +989,7 @@ fn standalone_width(
         let edges = d.border.left + d.border.right + d.padding.left + d.padding.right;
         let preferred = standalone_width(child, area, row_gap, styles, measurer)
             .map(|width| width + edges)
-            .or_else(|| {
-                let ratio = item.aspect_ratio?;
-                if item.width.is_some()
-                    || item.width_pct.is_some()
-                    || item.height.is_some()
-                    || item.height_pct.is_some()
-                    || !matches!(item_alignment(item, cs, false), "normal" | "stretch")
-                {
-                    return None;
-                }
-                let v = d.border.top + d.border.bottom + d.padding.top + d.padding.bottom;
-                let height = clamp_height(
-                    child,
-                    (h - d.margin.top - d.margin.bottom - v).max(0.),
-                    h,
-                    styles,
-                );
-                Some(
-                    if item.box_sizing == style::BoxSizing::BorderBox && !item.aspect_ratio_auto {
-                        ((height + v) * ratio).max(edges)
-                    } else {
-                        height * ratio + edges
-                    },
-                )
-            });
+            .or_else(|| row_ratio_width(child, cs, h, styles).map(|w| w + edges));
         transferred |= preferred.is_some();
         let width = preferred
             .unwrap_or_else(|| intrinsic_width(child, styles, measurer))
@@ -3414,6 +3426,28 @@ pub(crate) fn layout_grid(
                     styles,
                     measurer,
                 )
+                .map(|preferred| {
+                    // A definite packing axis constrains the subgrid's
+                    // fit-content width even after ratio transfer.
+                    if cs.width.is_some() || cs.width_pct.is_some() {
+                        let available = content.width
+                            - d.margin.left
+                            - d.margin.right
+                            - d.padding.left
+                            - d.padding.right
+                            - d.border.left
+                            - d.border.right;
+                        preferred.min(available.max(width))
+                    } else {
+                        preferred
+                    }
+                })
+                .or_else(|| {
+                    let h = row_heights[row..row + p.row_span].iter().sum::<f32>()
+                        + cs.row_gap * (p.row_span - 1) as f32;
+                    row_ratio_width(child, &cs, h, styles)
+                        .map(|w| clamp_width(child, w, content.width, styles))
+                })
                 .inspect(|_| transferred_lane_width = true)
                 .unwrap_or(width)
             };
@@ -5093,7 +5127,12 @@ pub(crate) fn resolve_row_heights(
                             })
                             .sum();
                     }
-                    let outer = clamp_height(item, height, 0., styles) + edges;
+                    let mut outer = clamp_height(item, height, 0., styles) + edges;
+                    if n == 1 && explicit_height(item, styles).is_none() {
+                        if let Some(shared) = single_shared_row_height(item, styles, measurer) {
+                            outer = outer.max(shared + d.margin.top + d.margin.bottom);
+                        }
+                    }
                     if sub.grid_lanes && start.is_none() && n == 1 {
                         lane_minimum = lane_minimum.max(outer + largest_extra);
                         continue;
