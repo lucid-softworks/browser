@@ -2242,14 +2242,14 @@ impl Engine {
                 self.focused_node,
             );
             computed.extend(saved);
-            if let Some(id) = self
+            let caret_offset = self
                 .focused_node
                 .filter(|id| id.0 < d.len() && is_editable_text_field(d, *id))
-            {
-                if let Some(offset) = self.session.as_ref().and_then(|s| s.caret_offset(id)) {
+                .and_then(|id| {
+                    let offset = self.session.as_ref()?.caret_offset(id)?;
                     layout::position_control_caret(&mut root, d, id, offset, measurer);
-                }
-            }
+                    Some(offset)
+                });
             // CSS px → device px: bake the backing scale into the box tree so every downstream
             // consumer keeps working in device px (the painter blits 1:1, hit-testing matches the
             // device-px cursor, `getBoundingClientRect` divides back to CSS px).
@@ -2275,6 +2275,7 @@ impl Engine {
                 computed,
                 hidden,
                 generated_images,
+                caret_offset,
             ))
         } else {
             None
@@ -2291,7 +2292,9 @@ impl Engine {
                 styles,
                 viewport_scroll_hidden,
                 generated_images,
+                caret_offset,
             )| LayoutCache {
+                caret_offset,
                 auto_boxes: visibility::collect(&root, &styles, self.scale),
                 generated_images,
                 before_edits: None,

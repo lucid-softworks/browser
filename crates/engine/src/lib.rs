@@ -153,6 +153,8 @@ enum LoadState {
 /// Cached cascade+layout result, reused across renders when only the scroll offset changes.
 /// Invalidated on navigation (`load_url`) and when the device viewport size changes.
 struct LayoutCache {
+    /// Active UTF-16 selection end used to place the focused control's caret.
+    caret_offset: Option<usize>,
     auto_boxes: Vec<visibility::AutoBox>,
     /// CSS content supplies replacement pixels without mutating currentSrc or canvas data.
     generated_images: GeneratedImages,
@@ -12276,6 +12278,26 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
             boxes.extend(&b.children);
         }
         panic!("missing caret in focused textarea");
+    }
+
+    #[test]
+    fn read_only_script_keeps_focused_geometry_until_the_caret_moves() {
+        let mut e = load_rendered(
+            r#"<body><input id="field" type="search" value="abc"><script>field.focus();field.setSelectionRange(0,0)</script></body>"#,
+            "focused_geometry_read.html",
+            320,
+            180,
+        );
+        assert_eq!(e.layout_cache.as_ref().unwrap().caret_offset, Some(0));
+        assert_eq!(e.console_eval("field.value"), "abc");
+        assert!(e.layout_cache.is_some());
+        e.console_eval("field.setSelectionRange(1,2,'backward')");
+        assert!(e.layout_cache.is_none());
+        e.render();
+        assert_eq!(e.layout_cache.as_ref().unwrap().caret_offset, Some(1));
+        e.console_eval("field.style.width='245px'");
+        e.render();
+        assert_eq!(e.console_eval("getComputedStyle(field).width"), "245px");
     }
 
     #[test]

@@ -1276,10 +1276,15 @@ impl Engine {
         else {
             return false;
         };
-        if self
-            .focused_node
-            .is_some_and(|id| id.0 < snapshot.len() && is_editable_text_field(&snapshot, id))
-        {
+        // A focused field alone does not invalidate the entire document.
+        // Selection changes can leave the DOM snapshot untouched, however.
+        if self.layout_cache.as_ref().is_some_and(|cache| {
+            self.focused_node.is_some_and(|id| {
+                id.0 < snapshot.len()
+                    && is_editable_text_field(&snapshot, id)
+                    && self.session.as_ref().and_then(|s| s.caret_offset(id)) != cache.caret_offset
+            })
+        }) {
             self.layout_cache = None;
         } else if let (Some(cache), Some(old)) = (&mut self.layout_cache, doc.as_ref()) {
             if cache.before_edits.is_none() && !old.shares_snapshot(&snapshot) {

@@ -113,14 +113,15 @@ impl Engine {
         console: Vec<String>,
     ) {
         snapshot.prune_invalid();
-        if let LoadState::Loaded {
-            doc, console: c, ..
-        } = &mut self.state
-        {
-            *doc = Some(snapshot);
-            c.extend(console);
-            self.layout_cache = None; // listeners may have mutated the DOM
+        // Geometry queries are common between input events. Preserve the
+        // current layout for read-only operations, while retaining full
+        // invalidation for scripts that edited the document.
+        if let LoadState::Loaded { doc: Some(old), .. } = &self.state {
+            if !old.shares_snapshot(&snapshot) {
+                self.layout_cache = None;
+            }
         }
+        self.adopt_frame_snapshot(snapshot, console);
         if self.has_frame_content() {
             self.render();
         }
