@@ -245,13 +245,25 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
                 "margin-left" | "margin-right" | "margin-top" | "margin-bottom" | "flex-basis"
             ))
     {
+        // Sizes can wrap the math in `fit-content()`.
+        let sizing = matches!(name, "width" | "height" | "inline-size" | "block-size")
+            || name.starts_with("min-")
+            || name.starts_with("max-");
+        let math = v
+            .strip_prefix("fit-content(")
+            .and_then(|s| s.strip_suffix(')'))
+            .filter(|_| sizing)
+            .unwrap_or(v);
         // Only the dimension matters here. Layout supplies the actual percentage basis.
+        // Border, outline and column widths take no percentages.
+        let length_only = name.starts_with("border-")
+            || matches!(name, "outline-width" | "column-rule-width" | "column-width");
         return calc::Metrics {
             fs: 16.,
             rfs: 16.,
             ..Default::default()
         }
-        .length(v, Some(1.))
+        .length(math, (!length_only).then_some(1.))
         .is_some();
     }
     if NONNEG_LENGTH_LONGHANDS.contains(&name) {
