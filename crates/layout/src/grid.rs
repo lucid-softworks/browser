@@ -2606,6 +2606,19 @@ pub(crate) fn layout_grid(
                 Some(Px(v)) => Some(*v),
                 Some(Pct(p)) => container_h.map(|h| h * p / 100.),
                 Some(Auto) if independent => independent_rows.get(p.row).copied(),
+                // A single stretched auto track supplies a definite inline
+                // basis for the replaced item's percentage maximum.
+                Some(Auto)
+                    if vertical
+                        && used_rows == 1
+                        && matches!(cs.align_content_css.as_str(), "normal" | "stretch")
+                        && matches!(child.content, BoxContent::Image(_))
+                        && style_of(child, styles).is_some_and(|s| {
+                            matches!(s.max_height, Some(style::SizeConstraint::Pct(_)))
+                        }) =>
+                {
+                    container_h
+                }
                 _ => None,
             }
         } else {
@@ -2700,7 +2713,9 @@ pub(crate) fn layout_grid(
         // A percentage on a replaced item depends on its own track.
         // Ignore its natural width for the automatic minimum only.
         let cyclic_image = matches!(child.content, BoxContent::Image(_))
-            && style_of(child, styles).is_some_and(|s| s.width_pct.is_some());
+            && style_of(child, styles).is_some_and(|s| {
+                s.width_pct.is_some() || matches!(s.max_width, Some(style::SizeConstraint::Pct(_)))
+            });
         if unplaced {
             let auto = if cyclic_image
                 || !definite
@@ -6110,6 +6125,8 @@ pub(crate) fn resolve_row_heights(
             // control does not remove its intrinsic minimum row size.
             let releases_minimum = |s: &style::ComputedStyle| {
                 s.min_height.is_some()
+                    || (matches!(child.content, BoxContent::Image(_))
+                        && matches!(s.max_height, Some(style::SizeConstraint::Pct(_))))
                     || (child.input_size.is_none() && scrollable_axis(s, "overflow-y"))
             };
             // A zero flex factor receives no share of the content height.
