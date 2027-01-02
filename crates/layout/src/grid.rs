@@ -908,10 +908,14 @@ fn subgrid_column_sizes(
                 };
                 for start in starts {
                     let i = start + offset;
-                    // A single-track subgrid can inherit either outside
-                    // edge at every candidate placement.
+                    // A nested subgrid can pass both outside decorations
+                    // down to one track. A gutter still counts only at
+                    // positions where it actually borders that track.
                     let edge = if any_lane && span == 1 {
-                        largest
+                        largest.max(
+                            offsets(if reversed { count - 1 } else { 0 })[0]
+                                + offsets(if reversed { 0 } else { count - 1 })[1],
+                        )
                     } else {
                         extra(i)
                     };
@@ -937,6 +941,9 @@ fn subgrid_column_sizes(
         } else {
             intrinsic_width_for(child, styles, measurer, true)
         };
+        let minimum = crate::intrinsic::definite_min_border_width(child, styles);
+        let min = min.max(minimum);
+        let max = max.max(minimum);
         if span > 1 {
             let starts = if any_lane {
                 0..=count - span
@@ -1568,7 +1575,7 @@ pub(crate) fn intrinsic_row_lane_width(
         // Fixed rows already determine the inherited sizes at the
         // selected position, even during shrink-to-fit measurement.
         let transferred = style_of(child, styles)
-            .filter(|s| shares_grid_axis(s, false))
+            .filter(|s| shares_grid_axis(s, s.writing_mode != style::WritingMode::HorizontalTb))
             .and_then(|_| {
                 let heights = tracks
                     .get(row..row + span)?
@@ -1649,10 +1656,10 @@ fn standalone_width(
 ) -> Option<f32> {
     use style::TrackSize::*;
     let cs = style_of(grid, styles)?;
-    if !shares_grid_axis(cs, false)
+    let vertical = cs.writing_mode != style::WritingMode::HorizontalTb;
+    if !shares_grid_axis(cs, vertical)
         || cs.width.is_some()
         || cs.width_pct.is_some()
-        || cs.writing_mode != style::WritingMode::HorizontalTb
         || inherited.is_empty()
     {
         return None;
@@ -1662,9 +1669,21 @@ fn standalone_width(
     let last = rows.len() - 1;
     rows[0] = (rows[0] - d.margin.top - d.border.top - d.padding.top).max(0.);
     rows[last] = (rows[last] - d.margin.bottom - d.border.bottom - d.padding.bottom).max(0.);
-    let mut row_gap = cs.row_gap;
-    let _ = subgrid_gap(&mut rows, gap, &mut row_gap, cs.gap_fractions[0].is_some());
-    let tracks = &cs.grid_template_columns;
+    let (mut row_gap, packing_gap, tracks) = if vertical {
+        (cs.column_gap, cs.row_gap, &cs.grid_template_rows)
+    } else {
+        (cs.row_gap, cs.column_gap, &cs.grid_template_columns)
+    };
+    let _ = subgrid_gap(
+        &mut rows,
+        gap,
+        &mut row_gap,
+        if vertical {
+            !cs.column_gap_normal
+        } else {
+            cs.gap_fractions[0].is_some()
+        },
+    );
     let mut cols = vec![0f32; tracks.len().max(1)];
     for (width, track) in cols.iter_mut().zip(tracks) {
         match track {
@@ -1691,7 +1710,14 @@ fn standalone_width(
     items.sort_by_key(|child| style_of(child, styles).map_or(0, |s| s.order));
     for child in items {
         let item = style_of(child, styles)?;
-        let (fixed, span) = placement_to_cell(item.grid_row, rows.len());
+        let (fixed, span) = placement_to_cell(
+            if vertical {
+                item.grid_column
+            } else {
+                item.grid_row
+            },
+            rows.len(),
+        );
         if fixed.unwrap_or(0) + span > rows.len() {
             return None;
         }
@@ -1715,7 +1741,10 @@ fn standalone_width(
             + d.margin.left
             + d.margin.right;
         if cs.grid_lanes {
-            ends[row..row + span].fill(x + (width + cs.column_gap).max(0.));
+            // Multiple items in the same inherited lane contribute their
+            // combined packing extent, even without a preferred ratio.
+            transferred |= x > 0.;
+            ends[row..row + span].fill(x + (width + packing_gap).max(0.));
             if fixed.is_none() {
                 cursor = (if reverse {
                     rows.len() - row
@@ -1724,7 +1753,14 @@ fn standalone_width(
                 }) % rows.len();
             }
         } else {
-            let (col, span) = placement_to_cell(item.grid_column, cols.len());
+            let (col, span) = placement_to_cell(
+                if vertical {
+                    item.grid_row
+                } else {
+                    item.grid_column
+                },
+                cols.len(),
+            );
             let col = col.unwrap_or(cursor);
             if col >= cols.len() || span != 1 {
                 return None;
@@ -1737,9 +1773,9 @@ fn standalone_width(
     }
     transferred.then(|| {
         if cs.grid_lanes {
-            (ends.into_iter().fold(0f32, f32::max) - cs.column_gap).max(0.)
+            (ends.into_iter().fold(0f32, f32::max) - packing_gap).max(0.)
         } else {
-            cols.iter().sum::<f32>() + cs.column_gap * (cols.len() - 1) as f32
+            cols.iter().sum::<f32>() + packing_gap * (cols.len() - 1) as f32
         }
     })
 }
@@ -3463,7 +3499,7 @@ pub(crate) fn layout_grid(
             let packed = if s.grid_lanes {
                 intrinsic_row_lane_width(sub, s, p.row_span, styles, measurer, false)
             } else if !s.grid_template_columns.is_empty() {
-                intrinsic_columns(sub, s, styles, measurer, false)
+                intrinsic_columns(sub, s, styles, measurer, cs.width_min_content)
             } else {
                 None
             };
@@ -7276,7 +7312,13 @@ pub(crate) fn resolve_row_heights(
                         }
                     }
                     if sub.grid_lanes && start.is_none() && n == 1 {
-                        lane_minimum = lane_minimum.max(outer + outer_extra);
+                        let extra =
+                            if style_of(item, styles).is_some_and(|s| shares_grid_axis(s, false)) {
+                                outer_extra.max(v_edges)
+                            } else {
+                                outer_extra
+                            };
+                        lane_minimum = lane_minimum.max(outer + extra);
                         continue;
                     }
                     let h = outer + above + below;

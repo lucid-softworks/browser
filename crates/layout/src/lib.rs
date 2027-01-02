@@ -13009,6 +13009,41 @@ mod tests {
     }
 
     #[test]
+    fn orthogonal_lane_subgrid_transfers_row_size_through_nested_borders() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid-lanes;grid-template-rows:120px;width:max-content",
+        );
+        let vertical = doc.append_element(grid, "div");
+        set_attr(&mut doc, vertical, "style", "display:grid-lanes;writing-mode:vertical-lr;grid-template-columns:subgrid;border:3px solid");
+        let sub = doc.append_element(vertical, "div");
+        set_attr(&mut doc, sub, "style", "display:grid;writing-mode:horizontal-tb;grid-template-rows:subgrid;grid-template-columns:auto 15px;border:2px solid");
+        let square = doc.append_element(sub, "div");
+        set_attr(
+            &mut doc,
+            square,
+            "style",
+            "aspect-ratio:1;min-height:0;min-width:0",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let width = |id| {
+            find_box(&root, &|b| b.node == Some(id))
+                .unwrap()
+                .dimensions
+                .content
+                .width
+        };
+        assert_eq!(width(square), 110.);
+        assert_eq!(width(vertical), 129.);
+        assert_eq!(width(grid), 135.);
+    }
+
+    #[test]
     fn subgrid_transfers_shared_height_to_intrinsic_column() {
         for rule in ["align-self:stretch", "height:100%"] {
             let mut doc = dom::Document::new();
