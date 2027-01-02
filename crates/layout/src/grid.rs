@@ -1029,6 +1029,10 @@ fn subgrid_row_edges(
         above + below
     };
     let mut sizes: Vec<_> = (0..count).map(extra).collect();
+    // A smaller gutter can reduce a descendant's contribution, but
+    // the subgrid still contributes its own outside decorations.
+    sizes[0] = sizes[0].max(d.padding.top + d.border.top + d.margin.top);
+    sizes[count - 1] = sizes[count - 1].max(d.padding.bottom + d.border.bottom + d.margin.bottom);
     let columns = s.grid_template_columns.len().max(1);
     let mut cursor = 0;
     for child in sub.children.iter().filter(|c| !is_out_of_flow(c, styles)) {
