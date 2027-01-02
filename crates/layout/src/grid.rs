@@ -3112,7 +3112,9 @@ pub(crate) fn layout_grid(
         .iter()
         .filter(|p| {
             style_of(&boxx.children[p.idx], styles).is_some_and(|s| s.width_pct.is_some())
-                && boxx.children[p.idx].children.is_empty()
+                && (boxx.children[p.idx].children.is_empty()
+                    || style_of(&boxx.children[p.idx], styles)
+                        .is_some_and(|s| s.writing_mode == style::WritingMode::HorizontalTb))
                 && col_tracks[p.col..p.col + p.col_span]
                     .iter()
                     .any(depends_on_item)
@@ -4878,7 +4880,13 @@ pub(crate) fn layout_grid(
             .zip(&row_tmpl)
             .zip(groups.iter().copied())
         {
-            if (container_h.is_none() && matches!(track, style::TrackSize::Fr(_)))
+            if (container_h.is_none()
+                && matches!(
+                    track,
+                    style::TrackSize::Fr(_)
+                        | style::TrackSize::MinFr(_, _)
+                        | style::TrackSize::MaxContentFr(_)
+                ))
                 || matches!(
                     track,
                     style::TrackSize::Auto
