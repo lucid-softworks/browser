@@ -13,7 +13,7 @@
 //!
 //! ## Supported
 //! - Container: `<svg>` with `width`/`height` (px or unitless) + `viewBox="minx miny w h"`.
-//!   viewBox mapping supports the default centered fit and `preserveAspectRatio="none"`.
+//!   viewBox mapping honors every `preserveAspectRatio` alignment with `meet` and `slice`.
 //! - Shapes: `<rect>` (x/y/width/height, rx/ry), `<circle>` (cx/cy/r), `<ellipse>` (cx/cy/rx/ry),
 //!   `<line>`, `<polyline>`, `<polygon>`, `<path>`, `<text>` (x/y + text content).
 //! - Path commands: M/m L/l H/h V/v C/c S/s Q/q T/t Z/z, **and A/a elliptical arcs** (flattened).
@@ -26,8 +26,8 @@
 //!
 //! ## Skipped
 //! Filters other than a single isotropic Gaussian blur, object-bounding-box patterns,
-//! `currentColor` (treated as black), external stylesheet loading, percentage lengths
-//! outside rectangle geometry, and other `preserveAspectRatio` alignments.
+//! `currentColor` (treated as black), external stylesheet loading and percentage lengths
+//! outside rectangle geometry.
 
 use dom::{Document, NodeData, NodeId};
 use layout::svg::geometry::{flatten_ellipse, flatten_path, flatten_rect, parse_transform, Affine};
@@ -747,25 +747,63 @@ fn empty_viewbox(vb: &[f32]) -> bool {
     vb.len() == 4 && (vb[2] == 0. || vb[3] == 0.)
 }
 
+/// Parse `preserveAspectRatio` into the share of free space before the content on each axis, or
+/// `None` to stretch, and whether to slice. An invalid part invalidates the whole value, which
+/// then means xMidYMid meet.
+fn parse_aspect(value: &str) -> (Option<(f32, f32)>, bool) {
+    const DEFAULT: (Option<(f32, f32)>, bool) = (Some((0.5, 0.5)), false);
+    let mut parts = value.split_ascii_whitespace();
+    let align = match parts.next() {
+        Some("none") => None,
+        Some("xMinYMin") => Some((0., 0.)),
+        Some("xMidYMin") => Some((0.5, 0.)),
+        Some("xMaxYMin") => Some((1., 0.)),
+        Some("xMinYMid") => Some((0., 0.5)),
+        Some("xMidYMid") => Some((0.5, 0.5)),
+        Some("xMaxYMid") => Some((1., 0.5)),
+        Some("xMinYMax") => Some((0., 1.)),
+        Some("xMidYMax") => Some((0.5, 1.)),
+        Some("xMaxYMax") => Some((1., 1.)),
+        _ => return DEFAULT,
+    };
+    let slice = match parts.next() {
+        None | Some("meet") => false,
+        Some("slice") => true,
+        _ => return DEFAULT,
+    };
+    if parts.next().is_some() {
+        return DEFAULT;
+    }
+    (align, slice)
+}
+
+/// The scale and offset that fit `content` into `space` under a `preserveAspectRatio` value.
+fn fit_aspect(aspect: &str, content: (f32, f32), space: (f32, f32)) -> ((f32, f32), (f32, f32)) {
+    let (sx, sy) = (space.0 / content.0, space.1 / content.1);
+    let (align, slice) = parse_aspect(aspect);
+    let Some((x, y)) = align else {
+        return ((sx, sy), (0., 0.));
+    };
+    let scale = if slice { sx.max(sy) } else { sx.min(sy) };
+    let offset = (
+        (space.0 - scale * content.0) * x,
+        (space.1 - scale * content.1) * y,
+    );
+    ((scale, scale), offset)
+}
+
 /// Map user space to the viewport and return the reference size for
 /// percentage lengths. Letterboxing leaves the viewBox dimensions intact.
 fn viewbox_mapping(el: &dom::ElementData, out_w: f32, out_h: f32) -> (Affine, (f32, f32)) {
     if let Some(vb) = attr(el, "viewbox").map(parse_numbers) {
         if vb.len() == 4 && vb[2] > 0.0 && vb[3] > 0.0 {
             let (minx, miny, vw, vh) = (vb[0], vb[1], vb[2], vb[3]);
-            if attr(el, "preserveaspectratio").is_some_and(|v| v.trim() == "none") {
-                return (
-                    Affine::scale(out_w / vw, out_h / vh).then(Affine::translate(-minx, -miny)),
-                    (vw, vh),
-                );
-            }
-            let scale = (out_w / vw).min(out_h / vh);
-            let tx = (out_w - vw * scale) / 2.0;
-            let ty = (out_h - vh * scale) / 2.0;
+            let aspect = attr(el, "preserveaspectratio").unwrap_or_default();
+            let ((sx, sy), (tx, ty)) = fit_aspect(aspect, (vw, vh), (out_w, out_h));
             // translate(tx,ty) ∘ scale(s) ∘ translate(-minx,-miny)
             return (
                 Affine::translate(tx, ty)
-                    .then(Affine::scale(scale, scale))
+                    .then(Affine::scale(sx, sy))
                     .then(Affine::translate(-minx, -miny)),
                 (vw, vh),
             );
@@ -1631,28 +1669,7 @@ fn draw_image(
     if !det.is_finite() || det == 0. || image.w == 0 || image.h == 0 {
         return;
     }
-    let mut parts = aspect.split_ascii_whitespace();
-    let align = parts.next().unwrap_or("xMidYMid");
-    let (mut sx, mut sy) = (w / image.w as f32, h / image.h as f32);
-    if align != "none" {
-        sx = if parts.next() == Some("slice") {
-            sx.max(sy)
-        } else {
-            sx.min(sy)
-        };
-        sy = sx;
-    }
-    let offset = |space: f32, min: &str, max: &str| {
-        if align.contains(min) {
-            0.
-        } else if align.contains(max) {
-            space
-        } else {
-            space / 2.
-        }
-    };
-    let ox = offset(w - sx * image.w as f32, "xMin", "xMax");
-    let oy = offset(h - sy * image.h as f32, "YMin", "YMax");
+    let ((sx, sy), (ox, oy)) = fit_aspect(aspect, (image.w as f32, image.h as f32), (w, h));
     let rect = vec![
         m.apply(0., 0.),
         m.apply(w, 0.),
@@ -2739,6 +2756,49 @@ mod tests {
         assert_eq!(px(&img, 50, 50).0, 255);
         assert_eq!(px(&img, 95, 95).0, 255);
         assert_eq!(px(&img, 95, 95).3, 255);
+    }
+
+    #[test]
+    fn preserve_aspect_ratio_aligns_and_slices_the_viewbox() {
+        // A 10×10 drawing with a green left half, shown in a 40×20 viewport.
+        let at = |aspect: &str, x, y| {
+            let html = format!(
+                r#"<svg viewBox="0 0 10 10" preserveAspectRatio="{aspect}"><rect width="5" height="10" fill="lime"/><rect x="5" width="5" height="10" fill="red"/></svg>"#
+            );
+            px(&render(&html, 40, 20), x, y)
+        };
+        let (green, red, clear) = ((0, 255, 0, 255), (255, 0, 0, 255), (0, 0, 0, 0));
+        assert_eq!(at("xMidYMid", 5, 10), clear);
+        assert_eq!(at("xMidYMid", 15, 10), green);
+        assert_eq!(at("xMinYMid meet", 5, 10), green);
+        assert_eq!(at("xMinYMid meet", 25, 10), clear);
+        assert_eq!(at("xMaxYMid meet", 15, 10), clear);
+        assert_eq!(at("xMaxYMid meet", 35, 10), red);
+        assert_eq!(at("xMaxYMid slice", 1, 1), green);
+        assert_eq!(at("xMaxYMid slice", 38, 18), red);
+        assert_eq!(at("none", 1, 1), green);
+        assert_eq!(at("none", 38, 18), red);
+        // One invalid part invalidates the whole value.
+        for invalid in [
+            "xMaxBogus slice",
+            "xMaxYMid bogus",
+            "xMaxYMid slice x",
+            "xmaxymid",
+        ] {
+            assert_eq!(at(invalid, 5, 10), clear, "{invalid}");
+            assert_eq!(at(invalid, 15, 10), green, "{invalid}");
+        }
+
+        // A green top half, sliced to twice the height of the viewport.
+        let at = |aspect: &str, y| {
+            let html = format!(
+                r#"<svg viewBox="0 0 10 10" preserveAspectRatio="{aspect}"><rect width="10" height="5" fill="lime"/><rect y="5" width="10" height="5" fill="red"/></svg>"#
+            );
+            px(&render(&html, 40, 20), 20, y)
+        };
+        assert_eq!([2, 18].map(|y| at("xMidYMin slice", y)), [green, green]);
+        assert_eq!([2, 18].map(|y| at("xMidYMid slice", y)), [green, red]);
+        assert_eq!([2, 18].map(|y| at("xMidYMax slice", y)), [red, red]);
     }
 
     #[test]
