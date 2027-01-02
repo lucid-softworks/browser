@@ -1146,6 +1146,12 @@ impl<'a> Parser<'a> {
                 );
                 self.close_p_in_button_scope();
             }
+            // A caption starts in the table itself, including after an
+            // implied tbody whose end tag was omitted.
+            "caption" => self.close_to(
+                &["thead", "tbody", "tfoot", "caption"],
+                &["table", "template", "html"],
+            ),
             // Cell and row end tags are optional. Stop at the current table
             // so starting a nested row cannot close its enclosing cell.
             "td" | "th" => self.close_to(
@@ -2269,6 +2275,16 @@ mod tests {
             ["br", "br", "br", "table"]
         );
         assert_eq!(tag_of(&doc, child(child(child(child(nodes[3]))))), "br");
+    }
+
+    #[test]
+    fn caption_after_rows_closes_the_implied_row_group() {
+        let doc = parse("<table><tr><td>one</td></tr><caption>below</caption></table>");
+        let table = children(&doc, body_of(&doc))[0];
+        let parts = children(&doc, table);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(tag_of(&doc, parts[0]), "tbody");
+        assert_eq!(tag_of(&doc, parts[1]), "caption");
     }
 
     #[test]

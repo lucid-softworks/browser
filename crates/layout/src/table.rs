@@ -85,6 +85,66 @@ struct TableRow {
     min_height: f32,
 }
 
+/// In vertical writing modes rows stack horizontally. Both exported
+/// baselines are row baselines (the first baseline of participating cells).
+/// Captions shift the grid but never supply either baseline.
+pub(crate) fn vertical_table_metrics(
+    table: &LayoutBox,
+    cs: &style::ComputedStyle,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> Option<(f32, f32, f32)> {
+    let mut before = 0.;
+    let mut after = 0.;
+    for caption in table
+        .children
+        .iter()
+        .filter(|c| display_of(c, styles) == style::Display::TableCaption)
+    {
+        let m = caption.dimensions.margin;
+        let width = intrinsic_width(caption, styles, measurer) + m.left + m.right;
+        if style_of(caption, styles)?.caption_side_bottom {
+            after += width;
+        } else {
+            before += width;
+        }
+    }
+    let spacing = if cs.border_collapse == style::BorderCollapse::Collapse {
+        0.
+    } else {
+        cs.border_spacing
+    };
+    let mut width = before + spacing;
+    let mut first = None;
+    let mut last = 0.;
+    for row in collect_table_rows(&mut table.clone(), styles) {
+        let mut ascent = 0f32;
+        let mut descent = 0f32;
+        for cell in row.cells {
+            if table_span(&cell, "rowspan") > 1 {
+                return None;
+            }
+            let (size, baseline, _) =
+                crate::intrinsic::vertical_atomic_metrics(&cell, styles, measurer)?;
+            let d = cell.dimensions;
+            let left = d.border.left + d.padding.left;
+            let right = d.border.right + d.padding.right;
+            let (start, end) = if cs.writing_mode.block_reversed() {
+                (right, left)
+            } else {
+                (left, right)
+            };
+            ascent = ascent.max(start + baseline);
+            descent = descent.max(size - baseline + end);
+        }
+        last = width + ascent;
+        first.get_or_insert(last);
+        width += ascent + descent + spacing;
+    }
+    width += after;
+    Some((width, first?, width - last))
+}
+
 /// Gather the table's structure: descend through row-group wrappers (`thead`/`tbody`/`tfoot`,
 /// recognized by `display`) and direct `<tr>` rows, in the spec's visual order (header groups
 /// first, then body groups + direct rows in document order, then footer groups). Each returned

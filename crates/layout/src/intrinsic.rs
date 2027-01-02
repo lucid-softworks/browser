@@ -869,6 +869,9 @@ pub(crate) fn vertical_atomic_metrics(
     if cs.writing_mode == style::WritingMode::HorizontalTb {
         return None;
     }
+    if cs.display == style::Display::Table {
+        return crate::table::vertical_table_metrics(boxx, cs, styles, measurer);
+    }
     // Forced column breaks put independent line stacks side by side.
     // A spanner ends the column set and starts its own block-level row.
     if cs.column_count.is_some_and(|n| n > 1) {
