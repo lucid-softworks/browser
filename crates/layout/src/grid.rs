@@ -2450,10 +2450,7 @@ pub(crate) fn layout_grid(
             } else {
                 d.padding.left
             };
-            let sideways = s
-                .extra_properties
-                .get("text-orientation")
-                .is_some_and(|v| v == "sideways");
+            let sideways = s.text_orientation == style::TextOrientation::Sideways;
             let offset = if parallel && !child.children.is_empty() {
                 let line = s
                     .line_height

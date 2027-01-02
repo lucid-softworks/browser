@@ -1349,6 +1349,7 @@ fn vertical_block_children(
                 width: containing.width,
                 definite_height: containing.height > 0.,
                 fit_button: false,
+                vertical_block: false,
             };
             grow_stack(|| {
                 layout_block_beside_floats(

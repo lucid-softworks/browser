@@ -4607,18 +4607,6 @@ pub(crate) fn apply_declaration(
                 style.width_pct = parse_percent(val).map(|p| p / 100.);
             }
         }
-        "text-orientation" => {
-            let orientation = val.trim().to_ascii_lowercase();
-            match orientation.as_str() {
-                "sideways" | "upright" | "mixed" => {
-                    style.extra_properties.insert(prop.into(), orientation);
-                }
-                "initial" => {
-                    style.extra_properties.remove(prop);
-                }
-                _ => {}
-            }
-        }
         "height" if val.eq_ignore_ascii_case("inherit") => {
             style.height_authored = true;
             style.height = parent.height;
