@@ -851,7 +851,7 @@ impl Session {
             }
             let id = dom::NodeId(node_id);
             let state = host_state(ctx);
-            {
+            let caret = {
                 let mut doc = state.doc.borrow_mut();
                 if id.0 >= doc.len()
                     || !doc.in_document(id)
@@ -864,11 +864,12 @@ impl Session {
                     return Ok(Value::Bool(false));
                 };
                 let textarea = data.tag == "textarea";
+                let kind = environment::input::kind(data);
                 if data.attrs.contains_key("readonly")
                     || (!textarea
                         && (data.tag != "input"
                             || !matches!(
-                                environment::input::kind(data).as_str(),
+                                kind.as_str(),
                                 "text" | "search" | "url" | "tel" | "email" | "password" | "number"
                             )))
                 {
@@ -885,18 +886,28 @@ impl Session {
                 let keep = current.chars().count().saturating_sub(remove_chars);
                 let mut next: String = current.chars().take(keep).collect();
                 next.push_str(&insert_text);
+                if !textarea {
+                    next = environment::input::sanitize(data, &next);
+                }
+                // Selection offsets count UTF-16 code units in the committed value.
+                let end = (textarea || !matches!(kind.as_str(), "email" | "number"))
+                    .then(|| next.encode_utf16().count());
                 let node = doc.get_mut(id);
                 if let dom::NodeData::Element(data) = &mut node.data {
                     if textarea {
                         data.attrs.insert("value".into(), next);
                     } else {
-                        data.value = Some(environment::input::sanitize(data, &next));
+                        data.value = Some(next);
                     }
                     node.value_user_edited = true;
                 }
-            }
+                end
+            };
             state.bump_dom_version();
             let el = creation::document::wrap(ctx, id)?;
+            if let Some(end) = caret {
+                environment::input::set_caret(ctx, &el, end)?;
+            }
             let ev = environment::event(
                 ctx,
                 "Event",

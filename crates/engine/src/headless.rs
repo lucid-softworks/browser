@@ -469,6 +469,32 @@ mod tests {
     }
 
     #[test]
+    fn ime_moves_the_caret_before_input_and_the_next_keystroke() {
+        let path = std::env::temp_dir().join(format!("headless-caret-{}.html", std::process::id()));
+        std::fs::write(&path, "<input id=x value=a>").unwrap();
+        let mut engine = Engine::new();
+        assert_eq!(engine.load_url(&format!("file://{}", path.display())), 0);
+        std::fs::remove_file(path).unwrap();
+        let id = engine
+            .console_eval("var field = document.getElementById('x'); field.__node")
+            .parse()
+            .unwrap();
+        engine.render();
+        assert!(engine.focus_text_field(id));
+        engine.console_eval(
+            r#"
+            var seen;
+            field.setSelectionRange(1, 1);
+            field.oninput = () => { seen = [field.selectionStart, field.selectionEnd]; };
+        "#,
+        );
+        assert!(engine.replace_focused_tail(0, "🌐"));
+        assert_eq!(engine.console_eval("seen.join()"), "3,3");
+        engine.dispatch_key("b", "KeyB");
+        assert_eq!(engine.console_eval("field.value"), "a🌐b");
+    }
+
+    #[test]
     fn ime_preserves_readonly_controls_and_sanitizes_single_line_edits() {
         let path = std::env::temp_dir().join(format!("headless-ime-{}.html", std::process::id()));
         std::fs::write(&path, "<input id=x value=a>").unwrap();
@@ -489,8 +515,8 @@ mod tests {
         engine.console_eval("document.getElementById('x').readOnly = false");
         assert!(engine.replace_focused_tail(0, "b\nc"));
         assert_eq!(
-            engine.console_eval("document.getElementById('x').value"),
-            "abc"
+            engine.console_eval("var field = document.getElementById('x'); [field.value, field.selectionStart, field.selectionEnd].join()"),
+            "abc,3,3"
         );
         std::fs::remove_file(path).unwrap();
     }
