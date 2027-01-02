@@ -466,6 +466,9 @@ impl Engine {
             contrast: style::ContrastPreference::NoPreference,
             forced_colors: false,
             last_navigation_was_download: false,
+            document_generation: 0,
+            pending_file_chooser: None,
+            file_chooser_handler: None,
             layout_cache: None,
             skipped_content: HashMap::new(),
             element_scroll_offsets: HashMap::new(),
@@ -938,6 +941,8 @@ impl Engine {
     }
 
     fn reset_for_navigation(&mut self) {
+        self.document_generation = crate::embed::next_embed_id();
+        self.pending_file_chooser = None;
         self.font_faces.clear();
         self.animations = Default::default();
         self.web_font_cache.begin_navigation();
@@ -4213,8 +4218,12 @@ fn attachment_download_preserves_active_document_and_js_session() {
         "42:ready"
     );
 
+    // The chooser and credential hooks are bound to the document, which
+    // stays active through a download but expires on a real navigation.
+    let generation = engine.document_generation;
     assert_eq!(engine.load_page(file_url, |_| {}), 0);
     assert!(engine.last_navigation_was_download());
+    assert_eq!(engine.document_generation, generation);
     assert_eq!(handler.starts.load(Ordering::Relaxed), 1);
     assert_eq!(buf.lock().unwrap().as_slice(), b"live");
     let log = net::network_log();
@@ -4231,4 +4240,6 @@ fn attachment_download_preserves_active_document_and_js_session() {
     );
 
     server.join().unwrap();
+    assert_eq!(engine.load_url("about:blank"), 0);
+    assert_ne!(engine.document_generation, generation);
 }

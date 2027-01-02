@@ -521,6 +521,14 @@ impl Engine {
             console.extend(lines);
         }
         snapshot.prune_invalid();
+        let file_chooser_req = if allowed && scroll_control.is_none() {
+            self.activate_file_chooser(&snapshot, node)
+        } else {
+            None
+        };
+        if let (Some(req), Some(handler)) = (file_chooser_req, self.file_chooser_handler.clone()) {
+            handler(req);
+        }
 
         // New text focus: the nearest ancestor-or-self of the hit node that is an editable text
         // field (text-like <input> / <textarea>), else clear focus. Computed against the new

@@ -103,7 +103,7 @@ struct HostState {
     // Bidirectional template element ↔ content fragment IDs. No JS wrappers are retained.
     template_pairs: RefCell<HashMap<dom::NodeId, dom::NodeId>>,
     adopted_template_contents: RefCell<std::collections::HashSet<dom::NodeId>>,
-    file_lists: RefCell<HashMap<dom::NodeId, lumen::embed::WeakObject>>,
+    file_lists: RefCell<HashMap<dom::NodeId, Value>>,
     // Initial empty documents waiting for first access or navigation.
     pending_blank_frames: RefCell<std::collections::HashSet<dom::NodeId>>,
     node_wrappers: RefCell<HashMap<dom::NodeId, lumen::embed::WeakObject>>,
@@ -3903,6 +3903,40 @@ mod tests {
         );
         assert_eq!(out.error, None, "{out:?}");
         assert_eq!(out.value.unwrap(), ["true"; 15].join(","));
+    }
+
+    #[test]
+    fn file_input_value_tracks_the_first_native_file_in_a_shared_list() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const a = document.createElement("input");
+            const b = document.createElement("input");
+            a.type = b.type = "file";
+            const transfer = new DataTransfer();
+            const first = new File(["a"], "first.txt");
+            transfer.items.add(first);
+            transfer.items.add(new File(["b"], "second.txt"));
+            Object.defineProperty(first, "name", {get() { throw Error("shadowed name"); }});
+            a.files = transfer.files;
+            b.files = a.files;
+            const values = [a.value, b.value];
+            transfer.items.remove(0);
+            values.push(a.value, b.value);
+            a.value = "";
+            values.push(a.value, b.value);
+            transfer.items.clear();
+            values.push(b.value);
+            values.join("|")
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.value.as_deref(),
+            Some(
+                r"C:\fakepath\first.txt|C:\fakepath\first.txt|C:\fakepath\second.txt|C:\fakepath\second.txt||C:\fakepath\second.txt|"
+            )
+        );
     }
 
     #[test]
@@ -14662,6 +14696,62 @@ mod tests {
         // After set("a","9") (collapses a to one entry at end) and delete("b"), only a=9 remains.
         assert!(console.contains(&"entries:a=9".to_string()), "{console:?}");
         assert!(console.contains(&"iter:a=9".to_string()), "{console:?}");
+    }
+
+    #[test]
+    fn formdata_excludes_files_in_disabled_fieldsets_until_reenabled() {
+        let doc = html::parse(
+            r#"<form><fieldset>
+                <legend><input type="file" name="exempt"></legend>
+                <div><input type="file" name="upload"></div>
+            </fieldset></form>"#,
+        );
+        let script = r#"
+            const form = document.querySelector('form');
+            const fieldset = form.querySelector('fieldset');
+            const file = new File(['dummy'], 'sample.txt');
+            const transfer = new DataTransfer();
+            transfer.items.add(file);
+            form.querySelector('[name=upload]').files = transfer.files;
+            form.querySelector('[name=exempt]').files = transfer.files;
+            if (new FormData(form).get('upload') !== file) throw Error('missing initial upload');
+            fieldset.setAttribute('disabled', '');
+            const disabled = new FormData(form);
+            if (disabled.has('upload')) throw Error('disabled upload included');
+            if (disabled.get('exempt') !== file) throw Error('first legend excluded');
+            fieldset.removeAttribute('disabled');
+            new FormData(form).get('upload') === file
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(out[0].value.as_deref(), Some("true"), "{out:?}");
+    }
+
+    #[test]
+    fn formdata_routes_selected_files_to_the_live_form_owner() {
+        let doc = html::parse(
+            r#"<input form="b" name="before" value="1">
+               <form id="a"><input type="file" name="upload" form="b"></form>
+               <form id="b"><input name="after" value="2"><button name="skip">Go</button></form>"#,
+        );
+        let script = r#"
+            const a = document.getElementById('a'), b = document.getElementById('b');
+            const input = a.querySelector('input');
+            const file = new File(['dummy'], 'sample.txt');
+            const transfer = new DataTransfer();
+            transfer.items.add(file);
+            input.files = transfer.files;
+            const data = new FormData(b);
+            if (new FormData(a).has('upload')) throw Error('upload leaked to ancestor');
+            if (data.get('upload') !== file) throw Error('owner lost selected File');
+            if ([...data.keys()].join(',') !== 'before,upload,after') throw Error('wrong entry order');
+            input.setAttribute('form', 'missing');
+            if (new FormData(a).has('upload') || new FormData(b).has('upload'))
+                throw Error('unowned upload included');
+            input.removeAttribute('form');
+            new FormData(a).get('upload') === file && !new FormData(b).has('upload')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(out[0].value.as_deref(), Some("true"), "{out:?}");
     }
 
     #[test]

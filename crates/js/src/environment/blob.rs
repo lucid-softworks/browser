@@ -10,7 +10,7 @@ pub(super) fn view(ctx: &mut Ctx, data: &[u8]) -> Js {
     ctx.typed_array_set_bytes(&a, data);
     Ok(a)
 }
-pub(super) fn buffer(ctx: &mut Ctx, data: &[u8]) -> Js {
+pub(crate) fn buffer(ctx: &mut Ctx, data: &[u8]) -> Js {
     let a = view(ctx, data)?;
     ctx.member_get(&a, "buffer")
 }
@@ -57,9 +57,19 @@ pub(super) fn make(ctx: &mut Ctx, data: &[u8], mime: Value) -> Js {
 fn init(ctx: &mut Ctx, obj: &Value, data: &[u8], mime: Value) -> Js<()> {
     let a = view(ctx, data)?;
     hidden(ctx, obj, "__blobBytes", a)?;
-    ctx.member_set(obj, "size", Num(data.len() as f64))?;
-    ctx.member_set(obj, "type", mime)
+    readonly(ctx, obj, "size", Num(data.len() as f64))?;
+    readonly(ctx, obj, "type", mime)
 }
+pub(crate) fn native_file(ctx: &mut Ctx, name: String, mime: String, bytes: &[u8]) -> Js {
+    let file = ctx.new_object_with_proto(&collections::root(ctx, "blob.filePrototype"));
+    init(ctx, &file, bytes, Value::str(mime))?;
+    let name = js_str(ctx, &name);
+    collections::files::remember_name(ctx, &file, &name)?;
+    readonly(ctx, &file, "name", name)?;
+    readonly(ctx, &file, "lastModified", Num(0.))?;
+    Ok(file)
+}
+
 fn read(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
     let data = bytes(ctx, &obj)?;
     if op == "slice" {
@@ -214,6 +224,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
                     } else {
                         Value::str("")
                     };
+                    collections::files::remember_name(ctx, obj, &name)?;
                     ctx.member_set(obj, "name", name)?;
                     ctx.member_set(obj, "lastModified", Num(0.))?;
                 }
@@ -222,8 +233,10 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         )?;
         hidden(ctx, &g, name, ctor.clone())?;
         api.install(ctx, name, file.then_some("Blob"), false)?;
-        if !file {
-            let p = ctx.member_get(&ctor, "prototype")?;
+        let p = ctx.member_get(&ctor, "prototype")?;
+        if file {
+            ctx.set_realm_value_for_host(&g, "blob.filePrototype", p);
+        } else {
             methods(
                 ctx,
                 &p,

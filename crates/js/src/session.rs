@@ -840,6 +840,124 @@ impl Session {
         })
     }
 
+    /// Check the live control and its selection limit before opening host files.
+    pub fn can_set_input_files(&self, node_id: usize, count: usize) -> bool {
+        let (out, _, _) = self.run(move |ctx| {
+            let state = host_state(ctx);
+            let doc = state.doc.borrow();
+            Ok(Value::Bool(accepts_file_selection(
+                &doc,
+                dom::NodeId(node_id),
+                count,
+            )))
+        });
+        out.value.as_deref() == Some("true")
+    }
+
+    /// Populates `<input type="file">` (`node_id`) with selected files `(name, mime, bytes)`,
+    /// updates its `files` `FileList` and `value`, and fires bubbling `input` and `change` events.
+    /// Rechecks the live input and selection limit at commit, after host file I/O.
+    pub fn set_input_files(
+        &self,
+        node_id: usize,
+        files: Vec<(String, String, Vec<u8>)>,
+    ) -> (bool, dom::Document, Vec<String>) {
+        let (out, doc, console) = self.run(move |ctx| {
+            let id = dom::NodeId(node_id);
+            let count = files.len();
+            let mut selected = Vec::with_capacity(count);
+            for (name, mime, bytes) in files {
+                selected.push(environment::blob::native_file(ctx, name, mime, &bytes)?);
+            }
+            let arr = ctx.make_array(selected);
+            let list = collections::files::file_list(ctx, arr)?;
+            let state = host_state(ctx);
+            if !accepts_file_selection(&state.doc.borrow(), id, count) {
+                return Ok(Value::Bool(false));
+            }
+            collections::files::store(ctx, id, &list);
+            state.bump_dom_version();
+            let el = creation::document::wrap(ctx, id)?;
+            for ev_name in ["input", "change"] {
+                let ev = environment::event(
+                    ctx,
+                    "Event",
+                    ev_name,
+                    &[
+                        ("bubbles", Value::Bool(true)),
+                        ("cancelable", Value::Bool(false)),
+                    ],
+                )?;
+                let _ = invoke(ctx, &el, "dispatchEvent", &[ev]);
+            }
+            Ok(Value::Bool(true))
+        });
+        (out.value.as_deref() == Some("true"), doc, console)
+    }
+
+    /// Trusted Rust-native credential autofill: validates that every target node is still attached,
+    /// editable, belongs to `form_root_id`, and retains its expected credential input kind before
+    /// writing values and firing `input` + `change` events.
+    pub fn fill_input_values(
+        &self,
+        form_root_id: usize,
+        fields: Vec<(CredFieldInfo, String)>,
+    ) -> (bool, dom::Document, Vec<String>) {
+        let (out, doc, console) = self.run(move |ctx| {
+            if fields.is_empty() {
+                return Ok(Value::Bool(false));
+            }
+            // Validate and write under one native DOM borrow. A page-defined
+            // value setter must not run between validation and the last write.
+            let state = host_state(ctx);
+            {
+                let mut doc = state.doc.borrow_mut();
+                if !fields.iter().all(|(expected, _)| {
+                    expected.form_root.0 == form_root_id
+                        && CredFieldInfo::from_document(&doc, dom::NodeId(expected.node_id))
+                            .as_ref()
+                            == Some(expected)
+                }) {
+                    return Ok(Value::Bool(false));
+                }
+                for (field, value) in &fields {
+                    let node = doc.get_mut(dom::NodeId(field.node_id));
+                    if let dom::NodeData::Element(data) = &mut node.data {
+                        data.value = Some(environment::input::sanitize(data, value));
+                        node.value_user_edited = false;
+                    }
+                }
+            }
+            state.bump_dom_version();
+            for (field, _) in fields {
+                let id = dom::NodeId(field.node_id);
+                let still_attached = {
+                    let state = host_state(ctx);
+                    let doc = state.doc.borrow();
+                    id.0 < doc.len() && doc.in_document(id)
+                };
+                if !still_attached {
+                    continue;
+                }
+                let el = creation::document::wrap(ctx, id)?;
+                for ev_name in ["input", "change"] {
+                    let ev = environment::event(
+                        ctx,
+                        "Event",
+                        ev_name,
+                        &[
+                            ("bubbles", Value::Bool(true)),
+                            ("cancelable", Value::Bool(false)),
+                        ],
+                    )?;
+                    let _ = invoke(ctx, &el, "dispatchEvent", &[ev]);
+                }
+            }
+            Ok(Value::Bool(true))
+        });
+        (out.value.as_deref() == Some("true"), doc, console)
+    }
+
     /// Push a resized viewport into the live context: refreshes `innerWidth`, `innerHeight` and
     /// `devicePixelRatio`, re-evaluates media query lists, and fires `resize`.
     pub fn notify_viewport_changed(
@@ -1765,6 +1883,126 @@ pub(crate) fn session_thread_main(
         let _ = reply.send(());
     }
     drop(engine);
+}
+
+fn accepts_file_selection(doc: &dom::Document, id: dom::NodeId, count: usize) -> bool {
+    if id.0 >= doc.len()
+        || !doc.in_document(id)
+        || doc.control_disabled(id)
+        || doc.disabled_by_fieldset(id)
+    {
+        return false;
+    }
+    matches!(
+        &doc.get(id).data,
+        dom::NodeData::Element(el)
+            if el.tag.eq_ignore_ascii_case("input")
+                && (count <= 1 || el.attrs.contains_key("multiple"))
+                && el
+                    .attrs
+                    .get("type")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("file"))
+    )
+}
+
+/// Credential control identity captured from the native document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredFieldInfo {
+    pub node_id: usize,
+    pub field_id: String,
+    pub kind: &'static str,
+    pub name: String,
+    pub autocomplete: String,
+    form_root: dom::NodeId,
+    input_type: String,
+}
+
+impl CredFieldInfo {
+    /// The associated form, or the document root for unowned inputs.
+    pub fn form_root(&self) -> dom::NodeId {
+        self.form_root
+    }
+
+    /// Detect a live credential control using the same rules as autofill.
+    pub fn from_document(doc: &dom::Document, id: dom::NodeId) -> Option<Self> {
+        if id.0 >= doc.len() {
+            return None;
+        }
+        let dom::NodeData::Element(el) = &doc.get(id).data else {
+            return None;
+        };
+        let kind = classify_cred_input_kind(el)?;
+        if !doc.in_document(id) || doc.control_disabled(id) || doc.disabled_by_fieldset(id) {
+            return None;
+        }
+        let is_form = |node| matches!(&doc.get(node).data, dom::NodeData::Element(e) if e.tag.eq_ignore_ascii_case("form"));
+        let form_root = if let Some(name) = el.attrs.get("form") {
+            // An explicit owner overrides ancestry. Reject missing or ambiguous
+            // ownership instead of falling back to an enclosing form.
+            if name.is_empty() {
+                return None;
+            }
+            find_by_id(doc, doc.root(), name).filter(|&node| is_form(node))?
+        } else {
+            std::iter::successors(doc.get(id).parent, |&node| doc.get(node).parent)
+                .find(|&node| is_form(node))
+                .unwrap_or_else(|| doc.root())
+        };
+        Some(Self {
+            node_id: id.0,
+            field_id: format!("n{}", id.0),
+            kind,
+            name: el.attrs.get("name").cloned().unwrap_or_default(),
+            autocomplete: el.attrs.get("autocomplete").cloned().unwrap_or_default(),
+            form_root,
+            input_type: environment::input::kind(el),
+        })
+    }
+}
+fn classify_cred_input_kind(el: &dom::ElementData) -> Option<&'static str> {
+    if !el.tag.eq_ignore_ascii_case("input")
+        || el.attrs.contains_key("disabled")
+        || el.attrs.contains_key("readonly")
+    {
+        return None;
+    }
+    let ty = el
+        .attrs
+        .get("type")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "text".to_string());
+    let ac = el
+        .attrs
+        .get("autocomplete")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let name = el
+        .attrs
+        .get("name")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ty == "password" {
+        if ac.contains("new-password") {
+            return Some("new-password");
+        }
+        return Some("password");
+    }
+    if !matches!(
+        ty.as_str(),
+        "text" | "tel" | "username" | "email" | "number"
+    ) {
+        return None;
+    }
+    if ac.contains("one-time-code") || name.contains("otp") || name.contains("totp") {
+        return Some("totp");
+    }
+    if ty == "email" || ac.contains("email") || name.contains("email") {
+        return Some("email");
+    }
+    if matches!(ty.as_str(), "text" | "tel" | "username") {
+        return Some("username");
+    }
+    None
 }
 
 #[cfg(test)]

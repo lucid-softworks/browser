@@ -7,6 +7,7 @@
 
 mod avif;
 mod canvas;
+pub mod embed;
 mod error_page;
 mod favicon;
 mod font;
@@ -279,6 +280,9 @@ pub struct Engine {
     contrast: style::ContrastPreference,
     forced_colors: bool,
     last_navigation_was_download: bool,
+    document_generation: u64,
+    pending_file_chooser: Option<embed::PendingFileChooser>,
+    file_chooser_handler: Option<embed::FileChooserHandler>,
     /// Cached layout tree so scrolling only re-paints (no re-cascade / re-layout).
     layout_cache: Option<LayoutCache>,
     skipped_content: HashMap<dom::NodeId, (f32, f32)>,
@@ -3046,6 +3050,36 @@ mod tests {
             e.console_eval("document.querySelector(':target-current').id"),
             "one"
         );
+    }
+
+    #[test]
+    fn file_input_scroll_marker_scrolls_without_opening_chooser() {
+        let mut engine = load_rendered(
+            r#"<!doctype html><style>
+                body {margin:0}
+                #port {height:80px;overflow:auto;scroll-marker-group:before}
+                #port::scroll-marker-group {display:flex;height:20px}
+                input {display:block;width:160px;height:40px}
+                input::scroll-marker {display:block;content:"";width:20px;height:20px}
+            </style><div id="port"><div style="height:100px"></div><input type="file"></div>"#,
+            "file-input-marker.html",
+            320,
+            200,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        engine.set_file_chooser_handler(Some(std::sync::Arc::new(move |req| {
+            tx.send(req).unwrap();
+        })));
+
+        // The marker and the input hit the same DOM node but have different default actions.
+        let target = engine.mouse_target(10., 10.).unwrap();
+        assert!(engine.dispatch_click(10., 10.));
+        assert_eq!(engine.console_eval("port.scrollTop > 0"), "true");
+        assert!(rx.try_recv().is_err());
+
+        engine.render();
+        assert!(engine.dispatch_click(30., 80.));
+        assert_eq!(rx.try_recv().unwrap().node_id, target.0);
     }
 
     #[test]
