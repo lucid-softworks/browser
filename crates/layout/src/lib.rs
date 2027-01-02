@@ -11690,6 +11690,35 @@ mod tests {
     }
 
     #[test]
+    fn spanning_vertical_text_wraps_across_shared_min_content_rows() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, grid, "style", "display:grid;grid:min-content min-content/min-content;width:fit-content;align-items:start;font-size:10px;line-height:10px");
+        let vertical = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            vertical,
+            "style",
+            "writing-mode:vertical-lr;grid-area:1/1/3/2",
+        );
+        doc.append_child(vertical, dom::NodeData::Text("ab c d".into()));
+        let horizontal = doc.append_element(grid, "div");
+        set_attr(&mut doc, horizontal, "style", "grid-area:1/1");
+        doc.append_child(horizontal, dom::NodeData::Text("e f".into()));
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let rect = |id| {
+            find_box(&root, &|b| b.node == Some(id))
+                .unwrap()
+                .dimensions
+                .content
+        };
+        assert_eq!((rect(grid).width, rect(grid).height), (30., 12.));
+        assert_eq!(rect(vertical).height, 12.);
+        assert_eq!(rect(horizontal).height, 10.);
+    }
+
+    #[test]
     fn grid_orthogonal_text_wraps_in_the_remaining_inline_space() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");

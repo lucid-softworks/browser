@@ -2972,20 +2972,47 @@ pub(crate) fn layout_grid(
     );
     // Orthogonal text contributes inline sizes to the rows. Resolve these
     // before measuring columns so line wrapping uses the entire row span.
-    if let Some(height) = container_h.filter(|_| !vertical && !cs.grid_lanes && !subgrid[1]) {
-        if let Some(mut sizes) = orthogonal_text_rows(
-            &row_tmpl,
-            height,
-            cs.row_gap,
-            placed
+    let mut mixed_rows = None;
+    if !vertical
+        && !cs.grid_lanes
+        && !subgrid[1]
+        && placed.iter().any(|p| {
+            style_of(&boxx.children[p.idx], styles)
+                .is_some_and(|s| s.writing_mode != style::WritingMode::HorizontalTb)
+        })
+    {
+        let mixed = placed.iter().any(|p| {
+            style_of(&boxx.children[p.idx], styles)
+                .is_some_and(|s| s.writing_mode == style::WritingMode::HorizontalTb)
+        });
+        let min_rows = mixed
+            && row_tmpl
                 .iter()
-                .map(|p| (p.row, p.row_span, &boxx.children[p.idx])),
-            styles,
-            measurer,
-        ) {
-            stretch_auto_rows(&row_tmpl, &mut sizes, height, &cs);
-            for (track, size) in row_tmpl.iter_mut().zip(sizes) {
-                *track = style::TrackSize::Px(size);
+                .all(|t| matches!(t, style::TrackSize::MinContent));
+        if let Some(height) = container_h.or(min_rows.then_some(0.)) {
+            let available = if min_rows {
+                fit_available.unwrap_or(content.width)
+            } else {
+                content.width
+            };
+            if let Some(mut sizes) = orthogonal_text_rows(
+                &row_tmpl,
+                height,
+                cs.row_gap,
+                placed
+                    .iter()
+                    .map(|p| (p.row, p.row_span, &boxx.children[p.idx], available)),
+                ctx,
+                styles,
+                measurer,
+            ) {
+                stretch_auto_rows(&row_tmpl, &mut sizes, height, &cs);
+                if mixed {
+                    mixed_rows = Some((row_tmpl.clone(), height));
+                }
+                for (track, size) in row_tmpl.iter_mut().zip(sizes) {
+                    *track = style::TrackSize::Px(size);
+                }
             }
         }
     }
@@ -4908,6 +4935,32 @@ pub(crate) fn layout_grid(
     // Row heights: resolve. For auto rows, use an equal share of explicit container height if
     // set, else the tallest measured item (margin-box) in that row.
     let placed_rows: Vec<_> = placed.iter().map(|p| (p.row, p.row_span, p.idx)).collect();
+    // Columns are now final. Reflow horizontal items at their actual
+    // area widths and resolve rows again without feeding the new block
+    // sizes back into the column calculation.
+    if let Some((tracks, height)) = mixed_rows {
+        if let Some(mut sizes) = orthogonal_text_rows(
+            &tracks,
+            height,
+            cs.row_gap,
+            placed.iter().map(|p| {
+                (
+                    p.row,
+                    p.row_span,
+                    &boxx.children[p.idx],
+                    cell_width(p, content.width),
+                )
+            }),
+            ctx,
+            styles,
+            measurer,
+        ) {
+            stretch_auto_rows(&tracks, &mut sizes, height, &cs);
+            for (track, size) in row_tmpl.iter_mut().zip(sizes) {
+                *track = style::TrackSize::Px(size);
+            }
+        }
+    }
     let size_rows = |tracks: &[style::TrackSize], cs: &style::ComputedStyle| {
         resolve_row_heights(
             tracks,
@@ -7029,7 +7082,8 @@ fn orthogonal_text_rows<'a>(
     tracks: &[style::TrackSize],
     height: f32,
     gap: f32,
-    items: impl Iterator<Item = (usize, usize, &'a LayoutBox)>,
+    items: impl Iterator<Item = (usize, usize, &'a LayoutBox, f32)>,
+    ctx: Ctx,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) -> Option<Vec<f32>> {
@@ -7049,10 +7103,19 @@ fn orthogonal_text_rows<'a>(
     let mut minima = vec![0f32; tracks.len()];
     let mut maxima = minima.clone();
     let mut spans = std::collections::BTreeMap::new();
-    for (start, span, child) in items {
+    for (start, span, child, width) in items {
         let cs = style_of(child, styles)?;
+        // Intrinsic and percentage inline sizes need their own width
+        // resolution before a horizontal text probe can be trusted.
         if cs.writing_mode == style::WritingMode::HorizontalTb
-            || cs.height.is_some()
+            && (cs.width_fit_content
+                || cs.width_min_content
+                || cs.width_max_content
+                || cs.width_pct.is_some())
+        {
+            return None;
+        }
+        if cs.height.is_some()
             || cs.height_pct.is_some()
             || cs.width.is_some()
             || child.children.is_empty()
@@ -7085,6 +7148,17 @@ fn orthogonal_text_rows<'a>(
             false,
         )
         .max(min);
+        let (min, max) = if cs.writing_mode == style::WritingMode::HorizontalTb {
+            let mut probe = child.clone();
+            probe.dimensions.content.width =
+                (width - block - d.margin.left - d.margin.right).max(0.);
+            let size = crate::flex::layout_item_contents_with_height(
+                &mut probe, ctx, styles, measurer, None,
+            );
+            (size, size)
+        } else {
+            (min, max)
+        };
         let extra = inline - (span - 1) as f32 * gap;
         let min = clamp_height(child, min, height, styles) + extra;
         let max = clamp_height(child, max, height, styles) + extra;
