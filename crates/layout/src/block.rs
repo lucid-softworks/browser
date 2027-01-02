@@ -3528,7 +3528,15 @@ pub(crate) fn resolve_out_of_flow(
     // The out-of-flow box's static position (used for the resolved value when both opposite insets
     // are `auto`) is its hypothetical in-flow origin — approximated by this parent's content-box
     // top-left. Captured before the loop so each child sees the same parent content rect.
-    let parent_content = boxx.dimensions.content;
+    let mut parent_content = boxx.dimensions.content;
+    // Normal flow used the scrollport before the outer dimensions were
+    // restored. Static positions use those same inline and block edges.
+    if let Some(cs) = style_of(boxx, styles).filter(|_| boxx.style.clips_overflow) {
+        inset_scrollport(
+            &mut parent_content,
+            cs.scrollbar_gutters(false, boxx.style.auto_scrollbar),
+        );
+    }
     let is_grid_parent = matches!(
         display_of(boxx, styles),
         style::Display::Grid | style::Display::InlineGrid

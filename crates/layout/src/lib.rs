@@ -12032,6 +12032,30 @@ mod tests {
     }
 
     #[test]
+    fn reverse_scrollport_matches_empty_tracks_and_positioned_overflow() {
+        for (display, position) in [("display:grid;grid:140px / 160px", false), ("", true)] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "main");
+            let port = doc.append_element(parent, "div");
+            set_attr(&mut doc, port, "style", &format!("position:relative;overflow:scroll;writing-mode:vertical-rl;width:120px;height:120px;{display}"));
+            if position {
+                let child = doc.append_element(port, "div");
+                set_attr(
+                    &mut doc,
+                    child,
+                    "style",
+                    "position:absolute;width:140px;height:160px",
+                );
+            }
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let b = find_box(&tree, &|b| b.node == Some(port)).unwrap();
+            let thumb = b.style.extras.as_deref().and_then(|e| e.horizontal_scroll);
+            assert_eq!(thumb, Some((32., 32.)), "{display}");
+        }
+    }
+
+    #[test]
     fn empty_grid_tracks_generate_scrollbars_in_both_writing_modes() {
         for mode in ["horizontal-tb", "vertical-lr"] {
             let mut doc = dom::Document::new();
