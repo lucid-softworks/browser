@@ -5174,6 +5174,15 @@ pub(crate) fn layout_grid(
         direction: cs.used_direction(),
     };
 
+    // In Grid Lanes the stacking range has just two outside lines.
+    // Negative line numbers count from the end of that range even
+    // when a track template was specified on the stacking axis.
+    if column_lanes || row_lanes {
+        let stacking_axis = usize::from(column_lanes != vertical);
+        geometry.explicit_tracks[stacking_axis] = 1;
+        geometry.implicit_before[stacking_axis] = 0;
+    }
+
     let ctx = if positioned {
         let mut pad = boxx.dimensions.padding_box();
         pad.height = total_h + boxx.dimensions.padding.top + boxx.dimensions.padding.bottom;
