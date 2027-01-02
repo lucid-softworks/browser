@@ -573,7 +573,7 @@ pub(crate) fn intrinsic_width_for(
             .fold(0., f32::max)
 }
 
-fn intrinsic_line_width(
+pub(crate) fn intrinsic_line_width(
     children: &[LayoutBox],
     boxx: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
@@ -869,6 +869,36 @@ pub(crate) fn vertical_atomic_metrics(
     if cs.writing_mode == style::WritingMode::HorizontalTb {
         return None;
     }
+    // Forced column breaks put independent line stacks side by side.
+    // A spanner ends the column set and starts its own block-level row.
+    if cs.column_count.is_some_and(|n| n > 1) {
+        let mut first = None;
+        let mut last = 0f32;
+        let mut offset = 0f32;
+        let mut extent = 0f32;
+        let mut previous_break = false;
+        for item in boxx.children.iter().filter(|c| !is_out_of_flow(c, styles)) {
+            let s = style_of(item, styles)?;
+            if !s.column_span_all && extent > 0. && !previous_break && !s.break_before_column {
+                return None;
+            }
+            let (width, start, end) = vertical_atomic_metrics(item, styles, measurer)?;
+            if s.column_span_all {
+                offset += extent;
+                extent = 0.;
+            }
+            first.get_or_insert(offset + start);
+            last = last.max(offset + width - end);
+            if s.column_span_all {
+                offset += width;
+            } else {
+                extent = extent.max(width);
+            }
+            previous_break = s.break_after_column;
+        }
+        let total = offset + extent;
+        return Some((total, first?, total - last));
+    }
     let atomic = |child: &LayoutBox| {
         if display_of(child, styles) != style::Display::InlineBlock {
             return None;
@@ -923,14 +953,44 @@ pub(crate) fn vertical_atomic_metrics(
         // Forced line breaks start new vertical lines. Each line's
         // largest atomic margin box determines its block extent.
         let mut first = None;
+        // The legend occupies the block-start border. Only its excess
+        // shifts the first line, and it never supplies a line baseline.
+        let mut legend_offset = 0f32;
+        let mut content = boxx.children.as_slice();
+        if boxx.is_fieldset {
+            if let Some(legend) = content
+                .iter()
+                .find(|c| c.style.is_legend && !is_out_of_flow(c, styles))
+            {
+                let border = if cs.writing_mode.block_reversed() {
+                    boxx.dimensions.border.right
+                } else {
+                    boxx.dimensions.border.left
+                };
+                let m = legend.dimensions.margin;
+                legend_offset =
+                    (intrinsic_width(legend, styles, measurer) + m.left + m.right - border).max(0.);
+                // A block-level legend causes the remaining inline run to
+                // be wrapped in an anonymous block during tree construction.
+                let mut rest = content
+                    .iter()
+                    .filter(|c| !c.style.is_legend && !is_out_of_flow(c, styles));
+                if let Some(wrapper) = rest
+                    .next()
+                    .filter(|c| matches!(c.content, BoxContent::Anonymous))
+                {
+                    if rest.next().is_some() {
+                        return None;
+                    }
+                    content = &wrapper.children;
+                }
+            }
+        }
         let mut last = 0f32;
         let mut width = 0f32;
-        for line in boxx
-            .children
-            .split(|c| matches!(c.content, BoxContent::LineBreak))
-        {
+        for line in content.split(|c| matches!(c.content, BoxContent::LineBreak)) {
             let mut extent = 0f32;
-            for child in line {
+            for child in line.iter().filter(|c| !c.style.is_legend) {
                 extent = extent.max(atomic(child)?);
             }
             if extent == 0. {
@@ -940,7 +1000,7 @@ pub(crate) fn vertical_atomic_metrics(
             last = extent / 2.;
             width += extent;
         }
-        return Some((width, first?, last));
+        return Some((width + legend_offset, first? + legend_offset, last));
     }
     use style::FlexDirection::*;
     let row = matches!(cs.flex_direction, Row | RowReverse);

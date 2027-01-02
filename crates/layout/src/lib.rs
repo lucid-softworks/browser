@@ -9505,6 +9505,18 @@ mod tests {
     }
 
     #[test]
+    fn vertical_spanning_text_grows_rows_to_its_inline_width() {
+        let items = grid_item_rects(
+            "display:grid;height:100px;grid-template-rows:repeat(2,fit-content(50px));row-gap:4px",
+            &[(
+                "writing-mode:vertical-lr;grid-row:1/-1;font-size:10px",
+                "abc def",
+            )],
+        );
+        assert_eq!(items[0].height, 42.);
+    }
+
+    #[test]
     fn nested_canvas_contribution_tracks_the_height_of_a_stretched_grid_item() {
         for height in ["auto", "100%"] {
             let mut doc = dom::Document::new();
@@ -12091,6 +12103,48 @@ mod tests {
         let tree = layout_document(&doc, &styles, 800., 700., &Stub, &HashMap::new(), None);
         assert_eq!(rect_of(&tree, item).x - rect_of(&tree, grid).x, 130.);
         assert_eq!(rect_of(&tree, item).height, 100.);
+    }
+
+    #[test]
+    fn vertical_grid_fieldset_baseline_skips_the_legend() {
+        for (alignment, expected) in [("first baseline", 25.), ("last baseline", 45.)] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, grid, "style", &format!("display:grid;writing-mode:vertical-lr;grid-auto-flow:column;line-height:0;align-items:{alignment}"));
+            let sibling = doc.append_element(grid, "div");
+            let fieldset = doc.append_element(grid, "fieldset");
+            set_attr(
+                &mut doc,
+                fieldset,
+                "style",
+                "margin:0;border:10px solid;padding:10px",
+            );
+            let legend = doc.append_element(fieldset, "legend");
+            for (parent, size, line_break) in [
+                (sibling, 30, false),
+                (legend, 20, false),
+                (fieldset, 20, true),
+                (fieldset, 20, false),
+            ] {
+                let span = doc.append_element(parent, "span");
+                set_attr(
+                    &mut doc,
+                    span,
+                    "style",
+                    &format!("display:inline-block;width:{size}px;height:{size}px"),
+                );
+                if line_break {
+                    doc.append_element(fieldset, "br");
+                }
+            }
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 600., 400., &Stub, &HashMap::new(), None);
+            assert_eq!(
+                rect_of(&tree, sibling).x - rect_of(&tree, fieldset).x,
+                expected,
+                "{alignment}"
+            );
+        }
     }
 
     #[test]

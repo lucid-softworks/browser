@@ -2218,6 +2218,24 @@ pub(crate) fn layout_grid(
             )
         }),
     );
+    // Orthogonal text contributes inline sizes to the rows. Resolve these
+    // before measuring columns so line wrapping uses the entire row span.
+    if let Some(height) = container_h.filter(|_| !vertical && !cs.grid_lanes && !subgrid[1]) {
+        if let Some(sizes) = orthogonal_text_rows(
+            &row_tmpl,
+            height,
+            cs.row_gap,
+            placed
+                .iter()
+                .map(|p| (p.row, p.row_span, &boxx.children[p.idx])),
+            styles,
+            measurer,
+        ) {
+            for (track, size) in row_tmpl.iter_mut().zip(sizes) {
+                *track = style::TrackSize::Px(size);
+            }
+        }
+    }
     // Under a max-content constraint, auto tracks grow to each column’s
     // max-content contribution, including implicit columns. Sharing the
     // viewport width would wrap each card before its scroller could overflow.
@@ -2593,25 +2611,23 @@ pub(crate) fn layout_grid(
         } else {
             None
         };
-        let transferred = row_height
-            .or_else(|| {
-                if !column_lanes && p.row_span > 1 {
-                    inline_basis(p.row, p.row_span)
-                } else {
-                    None
-                }
-            })
-            .and_then(|height| {
-                let s = style_of(child, styles)?;
-                if !matches!(child.content, BoxContent::Image(_)) {
-                    return transferred_ratio_width(child, s, &cs, height, styles).or_else(|| {
-                        nested_image_width(child, s, &cs, content.width, height, styles)
-                    });
-                }
-                let width = transferred_image_width(child, s, &cs, content.width, height, styles)?;
-                let d = &child.dimensions;
-                Some(width + d.padding.left + d.padding.right + d.border.left + d.border.right)
-            });
+        let area_height = row_height.or_else(|| {
+            if !column_lanes && p.row_span > 1 {
+                inline_basis(p.row, p.row_span)
+            } else {
+                None
+            }
+        });
+        let transferred = area_height.and_then(|height| {
+            let s = style_of(child, styles)?;
+            if !matches!(child.content, BoxContent::Image(_)) {
+                return transferred_ratio_width(child, s, &cs, height, styles)
+                    .or_else(|| nested_image_width(child, s, &cs, content.width, height, styles));
+            }
+            let width = transferred_image_width(child, s, &cs, content.width, height, styles)?;
+            let d = &child.dimensions;
+            Some(width + d.padding.left + d.padding.right + d.border.left + d.border.right)
+        });
         transferred_columns |= transferred.is_some();
         // A definite inline extent fixes the wrapping of orthogonal text
         // for both min-content and max-content block contributions.
@@ -2621,7 +2637,7 @@ pub(crate) fn layout_grid(
             .and_then(|&track| text_wrap_limit(track, row_tmpl.len(), container_h))
             .and_then(|limit| fit_vertical_text(child, limit, styles, measurer));
         let orthogonal =
-            orthogonal_contribution(child, row_height.or(fit_height), ctx, styles, measurer);
+            orthogonal_contribution(child, area_height.or(fit_height), ctx, styles, measurer);
         transferred_columns |= fit_height.is_some() && orthogonal.is_some();
         let min = if let Some(width) = transferred.or(orthogonal) {
             width
@@ -5546,6 +5562,7 @@ fn distribute_column_span(
         if rest > 0. {
             // If all affected tracks were frozen, prefer intrinsic
             // growth functions for the beyond-limit portion.
+            let uncapped_maximum = max_phase && tracks.contains(&MaxContent);
             let mut grow: Vec<_> = tracks
                 .iter()
                 .enumerate()
@@ -5559,6 +5576,7 @@ fn distribute_column_span(
                             | MaxIntrinsic(_)
                             | MinAuto(_)
                     ) && (!max_phase || !matches!(t, FitContent(_)))
+                        && !(uncapped_maximum && matches!(t, MinContent))
                         && limits[i] > bases[i])
                         .then_some(i)
                 })
@@ -5623,6 +5641,104 @@ fn distribute_column_span(
             maxima[i] += share;
         }
     }
+}
+
+/// Text-only orthogonal items have independent inline contributions.
+fn orthogonal_text_rows<'a>(
+    tracks: &[style::TrackSize],
+    height: f32,
+    gap: f32,
+    items: impl Iterator<Item = (usize, usize, &'a LayoutBox)>,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> Option<Vec<f32>> {
+    use style::TrackSize::*;
+    if !tracks
+        .iter()
+        .any(|t| matches!(t, FitContent(_) | Auto | MinContent | MaxContent))
+        || !tracks.iter().all(|t| {
+            matches!(
+                t,
+                FitContent(_) | Px(_) | Pct(_) | FixedRange(..) | Auto | MinContent | MaxContent
+            )
+        })
+    {
+        return None;
+    }
+    let mut minima = vec![0f32; tracks.len()];
+    let mut maxima = minima.clone();
+    let mut spans = std::collections::BTreeMap::new();
+    for (start, span, child) in items {
+        let cs = style_of(child, styles)?;
+        if cs.writing_mode == style::WritingMode::HorizontalTb
+            || cs.height.is_some()
+            || cs.height_pct.is_some()
+            || cs.width.is_some()
+            || child.children.is_empty()
+            || !child
+                .children
+                .iter()
+                .all(|c| matches!(c.content, BoxContent::Text(_)))
+        {
+            return None;
+        }
+        let d = child.dimensions;
+        let inline = d.padding.top
+            + d.padding.bottom
+            + d.border.top
+            + d.border.bottom
+            + d.margin.top
+            + d.margin.bottom;
+        let block = d.padding.left + d.padding.right + d.border.left + d.border.right;
+        let min = if cs.min_height.is_some() || scrollable_axis(cs, "overflow-y") {
+            0.
+        } else {
+            (crate::table::cell_min_content_width(child, styles, measurer) - block).max(0.)
+        };
+        let max = crate::intrinsic::intrinsic_line_width(
+            &child.children,
+            child,
+            styles,
+            measurer,
+            0.,
+            false,
+        )
+        .max(min);
+        let extra = inline - (span - 1) as f32 * gap;
+        let min = clamp_height(child, min, height, styles) + extra;
+        let max = clamp_height(child, max, height, styles) + extra;
+        if span == 1 {
+            minima[start] = minima[start].max(min);
+            maxima[start] = maxima[start].max(max);
+        } else {
+            let pair = spans.entry((span, start)).or_insert((min, max));
+            pair.0 = pair.0.max(min);
+            pair.1 = pair.1.max(max);
+        }
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    for ((span, start), (min, max)) in spans {
+        let range = start..start + span;
+        distribute_column_span(
+            &tracks[range.clone()],
+            &mut minima[range.clone()],
+            &mut maxima[range],
+            height,
+            min,
+            max,
+        );
+    }
+    let measured: Vec<_> = tracks
+        .iter()
+        .enumerate()
+        .map(|(i, &t)| match t {
+            Auto => FixedRange(minima[i], maxima[i].max(minima[i])),
+            _ => measured_track(t, minima[i], maxima[i]),
+        })
+        .collect();
+    Some(resolve_tracks(&measured, height, gap, &minima))
 }
 
 /// Resolve intrinsic bounds before the free-space distribution step.
