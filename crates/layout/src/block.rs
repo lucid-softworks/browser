@@ -573,7 +573,15 @@ fn layout_block_beside_floats(
     let orthogonal_horizontal = ctx.parent_flow.0 != style::WritingMode::HorizontalTb
         && boxx.node != ctx.document_element
         && style_of(boxx, styles).is_some_and(|s| {
-            s.writing_mode == style::WritingMode::HorizontalTb && s.display == style::Display::Block
+            // An orthogonal grid also shrink-wraps its inline axis.
+            // Auto-repeat first needs the containing block's constraint
+            // to resolve the number of tracks.
+            s.writing_mode == style::WritingMode::HorizontalTb
+                && (s.display == style::Display::Block
+                    || s.display == style::Display::Grid
+                        && !s.grid_patterns[0]
+                            .as_ref()
+                            .is_some_and(|p| p.repeat.is_some()))
         });
     let tentative_width = match explicit_w {
         Some(w) if border_box => (w - pb_h).max(0.0),
