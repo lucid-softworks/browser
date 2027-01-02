@@ -1224,26 +1224,15 @@ pub(crate) fn paint_box_opacity(
                 // transparent `::selection` background paints no box.
                 if !s.is_empty() {
                     if let Some((cs, ce)) = sel_range {
-                        let ls = b.style.letter_spacing * scale;
-                        let mut hx0 = x;
-                        let mut pen = x;
-                        for (i, ch) in s.chars().enumerate() {
-                            if i == cs {
-                                hx0 = pen;
-                            }
-                            pen += font.advance(ch, fs)
-                                + ls
-                                + if matches!(ch, ' ' | '\u{a0}') {
-                                    b.style.word_spacing * scale
-                                } else {
-                                    0.
-                                };
-                            if i + 1 == ce {
-                                break;
-                            }
-                        }
-                        // If the range starts at 0, hx0 stays at the run's left edge.
-                        let hx1 = pen;
+                        let edges = caret_positions(
+                            &font,
+                            s,
+                            fs,
+                            b.style.letter_spacing * scale,
+                            b.style.word_spacing * scale,
+                        );
+                        let edge = |i: usize| x + edges[i.min(edges.len() - 1)];
+                        let (hx0, hx1) = (edge(cs), edge(ce));
                         let top = dy.round() as i32;
                         // A `::selection` highlight spans the run's full line box (matching an
                         // element background — the WPT refs simulate it with one); the default

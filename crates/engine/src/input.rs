@@ -723,8 +723,12 @@ impl Engine {
         if runs.is_empty() {
             return Vec::new();
         }
-        let pa = resolve_text_position(runs, font, a);
-        let pf = resolve_text_position(runs, font, f);
+        let fonts = Fonts {
+            system: font,
+            faces: self.active_fonts.as_ref().unwrap_or(&self.font_faces),
+        };
+        let pa = resolve_text_position(runs, &fonts, a);
+        let pf = resolve_text_position(runs, &fonts, f);
         let (start, end) = if pa <= pf { (pa, pf) } else { (pf, pa) };
         if start == end {
             return Vec::new();
@@ -767,8 +771,12 @@ impl Engine {
         if runs.is_empty() {
             return String::new();
         }
-        let pa = resolve_text_position(&runs, font, a);
-        let pf = resolve_text_position(&runs, font, f);
+        let fonts = Fonts {
+            system: font,
+            faces: self.active_fonts.as_ref().unwrap_or(&self.font_faces),
+        };
+        let pa = resolve_text_position(&runs, &fonts, a);
+        let pf = resolve_text_position(&runs, &fonts, f);
         // Order start <= end in (run, char) linear order.
         let (start, end) = if pa <= pf { (pa, pf) } else { (pf, pa) };
         if start == end {

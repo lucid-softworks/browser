@@ -10,6 +10,18 @@ pub(super) struct OutlineFont {
     key: CacheKey,
     offset: u32,
     charmap: swash::proxy::CharmapProxy,
+    has_kern_table: bool,
+    has_gpos: bool,
+    units_per_em: f32,
+    pairs: std::sync::Mutex<PairKerning>,
+}
+
+#[derive(Default)]
+struct PairKerning {
+    /// Font units by weight and character pair.
+    units: std::collections::HashMap<(u16, char, char), f32>,
+    /// Keeps the lookups it prepares for the font between pairs.
+    shaper: swash::shape::ShapeContext,
 }
 
 /// Cache only the last face in this run. A different Unicode subset can
@@ -27,7 +39,18 @@ impl OutlineFont {
 
     fn from_data(bytes: std::borrow::Cow<'static, [u8]>) -> Option<Self> {
         let font = FontRef::from_index(&bytes, 0)?;
+        let tables = skrifa::FontRef::from_index(&bytes, 0).ok();
+        let has = |tag: &[u8; 4]| {
+            let tag = skrifa::Tag::new(tag);
+            tables
+                .as_ref()
+                .is_some_and(|font| font.table_data(tag).is_some())
+        };
         Some(Self {
+            has_kern_table: has(b"kern"),
+            has_gpos: has(b"GPOS"),
+            units_per_em: font.metrics(&[]).units_per_em.max(1).into(),
+            pairs: Default::default(),
             key: font.key,
             offset: font.offset,
             charmap: Charmap::from_font(&font).proxy(),
@@ -92,9 +115,65 @@ impl OutlineFont {
             })
     }
 
-    pub(super) fn has_kern_table(&self) -> bool {
-        skrifa::FontRef::from_index(&self.bytes, 0)
-            .is_ok_and(|font| font.table_data(skrifa::Tag::new(b"kern")).is_some())
+    /// The GPOS adjustment between two characters. Pairs repeat constantly in text, so shape each
+    /// one once.
+    pub(super) fn pair_kerning(&self, left: char, right: char, px: f32, weight: f32) -> f32 {
+        if !self.has_gpos && !self.has_kern_table {
+            return 0.;
+        }
+        let scale = px / self.units_per_em;
+        let key = (weight as u16, left, right);
+        let mut pairs = self.pairs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(units) = pairs.units.get(&key) {
+            return units * scale;
+        }
+        // Bound pages that mix many scripts or interpolate weights.
+        if pairs.units.len() >= 16 * 1024 {
+            pairs.units.clear();
+        }
+        let units = self.shape_pair(&mut pairs.shaper, left, right, weight);
+        pairs.units.insert(key, units);
+        units * scale
+    }
+
+    fn shape_pair(
+        &self,
+        context: &mut swash::shape::ShapeContext,
+        left: char,
+        right: char,
+        weight: f32,
+    ) -> f32 {
+        use swash::text::{Codepoint, Script};
+        let script = [left, right]
+            .map(|ch| ch.script())
+            .into_iter()
+            .find(|s| !matches!(s, Script::Common | Script::Inherited))
+            .unwrap_or(Script::Latin);
+        // Without a size the shaper reports font units. Ligatures would hide the pair.
+        let mut shaper = context
+            .builder(self.font_ref())
+            .script(script)
+            .variations([("wght", weight)])
+            .features([("kern", 1), ("liga", 0), ("clig", 0), ("calt", 0)])
+            .build();
+        let mut text = [0; 8];
+        let split = left.encode_utf8(&mut text).len();
+        let end = split + right.encode_utf8(&mut text[split..]).len();
+        shaper.add_str(std::str::from_utf8(&text[..end]).unwrap_or_default());
+        let coords: Vec<i16> = shaper.normalized_coords().to_vec();
+        let metrics = self.font_ref().glyph_metrics(&coords);
+        let (mut kerning, mut glyphs) = (0., 0);
+        shaper.shape_with(|cluster| {
+            for glyph in cluster.glyphs {
+                kerning += glyph.advance - metrics.advance_width(glyph.id);
+                glyphs += 1;
+            }
+        });
+        if glyphs == 2 {
+            kerning
+        } else {
+            0.
+        }
     }
 
     pub(super) fn glyph_bounds(&self, id: u16, px: f32) -> Option<fontdue::OutlineBounds> {
