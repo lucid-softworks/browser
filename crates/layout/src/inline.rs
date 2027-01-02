@@ -485,7 +485,9 @@ pub(crate) fn layout_inline_children(
         // Max-content sizing and line filling add fractional edges in different
         // orders. Allow for floating-point roundoff at an exact fit.
         let overflow = cursor_x + space_w + group.map_or(w, |&(width, _)| width) - line_avail;
-        if can_wrap && !cur.is_empty() && (move_word || overflow > f32::EPSILON * line_avail) {
+        // A track assembled from fractional sizes can lose a few ulps
+        // when adding its parts and subtracting borders and padding.
+        if can_wrap && !cur.is_empty() && (move_word || overflow > 4. * f32::EPSILON * line_avail) {
             lines.push(PlacedLine {
                 atomic_start: None,
                 last_break: std::mem::take(&mut last_break),

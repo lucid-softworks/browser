@@ -1175,7 +1175,15 @@ fn subgrid_row_edges(
         };
         above + below
     };
-    let mut sizes: Vec<_> = (0..count).map(extra).collect();
+    // Gutter differences apply to items. Empty rows receive only the
+    // outside decorations, even when the subgrid has a larger gap.
+    let mut sizes = vec![0f32; count];
+    // A single row carries both outer edges. Nested placeholders also
+    // propagate the difference in gutters through each shared boundary.
+    if count == 1 || nested_grid {
+        sizes[0] = extra(0);
+        sizes[count - 1] = extra(count - 1);
+    }
     // A smaller gutter can reduce a descendant's contribution, but
     // the subgrid still contributes its own outside decorations.
     sizes[0] = sizes[0].max(d.padding.top + d.border.top + d.margin.top);
@@ -5365,8 +5373,14 @@ pub(crate) fn layout_grid(
         .or(flex_extent)
         .filter(|_| !ratio_minimum)
         .unwrap_or_else(|| {
-            let natural =
-                row_heights.iter().sum::<f32>() + cs.row_gap * gap_count(&row_tmpl) as f32;
+            // An empty row-lane container has no in-flow items to
+            // establish its automatic block size. Keep the repeated
+            // tracks for grid geometry even if they overflow that size.
+            let natural = if row_lanes && placed.is_empty() {
+                0.
+            } else {
+                row_heights.iter().sum::<f32>() + cs.row_gap * gap_count(&row_tmpl) as f32
+            };
             let height = natural.max(container_h.unwrap_or_default());
             clamp_height(boxx, height, containing_height, styles)
         });
@@ -5602,7 +5616,7 @@ pub(crate) fn layout_grid(
                 .is_some_and(|p| p.repeat.is_some())))
         && (cs.width_min_content || cs.width_max_content)
         || repacked
-        || (row_lanes && auto_block_width))
+        || (row_lanes && (auto_block_width || cs.width_min_content)))
         && !cs.contain_width
         && !subgrid[0]
     {
@@ -7777,9 +7791,29 @@ pub(crate) fn resolve_row_heights(
                         }
                         continue;
                     }
+                    // An indefinite auto row accommodates an orthogonal
+                    // item's max-content inline extent before it wraps.
+                    let available = if container_h.is_none()
+                        && matches!(tracks[r + i], style::TrackSize::Auto)
+                        && item
+                            .children
+                            .iter()
+                            .all(|c| matches!(c.content, BoxContent::Text(_)))
+                    {
+                        crate::intrinsic::intrinsic_line_width(
+                            &item.children,
+                            item,
+                            styles,
+                            measurer,
+                            0.,
+                            false,
+                        )
+                    } else {
+                        0.
+                    };
                     let size = clamp_height(
                         item,
-                        fit_vertical_text(item, 0., styles, measurer)
+                        fit_vertical_text(item, available, styles, measurer)
                             .unwrap_or_else(|| intrinsic_cross_height(item, styles, measurer)),
                         0.,
                         styles,
@@ -7843,10 +7877,28 @@ pub(crate) fn resolve_row_heights(
                 let names = row_names(sub, r..r + span);
                 let mut lane_minimum = 0f32;
                 let mut cursor = 0;
+                // Standalone columns grow to fit definite placements and
+                // the widest automatic span before row auto-placement.
                 let columns = child
                     .subgrid_columns
                     .as_ref()
-                    .map_or_else(|| sub.grid_template_columns.len(), |axis| axis.sizes.len())
+                    .map_or_else(
+                        || {
+                            let explicit = sub.grid_template_columns.len();
+                            child
+                                .children
+                                .iter()
+                                .filter(|c| !is_out_of_flow(c, styles))
+                                .fold(explicit, |count, item| {
+                                    let (start, width) = placement_to_cell(
+                                        style_of(item, styles).and_then(|s| s.grid_column),
+                                        explicit,
+                                    );
+                                    count.max(start.unwrap_or(0) + width)
+                                })
+                        },
+                        |axis| axis.sizes.len(),
+                    )
                     .max(1);
                 let mut flow = GridFlow {
                     minor_count: columns,
