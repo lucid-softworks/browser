@@ -1837,12 +1837,21 @@ pub(crate) fn layout_grid(
         }
     }
     let mut content = boxx.dimensions.content;
+    let gutters = if boxx.style.clips_overflow {
+        cs.scrollbar_gutters(false, boxx.style.auto_scrollbar)
+    } else {
+        style::Edges::default()
+    };
     let container_h = assigned_height
         .or_else(|| explicit_height(boxx, styles))
         .or_else(|| {
             cs.contain_intrinsic_height
                 .filter(|_| cs.contain_height && cs.height_pct.is_none())
         })
+        // Track sizing uses the scrollport. An assigned height still
+        // includes the horizontal scrollbar, whereas content.height
+        // has already been inset by the parent formatting context.
+        .map(|height| (height - gutters.top - gutters.bottom).max(0.))
         .or_else(|| (cs.height_pct.is_some() && content.height > 0.).then_some(content.height));
     // The sizing passes operate in physical x/y coordinates. Map logical
     // tracks and placements at the boundary, then restore CSSOM axis order.
@@ -1888,8 +1897,8 @@ pub(crate) fn layout_grid(
         consume_subgrid_edges(
             &mut heights,
             reversed_axis(&cs, false),
-            d.padding.top + d.border.top + d.margin.top,
-            d.padding.bottom + d.border.bottom + d.margin.bottom,
+            d.padding.top + d.border.top + d.margin.top + gutters.top,
+            d.padding.bottom + d.border.bottom + d.margin.bottom + gutters.bottom,
         );
         let corrections = subgrid_gap(
             &mut heights,
@@ -1906,12 +1915,12 @@ pub(crate) fn layout_grid(
             let n = inherited_baselines.len();
             for (i, [first, last]) in inherited_baselines.iter_mut().enumerate() {
                 *first -= if i == 0 {
-                    d.padding.top + d.border.top + d.margin.top
+                    d.padding.top + d.border.top + d.margin.top + gutters.top
                 } else {
                     half
                 };
                 *last -= if i + 1 == n {
-                    d.padding.bottom + d.border.bottom + d.margin.bottom
+                    d.padding.bottom + d.border.bottom + d.margin.bottom + gutters.bottom
                 } else {
                     half
                 };
@@ -1941,13 +1950,13 @@ pub(crate) fn layout_grid(
         inherited_x = names;
         add_local_names(&mut inherited_x, &cs, !vertical);
         // The outer lines coincide with the parent's. Consume the item's
-        // padding, borders and margins at the two outside edges only.
+        // padding, borders, margins and scrollbars at the outside edges.
         let d = &boxx.dimensions;
         consume_subgrid_edges(
             &mut widths,
             reversed_axis(&cs, true),
-            d.padding.left + d.border.left + d.margin.left,
-            d.padding.right + d.border.right + d.margin.right,
+            d.padding.left + d.border.left + d.margin.left + gutters.left,
+            d.padding.right + d.border.right + d.margin.right + gutters.right,
         );
         x_corrections = subgrid_gap(
             &mut widths,
@@ -1965,12 +1974,12 @@ pub(crate) fn layout_grid(
                     i
                 };
                 *left -= if physical == 0 {
-                    d.margin.left + d.border.left + d.padding.left
+                    d.margin.left + gutters.left + d.border.left + d.padding.left
                 } else {
                     half
                 };
                 *right -= if physical + 1 == n {
-                    d.margin.right + d.border.right + d.padding.right
+                    d.margin.right + gutters.right + d.border.right + d.padding.right
                 } else {
                     half
                 };
@@ -3275,6 +3284,11 @@ pub(crate) fn layout_grid(
                 widths.iter().sum::<f32>() + s.column_gap * widths.len().saturating_sub(1) as f32
             });
             let d = &sub.dimensions;
+            // The standalone columns occupy the scrollport. Reserve
+            // its gutters before assigning the subgrid's packing width.
+            let gutter = s.scrollbar_gutters(false, sub.style.auto_scrollbar);
+            let reserved = gutter.left + gutter.right;
+            let width = width + reserved;
             // The initial lane packing pass cannot see how the shared
             // rows constrain auto-placement in the standalone columns.
             // Use their measured width when packing the final positions.
@@ -3301,8 +3315,8 @@ pub(crate) fn layout_grid(
                         && !cs.width_max_content
                         && !s.width_max_content
                     {
-                        let minimum =
-                            intrinsic_columns(sub, s, styles, measurer, true).unwrap_or(width);
+                        let minimum = intrinsic_columns(sub, s, styles, measurer, true)
+                            .map_or(width, |min| min + reserved);
                         width.min(available.max(minimum))
                     } else {
                         width
@@ -4910,6 +4924,7 @@ pub(crate) fn layout_grid(
 
     // On the stacking axis the packed lanes form one alignment subject.
     // Packing already measures from the opposite edge for fill-reverse.
+    let mut packed_end = 0.;
     let lane_shift = if row_lanes {
         let free = content.width - lane_width;
         let alignment = match cs.justify_content_css.as_str() {
@@ -4920,6 +4935,7 @@ pub(crate) fn layout_grid(
         };
         let (lead, _) =
             track_distribution(&[style::TrackSize::Px(lane_width)], free, alignment, rtl);
+        packed_end = lead + lane_width;
         let shift = lead - if fill_reverse { free } else { 0. };
         if rtl {
             -shift
@@ -5423,6 +5439,11 @@ pub(crate) fn layout_grid(
             };
             *baseline = Some(rect.x + distance - content.x);
         }
+    }
+    if row_lanes {
+        // There are no columns on the stacking axis. The furthest
+        // packed edge defines scrollable overflow including end padding.
+        geometry.track_end[usize::from(vertical)] = packed_end;
     }
     boxx.grid_geometry = Some(geometry);
 

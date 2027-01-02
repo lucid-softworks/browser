@@ -284,7 +284,7 @@ fn layout_flow(
                     changed = true;
                 }
             }
-            if !b.style.clips_overflow || b.children.is_empty() {
+            if !b.style.clips_overflow || (b.children.is_empty() && b.grid_geometry.is_none()) {
                 continue;
             }
             let Some((id, cs)) = b.node.and_then(|id| styles.get(&id).map(|s| (id, s))) else {
@@ -301,6 +301,14 @@ fn layout_flow(
             block::inset_scrollport(&mut port, gutter);
             if port.width <= 0. || port.height <= 0. {
                 continue;
+            }
+            // Grid areas contribute to scrollable overflow even when
+            // no item occupies the last track. Track ends are relative
+            // to the content edge and stored in logical axis order.
+            if let Some(grid) = &b.grid_geometry {
+                let [width, height] = grid.physical_track_end();
+                axes[0] |= width > port.width + 0.01;
+                axes[1] |= height > port.height + 0.01;
             }
             let (block, inline) = cs.writing_mode.start_edges(cs.direction);
             let reverse_x = [block, inline].contains(&style::EdgeSide::Right);
@@ -11743,6 +11751,20 @@ mod tests {
             let styles = style::cascade(&doc, &[]);
             let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
             assert_eq!(rect_of(&tree, grid).width, expected, "{item_style}");
+        }
+    }
+
+    #[test]
+    fn empty_grid_tracks_generate_scrollbars_in_both_writing_modes() {
+        for mode in ["horizontal-tb", "vertical-lr"] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "main");
+            let grid = doc.append_element(parent, "div");
+            set_attr(&mut doc, grid, "style", &format!("display:grid;overflow:auto;writing-mode:{mode};width:100px;height:100px;grid:150px / 160px"));
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let b = find_box(&tree, &|b| b.node == Some(grid)).unwrap();
+            assert_eq!(b.style.auto_scrollbar, [true, true], "{mode}");
         }
     }
 

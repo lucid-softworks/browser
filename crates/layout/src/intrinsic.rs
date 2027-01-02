@@ -261,6 +261,16 @@ pub(crate) fn intrinsic_width_for(
             w + edges
         };
     }
+    // Intrinsic widths include reserved scrollbar space. A definite
+    // width above already includes it within the specified box.
+    let edges = if boxx.style.clips_overflow {
+        style_of(boxx, styles).map_or(edges, |s| {
+            let gutters = s.scrollbar_gutters(false, boxx.style.auto_scrollbar);
+            edges + gutters.left + gutters.right
+        })
+    } else {
+        edges
+    };
     // With both a preferred column width and count, max-content must
     // accommodate all the columns and their intervening gutters.
     if let Some((cs, width, count)) = style_of(boxx, styles)

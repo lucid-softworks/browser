@@ -468,7 +468,12 @@ fn order_subtree(
     {
         let port = boxx.dimensions.padding_box();
         let edge = port.x + port.width;
-        let range = overflow_right(boxx, styles, edge, false) - edge;
+        // Include unoccupied grid tracks and end padding in the
+        // scroll range, even if the last item ends before the track.
+        let track_overflow = boxx.grid_geometry.as_ref().map_or(0., |grid| {
+            grid.physical_track_end()[0] - boxx.dimensions.content.width
+        });
+        let range = (overflow_right(boxx, styles, edge, false) - edge).max(track_overflow);
         if let Some(extras) = boxx.style.extras.as_deref_mut() {
             extras.horizontal_scroll = (range > 1.).then_some((range, 0.));
         }
@@ -966,7 +971,7 @@ fn scaled_rects(
     let mut pending = vec![root];
     while let Some(b) = pending.pop() {
         pending.extend(b.children.iter());
-        if !b.style.clips_overflow || b.children.is_empty() {
+        if !b.style.clips_overflow || (b.children.is_empty() && b.grid_geometry.is_none()) {
             continue;
         }
         let Some(owner) = b.node.or_else(|| b.style.extras.as_deref()?.scroll_owner) else {

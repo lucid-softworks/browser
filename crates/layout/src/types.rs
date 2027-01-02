@@ -91,6 +91,17 @@ pub struct GridGeometry {
     pub direction: style::Direction,
 }
 
+impl GridGeometry {
+    pub(crate) fn physical_track_end(&self) -> [f32; 2] {
+        let [inline, block] = self.track_end;
+        if self.writing_mode == style::WritingMode::HorizontalTb {
+            [inline, block]
+        } else {
+            [block, inline]
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ImageFit {
     Natural,

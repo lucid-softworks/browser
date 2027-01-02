@@ -1009,7 +1009,14 @@ fn layout_block_beside_floats(
     if gutter != style::Edges::default() {
         boxx.dimensions.content.x = x;
         boxx.dimensions.content.y = y;
-        boxx.dimensions.content.width = content_width;
+        // Vertical grids can determine their auto block size only
+        // after sizing rows. Preserve that result when restoring the
+        // outer dimensions of the scroll container.
+        if explicit_w.is_none() && boxx.style.vertical_flow && boxx.grid_geometry.is_some() {
+            boxx.dimensions.content.width += gutter.left + gutter.right;
+        } else {
+            boxx.dimensions.content.width = content_width;
+        }
         boxx.dimensions.content.height = definite_content_h.unwrap_or(0.);
     }
     let content_height = content_height + gutter.top + gutter.bottom;
