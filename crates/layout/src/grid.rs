@@ -3814,7 +3814,9 @@ pub(crate) fn layout_grid(
                 }
                 let child = &boxx.children[p.idx];
                 let s = style_of(child, styles);
-                if s.is_some_and(|c| shares_grid_axis(c, true)) {
+                if s.is_some_and(|c| {
+                    shares_grid_axis(c, c.writing_mode == style::WritingMode::HorizontalTb)
+                }) {
                     continue;
                 }
                 let m = child.dimensions.margin;
