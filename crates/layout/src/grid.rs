@@ -821,7 +821,13 @@ fn subgrid_column_sizes(
                 };
                 for start in starts {
                     let i = start + offset;
-                    let edge = extra(i);
+                    // A single-track subgrid can inherit either outside
+                    // edge at every candidate placement.
+                    let edge = if any_lane && span == 1 {
+                        largest
+                    } else {
+                        extra(i)
+                    };
                     sizes[i].0 = sizes[i].0.max(min + edge);
                     sizes[i].1 = sizes[i].1.max(max + edge);
                 }
