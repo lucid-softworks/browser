@@ -2852,6 +2852,28 @@ pub(crate) fn layout_grid(
     let track_reverse = cs.grid_lanes && direction.contains("track-reverse");
     let fill_reverse = cs.grid_lanes && direction.contains("fill-reverse");
     let num_rows = explicit_rows.len().max(1);
+    let shared_row_names = |cs: &style::ComputedStyle, sub: &style::ComputedStyle, range| {
+        let ambiguous = row_lanes && placement_to_cell(y_placement(sub), num_rows).0.is_none();
+        let mut names = inherited_names(
+            &y_names,
+            cs.grid_areas.as_deref(),
+            vertical,
+            before_rows,
+            range,
+            ambiguous,
+        );
+        // A change in inline direction reverses the inherited lane name
+        // sequence before local names are merged. Keep physical row
+        // sizes and baseline offsets in their original order.
+        if row_lanes
+            && !vertical
+            && sub.writing_mode == style::WritingMode::HorizontalTb
+            && sub.used_direction() != cs.used_direction()
+        {
+            names.reverse();
+        }
+        names
+    };
 
     // Row heights: resolve explicit row tracks; for auto/implicit rows use a content estimate.
     let row_template = if explicit_rows.is_empty() {
@@ -4764,14 +4786,7 @@ pub(crate) fn layout_grid(
                     baselines: Vec::new(),
                     sizes: vec![0.; end_row - p.row],
                     gap: cs.row_gap,
-                    names: inherited_names(
-                        &y_names,
-                        cs.grid_areas.as_deref(),
-                        vertical,
-                        before_rows,
-                        p.row..end_row,
-                        row_lanes && placement_to_cell(y_placement(&ccs), num_rows).0.is_none(),
-                    ),
+                    names: shared_row_names(&cs, &ccs, p.row..end_row),
                     reversed: reversed_axis(&cs, false),
                 }));
             }
@@ -5225,16 +5240,7 @@ pub(crate) fn layout_grid(
             &subgrid_heights,
             ctx.min_content_height,
             |sub, range| {
-                let ambiguous =
-                    row_lanes && placement_to_cell(y_placement(sub), num_rows).0.is_none();
-                let mut names = inherited_names(
-                    &y_names,
-                    cs.grid_areas.as_deref(),
-                    vertical,
-                    before_rows,
-                    range,
-                    ambiguous,
-                );
+                let mut names = shared_row_names(cs, sub, range);
                 if reversed_axis(sub, false) != reversed_axis(cs, false) {
                     names.reverse();
                 }
@@ -6257,14 +6263,7 @@ pub(crate) fn layout_grid(
                 },
                 sizes: row_heights[p.row..end_row].to_vec(),
                 gap: cs.row_gap,
-                names: inherited_names(
-                    &y_names,
-                    cs.grid_areas.as_deref(),
-                    vertical,
-                    before_rows,
-                    p.row..end_row,
-                    row_lanes && placement_to_cell(y_placement(&ccs), num_rows).0.is_none(),
-                ),
+                names: shared_row_names(&cs, &ccs, p.row..end_row),
                 reversed: reversed_axis(&cs, false),
             }));
         }
