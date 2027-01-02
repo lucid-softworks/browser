@@ -2715,7 +2715,22 @@ fn collect_inline_items(
                             + m.right;
                     preferred.min(cb_width.max(minimum))
                 } else if preferred > cb_width
-                    && display_of(&child, styles) == style::Display::InlineBlock
+                    && (display_of(&child, styles) == style::Display::InlineBlock
+                        || style_of(&child, styles).is_some_and(|s| {
+                            // A single automatic grid column can shrink to the
+                            // longest unbreakable run just like an inline block.
+                            s.display == style::Display::InlineGrid
+                                && !s.width_max_content
+                                && s.grid_template_columns.is_empty()
+                                && s.grid_auto_columns
+                                    .iter()
+                                    .all(|t| *t == style::TrackSize::Auto)
+                                && !s.grid_lanes
+                                && !s
+                                    .extra_properties
+                                    .get("grid-auto-flow")
+                                    .is_some_and(|v| v.starts_with("column"))
+                        }))
                 {
                     let minimum = crate::table::cell_min_content_width(&child, styles, measurer)
                         + m.left
