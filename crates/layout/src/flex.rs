@@ -1479,26 +1479,31 @@ pub(crate) fn flex_item_baseline(
             // order, so flip there, exactly as the single-line baseline did.
             // A row flex container exports the shared baseline of the
             // participating items on the selected line when one exists.
-            let participant = line.iter().copied().find(|child| {
-                is_row
-                    && style_of(child, styles).is_some_and(|s| {
-                        let align = if s.align_self == style::AlignSelf::Auto {
-                            bcs.map_or(style::AlignSelf::Auto, |parent| {
-                                align_items_to_self(parent.align_items)
-                            })
-                        } else {
-                            s.align_self
-                        };
-                        !s.margin_auto[0]
-                            && !s.margin_auto[2]
-                            && align
-                                == if last {
-                                    style::AlignSelf::LastBaseline
-                                } else {
-                                    style::AlignSelf::Baseline
-                                }
-                    })
-            });
+            let participant = |want_last| {
+                line.iter().copied().find(|child| {
+                    is_row
+                        && style_of(child, styles).is_some_and(|s| {
+                            let align = if s.align_self == style::AlignSelf::Auto {
+                                bcs.map_or(style::AlignSelf::Auto, |parent| {
+                                    align_items_to_self(parent.align_items)
+                                })
+                            } else {
+                                s.align_self
+                            };
+                            !s.margin_auto[0]
+                                && !s.margin_auto[2]
+                                && align
+                                    == if want_last {
+                                        style::AlignSelf::LastBaseline
+                                    } else {
+                                        style::AlignSelf::Baseline
+                                    }
+                        })
+                })
+            };
+            // If only the opposite sharing group participates, its
+            // aligned item still supplies the line's baseline.
+            let participant = participant(last).or_else(|| participant(!last));
             if participant.is_some() {
                 participant
             } else if last ^ main_rev {

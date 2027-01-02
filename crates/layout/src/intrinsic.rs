@@ -1017,6 +1017,8 @@ pub(crate) fn vertical_atomic_metrics(
     };
     let mut lines = Vec::new();
     let mut used = 0.;
+    let mut shared = None;
+    let main_gap = if row { cs.column_gap } else { cs.row_gap };
     let mut cross = 0f32;
     let mut first = None;
     let mut last = 0.;
@@ -1031,29 +1033,58 @@ pub(crate) fn vertical_atomic_metrics(
             w
         };
         if let Some(start) = first {
-            if limit.is_some_and(|size| used + main > size) {
-                lines.push((used, cross, start, last));
+            if limit.is_some_and(|size| used + main_gap + main > size) {
+                lines.push((used, cross, start, last, shared.take()));
                 used = 0.;
                 cross = 0.;
                 first = None;
+            } else {
+                used += main_gap;
             }
         }
         first.get_or_insert(w);
         last = w;
         used += main;
-        cross = cross.max(w);
+        let margin = item.dimensions.margin;
+        let outer = w + margin.left + margin.right;
+        cross = cross.max(outer);
+        let s = style_of(item, styles)?;
+        let align = if s.align_self == style::AlignSelf::Auto {
+            crate::flex::align_items_to_self(cs.align_items)
+        } else {
+            s.align_self
+        };
+        if row
+            && matches!(
+                align,
+                style::AlignSelf::Baseline | style::AlignSelf::LastBaseline
+            )
+            && !s.margin_auto[1]
+            && !s.margin_auto[3]
+        {
+            let start = if cs.writing_mode.block_reversed() {
+                margin.right
+            } else {
+                margin.left
+            };
+            shared = Some(start + w / 2.);
+        }
     }
-    lines.push((used, cross, first?, last));
+    lines.push((used, cross, first?, last, shared));
     if cs.flex_wrap == style::FlexWrap::WrapReverse {
         lines.reverse();
     }
-    let (used, _first_line, start, end) = lines[0];
-    let (last_used, last_line, last_start, last_end) = *lines.last()?;
+    let (used, _first_line, start, end, first_shared) = lines[0];
+    let (last_used, last_line, last_start, last_end, last_shared) = *lines.last()?;
     let a = if reverse { end } else { start };
     let b = if reverse { last_start } else { last_end };
     if row {
-        let width = lines.iter().map(|l| l.1).sum();
-        Some((width, a / 2., last_line - b / 2.))
+        let width = lines.iter().map(|l| l.1).sum::<f32>() + cs.row_gap * (lines.len() - 1) as f32;
+        Some((
+            width,
+            first_shared.unwrap_or(a / 2.),
+            last_line - last_shared.unwrap_or(b / 2.),
+        ))
     } else {
         let width = cs
             .width
