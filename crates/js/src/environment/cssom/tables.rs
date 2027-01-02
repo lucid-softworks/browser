@@ -212,6 +212,7 @@ pub(super) const KNOWN_PROPERTIES: &[&str] = &[
     "-webkit-line-clamp",
     "-webkit-mask",
     "-webkit-mask-image",
+    "-webkit-text-orientation",
     "accent-color",
     "align-content",
     "align-items",

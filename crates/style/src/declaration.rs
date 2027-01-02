@@ -3458,7 +3458,7 @@ pub(crate) fn apply_declaration(
                 .extra_properties
                 .insert("baseline-source".into(), value.into());
         }
-        "text-orientation" => {
+        "text-orientation" | "-webkit-text-orientation" => {
             style.text_orientation = match val.trim().to_ascii_lowercase().as_str() {
                 "inherit" | "unset" => parent.text_orientation,
                 "mixed" | "initial" => TextOrientation::Mixed,

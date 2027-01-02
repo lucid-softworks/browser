@@ -790,7 +790,7 @@ impl ComputedStyle {
                 Direction::Ltr => "ltr".to_string(),
                 Direction::Rtl => "rtl".to_string(),
             },
-            "text-orientation" => match self.text_orientation {
+            "text-orientation" | "-webkit-text-orientation" => match self.text_orientation {
                 TextOrientation::Mixed => "mixed",
                 TextOrientation::Upright => "upright",
                 TextOrientation::Sideways => "sideways",

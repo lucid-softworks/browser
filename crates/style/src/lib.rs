@@ -456,6 +456,21 @@ mod tests {
     }
 
     #[test]
+    fn prefixed_text_orientation_inherits_and_cascades_with_unprefixed_values() {
+        let doc = html::parse(
+            r#"<div style="-webkit-text-orientation:sideways">
+           <span></span>
+           <b style="-webkit-text-orientation:upright;text-orientation:mixed"></b>
+        </div>"#,
+        );
+        let map = cascade(&doc, &[]);
+        let span = &map[&elem(&doc, |e| e.tag == "span")];
+        assert_eq!(span.get_property("text-orientation"), "sideways");
+        let b = &map[&elem(&doc, |e| e.tag == "b")];
+        assert_eq!(b.get_property("-webkit-text-orientation"), "mixed");
+    }
+
+    #[test]
     fn writing_modes_inherit_reset_and_validate_digit_counts() {
         let doc = html::parse(
             r#"<div style="writing-mode:vertical-rl;text-orientation:sideways-right;text-combine-upright:digits calc(1 + 2)">
