@@ -3451,6 +3451,11 @@ pub(crate) fn compute_element_style<'a>(
     {
         style.border_radius = 3.;
     }
+    // Single-line input controls pan their value internally. Author
+    // overflow does not turn their outer box into a scrollbar widget.
+    if el.tag == "input" {
+        style.overflow_scrollport = false;
+    }
     if el.tag == "select" {
         if let Some(rows) = doc.list_box_rows(node_id) {
             let row_height = style.font_size.ceil() + 2.;
