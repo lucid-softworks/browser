@@ -464,7 +464,16 @@ fn grid_item_width(
     } else if cs.width_max_content {
         intrinsic_width(child, styles, measurer) - edges
     } else if cs.width_min_content {
-        crate::table::cell_min_content_width(child, styles, measurer) - edges
+        // The contents of a fixed grid track can overflow without
+        // increasing the grid item's intrinsic minimum.
+        if matches!(
+            cs.display,
+            style::Display::Grid | style::Display::InlineGrid
+        ) {
+            intrinsic_width_for(child, styles, measurer, true) - edges
+        } else {
+            crate::table::cell_min_content_width(child, styles, measurer) - edges
+        }
     } else if cs.width_fit_content
         || auto_margin
         || !matches!(
