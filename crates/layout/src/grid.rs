@@ -4046,16 +4046,26 @@ pub(crate) fn layout_grid(
         col_widths.iter().sum::<f32>() + cs.column_gap * gap_count(&col_tracks) as f32;
     // Placement can create fixed implicit columns after shrink-to-fit
     // measurement. Include those columns in the used intrinsic width.
-    let implicit_fixed = (before_cols > 0 || num_cols > col_start)
+    let implicit_fixed = (before_cols > 0
+        || num_cols > col_start
+        || cs
+            .grid_template_columns
+            .iter()
+            .any(|track| matches!(track, style::TrackSize::AutoCapped(_))))
         && cs.width.is_none()
         && cs.width_pct.is_none()
         && (cs.float != style::Float::None
             || cs.width_fit_content
             || cs.display == style::Display::InlineGrid
             || (is_out_of_flow(boxx, styles) && (cs.left.is_none() || cs.right.is_none())))
-        && col_tracks
-            .iter()
-            .all(|t| matches!(t, style::TrackSize::Px(_) | style::TrackSize::Collapsed));
+        && col_tracks.iter().all(|t| {
+            matches!(
+                t,
+                style::TrackSize::Px(_)
+                    | style::TrackSize::AutoCapped(_)
+                    | style::TrackSize::Collapsed
+            )
+        });
     // Spanning items in column flow can create additional intrinsic
     // columns that weren't available to the shrink-to-fit estimate.
     let implicit_growth = column_flow
