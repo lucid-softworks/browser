@@ -2845,6 +2845,43 @@ mod tests {
     }
 
     #[test]
+    fn indexeddb_binary_cursor_update_result_is_independent_of_position() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const req = indexedDB.open("binary-update");
+            req.onupgradeneeded = () => {
+                const store = req.result.createObjectStore("items", {keyPath: "id"});
+                const index = store.createIndex("byTag", "tag");
+                for (const n of [1, 2]) {
+                    store.add({id: [new Uint8Array([n])], tag: new Uint8Array([3])});
+                }
+                const read = index.openCursor();
+                read.onsuccess = () => {
+                    const cursor = read.result;
+                    if (!cursor) return;
+                    const id = new Uint8Array(cursor.primaryKey[0])[0];
+                    console.log("visited " + id);
+                    if (id !== 1) return;
+                    const update = cursor.update(cursor.value);
+                    update.onsuccess = () => {
+                        const key = new Uint8Array(update.result[0]);
+                        console.log("updated " + key[0]);
+                        key.fill(255);
+                        cursor.continue();
+                    };
+                };
+            };
+            "#,
+        );
+        assert_eq!(
+            out.console,
+            ["visited 1", "updated 1", "visited 2"],
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn indexeddb_reverse_index_cursor_and_request_errors() {
         let out = env_eval(
             "https://example.com/",

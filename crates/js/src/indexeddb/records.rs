@@ -52,7 +52,9 @@ impl Db<'_> {
                 if op == "delete" {
                     a = pk;
                 } else {
-                    b = pk;
+                    // write() exposes this key as update.result. Keep the
+                    // cursor's private position independent of that result.
+                    b = self.copy(&pk)?;
                 }
                 self.get(obj, "source")?
             } else {
