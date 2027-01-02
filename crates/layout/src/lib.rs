@@ -11509,6 +11509,30 @@ mod tests {
     }
 
     #[test]
+    fn oversized_subgrid_gaps_do_not_displace_later_lines() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        let sub = doc.append_element(grid, "div");
+        let item = doc.append_element(sub, "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;grid-template-columns:repeat(3, 80px)",
+        );
+        set_attr(
+            &mut doc,
+            sub,
+            "style",
+            "display:grid;grid-template-columns:subgrid;grid-column:span 3;column-gap:200px",
+        );
+        set_attr(&mut doc, item, "style", "grid-column:3;width:10px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, item).x - rect_of(&tree, grid).x, 260.);
+    }
+
+    #[test]
     fn subgrid_gap_keeps_parent_line_centers() {
         for (gap, x, width) in [
             ("normal", 132., 108.),

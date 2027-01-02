@@ -693,7 +693,15 @@ fn subgrid_column_sizes(
         group[1] -= right;
     }
     let mut sizes: Vec<_> = (0..count)
-        .map(|i| (extra(i).max(0.), extra(i).max(0.)))
+        .map(|i| {
+            // Empty tracks still carry the subgrid's outside decoration.
+            // Gutter differences are contributed by items at internal edges.
+            let [left, right] = offsets(i);
+            let physical = if reversed { count - i - 1 } else { i };
+            let decorated = (physical == 0 && left != 0.) || (physical + 1 == count && right != 0.);
+            let edge = if decorated { left + right } else { 0. };
+            (edge.max(0.), edge.max(0.))
+        })
         .collect();
     let largest = (0..count).map(extra).fold(f32::NEG_INFINITY, f32::max);
     let mut cursor = 0;
@@ -772,10 +780,19 @@ fn subgrid_column_sizes(
                 contributions.reverse();
             }
             for (offset, (min, max)) in contributions.into_iter().enumerate() {
-                let i = local + offset;
-                let edge = extra(i);
-                sizes[i].0 = sizes[i].0.max(min + edge);
-                sizes[i].1 = sizes[i].1.max(max + edge);
+                // An auto-placed nested subgrid can occupy any lane.
+                // Include the outer edge adjustment at each possible start.
+                let starts = if any_lane {
+                    0..=count - span
+                } else {
+                    local..=local
+                };
+                for start in starts {
+                    let i = start + offset;
+                    let edge = extra(i);
+                    sizes[i].0 = sizes[i].0.max(min + edge);
+                    sizes[i].1 = sizes[i].1.max(max + edge);
+                }
             }
             continue;
         }
@@ -937,15 +954,40 @@ fn consume_subgrid_edges(tracks: &mut [f32], reversed: bool, start: f32, end: f3
 
 // A subgrid shares line centers with the parent. Different gutter widths
 // change the usable size on each side of each internal line.
-fn subgrid_gap(tracks: &mut [f32], parent: f32, own: &mut f32, specified: bool) {
+fn subgrid_gap(tracks: &mut [f32], parent: f32, own: &mut f32, specified: bool) -> Vec<f32> {
     if !specified {
         *own = parent;
-        return;
+        return Vec::new();
     }
     let half = (parent - *own) / 2.;
-    for line in 1..tracks.len() {
-        tracks[line - 1] = (tracks[line - 1] + half).max(0.);
-        tracks[line] = (tracks[line] + half).max(0.);
+    let count = tracks.len();
+    let mut corrections = Vec::new();
+    for (i, size) in tracks.iter_mut().enumerate() {
+        if i > 0 {
+            *size += half;
+        }
+        if i + 1 < count {
+            *size += half;
+        }
+        // An oversized gutter can consume a whole track. Its usable
+        // breadth is zero, but the following grid lines stay anchored
+        // to the parent. Keep the signed remainder for line placement.
+        if *size < 0. {
+            if corrections.is_empty() {
+                corrections.resize(count, 0.);
+            }
+            corrections[i] = *size;
+            *size = 0.;
+        }
+    }
+    corrections
+}
+
+fn adjust_subgrid_lines(lines: &mut [f32], corrections: &[f32]) {
+    let mut offset = 0.;
+    for (line, delta) in lines.iter_mut().skip(1).zip(corrections) {
+        offset += delta;
+        *line += offset;
     }
 }
 
@@ -1458,7 +1500,7 @@ fn standalone_width(
     rows[0] = (rows[0] - d.margin.top - d.border.top - d.padding.top).max(0.);
     rows[last] = (rows[last] - d.margin.bottom - d.border.bottom - d.padding.bottom).max(0.);
     let mut row_gap = cs.row_gap;
-    subgrid_gap(&mut rows, gap, &mut row_gap, cs.gap_fractions[0].is_some());
+    let _ = subgrid_gap(&mut rows, gap, &mut row_gap, cs.gap_fractions[0].is_some());
     let tracks = &cs.grid_template_columns;
     let mut cols = vec![0f32; tracks.len().max(1)];
     for (width, track) in cols.iter_mut().zip(tracks) {
@@ -1786,6 +1828,8 @@ pub(crate) fn layout_grid(
     .max(0.);
     cs.column_gap =
         (cs.column_gap + cs.gap_fractions[1].unwrap_or_default() * content.width).max(0.);
+    let mut x_corrections = Vec::new();
+    let mut y_corrections = Vec::new();
     let mut subgrid = [boxx.subgrid_columns.is_some(), boxx.subgrid_rows.is_some()];
     if vertical {
         subgrid.swap(0, 1);
@@ -1815,12 +1859,15 @@ pub(crate) fn layout_grid(
             d.padding.top + d.border.top + d.margin.top,
             d.padding.bottom + d.border.bottom + d.margin.bottom,
         );
-        subgrid_gap(
+        let corrections = subgrid_gap(
             &mut heights,
             gap,
             &mut cs.row_gap,
             cs.gap_fractions[0].is_some(),
         );
+        if !measuring {
+            y_corrections = corrections;
+        }
         if !vertical && !baselines.is_empty() {
             inherited_baselines = baselines;
             let half = (cs.row_gap - gap) / 2.;
@@ -1870,7 +1917,7 @@ pub(crate) fn layout_grid(
             d.padding.left + d.border.left + d.margin.left,
             d.padding.right + d.border.right + d.margin.right,
         );
-        subgrid_gap(
+        x_corrections = subgrid_gap(
             &mut widths,
             gap,
             &mut cs.column_gap,
@@ -3698,7 +3745,8 @@ pub(crate) fn layout_grid(
         )
     };
     cs.column_gap += distributed;
-    let col_x = track_offsets(&col_tracks, &col_widths, cs.column_gap, lead);
+    let mut col_x = track_offsets(&col_tracks, &col_widths, cs.column_gap, lead);
+    adjust_subgrid_lines(&mut col_x, &x_corrections);
 
     // Regular grids resolve widths inside a column span. Lane widths were
     // already resolved against the container during packing.
@@ -4487,7 +4535,8 @@ pub(crate) fn layout_grid(
         reverse_y,
     );
     cs.row_gap += distributed;
-    let row_y = track_offsets(&row_tmpl, &row_heights, cs.row_gap, lead);
+    let mut row_y = track_offsets(&row_tmpl, &row_heights, cs.row_gap, lead);
+    adjust_subgrid_lines(&mut row_y, &y_corrections);
 
     // Only now are intrinsic row sizes known. Repack in source order so
     // dense backfilling can compare actual track extents and later items
