@@ -412,6 +412,7 @@ impl<'a> Fonts<'a> {
                 && self.system.advance('i', 16.) != self.system.advance('W', 16.),
             fixed_pitch,
             kerning: true,
+            combined: false,
             alternates: Vec::new(),
             fallback: web.map_or(self.system, |face| face as &dyn GlyphRasterizer),
             web,
@@ -586,6 +587,35 @@ impl SystemFont {
     /// Pick the font to draw `ch` with: this face if it has the glyph, otherwise the first fallback
     /// font that does (so non-Latin text falls back to a broad-coverage face). Falls back to this
     /// face when nothing has the glyph (it then renders `.notdef`).
+    pub(crate) fn has_vertical_form(&self, ch: char) -> bool {
+        use swash::text::Codepoint;
+        let face = self.font_for(ch);
+        let Some(source) = face.outline.as_deref() else {
+            return false;
+        };
+        let id = face.lookup_glyph_index(ch);
+        let mut ctx = swash::shape::ShapeContext::new();
+        let mut shaper = ctx
+            .builder(source.font_ref())
+            .script(ch.script())
+            .features([("vert", 1u16), ("vrt2", 1u16)])
+            .build();
+        shaper.add_str(ch.encode_utf8(&mut [0; 4]));
+        let mut substituted = false;
+        shaper.shape_with(|cluster| substituted |= cluster.glyphs.iter().any(|g| g.id != id));
+        substituted
+    }
+
+    // A missing no-break space uses the primary face's space glyph.
+    // Keep the original code point through line breaking.
+    fn space_fallback(&self, ch: char) -> char {
+        if ch == '\u{a0}' && self.matching_face(ch).is_none() && self.matching_face(' ').is_some() {
+            ' '
+        } else {
+            ch
+        }
+    }
+
     fn font_for(&self, ch: char) -> &Face {
         if let Some(face) = self.matching_face(ch) {
             return &face.font;
@@ -674,7 +704,7 @@ impl GlyphRasterizer for SystemFont {
         spacing: f32,
         paint: Option<&mut dyn FnMut(f32, f32, GlyphBitmap)>,
     ) -> Option<f32> {
-        shaping::shape(self, text, px, weight, spacing, paint)
+        shaping::shape(self, text, px, weight, spacing, None, paint)
     }
 
     fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap> {
@@ -682,6 +712,7 @@ impl GlyphRasterizer for SystemFont {
     }
 
     fn rasterize_bold_offset(&self, ch: char, px: f32, dx: f32) -> Option<GlyphBitmap> {
+        let ch = self.space_fallback(ch);
         let face = self.font_for(ch);
         let outline = face.outline.as_deref()?;
         let id = face.lookup_glyph_index(ch);
@@ -690,6 +721,7 @@ impl GlyphRasterizer for SystemFont {
     }
 
     fn rasterize_offset(&self, ch: char, px: f32, dx: f32) -> Option<GlyphBitmap> {
+        let ch = self.space_fallback(ch);
         let face = self.font_for(ch);
         // Variable CFF2 collections can have valid cmap entries but no static outlines.
         if let Some((font, id)) = face.scaled_outline(ch) {
@@ -721,6 +753,7 @@ impl GlyphRasterizer for SystemFont {
     }
 
     fn advance(&self, ch: char, px: f32) -> f32 {
+        let ch = self.space_fallback(ch);
         let face = self.font_for(ch);
         if let Some((font, id)) = face.scaled_outline(ch) {
             return font.advance(id, px, 400., &Default::default());
@@ -735,6 +768,7 @@ pub(crate) struct RunFont<'a> {
     widen_bold: bool,
     fixed_pitch: bool,
     kerning: bool,
+    combined: bool,
     alternates: Vec<&'a SystemFont>,
     fallback: &'a dyn GlyphRasterizer,
     web: Option<&'a SystemFont>,
@@ -743,6 +777,11 @@ pub(crate) struct RunFont<'a> {
 }
 
 impl RunFont<'_> {
+    pub(crate) fn with_combination(mut self, combined: bool) -> Self {
+        self.combined = combined;
+        self
+    }
+
     pub(crate) fn with_kerning(mut self, enabled: bool) -> Self {
         self.kerning = enabled;
         self
@@ -809,6 +848,48 @@ impl RunFont<'_> {
     }
 }
 
+/// Area-average source coverage into each narrower pixel cell.
+fn compress_bitmap(mut glyph: GlyphBitmap, scale: f32) -> GlyphBitmap {
+    let width = (glyph.width as f32 * scale).ceil() as usize;
+    let mut coverage = vec![0; width * glyph.height];
+    for y in 0..glyph.height {
+        for x in 0..width {
+            let start = x as f32 / scale;
+            let end = (x + 1) as f32 / scale;
+            let mut sum = 0.;
+            for src in start as usize..(end.ceil() as usize).min(glyph.width) {
+                let weight = end.min((src + 1) as f32) - start.max(src as f32);
+                sum += weight * f32::from(glyph.coverage[y * glyph.width + src]);
+            }
+            coverage[y * width + x] = (sum * scale).round() as u8;
+        }
+    }
+    glyph.width = width;
+    glyph.left = (glyph.left as f32 * scale).round() as i32;
+    glyph.advance *= scale;
+    glyph.coverage = coverage;
+    glyph
+}
+
+#[test]
+fn text_combination_preserves_vertical_coverage_and_averages_columns() {
+    let glyph = GlyphBitmap {
+        left: -2,
+        top: -3,
+        width: 4,
+        height: 2,
+        advance: 4.,
+        coverage: vec![0, 255, 0, 0, 255, 255, 255, 0],
+    };
+    let small = compress_bitmap(glyph, 0.5);
+    assert_eq!(
+        (small.left, small.top, small.width, small.height),
+        (-1, -3, 2, 2)
+    );
+    assert_eq!(small.coverage, [128, 0, 255, 128]);
+    assert_eq!(small.advance, 2.);
+}
+
 impl GlyphRasterizer for RunFont<'_> {
     fn line_extents(&self, px: f32) -> Option<(f32, f32)> {
         if self.matched_family {
@@ -837,6 +918,52 @@ impl GlyphRasterizer for RunFont<'_> {
         spacing: f32,
         paint: Option<&mut dyn FnMut(f32, f32, GlyphBitmap)>,
     ) -> Option<f32> {
+        if self.combined && px > 0. {
+            let natural = text.chars().map(|ch| self.advance(ch, px)).sum::<f32>();
+            if natural > px {
+                if let Some(face) = self.web {
+                    for tag in ["hwid", "twid", "qwid"] {
+                        let width =
+                            shaping::shape(face, text, px, self.weight, 0., Some(tag), None);
+                        if let Some(width) = width.filter(|&w| w > 0. && w <= px + 0.01) {
+                            let offset = (px - width) * 0.5;
+                            if let Some(draw) = paint {
+                                shaping::shape(
+                                    face,
+                                    text,
+                                    px,
+                                    self.weight,
+                                    0.,
+                                    Some(tag),
+                                    Some(&mut |x, y, bitmap| draw(x + offset, y, bitmap)),
+                                );
+                            }
+                            return Some(px);
+                        }
+                    }
+                }
+                // No narrower form fits. Scale only the horizontal axis,
+                // retaining the original baseline and vertical ink extents.
+                if let Some(draw) = paint {
+                    let scale = px / natural;
+                    let mut pen = 0.;
+                    for ch in text.chars() {
+                        if let Some(glyph) = self.rasterize(ch, px) {
+                            // Snap neighboring cells to the same boundary so
+                            // fractional compression cannot leave a seam.
+                            let left = (pen * scale).round();
+                            let right = ((pen + glyph.advance) * scale).round();
+                            if right > left && glyph.advance > 0. {
+                                let ratio = (right - left) / glyph.advance;
+                                draw(left, 0., compress_bitmap(glyph, ratio));
+                            }
+                        }
+                        pen += self.advance(ch, px);
+                    }
+                }
+                return Some(px);
+            }
+        }
         if !self.alternates.is_empty() && !text.is_ascii() {
             if let Some(face) = text.chars().find_map(|ch| self.alternate(ch)) {
                 if !text.chars().all(|ch| face.matching_face(ch).is_some()) {

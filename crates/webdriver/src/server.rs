@@ -1548,9 +1548,9 @@ fn element_value(id: &str, eid: &str, body: &str, sessions: &Mutex<Sessions>) ->
             ));
         }
         let node_id = shadow::resolve(s, engine::WebDriverShadow::NodeId(handle))? as usize;
-        if !s.engine.focus_text_field(node_id) {
+        if !s.engine.focus_keyboard_control(node_id) {
             return Err(WdError::invalid_argument(
-                "element is not an editable text field",
+                "element is not keyboard interactable",
             ));
         }
         for (key, code) in keys {
@@ -1571,6 +1571,10 @@ fn webdriver_key(ch: char) -> Result<(String, &'static str), WdError> {
         '\u{e006}' | '\u{e007}' | '\n' | '\r' => ("Enter", "Enter"),
         '\u{e00c}' => ("Escape", "Escape"),
         '\u{e00d}' => (" ", "Space"),
+        '\u{e012}' => ("ArrowLeft", "ArrowLeft"),
+        '\u{e013}' => ("ArrowUp", "ArrowUp"),
+        '\u{e014}' => ("ArrowRight", "ArrowRight"),
+        '\u{e015}' => ("ArrowDown", "ArrowDown"),
         '\u{e017}' => ("Delete", "Delete"),
         '\u{e000}'..='\u{e05d}' => {
             return Err(WdError::invalid_argument("unsupported WebDriver key"))

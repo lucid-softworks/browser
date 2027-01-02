@@ -426,6 +426,39 @@ mod tests {
     }
 
     #[test]
+    fn writing_modes_inherit_reset_and_validate_digit_counts() {
+        let doc = html::parse(
+            r#"<div style="writing-mode:vertical-rl;text-orientation:sideways-right;text-combine-upright:digits calc(1 + 2)">
+           <span style="writing-mode:initial;text-combine-upright:digits 5"></span>
+           <b style="writing-mode:horizontal-tb;writing-mode:inherit;text-orientation:initial;text-combine-upright:digits"></b>
+        </div>"#,
+        );
+        let map = cascade(&doc, &[]);
+        let span = &map[&elem(&doc, |e| e.tag == "span")];
+        assert_eq!(span.display, Display::InlineBlock);
+        assert_eq!(span.get_property("writing-mode"), "horizontal-tb");
+        assert_eq!(span.get_property("text-orientation"), "sideways");
+        assert_eq!(span.get_property("text-combine-upright"), "digits 3");
+        let b = &map[&elem(&doc, |e| e.tag == "b")];
+        assert_eq!(b.get_property("writing-mode"), "vertical-rl");
+        assert_eq!(b.get_property("text-orientation"), "mixed");
+        assert_eq!(b.get_property("text-combine-upright"), "digits 2");
+    }
+
+    #[test]
+    fn logical_margin_pairs_use_final_axes_and_direction() {
+        let doc = html::parse(
+            r#"<div style="margin-inline: 1px 2px; margin-block: 3px 4px; direction:rtl; writing-mode:vertical-rl"><p>x</p></div>"#,
+        );
+        let styles = cascade(&doc, &[]);
+        let m = styles[&elem(&doc, |e| e.tag == "div")].margin;
+        assert_eq!((m.top, m.right, m.bottom, m.left), (2., 3., 1., 4.));
+        let p = &styles[&elem(&doc, |e| e.tag == "p")];
+        assert_eq!((p.margin.left, p.margin.right), (p.font_size, p.font_size));
+        assert_eq!((p.margin.top, p.margin.bottom), (0., 0.));
+    }
+
+    #[test]
     fn logical_border_edges_follow_writing_mode_and_direction() {
         let doc = html::parse(
             r#"<div style="direction:rtl;border-block-end:solid 1px red;border-inline-start:2px solid green"></div>

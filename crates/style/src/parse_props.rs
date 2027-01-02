@@ -129,8 +129,7 @@ pub(crate) fn apply_padding(style: &mut ComputedStyle, prop: &str, val: &str) {
     let parts = tokenize_paren_aware(if reset { "0" } else { val });
     let sides: &[usize] = match prop {
         "padding" => &[0, 1, 2, 3],
-        "padding-block" => &[0, 2],
-        "padding-inline" => &[3, 1],
+        "padding-block" | "padding-inline" => style.logical_pair(prop == "padding-inline"),
         "padding-top" | "padding-block-start" => &[0],
         "padding-right" | "padding-inline-end" => &[1],
         "padding-bottom" | "padding-block-end" => &[2],
@@ -156,11 +155,13 @@ pub(crate) fn apply_padding(style: &mut ComputedStyle, prop: &str, val: &str) {
     let px = &mut style.padding;
     let pct = &mut style.padding_pct;
     for (i, side) in sides.iter().enumerate() {
-        let value = values[if i == 3 && parts.len() == 3 {
+        let index = if i == 3 && parts.len() == 3 {
             1
         } else {
             i % parts.len()
-        }];
+        };
+        let value = values[index];
+        style.padding_ch[*side] = ch_count(&parts[index]).unwrap_or(0.);
         match side {
             0 => (px.top, pct.top) = value,
             1 => (px.right, pct.right) = value,

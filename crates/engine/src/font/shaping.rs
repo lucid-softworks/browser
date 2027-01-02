@@ -12,38 +12,44 @@ pub(super) fn shape(
     px: f32,
     weight: f32,
     spacing: f32,
+    feature: Option<&str>,
     mut paint: Option<&mut dyn FnMut(f32, f32, GlyphBitmap)>,
 ) -> Option<f32> {
-    if text.is_ascii() {
+    if feature.is_none() && text.is_ascii() {
         return None;
     }
     let first = text.chars().find(|ch| {
-        matches!(
-            ch.script(),
-            Script::Arabic
-                | Script::Myanmar
-                | Script::Bengali
-                | Script::Devanagari
-                | Script::Gujarati
-                | Script::Gurmukhi
-                | Script::Kannada
-                | Script::Khmer
-                | Script::Lao
-                | Script::Malayalam
-                | Script::Oriya
-                | Script::Sinhala
-                | Script::Tamil
-                | Script::Telugu
-                | Script::Thai
-                | Script::Tibetan
-                | Script::Syriac
-                | Script::Thaana
-                | Script::Nko
-                | Script::MeeteiMayek
-                | Script::SylotiNagri
-        )
+        feature.is_some()
+            || matches!(
+                ch.script(),
+                Script::Arabic
+                    | Script::Myanmar
+                    | Script::Bengali
+                    | Script::Devanagari
+                    | Script::Gujarati
+                    | Script::Gurmukhi
+                    | Script::Kannada
+                    | Script::Khmer
+                    | Script::Lao
+                    | Script::Malayalam
+                    | Script::Oriya
+                    | Script::Sinhala
+                    | Script::Tamil
+                    | Script::Telugu
+                    | Script::Thai
+                    | Script::Tibetan
+                    | Script::Syriac
+                    | Script::Thaana
+                    | Script::Nko
+                    | Script::MeeteiMayek
+                    | Script::SylotiNagri
+            )
     })?;
-    let script = first.script();
+    let script = if feature.is_some() {
+        Script::Latin
+    } else {
+        first.script()
+    };
     let rtl = matches!(
         script,
         Script::Arabic | Script::Syriac | Script::Thaana | Script::Nko
@@ -74,6 +80,7 @@ pub(super) fn shape(
                 Direction::LeftToRight
             })
             .size(px)
+            .features(feature.map(|tag| (tag, 1u16)))
             .variations([("wght", weight)])
             .build();
         shaper.add_str(text);

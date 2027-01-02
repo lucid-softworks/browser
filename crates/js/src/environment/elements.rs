@@ -328,7 +328,9 @@ fn control(ctx: &mut Ctx, el: &Value, op: &str, args: &[Value]) -> Js {
         let end = index(ctx, 1)?.min(len);
         (index(ctx, 0)?.min(end), end)
     };
-    activation::keyboard::range(ctx, el, Num(start), Num(end), arg(args, 2))
+    let result = activation::keyboard::range(ctx, el, Num(start), Num(end), arg(args, 2))?;
+    scroll::reveal_selection(ctx, el, end as usize)?;
+    Ok(result)
 }
 fn operation(ctx: &mut Ctx, el: Value, op: &'static str, args: &[Value]) -> Js {
     let v = arg(args, 0);

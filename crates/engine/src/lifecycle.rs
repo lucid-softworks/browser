@@ -358,7 +358,12 @@ impl OverlayScrollbars {
 
 impl LayoutCache {
     fn clamp_scroll_x(&self, x: f32) -> f32 {
-        x.clamp(0., (self.content_w - self.dw as f32).max(0.))
+        let range = (self.content_w - self.dw as f32).max(0.);
+        if self.root.viewport_reversed_x {
+            x.clamp(-range, 0.)
+        } else {
+            x.clamp(0., range)
+        }
     }
     pub(crate) fn clamp_scroll_y(&self, y: f32) -> f32 {
         y.min((self.content_h - self.dh as f32).max(0.))
@@ -3437,7 +3442,11 @@ impl Engine {
                                     true,
                                     dw as f32,
                                     cache.content_w,
-                                    self.scroll_x,
+                                    if cache.root.viewport_reversed_x {
+                                        cache.content_w - dw as f32 + self.scroll_x
+                                    } else {
+                                        self.scroll_x
+                                    },
                                     self.scale,
                                     vertical,
                                     thumb,
