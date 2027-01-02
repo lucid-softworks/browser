@@ -3378,11 +3378,6 @@ pub(crate) fn compute_element_style<'a>(
         style.display,
         Display::Block | Display::Flex | Display::Grid | Display::Table
     );
-    // A change of writing mode establishes an independent formatting
-    // context even when the element participates in its parent's line.
-    if style.display == Display::Inline && style.writing_mode != parent.writing_mode {
-        style.display = Display::InlineBlock;
-    }
     blockify_item(style.box_parent_display, &mut style);
     if style.float != Float::None || matches!(style.position, Position::Absolute | Position::Fixed)
     {
