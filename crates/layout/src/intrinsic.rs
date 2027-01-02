@@ -326,6 +326,40 @@ pub(crate) fn intrinsic_width_for(
                     return edges + width;
                 }
             }
+            // With indefinite available space, the largest base size
+            // divided by its flex factor sets the common flex fraction.
+            // A factor below one is treated as one for this calculation.
+            if tracks
+                .iter()
+                .any(|t| matches!(t,style::TrackSize::MinFr(min,_) if *min>0.))
+                && tracks
+                    .iter()
+                    .all(|t| matches!(t, style::TrackSize::MinFr(..) | style::TrackSize::Px(_)))
+                && cs.grid_patterns[0]
+                    .as_ref()
+                    .is_none_or(|p| p.repeat.is_none())
+            {
+                let fraction = if minimum {
+                    0.
+                } else {
+                    tracks
+                        .iter()
+                        .map(|t| match t {
+                            style::TrackSize::MinFr(min, f) => min / f.max(1.),
+                            _ => 0.,
+                        })
+                        .fold(0f32, f32::max)
+                };
+                let width = tracks
+                    .iter()
+                    .map(|t| match t {
+                        style::TrackSize::MinFr(min, f) => min.max(fraction * f),
+                        style::TrackSize::Px(v) => *v,
+                        _ => unreachable!(),
+                    })
+                    .sum::<f32>();
+                return edges + width + gap * (tracks.len() - 1) as f32;
+            }
             if let Some(width) = tracks
                 .iter()
                 .map(|t| match &crate::grid::font_track(*t, cs, measurer) {

@@ -662,6 +662,15 @@ fn layout_block_beside_floats(
         tentative_width
     };
     let content_width = clamp_width(boxx, tentative_width, basis.width, styles);
+    let content_width = if grid.is_some_and(|s| {
+        s.extra_properties
+            .get("min-width")
+            .is_some_and(|v| v == "max-content")
+    }) {
+        content_width.max(intrinsic_width(boxx, styles, measurer) - pb_h)
+    } else {
+        content_width
+    };
 
     // Resolve `auto` horizontal margins now the used width is known (in a non-inlined helper so this
     // recursive frame stays small). Re-read the (possibly centered) margin for positioning.
