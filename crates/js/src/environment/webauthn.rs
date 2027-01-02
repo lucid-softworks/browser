@@ -313,20 +313,24 @@ fn start(ctx: &mut Ctx, receiver: Value, op: &str, args: &[Value]) -> Js {
     if client.pending.borrow().is_some() {
         return Err(exception(ctx, DENIED, "A request is in progress"));
     }
+    let provider = host_context::passkey_provider();
     #[cfg(not(test))]
-    let perform = PROVIDER
-        .get()
-        .ok_or_else(|| exception(ctx, UNSUPPORTED, "No passkey provider"))?
-        .perform;
+    let fallback = PROVIDER.get().map(|p| p.perform);
     #[cfg(test)]
-    let perform = fixture;
+    let fallback = Some(fixture);
     let (tx, rx) = mpsc::channel();
     let (cancel, cancelled) = mpsc::channel();
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(req.timeout.into());
     std::thread::Builder::new()
         .name("webauthn".into())
         .spawn(move || {
-            let result = perform(&mut req, cancelled);
+            let result = if let Some(provider) = provider {
+                provider.perform(&mut req, cancelled)
+            } else if let Some(perform) = fallback {
+                perform(&mut req, cancelled)
+            } else {
+                Err(UNSUPPORTED)
+            };
             let _ = tx.send((req.client, result));
         })
         .map_err(|_| exception(ctx, DENIED, "Authenticator unavailable"))?;
@@ -394,7 +398,7 @@ pub(crate) fn run_task(ctx: &mut Ctx) -> bool {
 }
 
 pub(crate) fn install(ctx: &mut Ctx, url: &str) -> Js<()> {
-    if !cfg!(test) && PROVIDER.get().is_none() {
+    if !cfg!(test) && PROVIDER.get().is_none() && host_context::passkey_provider().is_none() {
         return Ok(());
     }
     let Ok(url) = wurl::Url::parse(url) else {
@@ -461,7 +465,10 @@ pub(crate) fn install(ctx: &mut Ctx, url: &str) -> Js<()> {
                 ctx,
                 Ok(Bool(
                     name == "isUserVerifyingPlatformAuthenticatorAvailable"
-                        && PROVIDER.get().is_some_and(|p| (p.platform_available)()),
+                        && host_context::passkey_provider().map_or_else(
+                            || PROVIDER.get().is_some_and(|p| (p.platform_available)()),
+                            |provider| provider.platform_available(),
+                        ),
                 )),
             )
         },

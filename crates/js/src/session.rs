@@ -828,6 +828,36 @@ impl Session {
         let _ = self.tx.send(SessionCmd::SetCanvasPixels { pixels });
     }
 
+    /// Fires `beforeunload` on `window`. Returns `true` if navigation may proceed.
+    pub fn fire_beforeunload(&self, is_reload: bool) -> bool {
+        let (out, _, _) = self.run(move |ctx| {
+            let allow = environment::remote::fire_beforeunload(ctx, is_reload)?;
+            Ok(Value::Bool(allow))
+        });
+        out.value.as_deref() != Some("false")
+    }
+
+    /// Exits document fullscreen if active and dispatches `fullscreenchange`.
+    pub fn exit_fullscreen(&self) -> (dom::Document, Vec<String>) {
+        self.interact(environment::remote::exit_fullscreen)
+    }
+
+    /// Dispatches a Web Notification event (`"click"`, `"close"`, `"show"`) to the registered
+    /// `Notification` instance with the given `id`.
+    pub fn dispatch_notification_event(&self, id: u64, kind: &str) -> (dom::Document, Vec<String>) {
+        let kind = kind.to_owned();
+        self.interact(move |ctx| {
+            environment::remote::media::dispatch_notification_event(ctx, id, &kind)
+        })
+    }
+
+    /// Dispatches a Media Session action (`"play"`, `"pause"`, `"seekbackward"`, `"seekforward"`,
+    /// `"previoustrack"`, `"nexttrack"`, `"stop"`).
+    pub fn dispatch_media_action(&self, action: &str) -> (dom::Document, Vec<String>) {
+        let action = action.to_owned();
+        self.interact(move |ctx| environment::remote::media::dispatch_media_action(ctx, &action))
+    }
+
     /// Notify the page that the OS appearance (prefers-color-scheme) changed: re-evaluates every
     /// live `MediaQueryList` and fires `change` on those whose `.matches` flipped. The session host
     /// flag is already updated via [`set_color_scheme_dark`]; this just dispatches the JS events and
@@ -1757,6 +1787,9 @@ pub(crate) fn session_thread_main(
             break;
         }
     }
+    // Retire the shell state before acknowledging Stop. A canceled navigation or
+    // download handoff keeps this session running and never reaches this point.
+    environment::remote::clear_fullscreen(&host_state(engine.ctx()));
     // Loop ended (Stop or sender dropped). Drop worker realms + the page-context handle BEFORE the
     // engine so the thread-local doesn't outlive the engine it holds handles into.
     crate::clear_workers(engine.ctx());

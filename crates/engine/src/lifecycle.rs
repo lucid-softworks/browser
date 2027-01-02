@@ -4105,6 +4105,65 @@ fn desktop_page_paint_matches_headless_across_repaints() {
 }
 
 #[cfg(test)]
+fn enter_test_fullscreen(engine: &mut Engine) {
+    let session = engine.session.as_ref().unwrap();
+    let (_, doc, _) = session
+        .repl_eval("document.getElementById('status').onclick = e => e.target.requestFullscreen()");
+    let target = doc.find_fragment("status").unwrap();
+    session.dispatch_event(target.0, "click", 0., 0.);
+    assert_eq!(
+        engine.console_eval("document.fullscreenElement === document.getElementById('status')"),
+        "true"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn fullscreen_ends_only_when_navigation_commits() {
+    use std::sync::{Arc, Mutex};
+
+    let path = std::env::temp_dir().join(format!("fullscreen-{}.html", std::process::id()));
+    std::fs::write(
+        &path,
+        "<body><p id=status>ready</p><script>window.loaded = true</script>",
+    )
+    .unwrap();
+    let url = format!("file://{}", path.display());
+    let mut engine = Engine::new();
+    let changes = Arc::new(Mutex::new(Vec::new()));
+    let sent = Arc::clone(&changes);
+    engine.set_fullscreen_handler(Some(Arc::new(move |active| {
+        sent.lock().unwrap().push(active)
+    })));
+    engine.set_dialog_handler(Some(Arc::new(|_| crate::DialogAnswer {
+        accept: false,
+        text: String::new(),
+    })));
+    assert_eq!(engine.load_page(&url, |_| {}), 0);
+    enter_test_fullscreen(&mut engine);
+    engine.console_eval("onbeforeunload = () => 'stay'");
+    assert!(!engine.fire_beforeunload(true));
+    assert_eq!(
+        engine.console_eval("document.fullscreenElement.id"),
+        "status"
+    );
+    assert_eq!(*changes.lock().unwrap(), [true]);
+
+    engine.console_eval("onbeforeunload = null");
+    assert!(engine.fire_beforeunload(true));
+    assert_eq!(*changes.lock().unwrap(), [true]);
+    assert_eq!(engine.load_page(&url, |_| {}), 0);
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(
+        engine.console_eval("document.fullscreenElement === null"),
+        "true"
+    );
+    assert_eq!(*changes.lock().unwrap(), [true, false]);
+    engine.exit_fullscreen();
+    assert_eq!(*changes.lock().unwrap(), [true, false]);
+}
+
+#[cfg(test)]
 #[test]
 fn attachment_download_preserves_active_document_and_js_session() {
     use std::io::{BufRead, BufReader, Write};
@@ -4204,6 +4263,11 @@ fn attachment_download_preserves_active_document_and_js_session() {
     let mut engine = Engine::new();
     engine.set_viewport(320, 240, 1.0);
     let page_url = format!("http://{addr}/page");
+    let changes = Arc::new(Mutex::new(Vec::new()));
+    let sent = Arc::clone(&changes);
+    engine.set_fullscreen_handler(Some(Arc::new(move |active| {
+        sent.lock().unwrap().push(active)
+    })));
 
     assert_eq!(engine.load_page(&page_url, |_| {}), 0);
     assert!(!engine.last_navigation_was_download());
@@ -4213,8 +4277,14 @@ fn attachment_download_preserves_active_document_and_js_session() {
         "42:ready"
     );
 
+    enter_test_fullscreen(&mut engine);
     assert_eq!(engine.load_page(file_url, |_| {}), 0);
     assert!(engine.last_navigation_was_download());
+    assert_eq!(
+        engine.console_eval("document.fullscreenElement.id"),
+        "status"
+    );
+    assert_eq!(*changes.lock().unwrap(), [true]);
     assert_eq!(handler.starts.load(Ordering::Relaxed), 1);
     assert_eq!(buf.lock().unwrap().as_slice(), b"live");
     let log = net::network_log();

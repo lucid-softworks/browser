@@ -93,6 +93,7 @@ struct MutationRec {
 /// Callbacks recover an Rc through host_state; RefCell permits DOM mutation on the session thread.
 struct HostState {
     // Only active links from the last author-sheet collection in this document.
+    fullscreen_element: Cell<Option<dom::NodeId>>,
     pip_activation: Cell<bool>,
     pip_sequence: Cell<u64>,
     linked_css: RefCell<LinkedCss>,
@@ -310,6 +311,7 @@ impl HostState {
     ) -> Rc<Self> {
         Rc::new(HostState {
             webdriver_roots: RefCell::default(),
+            fullscreen_element: Cell::new(None),
             pip_activation: Cell::new(false),
             pip_sequence: Cell::new(0),
             linked_css: RefCell::default(),
@@ -8287,6 +8289,521 @@ mod tests {
         let (doc, _) = doc_with_body("");
         let (_doc, out) = run_with_dom(doc, vec![src.to_string()], url);
         out.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn embedder_clipboard_requires_permission_on_each_operation() {
+        #[derive(Default)]
+        struct Clipboard(std::sync::Mutex<String>);
+        impl ClipboardBridge for Clipboard {
+            fn read_text(&self) -> Option<String> {
+                Some(self.0.lock().unwrap().clone())
+            }
+            fn write_text(&self, text: &str) {
+                *self.0.lock().unwrap() = text.to_string();
+            }
+        }
+        let host = HostContext::default();
+        let _guard = host.enter();
+        let clipboard = Arc::new(Clipboard::default());
+        host.set_clipboard_bridge(Some(clipboard.clone()));
+        host.set_permission_handler(Some(Arc::new(|kind, origin, _| {
+            assert_eq!(origin, "https://example.test");
+            match kind {
+                PermissionKind::ClipboardWrite => PermissionStatus::Granted,
+                _ => PermissionStatus::Denied,
+            }
+        })));
+        let script="var reason; navigator.clipboard.writeText('test');navigator.clipboard.readText().catch(e=>reason=e.name)";
+        let (session, _, outputs) = Session::new(
+            html::parse("<body></body>"),
+            vec![script.to_owned()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.test/",
+            no_fetch(),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(outputs[0].error.is_none(), "{:?}", outputs[0]);
+
+        assert_eq!(clipboard.read_text().as_deref(), Some("test"));
+        assert_eq!(session.repl_eval("reason").0, "NotAllowedError");
+        host.set_permission_handler(Some(Arc::new(|_, _, _| PermissionStatus::Granted)));
+        session.repl_eval("navigator.clipboard.readText().then(t=>reason=t)");
+        assert_eq!(session.repl_eval("reason").0, "test");
+    }
+
+    #[test]
+    fn embedder_fullscreen_requires_a_connected_element_and_consumes_activation() {
+        let host = HostContext::default();
+        let _guard = host.enter();
+        let changes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent = changes.clone();
+        host.set_fullscreen_handler(Some(Arc::new(move |entered| {
+            sent.lock().unwrap().push(entered);
+        })));
+        let script = r#"
+            var target = document.body, events = [];
+            function request(element, label) {
+                element.requestFullscreen().then(
+                    () => events.push(label + ':ok'),
+                    e => events.push(label + ':' + e.name)
+                );
+            }
+            function exitAndRecord() {
+                events.length = 0;
+                document.exitFullscreen().then(() => events.push('exit:ok'));
+                events.push('exit:returned');
+                return document.fullscreenElement === null;
+            }
+            document.addEventListener('fullscreenchange', () => {
+                events.push(document.fullscreenElement ? 'enter:change' : 'exit:change');
+            });
+            request(target, 'load');
+            target.onclick = () => {
+                request(document.createElement('div'), 'detached');
+                request(target, 'enter');
+                events.push('enter:returned');
+                request(document.documentElement, 'repeat');
+            };
+        "#;
+        let (session, snapshot, outputs) = Session::new(
+            html::parse("<body></body>"),
+            vec![script.to_owned()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.test/",
+            no_fetch(),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert_eq!(outputs[0].error, None, "{:?}", outputs[0]);
+        assert_eq!(session.repl_eval("events.join()").0, "load:TypeError");
+        assert_eq!(
+            session.repl_eval("document.fullscreenElement === null").0,
+            "true"
+        );
+        assert!(changes.lock().unwrap().is_empty());
+
+        let body = find_by_tag(&snapshot, snapshot.root(), "body").unwrap();
+        session.dispatch_event(body.0, "click", 0., 0.);
+        assert_eq!(
+            session.repl_eval("events.join()").0,
+            "load:TypeError,enter:returned,detached:TypeError,enter:ok,repeat:TypeError,enter:change"
+        );
+        assert_eq!(
+            session.repl_eval("document.fullscreenElement === target").0,
+            "true"
+        );
+        // A new activation on the same element does not cause another transition.
+        session.repl_eval("events.length = 0");
+        session.dispatch_event(body.0, "click", 0., 0.);
+        assert_eq!(
+            session.repl_eval("events.join()").0,
+            "enter:returned,detached:TypeError,enter:ok,repeat:TypeError"
+        );
+        assert_eq!(*changes.lock().unwrap(), [true]);
+        assert_eq!(session.repl_eval("exitAndRecord()").0, "true");
+        session.repl_eval("document.exitFullscreen()");
+        assert_eq!(
+            session.repl_eval("events.join()").0,
+            "exit:returned,exit:ok,exit:change"
+        );
+        assert_eq!(*changes.lock().unwrap(), [true, false]);
+
+        changes.lock().unwrap().clear();
+        session.dispatch_event(body.0, "click", 0., 0.);
+        assert_eq!(*changes.lock().unwrap(), [true]);
+        assert_eq!(
+            session
+                .repl_eval("target.remove(); document.fullscreenElement === null")
+                .0,
+            "true"
+        );
+        assert_eq!(*changes.lock().unwrap(), [true, false]);
+        session
+            .repl_eval("document.exitFullscreen(); document.documentElement.appendChild(target)");
+        assert_eq!(*changes.lock().unwrap(), [true, false]);
+        session.dispatch_event(body.0, "click", 0., 0.);
+        assert_eq!(
+            session
+                .repl_eval("target.innerHTML = '<p>new</p>'; document.fullscreenElement === target")
+                .0,
+            "true"
+        );
+        assert_eq!(
+            session
+                .repl_eval(
+                    "target.parentNode.textContent = ''; document.fullscreenElement === null"
+                )
+                .0,
+            "true"
+        );
+        drop(session);
+        assert_eq!(*changes.lock().unwrap(), [true, false, true, false]);
+    }
+
+    #[test]
+    fn embedder_geolocation_queues_callbacks_and_cancels_pending_watches() {
+        for (permission, expected) in [
+            (PermissionStatus::Granted, "45"),
+            (PermissionStatus::Denied, "error1"),
+        ] {
+            let host = HostContext::default();
+            let _guard = host.enter();
+            host.set_permission_handler(Some(Arc::new(move |_, _, _| permission)));
+            host.set_geolocation(Some(GeolocationFix {
+                latitude: 45.,
+                longitude: -73.,
+                accuracy: 5.,
+                altitude: None,
+                altitude_accuracy: None,
+                heading: None,
+                speed: None,
+                timestamp_ms: 1.,
+            }));
+            let script = r#"
+                var geo = navigator.geolocation, events = [];
+                function record(value) {
+                    events.push(value);
+                    geo.clearWatch(id);
+                }
+                function success(pos) { record(pos.coords.latitude); }
+                function denied(err) { record('error' + err.code); }
+                function unexpected() { events.push('cancelled'); }
+                var id = geo.watchPosition(success, denied);
+                geo.clearWatch(geo.watchPosition(unexpected, unexpected));
+                geo.getCurrentPosition(success, denied);
+                events.push('returned');
+                Promise.resolve().then(()=>events.push('microtask'));
+            "#;
+            let (session, _, outputs) = Session::new(
+                html::parse("<body></body>"),
+                vec![script.to_owned()],
+                Vec::new(),
+                HashMap::new(),
+                "https://example.test/",
+                no_fetch(),
+                no_request(),
+                no_ws(),
+                noop_cookie_get(),
+                noop_cookie_set(),
+                None,
+            );
+            assert_eq!(outputs[0].error, None, "{:?}", outputs[0]);
+            assert_eq!(
+                session.repl_eval("events.join()").0,
+                format!("returned,microtask,{expected},{expected}")
+            );
+        }
+    }
+
+    #[test]
+    fn beforeunload_dispatches_but_only_prompts_after_sticky_activation() {
+        let host = HostContext::default();
+        let _guard = host.enter();
+        let (sent, prompts) = std::sync::mpsc::channel();
+        host.set_dialog_handler(Some(Arc::new(move |kind| {
+            let DialogKind::BeforeUnload { is_reload } = kind else {
+                panic!("unexpected dialog");
+            };
+            sent.send(is_reload).unwrap();
+            DialogAnswer {
+                accept: false,
+                text: String::new(),
+            }
+        })));
+        host.set_fullscreen_handler(Some(Arc::new(|_| {})));
+        let script = r#"
+            var calls = 0;
+            onbeforeunload = () => { calls++; return 'stay'; };
+            document.body.onclick = () => document.body.requestFullscreen();
+        "#;
+        let (session, snapshot, outputs) = Session::new(
+            html::parse("<body></body>"),
+            vec![script.to_owned()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.test/",
+            no_fetch(),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert_eq!(outputs[0].error, None, "{:?}", outputs[0]);
+        assert!(session.fire_beforeunload(false));
+        assert_eq!(session.repl_eval("calls").0, "1");
+        assert!(prompts.try_recv().is_err());
+
+        // The trusted click grants activation and fullscreen consumes its transient part.
+        let body = find_by_tag(&snapshot, snapshot.root(), "body").unwrap();
+        session.dispatch_event(body.0, "click", 0., 0.);
+        assert_eq!(
+            session
+                .repl_eval(
+                    "navigator.userActivation.hasBeenActive && !navigator.userActivation.isActive"
+                )
+                .0,
+            "true"
+        );
+        assert!(!session.fire_beforeunload(true));
+        assert_eq!(session.repl_eval("calls").0, "2");
+        assert!(prompts.try_recv().unwrap());
+
+        session.repl_eval("onbeforeunload = null");
+        assert!(session.fire_beforeunload(false));
+        assert!(prompts.try_recv().is_err());
+        session.repl_eval("addEventListener('beforeunload', e => e.preventDefault())");
+        assert!(!session.fire_beforeunload(false));
+        assert!(!prompts.try_recv().unwrap());
+        assert!(prompts.try_recv().is_err());
+    }
+
+    #[test]
+    fn embedder_services_are_scoped_to_the_page() {
+        let host = HostContext::default();
+        let _guard = host.enter();
+        host.set_languages(vec!["fr-CA".into(), "fr".into()]);
+        host.set_timezone(Some("America/Toronto".into()));
+        host.set_idle_state(false, true);
+        host.set_permission_handler(Some(Arc::new(|kind, origin, prompt| {
+            assert_eq!(origin, "https://example.test");
+            if kind == PermissionKind::IdleDetection {
+                return PermissionStatus::Granted;
+            }
+            assert_eq!(kind, PermissionKind::Geolocation);
+            if prompt {
+                PermissionStatus::Denied
+            } else {
+                PermissionStatus::Prompt
+            }
+        })));
+        host.set_dialog_handler(Some(Arc::new(|kind| DialogAnswer {
+            accept: matches!(kind, DialogKind::Confirm(_)),
+            text: String::new(),
+        })));
+        let script = r#"
+            var statusText='', code=0;
+            navigator.permissions.query({name:'geolocation'}).then(p=>statusText=p.state);
+            navigator.geolocation.getCurrentPosition(()=>{},e=>code=e.code);
+            var idle=new IdleDetector();
+            var zone=Intl.DateTimeFormat().resolvedOptions().timeZone;
+            var explicit=new Intl.DateTimeFormat('en',{timeZone:'UTC'}).resolvedOptions().timeZone;
+        "#;
+        let (session, _, outputs) = Session::new(
+            html::parse("<body></body>"),
+            vec![script.to_owned()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.test/",
+            no_fetch(),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(outputs[0].error.is_none(), "{:?}", outputs[0]);
+
+        assert_eq!(session.repl_eval("[navigator.language,zone,explicit,idle.userState,statusText,code,confirm('yes')].join('|')").0,"fr-CA|America/Toronto|UTC|idle|prompt|1|true");
+        let explicit = session
+            .repl_eval(
+                r#"
+            var reads = 0;
+            var fmt = new Intl.DateTimeFormat('en', {
+                get timeZone() {
+                    if (++reads > 1) throw new Error('timeZone read twice');
+                    return 'UTC';
+                }
+            });
+            [reads, fmt.resolvedOptions().timeZone].join()
+        "#,
+            )
+            .0;
+        let subclass = session
+            .repl_eval(
+                r#"
+            class Local extends Intl.DateTimeFormat {}
+            var local = new Local();
+            [local instanceof Local, local.resolvedOptions().timeZone].join()
+        "#,
+            )
+            .0;
+        assert_eq!(explicit, "1,UTC");
+        assert_eq!(subclass, "true,America/Toronto");
+        let fallback = session
+            .repl_eval(
+                r#"
+            var order = [];
+            var options = Object.freeze({
+                get calendar() { order.push('calendar'); return 'gregory'; },
+                get timeZone() {
+                    if (this !== options) throw new Error('wrong receiver');
+                    order.push('zone');
+                }
+            });
+            var defaultZone = Intl.DateTimeFormat('en', options).resolvedOptions().timeZone;
+            [order.join(), defaultZone].join()
+        "#,
+            )
+            .0;
+        assert_eq!(fallback, "calendar,zone,America/Toronto");
+        host.set_permission_handler(None);
+        assert_eq!(session.repl_eval("idle.userState === null").0, "true");
+        let out = env_eval("http://example.test/", "typeof IdleDetector");
+        assert_eq!(out.value.as_deref(), Some("undefined"));
+    }
+
+    #[test]
+    fn embedder_media_permissions_and_track_lifetimes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Default)]
+        struct Devices(AtomicUsize);
+        impl MediaDeviceBridge for Devices {
+            fn open_stream(
+                &self,
+                origin: &str,
+                video: bool,
+                audio: bool,
+            ) -> Result<MediaStreamGrant, String> {
+                assert_eq!(origin, "https://example.test");
+                Ok(MediaStreamGrant {
+                    stream_id: 5,
+                    video,
+                    audio,
+                    video_label: "Camera".into(),
+                    audio_label: "Microphone".into(),
+                })
+            }
+            fn stop_stream(&self, id: u64) {
+                assert_eq!(id, 5);
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn enumerate_devices(&self) -> Vec<(String, String, String)> {
+                vec![("videoinput".into(), "v".into(), "Camera".into())]
+            }
+        }
+        let devices = Arc::new(Devices::default());
+        let host = HostContext::default();
+        let _guard = host.enter();
+        host.set_media_device_bridge(Some(devices.clone()));
+        host.set_permission_handler(Some(Arc::new(|_, _, _| PermissionStatus::Granted)));
+        let script="var stream; navigator.mediaDevices.getUserMedia({video:true,audio:true}).then(s=>stream=s)";
+        let (session, _, outputs) = Session::new(
+            html::parse("<body></body>"),
+            vec![script.to_owned()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.test/",
+            no_fetch(),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(outputs[0].error.is_none(), "{:?}", outputs[0]);
+
+        assert_eq!(session.repl_eval("var first=stream.getTracks()[0];first.stop();first.stop();[first.readyState,stream.active].join()").0,"ended,true");
+        assert_eq!(devices.0.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            session
+                .repl_eval("stream.getAudioTracks()[0].stop();stream.active")
+                .0,
+            "false"
+        );
+        assert_eq!(devices.0.load(Ordering::SeqCst), 1);
+        host.set_permission_handler(None);
+        session.repl_eval(
+            "var count=-1;navigator.mediaDevices.enumerateDevices().then(d=>count=d.length)",
+        );
+        assert_eq!(session.repl_eval("count").0, "0");
+    }
+
+    #[test]
+    fn embedder_page_events_and_passkey_availability() {
+        struct Auth;
+        impl passkeys::SessionProvider for Auth {
+            fn platform_available(&self) -> bool {
+                true
+            }
+            fn perform(
+                &self,
+                _: &mut passkeys::Request,
+                _: std::sync::mpsc::Receiver<()>,
+            ) -> passkeys::Outcome {
+                Err(passkeys::DENIED)
+            }
+        }
+        let host = HostContext::default();
+        let _guard = host.enter();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent = events.clone();
+        host.set_page_bridge_handler(Some(Arc::new(move |event| {
+            sent.lock().unwrap().push(event)
+        })));
+        host.set_passkey_provider(Some(Arc::new(Auth)));
+        host.set_permission_handler(Some(Arc::new(|_, _, _| PermissionStatus::Granted)));
+        let script = r#"
+          var available=false,clicks=0,paused=false;
+          PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable().then(v=>available=v);
+          var n=new Notification('Hello');
+          n.onclick=()=>clicks++;
+          navigator.mediaSession.metadata=new MediaMetadata({title:'Song'});
+          navigator.mediaSession.setActionHandler('pause',()=>paused=true);
+        "#;
+        let (session, _, outputs) = Session::new(
+            html::parse("<body></body>"),
+            vec![script.to_owned()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.test/",
+            no_fetch(),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(outputs[0].error.is_none(), "{:?}", outputs[0]);
+
+        let id = events
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|event| match event {
+                PageEvent::Notification { id, title, .. } if title == "Hello" => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        assert!(events.lock().unwrap().iter().any(|event|matches!(event,PageEvent::MediaSession{title,actions,..} if title=="Song" && actions.contains(&"pause"))));
+        session.dispatch_notification_event(id, "click");
+        session.dispatch_media_action("pause");
+        assert_eq!(
+            session.repl_eval("[available,clicks,paused].join()").0,
+            "true,1,true"
+        );
+        session.repl_eval("n.close();n.close()");
+        session.dispatch_notification_event(id, "click");
+        assert_eq!(session.repl_eval("clicks").0, "1");
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| matches!(event, PageEvent::CloseNotification(_)))
+                .count(),
+            1
+        );
     }
 
     #[test]
