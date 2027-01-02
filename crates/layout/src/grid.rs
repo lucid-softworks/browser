@@ -7220,6 +7220,59 @@ pub(crate) fn resolve_row_heights(
             // Resolve absolute constraints before distributing the row across
             // fragments. A percentage has no definite row basis here.
             let span = span.min(num - r);
+            // In an orthogonal subgrid the local columns are physical
+            // rows. Place contributions in local order, then translate
+            // each span and its outer decorations into the parent.
+            if let Some(sub) = style_of(child, styles).filter(|s| {
+                span > 1
+                    && s.writing_mode != style::WritingMode::HorizontalTb
+                    && shares_grid_axis(s, true)
+            }) {
+                let reverse = reversed_axis(sub, false);
+                let half = if sub.column_gap_normal {
+                    0.
+                } else {
+                    (sub.column_gap - gap) * 0.5
+                };
+                let top = m.top + b.top + p.top;
+                let bottom = m.bottom + b.bottom + p.bottom;
+                content_rows[r] = content_rows[r].max(top);
+                content_rows[r + span - 1] = content_rows[r + span - 1].max(bottom);
+                let mut cursor = 0;
+                for item in child.children.iter().filter(|c| !is_out_of_flow(c, styles)) {
+                    let placement = style_of(item, styles).and_then(|s| s.grid_column);
+                    let (start, n) = placement_to_cell(placement, span);
+                    let n = n.min(span);
+                    let local = start
+                        .unwrap_or_else(|| if cursor + n > span { 0 } else { cursor })
+                        .min(span - n);
+                    if start.is_none() {
+                        cursor = local + n;
+                    }
+                    let i = if reverse { span - local - n } else { local };
+                    let d = &item.dimensions;
+                    let size = clamp_height(
+                        item,
+                        fit_vertical_text(item, 0., styles, measurer)
+                            .unwrap_or_else(|| intrinsic_cross_height(item, styles, measurer)),
+                        0.,
+                        styles,
+                    ) + d.margin.top
+                        + d.margin.bottom
+                        + d.padding.top
+                        + d.padding.bottom
+                        + d.border.top
+                        + d.border.bottom
+                        + if i == 0 { top } else { half }
+                        + if i + n == span { bottom } else { half };
+                    if n == 1 {
+                        content_rows[r + i] = content_rows[r + i].max(size);
+                    } else {
+                        spanning.push((n, r + i, size));
+                    }
+                }
+                continue;
+            }
             // The height of an independently measured subgrid would
             // include implicit rows that cannot exist in the shared axis.
             // Instead, size those rows from the descendants' contributions.
