@@ -3666,6 +3666,10 @@ pub(crate) fn layout_grid(
                     Some(maxima[i].max(minima[i]))
                 }
                 style::TrackSize::MinContent => Some(minima[i]),
+                style::TrackSize::MaxIntrinsic(floor) | style::TrackSize::MinAuto(floor) => {
+                    Some(maxima[i].max(*floor))
+                }
+                style::TrackSize::MinIntrinsic(floor) => Some(minima[i].max(*floor)),
                 style::TrackSize::Fr(f) | style::TrackSize::MaxContentFr(f) if implicit_flex => {
                     Some(minima[i].max(intrinsic_fraction * f))
                 }
