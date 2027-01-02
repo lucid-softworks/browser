@@ -5496,7 +5496,8 @@ pub(crate) fn layout_grid(
                 .as_ref()
                 .is_some_and(|p| p.repeat.is_some())))
         && (cs.width_min_content || cs.width_max_content)
-        || repacked)
+        || repacked
+        || (row_lanes && auto_block_width))
         && !cs.contain_width
         && !subgrid[0]
     {
@@ -5966,7 +5967,18 @@ pub(crate) fn layout_grid(
                 .next_start(p.row..p.row + p.row_span, x)
                 .map_or_else(
                     || {
-                        if matches!(cs.justify_content_css.as_str(), "normal" | "stretch") {
+                        // In normal row packing the alignment gap after
+                        // the last item ends at the furthest occupied edge.
+                        // Stretch can consume the remaining container width.
+                        let packed_inline = !vertical
+                            && !dense_lanes
+                            && !fill_reverse
+                            && !track_reverse
+                            && cs.justify_items != "stretch"
+                            && item_alignment(&ccs, &cs, true) != "stretch";
+                        if cs.justify_content_css == "stretch"
+                            || cs.justify_content_css == "normal" && !packed_inline
+                        {
                             content.width.max(lane_width)
                         } else {
                             lane_width
