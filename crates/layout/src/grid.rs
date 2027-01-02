@@ -498,16 +498,31 @@ fn subgrid_column_sizes(
     sub: &LayoutBox,
     s: &style::ComputedStyle,
     mut names: Vec<Vec<String>>,
-    inherited_height: Option<f32>,
+    inherited_rows: (usize, Option<f32>),
     parent_gap: f32,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) -> Vec<(f32, f32)> {
     let count = names.len() - 1;
-    add_local_names(&mut names, s, true);
-    let row_height = if shares_grid_axis(s, false) {
+    let horizontal = s.writing_mode == style::WritingMode::HorizontalTb;
+    add_local_names(&mut names, s, horizontal);
+    let rows = if shares_grid_axis(s, !horizontal) {
+        inherited_rows.0
+    } else if horizontal {
+        s.grid_template_rows.len()
+    } else {
+        s.grid_template_columns.len()
+    }
+    .max(1);
+    let column_flow = !s.grid_lanes
+        && (s
+            .extra_properties
+            .get("grid-auto-flow")
+            .is_some_and(|v| v.starts_with("column"))
+            ^ !horizontal);
+    let row_height = if shares_grid_axis(s, !horizontal) {
         let d = &sub.dimensions;
-        inherited_height.map(|h| {
+        inherited_rows.1.map(|h| {
             (h - d.margin.top
                 - d.margin.bottom
                 - d.padding.top
@@ -516,13 +531,25 @@ fn subgrid_column_sizes(
                 - d.border.bottom)
                 .max(0.)
         })
-    } else if let [style::TrackSize::Px(h)] = s.grid_template_rows.as_slice() {
+    } else if let [style::TrackSize::Px(h)] = (if horizontal {
+        &s.grid_template_rows
+    } else {
+        &s.grid_template_columns
+    })
+    .as_slice()
+    {
         Some(*h)
     } else {
         None
     };
     let d = &sub.dimensions;
-    let gap = if s.column_gap_normal {
+    let gap = if !horizontal {
+        if s.gap_fractions[0].is_some() {
+            s.row_gap
+        } else {
+            parent_gap
+        }
+    } else if s.column_gap_normal {
         parent_gap
     } else {
         s.column_gap
@@ -556,25 +583,44 @@ fn subgrid_column_sizes(
         let style = style_of(child, styles);
         let (start, span) = placement_to_cell(
             constrain_subgrid(
-                style.and_then(|c| named_placement(c, true, &names, count + 1)),
+                style.and_then(|c| named_placement(c, horizontal, &names, count + 1)),
                 Some(count),
             ),
             count,
         );
         let span = span.min(count);
-        let local = start
-            .unwrap_or_else(|| if cursor + span > count { 0 } else { cursor })
-            .min(count - span);
-        if start.is_none() {
-            cursor = local + span;
-        }
+        let y = style.and_then(|c| {
+            if horizontal {
+                c.grid_row
+            } else {
+                c.grid_column
+            }
+        });
+        let row_span = placement_to_cell(y, rows).1.min(rows);
+        let local = if column_flow {
+            let column = start.unwrap_or_else(|| next_auto_column(&mut cursor, y, rows));
+            if start.is_some() && row_span == rows {
+                cursor = cursor.max((column + span) * rows);
+            }
+            column.min(count - span)
+        } else {
+            let local = start
+                .unwrap_or_else(|| if cursor + span > count { 0 } else { cursor })
+                .min(count - span);
+            if start.is_none() {
+                cursor = local + span;
+            }
+            local
+        };
         let any_lane = start.is_none() && s.grid_lanes;
-        if let Some(nested) = style.filter(|c| shares_grid_axis(c, true)) {
+        if let Some(nested) = style
+            .filter(|c| shares_grid_axis(c, c.writing_mode == style::WritingMode::HorizontalTb))
+        {
             let reverse = reversed_axis(nested, true) != reversed_axis(s, true);
             let mut inherited = inherited_names(
                 &names,
                 s.grid_areas.as_deref(),
-                true,
+                horizontal,
                 0,
                 local..local + span,
                 any_lane,
@@ -582,8 +628,15 @@ fn subgrid_column_sizes(
             if reverse {
                 inherited.reverse();
             }
-            let mut contributions =
-                subgrid_column_sizes(child, nested, inherited, row_height, gap, styles, measurer);
+            let mut contributions = subgrid_column_sizes(
+                child,
+                nested,
+                inherited,
+                (row_span, row_height),
+                gap,
+                styles,
+                measurer,
+            );
             if reverse {
                 contributions.reverse();
             }
@@ -1708,8 +1761,15 @@ pub(crate) fn layout_grid(
                 style_of(child, styles)
                     .filter(|s| shares_grid_axis(s, true))
                     .map_or(size, |s| {
-                        subgrid_column_sizes(child, s, vec![vec![]; 2], None, gap, styles, measurer)
-                            [0]
+                        subgrid_column_sizes(
+                            child,
+                            s,
+                            vec![vec![]; 2],
+                            (1, None),
+                            gap,
+                            styles,
+                            measurer,
+                        )[0]
                         .1
                     })
             } else {
@@ -2996,7 +3056,7 @@ pub(crate) fn layout_grid(
                 maxima[p.col] = maxima[p.col].max(size);
             }
         }
-        if s.writing_mode != style::WritingMode::HorizontalTb || !shares_grid_axis(s, true) {
+        if !shares_grid_axis(s, s.writing_mode == style::WritingMode::HorizontalTb) {
             continue;
         }
         shared_columns = true;
@@ -3020,8 +3080,15 @@ pub(crate) fn layout_grid(
         } else {
             None
         };
-        let contributions =
-            subgrid_column_sizes(sub, s, names, height, cs.column_gap, styles, measurer);
+        let contributions = subgrid_column_sizes(
+            sub,
+            s,
+            names,
+            (p.row_span, height),
+            cs.column_gap,
+            styles,
+            measurer,
+        );
         // Before packing, an auto-placed subgrid can contribute its
         // largest edge requirement to any lane, including an empty lane.
         if ambiguous {
