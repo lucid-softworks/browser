@@ -2591,9 +2591,26 @@ pub(crate) fn layout_grid(
                 let line = s
                     .line_height
                     .unwrap_or_else(|| measurer.line_height(s.font_size, s.font_family.as_deref()));
-                let distance = if let Some((_, first, end)) =
+                let distance = if let Some((extent, first, end)) =
                     crate::intrinsic::vertical_atomic_metrics(child, styles, measurer)
                 {
+                    // The last line is measured from the end of the
+                    // line stack. Account for unused space between that
+                    // stack and the content edge of a definite block.
+                    let end = if last && !child.style.clips_overflow {
+                        let decorated =
+                            d.border.left + d.border.right + d.padding.left + d.padding.right;
+                        explicit_width(child, styles).map_or(end, |width| {
+                            let content = if s.box_sizing == style::BoxSizing::BorderBox {
+                                (width - decorated).max(0.)
+                            } else {
+                                width
+                            };
+                            end + content - extent
+                        })
+                    } else {
+                        end
+                    };
                     if let [atomic] = child.children.as_slice() {
                         // Top/bottom aligned inlines do not contribute
                         // to the line's baseline strut. In vertical-lr
