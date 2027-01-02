@@ -407,6 +407,19 @@ mod tests {
     }
 
     #[test]
+    fn logical_margin_pairs_follow_vertical_writing_mode_and_direction() {
+        let doc = html::parse(
+            r#"<div style="writing-mode:vertical-rl;direction:rtl;margin-block:3px 5px;margin-inline:7px auto"></div>"#,
+        );
+        let map = cascade(&doc, &[]);
+        let div = elem(&doc, |e| e.tag == "div");
+        let style = &map[&div];
+        assert_eq!((style.margin.right, style.margin.left), (3., 5.));
+        assert_eq!(style.margin.bottom, 7.);
+        assert_eq!(style.margin_auto, [true, false, false, false]);
+    }
+
+    #[test]
     fn logical_margin_padding_longhands_map_to_physical_sides() {
         // margin-block-start/-end and margin-inline-start/-end (and the padding equivalents) map to
         // physical top/bottom/left/right under the engine's LTR horizontal-tb assumption. A negative

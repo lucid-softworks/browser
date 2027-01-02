@@ -4724,13 +4724,21 @@ pub(crate) fn apply_declaration(
             }) {
                 return;
             }
-            if prop == "margin-inline" {
-                set_margin_side(style, EdgeSide::Left, 3, start);
-                set_margin_side(style, EdgeSide::Right, 1, end);
+            let (block, inline) = style.writing_mode.start_edges(style.direction);
+            let side = if prop == "margin-inline" {
+                inline
             } else {
-                set_margin_side(style, EdgeSide::Top, 0, start);
-                set_margin_side(style, EdgeSide::Bottom, 2, end);
-            }
+                block
+            };
+            let (index, opposite) = match side {
+                EdgeSide::Top => (0, EdgeSide::Bottom),
+                EdgeSide::Right => (1, EdgeSide::Left),
+                EdgeSide::Bottom => (2, EdgeSide::Top),
+                EdgeSide::Left => (3, EdgeSide::Right),
+                EdgeSide::All => unreachable!("a logical start is a single edge"),
+            };
+            set_margin_side(style, side, index, start);
+            set_margin_side(style, opposite, (index + 2) % 4, end);
         }
         // --- Typography extras ---
         "line-height" => match val.trim().to_ascii_lowercase().as_str() {
