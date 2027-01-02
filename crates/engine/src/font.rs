@@ -371,6 +371,60 @@ fn gpos_pairs_kern_measured_and_painted_text() {
 }
 
 #[test]
+fn kerned_characters_share_their_boundary() {
+    use crate::traversal::{caret_positions, char_index_in_run, TextRun};
+    let font =
+        SystemFont::from_bytes(include_bytes!("../../desktop/assets/Inter-Regular.ttf").to_vec())
+            .unwrap();
+    let faces = std::collections::HashMap::new();
+    let fonts = Fonts {
+        system: &font,
+        faces: &faces,
+    };
+    let edges = |kerning| {
+        let font = fonts.pick(None, 400.).with_kerning(kerning);
+        caret_positions(&font, "AV", 32., 0., 0.)
+    };
+    let (a, v) = (font.advance('A', 32.), font.advance('V', 32.));
+    let pair = font.kerning('A', 'V', 32.);
+    // `[0, 1)` ends and `[1, 2)` starts at the single middle position.
+    let kerned = edges(true);
+    assert_eq!(kerned.len(), 3);
+    assert!(pair < 0. && (kerned[1] - (a + pair)).abs() < 0.01);
+    let measurer = crate::traversal::FontMeasurer {
+        font: &font,
+        faces: &faces,
+    };
+    let width = layout::TextMeasurer::text_width(&measurer, "AV", 32., 400., None);
+    assert!((kerned[2] - width).abs() < 0.01);
+    assert_eq!(edges(false), [0., a, a + v]);
+
+    // Hit testing turns from A to V in the middle of each character as highlighted.
+    for kerning in [true, false] {
+        let run = TextRun {
+            rect: layout::Rect {
+                x: 10.,
+                ..Default::default()
+            },
+            text: "AV".into(),
+            font_size: 32.,
+            letter_spacing: 0.,
+            word_spacing: 0.,
+            kerning,
+            font_family: None,
+            font_weight: 400.,
+            node: None,
+        };
+        let edges = edges(kerning);
+        for (i, edge) in edges.windows(2).enumerate() {
+            let middle = 10. + (edge[0] + edge[1]) / 2.;
+            assert_eq!(char_index_in_run(&run, &fonts, middle - 0.1), i);
+            assert_eq!(char_index_in_run(&run, &fonts, middle + 0.1), i + 1);
+        }
+    }
+}
+
+#[test]
 fn on_demand_faces_match_fully_parsed_faces() {
     let bundled = include_bytes!("../assets/noto-scripts/NotoSansGeorgian-Regular.ttf").to_vec();
     let system = fallback_paths()

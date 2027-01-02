@@ -565,6 +565,8 @@ pub(crate) struct TextRun {
     pub(crate) letter_spacing: f32,
     pub(crate) word_spacing: f32,
     pub(crate) kerning: bool,
+    pub(crate) font_family: Option<String>,
+    pub(crate) font_weight: f32,
     /// The originating element's node id (text boxes carry their element, not the text node), for
     /// mapping a programmatic (`getSelection()`) selection's element boundaries to painted runs.
     pub(crate) node: Option<dom::NodeId>,
@@ -585,6 +587,8 @@ pub(crate) fn collect_text_runs(root: &layout::LayoutBox) -> Vec<TextRun> {
                     letter_spacing: b.style.letter_spacing,
                     word_spacing: b.style.word_spacing,
                     kerning: b.style.kerning,
+                    font_family: b.style.font_family.as_deref().map(str::to_owned),
+                    font_weight: b.style.font_weight,
                     node: b.node,
                 });
             }
@@ -597,31 +601,51 @@ pub(crate) fn collect_text_runs(root: &layout::LayoutBox) -> Vec<TextRun> {
     out
 }
 
-/// The character index within `run` nearest to document x-coordinate `x`: accumulate per-glyph
-/// advances (the same `font.advance` + `letter_spacing` the painter uses) from the run's left edge
-/// until the pen passes the midpoint of the next glyph, clamped to `[0, char_count]`.
-pub(crate) fn char_index_in_run(run: &TextRun, font: &SystemFont, x: f32) -> usize {
-    let px = run.font_size;
-    let mut pen = run.rect.x;
-    let mut previous = None;
-    for (i, ch) in run.text.chars().enumerate() {
-        if let Some(left) = previous.replace(ch).filter(|_| run.kerning) {
-            pen += font.kerning(left, ch, px);
+/// The boundaries between the characters of a run, from its left edge: one before each character
+/// and one after the last. Kerning moves the boundary inside its pair, so the end of one character
+/// is always the start of the next. Highlights and hit testing both use these positions.
+pub(crate) fn caret_positions(
+    font: &dyn GlyphRasterizer,
+    text: &str,
+    px: f32,
+    letter_spacing: f32,
+    word_spacing: f32,
+) -> Vec<f32> {
+    let mut pen = 0.;
+    let mut positions = vec![pen];
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        pen += font.advance(ch, px) + letter_spacing;
+        let spaced = word_spacing != 0. && matches!(ch, ' ' | '\u{a0}');
+        if spaced {
+            pen += word_spacing;
         }
-        let adv = font.advance(ch, px)
-            + run.letter_spacing
-            + if matches!(ch, ' ' | '\u{a0}') {
-                run.word_spacing
-            } else {
-                0.
-            };
-        // Click lands in this glyph's first half -> caret before it; second half -> after it.
-        if x < pen + adv * 0.5 {
-            return i;
+        // Painting draws the words on both sides of a widened space separately.
+        if let Some(&next) = chars.peek().filter(|_| !spaced) {
+            pen += font.kerning(ch, next, px);
         }
-        pen += adv;
+        positions.push(pen);
     }
-    run.text.chars().count()
+    positions
+}
+
+/// The character index within `run` nearest to document x-coordinate `x`. A point in the first half
+/// of a character is before it, and one in the second half is after it.
+pub(crate) fn char_index_in_run(run: &TextRun, fonts: &Fonts, x: f32) -> usize {
+    let font = fonts
+        .pick(run.font_family.as_deref(), run.font_weight)
+        .with_kerning(run.kerning);
+    let positions = caret_positions(
+        &font,
+        &run.text,
+        run.font_size,
+        run.letter_spacing,
+        run.word_spacing,
+    );
+    positions
+        .windows(2)
+        .position(|edges| x - run.rect.x < (edges[0] + edges[1]) * 0.5)
+        .unwrap_or(positions.len() - 1)
 }
 
 /// Resolve a DOCUMENT-space point to a text position `(run_index, char_index)` — a global linear
@@ -629,11 +653,7 @@ pub(crate) fn char_index_in_run(run: &TextRun, font: &SystemFont, x: f32) -> usi
 /// little for inter-line slack) contains `p.y`; among candidate runs on that line, the one whose
 /// horizontal span contains `p.x`, else the nearest. Falls back to the closest run by vertical
 /// distance when the point is above/below all text.
-pub(crate) fn resolve_text_position(
-    runs: &[TextRun],
-    font: &SystemFont,
-    p: Point,
-) -> (usize, usize) {
+pub(crate) fn resolve_text_position(runs: &[TextRun], fonts: &Fonts, p: Point) -> (usize, usize) {
     if runs.is_empty() {
         return (0, 0);
     }
@@ -661,7 +681,7 @@ pub(crate) fn resolve_text_position(
         }
     }
     if let Some(i) = best_on_line {
-        return (i, char_index_in_run(&runs[i], font, p.x));
+        return (i, char_index_in_run(&runs[i], fonts, p.x));
     }
 
     // Point is on no run's line: choose the run with the smallest vertical distance, tie-broken by
@@ -686,7 +706,7 @@ pub(crate) fn resolve_text_position(
             best = i;
         }
     }
-    (best, char_index_in_run(&runs[best], font, p.x))
+    (best, char_index_in_run(&runs[best], fonts, p.x))
 }
 
 /// Maximum DOM depth serialized by [`Engine::dom_tree_json`]; deeper subtrees are truncated (their
