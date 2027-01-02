@@ -11659,6 +11659,60 @@ mod tests {
     }
 
     #[test]
+    fn grid_orthogonal_text_wraps_in_the_remaining_inline_space() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, grid, "style",
+            "display:grid;position:relative;width:100px;height:50px;grid:50px/100px;place-items:start;font-size:10px;line-height:12px");
+        let mut items = Vec::new();
+        for rule in ["margin-top:14px", "position:absolute;top:14px"] {
+            let item = doc.append_element(grid, "div");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("writing-mode:vertical-lr;grid-area:1/1/2/2;{rule}"),
+            );
+            doc.append_child(item, dom::NodeData::Text("aaa bbb".into()));
+            items.push(item);
+        }
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        for item in items {
+            let rect = find_box(&root, &|b| b.node == Some(item))
+                .unwrap()
+                .dimensions
+                .content;
+            assert_eq!((rect.width, rect.height), (24., 36.));
+        }
+    }
+
+    #[test]
+    fn intrinsic_grid_fraction_accounts_for_shared_columns_with_fixed_minima() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:inline-grid;grid-template-columns:repeat(4,minmax(0px,1fr))",
+        );
+        let sub = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            sub,
+            "style",
+            "display:grid;grid-column:1/-1;grid-template-columns:subgrid;width:30px",
+        );
+        let item = doc.append_element(sub, "div");
+        set_attr(&mut doc, item, "style", "width:20px");
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let grid = find_box(&root, &|b| b.node == Some(grid)).unwrap();
+        assert_eq!(grid.dimensions.content.width, 80.);
+    }
+
+    #[test]
     fn vertical_grid_with_orthogonal_items_terminates_with_finite_geometry() {
         let mut doc = dom::Document::new();
         let root = doc.root();

@@ -3952,7 +3952,9 @@ pub(crate) fn layout_grid(
                 {
                     Some(minima[i].max(intrinsic_fraction * f))
                 }
-                style::TrackSize::MinFr(min, f) if implicit_flex || baseline_flex => {
+                style::TrackSize::MinFr(min, f)
+                    if implicit_flex || baseline_flex || shared_columns =>
+                {
                     Some(min.max(intrinsic_fraction * f))
                 }
                 _ => None,
