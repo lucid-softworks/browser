@@ -10074,6 +10074,16 @@ mod tests {
     }
 
     #[test]
+    fn vertical_text_wraps_before_advancing_the_row_lane() {
+        let items = grid_item_rects(
+            "display:inline grid-lanes;grid-template-rows:min-content;column-gap:3px;font:10px/1 monospace",
+            &[("writing-mode:vertical-rl", "X X"), ("width:10px", "")],
+        );
+        assert_eq!(items[0].width, 20.);
+        assert_eq!(items[1].x - items[0].x, 23.);
+    }
+
+    #[test]
     fn vertical_spanning_text_grows_rows_to_its_inline_width() {
         let items = grid_item_rects(
             "display:grid;height:100px;grid-template-rows:repeat(2,fit-content(50px));row-gap:4px",

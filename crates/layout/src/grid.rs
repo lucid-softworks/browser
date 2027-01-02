@@ -3075,8 +3075,9 @@ pub(crate) fn layout_grid(
             .and_then(|limit| fit_vertical_text(child, limit, styles, measurer));
         let orthogonal =
             orthogonal_contribution(child, area_height.or(fit_height), ctx, styles, measurer);
-        transferred_columns |=
-            orthogonal.is_some() && (fit_height.is_some() || area_height.is_some());
+        // The item's own definite height can also force additional
+        // vertical lines before the row tracks are sized.
+        transferred_columns |= orthogonal.is_some();
         let min = if let Some(width) = transferred.or(orthogonal) {
             width
         } else if definite
@@ -3556,11 +3557,20 @@ pub(crate) fn layout_grid(
                 let m = child.dimensions.margin;
                 let edges = m.left + m.right - cs.column_gap * gap_count(tracks) as f32;
                 let floor = item_min_width(child, styles);
-                let max = intrinsic_width(child, styles, measurer)
+                // A definite row can force an orthogonal item onto
+                // several lines even when it spans multiple columns.
+                let wrapped = s
+                    .filter(|s| s.writing_mode != style::WritingMode::HorizontalTb)
+                    .and_then(|_| {
+                        let height = inline_basis(p.row, p.row_span);
+                        orthogonal_contribution(child, height, ctx, styles, measurer)
+                    });
+                let max = wrapped
+                    .unwrap_or_else(|| intrinsic_width(child, styles, measurer))
                     .min(item_max_width(child, styles))
                     .max(floor)
                     + edges;
-                let min = if explicit_width(child, styles).is_some() {
+                let min = if wrapped.is_some() || explicit_width(child, styles).is_some() {
                     max
                 } else if s.is_some_and(|s| {
                     scrollable_axis(s, "overflow-x")
@@ -4706,6 +4716,29 @@ pub(crate) fn layout_grid(
                         + cs.row_gap * (p.row_span - 1) as f32;
                     row_ratio_width(child, &cs, h, styles)
                         .map(|w| clamp_width(child, w, content.width, styles))
+                        .or_else(|| {
+                            // For an intrinsically sized grid the item
+                            // was initially measured without a row basis.
+                            if container_h.is_some() {
+                                return None;
+                            }
+                            let height = fit_vertical_text(child, h, styles, measurer)?;
+                            let outer = orthogonal_contribution(
+                                child,
+                                Some(height),
+                                ctx,
+                                styles,
+                                measurer,
+                            )?;
+                            Some(
+                                (outer
+                                    - d.padding.left
+                                    - d.padding.right
+                                    - d.border.left
+                                    - d.border.right)
+                                    .max(0.),
+                            )
+                        })
                 })
                 .inspect(|_| transferred_lane_width = true)
                 .unwrap_or(width)
@@ -6721,6 +6754,9 @@ pub(crate) fn resolve_row_heights(
     // box edges, so the row track is tall enough to contain its items.
     let lane_rows = style_of(boxx, styles).filter(|s| s.grid_lanes);
     let mut auto_lane_height = 0f32;
+    let intrinsic_lanes = lane_rows.is_some() && tracks.contains(&style::TrackSize::MinContent);
+    let mut orthogonal_lane_min = 0f32;
+    let mut orthogonal_lane_max = 0f32;
     let mut auto_lane_limit = 0f32;
     let mut growth_limits = vec![0f32; num];
     let mut content_rows = vec![0.0f32; num];
@@ -6907,16 +6943,10 @@ pub(crate) fn resolve_row_heights(
             // Its automatic track minimum still includes the item's minimum
             // contribution and edges. Scrollable overflow removes the
             // content-based automatic minimum used by ordinary grid items.
-            let contribution = if span == 1
-                && (matches!(tracks[r], style::TrackSize::Fr(0.))
-                    || (container_h.is_some() && matches!(tracks[r], style::TrackSize::Fr(_))))
-                && style_of(child, styles)
-                    .is_some_and(|cs| cs.height.is_none() && releases_minimum(cs))
-            {
-                0.
-            } else if span == 1
-                && container_h.is_some()
-                && matches!(tracks[r], style::TrackSize::Fr(_))
+            let orthogonal_min = (span == 1
+                && (intrinsic_lanes
+                    || matches!(tracks[r], style::TrackSize::MinContent)
+                    || container_h.is_some() && matches!(tracks[r], style::TrackSize::Fr(_)))
                 && style_of(child, styles).is_some_and(|s| {
                     s.writing_mode != style::WritingMode::HorizontalTb
                         && s.height.is_none()
@@ -6926,11 +6956,21 @@ pub(crate) fn resolve_row_heights(
                 && child
                     .children
                     .iter()
-                    .all(|c| matches!(c.content, BoxContent::Text(_)))
-            {
-                // The automatic minimum on the orthogonal inline axis
-                // is the longest unbreakable run, not the unwrapped line.
+                    .all(|c| matches!(c.content, BoxContent::Text(_))))
+            .then(|| {
                 crate::table::cell_min_content_width(child, styles, measurer).min(est.max(measured))
+            });
+            let contribution = if span == 1
+                && (matches!(tracks[r], style::TrackSize::Fr(0.))
+                    || (container_h.is_some() && matches!(tracks[r], style::TrackSize::Fr(_))))
+                && style_of(child, styles)
+                    .is_some_and(|cs| cs.height.is_none() && releases_minimum(cs))
+            {
+                0.
+            } else if matches!(tracks[r], style::TrackSize::MinContent)
+                || container_h.is_some() && matches!(tracks[r], style::TrackSize::Fr(_))
+            {
+                orthogonal_min.unwrap_or(est.max(measured))
             } else {
                 est.max(measured)
             };
@@ -7041,7 +7081,16 @@ pub(crate) fn resolve_row_heights(
                     placement_to_cell(placement, num).0.is_none()
                 })
             {
-                auto_lane_height = auto_lane_height.max(h);
+                // An unplaced item contributes to every eligible lane.
+                // Each lane uses its own intrinsic sizing function.
+                if let Some(min) = orthogonal_min.filter(|_| intrinsic_lanes) {
+                    orthogonal_lane_min =
+                        orthogonal_lane_min.max(clamp_height(child, min, 0., styles) + v_edges);
+                    orthogonal_lane_max = orthogonal_lane_max
+                        .max(clamp_height(child, est.max(measured), 0., styles) + v_edges);
+                } else {
+                    auto_lane_height = auto_lane_height.max(h);
+                }
                 auto_lane_limit = auto_lane_limit.max(limit);
             }
             if span > 1
@@ -7107,9 +7156,14 @@ pub(crate) fn resolve_row_heights(
         }
     }
 
-    if auto_lane_height > 0. {
-        for size in &mut content_rows {
-            *size = size.max(auto_lane_height);
+    if auto_lane_height > 0. || orthogonal_lane_max > 0. {
+        for (size, track) in content_rows.iter_mut().zip(tracks) {
+            let orthogonal = if matches!(track, style::TrackSize::MinContent) {
+                orthogonal_lane_min
+            } else {
+                orthogonal_lane_max
+            };
+            *size = size.max(auto_lane_height).max(orthogonal);
         }
     }
 
