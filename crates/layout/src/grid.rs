@@ -4066,6 +4066,7 @@ pub(crate) fn layout_grid(
     // collapse and following grid rows / siblings overlap. We capture the laid-out height here and
     // feed it into the auto-row sizing below. (Items are laid out again at their final cell rect
     // after row heights are known, so this is purely a measurement pass.)
+    let mut subgrid_heights = HashMap::new();
     let mut measured_h: Vec<f32> = vec![0.0; boxx.children.len()];
     // Per-item baseline offsets (first/last line baseline from the item's margin-box top) and
     // margin-box height — used for cross-axis (`align-items`) baseline alignment within cells.
@@ -4300,6 +4301,13 @@ pub(crate) fn layout_grid(
                 && ccs.writing_mode == style::WritingMode::HorizontalTb
                 && shares_grid_axis(&ccs, false)
             {
+                if p.row_span > 1 && !ccs.grid_lanes {
+                    for item in &child.children {
+                        if let Some(id) = item.node {
+                            subgrid_heights.insert(id, item.dimensions.content.height);
+                        }
+                    }
+                }
                 if let Some(geometry) = &child.grid_geometry {
                     let half = if ccs.gap_fractions[0].is_some() {
                         (ccs.row_gap - cs.row_gap) / 2.
@@ -4598,6 +4606,7 @@ pub(crate) fn layout_grid(
             styles,
             measurer,
             &measured_h,
+            &subgrid_heights,
             ctx.min_content_height,
             |sub, range| {
                 let ambiguous =
@@ -6910,6 +6919,7 @@ pub(crate) fn resolve_row_heights(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
     measured_h: &[f32], // per-child laid-out content height (0 if not measured)
+    subgrid_heights: &HashMap<dom::NodeId, f32>,
     min_content_height: bool,
     row_names: impl Fn(&style::ComputedStyle, std::ops::Range<usize>) -> Vec<Vec<String>>,
 ) -> Vec<f32> {
@@ -7048,6 +7058,13 @@ pub(crate) fn resolve_row_heights(
                         + d.padding.top
                         + d.padding.bottom;
                     let mut height = intrinsic_cross_height(item, styles, measurer);
+                    // The measurement pass laid out each standalone column
+                    // at its available width, including wrapping inside blocks.
+                    if n == 1 && explicit_height(item, styles).is_none() && height == 0. {
+                        if let Some(&measured) = item.node.and_then(|id| subgrid_heights.get(&id)) {
+                            height = measured;
+                        }
+                    }
                     if explicit_height(item, styles).is_none() && height == 0. {
                         height = item
                             .children
