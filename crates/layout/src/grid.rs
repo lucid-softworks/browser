@@ -3983,7 +3983,7 @@ pub(crate) fn layout_grid(
         || implicit_flex
         || transferred_columns && !cs.grid_lanes && !cs.width_min_content)
         && (max_content_grid
-            || fit_available.is_some() && transferred_columns
+            || fit_available.is_some() && (transferred_columns || has_column_baselines)
             || cs.display == style::Display::InlineGrid
             || cs.float != style::Float::None)
         && cs.width.is_none()
