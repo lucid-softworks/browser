@@ -10817,6 +10817,34 @@ mod tests {
     }
 
     #[test]
+    fn empty_auto_fit_columns_collapse_before_inline_grid_shrink_to_fit() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:inline-grid;min-width:75px;grid-template-columns:repeat(auto-fit,30px)",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 500., 300., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&root, grid).width, 75.);
+    }
+
+    #[test]
+    fn max_content_grid_distributes_spanning_text_before_maximizing_auto_tracks() {
+        let items = grid_item_rects(
+            "display:grid;grid-template-columns:auto auto;width:max-content;font-size:10px",
+            &[
+                ("grid-column:1/-1", "XX XX XX"),
+                ("grid-column:2", "XX XX XX"),
+            ],
+        );
+        assert_eq!(items[0].width, 66.);
+        assert_eq!(items[1].width, 48.);
+    }
+
+    #[test]
     fn inline_grid_auto_repeat_resolves_minimum_against_parent_width() {
         let mut doc = dom::Document::new();
         let parent = doc.append_element(doc.root(), "div");
@@ -12991,6 +13019,28 @@ mod tests {
         assert_eq!(rect_of(&tree, first).width, 50.);
         assert_eq!(rect_of(&tree, second).x, 60.);
         assert_eq!(rect_of(&tree, second).width, 90.);
+    }
+
+    #[test]
+    fn percentage_columns_resolve_after_the_min_content_constraint() {
+        for property in ["grid-auto-columns", "grid-template-columns"] {
+            for (track, expected) in [("25%", 6.), ("minmax(25%,max-content)", 24.)] {
+                let mut doc = dom::Document::new();
+                let grid = doc.append_element(doc.root(), "div");
+                set_attr(
+                    &mut doc,
+                    grid,
+                    "style",
+                    &format!("display:grid;width:min-content;font-size:10px;{property}:{track}"),
+                );
+                let child = doc.append_element(grid, "div");
+                doc.append_child(child, dom::NodeData::Text("XXXX XX".into()));
+                let styles = style::cascade(&doc, &[]);
+                let root = layout_document(&doc, &styles, 400., 300., &Stub, &HashMap::new(), None);
+                assert_eq!(rect_of(&root, grid).width, 24.);
+                assert_eq!(rect_of(&root, child).width, expected);
+            }
+        }
     }
 
     #[test]

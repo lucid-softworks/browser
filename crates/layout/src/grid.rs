@@ -2646,8 +2646,31 @@ pub(crate) fn layout_grid(
             row_tmpl.fill(style::TrackSize::Px(0.));
         }
     }
+    // Inspect both explicit and implicit columns before resolving
+    // minmax() percentages. A used track size must not feed back into
+    // the intrinsic content box that supplied its percentage basis.
+    let cyclic_columns = col_tracks.iter().any(|track| {
+        use style::{TrackBound, TrackSize::*};
+        let relative = |bound: &TrackBound| matches!(bound,TrackBound::Length(v) if !matches!(v,style::InsetValue::Length(_)));
+        match track {
+            Pct(_) | Calc { .. } => true,
+            MinMax(min, max) => relative(min) || relative(max),
+            _ => false,
+        }
+    });
+    let unresolved = (cyclic_columns
+        && cs.width_min_content
+        && !vertical
+        && !cs.grid_lanes
+        && !subgrid[0]
+        && !cs.contain_width)
+        .then(|| col_tracks.clone());
     for track in &mut col_tracks {
-        *track = resolve_relative_track(*track, Some(content.width));
+        *track = match (*track, unresolved.is_some()) {
+            (style::TrackSize::Pct(_), true) => style::TrackSize::Auto,
+            (_, true) => resolve_relative_track(*track, None),
+            _ => resolve_relative_track(*track, Some(content.width)),
+        };
     }
     let mut cyclic_rows = Vec::new();
     for (index, track) in row_tmpl.iter_mut().enumerate() {
@@ -2789,7 +2812,19 @@ pub(crate) fn layout_grid(
         && clamp_width(boxx, 0., content.width, styles) > 0.;
     let max_constrained =
         matches!(cs.max_width,Some(style::SizeConstraint::Px(limit)) if content.width>=limit);
-    if ((cs.width_max_content && !max_constrained) || auto_block_width)
+    // A max-content grid takes the sum of the track growth limits,
+    // including contributions that placement split across columns.
+    let max_content_grid = cs.width_max_content
+        && !vertical
+        && !cs.grid_lanes
+        && !cs.contain_width
+        && !cyclic_columns
+        && cs.max_width.is_none()
+        && !constrained_repeat;
+    // Keep automatic minima distinct from growth limits until all
+    // spanning contributions to a max-content grid have been distributed.
+    let spanning_auto = max_content_grid && placed.iter().any(|p| p.col_span > 1);
+    if ((cs.width_max_content && !max_constrained && !spanning_auto) || auto_block_width)
         && !row_lanes
         && !constrained_repeat
     {
@@ -3225,7 +3260,9 @@ pub(crate) fn layout_grid(
         {
             let max = if let Some(width) = transferred.or(orthogonal) {
                 width
-            } else if definite {
+            } else if definite || style_of(child, styles).is_some_and(|s| s.width_min_content) {
+                // An explicit min-content width also constrains the
+                // item's contribution to the track's growth limit.
                 minimum
             } else {
                 intrinsic_width(child, styles, measurer)
@@ -3355,7 +3392,7 @@ pub(crate) fn layout_grid(
             // A specified standalone width was already accounted for
             // during normal item sizing. Overflowing descendants cannot
             // override it or an explicit maximum on the subgrid.
-            if s.width.is_none() && s.width_pct.is_none() {
+            if s.width.is_none() && s.width_pct.is_none() && !s.width_min_content {
                 let border_width =
                     width + d.padding.left + d.padding.right + d.border.left + d.border.right;
                 let size = border_width
@@ -3621,6 +3658,14 @@ pub(crate) fn layout_grid(
                         }
                     }
                 }
+                // Under a max-content constraint a spanning item's
+                // preferred size participates in the automatic base-size
+                // phase, before single-track growth limits are applied.
+                let min = if spanning_auto && tracks.iter().all(|t| matches!(t, Auto)) {
+                    max
+                } else {
+                    min
+                };
                 // Items crossing the same tracks share a minimum-sizing
                 // phase. A larger minimum from one item reduces the space
                 // left to distribute for another item's max-content size.
@@ -3666,10 +3711,13 @@ pub(crate) fn layout_grid(
         boxx.dimensions.content.width = content.width;
     }
     if (shared_columns
+        || max_content_grid
         || has_column_baselines && !row_lanes && !cs.width_min_content
         || implicit_flex
         || transferred_columns && !cs.grid_lanes && !cs.width_min_content)
-        && (cs.display == style::Display::InlineGrid || cs.float != style::Float::None)
+        && (max_content_grid
+            || cs.display == style::Display::InlineGrid
+            || cs.float != style::Float::None)
         && cs.width.is_none()
         && cs.width_pct.is_none()
         && !subgrid[0]
@@ -3750,6 +3798,26 @@ pub(crate) fn layout_grid(
     // Percentages still refer to the grid's content box.
     let min_constraint =
         !vertical && cs.width_min_content && !row_lanes && !subgrid[0] && !constrained_repeat;
+    if let Some(authored) = unresolved {
+        let widths = resolve_tracks(&col_tracks, 0., cs.column_gap, &minima);
+        let intrinsic = widths.iter().sum::<f32>() + cs.column_gap * gap_count(&col_tracks) as f32;
+        content.width = clamp_width(boxx, intrinsic, content.width, styles);
+        boxx.dimensions.content.width = content.width;
+        for (i, track) in authored.into_iter().enumerate() {
+            if matches!(
+                track,
+                style::TrackSize::Pct(_)
+                    | style::TrackSize::MinMax(..)
+                    | style::TrackSize::Calc { .. }
+            ) {
+                col_tracks[i] = measured_track(
+                    resolve_relative_track(track, Some(content.width)),
+                    minima[i],
+                    maxima[i],
+                );
+            }
+        }
+    }
     if min_constraint {
         for track in &mut col_tracks {
             if let style::TrackSize::Pct(p) = *track {
@@ -3762,7 +3830,7 @@ pub(crate) fn layout_grid(
         && cs.width.is_none()
         && cs.width_pct.is_none()
         && has_column_baselines;
-    let available = if min_constraint {
+    let available = if min_constraint && !cyclic_columns {
         // The minimum constraint provides a definite lower bound on
         // available space even when preferred width is min-content.
         clamp_width(boxx, 0., content.width, styles)
@@ -3800,12 +3868,6 @@ pub(crate) fn layout_grid(
 
     let natural_width =
         col_widths.iter().sum::<f32>() + cs.column_gap * gap_count(&col_tracks) as f32;
-    // A percentage track resolves against the intrinsic container size.
-    // Its used breadth must not feed back into that same percentage basis.
-    let cyclic_columns = cs
-        .grid_template_columns
-        .iter()
-        .any(|t| matches!(t, style::TrackSize::Pct(_)));
     // Placement can create fixed implicit columns after shrink-to-fit
     // measurement. Include those columns in the used intrinsic width.
     let implicit_fixed = (before_cols > 0 || num_cols > col_start)
@@ -5830,7 +5892,7 @@ pub(crate) fn intrinsic_repeat_extent(
     } else {
         (&cs.grid_template_rows, cs.row_gap)
     };
-    let Some((range, _)) = cs.grid_patterns[usize::from(!columns)]
+    let Some((range, fit)) = cs.grid_patterns[usize::from(!columns)]
         .as_ref()
         .and_then(|p| p.repeat.as_ref())
     else {
@@ -5871,6 +5933,15 @@ pub(crate) fn intrinsic_repeat_extent(
         } else {
             fixed += size + gap;
         }
+    }
+    // Empty auto-fit columns collapse before shrink-to-fit chooses
+    // an inline size. Only the fixed tracks and the minimum remain.
+    if horizontal
+        && *fit
+        && maximum.is_none()
+        && grid.children.iter().all(|c| is_out_of_flow(c, styles))
+    {
+        return minimum.max(fixed - gap);
     }
     if unit <= 0. {
         return 0.;
