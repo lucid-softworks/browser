@@ -14699,6 +14699,34 @@ mod tests {
     }
 
     #[test]
+    fn formdata_routes_selected_files_to_the_live_form_owner() {
+        let doc = html::parse(
+            r#"<input form="b" name="before" value="1">
+               <form id="a"><input type="file" name="upload" form="b"></form>
+               <form id="b"><input name="after" value="2"><button name="skip">Go</button></form>"#,
+        );
+        let script = r#"
+            const a = document.getElementById('a'), b = document.getElementById('b');
+            const input = a.querySelector('input');
+            const file = new File(['dummy'], 'sample.txt');
+            const transfer = new DataTransfer();
+            transfer.items.add(file);
+            input.files = transfer.files;
+            const data = new FormData(b);
+            if (new FormData(a).has('upload')) throw Error('upload leaked to ancestor');
+            if (data.get('upload') !== file) throw Error('owner lost selected File');
+            if ([...data.keys()].join(',') !== 'before,upload,after') throw Error('wrong entry order');
+            input.setAttribute('form', 'missing');
+            if (new FormData(a).has('upload') || new FormData(b).has('upload'))
+                throw Error('unowned upload included');
+            input.removeAttribute('form');
+            new FormData(a).get('upload') === file && !new FormData(b).has('upload')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(out[0].value.as_deref(), Some("true"), "{out:?}");
+    }
+
+    #[test]
     fn formdata_from_form_collects_named_controls() {
         // Constructing FormData from a <form> collects its successful named controls.
         let entry = "https://x/app.js".to_string();

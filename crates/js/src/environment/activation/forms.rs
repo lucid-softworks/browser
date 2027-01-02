@@ -282,9 +282,13 @@ const LISTED: &str = "button,fieldset,input,object,output,select,textarea";
 
 /// Resolve the current tree on every access, including detached forms and
 /// controls outside the form subtree with an explicit owner.
-fn form_controls(ctx: &mut Ctx, form: &Value) -> Js<Vec<Value>> {
+pub(in crate::environment) fn form_controls(
+    ctx: &mut Ctx,
+    form: &Value,
+    selector: &str,
+) -> Js<Vec<Value>> {
     let root = invoke(ctx, form, "getRootNode", &[])?;
-    let candidates = invoke(ctx, &root, "querySelectorAll", &[Value::str(LISTED)])?;
+    let candidates = invoke(ctx, &root, "querySelectorAll", &[Value::str(selector)])?;
     let mut controls = Vec::new();
     for el in items(ctx, &candidates)? {
         if tag(ctx, &el) == "input" && control_type(ctx, &el, "text") == "image" {
@@ -325,7 +329,7 @@ pub(crate) fn install_collection(ctx: &mut Ctx) -> Js<()> {
                         0,
                         Rc::new(move |ctx, el, _| {
                             let controls = if class == "HTMLFormElement" {
-                                form_controls(ctx, &el)?
+                                form_controls(ctx, &el, LISTED)?
                             } else {
                                 fieldset_controls(ctx, &el)?
                             };

@@ -15,13 +15,7 @@ fn init(ctx: &mut Ctx, obj: &Value, args: &[Value]) -> Js {
     if form.as_obj().is_none() || !field(ctx, form, "tagName")?.eq_ignore_ascii_case("form") {
         return Ok(Undefined);
     }
-    let controls = invoke(
-        ctx,
-        form,
-        "querySelectorAll",
-        &[Value::str("input,select,textarea")],
-    )?;
-    for el in items(ctx, &controls)? {
+    for el in activation::forms::form_controls(ctx, form, "input,select,textarea")? {
         let name = invoke(ctx, &el, "getAttribute", &[Value::str("name")])?;
         if !name.boolean_value(ctx)
             || invoke(ctx, &el, "hasAttribute", &[Value::str("disabled")])?.boolean_value(ctx)
