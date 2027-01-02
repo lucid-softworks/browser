@@ -835,6 +835,7 @@ pub(crate) fn prim_append_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nat
             environment::elements::controls::inserted(&mut d, child);
             old_parent
         };
+        environment::remote::exit_if_detached(scope, &state);
         environment::ranges::live::inserted(scope, child);
         if state.observers_active.get() {
             // A move is a removal from the old parent + an addition to the new one.
@@ -903,6 +904,7 @@ pub(super) fn insert_before(
         environment::elements::controls::inserted(&mut d, child);
         old_parent
     };
+    environment::remote::exit_if_detached(scope, state);
     environment::ranges::live::inserted(scope, child);
     if state.observers_active.get() {
         if let Some(old) = old_parent {
@@ -961,6 +963,7 @@ pub(super) fn remove_child(
         was_child
     };
     if removed {
+        environment::remote::exit_if_detached(scope, state);
         let passive = mutations::passive_subtree(&state.doc.borrow(), child);
         if !passive {
             crate::iframe::detach_subtree(scope, child, true);
@@ -1759,6 +1762,7 @@ pub(crate) fn prim_set_text_content(scope: &mut Ctx, args: NativeArgs, _rv: &mut
         crate::iframe::detach_subtree(scope, n, false);
         state.note_document_names(n);
         set_text_content(&mut state.doc.borrow_mut(), n, &text);
+        environment::remote::exit_if_detached(scope, &state);
         if let Some((_, old)) = char_old {
             state.record_mutation(MutationRec {
                 kind: "characterData",
@@ -1813,6 +1817,7 @@ pub(crate) fn prim_set_inner_html(scope: &mut Ctx, args: NativeArgs, _rv: &mut N
         }
         drop(doc);
         state.note_document_names(n);
+        environment::remote::exit_if_detached(scope, &state);
     }
 }
 
@@ -1857,6 +1862,7 @@ pub(crate) fn prim_set_inner_text(scope: &mut Ctx, args: NativeArgs, _rv: &mut N
         state.bump_dom_version(); // invalidate getComputedStyle cache (subtree replaced)
         state.note_document_names(n);
         inner_text::set_inner_text(&mut state.doc.borrow_mut(), n, &text);
+        environment::remote::exit_if_detached(scope, &state);
     }
 }
 
@@ -1876,6 +1882,7 @@ pub(crate) fn prim_set_outer_text(scope: &mut Ctx, args: NativeArgs, rv: &mut Na
         }
         None => false,
     };
+    environment::remote::exit_if_detached(scope, &state);
     rv.set_bool(ok);
 }
 
