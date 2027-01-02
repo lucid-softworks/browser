@@ -10667,6 +10667,18 @@ mod tests {
     }
 
     #[test]
+    fn inline_grid_sizes_implicit_columns_before_percentage_resolution() {
+        let rects = grid_item_rects(
+            "display:inline-grid;grid-template-columns:50%;justify-content:space-between",
+            &[
+                ("grid-column:1;width:90px", ""),
+                ("grid-column:2;width:30px", ""),
+            ],
+        );
+        assert_eq!(rects[1].x - rects[0].x, 90.);
+    }
+
+    #[test]
     fn implicit_column_adds_to_inline_grid_flex_fraction() {
         let rects = grid_item_rects(
             "display:inline-grid;grid-template-columns:minmax(0,1fr)",

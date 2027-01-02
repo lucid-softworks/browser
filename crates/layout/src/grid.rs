@@ -1164,7 +1164,14 @@ pub(crate) fn intrinsic_columns(
     // fit-content sizing. Include the gutters between those columns.
     let mut implicit;
     let explicit = cs.grid_template_columns.len();
-    let tracks = if cs.width_fit_content
+    // The intrinsic placement pass below advances across columns.
+    // Column auto-flow instead needs row occupancy before the number
+    // of implicit columns can be determined.
+    let row_flow = !cs
+        .extra_properties
+        .get("grid-auto-flow")
+        .is_some_and(|flow| flow.starts_with("column"));
+    let tracks = if (cs.width_fit_content || (cs.display == style::Display::InlineGrid && row_flow))
         && !cs.grid_lanes
         && cs.grid_auto_columns.iter().all(|t| matches!(t, Auto))
         && !shares_grid_axis(cs, true)
