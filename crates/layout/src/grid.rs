@@ -1971,14 +1971,23 @@ pub(crate) fn layout_grid(
         cs.grid_patterns[0].as_deref(),
         content.width,
         cs.column_gap,
-        || {
+        |minimum| {
             items
                 .iter()
                 .map(|&i| {
                     repeat_contribution(
                         i,
                         !vertical,
-                        intrinsic_width(&boxx.children[i], styles, measurer),
+                        if minimum {
+                            let child = &boxx.children[i];
+                            if explicit_width(child, styles).is_some() {
+                                intrinsic_width(child, styles, measurer)
+                            } else {
+                                crate::table::cell_min_content_width(child, styles, measurer)
+                            }
+                        } else {
+                            intrinsic_width(&boxx.children[i], styles, measurer)
+                        },
                         cs.column_gap,
                     )
                 })
@@ -2049,7 +2058,7 @@ pub(crate) fn layout_grid(
         // still contribute to an auto height before min/max clamping.
         container_h.unwrap_or(repeat_height),
         cs.row_gap,
-        || {
+        |_| {
             items
                 .iter()
                 .map(|&i| {
@@ -5617,7 +5626,7 @@ pub(crate) fn fixed_implicit_width(
         cs.grid_patterns[1].as_deref(),
         height,
         cs.row_gap,
-        || 0.,
+        |_| 0.,
     );
     let count = items
         .div_ceil(rows.len().max(1))
@@ -5640,7 +5649,7 @@ fn expand_pattern(
     pattern: Option<&style::GridPattern>,
     available: f32,
     gap: f32,
-    measure: impl FnOnce() -> f32,
+    measure: impl Fn(bool) -> f32,
 ) -> (Vec<style::TrackSize>, std::ops::Range<usize>, usize) {
     use style::TrackSize::*;
     let Some((range, fit)) = pattern
@@ -5649,18 +5658,19 @@ fn expand_pattern(
     else {
         return (expand_auto_repeat_tracks(tracks, available, gap), 0..0, 1);
     };
-    let intrinsic =
-        |track: &style::TrackSize| matches!(track, Auto | MinContent | MaxContent | FitContent(_));
-    let contribution = if tracks[range.clone()].iter().any(intrinsic) {
-        measure()
-    } else {
-        0.
-    };
+    // Resolve minmax() before choosing the hypothetical breadth.
+    // Mixed repeat patterns can need both intrinsic contributions,
+    // but each requires only one traversal of the items.
+    let minimum = std::cell::OnceCell::new();
+    let maximum = std::cell::OnceCell::new();
+    let min_content = || *minimum.get_or_init(|| measure(true));
+    let max_content = || *maximum.get_or_init(|| measure(false));
     let breadth = |track: &style::TrackSize| match resolve_relative_track(*track, Some(available)) {
         MinContentCapped(v) | MaxContentCapped(v) | AutoCapped(v) => v,
         Px(v) | MinFr(v, _) | Capped(v) | MinAuto(v) | MinIntrinsic(v) | MaxIntrinsic(v) => v,
-        FitContent(limit) => contribution.min(limit),
-        Auto | MinContent | MaxContent => contribution,
+        FitContent(limit) => max_content().min(limit),
+        MinContent => min_content(),
+        Auto | MaxContent => max_content(),
         Pct(p) => p * available / 100.,
         FixedRange(_, max) => max,
         _ => 0.,

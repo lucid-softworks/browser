@@ -10226,6 +10226,35 @@ mod tests {
     }
 
     #[test]
+    fn grid_lanes_counts_intrinsic_repeats_by_track_sizing_function() {
+        // At 10px the stub measures a 4-letter word at 24px and the
+        // whole unwrapped phrase at 54px.
+        for (track, count) in [
+            ("min-content", 5),
+            ("max-content", 2),
+            ("minmax(min-content,min-content)", 5),
+            ("minmax(max-content,max-content)", 2),
+            ("min-content max-content", 2),
+        ] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc,grid,"style",&format!("display:grid-lanes;font-size:10px;width:125px;grid-template-columns:repeat(auto-fill,{track})"));
+            for _ in 0..5 {
+                let item = doc.append_element(grid, "div");
+                doc.append_child(item, dom::NodeData::Text("abcd efgh".into()));
+            }
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let grid = find_box(&root, &|b| b.node == Some(grid)).unwrap();
+            assert_eq!(
+                grid.grid_geometry.as_ref().unwrap().tracks[0].len(),
+                count,
+                "{track}"
+            );
+        }
+    }
+
+    #[test]
     fn implicit_rows_contribute_after_auto_repeat_counting() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");
