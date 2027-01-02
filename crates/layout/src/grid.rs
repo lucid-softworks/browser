@@ -700,6 +700,11 @@ fn column_baseline(
         // Sideways text in vertical-lr uses the alphabetic
         // baseline at the orthogonal box's left border edge.
         margin
+    } else if vertical && !parallel && s.width.is_none() && s.width_pct.is_none() {
+        // An orthogonal item's synthesized baseline depends on the
+        // track being sized. Start at its minimum border box and
+        // update the baseline after the definite width is available.
+        crate::table::cell_min_content_width(child, styles, measurer) + margin
     } else {
         intrinsic_width(child, styles, measurer) + margin
     };
@@ -3453,7 +3458,14 @@ pub(crate) fn layout_grid(
         {
             let max = if let Some(width) = transferred.or(orthogonal) {
                 width
-            } else if definite || style_of(child, styles).is_some_and(|s| s.width_min_content) {
+            } else if definite
+                || style_of(child, styles).is_some_and(|s| {
+                    s.width_min_content
+                        || vertical
+                            && x_baselines[p.idx].is_some_and(|(_, _, _, from_right)| from_right)
+                            && s.writing_mode == style::WritingMode::HorizontalTb
+                })
+            {
                 // An explicit min-content width also constrains the
                 // item's contribution to the track's growth limit.
                 minimum
