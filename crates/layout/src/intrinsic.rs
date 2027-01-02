@@ -362,7 +362,10 @@ pub(crate) fn intrinsic_width_for(
         // adding implicit rows along the physical width.
         if !cs.grid_lanes
             && cs.writing_mode != style::WritingMode::HorizontalTb
-            && cs.grid_template_rows.is_empty()
+            && cs
+                .grid_template_rows
+                .iter()
+                .all(|t| matches!(t, style::TrackSize::Auto))
             && cs
                 .extra_properties
                 .get("grid-template-columns")

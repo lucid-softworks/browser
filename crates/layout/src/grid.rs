@@ -4766,10 +4766,13 @@ pub(crate) fn layout_grid(
                     },
                 );
             }
+            // A subgrid contributes its descendants' baselines on the
+            // shared axis. Its own margin box must not join that group.
             if matches!(
                 align,
                 style::AlignSelf::Baseline | style::AlignSelf::LastBaseline
-            ) {
+            ) && !shares_grid_axis(&ccs, ccs.writing_mode != style::WritingMode::HorizontalTb)
+            {
                 let last = align == style::AlignSelf::LastBaseline;
                 // Orthogonal text can wrap along the row axis. Size the
                 // baseline group from its unbreakable runs, then fit the
