@@ -743,6 +743,10 @@ fn subgrid_column_sizes(
     let count = names.len() - 1;
     let horizontal = s.writing_mode == style::WritingMode::HorizontalTb;
     add_local_names(&mut names, s, horizontal);
+    // Local template areas also define lines, clipped to the shared extent.
+    if let Some(areas) = s.grid_areas.as_deref() {
+        names = inherited_names(&names, Some(areas), horizontal, 0, 0..count, false);
+    }
     let rows = if shares_grid_axis(s, !horizontal) {
         inherited_rows.count
     } else if horizontal {
@@ -1661,7 +1665,23 @@ pub(crate) fn intrinsic_row_lane_width(
                         _ => None,
                     })
                     .collect::<Option<Vec<_>>>()?;
-                let width = standalone_width(child, &heights, track_gap, styles, measurer)?;
+                let width = standalone_width(child, &heights, track_gap, styles, measurer, || {
+                    let source = cs.grid_patterns[usize::from(!vertical)]
+                        .as_ref()
+                        .map(|p| p.expanded_names(1))
+                        .unwrap_or_default();
+                    (
+                        inherited_names(
+                            &source,
+                            cs.grid_areas.as_deref(),
+                            vertical,
+                            0,
+                            row..row + span,
+                            fixed.is_none(),
+                        ),
+                        reversed_axis(cs, false),
+                    )
+                })?;
                 let d = &child.dimensions;
                 Some(width + d.padding.left + d.padding.right + d.border.left + d.border.right)
             });
@@ -1742,6 +1762,7 @@ fn standalone_width(
     gap: f32,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
+    inherited_lines: impl FnOnce() -> (Vec<Vec<String>>, bool),
 ) -> Option<f32> {
     use style::TrackSize::*;
     let cs = style_of(grid, styles)?;
@@ -1753,6 +1774,19 @@ fn standalone_width(
     {
         return None;
     }
+    // Resolve the same inherited names during packing as in final
+    // placement. Items in the same area stack in sequence.
+    let names = cs
+        .grid_lanes
+        .then(|| {
+            let (mut lines, reversed) = inherited_lines();
+            if reversed != reversed_axis(cs, false) {
+                lines.reverse();
+            }
+            add_local_names(&mut lines, cs, vertical);
+            lines
+        })
+        .filter(|lines| lines.iter().any(|line| !line.is_empty()));
     let d = &grid.dimensions;
     let mut rows = inherited.to_vec();
     let last = rows.len() - 1;
@@ -1800,7 +1834,12 @@ fn standalone_width(
     for child in items {
         let item = style_of(child, styles)?;
         let (fixed, span) = placement_to_cell(
-            if vertical {
+            if let Some(names) = &names {
+                constrain_subgrid(
+                    named_placement(item, vertical, names, rows.len() + 1),
+                    Some(rows.len()),
+                )
+            } else if vertical {
                 item.grid_column
             } else {
                 item.grid_row
@@ -1819,9 +1858,16 @@ fn standalone_width(
         let d = &child.dimensions;
         let h = area.iter().sum::<f32>() + row_gap * (span - 1) as f32;
         let edges = d.border.left + d.border.right + d.padding.left + d.padding.right;
-        let preferred = standalone_width(child, area, row_gap, styles, measurer)
-            .map(|width| width + edges)
-            .or_else(|| row_ratio_width(child, cs, h, styles).map(|w| w + edges));
+        let preferred = standalone_width(
+            child,
+            area,
+            row_gap,
+            styles,
+            measurer,
+            <(Vec<Vec<String>>, bool)>::default,
+        )
+        .map(|width| width + edges)
+        .or_else(|| row_ratio_width(child, cs, h, styles).map(|w| w + edges));
         transferred |= preferred.is_some();
         let width = preferred
             .unwrap_or_else(|| intrinsic_width(child, styles, measurer))
@@ -5299,6 +5345,20 @@ pub(crate) fn layout_grid(
                     cs.row_gap,
                     styles,
                     measurer,
+                    || {
+                        (
+                            inherited_names(
+                                &y_names,
+                                cs.grid_areas.as_deref(),
+                                vertical,
+                                before_rows,
+                                row..row + p.row_span,
+                                row_lanes
+                                    && style_of(child, styles).and_then(y_placement).is_none(),
+                            ),
+                            reversed_axis(&cs, false),
+                        )
+                    },
                 )
                 .map(|preferred| {
                     // A definite packing axis constrains the subgrid's
@@ -5751,6 +5811,19 @@ pub(crate) fn layout_grid(
                 cs.row_gap,
                 styles,
                 measurer,
+                || {
+                    (
+                        inherited_names(
+                            &y_names,
+                            cs.grid_areas.as_deref(),
+                            vertical,
+                            before_rows,
+                            p.row..p.row + p.row_span,
+                            row_lanes && style_of(child, styles).and_then(y_placement).is_none(),
+                        ),
+                        reversed_axis(&cs, false),
+                    )
+                },
             ) {
                 cw = clamp_width(
                     child,
@@ -7628,7 +7701,8 @@ pub(crate) fn resolve_row_heights(
                 let columns = child
                     .subgrid_columns
                     .as_ref()
-                    .map_or_else(|| sub.grid_template_columns.len(), |axis| axis.sizes.len());
+                    .map_or_else(|| sub.grid_template_columns.len(), |axis| axis.sizes.len())
+                    .max(1);
                 let mut flow = GridFlow {
                     minor_count: columns,
                     ..Default::default()
@@ -7646,24 +7720,26 @@ pub(crate) fn resolve_row_heights(
                     );
                     let (start, n) = placement_to_cell(placement, span);
                     let n = n.min(span);
-                    let local =
-                        if !sub.grid_lanes && columns > 1 && !auto_flow.starts_with("column") {
-                            let (col, w) = placement_to_cell(
-                                style_of(item, styles).and_then(|s| s.grid_column),
-                                columns,
-                            );
-                            flow.place(start, col, n, w.min(columns), auto_flow.contains("dense"))
-                                .0
-                                .min(span - n)
-                        } else {
-                            let local = start
-                                .unwrap_or_else(|| if cursor + n > span { 0 } else { cursor })
-                                .min(span - n);
-                            if start.is_none() {
-                                cursor = local + n;
-                            }
-                            local
-                        };
+                    let local = if !sub.grid_lanes && !auto_flow.starts_with("column") {
+                        let (col, w) = placement_to_cell(
+                            style_of(item, styles).and_then(|s| s.grid_column),
+                            columns,
+                        );
+                        flow.place(start, col, n, w.min(columns), auto_flow.contains("dense"))
+                            .0
+                            .min(span - 1)
+                    } else {
+                        let local = start
+                            .unwrap_or_else(|| if cursor + n > span { 0 } else { cursor })
+                            .min(span - n);
+                        if start.is_none() {
+                            cursor = local + n;
+                        }
+                        local
+                    };
+                    // Placement can extend past the last shared line. Clamp
+                    // both edges just as in final subgrid layout.
+                    let n = n.min(span - local);
                     let above = if local == 0 {
                         m.top + b.top + p.top
                     } else {

@@ -13263,6 +13263,35 @@ mod tests {
     }
 
     #[test]
+    fn inherited_named_area_packs_lane_items_together_during_intrinsic_sizing() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, grid, "style", "display:grid-lanes;width:max-content;grid-template-rows:10px 20px 30px;grid-template-areas:'.' 'slot' '.'");
+        let sub = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            sub,
+            "style",
+            "display:grid-lanes;grid-template-rows:subgrid;grid-row:2/4;column-gap:3px",
+        );
+        for width in [15, 25] {
+            let item = doc.append_element(sub, "div");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("grid-area:slot;width:{width}px"),
+            );
+        }
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        for id in [grid, sub] {
+            let node = find_box(&root, &|b| b.node == Some(id)).unwrap();
+            assert_eq!(node.dimensions.content.width, 43.);
+        }
+    }
+
+    #[test]
     fn subgrid_named_lines_place_contributions_before_track_sizing() {
         for (axis, placement, index) in [("columns", "column", 0), ("rows", "row", 1)] {
             let mut doc = dom::Document::new();
