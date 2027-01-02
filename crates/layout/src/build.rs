@@ -503,6 +503,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         },
         line_through: cs.line_through,
         overline: cs.overline,
+        sideways_text: None,
         vertical_align: match cs.vertical_align {
             style::VerticalAlign::Percent(p) => {
                 style::VerticalAlign::Raise(cs.line_height.unwrap_or(cs.font_size * 1.2) * p / 100.)
@@ -606,6 +607,11 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                     _ => None,
                 },
                 gradient_boxes: gradient_boxes(cs),
+                color_clip: match cs.background_color_clip() {
+                    Some("content-box") => Some(BackgroundBox::Content),
+                    Some("padding-box") => Some(BackgroundBox::Padding),
+                    _ => None,
+                },
                 clip_to_text: cs
                     .extra_properties
                     .get("background-clip")
@@ -1310,6 +1316,7 @@ pub(crate) fn build_replaced_or_control(
         bx.style.is_canvas = is_canvas;
         if is_svg {
             bx.style.auto_image_ratio = svg_ratio;
+            bx.style.independent_image_axes = svg_ratio.is_none();
             bx.style.svg_ratio_only = svg_ratio.is_some()
                 && svg_length("width").is_none()
                 && svg_length("height").is_none();
@@ -1548,7 +1555,8 @@ pub(crate) fn build_pseudo_box(
         cs.position,
         style::Position::Absolute | style::Position::Fixed
     );
-    let content = if block_display || positioned {
+    // Floated pseudo-elements are blockified even with empty content.
+    let content = if block_display || positioned || cs.float != style::Float::None {
         BoxContent::Block
     } else {
         BoxContent::Inline
@@ -1659,9 +1667,14 @@ fn ch_advance(cs: &style::ComputedStyle, measurer: &dyn TextMeasurer) -> f32 {
 }
 
 fn apply_ch_lengths(bx: &mut LayoutBox, cs: &style::ComputedStyle, measurer: &dyn TextMeasurer) {
-    if cs.width_ch.is_some() || cs.max_width_ch.is_some() || cs.margin_ch != [0.; 4] {
+    if cs.width_ch.is_some()
+        || cs.height_ch.is_some()
+        || cs.max_width_ch.is_some()
+        || cs.margin_ch != [0.; 4]
+    {
         let ch = ch_advance(cs, measurer);
         bx.measured_ch_width = cs.width_ch.map(|n| n * ch);
+        bx.measured_ch_height = cs.height_ch.map(|n| n * ch);
         bx.measured_ch_max_width = cs.max_width_ch.map(|n| n * ch);
         let [t, r, b, l] = cs.margin_ch;
         bx.dimensions.margin.top += t * ch;
@@ -1938,7 +1951,17 @@ pub(crate) fn build_box(
                         produced.style.independent_image_axes = ratio.is_none();
                         // A sampled SVG with no intrinsic aspect ratio cannot
                         // transfer a specified dimension to the other axis.
-                        if ratio.is_none() {
+                        if let (Some(width), Some(height), Some(ratio)) =
+                            (size.width, size.height, size.ratio)
+                        {
+                            let rect = &mut produced.dimensions.content;
+                            if cs.width.is_none() && cs.width_pct.is_none() {
+                                rect.width = width;
+                            }
+                            if cs.height.is_none() && cs.height_pct.is_none() {
+                                rect.height = if height == 0. { width / ratio } else { height };
+                            }
+                        } else if ratio.is_none() {
                             let rect = &mut produced.dimensions.content;
                             if cs.width.is_none() && cs.width_ch.is_none() {
                                 rect.width = size.width.unwrap_or(300.);
@@ -2087,6 +2110,7 @@ pub(crate) fn build_box(
             // CSS Overflow §3.3: the viewport already clips the rendered page. Applying
             // propagated overflow again at a short root/body would cut off overlays
             // and exclude them from pointer hit testing.
+            let mut propagated_body = false;
             if ps.clips_overflow || doc.quirks_mode {
                 let at_root = node.parent == Some(doc.root());
                 let primary_body = el.tag.eq_ignore_ascii_case("body")
@@ -2099,7 +2123,7 @@ pub(crate) fn build_box(
                             }) == Some(&id)
                     });
                 ps.quirks_body = doc.quirks_mode && primary_body;
-                let propagated_body = primary_body
+                propagated_body = primary_body
                     && ps.clips_overflow
                     && node
                         .parent
@@ -2302,7 +2326,7 @@ pub(crate) fn build_box(
                     .parent
                     .and_then(|p| styles.get(&p))
                     .and_then(|s| s.width);
-                collapse_block_edges(&mut bx, cs, styles, containing_width);
+                collapse_block_edges(&mut bx, propagated_body, cs, styles, containing_width);
             }
             out.push(bx);
             out.append(&mut trailing_floats);

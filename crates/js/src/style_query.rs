@@ -849,6 +849,42 @@ pub(crate) fn resolved_property(
                     };
                     cs.resolved_transform_origin(width, height)
                 })
+            } else if name == "grid-template" {
+                crate::forced_layout::ensure_layout_fresh(&state);
+                with_computed_style(&state, n, |cs| {
+                    let Some(cs) = cs else { return String::new() };
+                    // Keep explicit track syntax together with the named
+                    // areas it describes. An entirely implicit template
+                    // can be serialized from the generated tracks.
+                    let template = cs.get_property(&name);
+                    if template != "none"
+                        || !matches!(
+                            cs.display,
+                            style::Display::Grid | style::Display::InlineGrid
+                        )
+                    {
+                        return template;
+                    }
+                    let grids = state.grid_tracks.borrow();
+                    let Some(grid) = grids.get(&n.0) else {
+                        return template;
+                    };
+                    if grid
+                        .iter()
+                        .any(|axis| axis.sizes.is_empty() || axis.subgrid)
+                    {
+                        return template;
+                    }
+                    let axis = |index: usize| {
+                        grid[index]
+                            .sizes
+                            .iter()
+                            .map(|v| style::serialize_px(*v))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    };
+                    format!("{} / {}", axis(1), axis(0))
+                })
             } else if let Some(columns) = grid_axis_is_columns {
                 crate::forced_layout::ensure_layout_fresh(&state);
                 let item_count = state.doc.borrow().get(n).children.len();
@@ -860,12 +896,63 @@ pub(crate) fn resolved_property(
                         cs.display,
                         style::Display::Grid | style::Display::InlineGrid
                     ) {
+                        // Intrinsic auto-repeat is restricted to grid lanes.
+                        let tracks = if columns {
+                            &cs.grid_template_columns
+                        } else {
+                            &cs.grid_template_rows
+                        };
+                        if cs.grid_patterns[usize::from(!columns)]
+                            .as_ref()
+                            .and_then(|p| p.repeat.as_ref())
+                            .and_then(|(range, _)| tracks.get(range.clone()))
+                            .is_some_and(|body| {
+                                body.iter().any(|t| {
+                                    matches!(
+                                        t,
+                                        style::TrackSize::Auto
+                                            | style::TrackSize::MinContent
+                                            | style::TrackSize::MaxContent
+                                            | style::TrackSize::FitContent(_)
+                                    )
+                                })
+                            })
+                        {
+                            return "none".into();
+                        }
                         return cs.get_property(&name);
                     }
                     if let Some(grid) = state.grid_tracks.borrow().get(&n.0) {
                         let axis = &grid[usize::from(!columns)];
-                        if !axis.is_empty() {
+                        if let Some(value) = cs.extra_properties.get(&name) {
+                            if value.split_whitespace().next() == Some("subgrid") {
+                                return if axis.subgrid {
+                                    style::resolved_subgrid(value, axis.sizes.len())
+                                } else {
+                                    "none".into()
+                                };
+                            }
+                        }
+                        if let Some(pattern) = &cs.grid_patterns[usize::from(!columns)] {
+                            let names = pattern.expanded_names(axis.repetitions);
+                            let mut parts = Vec::new();
+                            for i in 0..=axis.sizes.len() {
+                                if let Some(group) = i
+                                    .checked_sub(axis.implicit_before)
+                                    .and_then(|line| names.get(line))
+                                    .filter(|group| !group.is_empty())
+                                {
+                                    parts.push(format!("[{}]", group.join(" ")));
+                                }
+                                if let Some(size) = axis.sizes.get(i) {
+                                    parts.push(style::serialize_px(*size));
+                                }
+                            }
+                            return parts.join(" ");
+                        }
+                        if !axis.sizes.is_empty() {
                             return axis
+                                .sizes
                                 .iter()
                                 .map(|v| style::serialize_px(*v))
                                 .collect::<Vec<_>>()
@@ -914,20 +1001,21 @@ pub(crate) fn resolved_property(
                     if cs.display_none || ancestor_display_none(doc, map, n) {
                         return "0px".to_string();
                     }
-                    let parent_flex_grid = doc
-                        .get(n)
-                        .parent
-                        .and_then(|p| map.get(&p))
-                        .map(|p| {
-                            matches!(
-                                p.display,
-                                style::Display::Flex
-                                    | style::Display::InlineFlex
-                                    | style::Display::Grid
-                                    | style::Display::InlineGrid
-                            )
-                        })
-                        .unwrap_or(false);
+                    // A display:contents ancestor generates no box. The
+                    // next ancestor with a box determines item status.
+                    let parent_flex_grid =
+                        std::iter::successors(doc.get(n).parent, |id| doc.get(*id).parent)
+                            .filter_map(|id| map.get(&id))
+                            .find(|s| s.display != style::Display::Contents)
+                            .is_some_and(|p| {
+                                matches!(
+                                    p.display,
+                                    style::Display::Flex
+                                        | style::Display::InlineFlex
+                                        | style::Display::Grid
+                                        | style::Display::InlineGrid
+                                )
+                            });
                     if cs.aspect_ratio_set || parent_flex_grid {
                         "auto".to_string()
                     } else {
@@ -980,6 +1068,36 @@ pub(crate) fn resolved_property(
                             let border_box = if is_width { w } else { h };
                             style::serialize_px((border_box - b0 - b1 - p0 - p1).max(0.))
                         })
+                        .unwrap_or(computed)
+                } else {
+                    computed
+                }
+            } else if let Some(idx) = [
+                "padding-top",
+                "padding-right",
+                "padding-bottom",
+                "padding-left",
+            ]
+            .iter()
+            .position(|k| *k == name)
+            {
+                let (computed, pct) = with_computed_style(&state, n, |cs| {
+                    let Some(cs) = cs else {
+                        return (String::new(), false);
+                    };
+                    let p = cs.padding_pct;
+                    (
+                        cs.get_property(&name),
+                        [p.top, p.right, p.bottom, p.left][idx] != 0.,
+                    )
+                });
+                if pct && !raw {
+                    crate::forced_layout::ensure_layout_fresh(&state);
+                    state
+                        .used_paddings
+                        .borrow()
+                        .get(&n.0)
+                        .map(|p| style::serialize_px(p[idx]))
                         .unwrap_or(computed)
                 } else {
                     computed

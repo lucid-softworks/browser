@@ -137,13 +137,14 @@ pub(crate) fn resolve_block_margins(
 /// a first child's margin pass through several ancestors before sibling layout.
 pub(crate) fn collapse_block_edges(
     parent: &mut LayoutBox,
+    propagated_overflow: bool,
     cs: &style::ComputedStyle,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     containing_width: Option<f32>,
 ) {
     if cs.display != style::Display::Block
         || cs.writing_mode != style::WritingMode::HorizontalTb
-        || cs.overflow_scrollport
+        || (cs.overflow_scrollport && !propagated_overflow)
         || matches!(cs.display_detail, Some("flow-root" | "flow-root list-item"))
         || cs.column_count.is_some()
         || cs.column_width.is_some()
@@ -400,10 +401,10 @@ pub(crate) fn resolve_padding(boxx: &mut LayoutBox, cs: &style::ComputedStyle, w
     if pct != style::Edges::default() && !crate::table::ignores_padding(cs) {
         let p = cs.padding;
         boxx.dimensions.padding = Edges {
-            top: p.top + width * pct.top,
-            right: p.right + width * pct.right,
-            bottom: p.bottom + width * pct.bottom,
-            left: p.left + width * pct.left,
+            top: (p.top + width * pct.top).max(0.),
+            right: (p.right + width * pct.right).max(0.),
+            bottom: (p.bottom + width * pct.bottom).max(0.),
+            left: (p.left + width * pct.left).max(0.),
         };
     }
 }
@@ -411,6 +412,18 @@ pub(crate) fn resolve_padding(boxx: &mut LayoutBox, cs: &style::ComputedStyle, w
 pub(crate) fn layout_block(
     boxx: &mut LayoutBox,
     containing: Rect,
+    ctx: Ctx,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) {
+    layout_block_with_basis(boxx, containing, containing.width, ctx, styles, measurer);
+}
+
+/// Shrink-to-fit changes available space but preserves the percentage basis.
+pub(crate) fn layout_block_with_basis(
+    boxx: &mut LayoutBox,
+    containing: Rect,
+    basis_width: f32,
     ctx: Ctx,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
@@ -423,9 +436,10 @@ pub(crate) fn layout_block(
         measurer,
         None,
         BlockBasis {
-            width: containing.width,
+            width: basis_width,
             definite_height: containing.height > 0.,
             fit_button: false,
+            vertical_block: false,
         },
     );
 }
@@ -439,6 +453,8 @@ struct BlockBasis {
     // Only normal block flow sizes the control here. Flex and grid
     // item layout already assigned a width before calling layout_block.
     fit_button: bool,
+    // A vertical block in normal horizontal flow has an intrinsic physical width.
+    vertical_block: bool,
 }
 
 fn layout_block_beside_floats(
@@ -495,7 +511,10 @@ fn layout_block_beside_floats(
         (is_flex_row(cs)
             || matches!(
                 cs.display,
-                style::Display::Block | style::Display::InlineBlock
+                style::Display::Block
+                    | style::Display::Grid
+                    | style::Display::InlineGrid
+                    | style::Display::InlineBlock
             ))
             && (cs.width_min_content || cs.width_max_content)
     });
@@ -503,11 +522,25 @@ fn layout_block_beside_floats(
         Some(w) if border_box => (w - pb_h).max(0.0),
         Some(w) => w,
         None if style_of(boxx, styles).is_some_and(|s| s.width_fit_content) => {
-            let min = crate::table::cell_min_content_width(boxx, styles, measurer);
+            let min = if style_of(boxx, styles).is_some_and(|s| {
+                matches!(s.display, style::Display::Grid | style::Display::InlineGrid)
+                    && !s.grid_template_columns.is_empty()
+                    && s.grid_template_columns.iter().all(|t| {
+                        matches!(
+                            t,
+                            style::TrackSize::Px(_) | style::TrackSize::FixedRange(..)
+                        )
+                    })
+            }) {
+                intrinsic_width_for(boxx, styles, measurer, true)
+            } else {
+                crate::table::cell_min_content_width(boxx, styles, measurer)
+            };
             let max = intrinsic_width(boxx, styles, measurer);
             let available = containing.width - margin.left - margin.right;
             (available.max(min).min(max) - pb_h).max(0.)
         }
+        None if basis.vertical_block => (intrinsic_width(boxx, styles, measurer) - pb_h).max(0.),
         None => intrinsic_row
             .map(|cs| {
                 let width = if cs.width_min_content && cs.display == style::Display::Block {
@@ -536,6 +569,50 @@ fn layout_block_beside_floats(
             .unwrap_or_else(|| (containing.width - horizontal).max(0.0)),
     };
     // Clamp the used width to min-width / max-width (resolved against the containing block).
+    // A shrink-to-fit grid with a definite minimum repeats enough
+    // tracks to meet that minimum, rounding up to a whole repeat.
+    let grid = style_of(boxx, styles)
+        .filter(|s| matches!(s.display, style::Display::Grid | style::Display::InlineGrid));
+    let shrink = grid.filter(|s| {
+        explicit_w.is_none()
+            && (s.display == style::Display::InlineGrid
+                || s.float != style::Float::None
+                || s.width_max_content
+                || s.width_min_content)
+    });
+    let min_h = grid.map_or(0., |_| clamp_height(boxx, 0., containing.height, styles));
+    let min_w = grid.map_or(0., |_| clamp_width(boxx, 0., basis.width, styles));
+    let repeat_min_h = grid.filter(|_| explicit_h.is_none()).map_or(0., |cs| {
+        let transferred = cs
+            .aspect_ratio
+            .filter(|r| *r > 0.)
+            .map_or(0., |r| min_w / r);
+        crate::grid::intrinsic_repeat_extent(
+            cs,
+            false,
+            min_h.max(transferred),
+            (containing.height > 0.).then_some(containing.height),
+            boxx,
+            styles,
+            measurer,
+        )
+    });
+    let tentative_width = if let Some(cs) = shrink {
+        let transferred = cs.aspect_ratio.map_or(0., |r| r * min_h.max(repeat_min_h));
+        tentative_width
+            .max(crate::grid::intrinsic_repeat_extent(
+                cs,
+                true,
+                min_w.max(transferred),
+                Some(basis.width),
+                boxx,
+                styles,
+                measurer,
+            ))
+            .max(transferred)
+    } else {
+        tentative_width
+    };
     let content_width = clamp_width(boxx, tentative_width, basis.width, styles);
 
     // Resolve `auto` horizontal margins now the used width is known (in a non-inlined helper so this
@@ -565,7 +642,9 @@ fn layout_block_beside_floats(
         .map(|h| if border_box { (h - pb_v).max(0.0) } else { h })
         .or_else(|| {
             let cs = style_of(boxx, styles)?;
-            explicit_w?;
+            if shrink.is_none() {
+                explicit_w?;
+            }
             ratio_content_height(cs, content_width, pb_h, pb_v)
         })
         // Descendants resolve percentage heights against the constrained
@@ -613,6 +692,7 @@ fn layout_block_beside_floats(
     let establishes_cb = position_of(boxx, styles) != style::Position::Static
         || style_of(boxx, styles).is_some_and(crate::contains_paint);
     if establishes_cb {
+        child_ctx.positioned_grid = None;
         child_ctx.positioned = boxx.dimensions.padding_box();
         child_ctx.defer_stretch = definite_content_h.is_none();
     }
@@ -646,7 +726,18 @@ fn layout_block_beside_floats(
                 // border-box conversion and min/max constraints.
                 let available =
                     definite_content_h.map(|h| clamp_height(boxx, h, containing.height, styles));
-                layout_grid(boxx, child_ctx, styles, measurer, available)
+                layout_grid(
+                    boxx,
+                    child_ctx,
+                    styles,
+                    measurer,
+                    GridSpace {
+                        assigned_height: available,
+                        containing_height: containing.height,
+                        repeat_height: repeat_min_h,
+                        ..Default::default()
+                    },
+                )
             }
             style::Display::Table => {
                 layout_table(boxx, child_ctx, styles, measurer, Some(containing.width))
@@ -1282,6 +1373,13 @@ fn layout_block_children_with_floats(
                     width: containing.width,
                     definite_height: definite_cb_height,
                     fit_button: child.style.is_button && (block || flex_or_grid),
+                    vertical_block: block
+                        && style_of(child, styles).is_some_and(|s| {
+                            s.writing_mode != style::WritingMode::HorizontalTb
+                                && !s.width_min_content
+                                && !s.width_max_content
+                                && !s.width_fit_content
+                        }),
                 };
                 let full = containing;
                 let mut containing = containing;
@@ -1732,6 +1830,11 @@ pub(crate) fn layout_multicol(
     }
     let gap = cs.column_gap;
     let col_width = ((content.width - gap * n.saturating_sub(1) as f32) / n as f32).max(0.0);
+    let avoids_column_break = |s: &style::ComputedStyle| {
+        s.extra_properties
+            .get("break-inside")
+            .is_some_and(|v| matches!(v.as_str(), "avoid" | "avoid-column"))
+    };
     // Ordinary block siblings share a formatting context across column
     // breaks. Resolve adjoining margins, floats and clearance in continuous
     // coordinates before slicing their subtrees into column fragments.
@@ -1744,6 +1847,7 @@ pub(crate) fn layout_multicol(
                         && !s.column_span_all
                         && !s.break_before_column
                         && !s.break_after_column
+                        && !avoids_column_break(s)
                 })
         })
     {
@@ -1815,11 +1919,13 @@ pub(crate) fn layout_multicol(
                 let mut y = 0.;
                 for item in items.iter() {
                     let h = item.dimensions.margin_box().height;
-                    if h > mid {
+                    // A trailing margin at a column break is discarded.
+                    let required = h - item.dimensions.margin.bottom.max(0.);
+                    if required > mid {
                         used = n.saturating_add(1);
                         break;
                     }
-                    if y + h > mid {
+                    if y + required > mid {
                         used += 1;
                         y = 0.;
                     }
@@ -1834,7 +1940,8 @@ pub(crate) fn layout_multicol(
             let (mut column, mut y) = (0, 0.);
             for item in items.iter_mut() {
                 let rect = item.dimensions.margin_box();
-                if y + rect.height > high && column + 1 < n {
+                if y + rect.height - item.dimensions.margin.bottom.max(0.) > high && column + 1 < n
+                {
                     column += 1;
                     y = 0.;
                 }
@@ -1903,6 +2010,19 @@ pub(crate) fn layout_multicol(
         };
         grow_stack(|| layout_block(&mut child, containing, ctx, styles, measurer));
         if fragment_rows {
+            // Move an indivisible box to a fresh column when it fits
+            // there. Oversized boxes may still fragment to make progress.
+            let border = child.dimensions.border_box();
+            if col_y[col] > col_top
+                && col < 1023
+                && border.y + border.height > end
+                && border.height <= end - col_top
+                && avoids_column_break(&ccs)
+            {
+                col += 1;
+                col_y.push(col_top);
+                translate_layout_subtree(&mut child, col_width + gap, col_top - border.y);
+            }
             // Bound materialized overflow columns for extreme CSS lengths.
             while col < 1023 && child.dimensions.border_box().y < end {
                 let Some(mut next) = split_at_column(&mut child, end) else {
@@ -1988,6 +2108,10 @@ pub(crate) fn reanchor_nested_absolutes(
     measurer: &dyn TextMeasurer,
 ) {
     let new_height = ctx.positioned.height;
+    // Grid items were laid out with the final track geometry and height.
+    if boxx.grid_geometry.is_some() {
+        return;
+    }
     let old_height = previous.height;
     let changed_width = previous.width != ctx.positioned.width || previous.x != ctx.positioned.x;
     if !ctx.defer_stretch && (deferred || changed_width || old_height != new_height) {
@@ -2186,7 +2310,9 @@ fn layout_float_child(
             let intrinsic = (intrinsic_width(child, styles, measurer) - own_edges).max(0.0);
             let avail = (content.width - h_edges).max(0.0);
             let minimum = if style_of(child, styles).is_some_and(|s| {
-                (is_flex_row(s) && avail < intrinsic)
+                ((is_flex_row(s)
+                    || matches!(s.display, style::Display::Grid | style::Display::InlineGrid))
+                    && avail < intrinsic)
                     || s.text_indent.resolve_px(0.).is_some_and(|v| v != 0.)
             }) {
                 (intrinsic_width_for(child, styles, measurer, true) - own_edges).max(0.)
@@ -2204,7 +2330,25 @@ fn layout_float_child(
         // float height still resolves against its definite containing block.
         height: content.height,
     };
-    grow_stack(|| layout_block(child, size_rc, ctx, styles, measurer));
+    grow_stack(|| {
+        layout_block_beside_floats(
+            child,
+            Rect {
+                height: content.height,
+                ..size_rc
+            },
+            ctx,
+            styles,
+            measurer,
+            None,
+            BlockBasis {
+                width: content.width,
+                definite_height: content.height > 0.,
+                fit_button: false,
+                vertical_block: false,
+            },
+        )
+    });
     let mb = child.dimensions.margin_box();
     // Place the margin box and slide the whole subtree from its tentative origin to the slot.
     let slot_y = match preceding_inline {
@@ -2612,11 +2756,26 @@ pub(crate) fn resolve_out_of_flow(
         match position_of(&boxx.children[i], styles) {
             position @ (style::Position::Absolute | style::Position::Fixed) => {
                 let fa = flex_align_for(&boxx.children[i]);
-                let grid_cb = (is_grid_parent && position == style::Position::Absolute)
-                    .then(|| {
-                        crate::grid::abspos_grid_containing_block(boxx, &boxx.children[i], styles)
+                let owns_grid_cb = is_grid_parent
+                    && (position_of(boxx, styles) != style::Position::Static
+                        || style_of(boxx, styles).is_some_and(crate::sizing::captures_fixed));
+                let grid_cb = if position == style::Position::Absolute {
+                    let grid = if owns_grid_cb {
+                        boxx.grid_geometry.as_ref()
+                    } else {
+                        ctx.positioned_grid
+                    };
+                    grid.and_then(|geometry| {
+                        crate::grid::abspos_grid_containing_block(
+                            geometry,
+                            ctx.positioned,
+                            &boxx.children[i],
+                            styles,
+                        )
                     })
-                    .flatten();
+                } else {
+                    None
+                };
                 // Fixed boxes resolve explicit insets against the viewport,
                 // but auto inset pairs still use their normal-flow position.
                 let cb = if position == style::Position::Fixed {
@@ -2624,7 +2783,14 @@ pub(crate) fn resolve_out_of_flow(
                 } else {
                     grid_cb.unwrap_or(ctx.positioned)
                 };
-                let static_rect = grid_cb.unwrap_or(parent_content);
+                // An intervening static subgrid supplies the static position
+                // even when explicit insets resolve against an outer grid.
+                let static_rect = if owns_grid_cb {
+                    grid_cb.unwrap_or(parent_content)
+                } else {
+                    parent_content
+                };
+                let grid_style = is_grid_parent.then(|| style_of(boxx, styles)).flatten();
                 let inline_cursor = child
                     .static_after_inline
                     .and_then(|anchor| {
@@ -2678,6 +2844,45 @@ pub(crate) fn resolve_out_of_flow(
                     styles,
                     measurer,
                 );
+                // A static grid may have an outer positioning ancestor.
+                // Keep explicit insets relative to that ancestor, but align
+                // each auto-inset pair inside the grid's static rectangle.
+                if let (Some(parent), Some(item)) = (grid_style, style_of(child, styles)) {
+                    let bounds = child.dimensions.margin_box();
+                    let dx = if item.left.is_none()
+                        && item.right.is_none()
+                        && item.left_spec == style::InsetValue::Auto
+                        && item.right_spec == style::InsetValue::Auto
+                    {
+                        static_rect.x - bounds.x
+                            + crate::grid::static_alignment_offset(
+                                item,
+                                parent,
+                                true,
+                                static_rect.width - bounds.width,
+                            )
+                    } else {
+                        0.
+                    };
+                    let dy = if item.top.is_none()
+                        && item.bottom.is_none()
+                        && item.top_spec == style::InsetValue::Auto
+                        && item.bottom_spec == style::InsetValue::Auto
+                    {
+                        static_rect.y - bounds.y
+                            + crate::grid::static_alignment_offset(
+                                item,
+                                parent,
+                                false,
+                                static_rect.height - bounds.height,
+                            )
+                    } else {
+                        0.
+                    };
+                    if dx != 0. || dy != 0. {
+                        translate_layout_subtree(child, dx, dy);
+                    }
+                }
                 anchors.add(child, styles);
             }
             // In-flow sibling (static / relative / sticky): advance the inline cursor past its
@@ -2809,6 +3014,10 @@ fn layout_position_candidate(
     measurer: &dyn TextMeasurer,
     cs: &style::ComputedStyle,
 ) {
+    resolve_padding(boxx, cs, cb.width);
+    let rtl_static = ctx.parent_flow == (style::WritingMode::HorizontalTb, style::Direction::Rtl)
+        && flex_align.is_none()
+        && inline_static.is_some();
     let mut margin = boxx.dimensions.margin;
     let border = boxx.dimensions.border;
     let padding = boxx.dimensions.padding;
@@ -2984,14 +3193,30 @@ fn layout_position_candidate(
         } else {
             // A single specified inset consumes space on the anchored side.
             // Opposing insets use the stretch branch above.
-            let inset = inset_left.or(inset_right).unwrap_or_default();
+            let inset = inset_left.or(inset_right).unwrap_or_else(|| {
+                // A descendant can start before its containing grid area.
+                // Available space extends from that static position to
+                // the opposite edge, including a negative start inset.
+                if rtl_static {
+                    cb.x + cb.width - parent_content.x - parent_content.width
+                } else {
+                    inline_static.map_or(0., |(x, _)| x - cb.x)
+                }
+            });
             let available = (cb.width - horizontal - inset).max(0.);
             if preferred <= available {
                 preferred
             } else {
-                // A nested nowrap label can be wider than the positioning ancestor.
-                let minimum =
-                    crate::table::cell_min_content_width(boxx, styles, measurer) - own_edges;
+                // A grid's minimum includes the tracks themselves, even
+                // when every descendant has a zero content width.
+                let minimum = if matches!(
+                    cs.display,
+                    style::Display::Grid | style::Display::InlineGrid
+                ) {
+                    intrinsic_width_for(boxx, styles, measurer, true)
+                } else {
+                    crate::table::cell_min_content_width(boxx, styles, measurer)
+                } - own_edges;
                 preferred.min(available.max(minimum))
             }
         }
@@ -3067,6 +3292,8 @@ fn layout_position_candidate(
             flex_align_offset(align, free)
         };
         parent_content.x + off
+    } else if rtl_static {
+        parent_content.x + parent_content.width - margin_box_w
     } else if writing_mode.block_reversed() {
         inline_static
             .map(|(x, _)| x)
@@ -3129,7 +3356,17 @@ fn layout_position_candidate(
                 // Fractional tracks share the used content height, after
                 // border-box conversion and min/max constraints.
                 let available = explicit_h.map(|h| clamp_height(boxx, h, cb.height, styles));
-                layout_grid(boxx, child_ctx, styles, measurer, available)
+                layout_grid(
+                    boxx,
+                    child_ctx,
+                    styles,
+                    measurer,
+                    GridSpace {
+                        assigned_height: available,
+                        containing_height: cb.height,
+                        ..Default::default()
+                    },
+                )
             }
             // The insets and origin have already been resolved here, so do
             // not apply the normal-flow table's auto-margin adjustment.
@@ -3255,7 +3492,7 @@ fn layout_position_candidate(
     } else {
         mb.y
     };
-    let mb_left = if horiz_auto && !vertical_static && direction != style::Direction::Rtl {
+    let mb_left = if horiz_auto && !vertical_static && !rtl_static {
         inline_static.map(|(x, _)| x).unwrap_or(parent_content.x)
     } else {
         mb.x

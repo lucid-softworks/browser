@@ -117,9 +117,9 @@ pub(super) fn start_transition(
     name: &str,
     from: &str,
     to: &str,
-    (duration, delay, easing): (f64, f64, String),
+    (duration, delay, easing, allow_discrete): (f64, f64, String, bool),
 ) -> Js<()> {
-    if style::interpolate_css(name, from, to, 0., 16.).is_none() {
+    if !allow_discrete && style::interpolate_css(name, from, to, 0., 16.).is_none() {
         return Ok(());
     }
     let target = wrappers::wrap(ctx, Undefined, &[id, Undefined])?;
@@ -222,6 +222,52 @@ fn apply(ctx: &mut Ctx, anim: &Value) -> Js<()> {
         if matches!(k.as_str(), "offset" | "easing" | "composite") {
             continue;
         }
+        let property = crate::computed::kebab(&k);
+        if !transition
+            && matches!(
+                property.as_str(),
+                "grid-template-columns" | "grid-template-rows" | "fit-tolerance"
+            )
+        {
+            let raw = ctx.member_get(&el, "__node")?;
+            let Some(id) = wrappers::node_id(ctx, &raw) else {
+                continue;
+            };
+            let endpoint = |ctx: &mut Ctx, frame: &Value| -> Js<Option<String>> {
+                match ctx.member_get(frame, &k)? {
+                    Null | Undefined => Ok(None),
+                    v => Ok(Some(ctx.coerce_string(&v)?.to_string())),
+                }
+            };
+            let endpoints = [endpoint(ctx, &a)?, endpoint(ctx, &b)?];
+            let additive = |ctx: &mut Ctx, frame: &Value| -> Js<bool> {
+                Ok(matches!(
+                    field(ctx, frame, "composite")?.as_ref(),
+                    "add" | "accumulate"
+                ))
+            };
+            let additive = [additive(ctx, &a)?, additive(ctx, &b)?];
+            let cancelled = matches!(ctx.member_get(anim, "__time")?, Null);
+            let state = host_state(ctx);
+            let mut doc = state.doc.borrow_mut();
+            let samples = std::sync::Arc::make_mut(&mut doc.keyframe_samples);
+            if cancelled {
+                if let Some(values) = samples.get_mut(&id) {
+                    values.shift_remove(&property);
+                }
+            } else {
+                samples.entry(id).or_default().insert(
+                    property,
+                    dom::KeyframeSample {
+                        endpoints,
+                        additive,
+                        progress: p as f32,
+                    },
+                );
+            }
+            state.bump_dom_version();
+            continue;
+        }
         let endpoint = |ctx: &mut Ctx, frame: &Value| -> Js {
             match ctx.member_get(frame, &k)? {
                 Null | Undefined => ctx.member_get(&style, &k),
@@ -276,7 +322,13 @@ fn apply(ctx: &mut Ctx, anim: &Value) -> Js<()> {
             let value = if flag(ctx, anim, "__done")? {
                 None
             } else {
-                style::interpolate_css(&k, &av, &bv, p as f32, 16.)
+                style::interpolate_css(&k, &av, &bv, p as f32, 16.).or_else(|| {
+                    Some(if p < 0.5 {
+                        av.to_string()
+                    } else {
+                        bv.to_string()
+                    })
+                })
             };
             sample_transition(ctx, &el, &k, value)?;
             continue;

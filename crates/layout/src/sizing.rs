@@ -1,6 +1,12 @@
 use crate::*;
 use std::collections::HashMap;
 
+// Visible computes to auto alongside a scrollable axis, but clip
+// retains a content-based automatic minimum on its own axis.
+pub(crate) fn scrollable_axis(s: &style::ComputedStyle, axis: &str) -> bool {
+    s.overflow_scrollport && !s.extra_properties.get(axis).is_some_and(|v| v == "clip")
+}
+
 /// Positioning context threaded through layout:
 /// - `positioned`: the padding box of the nearest positioned ancestor (the containing block for
 ///   `position: absolute` descendants). Starts as the viewport (the initial containing block).
@@ -16,7 +22,11 @@ pub(crate) struct Ctx<'a> {
     pub(crate) parent_flow: (style::WritingMode, style::Direction),
     /// Line limit for an anonymous run split off by positioned siblings.
     pub(crate) parent_line_clamp: Option<u32>,
+    /// A vertical shrink-to-fit float can inherit a min-content constraint.
+    pub(crate) min_content_height: bool,
     pub(crate) positioned: Rect,
+    /// Grid lines remain available through intervening static wrappers.
+    pub(crate) positioned_grid: Option<&'a GridGeometry>,
     pub(crate) positioned_rtl: bool,
     pub(crate) fixed_rtl: bool,
     pub(crate) fixed: Rect,
@@ -57,6 +67,19 @@ impl Ctx<'_> {
                 self.positioned_rtl = cs.direction == style::Direction::Rtl;
             }
             self.parent_line_clamp = cs.line_clamp;
+            self.min_content_height = cs.writing_mode != style::WritingMode::HorizontalTb
+                && (cs
+                    .extra_properties
+                    .get("height")
+                    .is_some_and(|h| h == "min-content")
+                    || (self.min_content_height
+                        && cs.float != style::Float::None
+                        && cs.height.is_none()
+                        && cs.height_pct.is_none()
+                        && !cs.extra_properties.contains_key("height")));
+            if cs.position != style::Position::Static || captures_fixed(cs) {
+                self.positioned_grid = None;
+            }
             if captures_fixed(cs) {
                 self.fixed_rtl = self.positioned_rtl;
                 self.fixed = parent.dimensions.padding_box();
@@ -98,7 +121,8 @@ pub(crate) fn explicit_height(
     boxx: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<f32> {
-    style_of(boxx, styles).and_then(|cs| cs.height)
+    boxx.measured_ch_height
+        .or_else(|| style_of(boxx, styles).and_then(|cs| cs.height))
 }
 
 /// The box's `box-sizing` (content-box for anonymous / style-less boxes).

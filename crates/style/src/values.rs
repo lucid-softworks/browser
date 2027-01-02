@@ -260,9 +260,36 @@ pub enum AlignSelf {
     LastBaseline,
 }
 
+/// A minmax() endpoint whose used size can depend on the grid container.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TrackBound {
+    Auto,
+    MinContent,
+    MaxContent,
+    Length(InsetValue),
+    Flex(f32),
+}
+
+impl TrackBound {
+    pub(crate) fn css(self) -> String {
+        match self {
+            Self::Auto => "auto".into(),
+            Self::MinContent => "min-content".into(),
+            Self::MaxContent => "max-content".into(),
+            Self::Flex(f) => format!("{}fr", num(f)),
+            Self::Length(value) => value.serialize_specified(),
+        }
+    }
+}
+
 /// A grid track size.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TrackSize {
+    /// Font-relative width, with a fallback for hosts without a text measurer.
+    Ch {
+        count: f32,
+        fallback: f32,
+    },
     /// minmax(<length>, auto)
     MinAuto(f32),
     /// minmax(<length>, min-content)
@@ -279,12 +306,17 @@ pub enum TrackSize {
     MinContent,
     /// minmax(0, <length>)
     Capped(f32),
-    /// A minmax track whose upper bound needs the grid's percentage basis.
-    PercentRange {
-        min: f32,
+    /// A length-percentage with a fixed offset.
+    Calc {
         pct: f32,
         offset: f32,
     },
+    FitContentPct {
+        pct: f32,
+        offset: f32,
+    },
+    /// Bounds awaiting a percentage basis or intrinsic measurement.
+    MinMax(TrackBound, TrackBound),
     /// minmax(<length>, <length>) with a nonzero minimum.
     FixedRange(f32, f32),
     /// minmax(auto, <length>)
@@ -479,6 +511,8 @@ pub struct ComputedStyle {
     pub display_detail: Option<&'static str>,
     /// Nearest box-generating ancestor, for blockification across display:contents.
     pub box_parent_display: Display,
+    /// Writing mode of the nearest ancestor that generates a box.
+    pub box_parent_writing_mode: WritingMode,
     /// CSS `box-sizing`: whether `width`/`height` include padding+border. Not inherited.
     pub box_sizing: BoxSizing,
     /// CSS `visibility`. Inherited.
@@ -517,6 +551,7 @@ pub struct ComputedStyle {
     pub width_math: Option<Box<str>>,
     /// Font-relative counts resolved using the selected face at layout time.
     pub width_ch: Option<f32>,
+    pub height_ch: Option<f32>,
     pub max_width_ch: Option<f32>,
     pub margin_ch: [f32; 4],
     /// Percentage points, in top, right, bottom, left order.
@@ -658,6 +693,9 @@ pub struct ComputedStyle {
     // --- Grid container properties ---
     /// The grid formatting context packs items along the untracked axis.
     pub grid_lanes: bool,
+    /// None means infinite. Auto is the initial one-em tie threshold.
+    pub fit_tolerance: Option<InsetValue>,
+    pub grid_patterns: [Option<Arc<crate::GridPattern>>; 2],
     pub grid_template_columns: Vec<TrackSize>,
     pub grid_areas: Option<Arc<GridAreas>>,
     pub grid_template_rows: Vec<TrackSize>,

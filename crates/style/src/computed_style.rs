@@ -40,6 +40,7 @@ impl Default for ComputedStyle {
             display: Display::Inline,
             display_detail: None,
             box_parent_display: Display::Inline,
+            box_parent_writing_mode: WritingMode::HorizontalTb,
             box_sizing: BoxSizing::ContentBox,
             clip_rect: None,
             position: Position::Static,
@@ -59,6 +60,7 @@ impl Default for ComputedStyle {
             width_pct_offset: 0.,
             width_math: None,
             width_ch: None,
+            height_ch: None,
             max_width_ch: None,
             margin_ch: [0.; 4],
             margin_pct: [None; 4],
@@ -130,6 +132,8 @@ impl Default for ComputedStyle {
             column_span_all: false,
             caption_side_bottom: false,
             grid_lanes: false,
+            fit_tolerance: Some(InsetValue::Auto),
+            grid_patterns: Default::default(),
             grid_template_columns: Vec::new(),
             grid_template_rows: Vec::new(),
             grid_auto_columns: Vec::new(),
@@ -840,7 +844,7 @@ impl ComputedStyle {
             "width" if self.width_fit_content => "fit-content".into(),
             "width" => size_value(self.width, self.width_pct, self.width_pct_offset),
             "height" => size_value(self.height, self.height_pct, self.height_pct_offset),
-            "min-width" => self.min_width.map(size_constraint_str).unwrap_or_else(|| "auto".to_string()),
+            "min-width" => self.extra_properties.get("min-width").cloned().or_else(|| self.min_width.map(size_constraint_str)).unwrap_or_else(|| "auto".to_string()),
             "min-height" => self.min_height.map(size_constraint_str).unwrap_or_else(|| "auto".to_string()),
             "max-width" => self.max_width_ch
                 .and_then(|n| shapes::font_unit(self, "ch").map(|advance| px(n * advance)))
@@ -945,11 +949,16 @@ impl ComputedStyle {
             "order" => self.order.to_string(),
 
             // --- gaps ---
+            "grid-gap" => self.get_property("gap"),
+            "grid-row-gap" => self.get_property("row-gap"),
+            "grid-column-gap" => self.get_property("column-gap"),
             "row-gap" if self.row_gap_normal => "normal".into(),
             "column-gap" if self.column_gap_normal => "normal".into(),
             "row-gap" | "column-gap" => {
                 let column = name == "column-gap";
+                let length=if column {self.column_gap} else {self.row_gap};
                 match self.gap_fractions[usize::from(column)] {
+                    Some(p) if p!=0. && length!=0. => InsetValue::Calc{pct:p*100.,px:length}.serialize_specified(),
                     Some(p) if p != 0. => size_constraint_str(SizeConstraint::Pct(p)),
                     _ => px(if column { self.column_gap } else { self.row_gap }),
                 }
@@ -960,7 +969,27 @@ impl ComputedStyle {
                 if row == column { row } else { format!("{row} {column}") }
             }
             // --- grid ---
+            "grid-lanes-direction" | "grid-lanes-pack" => "normal".into(),
+            "fit-tolerance" => match &self.fit_tolerance {
+                None => "infinite".into(),
+                Some(InsetValue::Auto) => "normal".into(),
+                Some(value) => value.serialize_specified(),
+            },
+            "grid-lanes" => {
+                let values = crate::LANE_KEYS.map(|key|self.get_property(key));
+                crate::serialize_lanes(&values.each_ref().map(String::as_str))
+            }
+            "grid" | "grid-template" => {
+                let count = if name == "grid" {6} else {3};
+                let values=crate::GRID_KEYS[..count].iter().map(|k|self.get_property(k)).collect::<Vec<_>>();
+                crate::serialize_grid(&values.iter().map(String::as_str).collect::<Vec<_>>())
+            }
+            "break-inside" => "auto".into(),
             "grid-auto-flow" => "row".into(),
+            "grid-area" | "grid-row" | "grid-column" => crate::grid_lines::shorthand(self,&name),
+            "grid-row-start" | "grid-row-end" | "grid-column-start" | "grid-column-end" => "auto".into(),
+            "grid-auto-rows" | "grid-auto-columns" => "auto".into(),
+            "grid-template-areas" => "none".into(),
             "grid-template-columns" => tracks_str(&self.grid_template_columns),
             "grid-template-rows" => tracks_str(&self.grid_template_rows),
 

@@ -780,7 +780,8 @@ pub(crate) fn layout_flex_with_height(
                 || explicit_height(child, styles).is_some()
                 || style_of(child, styles).is_some_and(|s| {
                     (definite_height.is_some() && s.height_pct.is_some())
-                        || (main_avail.is_finite() && s.overflow_scrollport)
+                        || ((main_avail.is_finite() || s.flex_basis.is_some())
+                            && scrollable_axis(s, "overflow-y"))
                 });
             let has_explicit_cross = if main_horizontal {
                 explicit_height(child, styles).is_some()
@@ -1299,7 +1300,11 @@ pub(crate) fn layout_flex_with_height(
                     || (definite_height.is_some()
                         && style_of(child, styles).is_some_and(|s| s.height_pct.is_some()))))
                 || (!main_horizontal
-                    && (main_avail.is_finite() || (meta.grow > 0. && cs.min_height.is_some())))
+                    && (main_avail.is_finite()
+                        || (meta.grow > 0. && cs.min_height.is_some())
+                        || style_of(child, styles).is_some_and(|s| {
+                            s.flex_basis.is_some() && scrollable_axis(s, "overflow-y")
+                        })))
                 || (main_horizontal
                     && matches!(align, style::AlignSelf::Stretch)
                     && cross_container.is_some())
@@ -1472,7 +1477,31 @@ pub(crate) fn flex_item_baseline(
             let line = &lines[li];
             // Within the line, the main-start (main-end) item — `*-reverse` lays items against source
             // order, so flip there, exactly as the single-line baseline did.
-            if last ^ main_rev {
+            // A row flex container exports the shared baseline of the
+            // participating items on the selected line when one exists.
+            let participant = line.iter().copied().find(|child| {
+                is_row
+                    && style_of(child, styles).is_some_and(|s| {
+                        let align = if s.align_self == style::AlignSelf::Auto {
+                            bcs.map_or(style::AlignSelf::Auto, |parent| {
+                                align_items_to_self(parent.align_items)
+                            })
+                        } else {
+                            s.align_self
+                        };
+                        !s.margin_auto[0]
+                            && !s.margin_auto[2]
+                            && align
+                                == if last {
+                                    style::AlignSelf::LastBaseline
+                                } else {
+                                    style::AlignSelf::Baseline
+                                }
+                    })
+            });
+            if participant.is_some() {
+                participant
+            } else if last ^ main_rev {
                 line.last().copied()
             } else {
                 line.first().copied()
@@ -1513,13 +1542,95 @@ pub(crate) fn flex_item_baseline(
             return b - top;
         }
     }
+    // A stacking-axis baseline is exported to the parent even though
+    // lane items do not form a shared baseline alignment group.
+    // Resolve the edge items with the same text metrics as their
+    // siblings in the receiving formatting context.
+    if let Some(edge) = item
+        .grid_geometry
+        .as_ref()
+        .map(|g| &g.lane_edges[usize::from(last)])
+        .filter(|edge| !edge.is_empty())
+    {
+        let mut natural = None;
+        let mut fallback = None;
+        for child in edge.iter().filter_map(|&i| item.children.get(i)) {
+            let border = child.dimensions.border_box();
+            let empty = child.children.is_empty() && matches!(child.content, BoxContent::Block);
+            let line = if empty
+                || style_of(child, styles)
+                    .is_some_and(|s| s.writing_mode != style::WritingMode::HorizontalTb)
+            {
+                None
+            } else {
+                measured_line_baseline(
+                    child,
+                    if last { u32::MAX } else { 1 },
+                    styles,
+                    line_baseline,
+                )
+            };
+            let y = line.unwrap_or(border.y + border.height);
+            let target = if line.is_some() {
+                &mut natural
+            } else {
+                &mut fallback
+            };
+            *target =
+                Some(target.map_or(y, |prev: f32| if last { prev.max(y) } else { prev.min(y) }));
+        }
+        if let Some(y) = natural.or(fallback) {
+            return y - top;
+        }
+    }
+    // Each column contributes its first or last baseline. Select the
+    // highest first baseline or the lowest last baseline across columns.
+    if style_of(item, styles)
+        .is_some_and(|cs| cs.column_count.is_some() || cs.column_width.is_some())
+    {
+        let mut visited = std::collections::HashSet::new();
+        let mut extreme: Option<f32> = None;
+        let mut fallback: Option<f32> = None;
+        for index in 0..item.children.len() {
+            let child = &item.children[if last {
+                item.children.len() - 1 - index
+            } else {
+                index
+            }];
+            if is_out_of_flow(child, styles)
+                || !visited.insert(child.dimensions.margin_box().x.to_bits())
+            {
+                continue;
+            }
+            // Prefer a column that exports a natural baseline. Only
+            // synthesize one when all the edge boxes are empty.
+            let empty = child.children.is_empty() && matches!(child.content, BoxContent::Block);
+            let baseline = if empty {
+                let border = child.dimensions.border_box();
+                border.y + border.height
+            } else {
+                leaf_baseline_abs(child, last, styles, line_baseline)
+            };
+            let target = if empty { &mut fallback } else { &mut extreme };
+            *target = Some(target.map_or(baseline, |old| {
+                if last {
+                    old.max(baseline)
+                } else {
+                    old.min(baseline)
+                }
+            }));
+        }
+        if let Some(baseline) = extreme.or(fallback) {
+            return baseline - top;
+        }
+    }
     // A grid's baseline is its first (or last) grid row's shared baseline: among the items in that row
     // that participate in baseline alignment, the deepest first-line baseline.
     if matches!(
         style_of(item, styles).map(|cs| cs.display),
         Some(style::Display::Grid | style::Display::InlineGrid)
     ) {
-        if let Some(b) = grid_baseline(item, last, styles) {
+        if let Some(b) = grid_baseline(item, last, styles, line_baseline) {
             return b - top;
         }
     }
@@ -1528,13 +1639,6 @@ pub(crate) fn flex_item_baseline(
     if last {
         if let Some(n) = style_of(item, styles).and_then(|cs| cs.line_clamp) {
             if let Some(b) = nth_line_baseline(item, n, styles) {
-                return b - top;
-            }
-        }
-        // A multi-column box's last baseline is its lowest line across all columns (the bottom of the
-        // tallest column), not its source-last child — `nth_line_baseline` with a huge N returns that.
-        if style_of(item, styles).is_some_and(|cs| cs.column_count.is_some()) {
-            if let Some(b) = nth_line_baseline(item, u32::MAX, styles) {
                 return b - top;
             }
         }
@@ -1569,6 +1673,42 @@ fn grid_baseline(
     item: &LayoutBox,
     last: bool,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    line_baseline: &dyn Fn(&LayoutBox) -> f32,
+) -> Option<f32> {
+    // Grid placement identifies the first or last occupied track and
+    // gives matching baseline participants priority within that track.
+    if let Some(index) = item
+        .grid_geometry
+        .as_ref()
+        .and_then(|g| g.baseline_items[usize::from(last)])
+    {
+        let child = item.children.get(index)?;
+        let border = child.dimensions.border_box();
+        // Empty and orthogonal boxes synthesize the baseline at the
+        // border edge. Margins move the box but are outside its baseline.
+        if child.children.is_empty() && matches!(child.content, BoxContent::Block)
+            || style_of(child, styles)
+                .is_some_and(|s| s.writing_mode != style::WritingMode::HorizontalTb)
+        {
+            return Some(border.y + border.height);
+        }
+        return Some(
+            measured_line_baseline(
+                child,
+                if last { u32::MAX } else { 1 },
+                styles,
+                line_baseline,
+            )
+            .unwrap_or(border.y + border.height),
+        );
+    }
+    shared_grid_baseline(item, last, styles)
+}
+
+pub(crate) fn shared_grid_baseline(
+    item: &LayoutBox,
+    last: bool,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<f32> {
     let parent_align = style_of(item, styles)
         .map(|cs| cs.align_items)
@@ -1591,9 +1731,15 @@ fn grid_baseline(
         ) {
             continue;
         }
-        if let Some(bl) = nth_line_baseline(c, 1, styles) {
-            rows.push((c.dimensions.border_box().y, bl));
-        }
+        let border = c.dimensions.border_box();
+        let baseline = if style_of(c, styles)
+            .is_some_and(|s| s.writing_mode != style::WritingMode::HorizontalTb)
+        {
+            None
+        } else {
+            nth_line_baseline(c, if last { u32::MAX } else { 1 }, styles)
+        };
+        rows.push((border.y, baseline.unwrap_or(border.y + border.height)));
     }
     let row_top = if last {
         rows.iter().map(|r| r.0).fold(f32::MIN, f32::max)
@@ -2028,9 +2174,17 @@ pub(crate) fn layout_item_contents_with_height(
                 layout_flex(boxx, child_ctx, styles, measurer)
             }
         }
-        style::Display::Grid | style::Display::InlineGrid => {
-            layout_grid(boxx, child_ctx, styles, measurer, definite_height)
-        }
+        style::Display::Grid | style::Display::InlineGrid => layout_grid(
+            boxx,
+            child_ctx,
+            styles,
+            measurer,
+            GridSpace {
+                assigned_width: true,
+                assigned_height: definite_height,
+                ..Default::default()
+            },
+        ),
         _ if display == style::Display::Table || crate::table::wraps_rows(boxx, styles) => {
             crate::table::layout_table(boxx, child_ctx, styles, measurer, None)
         }

@@ -72,6 +72,33 @@ fn update_size_containment(style: &mut ComputedStyle) {
     style.contain_height = both || (inline && !horizontal);
 }
 
+/// Parse the axis followed by the two optional, unordered reversal flags.
+pub fn parse_grid_lanes_direction(value: &str) -> Option<String> {
+    let lower = value.to_ascii_lowercase();
+    let mut words = lower.split_ascii_whitespace();
+    let mut result = match words.next()? {
+        "normal" if words.next().is_none() => return Some("normal".into()),
+        axis @ ("row" | "column") => axis.to_owned(),
+        _ => return None,
+    };
+    let mut fill = false;
+    let mut track = false;
+    for word in words {
+        match word {
+            "fill-reverse" if !fill => fill = true,
+            "track-reverse" if !track => track = true,
+            _ => return None,
+        }
+    }
+    if fill {
+        result.push_str(" fill-reverse");
+    }
+    if track {
+        result.push_str(" track-reverse");
+    }
+    Some(result)
+}
+
 /// Canonicalize an `align-content` / `justify-content` value for CSSOM while retaining the
 /// layout-facing enum separately.
 fn parse_content_value(val: &str, justify: bool) -> Option<String> {
@@ -97,6 +124,8 @@ fn parse_content_value(val: &str, justify: bool) -> Option<String> {
             | "center"
             | "flex-start"
             | "flex-end"
+            | "flow-start"
+            | "flow-end"
     ) || (justify && matches!(canonical, "left" | "right"))
         || (!justify && matches!(canonical, "baseline" | "last baseline"))
     {
@@ -897,7 +926,9 @@ pub(crate) fn apply_flex_shorthand(style: &mut ComputedStyle, val: &str) {
 type Gap = (f32, Option<f32>);
 
 fn gap_length(value: &str, font_size: f32) -> Option<Gap> {
-    if value.eq_ignore_ascii_case("normal") {
+    if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(value, font_size) {
+        Some((px, Some(pct / 100.)))
+    } else if value.eq_ignore_ascii_case("normal") {
         Some((0., None))
     } else if let Some(percent) = value.strip_suffix('%') {
         let percent = percent.parse::<f32>().ok()?;
@@ -993,12 +1024,11 @@ fn parse_track_list_fs(val: &str, font_size: f32) -> Vec<TrackSize> {
             if let Some((count_s, rest)) = inner.split_once(',') {
                 if let Ok(count) = count_s.trim().parse::<usize>() {
                     let inner_tracks = parse_track_list_fs(rest, font_size);
-                    for _ in 0..count.min(1000) {
-                        if out.len() >= MAX_GRID_TRACKS {
-                            break;
-                        }
-                        out.extend(inner_tracks.iter().copied());
-                    }
+                    // Limit the entire expansion, including the final
+                    // partial repetition, instead of capping each count.
+                    let remaining = MAX_GRID_TRACKS - out.len();
+                    let length = count.saturating_mul(inner_tracks.len()).min(remaining);
+                    out.extend(inner_tracks.iter().copied().cycle().take(length));
                 } else if matches!(count_s.trim(), "auto-fill" | "auto-fit") {
                     let fit = count_s.trim() == "auto-fit";
                     let body = rest.trim();
@@ -1098,91 +1128,238 @@ fn template_areas(mut input: &str, allow_sizes: bool) -> Option<(GridAreas, Vec<
     Some((areas, tracks))
 }
 
+/// Normalize a standalone list of area strings, preserving name case.
+pub fn serialize_grid_areas(value: &str) -> Option<String> {
+    if value.trim().eq_ignore_ascii_case("none") {
+        return Some("none".into());
+    }
+    template_areas(value, false)?;
+    let mut rows = Vec::new();
+    let mut rest = value.trim();
+    while !rest.is_empty() {
+        let (body, tail) = rest[1..].split_once(rest.chars().next()?)?;
+        let cells = body
+            .split_whitespace()
+            .map(|name| {
+                if name.bytes().all(|b| b == b'.') {
+                    "."
+                } else {
+                    name
+                }
+            })
+            .collect::<Vec<_>>();
+        rows.push(format!("\"{}\"", cells.join(" ")));
+        rest = tail.trim_start();
+    }
+    Some(rows.join(" "))
+}
+
+pub fn serialize_grid_auto_flow(value: &str) -> Option<&'static str> {
+    match value
+        .to_ascii_lowercase()
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["row"] => Some("row"),
+        ["column"] => Some("column"),
+        ["dense"] | ["row", "dense"] | ["dense", "row"] => Some("dense"),
+        ["column", "dense"] | ["dense", "column"] => Some("column dense"),
+        _ => None,
+    }
+}
+
+// Distribute a scalar divisor over a simple sum of dimensions. Preserve
+// relative units until the element's font metrics are available.
+fn divided_track_sum(value: &str) -> Option<String> {
+    let (sum, suffix) = value
+        .strip_prefix("calc((")?
+        .strip_suffix(')')?
+        .split_once(')')?;
+    let divisor = suffix.trim_start().strip_prefix('/')?;
+    let divisor = divisor.trim().parse::<f32>().ok()?;
+    if !divisor.is_finite() || divisor <= 0. {
+        return None;
+    }
+    let mut fields = Vec::new();
+    for (i, field) in sum.split_ascii_whitespace().enumerate() {
+        if i % 2 == 1 {
+            if !matches!(field, "+" | "-") {
+                return None;
+            }
+            fields.push(field.to_owned());
+            continue;
+        }
+        let number = field.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+        let unit = &field[number.len()..];
+        let scaled = number.parse::<f32>().ok()? / divisor;
+        if unit.is_empty() || !scaled.is_finite() {
+            return None;
+        }
+        fields.push(format!("{}{unit}", num(scaled)));
+    }
+    (fields.len() >= 3).then(|| format!("calc({})", fields.join(" ")))
+}
+
+/// Preserve relative dimensions at specified-value time. At computed-value
+/// time resolve lengths while retaining percentages and the minmax grammar.
+pub fn serialize_grid_auto_tracks(value: &str, font_size: Option<f32>) -> Option<String> {
+    let tokens = tokenize_paren_aware(&value.to_ascii_lowercase());
+    if tokens.is_empty() {
+        return None;
+    }
+    let breadth = |token: &str, flex: bool, intrinsic: bool| -> Option<String> {
+        let t = token.trim();
+        // Parenthesized expressions are only valid inside a math
+        // function. A bare CSS block is not a track breadth.
+        if t.starts_with('(') {
+            return None;
+        }
+        if intrinsic && matches!(t, "auto" | "min-content" | "max-content") {
+            return Some(t.into());
+        }
+        // CSSOM orders the percentage before an absolute length in a
+        // specified calc sum. Keep relative units unresolved until cascade.
+        if font_size.is_none() {
+            if let Some((length, percent)) = t
+                .strip_prefix("calc(")
+                .and_then(|v| v.strip_suffix(')'))
+                .and_then(|v| v.split_once(" + "))
+            {
+                if let (Some(px), Some(pct)) = (
+                    length
+                        .trim()
+                        .strip_suffix("px")
+                        .and_then(|v| v.parse::<f32>().ok()),
+                    parse_percent(percent.trim()),
+                ) {
+                    if px.is_finite() && pct.is_finite() {
+                        return Some(InsetValue::Calc { pct, px }.serialize_specified());
+                    }
+                }
+            }
+        }
+        let quantity = math::parse(t, math::Metrics::current(font_size.unwrap_or(16.)))?;
+        let calculated = t.contains('(');
+        let computed = match quantity {
+            math::Quantity::Length(length, pct) if calculated || (length >= 0. && pct >= 0.) => {
+                if pct == 0. && !t.contains('%') {
+                    px(length.max(0.) as f32)
+                } else if length == 0. {
+                    format!("{}%", num(pct.max(0.) as f32))
+                } else {
+                    InsetValue::Calc {
+                        pct: pct as f32,
+                        px: length as f32,
+                    }
+                    .serialize_specified()
+                }
+            }
+            math::Quantity::Flex(f) if flex && f >= 0. => format!("{}fr", num(f as f32)),
+            math::Quantity::Scalar(0.) if !calculated => return Some("0px".into()),
+            _ => return None,
+        };
+        Some(if font_size.is_some() {
+            computed
+        } else {
+            divided_track_sum(t).unwrap_or_else(|| t.into())
+        })
+    };
+    let mut result = Vec::new();
+    for t in &tokens {
+        let normalized =
+            if let Some(body) = t.strip_prefix("minmax(").and_then(|s| s.strip_suffix(')')) {
+                let (min, max) = split_first_comma(body);
+                format!(
+                    "minmax({}, {})",
+                    breadth(min, false, true)?,
+                    breadth(max?, true, true)?
+                )
+            } else if let Some(body) = t
+                .strip_prefix("fit-content(")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                format!("fit-content({})", breadth(body, false, false)?)
+            } else {
+                breadth(t, true, true)?
+            };
+        result.push(normalized);
+    }
+    Some(result.join(" "))
+}
+
 /// Parse a single grid track size token.
 pub(crate) fn parse_track_size(tok: &str) -> Option<TrackSize> {
     parse_track_size_fs(tok, 16.)
 }
 
-fn parse_track_size_fs(tok: &str, font_size: f32) -> Option<TrackSize> {
+pub(crate) fn parse_track_size_fs(tok: &str, font_size: f32) -> Option<TrackSize> {
     let t = tok.trim();
+    if let Some(count) = ch_count(t) {
+        return (count >= 0.).then_some(TrackSize::Ch {
+            count,
+            fallback: count * font_size * 0.5,
+        });
+    }
+    let length = |value: &str| {
+        let px = parse_length_fs(value, font_size)?;
+        (px.is_finite() && (px >= 0. || value.starts_with("calc("))).then_some(px.max(0.))
+    };
     if let Some(inner) = t
         .strip_prefix("fit-content(")
         .and_then(|v| v.strip_suffix(')'))
     {
-        let limit = parse_length_fs(inner.trim(), font_size)?;
-        return (limit.is_finite() && limit >= 0.).then_some(TrackSize::FitContent(limit));
+        if let Some(p) = parse_percent(inner.trim()) {
+            return (p >= 0. && p.is_finite())
+                .then_some(TrackSize::FitContentPct { pct: p, offset: 0. });
+        }
+        if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(inner.trim(), font_size) {
+            return Some(TrackSize::FitContentPct { pct, offset: px });
+        }
+        return length(inner.trim()).map(TrackSize::FitContent);
     }
     if let Some(inner) = t.strip_prefix("minmax(").and_then(|v| v.strip_suffix(')')) {
         let (min, max) = split_first_comma(inner);
         let max = max?;
-        if matches!(min.trim(), "auto" | "min-content" | "max-content") {
-            if let ("max-content", Some(factor)) = (min.trim(), max.trim().strip_suffix("fr")) {
-                let factor = factor.parse::<f32>().ok()?;
-                return (factor.is_finite() && factor >= 0.)
-                    .then_some(TrackSize::MaxContentFr(factor));
+        use TrackBound as B;
+        let bound = |value: &str| {
+            let value = value.trim();
+            match value {
+                "min-content" => Some(B::MinContent),
+                "max-content" => Some(B::MaxContent),
+                "auto" => Some(B::Auto),
+                _ => {
+                    if let Some(fr) = value.strip_suffix("fr") {
+                        let f = fr.parse::<f32>().ok()?;
+                        return (f.is_finite() && f >= 0.).then_some(B::Flex(f));
+                    }
+                    if let Some(p) = parse_percent(value) {
+                        return (p.is_finite() && p >= 0.)
+                            .then_some(B::Length(InsetValue::Percent(p)));
+                    }
+                    if value.contains('%') {
+                        return parse_calc_percent(value, font_size).map(B::Length);
+                    }
+                    length(value).map(|v| B::Length(InsetValue::Length(v)))
+                }
             }
-            let limit = parse_length_fs(max.trim(), font_size)?;
-            return (limit.is_finite() && limit >= 0.).then_some(match min.trim() {
-                "min-content" => TrackSize::MinContentCapped(limit),
-                "max-content" => TrackSize::MaxContentCapped(limit),
-                _ => TrackSize::AutoCapped(limit),
-            });
-        }
-        let min = parse_length_fs(min.trim(), font_size)?;
-        if !min.is_finite() || min < 0. {
-            return None;
-        }
-        if max.trim().eq_ignore_ascii_case("auto") {
-            return Some(TrackSize::MinAuto(min));
-        }
-        if max.trim() == "max-content" {
-            return Some(TrackSize::MaxIntrinsic(min));
-        }
-        if max.trim() == "min-content" {
-            return Some(TrackSize::MinIntrinsic(min));
-        }
-        if max.contains('%') {
-            if let Some(pct) = max
-                .trim()
-                .strip_suffix('%')
-                .and_then(|p| p.parse::<f32>().ok())
-            {
-                return (pct.is_finite() && pct >= 0.).then_some(TrackSize::PercentRange {
-                    min,
-                    pct,
-                    offset: 0.,
-                });
-            }
-            if let InsetValue::Calc { pct, px } =
-                crate::lengths::parse_calc_percent(max.trim(), font_size)?
-            {
-                return Some(TrackSize::PercentRange {
-                    min,
-                    pct,
-                    offset: px,
-                });
-            }
-            return None;
-        }
-        if let Some(limit) = parse_length_fs(max.trim(), font_size) {
-            if !limit.is_finite() || limit < 0. {
-                return None;
-            }
-            return Some(if min == 0. {
-                TrackSize::Capped(limit)
-            } else {
-                TrackSize::FixedRange(min, limit.max(min))
-            });
-        }
-        let fr = max.trim().strip_suffix("fr")?.parse::<f32>().ok()?;
-        if !fr.is_finite() || fr < 0. {
-            return None;
-        }
-        return Some(if fr == 0. {
-            // Unlike bare 0fr, minmax() has an explicit minimum.
-            TrackSize::Px(min)
-        } else {
-            TrackSize::MinFr(min, fr)
+        };
+        let lo = bound(min)?;
+        let hi = bound(max)?;
+        use InsetValue::Length as Absolute;
+        return Some(match (lo, hi) {
+            (B::Flex(_), _) => return None,
+            (B::MaxContent, B::Flex(f)) => TrackSize::MaxContentFr(f),
+            (B::MinContent, B::Length(Absolute(v))) => TrackSize::MinContentCapped(v),
+            (B::MaxContent, B::Length(Absolute(v))) => TrackSize::MaxContentCapped(v),
+            (B::Auto, B::Length(Absolute(v))) => TrackSize::AutoCapped(v),
+            (B::Length(Absolute(a)), B::Auto) => TrackSize::MinAuto(a),
+            (B::Length(Absolute(a)), B::MaxContent) => TrackSize::MaxIntrinsic(a),
+            (B::Length(Absolute(a)), B::MinContent) => TrackSize::MinIntrinsic(a),
+            (B::Length(Absolute(0.)), B::Length(Absolute(b))) => TrackSize::Capped(b),
+            (B::Length(Absolute(a)), B::Length(Absolute(b))) => TrackSize::FixedRange(a, b.max(a)),
+            (B::Length(Absolute(a)), B::Flex(f)) => TrackSize::MinFr(a, f),
+            _ => TrackSize::MinMax(lo, hi),
         });
     }
     if t == "min-content" {
@@ -1200,7 +1377,10 @@ fn parse_track_size_fs(tok: &str, font_size: f32) -> Option<TrackSize> {
     if let Some(pct) = t.strip_suffix('%') {
         return pct.trim().parse::<f32>().ok().map(TrackSize::Pct);
     }
-    parse_length_fs(t, font_size).map(TrackSize::Px)
+    if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(t, font_size) {
+        return Some(TrackSize::Calc { pct, offset: px });
+    }
+    length(t).map(TrackSize::Px)
 }
 
 /// Parse a `grid-column` / `grid-row` placement: `a`, `a / b`, `a / span N`, or `span N`.
@@ -2347,6 +2527,16 @@ pub(crate) fn apply_declaration(
         }
         style.extra_properties.insert(prop.to_string(), computed);
     }
+    if prop.starts_with("grid-") && !crate::grid_lines::remember(style, parent, prop, val) {
+        return;
+    }
+    // Layout and CSSOM must share the computed integer, including
+    // math functions whose arguments depend on the element's font.
+    let line_value = (val.contains('(')
+        && (matches!(prop, "grid-column" | "grid-row" | "grid-area")
+            || crate::grid_lines::AREA_LINES.contains(&prop)))
+    .then(|| style.get_property(prop));
+    let val = line_value.as_deref().unwrap_or(val);
     match prop {
         "contain-intrinsic-width" => {
             let value = contain_intrinsic_cascade_value(val, parent, "contain-intrinsic-width");
@@ -2822,9 +3012,23 @@ pub(crate) fn apply_declaration(
                     .filter(|layer| split_first_comma(layer).1.is_none())
                     .and_then(|_| parse_gradient(front, current_color, inherited_color));
             } else if split_first_comma(val).1.is_some() {
+                // Empty image layers still participate in background-clip
+                // list matching, including the layer under the solid color.
+                let layers = split_top_level_commas(val);
+                if layers
+                    .iter()
+                    .all(|layer| layer.trim().eq_ignore_ascii_case("none"))
+                {
+                    style
+                        .extra_properties
+                        .insert(prop.into(), vec!["none"; layers.len()].join(", "));
+                    style.background_gradient = None;
+                    style.background_image_url = None;
+                    return;
+                }
                 let mut gradients = Vec::new();
                 let mut texts = Vec::new();
-                for layer in split_top_level_commas(val) {
+                for layer in layers {
                     let Some((text, paint)) = crate::gradient::computed_gradient(
                         layer.trim(),
                         style.font_size,
@@ -3510,7 +3714,11 @@ pub(crate) fn apply_declaration(
                 parse_items_value(a, false, is_self, false).is_some()
                     && parse_items_value(j, true, is_self, !is_self).is_some()
             };
-            let pair = if valid(v, v) {
+            let pair = if matches!(
+                v.to_ascii_lowercase().as_str(),
+                "inherit" | "initial" | "unset"
+            ) || valid(v, v)
+            {
                 Some((v, v))
             } else {
                 v.match_indices(char::is_whitespace)
@@ -3783,63 +3991,186 @@ pub(crate) fn apply_declaration(
                 .find_map(|t| t.parse::<u32>().ok())
                 .filter(|&n| n > 0);
         }
+        "break-inside" => {
+            let value = val.trim().to_ascii_lowercase();
+            let value = match value.as_str() {
+                "inherit" => parent.get_property(prop),
+                "initial" | "unset" | "revert" | "revert-layer" => "auto".into(),
+                "auto" | "avoid" | "avoid-column" | "avoid-page" | "avoid-region" => value,
+                _ => return,
+            };
+            style.extra_properties.insert(prop.into(), value);
+        }
         "break-before" => style.break_before_column = val.trim().eq_ignore_ascii_case("column"),
         "break-after" => style.break_after_column = val.trim().eq_ignore_ascii_case("column"),
         "column-span" => style.column_span_all = val.trim().eq_ignore_ascii_case("all"),
         "caption-side" => style.caption_side_bottom = val.trim().eq_ignore_ascii_case("bottom"),
 
         // --- Grid ---
-        "grid-auto-rows" => style.grid_auto_rows = parse_track_list_fs(val, style.font_size),
-        "grid-auto-columns" => style.grid_auto_columns = parse_track_list_fs(val, style.font_size),
-        "grid-template" | "grid" => {
-            if let Some((rows, cols)) = val.split_once('/') {
-                let c = parse_track_list_fs(cols, style.font_size);
-                let r = if rows.trim_start().starts_with(['"', '\'']) {
-                    let Some((areas, tracks)) = template_areas(rows, true) else {
+        "grid-auto-rows" | "grid-auto-columns" => {
+            let computed = match val.trim() {
+                "inherit" => parent.get_property(prop),
+                "initial" | "unset" | "revert" | "revert-layer" => "auto".into(),
+                _ => {
+                    let Some(value) = serialize_grid_auto_tracks(val, Some(style.font_size)) else {
                         return;
                     };
-                    if areas.columns != c.len() {
-                        return;
-                    }
-                    style.grid_areas = Some(areas.into());
-                    tracks
-                } else {
-                    style.grid_areas = None;
-                    parse_track_list_fs(rows, style.font_size)
-                };
-                if !r.is_empty() {
-                    style.grid_template_rows = r;
+                    value
                 }
-                if !c.is_empty() {
-                    style.extra_properties.remove("grid-template-columns");
-                    style.grid_template_columns = c;
+            };
+            let tracks = parse_track_list_fs(&computed, style.font_size);
+            if prop == "grid-auto-columns" {
+                style.grid_auto_columns = tracks;
+            } else {
+                style.grid_auto_rows = tracks;
+            }
+            style.extra_properties.insert(prop.into(), computed);
+        }
+        "grid-lanes" => {
+            if let Some(fields) = crate::expand_lanes(val) {
+                for (key, field) in crate::LANE_KEYS.iter().zip(fields) {
+                    apply_declaration(
+                        style,
+                        key,
+                        &field,
+                        parent,
+                        current_color,
+                        inherited_color,
+                        base,
+                    );
+                }
+            }
+        }
+        "grid-template" | "grid" => {
+            if let Some(fields) = crate::expand_grid(prop, val) {
+                for (key, field) in crate::GRID_KEYS.iter().zip(fields) {
+                    apply_declaration(
+                        style,
+                        key,
+                        &field,
+                        parent,
+                        current_color,
+                        inherited_color,
+                        base,
+                    );
                 }
             }
         }
         "grid-template-areas" => {
-            if val.trim().eq_ignore_ascii_case("none") {
+            if val.trim().eq_ignore_ascii_case("inherit") {
+                style.grid_areas = parent.grid_areas.clone();
+                style
+                    .extra_properties
+                    .insert(prop.into(), parent.get_property(prop));
+            } else if matches!(
+                val.trim().to_ascii_lowercase().as_str(),
+                "none" | "unset" | "initial" | "revert" | "revert-layer"
+            ) {
                 style.grid_areas = None;
+                style.extra_properties.remove(prop);
             } else if let Some((areas, _)) = template_areas(val, false) {
                 style.grid_areas = Some(areas.into());
+                if let Some(value) = serialize_grid_areas(val) {
+                    style.extra_properties.insert(prop.into(), value);
+                }
             }
+        }
+        "grid-lanes-direction" | "grid-lanes-pack" => {
+            let value = val.trim().to_ascii_lowercase();
+            let computed = match value.as_str() {
+                "inherit" => parent.get_property(prop),
+                "initial" | "unset" | "revert" | "revert-layer" => "normal".into(),
+                _ if prop == "grid-lanes-direction" => {
+                    let Some(direction) = parse_grid_lanes_direction(&value) else {
+                        return;
+                    };
+                    direction
+                }
+                "normal" | "dense" => value,
+                _ => return,
+            };
+            style.extra_properties.insert(prop.into(), computed);
+        }
+        "fit-tolerance" => {
+            let value = val.trim().to_ascii_lowercase();
+            style.fit_tolerance = match value.as_str() {
+                "normal" | "initial" | "unset" | "revert" | "revert-layer" => {
+                    Some(InsetValue::Auto)
+                }
+                "infinite" => None,
+                "inherit" => parent.fit_tolerance,
+                _ => {
+                    if value.parse::<f32>().is_ok_and(|n| n != 0.) {
+                        return;
+                    }
+                    let parsed = parse_inset_value(&value, style.font_size);
+                    Some(match parsed {
+                        InsetValue::Auto => return,
+                        InsetValue::Length(px) if value.starts_with("calc(") => {
+                            InsetValue::Length(px.max(0.))
+                        }
+                        InsetValue::Length(n) | InsetValue::Percent(n) if n < 0. => return,
+                        other => other,
+                    })
+                }
+            };
         }
         "grid-auto-flow" => {
             let value = val.trim().to_ascii_lowercase();
-            let fields = value.split_ascii_whitespace().collect::<Vec<_>>();
-            let flow = match fields.as_slice() {
-                ["inherit"] => parent.get_property(prop),
-                ["row" | "initial" | "unset" | "revert" | "revert-layer"] => "row".into(),
-                ["column"] => "column".into(),
-                ["dense"] | ["row", "dense"] | ["dense", "row"] => "dense".into(),
-                ["column", "dense"] | ["dense", "column"] => "column dense".into(),
-                _ => return,
+            let flow = match value.as_str() {
+                "inherit" => parent.get_property(prop),
+                "initial" | "unset" | "revert" | "revert-layer" => "row".into(),
+                _ => {
+                    let Some(flow) = serialize_grid_auto_flow(&value) else {
+                        return;
+                    };
+                    flow.into()
+                }
             };
             style.extra_properties.insert(prop.into(), flow);
         }
         "grid-template-columns" | "grid-template-rows" => {
+            let axis = usize::from(prop == "grid-template-rows");
+            if val.eq_ignore_ascii_case("inherit") {
+                // Inherit the computed track list, before auto-repeat
+                // expansion and sizing against either container's box.
+                style.grid_patterns[axis] = parent.grid_patterns[axis].clone();
+                if axis == 0 {
+                    style
+                        .grid_template_columns
+                        .clone_from(&parent.grid_template_columns);
+                } else {
+                    style
+                        .grid_template_rows
+                        .clone_from(&parent.grid_template_rows);
+                }
+                if let Some(value) = parent.extra_properties.get(prop) {
+                    style.extra_properties.insert(prop.into(), value.clone());
+                } else {
+                    style.extra_properties.remove(prop);
+                }
+                return;
+            }
+            let val = if matches!(val, "initial" | "unset") {
+                "none"
+            } else {
+                val
+            };
             let value = math::Metrics::current(style.font_size).dimension(prop, val, parent.width);
-            if val.trim().eq_ignore_ascii_case("subgrid") {
-                style.extra_properties.insert(prop.into(), "subgrid".into());
+            if val.trim().eq_ignore_ascii_case("none")
+                || val
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("subgrid"))
+            {
+                style.grid_patterns[axis] = None;
+                if val.trim().eq_ignore_ascii_case("none") {
+                    style.extra_properties.remove(prop);
+                } else {
+                    style
+                        .extra_properties
+                        .insert(prop.into(), format!("subgrid{}", &val.trim()[7..]));
+                }
                 if prop == "grid-template-columns" {
                     style.grid_template_columns.clear();
                 } else {
@@ -3847,13 +4178,36 @@ pub(crate) fn apply_declaration(
                 }
                 return;
             }
-            let tracks = parse_track_list_fs(value.as_deref().unwrap_or(val), style.font_size);
+            // A percentage within a track uses the grid's own content
+            // box. Do not resolve it against the parent during cascade.
+            let input = if val.contains('%') || val.contains("ch") {
+                val
+            } else {
+                value.as_deref().unwrap_or(val)
+            };
+            let Some(serialized) =
+                crate::serialize_grid_template_tracks(input, Some(style.font_size))
+            else {
+                return;
+            };
+            let pattern = (input.contains('[')
+                || input.contains("repeat(auto-")
+                || input.contains("repeat(calc("))
+            .then(|| crate::grid_lines::pattern(input, style.font_size))
+            .flatten();
+            let (tracks, data) = match pattern {
+                Some((tracks, pattern)) => (tracks, Some(pattern.into())),
+                None => (parse_track_list_fs(input, style.font_size), None),
+            };
             if !tracks.is_empty() {
+                style.grid_patterns[axis] = data;
+                style.extra_properties.remove(prop);
+                if input.contains('[') || input.contains('(') {
+                    style.extra_properties.insert(prop.into(), serialized);
+                }
                 if prop == "grid-template-columns" {
-                    style.extra_properties.remove(prop);
                     style.grid_template_columns = tracks;
                 } else {
-                    style.extra_properties.remove(prop);
                     style.grid_template_rows = tracks;
                 }
             }
@@ -4203,9 +4557,29 @@ pub(crate) fn apply_declaration(
                 style.width_pct = parse_percent(val).map(|p| p / 100.);
             }
         }
+        "text-orientation" => {
+            let orientation = val.trim().to_ascii_lowercase();
+            match orientation.as_str() {
+                "sideways" | "upright" | "mixed" => {
+                    style.extra_properties.insert(prop.into(), orientation);
+                }
+                "initial" => {
+                    style.extra_properties.remove(prop);
+                }
+                _ => {}
+            }
+        }
         "height" if val.eq_ignore_ascii_case("inherit") => {
             style.height_authored = true;
             style.height = parent.height;
+            style.height_ch = parent.height_ch;
+            if let Some(value) = parent.extra_properties.get("height") {
+                style
+                    .extra_properties
+                    .insert("height".into(), value.clone());
+            } else {
+                style.extra_properties.remove("height");
+            }
             style.height_pct = parent.height_pct;
             style.height_pct_offset = parent.height_pct_offset;
         }
@@ -4214,6 +4588,16 @@ pub(crate) fn apply_declaration(
                 return;
             }
             style.height_authored = true;
+            style.height_ch = ch_count(val).filter(|v| *v >= 0.);
+            let keyword = val.trim().to_ascii_lowercase();
+            if matches!(
+                keyword.as_str(),
+                "fit-content" | "max-content" | "min-content"
+            ) {
+                style.extra_properties.insert("height".into(), keyword);
+            } else {
+                style.extra_properties.remove("height");
+            }
             // Percentage heights depend on the containing block, not the viewport width.
             if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(val, style.font_size) {
                 style.height = None;
@@ -4247,7 +4631,14 @@ pub(crate) fn apply_declaration(
         }
 
         // --- Sizing constraints (min/max) ---
-        "min-width" => style.min_width = parse_size_constraint(val, style.font_size),
+        "min-width" => {
+            if matches!(val, "min-content" | "max-content") {
+                style.extra_properties.insert(prop.into(), val.into());
+            } else {
+                style.extra_properties.remove(prop);
+            }
+            style.min_width = parse_size_constraint(val, style.font_size);
+        }
         "max-width" => {
             style.max_width_ch = ch_count(val).filter(|v| *v >= 0.);
             style.max_width = parse_size_constraint(val, style.font_size);
@@ -4880,6 +5271,25 @@ mod grid_template_tests {
         assert_eq!(rows, [TrackSize::Px(30.), TrackSize::Auto]);
         assert_eq!(areas.placements["a"].0.end, GridEnd::Line(3));
         assert_ne!(areas.placements["b"].0, areas.placements["B"].0);
+    }
+
+    #[test]
+    fn intrinsic_and_percentage_bounds_survive_until_grid_sizing() {
+        for text in [
+            "minmax(35%, 10px)",
+            "minmax(min-content, 30%)",
+            "minmax(auto, min-content)",
+            "minmax(5%, calc(50% - 125px))",
+        ] {
+            let track = parse_track_size(text).unwrap();
+            assert_eq!(crate::serialize::track_str(track), text);
+        }
+        assert_eq!(
+            serialize_grid_auto_tracks("calc(25px + 40%)", None).as_deref(),
+            Some("calc(40% + 25px)")
+        );
+        assert!(parse_track_size("minmax(1fr, 3fr)").is_none());
+        assert!(crate::serialize_grid_template_tracks("none auto", Some(16.)).is_none());
     }
 
     #[test]

@@ -59,7 +59,7 @@ impl Block {
                 _ => (value, false),
             };
             if !v.is_empty() {
-                b.set(&name, v, imp, true)
+                b.set(gap_alias(&name), v, imp, true)
             }
         }
         b

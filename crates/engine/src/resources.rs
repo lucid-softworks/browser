@@ -2531,7 +2531,7 @@ pub(crate) fn decode_favicon(
 pub(crate) fn decode_any_image(bytes: &[u8], ctype: &str, url: &str) -> Option<DecodedImage> {
     let source = decode_image_source(bytes, ctype, url)?;
     let mut bitmap = std::sync::Arc::unwrap_or_clone(source.bitmap);
-    if source.ratio_only || source.ratio.is_none() {
+    if bitmap.vector_size.is_none() && (source.ratio_only || source.ratio.is_none()) {
         bitmap.vector_size = Some(layout::VectorSize {
             width: source.natural_size.0,
             height: source.natural_size.1,
@@ -2718,6 +2718,18 @@ fn decode_svg_image(
     };
     let (w, h) = svg_bitmap_size(iw, ih);
     let mut bitmap = crate::svg::rasterize_svg(&doc, svg_id, w, h, font, None);
+    if let (None, Some(width), Some(height), Some(ratio)) = (
+        ratio,
+        natural_size.0,
+        natural_size.1,
+        layout::svg::view_box_ratio(el),
+    ) {
+        bitmap.vector_size = Some(layout::VectorSize {
+            width: Some(width),
+            height: Some(height),
+            ratio: Some(ratio),
+        });
+    }
     if retain_svg && w.max(h) < SVG_SAMPLE_EDGE {
         bitmap.svg_bytes = Some(bytes.into());
     }
@@ -3111,6 +3123,7 @@ pub(crate) fn draw_run(
         None,
         None,
         false,
+        None,
     )
 }
 
@@ -3130,6 +3143,7 @@ pub(crate) fn draw_run_with_fill(
     fill: Option<&dyn Fn(i32, i32) -> Color>,
     mut underline: Option<&mut Underline>,
     mask: bool,
+    rotation: Option<GlyphRotation>,
 ) -> f32 {
     let mut pen = x;
     font::emoji::runs(text, |text, emoji| {
@@ -3154,6 +3168,7 @@ pub(crate) fn draw_run_with_fill(
                 fill,
                 underline.as_deref_mut(),
                 mask,
+                rotation,
             )
         };
         if word_spacing == 0. {
@@ -3248,6 +3263,50 @@ mod image_budget_tests {
             &[("cache-control".into(), "private, NO-STORE".into())]
         ));
         assert!(!RasterCache::eligible("file:///photo.png", &[]));
+    }
+
+    #[test]
+    fn sampled_svg_derives_the_missing_dimension_from_the_viewbox() {
+        for (attr, expected) in [("width='20px'", (20., 40.)), ("height='20px'", (10., 20.))] {
+            let markup = format!("<svg {attr} viewBox='0 0 50 100'></svg>");
+            let doc = html::parse(&markup);
+            let id = find_svg_root(&doc, doc.root()).unwrap();
+            let dom::NodeData::Element(el) = &doc.get(id).data else {
+                panic!()
+            };
+            assert_eq!(crate::svg::intrinsic_size(el), expected);
+        }
+    }
+
+    #[test]
+    fn sampled_svg_preserves_degenerate_dimensions_and_fallback_ratio() {
+        let image = decode_any_image(
+            br#"<svg width="0" height="20" viewBox="0 0 50 100"/>"#,
+            "image/svg+xml",
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            image.vector_size,
+            Some(layout::VectorSize {
+                width: Some(0.),
+                height: Some(20.),
+                ratio: Some(0.5)
+            })
+        );
+    }
+
+    #[test]
+    fn sampled_svg_preserves_zero_and_missing_dimensions() {
+        let image = decode_any_image(br#"<svg width="0px"/>"#, "image/svg+xml", "").unwrap();
+        assert_eq!(
+            image.vector_size,
+            Some(layout::VectorSize {
+                ratio: None,
+                width: Some(0.),
+                height: None
+            })
+        );
     }
 
     #[test]

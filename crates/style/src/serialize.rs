@@ -212,6 +212,18 @@ pub(crate) fn edges_str(e: Edges) -> String {
 
 pub(crate) fn track_str(t: TrackSize) -> String {
     match t {
+        TrackSize::Ch { fallback, .. } => px(fallback),
+        TrackSize::Calc { pct, offset } => format!(
+            "calc({}% {} {})",
+            num(pct),
+            if offset < 0. { "-" } else { "+" },
+            px(offset.abs())
+        ),
+        TrackSize::FitContentPct { pct, offset: 0. } => format!("fit-content({}%)", num(pct)),
+        TrackSize::FitContentPct { pct, offset } => format!(
+            "fit-content({})",
+            track_str(TrackSize::Calc { pct, offset })
+        ),
         TrackSize::MaxIntrinsic(min) => format!("minmax({}, max-content)", px(min)),
         TrackSize::MinContentCapped(v) => format!("minmax(min-content, {})", px(v)),
         TrackSize::MaxContentCapped(v) => format!("minmax(max-content, {})", px(v)),
@@ -223,19 +235,7 @@ pub(crate) fn track_str(t: TrackSize) -> String {
         TrackSize::FitContent(v) => format!("fit-content({})", px(v)),
         TrackSize::AutoCapped(v) => format!("minmax(auto, {})", px(v)),
         TrackSize::FixedRange(min, max) => format!("minmax({}, {})", px(min), px(max)),
-        TrackSize::PercentRange { min, pct, offset } => {
-            let limit = if offset == 0. {
-                format!("{}%", num(pct))
-            } else {
-                format!(
-                    "calc({}% {} {})",
-                    num(pct),
-                    if offset < 0. { "-" } else { "+" },
-                    px(offset.abs())
-                )
-            };
-            format!("minmax({}, {limit})", px(min))
-        }
+        TrackSize::MinMax(min, max) => format!("minmax({}, {})", min.css(), max.css()),
         TrackSize::Capped(v) => format!("minmax(0px, {})", px(v)),
         TrackSize::Px(v) => px(v),
         TrackSize::Fr(v) => format!("{}fr", num(v)),
