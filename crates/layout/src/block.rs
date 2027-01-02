@@ -4034,6 +4034,27 @@ fn layout_position_candidate(
                     .max(0.0),
             )
         })
+        .or_else(|| {
+            // With one definite inset, vertical text fits the remaining
+            // inline extent before its block width is measured.
+            if cs.writing_mode == style::WritingMode::HorizontalTb
+                || replaced
+                || inset_top.is_some() == inset_bottom.is_some()
+            {
+                return None;
+            }
+            let available = cb.height - inset_top.or(inset_bottom)?;
+            let limit = crate::grid::fit_vertical_text(boxx, available, styles, measurer)?;
+            let preferred = crate::intrinsic::intrinsic_line_width(
+                &boxx.children,
+                boxx,
+                styles,
+                measurer,
+                0.,
+                false,
+            );
+            (preferred > limit).then_some(limit)
+        })
         .or_else(|| boxx.editor_height(measurer))
         .map(|h| clamp_height(boxx, h, cb.height, styles));
 

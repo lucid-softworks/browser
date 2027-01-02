@@ -228,7 +228,7 @@ fn measurable_inline(
 
 // The longest unbreakable run sets the automatic minimum of an
 // orthogonal text item. Use the same cap for wrapping and row sizing.
-fn fit_vertical_text(
+pub(crate) fn fit_vertical_text(
     child: &LayoutBox,
     limit: f32,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
@@ -5441,12 +5441,30 @@ pub(crate) fn layout_grid(
                 );
             }
         }
+        // A non-stretched orthogonal item fits its inline size to the
+        // final row area, then wraps into as many columns as needed.
+        let fit_height = if !vertical
+            && !cs.grid_lanes
+            && ccs.height.is_none()
+            && !ccs.extra_properties.contains_key("height")
+            && !matches!(
+                resolved_align[p.idx],
+                style::AlignSelf::Stretch
+                    | style::AlignSelf::Baseline
+                    | style::AlignSelf::LastBaseline
+            ) {
+            fit_vertical_text(child, h, styles, measurer).map(|limit| limit.min(measured_h[p.idx]))
+        } else {
+            None
+        };
         if ccs.writing_mode != style::WritingMode::HorizontalTb
             && ccs.width_pct.is_none()
             && p.lane.is_none()
-            && x_baselines[p.idx].is_some()
+            && (x_baselines[p.idx].is_some() || (fit_height.is_some() && item_width.is_some()))
         {
-            if let Some(width) = orthogonal_contribution(child, Some(h), ctx, styles, measurer) {
+            if let Some(width) =
+                orthogonal_contribution(child, fit_height.or(Some(h)), ctx, styles, measurer)
+            {
                 cw = clamp_width(
                     child,
                     (width - edges_h + m.left + m.right).max(0.),
@@ -5599,7 +5617,7 @@ pub(crate) fn layout_grid(
             )
             .unwrap_or(measured_h[p.idx])
         } else {
-            measured_h[p.idx]
+            fit_height.unwrap_or(measured_h[p.idx])
         };
         // Stacking-axis percentages refer to the lane container. Using
         // the packed item height here applies percentage offsets twice.
@@ -6876,7 +6894,7 @@ fn orthogonal_text_rows<'a>(
             pair.1 = pair.1.max(max);
         }
     }
-    if spans.is_empty() {
+    if spans.is_empty() && tracks.len() < 2 {
         return None;
     }
     for (span, contributions) in spans {
