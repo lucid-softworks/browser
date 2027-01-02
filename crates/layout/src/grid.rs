@@ -7201,14 +7201,32 @@ pub(crate) fn resolve_row_heights(
             // an auto or percentage-sized item. Keep its measured height
             // as a growth limit so free space can still expand the row.
             let limit = h;
-            let h = if span == 1
-                && container_h.is_some()
-                && tracks[r] == style::TrackSize::Auto
+            let rows = &tracks[r..r + span];
+            let h = if container_h.is_some()
+                && rows.contains(&style::TrackSize::Auto)
+                && rows
+                    .iter()
+                    .all(|track| matches!(track, style::TrackSize::Auto | style::TrackSize::Px(_)))
                 && specified.is_none()
                 && style_of(child, styles)
                     .is_some_and(|s| releases_minimum(s) && !shares_grid_axis(s, false))
             {
-                growth_limits[r] = growth_limits[r].max(limit);
+                // Fixed rows and internal gutters already contribute to
+                // the spanned area. Only auto rows share the remainder.
+                let mut remainder = limit - gap * (span - 1) as f32;
+                let mut count = 0;
+                for row in rows {
+                    if let style::TrackSize::Px(size) = row {
+                        remainder -= size;
+                    } else {
+                        count += 1;
+                    }
+                }
+                for (row, growth) in rows.iter().zip(&mut growth_limits[r..r + span]) {
+                    if *row == style::TrackSize::Auto {
+                        *growth = growth.max(remainder / count as f32);
+                    }
+                }
                 clamp_height(child, 0., 0., styles) + v_edges
             } else {
                 h
