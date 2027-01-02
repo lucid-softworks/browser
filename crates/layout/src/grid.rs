@@ -148,9 +148,11 @@ fn position_offset(
         match position {
             "center" => return free * 0.5,
             // Physical alignment is independent of the inline direction.
-            // On a vertical inline axis left maps to top and right to bottom.
-            "left" => false,
-            "right" => true,
+            // Sideways-lr rotates the line's left edge to the bottom.
+            "left" | "right" => {
+                (position == "right")
+                    ^ (!horizontal && parent.writing_mode == style::WritingMode::SidewaysLr)
+            }
             "baseline" if alignment.starts_with("last ") => !reversed,
             "self-start" => reversed_axis(item, horizontal),
             "self-end" => !reversed_axis(item, horizontal),
