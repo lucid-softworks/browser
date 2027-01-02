@@ -59,6 +59,12 @@ pub(crate) fn type_changed(el: &mut ElementData, previous: Option<&str>) {
     }
 }
 
+pub(crate) fn set_caret(ctx: &mut Ctx, el: &Value, offset: usize) -> Js<()> {
+    let pos = Num(offset as f64);
+    activation::keyboard::range(ctx, el, pos.clone(), pos, &Undefined)?;
+    Ok(())
+}
+
 pub(crate) fn selection(ctx: &mut Ctx, el: &Value) -> Js<()> {
     if activation::tag(ctx, el) != "input" {
         return Ok(());
@@ -66,7 +72,7 @@ pub(crate) fn selection(ctx: &mut Ctx, el: &Value) -> Js<()> {
     let ty = field(ctx, el, "type")?;
     if matches!(&*ty, "text" | "search" | "tel" | "url" | "password") {
         if matches!(ctx.member_get(el, "selectionStart")?, Null | Undefined) {
-            activation::keyboard::range(ctx, el, Num(0.), Num(0.), &Undefined)?;
+            set_caret(ctx, el, 0)?;
         }
     } else {
         for key in ["selectionStart", "selectionEnd", "selectionDirection"] {

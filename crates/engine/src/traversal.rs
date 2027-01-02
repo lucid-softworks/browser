@@ -2079,8 +2079,22 @@ pub(crate) fn editable_text_ancestor(
         if id.0 >= doc.len() {
             break;
         }
-        if is_editable_text_field(doc, id) {
-            return Some(id);
+        if let dom::NodeData::Element(el) = &doc.get(id).data {
+            // Controls own their editing state even inside an editing host.
+            if matches!(el.tag.as_str(), "input" | "textarea") {
+                return (is_editable_text_field(doc, id) && !doc.disabled_by_fieldset(id))
+                    .then_some(id);
+            }
+            if el
+                .attrs
+                .get("contenteditable")
+                .is_some_and(|v| v.eq_ignore_ascii_case("false"))
+            {
+                return None;
+            }
+            if is_editable_text_field(doc, id) {
+                return Some(id);
+            }
         }
         cur = doc.get(id).parent;
     }
