@@ -1026,6 +1026,19 @@ fn subgrid_gap(tracks: &mut [f32], parent: f32, own: &mut f32, specified: bool) 
     corrections
 }
 
+// Oversized subgrid gutters can leave a negative remainder in
+// individual tracks. Clamp only after measuring the entire grid area.
+fn area_extent(sizes: &[f32], corrections: &[f32], range: std::ops::Range<usize>, gap: f32) -> f32 {
+    let mut extent = 0.;
+    for i in range.clone() {
+        extent += sizes[i] + corrections.get(i).copied().unwrap_or_default();
+        if i + 1 < range.end {
+            extent += gap;
+        }
+    }
+    extent.max(0.)
+}
+
 fn adjust_subgrid_lines(lines: &mut [f32], corrections: &[f32]) {
     let mut offset = 0.;
     for (line, delta) in lines.iter_mut().skip(1).zip(corrections) {
@@ -3939,14 +3952,7 @@ pub(crate) fn layout_grid(
             return container_width;
         }
         let end_col = (p.col + p.col_span).min(num_cols);
-        let mut w = 0.0;
-        for (k, cw) in col_widths[p.col..end_col].iter().enumerate() {
-            w += cw;
-            if p.col + k + 1 < end_col {
-                w += cs.column_gap;
-            }
-        }
-        w
+        area_extent(&col_widths, &x_corrections, p.col..end_col, cs.column_gap)
     };
 
     let resolved_align: Vec<style::AlignSelf> = boxx
@@ -5133,13 +5139,7 @@ pub(crate) fn layout_grid(
             };
         let mut cell_y = content.y + row_y[p.row.min(used_rows)];
         let end_row = (p.row + p.row_span).min(used_rows);
-        let mut h = 0.0;
-        for (k, rh) in row_heights[p.row..end_row].iter().enumerate() {
-            h += rh;
-            if p.row + k + 1 < end_row {
-                h += cs.row_gap;
-            }
-        }
+        let mut h = area_extent(&row_heights, &y_corrections, p.row..end_row, cs.row_gap);
 
         if let Some((offset, height)) = packed.get(p.idx).copied().flatten() {
             cell_y += if fill_reverse {
