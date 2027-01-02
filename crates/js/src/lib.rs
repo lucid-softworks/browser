@@ -8351,6 +8351,48 @@ mod tests {
         assert!(outputs[0].error.is_none(), "{:?}", outputs[0]);
 
         assert_eq!(session.repl_eval("[navigator.language,zone,explicit,idle.userState,statusText,code,confirm('yes')].join('|')").0,"fr-CA|America/Toronto|UTC|idle|prompt|1|true");
+        let explicit = session
+            .repl_eval(
+                r#"
+            var reads = 0;
+            var fmt = new Intl.DateTimeFormat('en', {
+                get timeZone() {
+                    if (++reads > 1) throw new Error('timeZone read twice');
+                    return 'UTC';
+                }
+            });
+            [reads, fmt.resolvedOptions().timeZone].join()
+        "#,
+            )
+            .0;
+        let subclass = session
+            .repl_eval(
+                r#"
+            class Local extends Intl.DateTimeFormat {}
+            var local = new Local();
+            [local instanceof Local, local.resolvedOptions().timeZone].join()
+        "#,
+            )
+            .0;
+        assert_eq!(explicit, "1,UTC");
+        assert_eq!(subclass, "true,America/Toronto");
+        let fallback = session
+            .repl_eval(
+                r#"
+            var order = [];
+            var options = Object.freeze({
+                get calendar() { order.push('calendar'); return 'gregory'; },
+                get timeZone() {
+                    if (this !== options) throw new Error('wrong receiver');
+                    order.push('zone');
+                }
+            });
+            var defaultZone = Intl.DateTimeFormat('en', options).resolvedOptions().timeZone;
+            [order.join(), defaultZone].join()
+        "#,
+            )
+            .0;
+        assert_eq!(fallback, "calendar,zone,America/Toronto");
         host.set_permission_handler(None);
         assert_eq!(session.repl_eval("idle.userState === null").0, "true");
         let out = env_eval("http://example.test/", "typeof IdleDetector");

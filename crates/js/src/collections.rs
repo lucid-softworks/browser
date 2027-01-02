@@ -324,6 +324,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let copy = ctx.new_object_with_proto(&Null);
     let handler = ctx.new_object_with_proto(&Null);
     for (name, n) in [
+        ("construct", 2),
         ("get", 3),
         ("set", 4),
         ("has", 2),

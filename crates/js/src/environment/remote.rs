@@ -495,6 +495,37 @@ fn install_idle(ctx: &mut Ctx, g: &Value) -> Js<()> {
     Ok(())
 }
 
+// Let Intl read each option in its usual order with the original receiver.
+// A separate target also permits a default for a frozen, undefined timeZone.
+fn timezone_options(ctx: &mut Ctx, options: &Value, zone: String) -> Js {
+    let target = ctx.new_object_with_proto(&Null);
+    if matches!(options, Undefined) {
+        readonly(ctx, &target, "timeZone", Value::str(zone))?;
+        return Ok(target);
+    }
+    let get = ctx.new_native_fn(
+        "get",
+        3,
+        Rc::new(move |ctx, options, args| {
+            let Value::Str(key) = arg(args, 1) else {
+                return Ok(Undefined);
+            };
+            let value = ctx.member_get(&options, key)?;
+            if &**key == "timeZone" && matches!(value, Undefined) {
+                return Ok(Value::str(zone.clone()));
+            }
+            Ok(value)
+        }),
+    );
+    let get = bind(ctx, get, std::slice::from_ref(options))?;
+    let handler = ctx.new_object_with_proto(&Null);
+    ctx.member_set(&handler, "get", get)?;
+    ctx.construct_value(
+        collections::root(ctx, "collections.proxy"),
+        &[target, handler],
+    )
+}
+
 // Apply defaults at construction so formatting and resolvedOptions agree.
 fn install_timezone(ctx: &mut Ctx) -> Js<()> {
     let intl = global(ctx, "Intl")?;
@@ -509,16 +540,8 @@ fn install_timezone(ctx: &mut Ctx) -> Js<()> {
                 let mut params = items(ctx, arg(args, if trap == "construct" { 1 } else { 2 }))?;
                 if let Some(zone) = host_context::configured_timezone() {
                     let options = arg(&params, 1);
-                    if matches!(options, Undefined)
-                        || (options.as_obj().is_some()
-                            && matches!(ctx.member_get(options, "timeZone")?, Undefined))
-                    {
-                        let defaults = if matches!(options, Undefined) {
-                            ctx.new_object_with_proto(&Null)
-                        } else {
-                            ctx.new_object_with_proto(options)
-                        };
-                        readonly(ctx, &defaults, "timeZone", Value::str(zone))?;
+                    if matches!(options, Undefined) || options.as_obj().is_some() {
+                        let defaults = timezone_options(ctx, options, zone)?;
                         if params.len() < 2 {
                             params.resize(2, Undefined);
                         }
@@ -526,7 +549,12 @@ fn install_timezone(ctx: &mut Ctx) -> Js<()> {
                     }
                 }
                 if trap == "construct" {
-                    ctx.construct_value(arg(args, 0).clone(), &params)
+                    let params = ctx.make_array(params);
+                    collections::reflect(
+                        ctx,
+                        "construct",
+                        &[arg(args, 0).clone(), params, arg(args, 2).clone()],
+                    )
                 } else {
                     ctx.invoke(arg(args, 0).clone(), arg(args, 1).clone(), &params)
                 }
