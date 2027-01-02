@@ -1127,7 +1127,10 @@ impl LaneOccupancy {
                 continue;
             }
             let mut at = 0f32;
-            while at < limit {
+            // Include the ordinary placement in the tolerance comparison.
+            // An earlier lane in flow order wins ties even when its
+            // running position is slightly farther along the packing axis.
+            while at <= limit {
                 let next = (start..start + span)
                     .filter_map(|i| {
                         let lane = self.intervals.get(i)?;
@@ -1147,7 +1150,10 @@ impl LaneOccupancy {
             }
         }
         let first = choices.iter().map(|&(_, y)| y).reduce(f32::min)?;
-        choices.into_iter().find(|&(_, y)| y <= first + tolerance)
+        choices
+            .into_iter()
+            .find(|&(_, y)| y <= first + tolerance)
+            .filter(|&(_, y)| y < limit)
     }
 }
 
@@ -2409,14 +2415,15 @@ pub(crate) fn layout_grid(
     // CSS placement phases: definite positions, row-locked, then remaining items.
     // Stable sorting preserves source order within each phase.
     let column_lanes = cs.grid_lanes && !row_lanes;
-    let tolerance = cs.fit_tolerance.map_or(f32::INFINITY, |value| {
-        let basis = if row_lanes {
-            content.width
-        } else {
-            container_h.unwrap_or_default()
-        };
-        value.resolve_px(basis).unwrap_or(cs.font_size).max(0.)
-    });
+    // Fit tolerance is relative to the grid axis. During intrinsic
+    // measurement that axis may still be indefinite. Resolve it again
+    // when the tracks and the content box are known.
+    let lane_tolerance = |basis| {
+        cs.fit_tolerance.map_or(f32::INFINITY, |value| {
+            value.resolve_px(basis).unwrap_or(cs.font_size).max(0.)
+        })
+    };
+    let tolerance = lane_tolerance(container_h.unwrap_or_default());
     let mut wrapped_lane_item = false;
     let mut lane_ends = if row_lanes {
         vec![
@@ -4006,6 +4013,7 @@ pub(crate) fn layout_grid(
         .get("grid-lanes-pack")
         .is_some_and(|v| v == "dense");
     let mut occupied_lanes = LaneOccupancy::default();
+    let tolerance = lane_tolerance(content.width);
     let mut packed = vec![None; if column_lanes { boxx.children.len() } else { 0 }];
     if column_lanes {
         lane_ends.resize(num_cols, 0.);
@@ -4721,6 +4729,7 @@ pub(crate) fn layout_grid(
     let mut lane_width = 0f32;
     let mut transferred_lane_width = false;
     if row_lanes {
+        let tolerance = lane_tolerance(total_h);
         lane_ends.resize(row_heights.len(), 0.);
         lane_ends.fill(0.);
         cursor_r = 0;
@@ -4849,12 +4858,20 @@ pub(crate) fn layout_grid(
     // A replaced item's percentage height may only have acquired
     // a basis after row sizing. Use the updated packed extent for the
     // intrinsic inline size as well as for subsequent item positions.
-    if (transferred_lane_width
+    // With a percentage tolerance the final row heights can change
+    // which lane receives an item, including in a shrink-to-fit float.
+    let repacked = row_lanes
+        && lane_tolerance(total_h) != lane_tolerance(0.)
+        && (cs.float != style::Float::None || cs.display == style::Display::InlineGrid)
+        && cs.width.is_none()
+        && cs.width_pct.is_none();
+    if ((transferred_lane_width
         || (row_lanes
             && cs.grid_patterns[1]
                 .as_ref()
                 .is_some_and(|p| p.repeat.is_some())))
         && (cs.width_min_content || cs.width_max_content)
+        || repacked)
         && !cs.contain_width
         && !subgrid[0]
     {

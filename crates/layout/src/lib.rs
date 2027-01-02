@@ -9870,6 +9870,26 @@ mod tests {
     }
 
     #[test]
+    fn row_lane_percentage_tolerance_uses_the_grid_axis_after_sizing() {
+        let items = grid_item_rects(
+            "display:grid-lanes;width:100px;grid-template-rows:repeat(2,100px);fit-tolerance:10%",
+            &[("width:25px", ""), ("width:10px", ""), ("width:10px", "")],
+        );
+        assert_eq!(items[2].x - items[0].x, 25.);
+        assert_eq!(items[2].y, items[0].y);
+    }
+
+    #[test]
+    fn dense_lane_tolerance_keeps_the_first_eligible_running_position() {
+        let items = grid_item_rects(
+            "display:grid-lanes;grid-template-columns:repeat(2,50px);fit-tolerance:10px;grid-lanes-pack:dense",
+            &[("height:50px",""), ("height:40px",""), ("height:10px","")],
+        );
+        assert_eq!(items[2].x, items[0].x);
+        assert_eq!(items[2].y - items[0].y, 50.);
+    }
+
+    #[test]
     fn grid_lane_row_percentages_use_the_full_height_before_gaps() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");
