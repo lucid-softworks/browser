@@ -4065,6 +4065,15 @@ pub(crate) fn layout_grid(
                     // Incompatible writing modes have no parallel line box.
                     // Synthesize an alphabetic baseline at the border edge.
                     mbox_h[p.idx] - m.bottom
+                } else if !last
+                    && source
+                        .children
+                        .first()
+                        .is_some_and(|c| matches!(c.content, BoxContent::LineBreak))
+                {
+                    // A forced break creates an empty first line whose
+                    // font strut supplies the first baseline.
+                    m.top + b.top + pad.top + crate::flex::text_baseline(child)
                 } else if let [atomic] = child.children.as_slice() {
                     let line = ccs.line_height.unwrap_or_else(|| {
                         measurer.line_height(ccs.font_size, ccs.font_family.as_deref())
@@ -4072,6 +4081,9 @@ pub(crate) fn layout_grid(
                     let start = m.top + b.top + pad.top;
                     let strut = crate::flex::text_baseline(child);
                     match atomic.style.vertical_align {
+                        style::VerticalAlign::Middle if child.middle_baseline.is_some() => {
+                            start + child.middle_baseline.unwrap()
+                        }
                         style::VerticalAlign::Top => start + strut,
                         style::VerticalAlign::Bottom => start + (height - line).max(0.) + strut,
                         _ => crate::flex::flex_item_baseline(

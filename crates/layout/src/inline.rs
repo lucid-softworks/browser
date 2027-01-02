@@ -862,7 +862,11 @@ pub(crate) fn layout_inline_children(
         let lh = if line.height > 0.0 || zero_strut {
             line.height
         } else {
-            measurer.line_height(line_font, None)
+            // An empty atomic box still creates a line governed by
+            // the parent's computed line-height.
+            boxx.style
+                .line_height
+                .unwrap_or_else(|| measurer.line_height(line_font, None))
         };
         // Middle-aligned boxes use the line's final baseline, after
         // measuring the ascents of adjacent baseline-aligned boxes.
