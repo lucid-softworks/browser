@@ -99,7 +99,8 @@ pub(crate) fn fire_beforeunload(ctx: &mut Ctx, is_reload: bool) -> Js<bool> {
     let allowed = invoke(ctx, &g, "dispatchEvent", std::slice::from_ref(&ev))?.boolean_value(ctx);
     let legacy =
         matches!(ctx.member_get(&ev,"returnValue")?,Value::Str(value) if !value.is_empty());
-    if allowed && !legacy {
+    // Dispatch even on a fresh page. Only sticky activation permits a prompt.
+    if (allowed && !legacy) || !navigator::activation(ctx, true)?.boolean_value(ctx) {
         return Ok(true);
     }
     Ok(host_context::dialog_handler()

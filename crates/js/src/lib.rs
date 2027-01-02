@@ -8242,6 +8242,69 @@ mod tests {
     }
 
     #[test]
+    fn beforeunload_dispatches_but_only_prompts_after_sticky_activation() {
+        let host = HostContext::default();
+        let _guard = host.enter();
+        let (sent, prompts) = std::sync::mpsc::channel();
+        host.set_dialog_handler(Some(Arc::new(move |kind| {
+            let DialogKind::BeforeUnload { is_reload } = kind else {
+                panic!("unexpected dialog");
+            };
+            sent.send(is_reload).unwrap();
+            DialogAnswer {
+                accept: false,
+                text: String::new(),
+            }
+        })));
+        host.set_fullscreen_handler(Some(Arc::new(|_| {})));
+        let script = r#"
+            var calls = 0;
+            onbeforeunload = () => { calls++; return 'stay'; };
+            document.body.onclick = () => document.body.requestFullscreen();
+        "#;
+        let (session, snapshot, outputs) = Session::new(
+            html::parse("<body></body>"),
+            vec![script.to_owned()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.test/",
+            no_fetch(),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert_eq!(outputs[0].error, None, "{:?}", outputs[0]);
+        assert!(session.fire_beforeunload(false));
+        assert_eq!(session.repl_eval("calls").0, "1");
+        assert!(prompts.try_recv().is_err());
+
+        // The trusted click grants activation and fullscreen consumes its transient part.
+        let body = find_by_tag(&snapshot, snapshot.root(), "body").unwrap();
+        session.dispatch_event(body.0, "click", 0., 0.);
+        assert_eq!(
+            session
+                .repl_eval(
+                    "navigator.userActivation.hasBeenActive && !navigator.userActivation.isActive"
+                )
+                .0,
+            "true"
+        );
+        assert!(!session.fire_beforeunload(true));
+        assert_eq!(session.repl_eval("calls").0, "2");
+        assert!(prompts.try_recv().unwrap());
+
+        session.repl_eval("onbeforeunload = null");
+        assert!(session.fire_beforeunload(false));
+        assert!(prompts.try_recv().is_err());
+        session.repl_eval("addEventListener('beforeunload', e => e.preventDefault())");
+        assert!(!session.fire_beforeunload(false));
+        assert!(!prompts.try_recv().unwrap());
+        assert!(prompts.try_recv().is_err());
+    }
+
+    #[test]
     fn embedder_services_are_scoped_to_the_page() {
         let host = HostContext::default();
         let _guard = host.enter();
@@ -8265,7 +8328,7 @@ mod tests {
             text: String::new(),
         })));
         let script = r#"
-            var calls=0, statusText='', code=0;
+            var statusText='', code=0;
             navigator.permissions.query({name:'geolocation'}).then(p=>statusText=p.state);
             navigator.geolocation.getCurrentPosition(()=>{},e=>code=e.code);
             var idle=new IdleDetector();
@@ -8290,14 +8353,6 @@ mod tests {
         assert_eq!(session.repl_eval("[navigator.language,zone,explicit,idle.userState,statusText,code,confirm('yes')].join('|')").0,"fr-CA|America/Toronto|UTC|idle|prompt|1|true");
         host.set_permission_handler(None);
         assert_eq!(session.repl_eval("idle.userState === null").0, "true");
-        assert!(session.fire_beforeunload(false));
-        session.repl_eval("onbeforeunload=()=>{calls++;return 'stay'}");
-        assert!(!session.fire_beforeunload(true));
-        assert_eq!(session.repl_eval("calls").0, "1");
-        session.repl_eval(
-            "onbeforeunload=null;addEventListener('beforeunload',e=>e.preventDefault())",
-        );
-        assert!(!session.fire_beforeunload(false));
         let out = env_eval("http://example.test/", "typeof IdleDetector");
         assert_eq!(out.value.as_deref(), Some("undefined"));
     }
