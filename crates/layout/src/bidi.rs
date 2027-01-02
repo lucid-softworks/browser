@@ -93,6 +93,7 @@ pub(crate) fn measurement_text(text: &str, rtl_override: bool) -> std::borrow::C
 }
 
 struct Resolved {
+    paragraph_direction: Option<Direction>,
     level: Level,
     space: Option<Level>,
     // Isolate initiators and PDI participate in reordering without drawing.
@@ -211,9 +212,22 @@ impl Paragraph {
             _ => Some(Level::ltr()),
         };
         let info = BidiInfo::new(&text, base);
+        let mut paragraphs = info.paragraphs.iter().peekable();
         let levels = offsets
             .into_iter()
             .map(|(at, space, boundary)| Resolved {
+                paragraph_direction: if base.is_none() {
+                    while paragraphs.next_if(|p| p.range.end <= at).is_some() {}
+                    paragraphs.peek().map(|p| {
+                        if p.level.is_rtl() {
+                            Direction::Rtl
+                        } else {
+                            Direction::Ltr
+                        }
+                    })
+                } else {
+                    None
+                },
                 level: info.levels[at],
                 space: space.map(|s| info.levels[s]),
                 boundary: boundary.map(|s| (info.levels[s], space.is_some_and(|at| at < s))),
@@ -223,6 +237,12 @@ impl Paragraph {
             levels: levels.into_iter(),
             rtl_override: rtl && override_text,
         })
+    }
+
+    /// Soft wraps retain the base direction selected by the first strong
+    /// character of their paragraph, including lines with only neutral text.
+    pub(crate) fn line_direction(&self) -> Option<Direction> {
+        self.levels.as_slice().first()?.paragraph_direction
     }
 
     pub(crate) fn reorder(
@@ -254,10 +274,12 @@ impl Paragraph {
                 continue;
             }
             let Resolved {
+                paragraph_direction: _,
                 level,
                 space,
                 boundary,
             } = self.levels.next().unwrap_or(Resolved {
+                paragraph_direction: None,
                 level: Level::ltr(),
                 space: None,
                 boundary: None,

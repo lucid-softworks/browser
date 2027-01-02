@@ -1604,6 +1604,19 @@ pub(crate) fn build_pseudo_box(
         BoxContent::Inline
     };
     let mut ps = paint_style_of(cs);
+    // Non-atomic inline generated text participates in the principal
+    // line's flow. Block pseudos retain their own computed writing mode.
+    if !block_display && !positioned && doc.get(originating).parent == Some(doc.root()) {
+        if let (_, Some(flow)) = principal_style(doc, styles) {
+            ps.vertical_flow = flow.writing_mode != style::WritingMode::HorizontalTb;
+            ps.text_orientation = matches!(
+                flow.writing_mode,
+                style::WritingMode::VerticalLr | style::WritingMode::VerticalRl
+            )
+            .then_some(cs.text_orientation);
+            ps.inline_reversed = flow.writing_mode.inline_reversed(flow.used_direction());
+        }
+    }
     if cs.position == style::Position::Relative && cs.display == style::Display::Inline {
         ps.relative_pseudo = match pseudo {
             GeneratedPseudo::Before(_) => Some(RelativePseudo::Before),
@@ -1722,6 +1735,7 @@ fn apply_ch_lengths(bx: &mut LayoutBox, cs: &style::ComputedStyle, measurer: &dy
         || cs.width_ch.is_some()
         || cs.max_width_ch.is_some()
         || cs.padding_ch != [0.; 4]
+        || cs.border_ch != [0.; 4]
         || cs.margin_ch != [0.; 4]
     {
         let ch = ch_advance(cs, measurer);
@@ -1736,6 +1750,20 @@ fn apply_ch_lengths(bx: &mut LayoutBox, cs: &style::ComputedStyle, measurer: &dy
         bx.dimensions.padding.right += r * delta;
         bx.dimensions.padding.bottom += b * delta;
         bx.dimensions.padding.left += l * delta;
+        let border = &mut bx.dimensions.border;
+        for (edge, count) in [
+            &mut border.top,
+            &mut border.right,
+            &mut border.bottom,
+            &mut border.left,
+        ]
+        .into_iter()
+        .zip(cs.border_ch)
+        {
+            if *edge > 0. && count > 0. {
+                *edge = count * ch;
+            }
+        }
         let [t, r, b, l] = cs.margin_ch;
         bx.dimensions.margin.top += t * ch;
         bx.dimensions.margin.right += r * ch;

@@ -16,6 +16,8 @@ pub(crate) struct Ctx<'a> {
     /// Available physical height for an orthogonal inline formatting context
     /// when the containing block has an indefinite block size.
     pub(crate) orthogonal_height: f32,
+    /// The nearest scroll container limits descendants across intervening auto blocks.
+    pub(crate) scroll_height_limit: f32,
     pub(crate) measuring_cyclic_padding: bool,
     /// Logical axes for anonymous line boxes and out-of-flow static positions.
     pub(crate) parent_flow: (style::WritingMode, style::Direction),

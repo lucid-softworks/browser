@@ -424,6 +424,8 @@ pub struct LayoutBox {
     pub children: Vec<LayoutBox>,
     /// A descendant may extend above or below this box, including during scrolling.
     pub may_overflow_vertically: bool,
+    /// The viewport scrolls leftward from the principal block-start edge.
+    pub viewport_reversed_x: bool,
     /// Rotation from the shaped horizontal run to the physical line.
     pub glyph_rotation: GlyphRotation,
     /// Preserve flex/grid item stack levels when moved to an ancestor paint context.
@@ -516,6 +518,7 @@ pub enum BoxOrigin {
 pub enum GlyphRotation {
     None,
     Clockwise,
+    HalfTurn,
     Counterclockwise,
 }
 
@@ -565,6 +568,7 @@ impl LayoutBox {
             style,
             children: Vec::new(),
             may_overflow_vertically: false,
+            viewport_reversed_x: false,
             glyph_rotation: GlyphRotation::None,
             stacked_item: false,
             empty_anchor: false,
@@ -615,6 +619,11 @@ pub struct TextMetrics {
 /// How the layout engine measures text. Implemented by the engine over its font so layout
 /// stays decoupled from font rasterization.
 pub trait TextMeasurer {
+    /// Does this face supply a vertical substitution for a normally rotated glyph?
+    fn has_vertical_form(&self, _ch: char, _weight: f32, _family: Option<&str>) -> bool {
+        false
+    }
+
     /// Detailed metrics, when glyph outlines are available to the measurer.
     fn text_metrics(
         &self,

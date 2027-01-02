@@ -4179,6 +4179,7 @@ pub(crate) fn apply_declaration(
         "height" if val.eq_ignore_ascii_case("inherit") => {
             style.height_authored = true;
             style.height = parent.height;
+            style.height_max_content = parent.height_max_content;
             style.height_ch = parent.height_ch;
             style.height_pct = parent.height_pct;
             style.height_pct_offset = parent.height_pct_offset;
@@ -4255,6 +4256,7 @@ pub(crate) fn apply_declaration(
         "height" if val.eq_ignore_ascii_case("inherit") => {
             style.height_authored = true;
             style.height = parent.height;
+            style.height_max_content = parent.height_max_content;
             style.height_ch = parent.height_ch;
             style.height_pct = parent.height_pct;
             style.height_pct_offset = parent.height_pct_offset;
@@ -4264,6 +4266,7 @@ pub(crate) fn apply_declaration(
                 return;
             }
             style.height_authored = true;
+            style.height_max_content = val.trim().eq_ignore_ascii_case("max-content");
             style.height_ch = ch_count(val).filter(|v| *v >= 0.);
             // Percentage heights depend on the containing block, not the viewport width.
             if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(val, style.font_size) {

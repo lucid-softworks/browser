@@ -163,8 +163,7 @@ pub(crate) fn paint_backplates(
 /// A 2D affine mapping a CSS-space point `(x, y)` to a device-space point: `x' = a*x + c*y + e`,
 /// `y' = b*x + d*y + f`. Used to remap painted geometry for CSS `transform` (and to carry the
 /// scroll translation). Translate + scale stay axis-aligned (painted exactly); rotation/skew make
-/// it non-axis-aligned (background/border rects rasterized as transformed quads; text is positioned
-/// by the transform but glyphs are not themselves rotated — see [`paint_box_opacity`]).
+/// it non-axis-aligned (background/border rects rasterized as transformed quads; text supports exact quarter turns).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Affine {
     a: f32,
@@ -713,8 +712,8 @@ pub(crate) fn paint_box_opacity(
                 }
             }
         }
-        if b.style.is_table_cell && axis && xf.a == 1. && xf.d == 1. {
-            // Snap grid boundaries, not widths. Two adjacent half-pixel
+        if (b.style.is_table_cell || b.style.vertical_flow) && axis && xf.a == 1. && xf.d == 1. {
+            // Snap grid and vertical line boundaries. Two adjacent half-pixel
             // tracks must share the same physical edge.
             let (x, y) = xf.apply(border.x, border.y);
             border.width = (x + border.width).round() - x.round();
@@ -1159,8 +1158,7 @@ pub(crate) fn paint_box_opacity(
         }
 
         // (c) Text content, at the content rect's baseline. Don't paint into the console area.
-        // Text is positioned through the affine's mapped origin; glyphs are not rotated (NOTE:
-        // rotated/skewed text is positioned but rendered upright — an approximation).
+        // For arbitrary skew and non-quadrant angles only the origin is transformed.
         if let layout::BoxContent::Text(s) = &b.content {
             // Draw the run in the same face layout measured it with: the first `font-family` that
             // names a loaded `@font-face`, else the system font. Drawing in the system font instead
@@ -1174,7 +1172,7 @@ pub(crate) fn paint_box_opacity(
                         && b.style.text_combine_upright != style::TextCombineUpright::None,
                 );
             let (dx, dy) = xf.apply(content.x, content.y);
-            if dy < clip_bottom {
+            if dy < clip_bottom || xf.b < 0. || xf.d < 0. {
                 // Scale font size by the affine's average linear magnitude so scale() enlarges text.
                 let sx = (xf.a * xf.a + xf.b * xf.b).sqrt();
                 let sy = (xf.c * xf.c + xf.d * xf.d).sqrt();
@@ -1348,15 +1346,40 @@ pub(crate) fn paint_box_opacity(
                 });
                 // Shape in horizontal font coordinates. The rasterizer maps the resulting
                 // coverage back into the physical strip, including glyph overhang.
-                let (pen, base) = match b.glyph_rotation {
-                    layout::GlyphRotation::None => (x, baseline),
-                    layout::GlyphRotation::Clockwise => {
-                        (dy, (-dx - content.width * sx + ascent).round())
+                use layout::GlyphRotation as Rotation;
+                // Express the mapped origin in the unrotated raster space.
+                // The writing mode and the CSS transform both rotate the
+                // glyph coverage, so compose them before sampling each pixel.
+                let (tx, ty, turns) = if xf.a.abs() < 1e-5 && xf.d.abs() < 1e-5 && xf.b * xf.c < 0.
+                {
+                    if xf.b > 0. {
+                        (dy, -dx, 1)
+                    } else {
+                        (-dy, dx, 3)
                     }
-                    layout::GlyphRotation::Counterclockwise => {
-                        (-dy - content.height * sy, (dx + ascent).round())
+                } else if xf.b.abs() < 1e-5 && xf.c.abs() < 1e-5 && xf.a < 0. && xf.d < 0. {
+                    (-dx, -dy, 2)
+                } else {
+                    (dx, dy, 0)
+                };
+                let (pen, base, local) = match b.glyph_rotation {
+                    Rotation::None => (tx, (ty + ascent).round(), 0),
+                    Rotation::Clockwise => (ty, (-tx - content.width * sx + ascent).round(), 1),
+                    Rotation::HalfTurn => (
+                        -tx - content.width * sx,
+                        (-ty - content.height * sy + ascent).round(),
+                        2,
+                    ),
+                    Rotation::Counterclockwise => {
+                        (-ty - content.height * sy, (tx + ascent).round(), 3)
                     }
                 };
+                let rotation = [
+                    Rotation::None,
+                    Rotation::Clockwise,
+                    Rotation::HalfTurn,
+                    Rotation::Counterclockwise,
+                ][(turns + local) % 4];
                 let end_x = draw_run_with_fill(
                     fb,
                     &font,
@@ -1372,7 +1395,7 @@ pub(crate) fn paint_box_opacity(
                     text_background,
                     underline.as_mut().filter(|_| b.style.skip_ink),
                     false,
-                    b.glyph_rotation,
+                    rotation,
                 );
                 let run_w = (end_x - pen).max(0.0);
                 // A highlight pseudo (`::highlight(name)`/`::selection`) may carry its own underline.
@@ -3856,6 +3879,7 @@ pub(crate) fn draw_text_spaced(
                     let (x, y) = match rotation {
                         layout::GlyphRotation::None => (x, y),
                         layout::GlyphRotation::Clockwise => (!y, x),
+                        layout::GlyphRotation::HalfTurn => (!x, !y),
                         layout::GlyphRotation::Counterclockwise => (y, !x),
                     };
                     if let Some(sample) = fill {

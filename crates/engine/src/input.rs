@@ -281,7 +281,16 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|c| c.viewport_x_hidden)
         {
-            self.scroll_x = (self.scroll_x + dx).max(0.);
+            let target = self.scroll_x + dx;
+            self.scroll_x = if self
+                .layout_cache
+                .as_ref()
+                .is_some_and(|c| c.root.viewport_reversed_x)
+            {
+                target.min(0.)
+            } else {
+                target.max(0.)
+            };
         }
     }
 

@@ -34,8 +34,14 @@ pub(crate) fn layout_inline_children(
         .filter(|_| !root)
         .map(|cs| (cs.writing_mode, cs.used_direction()))
         .unwrap_or(ctx.parent_flow);
-    let align = if root {
-        match style_of(boxx, styles).map(|cs| cs.text_align.resolve(direction)) {
+    let align = if root
+        || (ctx.document_element.is_some() && boxx.line_style_parent == ctx.document_element)
+    {
+        match ctx
+            .document_element
+            .and_then(|id| styles.get(&id))
+            .map(|cs| cs.text_align.resolve(direction))
+        {
             Some(style::TextAlign::Left) => TextAlignLocal::Left,
             Some(style::TextAlign::Right) => TextAlignLocal::Right,
             _ => align,
@@ -46,7 +52,9 @@ pub(crate) fn layout_inline_children(
     let vertical = writing_mode != style::WritingMode::HorizontalTb;
     // An auto-sized orthogonal line still wraps at its available inline extent.
     let avail = if vertical {
-        if content.height > 0. {
+        if style_of(boxx, styles).is_some_and(|s| s.height_max_content) {
+            f32::INFINITY
+        } else if content.height > 0. {
             content.height
         } else {
             ctx.orthogonal_height
@@ -78,9 +86,32 @@ pub(crate) fn layout_inline_children(
     );
 
     boxx.ends_with_break = matches!(items.last(), Some(InlineItem::Break { .. }));
-    let rtl_override = crate::bidi::rtl_override(style_of(boxx, styles));
-    let mut bidi =
-        crate::bidi::Paragraph::resolve(&mut items, &spans.bidi, direction, style_of(boxx, styles));
+    // Anonymous line boxes belong to the enclosing block's bidi paragraph.
+    let line_style =
+        style_of(boxx, styles).or_else(|| boxx.line_style_parent.and_then(|id| styles.get(&id)));
+    let rtl_override = crate::bidi::rtl_override(line_style);
+    let mut bidi = crate::bidi::Paragraph::resolve(&mut items, &spans.bidi, direction, line_style);
+
+    let last_align = line_style
+        .and_then(|cs| cs.extra_properties.get("text-align-last"))
+        .map(String::as_str);
+    let justify = line_style.is_some_and(|cs| {
+        cs.extra_properties
+            .get("text-align")
+            .is_some_and(|v| v == "justify")
+    });
+    let logical_align = line_style.map(|s| s.text_align);
+    let line_alignment = |bidi: Option<&crate::bidi::Paragraph>| {
+        let Some(base) = bidi.and_then(crate::bidi::Paragraph::line_direction) else {
+            return (direction, align);
+        };
+        let alignment = match logical_align.map(|a| a.resolve(base)) {
+            Some(style::TextAlign::Left) => TextAlignLocal::Left,
+            Some(style::TextAlign::Right) => TextAlignLocal::Right,
+            _ => align,
+        };
+        (base, alignment)
+    };
 
     // A style boundary inside a word is not a line break. Measure the
     // whole group before placing its first run, but paint each run separately.
@@ -120,10 +151,14 @@ pub(crate) fn layout_inline_children(
                     if !joins_word_boundary(&items[end - 1], &items[end], true) {
                         break;
                     }
-                    let head = spans
-                        .wrap_groups
-                        .entry(start)
-                        .or_insert_with(|| (items[start].line_metrics(measurer, rtl_override, vertical).0, end));
+                    let head = spans.wrap_groups.entry(start).or_insert_with(|| {
+                        (
+                            items[start]
+                                .line_metrics(measurer, rtl_override, vertical)
+                                .0,
+                            end,
+                        )
+                    });
                     head.0 += suffix_width;
                     head.1 = next;
                     spans.wrap_groups.remove(&end);
@@ -229,7 +264,9 @@ pub(crate) fn layout_inline_children(
             let h = if line_h > 0.0 {
                 line_h
             } else {
-                line_height.unwrap_or_else(|| measurer.line_height(*font_size, None))
+                line_height.unwrap_or_else(|| {
+                    measurer.line_height(*font_size, boxx.style.font_family.as_deref())
+                })
             };
             let fs = if max_fs > 0.0 { max_fs } else { *font_size };
             lines.push(PlacedLine {
@@ -305,7 +342,17 @@ pub(crate) fn layout_inline_children(
             ) => Some(style),
             _ => None,
         };
-        let space_w = space_style.map_or(0., |style| run_width(measurer, " ", style));
+        let upright_space = vertical
+            && space_style
+                .is_some_and(|s| s.text_orientation == Some(style::TextOrientation::Upright))
+            && !matches!(&item, InlineItem::Word { text, .. } if text.chars().next().is_some_and(is_mongolian));
+        let space_w = space_style.map_or(0., |style| {
+            if upright_space {
+                style.font_size + style.letter_spacing + style.word_spacing
+            } else {
+                run_width(measurer, " ", style)
+            }
+        });
         // `text-indent` narrows only the first line box (the one currently being filled while no
         // line has been emitted yet); later lines get the full available width.
         let avail = band(line_top, line_h.max(h)).1.min(wrap_width);
@@ -425,7 +472,13 @@ pub(crate) fn layout_inline_children(
             // Spaces crossing a span boundary must paint the background
             // of their own source, and disappear if wrapping discarded them.
             if space_w > 0. && bidi.is_none() {
-                if let Some((style, node)) = spans.spaces.remove(&index) {
+                let source = spans.spaces.remove(&index).or_else(|| match &item {
+                    InlineItem::Word { style, node, .. } if upright_space => {
+                        Some((Rc::clone(style), *node))
+                    }
+                    _ => None,
+                });
+                if let Some((style, node)) = source {
                     let trailing_edge = match cur.last() {
                         Some((
                             InlineItem::Word {
@@ -438,6 +491,7 @@ pub(crate) fn layout_inline_children(
                         _ => 0.,
                     };
                     if style.background_color.is_some()
+                        || upright_space
                         || style.underline
                         || trailing_edge != 0.
                         || node.is_some_and(|id| spans.decorations.contains_key(&id))
@@ -718,17 +772,23 @@ pub(crate) fn layout_inline_children(
                 && !child.style.clips_overflow
                 && !child.children.is_empty()
             {
-                let mut last = child;
-                while let Some(next) = last
-                    .children
-                    .iter()
-                    .rev()
-                    .find(|b| !is_out_of_flow(b, styles))
-                {
-                    last = next;
+                // Tables export the first row's baseline. An inline block
+                // instead exports its last in-flow line.
+                let first = is_inline_table(child, styles);
+                let mut run = child;
+                loop {
+                    let mut children = run.children.iter().filter(|b| !is_out_of_flow(b, styles));
+                    let Some(next) = (if first {
+                        children.next()
+                    } else {
+                        children.next_back()
+                    }) else {
+                        break;
+                    };
+                    run = next;
                 }
-                let r = last.dimensions.content;
-                r.x + r.width * 0.5 + over * baseline_delta(&last.style) - mb.x
+                let r = run.dimensions.content;
+                r.x + r.width * 0.5 + over * baseline_delta(&run.style) - mb.x
             } else if alphabetic {
                 if sideways_lr {
                     mb.width
@@ -747,6 +807,7 @@ pub(crate) fn layout_inline_children(
         };
         for (index, mut line) in lines.into_iter().enumerate() {
             let lh = line_h(&line);
+            let (direction, align) = line_alignment(bidi.as_ref());
             if let Some(bidi) = &mut bidi {
                 line.width = bidi.reorder(&mut line.items, measurer, vertical);
             }
@@ -757,6 +818,20 @@ pub(crate) fn layout_inline_children(
             };
             let mut center = lh * 0.5 + over * parent_base;
             for (item, _) in &line.items {
+                if let InlineItem::Word { style, .. } = item {
+                    // The tallest baseline-aligned text strut establishes the
+                    // alphabetic baseline when the line grows beyond the parent.
+                    if alphabetic
+                        && style.vertical_align == style::VerticalAlign::Baseline
+                        && style.line_height.unwrap_or_else(|| {
+                            measurer.line_height(style.font_size, style.font_family.as_deref())
+                        }) >= lh
+                    {
+                        center = lh * 0.5 + over * baseline_delta(style);
+                    }
+                }
+            }
+            for (item, _) in &line.items {
                 if let InlineItem::Atomic(b) = item {
                     if b.style.vertical_align == style::VerticalAlign::Baseline {
                         let width = b.dimensions.margin_box().width;
@@ -766,7 +841,39 @@ pub(crate) fn layout_inline_children(
                 }
             }
             let indent = if index == 0 { text_indent } else { 0. };
-            let free = extent - indent - line.width;
+            let mut free = extent - indent - line.width;
+            let justify_line = if line.soft_wrap {
+                justify
+            } else {
+                last_align == Some("justify")
+            };
+            if justify_line && free > 0. {
+                let space = |item: &InlineItem| {
+                    matches!(
+                        item,
+                        InlineItem::Word {
+                            leads_space: true,
+                            ..
+                        }
+                    )
+                };
+                let gaps = line
+                    .items
+                    .iter()
+                    .skip(1)
+                    .filter(|(item, _)| space(item))
+                    .count();
+                if gaps > 0 {
+                    let mut extra = 0.;
+                    for (item, offset) in line.items.iter_mut().skip(1) {
+                        if space(item) {
+                            extra += free / gaps as f32;
+                        }
+                        *offset += extra;
+                    }
+                    free = 0.;
+                }
+            }
             let start = if direction == style::Direction::Ltr {
                 indent
             } else {
@@ -913,16 +1020,6 @@ pub(crate) fn layout_inline_children(
         let lines_height = lines.iter().map(|line| line.height).sum::<f32>();
         y += (content.height - lines_height).max(0.) / 2.;
     }
-    let line_style =
-        style_of(boxx, styles).or_else(|| boxx.line_style_parent.and_then(|id| styles.get(&id)));
-    let last_align = line_style
-        .and_then(|cs| cs.extra_properties.get("text-align-last"))
-        .map(String::as_str);
-    let justify = line_style.is_some_and(|cs| {
-        cs.extra_properties
-            .get("text-align")
-            .is_some_and(|v| v == "justify")
-    });
     // A decorated inline can span several text nodes and several lines.
     // Only the first and last line carry its inline-axis edges.
     let mut fragment_lines = HashMap::new();
@@ -938,6 +1035,7 @@ pub(crate) fn layout_inline_children(
     let mut total_h = 0.0f32;
     let single_line = lines.len() <= 1;
     for (line_idx, mut line) in lines.into_iter().enumerate() {
+        let (direction, align) = line_alignment(bidi.as_ref());
         if let Some(bidi) = &mut bidi {
             line.width = bidi.reorder(&mut line.items, measurer, vertical);
         }
@@ -1604,7 +1702,7 @@ fn align_inline_blocks(
                 above + ((lh - above - below) * 0.5).floor()
             };
             crate::flex::flex_item_baseline(b, false, false, styles, &line_baseline)
-        } else if inline_block(b) && !b.style.clips_overflow {
+        } else if inline_block(b) && !b.style.clips_overflow && !b.style.vertical_flow {
             // An inline table contributes the first row's baseline (§17.5.3).
             let n = if is_inline_table(b, styles) {
                 1
@@ -1929,6 +2027,10 @@ fn balanced_width(items: &[InlineItem], width: f32, measurer: &dyn TextMeasurer)
 
 /// Keep adjacent rotated characters in a single shaping run. UAX #50
 /// assigns the orientation of the base character to the full grapheme.
+fn is_mongolian(c: char) -> bool {
+    matches!(c, '\u{1800}'..='\u{18af}' | '\u{11660}'..='\u{1167f}')
+}
+
 fn visit_text_runs(
     text: &str,
     style: &PaintStyle,
@@ -1955,13 +2057,23 @@ fn visit_text_runs(
             let mut start = 0;
             let properties = CodePointMapData::<VerticalOrientation>::new();
             for (index, cluster) in grapheme_indices(text) {
-                let upright = orientation == TextOrientation::Upright
-                    || cluster.chars().next().is_some_and(|ch| {
-                        matches!(
-                            properties.get(ch),
-                            VerticalOrientation::Upright | VerticalOrientation::TransformedUpright
-                        )
-                    });
+                // Mongolian is intrinsically vertical. Its horizontal font
+                // representation is turned as one connected run even in upright text.
+                let mongolian = cluster.chars().next().is_some_and(is_mongolian);
+                let upright = !mongolian
+                    && (orientation == TextOrientation::Upright
+                        || cluster.chars().next().is_some_and(|ch| {
+                            matches!(
+                                properties.get(ch),
+                                VerticalOrientation::Upright
+                                    | VerticalOrientation::TransformedUpright
+                            ) || (properties.get(ch) == VerticalOrientation::TransformedRotated
+                                && measurer.has_vertical_form(
+                                    ch,
+                                    style.font_weight,
+                                    style.font_family.as_deref(),
+                                ))
+                        }));
                 if upright {
                     if start < index {
                         let run = &text[start..index];
@@ -2023,7 +2135,11 @@ impl InlineItem {
             }
             InlineItem::Atomic(b) => {
                 let mb = b.dimensions.margin_box();
-                if vertical { (mb.height, b.style.font_size, mb.width, false) } else { (mb.width, b.style.font_size, mb.height, false) }
+                if vertical {
+                    (mb.height, b.style.font_size, mb.width, false)
+                } else {
+                    (mb.width, b.style.font_size, mb.height, false)
+                }
             }
             InlineItem::Break {
                 font_size,
@@ -2207,7 +2323,7 @@ fn collect_text_items(
     if paint.text_orientation.is_some()
         && paint.text_combine_upright == style::TextCombineUpright::All
     {
-        let text = if paint.white_space.preserves_spaces() {
+        let text = if paint.white_space.preserves_spaces() || text == " " {
             text
         } else {
             text.trim_matches(is_collapsible_space)

@@ -235,7 +235,7 @@ pub(crate) fn intrinsic_width_for(
     minimum: bool,
 ) -> f32 {
     if let Some(cs) = style_of(boxx, styles) {
-        if cs.contain_width {
+        if cs.contain_width && explicit_width(boxx, styles).is_none() {
             let p = boxx.dimensions.padding;
             let b = boxx.dimensions.border;
             return cs.contain_intrinsic_width.unwrap_or(0.0) + p.left + p.right + b.left + b.right;

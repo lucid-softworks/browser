@@ -862,6 +862,15 @@ pub(crate) fn apply_border_component(style: &mut ComputedStyle, prop: &str, val:
         let Some(widths) = parse_edges_shorthand(val, style.font_size) else {
             return;
         };
+        let tokens = tokenize_paren_aware(val);
+        for (i, count) in style.border_ch.iter_mut().enumerate() {
+            let index = if i == 3 && tokens.len() == 3 {
+                1
+            } else {
+                i % tokens.len()
+            };
+            *count = ch_count(&tokens[index]).unwrap_or(0.);
+        }
         style.specified_border_widths = widths;
     } else {
         let Some(px) = border_width(val.trim(), style.font_size) else {
@@ -873,6 +882,7 @@ pub(crate) fn apply_border_component(style: &mut ComputedStyle, prop: &str, val:
             .enumerate()
         {
             if mask & (1 << i) != 0 {
+                style.border_ch[i] = ch_count(val.trim()).unwrap_or(0.);
                 *width = px;
             }
         }
@@ -1060,9 +1070,14 @@ pub(crate) fn apply_border_shorthand(
         EdgeSide::Bottom => 4,
         EdgeSide::Left => 8,
     };
+    let ch = val
+        .split_ascii_whitespace()
+        .find_map(ch_count)
+        .unwrap_or(0.);
     let kind = BorderStyle::parse(line_style).unwrap_or_default();
     for (i, edge) in style.border_styles.iter_mut().enumerate() {
         if mask & (1 << i) != 0 {
+            style.border_ch[i] = ch;
             *edge = kind;
         }
     }

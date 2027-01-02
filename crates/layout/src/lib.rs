@@ -233,6 +233,7 @@ fn layout_flow(
         measuring_flex: false,
         document_element,
         orthogonal_height: viewport.height,
+        scroll_height_limit: viewport.height,
         measuring_cyclic_padding: false,
         parent_flow: principal_flow,
         parent_line_clamp: None,
@@ -247,6 +248,7 @@ fn layout_flow(
         // Sticky offsets use the viewport until a scrolling ancestor replaces it.
         scrollport: Some(viewport),
     };
+    root.viewport_reversed_x = principal_flow.0.block_reversed();
     layout_block(&mut root, containing, ctx, styles, measurer);
     root
 }
@@ -1037,6 +1039,28 @@ mod tests {
             let last = runs.last().unwrap().dimensions.content;
             assert_eq!(last.x + last.width - first.x, first.width * 4.);
         }
+    }
+
+    #[test]
+    fn plaintext_lines_follow_each_paragraph_across_an_intervening_block() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            parent,
+            "style",
+            "unicode-bidi:plaintext;width:200px;font-size:20px",
+        );
+        doc.append_child(parent, dom::NodeData::Text("abc".into()));
+        doc.append_element(parent, "div");
+        doc.append_child(parent, dom::NodeData::Text("אבג".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        let runs = collect_text_box_list(&tree);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].dimensions.content.x, 0.);
+        let last = runs[1].dimensions.content;
+        assert_eq!(last.x + last.width, 200.);
     }
 
     #[test]
@@ -6028,6 +6052,35 @@ mod tests {
             let origin = rect_of(&root, cells[0]);
             assert_eq!(rect_of(&root, cells[1]).y - origin.y, col_delta, "{mode}");
             assert_eq!(rect_of(&root, cells[2]).x - origin.x, row_delta, "{mode}");
+        }
+    }
+
+    #[test]
+    fn vertical_table_caption_sits_on_the_logical_block_edge() {
+        for (flow, side, offset) in [
+            ("vertical-rl", "top", 30.),
+            ("vertical-lr", "bottom", 30.),
+            ("vertical-rl", "bottom", -20.),
+            ("vertical-lr", "top", -20.),
+        ] {
+            let mut doc = dom::Document::new();
+            let table = doc.append_element(doc.root(), "table");
+            set_attr(
+                &mut doc,
+                table,
+                "style",
+                &format!("writing-mode:{flow};caption-side:{side};border-spacing:0"),
+            );
+            let caption = doc.append_element(table, "caption");
+            set_attr(&mut doc, caption, "style", "width:20px;height:40px");
+            let row = doc.append_element(table, "tr");
+            let cell = doc.append_element(row, "td");
+            set_attr(&mut doc, cell, "style", "width:30px;height:40px;padding:0");
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let cap = rect_of(&root, caption);
+            let td = rect_of(&root, cell);
+            assert_eq!((cap.x - td.x, cap.y - td.y), (offset, 0.), "{flow} {side}");
         }
     }
 

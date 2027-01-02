@@ -575,6 +575,7 @@ pub struct ComputedStyle {
     pub max_width_ch: Option<f32>,
     pub margin_ch: [f32; 4],
     pub padding_ch: [f32; 4],
+    pub border_ch: [f32; 4],
     /// Percentage points, in top, right, bottom, left order.
     pub margin_pct: [Option<f32>; 4],
     pub margin_math: Option<Box<math::MarginExpressions>>,
@@ -588,6 +589,7 @@ pub struct ComputedStyle {
     pub width_min_content: bool,
     pub width_fit_content: bool,
     pub width_max_content: bool,
+    pub height_max_content: bool,
     pub height_authored: bool,
     /// Physical intrinsic-size substitutes used when size containment suppresses an axis.
     pub contain_intrinsic_width: Option<f32>,

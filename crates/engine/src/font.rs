@@ -587,6 +587,35 @@ impl SystemFont {
     /// Pick the font to draw `ch` with: this face if it has the glyph, otherwise the first fallback
     /// font that does (so non-Latin text falls back to a broad-coverage face). Falls back to this
     /// face when nothing has the glyph (it then renders `.notdef`).
+    pub(crate) fn has_vertical_form(&self, ch: char) -> bool {
+        use swash::text::Codepoint;
+        let face = self.font_for(ch);
+        let Some(source) = face.outline.as_deref() else {
+            return false;
+        };
+        let id = face.lookup_glyph_index(ch);
+        let mut ctx = swash::shape::ShapeContext::new();
+        let mut shaper = ctx
+            .builder(source.font_ref())
+            .script(ch.script())
+            .features([("vert", 1u16), ("vrt2", 1u16)])
+            .build();
+        shaper.add_str(ch.encode_utf8(&mut [0; 4]));
+        let mut substituted = false;
+        shaper.shape_with(|cluster| substituted |= cluster.glyphs.iter().any(|g| g.id != id));
+        substituted
+    }
+
+    // A missing no-break space uses the primary face's space glyph.
+    // Keep the original code point through line breaking.
+    fn space_fallback(&self, ch: char) -> char {
+        if ch == '\u{a0}' && self.matching_face(ch).is_none() && self.matching_face(' ').is_some() {
+            ' '
+        } else {
+            ch
+        }
+    }
+
     fn font_for(&self, ch: char) -> &Face {
         if let Some(face) = self.matching_face(ch) {
             return &face.font;
@@ -683,6 +712,7 @@ impl GlyphRasterizer for SystemFont {
     }
 
     fn rasterize_bold_offset(&self, ch: char, px: f32, dx: f32) -> Option<GlyphBitmap> {
+        let ch = self.space_fallback(ch);
         let face = self.font_for(ch);
         let outline = face.outline.as_deref()?;
         let id = face.lookup_glyph_index(ch);
@@ -691,6 +721,7 @@ impl GlyphRasterizer for SystemFont {
     }
 
     fn rasterize_offset(&self, ch: char, px: f32, dx: f32) -> Option<GlyphBitmap> {
+        let ch = self.space_fallback(ch);
         let face = self.font_for(ch);
         // Variable CFF2 collections can have valid cmap entries but no static outlines.
         if let Some((font, id)) = face.scaled_outline(ch) {
@@ -722,6 +753,7 @@ impl GlyphRasterizer for SystemFont {
     }
 
     fn advance(&self, ch: char, px: f32) -> f32 {
+        let ch = self.space_fallback(ch);
         let face = self.font_for(ch);
         if let Some((font, id)) = face.scaled_outline(ch) {
             return font.advance(id, px, 400., &Default::default());
@@ -917,7 +949,14 @@ impl GlyphRasterizer for RunFont<'_> {
                     let mut pen = 0.;
                     for ch in text.chars() {
                         if let Some(glyph) = self.rasterize(ch, px) {
-                            draw(pen * scale, 0., compress_bitmap(glyph, scale));
+                            // Snap neighboring cells to the same boundary so
+                            // fractional compression cannot leave a seam.
+                            let left = (pen * scale).round();
+                            let right = ((pen + glyph.advance) * scale).round();
+                            if right > left && glyph.advance > 0. {
+                                let ratio = (right - left) / glyph.advance;
+                                draw(left, 0., compress_bitmap(glyph, ratio));
+                            }
                         }
                         pen += self.advance(ch, px);
                     }

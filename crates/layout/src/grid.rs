@@ -899,7 +899,7 @@ pub(crate) fn layout_grid(
             0.
         } else {
             let reverse_x = if cs.writing_mode == style::WritingMode::HorizontalTb {
-                cs.direction == style::Direction::Rtl
+                cs.used_direction() == style::Direction::Rtl
             } else {
                 cs.writing_mode.block_reversed()
             };
@@ -952,7 +952,7 @@ pub(crate) fn layout_grid(
             0.
         } else {
             let reverse_y = cs.writing_mode != style::WritingMode::HorizontalTb
-                && cs.writing_mode.inline_reversed(cs.direction);
+                && cs.writing_mode.inline_reversed(cs.used_direction());
             match align {
                 style::AlignSelf::FlexEnd => {
                     if reverse_y {
@@ -1001,7 +1001,7 @@ pub(crate) fn layout_grid(
 
     boxx.grid_geometry = Some(GridGeometry {
         tracks: [col_widths, row_heights],
-        column_lines: match cs.direction {
+        column_lines: match cs.used_direction() {
             style::Direction::Ltr => col_x.iter().map(|x| content.x + *x).collect(),
             style::Direction::Rtl => col_x
                 .iter()
@@ -1009,7 +1009,7 @@ pub(crate) fn layout_grid(
                 .collect(),
         },
         row_lines: row_y.iter().map(|y| content.y + *y).collect(),
-        direction: cs.direction,
+        direction: cs.used_direction(),
     });
 
     total_h
