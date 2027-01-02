@@ -52,6 +52,16 @@ impl FloatCtx {
         self.inherited_right = self.rights.len();
     }
 
+    /// Move exclusions between nested logical coordinate systems.
+    pub(crate) fn translate(&mut self, inline: f32, block: f32) {
+        for f in self.lefts.iter_mut().chain(&mut self.rights) {
+            f.top += block;
+            f.bottom += block;
+            f.left += inline;
+            f.right += inline;
+        }
+    }
+
     pub(crate) fn export_local_to(&self, parent: &mut Self) {
         parent
             .lefts

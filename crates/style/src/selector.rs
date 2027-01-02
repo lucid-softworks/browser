@@ -3028,7 +3028,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          h4 { font-size: 1em; font-weight: bold; display: block; margin: 1.33em 0 }
          h5 { font-size: 0.83em; font-weight: bold; display: block; margin: 1.67em 0 }
          h6 { font-size: 0.67em; font-weight: bold; display: block; margin: 2.33em 0 }
-         p { display: block; margin: 1em 0 }
+         p { display: block; margin-block: 1em }
          img, canvas, video { overflow: clip }
          svg { forced-color-adjust: none }
          div { display: block }
@@ -3039,8 +3039,8 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          nav { display: block }
          main { display: block }
          aside { display: block }
-         menu, ul { display: block; margin: 1em 0; padding-left: 40px; list-style-type: disc }
-         ol { display: block; margin: 1em 0; padding-left: 40px; list-style-type: decimal }
+         menu, ul { display: block; margin-block: 1em; padding-inline-start: 40px; list-style-type: disc }
+         ol { display: block; margin-block: 1em; padding-inline-start: 40px; list-style-type: decimal }
          ul ul, ul ol, ol ul, ol ol, menu ul, menu ol { margin-block: 0 }
          li { display: list-item }
          blockquote { display: block; margin: 1em 40px }
@@ -3101,14 +3101,15 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          sup { vertical-align: super }
          q::before { content: open-quote }
          q::after { content: close-quote }
-         input, textarea, select, button { display: inline-block; border: 1px solid #767676; color: #000000; background-color: #ffffff; padding: 1px 2px }
+         input, textarea, select, button { display: inline-block; border: 1px solid #767676; color: #000000; background-color: #ffffff; padding-block: 1px; padding-inline: 2px }
          input, textarea, select { text-align: start }
          button { box-sizing: border-box }
          button, select { font-size: 13.3333px; font-family: Arial; line-height: normal }
+         select[multiple] option, select[size]:not([size='1']):not([size='0']) option { display: block }
          select[multiple], select[size]:not([size='1']):not([size='0']) { font-size: 13.3333px; overflow-x: hidden; overflow-y: auto; padding: 1px 2px }
          input[type=submit i], input[type=reset i], input[type=button i], button { text-align: center }
          input::placeholder, textarea::placeholder { color: #757575 }
-         input[type=submit], input[type=reset], input[type=button], button { background-color: #efefef; padding: 2px 8px }
+         input[type=submit], input[type=reset], input[type=button], button { background-color: #efefef; padding-block: 2px; padding-inline: 8px }
          input[type=file] { background-color: #efefef; padding: 1px 2px }
          input[type=checkbox], input[type=radio], input[type=range], input[type=color], progress, meter { border: 0; padding: 0; background-color: transparent }";
     css::parse(&sheet.replace("{TEXT}", &text))

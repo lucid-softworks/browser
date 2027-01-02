@@ -370,7 +370,10 @@ fn handle(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
             });
         }
         if !alt
-            && matches!(&*key, "ArrowUp" | "ArrowDown" | "Home" | "End" | " ")
+            && matches!(
+                &*key,
+                "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "Home" | "End" | " "
+            )
             && tag(ctx, &el) == "select"
         {
             list_box::choose(ctx, n, None, &key, shift, ctrl || meta)?;

@@ -109,39 +109,50 @@ fn render_mask(
     // Keep the per-face style map and a bounded set of scaled hints across
     // adjacent runs. CacheKey distinguishes even faces with identical names.
     thread_local! { static CACHE: std::cell::RefCell<Option<CachedFace>>=const{std::cell::RefCell::new(None)}; }
-    CACHE.with_borrow_mut(|slot| {
-        if slot.as_ref().is_none_or(|f| f.key != data.key) {
-            *slot = Some(CachedFace {
-                key: data.key,
-                styles: GlyphStyles::new(&outlines),
-                sizes: Vec::new(),
-            });
-        }
-        let face = slot.as_mut()?;
-        let size = Size::new(px);
-        let instance = if let Some(hit) = face.sizes.iter().find(|s| s.size() == size) {
-            hit
-        } else {
-            let options = HintingOptions {
-                engine: Engine::Auto(Some(face.styles.clone())),
-                target: Target::Smooth {
-                    mode: SmoothMode::Light,
-                    symmetric_rendering: true,
-                    preserve_linear_metrics: true,
-                },
-            };
-            let new =
-                HintingInstance::new(&outlines, size, LocationRef::default(), options).ok()?;
-            if face.sizes.len() >= 16 {
-                face.sizes.remove(0);
-            }
-            face.sizes.push(new);
-            face.sizes.last()?
-        };
+    // CFF outlines may share the same contours across scripts. Script-specific
+    // auto-hinting would apply different stem fitting to identical outlines.
+    if glyph.format() != skrifa::outline::OutlineGlyphFormat::Glyf {
         glyph
-            .draw(DrawSettings::hinted(instance, false), &mut path)
-            .ok()
-    })?;
+            .draw(
+                DrawSettings::unhinted(Size::new(px), LocationRef::default()),
+                &mut path,
+            )
+            .ok()?;
+    } else {
+        CACHE.with_borrow_mut(|slot| {
+            if slot.as_ref().is_none_or(|f| f.key != data.key) {
+                *slot = Some(CachedFace {
+                    key: data.key,
+                    styles: GlyphStyles::new(&outlines),
+                    sizes: Vec::new(),
+                });
+            }
+            let face = slot.as_mut()?;
+            let size = Size::new(px);
+            let instance = if let Some(hit) = face.sizes.iter().find(|s| s.size() == size) {
+                hit
+            } else {
+                let options = HintingOptions {
+                    engine: Engine::Auto(Some(face.styles.clone())),
+                    target: Target::Smooth {
+                        mode: SmoothMode::Light,
+                        symmetric_rendering: true,
+                        preserve_linear_metrics: true,
+                    },
+                };
+                let new =
+                    HintingInstance::new(&outlines, size, LocationRef::default(), options).ok()?;
+                if face.sizes.len() >= 16 {
+                    face.sizes.remove(0);
+                }
+                face.sizes.push(new);
+                face.sizes.last()?
+            };
+            glyph
+                .draw(DrawSettings::hinted(instance, false), &mut path)
+                .ok()
+        })?;
+    }
     // Solid full-cell glyphs already fill their advance. Keep adjacent
     // cells seam-free, including when the run starts between pixels.
     // Light hinting may stretch a solid rectangle to nearby stem

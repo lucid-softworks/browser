@@ -48,7 +48,7 @@ fn item_alignment<'a>(
 
 fn reversed_axis(style: &style::ComputedStyle, horizontal: bool) -> bool {
     if horizontal == (style.writing_mode == style::WritingMode::HorizontalTb) {
-        style.writing_mode.inline_reversed(style.direction)
+        style.writing_mode.inline_reversed(style.used_direction())
     } else {
         style.writing_mode.block_reversed()
     }
@@ -532,10 +532,7 @@ fn column_baseline(
     } else {
         d.padding.left
     };
-    let sideways = s
-        .extra_properties
-        .get("text-orientation")
-        .is_some_and(|v| v == "sideways");
+    let sideways = s.text_orientation == style::TextOrientation::Sideways;
     let offset = if parallel && vertical && child.children.is_empty() && !sideways {
         margin + intrinsic_width(child, styles, measurer) * 0.5
     } else if parallel && !child.children.is_empty() {
@@ -4081,10 +4078,7 @@ pub(crate) fn layout_grid(
                 if *right
                     && (ccs.writing_mode == style::WritingMode::HorizontalTb
                         || child.children.is_empty())
-                    && ccs
-                        .extra_properties
-                        .get("text-orientation")
-                        .is_some_and(|v| v == "sideways")
+                    && ccs.text_orientation == style::TextOrientation::Sideways
                 {
                     *offset = cw + edges_h - m.left;
                 }
@@ -4167,10 +4161,7 @@ pub(crate) fn layout_grid(
                 mbox_h[p.idx] = height + edges_v;
                 let baseline = if vertical
                     && ccs.writing_mode != style::WritingMode::HorizontalTb
-                    && !ccs
-                        .extra_properties
-                        .get("text-orientation")
-                        .is_some_and(|v| v == "sideways")
+                    && ccs.text_orientation != style::TextOrientation::Sideways
                 {
                     // A vertical inline axis uses a central baseline for
                     // boxes that cannot supply a horizontal line.
@@ -4806,7 +4797,7 @@ pub(crate) fn layout_grid(
             .map(|y| content.y + if reverse_y { total_h - *y } else { *y })
             .collect(),
         writing_mode: cs.writing_mode,
-        direction: cs.direction,
+        direction: cs.used_direction(),
     };
 
     let ctx = if positioned {
