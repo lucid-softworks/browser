@@ -492,14 +492,16 @@ fn transferred_ratio_width(
 ) -> Option<f32> {
     let ratio = item.aspect_ratio?;
     let margin = child.dimensions.margin;
-    if item.width.is_some() || item.width_pct.is_some() || item.height.is_some() {
+    if item.width.is_some() || item.width_pct.is_some() {
         return None;
     }
     let d = &child.dimensions;
     let v = d.border.top + d.border.bottom + d.padding.top + d.padding.bottom;
     let x = d.border.left + d.border.right + d.padding.left + d.padding.right;
     let border_box = item.box_sizing == style::BoxSizing::BorderBox;
-    let height = if let Some(pct) = item.height_pct {
+    let height = if let Some(height) = explicit_height(child, styles) {
+        height - if border_box { v } else { 0. }
+    } else if let Some(pct) = item.height_pct {
         h * pct + item.height_pct_offset - if border_box { v } else { 0. }
     } else if (item_alignment(item, s, false) == "stretch"
         || (item_alignment(item, s, false) == "normal" && s.width_max_content))
@@ -3110,15 +3112,37 @@ pub(crate) fn layout_grid(
                 None
             }
         });
-        let transferred = area_height.and_then(|height| {
-            let s = style_of(child, styles)?;
-            if !matches!(child.content, BoxContent::Image(_)) {
-                return transferred_ratio_width(child, s, &cs, height, styles)
-                    .or_else(|| nested_image_width(child, s, &cs, content.width, height, styles));
+        // A definite block size transfers through an aspect ratio
+        // independently of the available row size. The automatic minimum
+        // for a non-replaced item still protects unbreakable content.
+        let preferred_ratio = style_of(child, styles).and_then(|s| {
+            if s.aspect_ratio.is_none() || matches!(child.content, BoxContent::Image(_)) {
+                return None;
             }
-            let width = transferred_image_width(child, s, &cs, content.width, height, styles)?;
-            let d = &child.dimensions;
-            Some(width + d.padding.left + d.padding.right + d.border.left + d.border.right)
+            let height = explicit_height(child, styles)?;
+            let width = transferred_ratio_width(child, s, &cs, height, styles)?;
+            Some(
+                if s.min_width.is_none() && !scrollable_axis(s, "overflow-x") {
+                    width.max(crate::table::cell_min_content_width(
+                        child, styles, measurer,
+                    ))
+                } else {
+                    width
+                },
+            )
+        });
+        let transferred = preferred_ratio.or_else(|| {
+            area_height.and_then(|height| {
+                let s = style_of(child, styles)?;
+                if !matches!(child.content, BoxContent::Image(_)) {
+                    return transferred_ratio_width(child, s, &cs, height, styles).or_else(|| {
+                        nested_image_width(child, s, &cs, content.width, height, styles)
+                    });
+                }
+                let width = transferred_image_width(child, s, &cs, content.width, height, styles)?;
+                let d = &child.dimensions;
+                Some(width + d.padding.left + d.padding.right + d.border.left + d.border.right)
+            })
         });
         transferred_columns |= transferred.is_some();
         // A definite inline extent fixes the wrapping of orthogonal text
@@ -3514,6 +3538,15 @@ pub(crate) fn layout_grid(
     spanning.sort_by_key(|p| p.col_span);
     // All items with an equal span see the same starting sizes. Apply
     // the largest planned increase per track after the group is complete.
+    // A non-spanning item may establish a finite zero growth limit.
+    // Distinguish that case from a track with no contributions at all.
+    let mut occupied = vec![false; num_cols];
+    for item in placed
+        .iter()
+        .filter(|p| p.lane.is_none() && p.col_span == 1)
+    {
+        occupied[item.col] = true;
+    }
     let mut min_content_limits = Vec::<f32>::new();
     for group in spanning.chunk_by(|a, b| a.col_span == b.col_span) {
         let initial_min = minima.clone();
@@ -3700,6 +3733,7 @@ pub(crate) fn layout_grid(
         }
         apply_span_group(
             &col_tracks,
+            &occupied,
             content.width,
             group[0].col_span,
             (&initial_min, &initial_max),
@@ -3711,7 +3745,9 @@ pub(crate) fn layout_grid(
         // growth limits increases the base itself, even when the
         // container is too narrow to maximize the tracks later.
         for (i, track) in col_tracks.iter_mut().enumerate() {
-            if let style::TrackSize::MinIntrinsic(floor) = track {
+            if let style::TrackSize::MinIntrinsic(floor) | style::TrackSize::MaxIntrinsic(floor) =
+                track
+            {
                 if minima[i] > initial_min[i] {
                     *floor = floor.max(minima[i]);
                 }
@@ -3767,6 +3803,7 @@ pub(crate) fn layout_grid(
                     Some(maxima[i].max(minima[i]))
                 }
                 style::TrackSize::MinContent => Some(minima[i]),
+                style::TrackSize::FitContent(limit) => Some(maxima[i].min(*limit).max(minima[i])),
                 style::TrackSize::MaxIntrinsic(floor) | style::TrackSize::MinAuto(floor) => {
                     Some(maxima[i].max(*floor))
                 }
@@ -5239,10 +5276,12 @@ pub(crate) fn layout_grid(
         if ccs.width.is_none()
             && ccs.width_pct.is_none()
             && p.lane.is_none()
-            && !matches!(
-                item_alignment(&ccs, &cs, true),
-                "normal" | "stretch" | "legacy"
-            )
+            && (explicit_height(child, styles).is_some()
+                && item_alignment(&ccs, &cs, true) == "normal"
+                || !matches!(
+                    item_alignment(&ccs, &cs, true),
+                    "normal" | "stretch" | "legacy"
+                ))
             && !matches!(child.content, BoxContent::Image(_))
         {
             let height = explicit_height(child, styles).or_else(|| {
@@ -6352,6 +6391,7 @@ fn distribute_flex_minimum(tracks: &[style::TrackSize], bases: &mut [f32], minim
 
 fn distribute_intrinsic_span(
     tracks: &[style::TrackSize],
+    occupied: &[bool],
     minima: &mut [f32],
     maxima: &mut [f32],
     basis: f32,
@@ -6392,6 +6432,7 @@ fn distribute_intrinsic_span(
             FitContent(v) if maxima[i] > 0. => v.min(maxima[i]),
             FitContent(v) => v,
             MinContent if minima[i] != 0. => minima[i],
+            MinContent | MaxContent if occupied.get(i) == Some(&true) => maxima[i].max(minima[i]),
             _ if maxima[i] > 0. => maxima[i],
             _ => f32::INFINITY,
         })
@@ -6437,6 +6478,9 @@ fn distribute_intrinsic_span(
                             | MinAuto(_)
                     ) && (!max_phase || !matches!(t, FitContent(_)))
                         && !(uncapped_maximum && matches!(t, MinContent))
+                        // A fixed-minimum track with an established
+                        // limit is not an unbounded growth opportunity.
+                        && (eligible(*t) || occupied.get(i) != Some(&true))
                         && limits[i] > bases[i])
                         .then_some(i)
                 })
@@ -6463,7 +6507,7 @@ fn distribute_intrinsic_span(
     let mut grow = Vec::new();
     let unbounded: Vec<_> = maxima.iter().map(|&m| m == 0.).collect();
     for (i, t) in tracks.iter().enumerate() {
-        if intrinsic(*t) || matches!(t, MinIntrinsic(_)) {
+        if intrinsic(*t) || matches!(t, MinIntrinsic(_) | MaxIntrinsic(_)) {
             minima[i] = bases[i];
         }
         if max_min(*t) {
@@ -6507,6 +6551,7 @@ fn distribute_intrinsic_span(
 /// ranges overlap. Accumulate the greatest increase for each track.
 fn apply_span_group(
     tracks: &[style::TrackSize],
+    occupied: &[bool],
     basis: f32,
     span: usize,
     (initial_min, initial_max): (&[f32], &[f32]),
@@ -6519,6 +6564,7 @@ fn apply_span_group(
         let mut planned_max = initial_max[range.clone()].to_vec();
         distribute_intrinsic_span(
             &tracks[range.clone()],
+            occupied.get(range.clone()).unwrap_or_default(),
             &mut planned_min,
             &mut planned_max,
             basis,
@@ -6641,6 +6687,7 @@ fn orthogonal_text_rows<'a>(
     for (span, contributions) in spans {
         apply_span_group(
             tracks,
+            &[],
             height,
             span,
             (&minima.clone(), &maxima.clone()),
@@ -7794,7 +7841,7 @@ mod track_tests {
         ] {
             let mut min = baseline;
             let mut max = baseline;
-            super::distribute_intrinsic_span(&tracks, &mut min, &mut max, 100., 40., 90.);
+            super::distribute_intrinsic_span(&tracks, &[], &mut min, &mut max, 100., 40., 90.);
             assert_eq!(min, expected);
         }
     }
