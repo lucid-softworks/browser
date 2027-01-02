@@ -224,6 +224,8 @@ pub(super) fn expand(name: &str, v: &str) -> Option<Vec<String>> {
                     .collect(),
             );
         }
+        "grid-lanes" => return style::expand_lanes(v),
+        "grid" | "grid-template" => return style::expand_grid(name, v),
         "grid-row" | "grid-column" | "grid-area" => return grid::expand(name, v),
         "font-variant" => return variant(s),
         "scroll-padding" | "scroll-padding-inline" | "scroll-padding-block" => {
@@ -389,6 +391,8 @@ pub(super) fn serialize(name: &str, v: &[&str]) -> String {
                 "medium",
             )
         }
+        "grid-lanes" => style::serialize_lanes(v),
+        "grid" | "grid-template" => style::serialize_grid(v),
         "grid-row" | "grid-column" | "grid-area" => grid::serialize(name, v),
         "border-image" if v == IMAGE => "none".into(),
         "border-top" | "border-right" | "border-bottom" | "border-left" | "column-rule" => {

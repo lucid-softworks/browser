@@ -59,7 +59,8 @@ pub struct LayoutSnapshot {
     pub linked_styles: Vec<LinkedStyle>,
     /// Image constructor requests processed by this render, including failures.
     pub image_requests: Vec<(dom::NodeId, u64)>,
-    pub grid_tracks: HashMap<usize, [Vec<f32>; 2]>,
+    pub paddings: HashMap<usize, [f32; 4]>,
+    pub grid_tracks: HashMap<usize, [layout::UsedGridAxis; 2]>,
     pub hit_regions: layout::HitRegions,
     /// Element translations already applied to descendant rects, in CSS pixels.
     pub applied_scroll: HashMap<usize, (f32, f32)>,
@@ -99,6 +100,7 @@ impl LayoutSnapshot {
         *state.failed_images.borrow_mut() = self.failed_images;
         *state.flow_ends.borrow_mut() = self.flow_ends;
         *state.inline_fragments.borrow_mut() = self.inline_fragments;
+        *state.used_paddings.borrow_mut() = self.paddings;
         *state.grid_tracks.borrow_mut() = self.grid_tracks;
         *state.hit_regions.borrow_mut() = self.hit_regions;
         *state.applied_scroll.borrow_mut() = self.applied_scroll;

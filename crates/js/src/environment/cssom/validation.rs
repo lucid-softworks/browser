@@ -58,7 +58,11 @@ fn align(name: &str, v: &str) -> bool {
     let justify = name.starts_with("justify");
     if matches!(v, "normal" | "stretch")
         || !content && v == "auto"
-        || content && one("space-between space-around space-evenly", v)
+        || content
+            && one(
+                "space-between space-around space-evenly flow-start flow-end",
+                v,
+            )
     {
         return true;
     }
@@ -145,6 +149,12 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     }
     if name == "will-change" {
         return will_change(v);
+    }
+    if name == "grid-lanes" {
+        return style::expand_lanes(value).is_some();
+    }
+    if matches!(name, "grid" | "grid-template") {
+        return style::expand_grid(name, value).is_some();
     }
     if matches!(name, "grid-area" | "grid-row" | "grid-column") {
         return shorthand::grid::expand(name, value).is_some();
@@ -270,6 +280,17 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
         }
         "align-self" | "align-content" | "justify-self" | "justify-content" => align(name, v),
         "flex-basis" => one("auto content fit-content min-content max-content", v) || dimension(v),
+        "fit-tolerance" => matches!(v, "normal" | "infinite") || length(v, false, false),
+        "grid-auto-rows" | "grid-auto-columns" => {
+            style::serialize_grid_auto_tracks(v, None).is_some()
+        }
+        "grid-auto-flow" => style::serialize_grid_auto_flow(v).is_some(),
+        "grid-template-areas" => style::serialize_grid_areas(value).is_some(),
+        "grid-template-columns" | "grid-template-rows" => {
+            style::serialize_grid_template_tracks(value, None).is_some()
+        }
+        "grid-lanes-direction" => style::parse_grid_lanes_direction(v).is_some(),
+        "grid-lanes-pack" => matches!(v, "normal" | "dense"),
         "place-content" => style::parse_place_content(v).is_some(),
         "flex" => shorthand::flex(v).is_some(),
         "box-shadow" => style::serialize_box_shadow(value).is_some(),

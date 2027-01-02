@@ -142,6 +142,14 @@ pub(super) fn wide(s: &str) -> bool {
         "inherit" | "initial" | "unset" | "revert" | "revert-layer"
     )
 }
+pub(super) fn gap_alias(name: &str) -> &str {
+    match name {
+        "grid-gap" => "gap",
+        "grid-row-gap" => "row-gap",
+        "grid-column-gap" => "column-gap",
+        _ => name,
+    }
+}
 pub(super) fn property(s: &str) -> String {
     if s.starts_with("--") {
         return s.to_owned();
@@ -172,6 +180,9 @@ pub(super) fn property(s: &str) -> String {
         ) {
             return short.to_owned();
         }
+    }
+    if name.starts_with("grid-") {
+        return gap_alias(&name).to_owned();
     }
     name
 }

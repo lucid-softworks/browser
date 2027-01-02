@@ -8,7 +8,7 @@ fn transition_timing(
     name: &str,
     from: &str,
     to: &str,
-) -> Option<(f64, f64, String)> {
+) -> Option<(f64, f64, String, bool)> {
     let get = |key: &str, default: &str| {
         // Transition controls come from the after-change style. The last
         // flush may predate several inline writes in this same style change.
@@ -47,8 +47,14 @@ fn transition_timing(
             .map(|n| n * 1000.)
     };
     let (duration, delay) = (ms("transition-duration")?, ms("transition-delay")?);
-    (duration > 0. && duration + delay > 0.)
-        .then(|| (duration, delay, pick("transition-timing-function", "ease")))
+    (duration > 0. && duration + delay > 0.).then(|| {
+        (
+            duration,
+            delay,
+            pick("transition-timing-function", "ease"),
+            pick("transition-behavior", "normal") == "allow-discrete",
+        )
+    })
 }
 
 struct Declaration {

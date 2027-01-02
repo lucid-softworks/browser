@@ -239,6 +239,15 @@ pub enum ScrollControl {
     Button { owner: NodeId, index: usize },
 }
 
+/// Live Web Animations endpoints. A missing endpoint uses the
+/// underlying cascaded value, which can change even while paused.
+#[derive(Debug, Clone)]
+pub struct KeyframeSample {
+    pub endpoints: [Option<String>; 2],
+    pub additive: [bool; 2],
+    pub progress: f32,
+}
+
 /// An arena of nodes. Node 0 is always the [`NodeData::Document`] root.
 #[derive(Debug, Clone, Default)]
 pub struct Document {
@@ -251,6 +260,7 @@ pub struct Document {
     pub hovered_scroll_control: Option<ScrollControl>,
     /// The selected originating element of each scroller's marker group.
     pub scroll_marker_targets: Arc<IndexMap<NodeId, NodeId>>,
+    pub keyframe_samples: Arc<IndexMap<NodeId, IndexMap<String, KeyframeSample>>>,
     /// Current CSS transition samples, separate from author declarations.
     pub transition_samples: Arc<IndexMap<NodeId, IndexMap<String, String>>>,
     /// CSSOM disabled flags on owner-backed stylesheets. Disabling a

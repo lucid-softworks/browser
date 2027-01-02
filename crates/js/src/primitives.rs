@@ -1256,7 +1256,13 @@ pub(crate) fn reversed_scroll_axes(style: &style::ComputedStyle) -> ((bool, bool
     let (block, inline) = style.writing_mode.start_edges(style.direction);
     let mut leftward = matches!(block, EdgeSide::Right) || matches!(inline, EdgeSide::Right);
     let mut upward = matches!(block, EdgeSide::Bottom) || matches!(inline, EdgeSide::Bottom);
-    let mut placed_from_end = (false, false);
+    // Grid placement already maps logical tracks to physical coordinates
+    // on both axes, including overflow beyond a reversed start edge.
+    let mut placed_from_end = if matches!(style.display, Display::Grid | Display::InlineGrid) {
+        (leftward, upward)
+    } else {
+        (false, false)
+    };
     if matches!(style.display, Display::Flex | Display::InlineFlex) {
         let row = matches!(
             style.flex_direction,
@@ -1404,6 +1410,14 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
             }
             crate::style_query::with_metric_styles(&state, path, |doc, map| {
                 let container = map.get(&owner);
+                // The grid itself contributes to scrollable overflow, even
+                // when its items are smaller than their tracks.
+                if let Some(axes) = state.grid_tracks.borrow().get(&owner.0) {
+                    let vertical = container
+                        .is_some_and(|s| s.writing_mode != style::WritingMode::HorizontalTb);
+                    width = width.max(axes[usize::from(vertical)].scroll_extent);
+                    height = height.max(axes[usize::from(!vertical)].scroll_extent);
+                }
                 let ((leftward, upward), (placed_right, placed_bottom)) =
                     container.map(reversed_scroll_axes).unwrap_or_default();
                 // Block layout already positions children from the physical

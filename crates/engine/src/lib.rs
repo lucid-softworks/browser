@@ -2095,6 +2095,51 @@ mod tests {
     }
 
     #[test]
+    fn vertical_grid_latin_glyphs_follow_the_inline_axis() {
+        for mode in ["vertical-lr", "vertical-rl", "sideways-lr"] {
+            let mut engine = load_rendered(&format!(
+                "<style>body{{margin:0;display:grid;grid:100px/20px}}div{{font:16px/20px monospace;writing-mode:{mode}}}</style><div>HHHHHH</div>"
+            ), "vertical-glyphs.html", 100, 100);
+            let fb = engine.render();
+            let mut ink = [0; 2];
+            for y in 0..100 {
+                for x in 0..100 {
+                    if fb.pixels[y * fb.stride as usize + x * 4] < 100 {
+                        ink[0] = ink[0].max(x);
+                        ink[1] = ink[1].max(y);
+                    }
+                }
+            }
+            assert!(ink[0] < 20 && ink[1] > 30, "{mode}: {ink:?}");
+        }
+    }
+
+    #[test]
+    fn solid_background_clips_to_the_bottom_layer_in_grid_items() {
+        let mut engine = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0;display:grid;background:white}
+            div{border:2px solid transparent;padding:3px;height:10px;background:red}
+            .content{background-clip:content-box}
+            .padding{background-image:none,none;background-clip:content-box,padding-box}
+            </style><div class=content></div><div class=padding></div>"#,
+            "grid-background-clip.html",
+            40,
+            40,
+        );
+        let fb = engine.render();
+        for (x, y, rgb) in [
+            (3, 10, [255, 255, 255]),
+            (5, 10, [255, 0, 0]),
+            (1, 30, [255, 255, 255]),
+            (3, 30, [255, 0, 0]),
+        ] {
+            let i = y * fb.stride as usize + 4 * x;
+            assert_eq!(&fb.pixels[i..i + 3], &rgb, "at {x},{y}");
+        }
+    }
+
+    #[test]
     fn fixed_gradient_composites_over_scrolling_background() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
@@ -9467,6 +9512,19 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
         assert_eq!(px_at(&e, 114, 94), (0, 0, 255));
         assert_eq!(px_at(&e, 132, 80), (255, 255, 255));
         assert_eq!(px_at(&e, 198, 158), (255, 255, 255));
+    }
+
+    #[test]
+    fn synchronous_load_handler_sees_image_dimensions() {
+        let e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}</style>
+            <body onload="if(document.querySelector('img').naturalWidth === 12) document.body.style.background='lime'">
+            <img src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='12'%20height='8'%3E%3C/svg%3E">"#,
+            "synchronous_image_load.html",
+            40,
+            40,
+        );
+        assert_eq!(px_at(&e, 20, 20), (0, 255, 0));
     }
 
     #[test]

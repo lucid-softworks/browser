@@ -50,10 +50,37 @@ fn expand(r: Rect, e: Edges) -> Rect {
     }
 }
 
+/// Measurements for one logical grid axis exposed to CSSOM.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UsedGridAxis {
+    /// Distance to the final grid line including padding on both ends.
+    pub scroll_extent: f32,
+    pub sizes: Vec<f32>,
+    pub subgrid: bool,
+    pub implicit_before: usize,
+    pub repetitions: usize,
+}
+
 /// Resolved grid line geometry for a laid-out grid container, in physical coordinates.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GridGeometry {
+    /// End of the grid in logical axis order, relative to the content start.
+    pub track_end: [f32; 2],
+    /// Children at the first and last packing edges, for baseline export.
+    pub lane_edges: [Box<[usize]>; 2],
+    /// Vertical first and last baselines measured from the content left.
+    pub vertical_baselines: [Option<f32>; 2],
+    /// Child indices in grid order for fallback baseline synthesis.
+    pub baseline_items: [Option<usize>; 2],
     pub tracks: [Vec<f32>; 2],
+    pub subgrid: [bool; 2],
+    pub implicit_before: [usize; 2],
+    pub explicit_tracks: [usize; 2],
+    /// Expanded logical line names, including inherited subgrid lines,
+    /// for absolutely positioned descendants of the grid.
+    pub line_names: [Box<[Vec<String>]>; 2],
+    pub repetitions: [usize; 2],
+    pub writing_mode: style::WritingMode,
     pub column_lines: Vec<f32>,
     pub row_lines: Vec<f32>,
     pub direction: style::Direction,
@@ -136,6 +163,8 @@ pub struct PaintStyle {
     pub overline: bool,
     /// `vertical-align` (sub/super) for inline runs. Drives the painter's baseline shift.
     pub vertical_align: style::VerticalAlign,
+    /// Writing mode of a vertical inline fragment painted sideways.
+    pub sideways_text: Option<style::WritingMode>,
     /// `white-space` mode (collapse vs preserve spaces/newlines). Read by inline layout to decide
     /// whether a text run's spaces are preserved and `\n`s are forced breaks.
     pub white_space: style::WhiteSpace,
@@ -204,8 +233,6 @@ pub struct PaintExtras {
     /// ::first-line foreground for an end marker painted on this text run.
     pub overflow_marker_color: Option<style::Rgba>,
     pub overflow_clip_margin: Option<OverflowClipMargin>,
-    /// The last background layer supplies the clip for the solid color.
-    pub color_clip: Option<BackgroundBox>,
     /// Caption extents at the top and bottom of a table wrapper. The grid
     /// paints its own border and background inside these extents.
     pub table_captions: Option<(f32, f32)>,
@@ -231,6 +258,8 @@ pub struct PaintExtras {
     pub gradient_tile: Option<([style::BgLen; 2], (style::BgLen, style::BgLen))>,
     /// Positioning and clipping boxes in CSS image order, when specified.
     pub gradient_boxes: Vec<(BackgroundBox, BackgroundBox)>,
+    /// The bottom background layer also clips the solid color.
+    pub color_clip: Option<BackgroundBox>,
     /// Restrict the background paint to glyph coverage.
     pub clip_to_text: bool,
     /// A `background-image` gradient (linear/radial), if any. Painted as the box's background.
@@ -305,6 +334,7 @@ impl Default for PaintStyle {
             line_through: false,
             overline: false,
             vertical_align: style::VerticalAlign::Baseline,
+            sideways_text: None,
             white_space: style::WhiteSpace::Normal,
             word_break: style::WordBreak::Normal,
             emergency_wrap: false,
@@ -490,13 +520,14 @@ pub struct LayoutBox {
     pub used_margins: Option<[f32; 4]>,
     /// Width in CSS pixels for an explicit ch length.
     pub measured_ch_width: Option<f32>,
+    pub measured_ch_height: Option<f32>,
     /// The selected face's measured limit overrides the cascade's half-em estimate.
     pub(crate) measured_ch_max_width: Option<f32>,
     /// Resolved grid line positions for grid containers, used by abspos grid children.
     pub grid_geometry: Option<GridGeometry>,
     /// Resolved tracks and gutter of the parent area spanned by a column subgrid.
-    pub(crate) subgrid_rows: Option<Box<(Vec<f32>, f32)>>,
-    pub(crate) subgrid_columns: Option<Box<(Vec<f32>, f32)>>,
+    pub(crate) subgrid_rows: Option<Box<SubgridAxis>>,
+    pub(crate) subgrid_columns: Option<Box<SubgridAxis>>,
     /// Keep generated boxes out of DOM geometry while retaining their computed style.
     pub(crate) generated_pseudo: Option<GeneratedPseudo>,
 }
@@ -635,6 +666,7 @@ impl LayoutBox {
             used_insets: None,
             used_margins: None,
             measured_ch_width: None,
+            measured_ch_height: None,
             measured_ch_max_width: None,
             grid_geometry: None,
             subgrid_rows: None,
@@ -709,4 +741,13 @@ pub trait TextMeasurer {
     }
     /// The line height (px) for text rendered at `px` size in `family` (see [`Self::text_width`]).
     fn line_height(&self, px: f32, family: Option<&str>) -> f32;
+}
+
+/// One inherited slice in the parent grid's track order.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SubgridAxis {
+    pub sizes: Vec<f32>,
+    pub gap: f32,
+    pub names: Vec<Vec<String>>,
+    pub reversed: bool,
 }

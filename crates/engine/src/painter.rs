@@ -257,8 +257,10 @@ pub(crate) fn xf_rect(xf: &Affine, x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect {
         x: lx.round() as i32,
         y: ty.round() as i32,
-        w: (rx - lx).round() as i32,
-        h: (by - ty).round() as i32,
+        // Adjacent grid areas must snap their shared edge to the same
+        // pixel, including when the track width is fractional.
+        w: (rx.round() as i32).saturating_sub(lx.round() as i32),
+        h: (by.round() as i32).saturating_sub(ty.round() as i32),
     }
 }
 
@@ -812,21 +814,20 @@ pub(crate) fn paint_box_opacity(
                 // Filling the originating box again would cover that image.
                 let on_canvas = canvas_bg_node.is_some() && b.node == canvas_bg_node;
                 if !is_backplate && !on_canvas {
-                    let clip = match extras.and_then(|e| e.color_clip) {
+                    let area = match extras.and_then(|e| e.color_clip) {
                         Some(layout::BackgroundBox::Content) => b.dimensions.content,
                         Some(layout::BackgroundBox::Padding) => b.dimensions.padding_box(),
                         _ => border,
                     };
-                    let radius = (radius - (clip.x - border.x).max(clip.y - border.y)).max(0.);
-                    let border = clip;
+                    let inset = (area.x - border.x).max(area.y - border.y);
                     fill_box(
                         fb,
                         xf,
-                        border.x,
-                        border.y,
-                        border.width,
-                        border.height,
-                        radius,
+                        area.x,
+                        area.y,
+                        area.width,
+                        area.height,
+                        (radius - inset).max(0.),
                         c,
                         axis,
                     );
@@ -1198,6 +1199,19 @@ pub(crate) fn paint_box_opacity(
                     b: glyph.2,
                     a: scale_alpha(alpha, opacity),
                 };
+                let rotation = b.style.sideways_text.map(|mode| {
+                    if mode == style::WritingMode::SidewaysLr {
+                        GlyphRotation::CounterClockwise(
+                            (dx - dy).round() as i32,
+                            (dy + content.height * sy + dx - 1.).round() as i32,
+                        )
+                    } else {
+                        GlyphRotation::Clockwise(
+                            (dx + content.width * sx + dy - 1.).round() as i32,
+                            (dy - dx).round() as i32,
+                        )
+                    }
+                });
                 let x = dx;
                 let ascent = font.line_baseline(s, b.style.font_size, b.style.line_height) * scale;
                 let baseline = (dy + ascent).round();
@@ -1352,6 +1366,7 @@ pub(crate) fn paint_box_opacity(
                                 None,
                                 None,
                                 shadow.blur > 0.,
+                                rotation,
                             );
                         };
                         if shadow.blur > 0. {
@@ -1399,6 +1414,7 @@ pub(crate) fn paint_box_opacity(
                     text_background,
                     underline.as_mut().filter(|_| b.style.skip_ink),
                     false,
+                    rotation,
                 );
                 if let Some((_, owner)) = overflow {
                     let marker = owner.text_ellipsis.as_deref().unwrap_or_default();
@@ -3905,6 +3921,23 @@ fn glyph_contrast_keeps_solid_interiors_and_adjusts_light_edges() {
     assert!(glyph_contrast(Color::BLACK)[128] < 128);
 }
 
+/// Rotate coverage around the corner of the vertical line box. The pen,
+/// kerning and baseline stay in the font's horizontal coordinate system.
+#[derive(Clone, Copy)]
+pub(crate) enum GlyphRotation {
+    Clockwise(i32, i32),
+    CounterClockwise(i32, i32),
+}
+
+impl GlyphRotation {
+    fn map(self, x: i32, y: i32) -> (i32, i32) {
+        match self {
+            Self::Clockwise(a, b) => (a.saturating_sub(y), b.saturating_add(x)),
+            Self::CounterClockwise(a, b) => (a.saturating_add(y), b.saturating_sub(x)),
+        }
+    }
+}
+
 /// Like [`draw_text`] but adds `letter_spacing` px to the pen after each character. Returns the
 /// final pen x (after the last glyph's advance + spacing), used to size text-decoration lines.
 #[allow(clippy::too_many_arguments)]
@@ -3922,6 +3955,7 @@ pub(crate) fn draw_text_spaced(
     fill: Option<&dyn Fn(i32, i32) -> Color>,
     mut underline: Option<&mut Underline>,
     mask: bool,
+    rotation: Option<GlyphRotation>,
 ) -> f32 {
     let curve = (fill.is_none() && !mask).then(|| glyph_contrast(color));
     let mut draw = |pen: f32, baseline_y: f32, mut glyph: paint::GlyphBitmap, thicken: bool| {
@@ -3937,7 +3971,7 @@ pub(crate) fn draw_text_spaced(
         if let Some(line) = underline.as_deref_mut() {
             line.intersect(pen, baseline_y, g, italic);
         }
-        if !italic && fill.is_none() {
+        if !italic && fill.is_none() && rotation.is_none() {
             fb.draw_glyph(pen.round() as i32, baseline_y.round() as i32, g, color);
             return;
         }
@@ -3953,6 +3987,7 @@ pub(crate) fn draw_text_spaced(
             let mut blend = |col: usize, cov: u8| {
                 if cov != 0 {
                     let (x, y) = (start + col as i32, baseline_y.round() as i32 + y);
+                    let (x, y) = rotation.map_or((x, y), |r| r.map(x, y));
                     if let Some(sample) = fill {
                         fb.blend_coverage(x, y, cov, sample(x, y));
                     }
@@ -4060,4 +4095,17 @@ fn baseline_splits_leading_around_rounded_font_metrics() {
     assert_eq!(text_baseline(&Font, 16., None), 15.);
     assert_eq!(text_baseline(&Font, 16., Some(23.)), 17.);
     assert_eq!(text_baseline(&Font, 16., Some(15.)), 13.);
+}
+
+#[test]
+fn fractional_grid_rectangles_share_device_pixel_edges() {
+    let transform = Affine::translate(8., 0.);
+    let third = 100. / 3.;
+    let mut edge = 8;
+    for i in 0..3 {
+        let rect = xf_rect(&transform, i as f32 * third, 0., third, 100.);
+        assert_eq!(rect.x, edge);
+        edge += rect.w;
+    }
+    assert_eq!(edge, 108);
 }

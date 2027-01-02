@@ -23,7 +23,13 @@ mod display;
 mod effects;
 pub use display::display_value;
 mod filters;
+mod grid_lines;
+mod grid_shorthand;
 pub use filters::{serialize_filter, ColorMatrix};
+pub use grid_lines::{resolved_subgrid, serialize_grid_template_tracks, GridPattern};
+pub use grid_shorthand::{
+    expand_grid, expand_lanes, serialize_grid, serialize_lanes, GRID_KEYS, LANE_KEYS,
+};
 mod font_face;
 pub use font_face::font_face_range;
 mod gradient;
@@ -59,8 +65,9 @@ pub use colors::system_color;
 pub use colors::{parse_rgba_ctx, serialize_legacy_rgb};
 pub use computed_style::*;
 pub use declaration::{
-    canvas_font, parse_font_shorthand, parse_place_content, selected_image_source, FontShorthand,
-    MAX_GRID_TRACKS,
+    canvas_font, parse_font_shorthand, parse_grid_lanes_direction, parse_place_content,
+    selected_image_source, serialize_grid_areas, serialize_grid_auto_flow,
+    serialize_grid_auto_tracks, FontShorthand, MAX_GRID_TRACKS,
 };
 pub use lengths::*;
 pub use parse_props::serialize_box_shadow;
@@ -387,6 +394,18 @@ mod tests {
         assert!(map[&div].background_gradient.is_some());
         // Solid background-color must remain unset when a gradient is used.
         assert!(map[&div].background_color.is_none());
+    }
+
+    #[test]
+    fn inline_writing_mode_uses_the_nearest_box_parent() {
+        let doc = html::parse(
+            r#"<div style="writing-mode:vertical-lr"><span style="display:contents;writing-mode:horizontal-tb"><b>atomic</b><i style="writing-mode:vertical-lr">inline</i></span></div>"#,
+        );
+        let map = cascade(&doc, &[]);
+        let bold = elem(&doc, |e| e.tag == "b");
+        let italic = elem(&doc, |e| e.tag == "i");
+        assert_eq!(map[&bold].get_property("display"), "inline-block");
+        assert_eq!(map[&italic].get_property("display"), "inline");
     }
 
     #[test]
@@ -1985,6 +2004,11 @@ mod tests {
         assert!(parse_track_list("repeat(auto-fit, 1fr)").is_empty());
         // Pathological input (grid-template-columns-crash.html builds 100k chained repeats) must not
         // expand without bound: the total track count is capped instead of exhausting memory.
+        assert_eq!(parse_track_list("repeat(9999, 1px)").len(), 9999);
+        assert_eq!(
+            parse_track_list("1px repeat(99999, 1px 2px)").len(),
+            MAX_GRID_TRACKS
+        );
         let mut huge = String::new();
         for i in 0..2000 {
             huge.push_str(&format!(" repeat(1000, {i}px)"));
@@ -4488,6 +4512,69 @@ mod tests {
     }
 
     #[test]
+    fn grid_auto_tracks_preserve_percentages_and_compute_relative_lengths() {
+        let tracks = "1fr minmax(2em, 4%) fit-content(calc(2em - 60px))";
+        assert_eq!(
+            serialize_grid_auto_tracks(tracks, None).as_deref(),
+            Some(tracks)
+        );
+        assert_eq!(
+            serialize_grid_auto_tracks(tracks, Some(20.)).as_deref(),
+            Some("1fr minmax(40px, 4%) fit-content(0px)")
+        );
+        for invalid in [
+            "none",
+            "-1px",
+            "minmax(2fr, 1px)",
+            "fit-content(auto)",
+            "repeat(3, 10px)",
+            "1px [a]",
+        ] {
+            assert_eq!(serialize_grid_auto_tracks(invalid, None), None, "{invalid}");
+        }
+        assert_eq!(
+            serialize_grid_areas("'A  ...' 'B   C'").as_deref(),
+            Some(r#""A ." "B C""#)
+        );
+        assert_eq!(serialize_grid_auto_flow("dense row"), Some("dense"));
+    }
+
+    #[test]
+    fn grid_lanes_properties_compute_without_implicit_inheritance() {
+        let sheet = css::parse("div { grid-lanes-direction:row track-reverse fill-reverse; grid-lanes-pack:dense; fit-tolerance:2em; font-size:15px }");
+        let doc = html::parse("<div><span></span></div>");
+        let map = cascade(&doc, &[sheet]);
+        let parent = &map[&elem(&doc, |e| e.tag == "div")];
+        let child = &map[&elem(&doc, |e| e.tag == "span")];
+        assert_eq!(
+            parent.get_property("grid-lanes-direction"),
+            "row fill-reverse track-reverse"
+        );
+        assert_eq!(parent.get_property("grid-lanes-pack"), "dense");
+        assert_eq!(parent.get_property("fit-tolerance"), "30px");
+        for name in ["grid-lanes-direction", "grid-lanes-pack", "fit-tolerance"] {
+            assert_eq!(child.get_property(name), "normal");
+        }
+        assert!(parse_grid_lanes_direction("row track-reverse track-reverse").is_none());
+    }
+
+    #[test]
+    fn place_shorthands_inherit_both_alignment_axes() {
+        let sheet = css::parse("div { place-items:baseline start;place-self:end center } span { place-items:inherit;place-self:inherit }");
+        let doc = html::parse("<div><span></span></div>");
+        let map = cascade(&doc, &[sheet]);
+        let child = elem(&doc, |e| e.tag == "span");
+        for (name, value) in [
+            ("align-items", "baseline"),
+            ("justify-items", "start"),
+            ("align-self", "end"),
+            ("justify-self", "center"),
+        ] {
+            assert_eq!(map[&child].get_property(name), value, "{name}");
+        }
+    }
+
+    #[test]
     fn alignment_items_keep_cssom_values_and_legacy_inheritance() {
         let sheet = css::parse(
             "#a { align-items: safe self-end; justify-items: legacy center } #b { align-items: first baseline }",
@@ -4631,6 +4718,20 @@ mod tests {
             |e| e.tag == "p",
         );
         assert_eq!((cs.border.top, cs.border.bottom), (4., 0.));
+    }
+
+    #[test]
+    fn border_width_is_dormant_until_a_style_is_visible() {
+        let cs=cs_of("<p>test</p>","p {border-width:10px 20px; border-right-style:solid; border-bottom-width:12px; border-bottom-style:dashed}",|e|e.tag=="p");
+        assert_eq!(
+            (
+                cs.border.top,
+                cs.border.right,
+                cs.border.bottom,
+                cs.border.left
+            ),
+            (0., 20., 12., 0.)
+        );
     }
 
     #[test]
