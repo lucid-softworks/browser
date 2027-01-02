@@ -989,10 +989,10 @@ fn subgrid_row_edges(
 fn consume_subgrid_edges(tracks: &mut [f32], reversed: bool, start: f32, end: f32) {
     let (first, last) = if reversed { (end, start) } else { (start, end) };
     if let Some(size) = tracks.first_mut() {
-        *size = (*size - first).max(0.);
+        *size -= first;
     }
     if let Some(size) = tracks.last_mut() {
-        *size = (*size - last).max(0.);
+        *size -= last;
     }
 }
 
@@ -1001,7 +1001,6 @@ fn consume_subgrid_edges(tracks: &mut [f32], reversed: bool, start: f32, end: f3
 fn subgrid_gap(tracks: &mut [f32], parent: f32, own: &mut f32, specified: bool) -> Vec<f32> {
     if !specified {
         *own = parent;
-        return Vec::new();
     }
     let half = (parent - *own) / 2.;
     let count = tracks.len();
@@ -1013,7 +1012,7 @@ fn subgrid_gap(tracks: &mut [f32], parent: f32, own: &mut f32, specified: bool) 
         if i + 1 < count {
             *size += half;
         }
-        // An oversized gutter can consume a whole track. Its usable
+        // Padding or an oversized gutter can consume a whole track. Its usable
         // breadth is zero, but the following grid lines stay anchored
         // to the parent. Keep the signed remainder for line placement.
         if *size < 0. {
@@ -7430,8 +7429,10 @@ fn grid_axis_edges(
     // A gutter has two edges. An end line sits before the gutter,
     // while a start line lies after it, including distributed alignment.
     let end_line = b.and_then(valid).and_then(|i| {
-        if i == 0 {
-            return lines.first().copied();
+        // Neither outside line has a gutter. Use its actual position,
+        // including overflow of subgrid padding beyond the last track.
+        if i == 0 || i == tracks.len() {
+            return lines.get(i).copied();
         }
         let start = lines.get(i - 1)?;
         let size = tracks.get(i - 1)?;

@@ -12876,6 +12876,41 @@ mod tests {
     }
 
     #[test]
+    fn subgrid_padding_past_last_track_keeps_positioned_outer_line() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;grid-template-columns:repeat(3, 20px)",
+        );
+        let sub = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            sub,
+            "style",
+            "display:grid;position:relative;grid-column:1/-1;grid-template-columns:subgrid;padding-right:25px",
+        );
+        let item = doc.append_element(sub, "div");
+        set_attr(
+            &mut doc,
+            item,
+            "style",
+            "position:absolute;left:0;right:0;grid-column:1/-1",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let rect = |node| {
+            find_box(&root, &|b| b.node == Some(node))
+                .unwrap()
+                .dimensions
+                .content
+        };
+        assert_eq!((rect(item).x - rect(sub).x, rect(item).width), (0., 35.));
+    }
+
+    #[test]
     fn subgrid_named_lines_place_contributions_before_track_sizing() {
         for (axis, placement, index) in [("columns", "column", 0), ("rows", "row", 1)] {
             let mut doc = dom::Document::new();
