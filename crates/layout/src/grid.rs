@@ -7241,7 +7241,8 @@ pub(crate) fn resolve_row_heights(
                 let mut cursor = 0;
                 for item in child.children.iter().filter(|c| !is_out_of_flow(c, styles)) {
                     let placement = style_of(item, styles).and_then(|s| s.grid_column);
-                    let (start, n) = placement_to_cell(placement, span);
+                    let (start, n) =
+                        placement_to_cell(constrain_subgrid(placement, Some(span)), span);
                     let n = n.min(span);
                     let local = start
                         .unwrap_or_else(|| if cursor + n > span { 0 } else { cursor })
@@ -7251,6 +7252,46 @@ pub(crate) fn resolve_row_heights(
                     }
                     let i = if reverse { span - local - n } else { local };
                     let d = &item.dimensions;
+                    if let Some(nested) = style_of(item, styles).filter(|s| {
+                        s.writing_mode == style::WritingMode::HorizontalTb
+                            && shares_grid_axis(s, false)
+                    }) {
+                        let edges =
+                            subgrid_row_edges(item, nested, n, gap + 2. * half, true, styles);
+                        for (index, edge) in edges.into_iter().enumerate() {
+                            let row = i + index;
+                            let extra = if row == 0 { top } else { half }
+                                + if row + 1 == span { bottom } else { half };
+                            content_rows[r + row] = content_rows[r + row].max(edge + extra);
+                        }
+                        // Fixed block sizes spanning nested rows participate
+                        // in the same growth phase as direct spanning items.
+                        for descendant in
+                            item.children.iter().filter(|c| !is_out_of_flow(c, styles))
+                        {
+                            let Some(height) = explicit_height(descendant, styles) else {
+                                continue;
+                            };
+                            let placement = style_of(descendant, styles).and_then(|s| s.grid_row);
+                            let (Some(start), length) =
+                                placement_to_cell(constrain_subgrid(placement, Some(n)), n)
+                            else {
+                                continue;
+                            };
+                            if length > 1 && start + length <= n {
+                                let dim = &descendant.dimensions;
+                                let outer = clamp_height(descendant, height, 0., styles)
+                                    + dim.margin.top
+                                    + dim.margin.bottom
+                                    + dim.border.top
+                                    + dim.border.bottom
+                                    + dim.padding.top
+                                    + dim.padding.bottom;
+                                spanning.push((length, r + i + start, outer));
+                            }
+                        }
+                        continue;
+                    }
                     let size = clamp_height(
                         item,
                         fit_vertical_text(item, 0., styles, measurer)
