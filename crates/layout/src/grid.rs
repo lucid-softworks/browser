@@ -3761,7 +3761,16 @@ pub(crate) fn layout_grid(
                 }
                 let m = child.dimensions.margin;
                 let edges = m.left + m.right - cs.column_gap * gap_count(tracks) as f32;
-                let floor = item_min_width(child, styles);
+                let floor = match s
+                    .and_then(|s| s.extra_properties.get("min-width"))
+                    .map(String::as_str)
+                {
+                    Some("max-content") => intrinsic_width(child, styles, measurer),
+                    Some("min-content") => {
+                        crate::table::cell_min_content_width(child, styles, measurer)
+                    }
+                    _ => item_min_width(child, styles),
+                };
                 // A definite row can force an orthogonal item onto
                 // several lines even when it spans multiple columns.
                 let wrapped = s
@@ -3777,6 +3786,15 @@ pub(crate) fn layout_grid(
                     + edges;
                 let min = if wrapped.is_some() || explicit_width(child, styles).is_some() {
                     max
+                } else if tracks.iter().any(|t| matches!(t, FitContent(_)))
+                    && tracks
+                        .iter()
+                        .all(|t| matches!(t, FitContent(_) | MinAuto(_) | Px(_)))
+                    && s.is_some_and(|s| s.min_width.is_some())
+                {
+                    // A fit-content track has an automatic minimum.
+                    // An explicit item minimum replaces the content floor.
+                    floor + edges
                 } else if s.is_some_and(|s| {
                     scrollable_axis(s, "overflow-x")
                         || (s.min_width.is_some()
@@ -3809,7 +3827,7 @@ pub(crate) fn layout_grid(
                     let mut count = 0;
                     for (i, track) in range.clone().zip(tracks) {
                         rest -= match track {
-                            MinIntrinsic(v) | MaxIntrinsic(v) => {
+                            MinIntrinsic(v) | MaxIntrinsic(v) | MinAuto(v) => {
                                 count += 1;
                                 initial_min[i].max(*v)
                             }
