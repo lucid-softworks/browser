@@ -3719,6 +3719,10 @@ pub(crate) fn resolve_out_of_flow(
                                 parent,
                                 true,
                                 static_rect.width - bounds.width,
+                                (owns_grid_cb && grid_cb.is_some()).then(|| {
+                                    let start = ctx.positioned.x - static_rect.x;
+                                    (start, start + ctx.positioned.width - bounds.width)
+                                }),
                             )
                     } else {
                         0.
@@ -3734,6 +3738,10 @@ pub(crate) fn resolve_out_of_flow(
                                 parent,
                                 false,
                                 static_rect.height - bounds.height,
+                                (owns_grid_cb && grid_cb.is_some()).then(|| {
+                                    let start = ctx.positioned.y - static_rect.y;
+                                    (start, start + ctx.positioned.height - bounds.height)
+                                }),
                             )
                     } else {
                         0.

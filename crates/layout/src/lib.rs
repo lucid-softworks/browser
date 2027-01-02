@@ -12803,6 +12803,63 @@ mod tests {
     }
 
     #[test]
+    fn subgrid_measures_wrapped_descendants_inside_padding() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;grid-template-columns:100px",
+        );
+        let sub = doc.append_element(grid, "div");
+        set_attr(&mut doc, sub, "style",
+            "display:grid;grid-row:span 2;grid-template-rows:subgrid;padding:0 30px;overflow:hidden");
+        let first = doc.append_element(sub, "div");
+        let text = doc.append_element(first, "div");
+        set_attr(&mut doc, text, "style", "font-size:10px;line-height:16px");
+        doc.append_child(text, dom::NodeData::Text("hello hello hello hello".into()));
+        let footer = doc.append_element(sub, "div");
+        set_attr(&mut doc, footer, "style", "height:12px");
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let rect = |node| {
+            find_box(&root, &|b| b.node == Some(node))
+                .unwrap()
+                .dimensions
+                .content
+        };
+        assert!(rect(text).height > 16.);
+        assert_eq!(rect(footer).y, rect(text).y + rect(text).height);
+        assert_eq!(rect(grid).height, rect(text).height + 12.);
+    }
+
+    #[test]
+    fn absolute_grid_alignment_can_overflow_a_track_inside_the_padding_box() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "position:relative;display:grid;width:80px;height:50px;grid:10px 20px / 20px 40px",
+        );
+        let child = doc.append_element(grid, "div");
+        set_attr(&mut doc, child, "style",
+            "position:absolute;grid-area:2/2/3/3;width:50px;height:30px;justify-self:safe end;align-self:safe center");
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let rect = |node| {
+            find_box(&root, &|b| b.node == Some(node))
+                .unwrap()
+                .dimensions
+                .content
+        };
+        assert_eq!(rect(child).x - rect(grid).x, 10.);
+        assert_eq!(rect(child).y - rect(grid).y, 5.);
+    }
+
+    #[test]
     fn nested_row_subgrid_minimum_includes_child_padding_and_text() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");

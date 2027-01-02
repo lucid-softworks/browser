@@ -62,6 +62,7 @@ pub(crate) fn static_alignment_offset(
     parent: &style::ComputedStyle,
     horizontal: bool,
     free: f32,
+    containing_edges: Option<(f32, f32)>,
 ) -> f32 {
     let alignment = item_alignment(item, parent, horizontal);
     if parent.grid_lanes
@@ -92,6 +93,21 @@ pub(crate) fn static_alignment_offset(
             0.
         };
     }
+    // An absolutely positioned item may overflow its static-position
+    // rectangle while still fitting inside the positioning ancestor.
+    if let Some((start, end)) = containing_edges {
+        if alignment.starts_with("safe ") && free < 0. {
+            let desired = position_offset(item, parent, horizontal, free, false);
+            if start <= end {
+                return desired.clamp(start, end);
+            }
+            return if reversed_axis(parent, horizontal) {
+                end
+            } else {
+                start
+            };
+        }
+    }
     alignment_offset(item, parent, horizontal, free)
 }
 
@@ -101,13 +117,23 @@ pub(crate) fn alignment_offset(
     horizontal: bool,
     free: f32,
 ) -> f32 {
+    position_offset(item, parent, horizontal, free, true)
+}
+
+fn position_offset(
+    item: &style::ComputedStyle,
+    parent: &style::ComputedStyle,
+    horizontal: bool,
+    free: f32,
+    enforce_safe: bool,
+) -> f32 {
     let alignment = item_alignment(item, parent, horizontal);
     let position = alignment
         .split_ascii_whitespace()
         .next_back()
         .unwrap_or("normal");
     let reversed = reversed_axis(parent, horizontal);
-    let end = if free < 0. && alignment.starts_with("safe ") {
+    let end = if enforce_safe && free < 0. && alignment.starts_with("safe ") {
         reversed
     } else {
         match position {
