@@ -2221,7 +2221,7 @@ pub(crate) fn layout_grid(
     // Orthogonal text contributes inline sizes to the rows. Resolve these
     // before measuring columns so line wrapping uses the entire row span.
     if let Some(height) = container_h.filter(|_| !vertical && !cs.grid_lanes && !subgrid[1]) {
-        if let Some(sizes) = orthogonal_text_rows(
+        if let Some(mut sizes) = orthogonal_text_rows(
             &row_tmpl,
             height,
             cs.row_gap,
@@ -2231,6 +2231,7 @@ pub(crate) fn layout_grid(
             styles,
             measurer,
         ) {
+            stretch_auto_rows(&row_tmpl, &mut sizes, height, &cs);
             for (track, size) in row_tmpl.iter_mut().zip(sizes) {
                 *track = style::TrackSize::Px(size);
             }
@@ -3169,24 +3170,14 @@ pub(crate) fn layout_grid(
                 pair.1 = pair.1.max(max);
             }
         }
-        for (start, (min, max)) in contributions {
-            let range = start..start + group[0].col_span;
-            let tracks = &col_tracks[range.clone()];
-            let mut planned_min = initial_min[range.clone()].to_vec();
-            let mut planned_max = initial_max[range.clone()].to_vec();
-            distribute_column_span(
-                tracks,
-                &mut planned_min,
-                &mut planned_max,
-                content.width,
-                min,
-                max,
-            );
-            for (local, i) in range.enumerate() {
-                minima[i] = minima[i].max(planned_min[local]);
-                maxima[i] = maxima[i].max(planned_max[local]);
-            }
-        }
+        apply_span_group(
+            &col_tracks,
+            content.width,
+            group[0].col_span,
+            (&initial_min, &initial_max),
+            (&mut minima, &mut maxima),
+            contributions,
+        );
 
         // A spanning minimum distributed beyond the other tracks'
         // growth limits increases the base itself, even when the
@@ -3996,24 +3987,7 @@ pub(crate) fn layout_grid(
             row_heights = size_rows(&row_tmpl, &cs);
         }
     }
-    // Under normal alignment, auto tracks share any remaining block space.
-    if matches!(cs.align_content_css.as_str(), "normal" | "stretch") {
-        let auto = row_tmpl
-            .iter()
-            .filter(|t| matches!(t, style::TrackSize::Auto | style::TrackSize::MinAuto(_)))
-            .count();
-        if auto > 0 {
-            let spare = (total_h
-                - row_heights.iter().sum::<f32>()
-                - cs.row_gap * gap_count(&row_tmpl) as f32)
-                .max(0.);
-            for (track, size) in row_tmpl.iter().zip(row_heights.iter_mut()) {
-                if matches!(track, style::TrackSize::Auto | style::TrackSize::MinAuto(_)) {
-                    *size += spare / auto as f32;
-                }
-            }
-        }
-    }
+    stretch_auto_rows(&row_tmpl, &mut row_heights, total_h, &cs);
     let natural_height = row_heights.iter().sum::<f32>() + cs.row_gap * gap_count(&row_tmpl) as f32;
     // In a reversed stack, flow-relative alignment reverses with the
     // packing order. Logical start/end still refer to the container.
@@ -5505,7 +5479,7 @@ fn distribute_flex_minimum(tracks: &[style::TrackSize], bases: &mut [f32], minim
     }
 }
 
-fn distribute_column_span(
+fn distribute_intrinsic_span(
     tracks: &[style::TrackSize],
     minima: &mut [f32],
     maxima: &mut [f32],
@@ -5658,6 +5632,61 @@ fn distribute_column_span(
     }
 }
 
+/// Each equal-span group uses the same starting sizes, even when the
+/// ranges overlap. Accumulate the greatest increase for each track.
+fn apply_span_group(
+    tracks: &[style::TrackSize],
+    basis: f32,
+    span: usize,
+    (initial_min, initial_max): (&[f32], &[f32]),
+    (minima, maxima): (&mut [f32], &mut [f32]),
+    contributions: std::collections::BTreeMap<usize, (f32, f32)>,
+) {
+    for (start, (min, max)) in contributions {
+        let range = start..start + span;
+        let mut planned_min = initial_min[range.clone()].to_vec();
+        let mut planned_max = initial_max[range.clone()].to_vec();
+        distribute_intrinsic_span(
+            &tracks[range.clone()],
+            &mut planned_min,
+            &mut planned_max,
+            basis,
+            min,
+            max,
+        );
+        for (local, i) in range.enumerate() {
+            minima[i] = minima[i].max(planned_min[local]);
+            maxima[i] = maxima[i].max(planned_max[local]);
+        }
+    }
+}
+
+fn stretch_auto_rows(
+    row_tmpl: &[style::TrackSize],
+    row_heights: &mut [f32],
+    total_h: f32,
+    cs: &style::ComputedStyle,
+) {
+    // Under normal alignment, auto tracks share any remaining block space.
+    if matches!(cs.align_content_css.as_str(), "normal" | "stretch") {
+        let auto = row_tmpl
+            .iter()
+            .filter(|t| matches!(t, style::TrackSize::Auto | style::TrackSize::MinAuto(_)))
+            .count();
+        if auto > 0 {
+            let spare = (total_h
+                - row_heights.iter().sum::<f32>()
+                - cs.row_gap * gap_count(row_tmpl) as f32)
+                .max(0.);
+            for (track, size) in row_tmpl.iter().zip(row_heights.iter_mut()) {
+                if matches!(track, style::TrackSize::Auto | style::TrackSize::MinAuto(_)) {
+                    *size += spare / auto as f32;
+                }
+            }
+        }
+    }
+}
+
 /// Text-only orthogonal items have independent inline contributions.
 fn orthogonal_text_rows<'a>(
     tracks: &[style::TrackSize],
@@ -5726,7 +5755,11 @@ fn orthogonal_text_rows<'a>(
             minima[start] = minima[start].max(min);
             maxima[start] = maxima[start].max(max);
         } else {
-            let pair = spans.entry((span, start)).or_insert((min, max));
+            let pair = spans
+                .entry(span)
+                .or_insert_with(std::collections::BTreeMap::new)
+                .entry(start)
+                .or_insert((min, max));
             pair.0 = pair.0.max(min);
             pair.1 = pair.1.max(max);
         }
@@ -5734,15 +5767,14 @@ fn orthogonal_text_rows<'a>(
     if spans.is_empty() {
         return None;
     }
-    for ((span, start), (min, max)) in spans {
-        let range = start..start + span;
-        distribute_column_span(
-            &tracks[range.clone()],
-            &mut minima[range.clone()],
-            &mut maxima[range],
+    for (span, contributions) in spans {
+        apply_span_group(
+            tracks,
             height,
-            min,
-            max,
+            span,
+            (&minima.clone(), &maxima.clone()),
+            (&mut minima, &mut maxima),
+            contributions,
         );
     }
     let measured: Vec<_> = tracks
@@ -6856,7 +6888,7 @@ mod track_tests {
         ] {
             let mut min = baseline;
             let mut max = baseline;
-            super::distribute_column_span(&tracks, &mut min, &mut max, 100., 40., 90.);
+            super::distribute_intrinsic_span(&tracks, &mut min, &mut max, 100., 40., 90.);
             assert_eq!(min, expected);
         }
     }
