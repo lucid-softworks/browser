@@ -2183,8 +2183,11 @@ pub(crate) fn layout_grid(
         if !measuring {
             y_corrections = corrections;
         }
-        if !vertical && !baselines.is_empty() {
+        if !baselines.is_empty() {
             inherited_baselines = baselines;
+            if reversed != reversed_axis(&cs, false) {
+                inherited_baselines.reverse();
+            }
             let half = (cs.row_gap - gap) / 2.;
             let n = inherited_baselines.len();
             for (i, [first, last]) in inherited_baselines.iter_mut().enumerate() {
@@ -4637,8 +4640,7 @@ pub(crate) fn layout_grid(
             // before sizing the parent tracks.
             if !vertical
                 && !column_lanes
-                && ccs.writing_mode == style::WritingMode::HorizontalTb
-                && shares_grid_axis(&ccs, false)
+                && shares_grid_axis(&ccs, ccs.writing_mode != style::WritingMode::HorizontalTb)
             {
                 if p.row_span > 1 && !ccs.grid_lanes {
                     for item in &child.children {
@@ -4648,12 +4650,23 @@ pub(crate) fn layout_grid(
                     }
                 }
                 if let Some(geometry) = &child.grid_geometry {
-                    let half = if ccs.gap_fractions[0].is_some() {
+                    let half = if ccs.writing_mode != style::WritingMode::HorizontalTb {
+                        if ccs.column_gap_normal {
+                            0.
+                        } else {
+                            (ccs.column_gap - cs.row_gap) / 2.
+                        }
+                    } else if ccs.gap_fractions[0].is_some() {
                         (ccs.row_gap - cs.row_gap) / 2.
                     } else {
                         0.
                     };
                     for (local, pair) in geometry.row_groups.iter().take(p.row_span).enumerate() {
+                        let local = if reversed_axis(&ccs, false) != reversed_axis(&cs, false) {
+                            p.row_span - local - 1
+                        } else {
+                            local
+                        };
                         let Some(target) = groups.get_mut(p.row + local) else {
                             break;
                         };
@@ -5449,7 +5462,7 @@ pub(crate) fn layout_grid(
         } else {
             Vec::new()
         },
-        row_groups: if !vertical && shares_grid_axis(&cs, false) {
+        row_groups: if shares_grid_axis(&cs, vertical) {
             groups
         } else {
             Vec::new()
