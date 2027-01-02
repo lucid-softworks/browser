@@ -10721,6 +10721,35 @@ mod tests {
     }
 
     #[test]
+    fn flex_fraction_includes_direct_and_subgridded_items() {
+        for (direct, nested, unit) in [(20, 10, 20.), (10, 60, 30.)] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            let item = doc.append_element(grid, "div");
+            let sub = doc.append_element(grid, "div");
+            let leaf = doc.append_element(sub, "div");
+            set_attr(
+                &mut doc,
+                grid,
+                "style",
+                "display:inline-grid;grid-template-columns:1fr 2fr 3fr",
+            );
+            set_attr(&mut doc, item, "style", &format!("width:{direct}px"));
+            set_attr(
+                &mut doc,
+                sub,
+                "style",
+                "display:grid;grid-template-columns:subgrid;grid-column:2/span 2",
+            );
+            set_attr(&mut doc, leaf, "style", &format!("width:{nested}px"));
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, grid).width, 6. * unit);
+            assert_eq!(rect_of(&tree, sub).width, 5. * unit);
+        }
+    }
+
+    #[test]
     fn implicit_column_adds_to_inline_grid_flex_fraction() {
         let rects = grid_item_rects(
             "display:inline-grid;grid-template-columns:minmax(0,1fr)",
