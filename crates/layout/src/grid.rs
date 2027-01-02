@@ -3650,6 +3650,14 @@ pub(crate) fn layout_grid(
                             intrinsic_width(child, styles, measurer)
                                 .max(item_min_width(child, styles))
                         }
+                        // Under a min-content constraint the flexible tracks
+                        // must absorb the spanning item's limited min-content
+                        // contribution after the fixed tracks and gaps.
+                        _ if cs.width_min_content => {
+                            crate::table::cell_min_content_width(child, styles, measurer)
+                                .min(item_max_width(child, styles))
+                                .max(item_min_width(child, styles))
+                        }
                         _ => item_min_width(child, styles)
                             .max(d.border.left + d.border.right + d.padding.left + d.padding.right),
                     };
