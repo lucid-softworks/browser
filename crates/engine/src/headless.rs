@@ -291,15 +291,23 @@ pub fn write_rgba_pages_pdf(
     }
     write!(w, " ] /Count {page_count} >>\nendobj\n")?;
 
-    let escaped_title = title
-        .replace('\\', "\\\\")
-        .replace('(', "\\(")
-        .replace(')', "\\)");
     offsets.push(w.written);
-    write!(
-        w,
-        "{info_id} 0 obj\n<< /Title ({escaped_title}) /Producer (Untitled Browser) >>\nendobj\n"
-    )?;
+    write!(w, "{info_id} 0 obj\n<< /Title ")?;
+    if title.is_ascii() {
+        let escaped = title
+            .replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)");
+        write!(w, "({escaped})")?;
+    } else {
+        // PDF 1.5 Unicode text strings start with a UTF-16BE byte order mark.
+        w.write_all(b"<FEFF")?;
+        for unit in title.encode_utf16() {
+            write!(w, "{unit:04X}")?;
+        }
+        w.write_all(b">")?;
+    }
+    w.write_all(b" /Producer (Untitled Browser) >>\nendobj\n")?;
 
     for (i, &(pw, ph, rgba)) in pages.iter().enumerate() {
         let page_id = first_page_id + i * 3;
@@ -496,6 +504,14 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
             assert!(bytes.is_empty());
         }
+    }
+
+    #[test]
+    fn pdf_unicode_title_uses_utf16be_with_a_byte_order_mark() {
+        let mut pdf = Vec::new();
+        write_rgba_pages_pdf(&[(1, 1, &[0; 4])], "Café 東京 🌐", &mut pdf).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/Title <FEFF00430061006600E9002067714EAC0020D83CDF10>"));
     }
 
     #[test]
