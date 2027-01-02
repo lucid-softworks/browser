@@ -3315,9 +3315,16 @@ pub(crate) fn compute_element_style<'a>(
             .extra_properties
             .get("appearance")
             .is_some_and(|v| v == "none")
-        && !matches
-            .iter()
-            .any(|m| m.decls.iter().any(|(p, _)| p.ends_with("radius")))
+        && !matches.iter().any(|m| {
+            m.origin != 0
+                && m.decls.iter().any(|(p, _)| {
+                    matches!(
+                        p.as_str(),
+                        "background" | "background-color" | "background-image" | "border"
+                    ) || (p.starts_with("border-")
+                        && !matches!(p.as_str(), "border-collapse" | "border-spacing"))
+                })
+        })
     {
         style.border_radius = 3.;
     }

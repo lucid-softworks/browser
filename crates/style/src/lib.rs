@@ -407,6 +407,21 @@ mod tests {
     }
 
     #[test]
+    fn author_button_borders_replace_the_native_bezel() {
+        for (declarations, expected) in [
+            ("color:blue", 3.),
+            ("border:2px solid", 0.),
+            ("background:transparent", 0.),
+            ("border:2px solid;border-radius:8px", 8.),
+        ] {
+            let doc = html::parse(&format!(r#"<button style="{declarations}">ok</button>"#));
+            let map = cascade(&doc, &[]);
+            let button = elem(&doc, |e| e.tag == "button");
+            assert_eq!(map[&button].border_radius, expected, "{declarations}");
+        }
+    }
+
+    #[test]
     fn logical_margin_pairs_follow_vertical_writing_mode_and_direction() {
         let doc = html::parse(
             r#"<div style="writing-mode:vertical-rl;direction:rtl;margin-block:3px 5px;margin-inline:7px auto"></div>"#,
