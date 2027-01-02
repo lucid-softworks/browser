@@ -606,7 +606,14 @@ fn column_baseline(
                 first
             }
         } else if sideways {
-            (line - s.font_size) * 0.5 + s.font_size * if align_right { 0.8 } else { 0.2 }
+            let ascent =
+                crate::intrinsic::sideways_ascent(s.font_size, s.font_family.as_deref(), measurer);
+            (line - s.font_size) * 0.5
+                + if align_right {
+                    ascent
+                } else {
+                    s.font_size - ascent
+                }
         } else {
             line * 0.5
         };

@@ -1348,3 +1348,13 @@ fn vertical_block_size(
     walk(&boxx.children, styles, &mut lines, measurer);
     lines.iter().filter(|&&h| h > 0.0).sum()
 }
+
+/// Alphabetic baseline of sideways text in an em-sized line box.
+/// Use the same font metrics in inline and grid baseline groups.
+pub(crate) fn sideways_ascent(size: f32, family: Option<&str>, measurer: &dyn TextMeasurer) -> f32 {
+    if let Some((ascent, descent)) = measurer.font_extents(size, family) {
+        ascent + (size - ascent - descent) * 0.5
+    } else {
+        measurer.line_baseline(size, family, Some(size))
+    }
+}

@@ -864,10 +864,10 @@ pub(crate) fn layout_inline_children(
         let baseline_delta = |s: &PaintStyle| {
             if alphabetic {
                 s.font_size * 0.5
-                    - measurer.line_baseline(
+                    - crate::intrinsic::sideways_ascent(
                         s.font_size,
                         s.font_family.as_deref(),
-                        Some(s.font_size),
+                        measurer,
                     )
             } else {
                 0.
