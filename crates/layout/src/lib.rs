@@ -11509,6 +11509,39 @@ mod tests {
     }
 
     #[test]
+    fn inline_grid_measures_wrapped_vertical_atomic_items() {
+        for (item_style, height, expected) in [("", 60, 80.), ("width:50%", 30, 40.)] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            let item = doc.append_element(grid, "div");
+            set_attr(
+                &mut doc,
+                grid,
+                "style",
+                "display:inline-grid;grid-template-rows:80px",
+            );
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("writing-mode:vertical-rl;{item_style}"),
+            );
+            for _ in 0..2 {
+                let span = doc.append_element(item, "span");
+                set_attr(
+                    &mut doc,
+                    span,
+                    "style",
+                    &format!("display:inline-block;width:40px;height:{height}px"),
+                );
+            }
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, grid).width, expected, "{item_style}");
+        }
+    }
+
+    #[test]
     fn oversized_subgrid_gaps_do_not_displace_later_lines() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");

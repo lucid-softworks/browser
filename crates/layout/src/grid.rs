@@ -176,6 +176,18 @@ fn text_wrap_limit(track: style::TrackSize, count: usize, available: Option<f32>
     }
 }
 
+// Definite atomic inlines can be measured in the same wrapping pass
+// as text without depending on the grid column under construction.
+fn measurable_inline(
+    item: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> bool {
+    matches!(item.content, BoxContent::Text(_))
+        || (crate::block::child_is_inline_level(item, styles)
+            && explicit_height(item, styles).is_some()
+            && explicit_width(item, styles).is_some())
+}
+
 // The longest unbreakable run sets the automatic minimum of an
 // orthogonal text item. Use the same cap for wrapping and row sizing.
 fn fit_vertical_text(
@@ -189,10 +201,7 @@ fn fit_vertical_text(
         || s.height.is_some()
         || s.height_pct.is_some()
         || child.children.is_empty()
-        || !child
-            .children
-            .iter()
-            .all(|c| matches!(c.content, BoxContent::Text(_)))
+        || !child.children.iter().all(|c| measurable_inline(c, styles))
     {
         return None;
     }
@@ -206,7 +215,22 @@ fn fit_vertical_text(
     let min = if s.min_height.is_some() || scrollable_axis(s, "overflow-y") {
         0.
     } else {
-        crate::table::cell_min_content_width(child, styles, measurer)
+        let text = crate::table::cell_min_content_width(child, styles, measurer);
+        child
+            .children
+            .iter()
+            .filter_map(|c| {
+                let h = explicit_height(c, styles)?;
+                let d = c.dimensions;
+                let edges = d.border.top + d.border.bottom + d.padding.top + d.padding.bottom;
+                let outer = if box_sizing_of(c, styles) == style::BoxSizing::BorderBox {
+                    h.max(edges)
+                } else {
+                    h + edges
+                };
+                Some(outer + d.margin.top + d.margin.bottom)
+            })
+            .fold(text, f32::max)
     };
     Some(clamp_height(child, (limit - edges).max(min), 0., styles))
 }
@@ -222,15 +246,16 @@ fn orthogonal_contribution(
 ) -> Option<f32> {
     let s = style_of(child, styles)?;
     if s.writing_mode != style::WritingMode::HorizontalTb {
+        // A percentage block size is cyclic while sizing its track.
+        // Let the intrinsic pass measure the child with that size auto.
+        if s.width_pct.is_some() {
+            return None;
+        }
         if child.children.is_empty() || explicit_width(child, styles).is_some() {
             return None;
         }
         let height = explicit_height(child, styles).or(inherited_height)?;
-        if !child
-            .children
-            .iter()
-            .all(|c| matches!(c.content, BoxContent::Text(_)))
-        {
+        if !child.children.iter().all(|c| measurable_inline(c, styles)) {
             return None;
         }
         let mut probe = child.clone();
@@ -2681,6 +2706,19 @@ pub(crate) fn layout_grid(
                 .sum::<Option<f32>>()
                 .is_some_and(|sum| sum + cs.row_gap * gap_count(&row_tmpl) as f32 <= h)
         });
+    // When row sizes are definite, distributed alignment is part of
+    // the space available to an orthogonal item spanning multiple rows.
+    let measured_gap = cs.row_gap
+        + container_h
+            .and_then(|height| {
+                let sizes = row_tmpl
+                    .iter()
+                    .map(|track| inline_limit(track, at_limits))
+                    .sum::<Option<f32>>()?;
+                let free = height - sizes - cs.row_gap * gap_count(&row_tmpl) as f32;
+                Some(track_distribution(&row_tmpl, free, &cs.align_content_css, false).1)
+            })
+            .unwrap_or_default();
     let inline_basis = |start: usize, span: usize| {
         let end = (start + span).min(row_tmpl.len());
         let basis = row_tmpl
@@ -2688,7 +2726,7 @@ pub(crate) fn layout_grid(
             .iter()
             .map(|track| inline_limit(track, at_limits))
             .sum::<Option<f32>>()?;
-        Some(basis + cs.row_gap * gap_count(&row_tmpl[start..end]) as f32)
+        Some(basis + measured_gap * gap_count(&row_tmpl[start..end]) as f32)
     };
     if vertical {
         for item in &placed {
@@ -2996,7 +3034,8 @@ pub(crate) fn layout_grid(
             .and_then(|limit| fit_vertical_text(child, limit, styles, measurer));
         let orthogonal =
             orthogonal_contribution(child, area_height.or(fit_height), ctx, styles, measurer);
-        transferred_columns |= fit_height.is_some() && orthogonal.is_some();
+        transferred_columns |=
+            orthogonal.is_some() && (fit_height.is_some() || area_height.is_some());
         let min = if let Some(width) = transferred.or(orthogonal) {
             width
         } else if definite
