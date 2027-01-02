@@ -3007,11 +3007,16 @@ pub(crate) fn layout_grid(
     {
         use style::TrackSize::*;
         let track = col_tracks[p.col];
+        // A baseline shim participates in track sizing like an extra
+        // margin on the alignment side of the item.
+        let shim = x_baselines[p.idx]
+            .filter(|_| !column_lanes || num_cols == 1)
+            .map_or(0., |(col, side, offset, _)| x_groups[col][side] - offset);
         if implicit_flex {
             if let Fr(f) | MinFr(_, f) | MaxContentFr(f) = track {
                 let item = &boxx.children[p.idx];
                 let m = item.dimensions.margin;
-                let width = intrinsic_width(item, styles, measurer) + m.left + m.right;
+                let width = intrinsic_width(item, styles, measurer) + m.left + m.right + shim;
                 if f > 0. {
                     intrinsic_fraction = intrinsic_fraction.max(width / f.max(1.));
                 }
@@ -3044,11 +3049,6 @@ pub(crate) fn layout_grid(
         }
         let child = &boxx.children[p.idx];
         let margin = child.dimensions.margin;
-        // A baseline shim participates in track sizing like an extra
-        // margin on the alignment side of the item.
-        let shim = x_baselines[p.idx]
-            .filter(|_| !column_lanes || num_cols == 1)
-            .map_or(0., |(col, side, offset, _)| x_groups[col][side] - offset);
         let edges = margin.left + margin.right + shim;
         // A text field scrolls its value internally. Use its size attribute
         // for intrinsic track sizing, not the length of the current value.
