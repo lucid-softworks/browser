@@ -1387,18 +1387,38 @@ pub(crate) fn intrinsic_columns(
         && count == 0
         && !cs.grid_template_rows.is_empty()
         && cs.writing_mode == style::WritingMode::HorizontalTb
-        && cs.grid_patterns[1]
-            .as_ref()
-            .is_none_or(|p| p.repeat.is_none())
     {
-        return intrinsic_row_lane_width(
-            grid,
-            cs,
-            cs.grid_template_rows.len(),
-            styles,
-            measurer,
-            minimum,
-        );
+        let mut rows = cs.grid_template_rows.len();
+        if cs.grid_patterns[1]
+            .as_ref()
+            .is_some_and(|p| p.repeat.is_some())
+        {
+            let available = explicit_height(grid, styles).unwrap_or_else(|| {
+                intrinsic_repeat_extent(
+                    cs,
+                    false,
+                    clamp_height(grid, 0., 0., styles),
+                    None,
+                    grid,
+                    styles,
+                    measurer,
+                )
+            });
+            if available > 0. && cs.grid_template_rows.iter().all(|t| matches!(t, Px(_))) {
+                rows = expand_pattern(
+                    &cs.grid_template_rows,
+                    cs.grid_patterns[1].as_deref(),
+                    available,
+                    cs.row_gap,
+                    |_| 0.,
+                )
+                .0
+                .len();
+            } else {
+                return None;
+            }
+        }
+        return intrinsic_row_lane_width(grid, cs, rows, styles, measurer, minimum);
     }
     if count == 0
         || count == explicit
@@ -2054,18 +2074,39 @@ pub(crate) fn intrinsic_flow_columns(
         if cols == 1 {
             widths[start] = widths[start].max(outer);
         } else {
-            spans.push((cols, start, outer - gap * (cols - 1) as f32));
+            let gutters = gap * (cols - 1) as f32;
+            let min = if minimum || explicit_width(item, styles).is_some() {
+                outer
+            } else {
+                crate::table::cell_min_content_width(item, styles, measurer)
+                    .max(item_min_width(item, styles))
+                    + m.left
+                    + m.right
+            };
+            spans.push((cols, start, min - gutters, outer - gutters));
         }
     }
-    spans.sort_by_key(|s| s.0);
-    for group in spans.chunk_by(|a, b| a.0 == b.0) {
-        let initial = widths.clone();
-        for &(cols, start, width) in group {
-            let range = start..start + cols;
-            let extra = (width - initial[range.clone()].iter().sum::<f32>()) / cols as f32;
-            for i in range {
-                widths[i] = widths[i].max(initial[i] + extra);
+    if !spans.is_empty() {
+        let mut minima = widths.clone();
+        let tracks = vec![style::TrackSize::Auto; widths.len()];
+        let occupied = widths.iter().map(|&w| w > 0.).collect::<Vec<_>>();
+        spans.sort_by_key(|s| s.0);
+        for group in spans.chunk_by(|a, b| a.0 == b.0) {
+            let mut contributions = std::collections::BTreeMap::new();
+            for &(_, start, min, max) in group {
+                let pair = contributions.entry(start).or_insert((min, max));
+                pair.0 = pair.0.max(min);
+                pair.1 = pair.1.max(max);
             }
+            apply_span_group(
+                &tracks,
+                &occupied,
+                0.,
+                group[0].0,
+                (&minima.clone(), &widths.clone()),
+                (&mut minima, &mut widths),
+                contributions,
+            );
         }
     }
     widths.iter().sum::<f32>() + gap * (widths.len() - 1) as f32
@@ -7042,22 +7083,36 @@ fn apply_span_group(
     (minima, maxima): (&mut [f32], &mut [f32]),
     contributions: std::collections::BTreeMap<usize, (f32, f32)>,
 ) {
-    for (start, (min, max)) in contributions {
-        let range = start..start + span;
-        let mut planned_min = initial_min[range.clone()].to_vec();
-        let mut planned_max = initial_max[range.clone()].to_vec();
-        distribute_intrinsic_span(
-            &tracks[range.clone()],
-            occupied.get(range.clone()).unwrap_or_default(),
-            &mut planned_min,
-            &mut planned_max,
-            basis,
-            min,
-            max,
-        );
-        for (local, i) in range.enumerate() {
-            minima[i] = minima[i].max(planned_min[local]);
-            maxima[i] = maxima[i].max(planned_max[local]);
+    // Complete the minimum phase across overlapping auto spans before
+    // distributing any remaining max-content contributions.
+    let separate = contributions.len() > 1 && tracks.iter().all(|t| *t == style::TrackSize::Auto);
+    let mut bases = std::borrow::Cow::Borrowed(initial_min);
+    for minimum_only in [true, false] {
+        if minimum_only && !separate {
+            continue;
+        }
+        for (&start, &(min, max)) in &contributions {
+            let range = start..start + span;
+            let mut planned_min = bases[range.clone()].to_vec();
+            let mut planned_max = initial_max[range.clone()].to_vec();
+            distribute_intrinsic_span(
+                &tracks[range.clone()],
+                occupied.get(range.clone()).unwrap_or_default(),
+                &mut planned_min,
+                &mut planned_max,
+                basis,
+                min,
+                if minimum_only { min } else { max },
+            );
+            for (local, i) in range.enumerate() {
+                minima[i] = minima[i].max(planned_min[local]);
+                if !minimum_only {
+                    maxima[i] = maxima[i].max(planned_max[local]);
+                }
+            }
+        }
+        if minimum_only {
+            bases = std::borrow::Cow::Owned(minima.to_vec());
         }
     }
 }
