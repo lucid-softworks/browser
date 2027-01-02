@@ -44,7 +44,8 @@ impl Engine {
             if let dom::NodeData::Element(el) = &doc.get(id).data {
                 if el.tag.eq_ignore_ascii_case("a") && el.attrs.contains_key("download") {
                     if let Some(href) = el.attrs.get("href").filter(|h| !h.trim().is_empty()) {
-                        let resolved = crate::resources::resolve_url(page_url, href)?;
+                        let base = crate::resources::base_url(doc, page_url);
+                        let resolved = crate::resources::resolve_url(&base, href)?;
                         let suggested = el
                             .attrs
                             .get("download")
@@ -59,7 +60,7 @@ impl Engine {
         None
     }
 
-    /// Returns the nearest non-empty `title` attribute under viewport device-pixel `(x, y)`.
+    /// Returns the nearest `title` at viewport device-pixel `(x, y)`. An empty title suppresses inheritance.
     pub fn tooltip_at(&self, x: f32, y: f32) -> Option<String> {
         let node = self.mouse_target(x, y)?;
         let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
@@ -68,13 +69,9 @@ impl Engine {
         let mut cur = Some(node);
         while let Some(id) = cur {
             if let dom::NodeData::Element(el) = &doc.get(id).data {
-                if let Some(title) = el
-                    .attrs
-                    .get("title")
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(title.to_string());
+                if let Some(title) = el.attrs.get("title") {
+                    let title = title.trim();
+                    return (!title.is_empty()).then(|| title.to_owned());
                 }
             }
             cur = doc.get(id).parent;
@@ -201,7 +198,8 @@ impl Engine {
                         .map(|s| s.trim())
                         .filter(|s| !s.is_empty())
                     {
-                        return crate::resources::resolve_url(page_url, src);
+                        let base = crate::resources::base_url(doc, page_url);
+                        return crate::resources::resolve_url(&base, src);
                     }
                 }
             }

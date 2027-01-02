@@ -12718,6 +12718,43 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
     }
 
     #[test]
+    fn headless_hits_resolve_image_and_download_against_document_base() {
+        let engine = load_rendered(
+            r#"<base href="/assets/">
+            <style>body{margin:0} a,img{display:block;width:80px;height:40px}</style>
+            <a href="original.png" download="saved.png"><img src="photo.png"></a>"#,
+            "headless_base_hits.html",
+            160,
+            100,
+        );
+        let page = engine.current_url().unwrap();
+        assert_eq!(
+            engine.image_at(40., 20.),
+            Some(resolve_url(page, "/assets/photo.png").unwrap())
+        );
+        assert_eq!(
+            engine.download_link_at(40., 20.),
+            Some((
+                resolve_url(page, "/assets/original.png").unwrap(),
+                Some("saved.png".into())
+            ))
+        );
+    }
+
+    #[test]
+    fn headless_hits_inherit_missing_but_not_empty_titles() {
+        let engine = load_rendered(
+            r#"<style>body{margin:0} span{display:block;width:80px;height:40px}</style>
+            <div title="parent"><span title=""></span><span></span></div>"#,
+            "headless_tooltip_hits.html",
+            160,
+            100,
+        );
+        assert_eq!(engine.tooltip_at(40., 20.), None);
+        assert_eq!(engine.tooltip_at(40., 60.).as_deref(), Some("parent"));
+    }
+
+    #[test]
     fn link_at_returns_resolved_url_for_anchor_text() {
         // A page with a single anchor. The engine needs a font to lay text out; if none is
         // available in this environment, skip (layout produces no text boxes).
