@@ -5315,11 +5315,20 @@ pub(crate) fn layout_grid(
         // original area and the placement of subsequent items unchanged.
         crate::block::apply_relative_offset(
             child,
-            Rect {
-                x: if row_lanes { content.x } else { cell_x },
-                y: if column_lanes { content.y } else { cell_y },
-                width: if row_lanes { content.width } else { w },
-                height: if column_lanes { total_h } else { h },
+            if ccs.position == style::Position::Sticky {
+                // Sticky movement is constrained by the grid container.
+                // The item's grid area determines its normal position.
+                Rect {
+                    height: total_h,
+                    ..content
+                }
+            } else {
+                Rect {
+                    x: if row_lanes { content.x } else { cell_x },
+                    y: if column_lanes { content.y } else { cell_y },
+                    width: if row_lanes { content.width } else { w },
+                    height: if column_lanes { total_h } else { h },
+                }
             },
             &ctx,
             styles,

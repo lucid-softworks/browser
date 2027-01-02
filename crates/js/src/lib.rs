@@ -16107,6 +16107,26 @@ mod tests {
     }
 
     #[test]
+    fn sticky_grid_offsets_use_the_aligned_grid_area() {
+        let doc = html::parse(
+            r#"<body><div style="display:grid;position:relative;overflow:auto;
+                  width:180px;height:140px;grid:60px 80px / 70px 110px">
+                <div style="width:10px;height:10px"></div>
+                <div id="target" style="grid-area:2/2;align-self:center;position:sticky;
+                    top:0;width:20px;height:20px"></div>
+            </div></body>"#,
+        );
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"const item = document.getElementById("target");
+                    [item.offsetLeft, item.offsetTop].join(",")"#
+                .into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].value.as_deref(), Some("70,90"), "{out:?}");
+    }
+
+    #[test]
     fn offset_parent_tracks_positioned_boxes_and_layout_changes() {
         let doc = html::parse(
             r#"<body>

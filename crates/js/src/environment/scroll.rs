@@ -123,6 +123,13 @@ pub(crate) fn sticky(ctx: &mut Ctx, el: &Value, vertical: bool, fallback: Value)
         }
         scroller = ctx.member_get(&scroller, "parentElement")?;
     }
+    // Layout already positioned the sticky box against the initial
+    // scrollport. A sibling's trailing edge cannot reconstruct the
+    // normal position of a grid item or a wrapped inline.
+    let scroll = metric(ctx, &scroller, scroll);
+    if scroll == 0. {
+        return Ok(fallback);
+    }
     let previous = ctx.member_get(el, "previousElementSibling")?;
     let origin = metric(ctx, &parent, offset);
     let mut result = if previous.as_obj().is_some() {
@@ -132,7 +139,6 @@ pub(crate) fn sticky(ctx: &mut Ctx, el: &Value, vertical: bool, fallback: Value)
     } else {
         origin
     };
-    let scroll = metric(ctx, &scroller, scroll);
     let size = metric(ctx, el, size);
     if let Some(start) = inset(ctx, el, &s, start) {
         result = result.max(scroll + start)
