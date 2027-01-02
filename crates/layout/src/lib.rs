@@ -11866,6 +11866,42 @@ mod tests {
     }
 
     #[test]
+    fn baseline_alignment_crosses_a_padded_subgrid_in_both_directions() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;grid: auto auto / 50px 50px;row-gap:4px",
+        );
+        let inner = doc.append_element(grid, "div");
+        set_attr(&mut doc, inner, "style", "display:grid;grid-template-rows:subgrid;grid-row:1/3;grid-column:1;padding-top:8px;row-gap:12px");
+        let items = [(inner, 1, 30), (inner, 2, 10), (grid, 1, 10), (grid, 2, 30)].map(
+            |(parent, row, height)| {
+                let item = doc.append_element(parent, "div");
+                let column = if parent == grid { 2 } else { 1 };
+                set_attr(
+                    &mut doc,
+                    item,
+                    "style",
+                    &format!("grid-area:{row}/{column};height:{height}px;align-self:baseline"),
+                );
+                item
+            },
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 600., 400., &Stub, &HashMap::new(), None);
+        let bottom = |node| {
+            let rect = rect_of(&tree, node);
+            rect.y + rect.height
+        };
+        assert_eq!(bottom(items[0]), bottom(items[2]));
+        assert_eq!(bottom(items[1]), bottom(items[3]));
+        assert_eq!(bottom(items[0]) - rect_of(&tree, grid).y, 38.);
+    }
+
+    #[test]
     fn nested_row_subgrid_minimum_includes_child_padding_and_text() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");

@@ -857,7 +857,9 @@ impl LaneOccupancy {
                         let lane = self.intervals.get(i)?;
                         let idx = lane.partition_point(|r| r.end <= at);
                         lane.get(idx)
-                            .filter(|r| r.start < at + extent)
+                            // A negative margin can reduce the advance to
+                            // zero. Its start must still be in a free interval.
+                            .filter(|r| r.start <= at || r.start < at + extent)
                             .map(|r| r.end)
                     })
                     .fold(at, f32::max);
@@ -1533,8 +1535,10 @@ pub(crate) fn layout_grid(
     }
     let mut inherited_x = Vec::new();
     let mut inherited_y = Vec::new();
+    let mut inherited_baselines = Vec::new();
     if let Some(area) = boxx.subgrid_rows.take() {
         let SubgridAxis {
+            baselines,
             sizes: mut heights,
             gap,
             mut names,
@@ -1559,10 +1563,28 @@ pub(crate) fn layout_grid(
             &mut cs.row_gap,
             cs.gap_fractions[0].is_some(),
         );
+        if !vertical && !baselines.is_empty() {
+            inherited_baselines = baselines;
+            let half = (cs.row_gap - gap) / 2.;
+            let n = inherited_baselines.len();
+            for (i, [first, last]) in inherited_baselines.iter_mut().enumerate() {
+                *first -= if i == 0 {
+                    d.padding.top + d.border.top + d.margin.top
+                } else {
+                    half
+                };
+                *last -= if i + 1 == n {
+                    d.padding.bottom + d.border.bottom + d.margin.bottom
+                } else {
+                    half
+                };
+            }
+        }
         cs.grid_template_rows = heights.into_iter().map(style::TrackSize::Px).collect();
     }
     if let Some(area) = boxx.subgrid_columns.take() {
         let SubgridAxis {
+            baselines: _,
             sizes: mut widths,
             gap,
             mut names,
@@ -3452,6 +3474,8 @@ pub(crate) fn layout_grid(
     // Per-item baseline offsets (first/last line baseline from the item's margin-box top) and
     // margin-box height — used for cross-axis (`align-items`) baseline alignment within cells.
     let mut orthogonal_baselines = Vec::new();
+    let mut groups = vec![[[0f32; 2]; 2]; used_rows];
+    let mut shared_baselines = false;
     let mut first_bl: Vec<Option<f32>> = vec![None; boxx.children.len()];
     let mut last_bl: Vec<Option<f32>> = vec![None; boxx.children.len()];
     let mut mbox_h: Vec<f32> = vec![0.0; boxx.children.len()];
@@ -3503,6 +3527,7 @@ pub(crate) fn layout_grid(
         {
             let end = (p.col + p.col_span).min(num_cols);
             item.subgrid_columns = Some(Box::new(SubgridAxis {
+                baselines: Vec::new(),
                 sizes: col_widths[p.col..end].to_vec(),
                 gap: cs.column_gap,
                 names: inherited_names(
@@ -3527,6 +3552,7 @@ pub(crate) fn layout_grid(
             matches!(item.content, BoxContent::Block)
                 && item.generated_pseudo.is_none()
                 && item.subgrid_columns.is_none()
+                && !style_of(item, styles).is_some_and(|s| shares_grid_axis(s, false))
                 && x_baselines[p.idx].is_none()
                 && !matches!(
                     align,
@@ -3643,6 +3669,44 @@ pub(crate) fn layout_grid(
                 natural.max(preferred.unwrap_or_default())
             };
             measured_h[p.idx] = laid;
+            // A row subgrid's descendants join the parent's baseline
+            // groups. Translate their contributions across each boundary
+            // before sizing the parent tracks.
+            if !vertical
+                && !column_lanes
+                && ccs.writing_mode == style::WritingMode::HorizontalTb
+                && shares_grid_axis(&ccs, false)
+            {
+                if let Some(geometry) = &child.grid_geometry {
+                    let half = if ccs.gap_fractions[0].is_some() {
+                        (ccs.row_gap - cs.row_gap) / 2.
+                    } else {
+                        0.
+                    };
+                    for (local, pair) in geometry.row_groups.iter().take(p.row_span).enumerate() {
+                        let Some(target) = groups.get_mut(p.row + local) else {
+                            break;
+                        };
+                        let top = if local == 0 {
+                            m.top + b.top + pad.top
+                        } else {
+                            half
+                        };
+                        let bottom = if local + 1 == p.row_span {
+                            m.bottom + b.bottom + pad.bottom
+                        } else {
+                            half
+                        };
+                        for (group, &[above, below]) in target.iter_mut().zip(pair) {
+                            if above > 0. || below > 0. {
+                                shared_baselines = true;
+                                group[0] = group[0].max(above + top);
+                                group[1] = group[1].max(below + bottom);
+                            }
+                        }
+                    }
+                }
+            }
             // A nested vertical grid can supply its own first/last line
             // only after its tracks have been measured.
             if let Some((_, _, offset, right)) = &mut x_baselines[p.idx] {
@@ -3701,8 +3765,20 @@ pub(crate) fn layout_grid(
                     measured_h[p.idx] = min;
                     min
                 } else {
-                    explicit_height(child, styles).unwrap_or(laid)
+                    // The baseline offset is relative to the margin box.
+                    // Convert a declared border-box height to content size
+                    // before adding padding and borders to the measurement.
+                    explicit_height(child, styles).map_or(laid, |h| {
+                        if ccs.box_sizing == style::BoxSizing::BorderBox {
+                            (h - b.top - b.bottom - pad.top - pad.bottom).max(0.)
+                        } else {
+                            h
+                        }
+                    })
                 };
+                // A synthesized baseline follows the used border edge,
+                // including an empty item's minimum block size.
+                let height = clamp_height(child, height, 0., styles);
                 child.dimensions.content.height = height;
                 mbox_h[p.idx] = height + edges_v;
                 let baseline = if ccs.writing_mode != style::WritingMode::HorizontalTb
@@ -3853,7 +3929,6 @@ pub(crate) fn layout_grid(
     // Baseline alignment may need more space than the tallest individual
     // item. Account for both sides of the shared baseline before stretching.
     if !column_lanes {
-        let mut groups = vec![[[0f32; 2]; 2]; used_rows];
         for p in placed.iter().filter(|p| p.row_span == 1) {
             let Some(offset) = first_bl[p.idx].or(last_bl[p.idx]) else {
                 continue;
@@ -3887,7 +3962,11 @@ pub(crate) fn layout_grid(
                     row_heights[p.row].max((mbox_h[p.idx] + shim).min(cap).max(edges + shim));
             }
         }
-        for ((height, track), pair) in row_heights.iter_mut().zip(&row_tmpl).zip(groups) {
+        for ((height, track), pair) in row_heights
+            .iter_mut()
+            .zip(&row_tmpl)
+            .zip(groups.iter().copied())
+        {
             if (container_h.is_none() && matches!(track, style::TrackSize::Fr(_)))
                 || matches!(
                     track,
@@ -4143,6 +4222,16 @@ pub(crate) fn layout_grid(
     // `last baseline` groups. Items in a group then share a baseline line within their cells.
     let mut row_ascent = vec![f32::MIN; used_rows + 1];
     let mut row_descent = vec![f32::MIN; used_rows + 1];
+    if shared_baselines {
+        for (r, pair) in groups.iter().enumerate() {
+            row_ascent[r] = pair[0][0];
+            row_descent[r] = pair[1][1];
+        }
+    }
+    for (r, &[first, last]) in inherited_baselines.iter().take(used_rows).enumerate() {
+        row_ascent[r] = row_ascent[r].max(first);
+        row_descent[r] = row_descent[r].max(last);
+    }
     for p in &placed {
         let r = p.row.min(used_rows);
         match resolved_align[p.idx] {
@@ -4191,6 +4280,11 @@ pub(crate) fn layout_grid(
         },
         lane_edges: Default::default(),
         vertical_baselines: [None; 2],
+        row_groups: if !vertical && shares_grid_axis(&cs, false) {
+            groups
+        } else {
+            Vec::new()
+        },
         baseline_items: if column_lanes || vertical {
             [None; 2]
         } else {
@@ -4645,6 +4739,16 @@ pub(crate) fn layout_grid(
         };
         if shared_y {
             child.subgrid_rows = Some(Box::new(SubgridAxis {
+                baselines: if !vertical
+                    && !column_lanes
+                    && (shared_baselines || !inherited_baselines.is_empty())
+                {
+                    (p.row..end_row)
+                        .map(|r| [row_ascent[r], row_descent[r]])
+                        .collect()
+                } else {
+                    Vec::new()
+                },
                 sizes: row_heights[p.row..end_row].to_vec(),
                 gap: cs.row_gap,
                 names: inherited_names(
@@ -6829,6 +6933,17 @@ pub(crate) fn item_min_width(
 mod track_tests {
     use super::resolve_tracks;
     use style::TrackSize::{AutoCapped, Capped, Fr};
+
+    #[test]
+    fn zero_advance_dense_item_starts_in_the_first_free_interval() {
+        let mut lanes = super::LaneOccupancy::default();
+        lanes.reserve(0..1, 0.0..45.0);
+        lanes.reserve(0..1, 90.0..150.0);
+        assert_eq!(
+            lanes.opening(0..1, &[80.], 0., 150., 0., false, true),
+            Some((0, 45.))
+        );
+    }
 
     #[test]
     fn spanning_outer_size_uses_capacity_before_exceeding_caps() {

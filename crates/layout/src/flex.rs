@@ -1446,7 +1446,26 @@ pub(crate) fn flex_item_baseline(
             dir,
             Some(style::FlexDirection::RowReverse | style::FlexDirection::ColumnReverse)
         );
-        let kids: Vec<&LayoutBox> = b.children.iter().filter(|c| !skip(c)).collect();
+        // A childless in-flow block has no line to export. Continue
+        // through the sibling blocks before synthesizing a baseline
+        // from the container. Atomic inlines still supply their edge.
+        let block_flow = bcs.is_some_and(|s| {
+            matches!(
+                s.display,
+                style::Display::Block | style::Display::InlineBlock
+            )
+        });
+        let kids: Vec<&LayoutBox> = b
+            .children
+            .iter()
+            .filter(|c| {
+                !skip(c)
+                    && !(block_flow
+                        && c.children.is_empty()
+                        && matches!(c.content, BoxContent::Block)
+                        && display_of(c, styles) == style::Display::Block)
+            })
+            .collect();
         let next: Option<&LayoutBox> = if is_flex && !kids.is_empty() {
             // The first (last) baseline comes from the item in the cross-start (cross-end) flex line,
             // main-start (main-end) within it. Items are in main order per line in source order, so we
