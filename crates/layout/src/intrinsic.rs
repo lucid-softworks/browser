@@ -316,12 +316,68 @@ pub(crate) fn intrinsic_width_for(
     if let Some(cs) = style_of(boxx, styles)
         .filter(|s| matches!(s.display, style::Display::Grid | style::Display::InlineGrid))
     {
+        if cs.grid_lanes
+            && cs.writing_mode != style::WritingMode::HorizontalTb
+            && !cs.grid_template_columns.is_empty()
+            && cs.grid_template_rows.is_empty()
+            && !cs
+                .extra_properties
+                .get("grid-lanes-direction")
+                .is_some_and(|v| v.starts_with("row"))
+        {
+            // In vertical column lanes the packing axis is physical x.
+            if let Some(width) = crate::grid::intrinsic_row_lane_width(
+                boxx,
+                cs,
+                cs.grid_template_columns.len(),
+                styles,
+                measurer,
+                minimum,
+            ) {
+                return edges + width;
+            }
+        }
         let (tracks, gap) = if cs.writing_mode == style::WritingMode::HorizontalTb {
             (&cs.grid_template_columns, cs.column_gap)
         } else {
             (&cs.grid_template_rows, cs.row_gap)
         };
         if !tracks.is_empty() {
+            // Column auto-flow fills one logical column down the rows
+            // before moving to the next. In vertical writing modes those
+            // row contributions determine the physical intrinsic width.
+            if cs.writing_mode != style::WritingMode::HorizontalTb
+                && !cs.grid_lanes
+                && cs
+                    .extra_properties
+                    .get("grid-auto-flow")
+                    .is_some_and(|v| v.starts_with("column"))
+                && tracks.iter().all(|t| {
+                    matches!(
+                        t,
+                        style::TrackSize::MinContent | style::TrackSize::MaxContent
+                    )
+                })
+                && boxx.children.iter().all(|child| {
+                    style_of(child, styles)
+                        .is_none_or(|s| s.grid_column.is_none() && s.grid_row.is_none())
+                })
+            {
+                let mut widths = vec![0f32; tracks.len()];
+                for (i, child) in boxx
+                    .children
+                    .iter()
+                    .filter(|c| !is_out_of_flow(c, styles))
+                    .enumerate()
+                {
+                    let row = i % tracks.len();
+                    let m = child.dimensions.margin;
+                    let min = tracks[row] == style::TrackSize::MinContent;
+                    let width = intrinsic_width_for(child, styles, measurer, min);
+                    widths[row] = widths[row].max(width + m.left + m.right);
+                }
+                return edges + widths.iter().sum::<f32>() + gap * (tracks.len() - 1) as f32;
+            }
             // The fixed list alone can omit implicit columns created by
             // items placed beyond an intrinsic auto-repeat.
             if cs.width_fit_content

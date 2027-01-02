@@ -1397,7 +1397,7 @@ pub(crate) fn next_auto_column(
     column
 }
 
-fn intrinsic_row_lane_width(
+pub(crate) fn intrinsic_row_lane_width(
     grid: &LayoutBox,
     cs: &style::ComputedStyle,
     rows: usize,
@@ -1407,6 +1407,12 @@ fn intrinsic_row_lane_width(
 ) -> Option<f32> {
     // In row lanes the intrinsic inline extent is the furthest
     // packing position, including the trailing item's margin box.
+    let vertical = cs.writing_mode != style::WritingMode::HorizontalTb;
+    let (tracks, track_gap, packing_gap) = if vertical {
+        (&cs.grid_template_columns, cs.column_gap, cs.row_gap)
+    } else {
+        (&cs.grid_template_rows, cs.row_gap, cs.column_gap)
+    };
     let mut ends = vec![0f32; rows];
     let mut cursor = 0;
     let tolerance = cs.fit_tolerance.map_or(f32::INFINITY, |v| {
@@ -1423,8 +1429,10 @@ fn intrinsic_row_lane_width(
         .collect();
     items.sort_by_key(|child| style_of(child, styles).map_or(0, |s| s.order));
     for child in items {
-        let (fixed, span) =
-            placement_to_cell(style_of(child, styles).and_then(|s| s.grid_row), rows);
+        let (fixed, span) = placement_to_cell(
+            style_of(child, styles).and_then(|s| if vertical { s.grid_column } else { s.grid_row }),
+            rows,
+        );
         if fixed.unwrap_or(0) + span > rows {
             return None;
         }
@@ -1438,8 +1446,7 @@ fn intrinsic_row_lane_width(
         let transferred = style_of(child, styles)
             .filter(|s| shares_grid_axis(s, false))
             .and_then(|_| {
-                let heights = cs
-                    .grid_template_rows
+                let heights = tracks
                     .get(row..row + span)?
                     .iter()
                     .map(|t| match t {
@@ -1447,20 +1454,20 @@ fn intrinsic_row_lane_width(
                         _ => None,
                     })
                     .collect::<Option<Vec<_>>>()?;
-                let width = standalone_width(child, &heights, cs.row_gap, styles, measurer)?;
+                let width = standalone_width(child, &heights, track_gap, styles, measurer)?;
                 let d = &child.dimensions;
                 Some(width + d.padding.left + d.padding.right + d.border.left + d.border.right)
             });
         let width = transferred
             .unwrap_or_else(|| intrinsic_width_for(child, styles, measurer, use_minimum))
             .max(crate::intrinsic::definite_min_border_width(child, styles));
-        let end = x + (width + m.left + m.right + cs.column_gap).max(0.);
+        let end = x + (width + m.left + m.right + packing_gap).max(0.);
         ends[row..row + span].fill(end);
         if fixed.is_none() {
             cursor = if reverse { rows - row } else { row + span } % rows;
         }
     }
-    Some((ends.into_iter().fold(0f32, f32::max) - cs.column_gap).max(0.))
+    Some((ends.into_iter().fold(0f32, f32::max) - packing_gap).max(0.))
 }
 
 /// Transfer a definite lane height to the content width used for packing.

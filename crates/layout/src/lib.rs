@@ -7684,6 +7684,40 @@ mod tests {
     }
 
     #[test]
+    fn vertical_columns_balance_blocks_and_follow_inline_direction() {
+        for (mode, first, second) in [("vertical-rl", 80., 30.), ("sideways-lr", 0., 50.)] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "div");
+            let columns = doc.append_element(parent, "div");
+            set_attr(
+                &mut doc,
+                columns,
+                "style",
+                &format!(
+                    "writing-mode:{mode};direction:rtl;column-count:2;column-gap:0;height:100px"
+                ),
+            );
+            let items = [30, 20, 40].map(|width| {
+                let item = doc.append_element(columns, "div");
+                set_attr(
+                    &mut doc,
+                    item,
+                    "style",
+                    &format!("display:flex;height:20px;width:{width}px;break-inside:avoid"),
+                );
+                item
+            });
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let container = rect_of(&tree, columns);
+            assert_eq!(container.width, 50., "{mode}");
+            for (item, y) in items.into_iter().zip([first, first, second]) {
+                assert_eq!(rect_of(&tree, item).y - container.y, y, "{mode}");
+            }
+        }
+    }
+
+    #[test]
     fn multicol_places_children_in_side_by_side_columns() {
         // A `column-count: 2` box with two children separated by a column break lays them out side by
         // side (distinct x, same top), and its height is the tallest column (50), not the stacked sum.

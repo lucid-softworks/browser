@@ -725,7 +725,10 @@ fn layout_block_beside_floats(
             (ctx.parent_flow.0 != style::WritingMode::HorizontalTb
                 && (cs.writing_mode != style::WritingMode::HorizontalTb
                     || boxx.node == ctx.document_element)
-                && cs.display == style::Display::Block
+                && matches!(
+                    cs.display,
+                    style::Display::Block | style::Display::Flex | style::Display::Grid
+                )
                 && cs.float == style::Float::None
                 && !cs.height_max_content
                 && containing.height > 0.)
@@ -2415,6 +2418,43 @@ fn balance_column_set(
     top + height
 }
 
+/// Smallest block extent that accommodates a sequence of indivisible
+/// boxes, discarding positive trailing margins at each column break.
+fn balanced_extent(
+    items: &[LayoutBox],
+    n: usize,
+    total: f32,
+    extent: impl Fn(&LayoutBox) -> (f32, f32),
+) -> f32 {
+    let mut low = 0_f32;
+    let mut high = total;
+    for _ in 0..24 {
+        let mid = (low + high) * 0.5;
+        let mut used = 1;
+        let mut y = 0.;
+        for item in items.iter() {
+            let (h, trailing) = extent(item);
+            // A trailing margin at a column break is discarded.
+            let required = h - trailing.max(0.);
+            if required > mid {
+                used = n.saturating_add(1);
+                break;
+            }
+            if y + required > mid {
+                used += 1;
+                y = 0.;
+            }
+            y += h;
+        }
+        if used <= n {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    high
+}
+
 /// Place in-flow blocks in columns. Definite-height columns fragment
 /// grids, wrapped flex rows and nested multicolumn containers.
 pub(crate) fn layout_multicol(
@@ -2425,14 +2465,78 @@ pub(crate) fn layout_multicol(
 ) -> f32 {
     let content = boxx.dimensions.content;
     let cs = style_of(boxx, styles).cloned().unwrap_or_default();
+    let vertical = cs.writing_mode != style::WritingMode::HorizontalTb;
+    let inline_size = if vertical {
+        content.height
+    } else {
+        content.width
+    };
     let n = if let Some(width) = cs.column_width {
-        let fit =
-            ((content.width + cs.column_gap) / (width.max(1.) + cs.column_gap)).floor() as u32;
+        let fit = ((inline_size + cs.column_gap) / (width.max(1.) + cs.column_gap)).floor() as u32;
         fit.max(1).min(cs.column_count.unwrap_or(u32::MAX))
     } else {
         cs.column_count.unwrap_or(1)
     }
     .max(1) as usize;
+    // Vertical columns divide the physical height. Balance a sequence
+    // of indivisible blocks in block progression order.
+    if vertical
+        && content.height > 0.
+        && n > 1
+        && cs.width.is_none()
+        && cs.width_pct.is_none()
+        && !boxx.children.is_empty()
+        && boxx.children.iter().all(|child| {
+            !is_out_of_flow(child, styles)
+                && float_of(child, styles) == style::Float::None
+                && style_of(child, styles).is_some_and(|s| {
+                    s.width.is_some()
+                        && !s.column_span_all
+                        && !s.break_before_column
+                        && !s.break_after_column
+                })
+        })
+    {
+        let column = ((inline_size + cs.column_gap) / n as f32 - cs.column_gap).max(0.);
+        let area = Rect {
+            height: column,
+            ..content
+        };
+        if vertical_block_children(boxx, area, ctx, styles, measurer, None, false).is_some() {
+            let rl = cs.writing_mode.block_reversed();
+            let rtl = cs.writing_mode.inline_reversed(cs.direction);
+            let extent = |item: &LayoutBox| {
+                let d = &item.dimensions;
+                (
+                    d.margin_box().width,
+                    if rl { d.margin.left } else { d.margin.right },
+                )
+            };
+            let total = boxx.children.iter().map(|b| extent(b).0).sum();
+            let used = balanced_extent(&boxx.children, n, total, extent);
+            let mut index = 0;
+            let mut offset = 0.;
+            for child in &mut boxx.children {
+                let rect = child.dimensions.margin_box();
+                let (width, trailing) = extent(child);
+                if offset + width - trailing.max(0.) > used && index + 1 < n {
+                    index += 1;
+                    offset = 0.;
+                }
+                let x = if rl { used - offset - width } else { offset };
+                let advance = index as f32 * (column + cs.column_gap);
+                let y = if rtl {
+                    content.height - advance - rect.height
+                } else {
+                    advance
+                };
+                translate_layout_subtree(child, content.x + x - rect.x, content.y + y - rect.y);
+                offset += width;
+            }
+            boxx.dimensions.content.width = used;
+            return content.height;
+        }
+    }
     // One auto-height column has no fragmentation boundary. Its floats
     // share the usual exclusion bands instead of each consuming a full row.
     if n == 1
@@ -2585,32 +2689,12 @@ pub(crate) fn layout_multicol(
                 .iter()
                 .all(|b| !is_out_of_flow(b, styles) && b.dimensions.margin_box().height >= 0.)
         {
-            let mut low = 0_f32;
-            let mut high = bottom - top;
-            for _ in 0..24 {
-                let mid = (low + high) * 0.5;
-                let mut used = 1;
-                let mut y = 0.;
-                for item in items.iter() {
-                    let h = item.dimensions.margin_box().height;
-                    // A trailing margin at a column break is discarded.
-                    let required = h - item.dimensions.margin.bottom.max(0.);
-                    if required > mid {
-                        used = n.saturating_add(1);
-                        break;
-                    }
-                    if y + required > mid {
-                        used += 1;
-                        y = 0.;
-                    }
-                    y += h;
-                }
-                if used <= n {
-                    high = mid;
-                } else {
-                    low = mid;
-                }
-            }
+            let high = balanced_extent(items, n, bottom - top, |item| {
+                (
+                    item.dimensions.margin_box().height,
+                    item.dimensions.margin.bottom,
+                )
+            });
             let (mut column, mut y) = (0, 0.);
             for item in items.iter_mut() {
                 let rect = item.dimensions.margin_box();
@@ -2734,7 +2818,21 @@ pub(crate) fn layout_multicol(
     } else {
         1
     };
-    boxx.column_geometry = Some((count.max(col + 1), col_width + gap));
+    // Fragmentation assigns columns in flow order. In horizontal RTL
+    // the first column starts at the right edge of the content box.
+    let stride = col_width + gap;
+    if !vertical && cs.direction == style::Direction::Rtl && stride > 0. {
+        for child in &mut boxx.children {
+            if is_out_of_flow(child, styles)
+                || style_of(child, styles).is_some_and(|s| s.column_span_all)
+            {
+                continue;
+            }
+            let column = ((child.dimensions.margin_box().x - content.x) / stride).round();
+            translate_layout_subtree(child, (n as f32 - 1. - 2. * column) * stride, 0.);
+        }
+    }
+    boxx.column_geometry = Some((count.max(col + 1), stride));
     resolve_out_of_flow(boxx, ctx, styles, measurer);
     (bottom - content.y).max(0.)
 }
