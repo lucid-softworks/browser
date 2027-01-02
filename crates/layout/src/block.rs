@@ -1955,9 +1955,10 @@ fn layout_block_children_with_floats(
                     width: containing.width,
                     definite_height: definite_cb_height,
                     fit_button: child.style.is_button && (block || flex_or_grid),
-                    vertical_block: block
+                    vertical_block: (block || flex_or_grid)
                         && style_of(child, styles).is_some_and(|s| {
-                            s.writing_mode != style::WritingMode::HorizontalTb
+                            (block || s.contain_width)
+                                && s.writing_mode != style::WritingMode::HorizontalTb
                                 && !s.width_min_content
                                 && !s.width_max_content
                                 && !s.width_fit_content

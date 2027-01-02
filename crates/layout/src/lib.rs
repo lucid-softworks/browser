@@ -5954,6 +5954,40 @@ mod tests {
     }
 
     #[test]
+    fn size_contained_image_has_independent_intrinsic_dimensions() {
+        for (width, expected) in [("auto", 80.), ("120px", 120.), ("50%", 200.)] {
+            let mut doc = dom::Document::new();
+            let img = doc.append_element(doc.root(), "img");
+            set_attr(
+                &mut doc,
+                img,
+                "style",
+                &format!(
+                    "display:block;contain:size;contain-intrinsic-size:80px 60px;width:{width}"
+                ),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(
+                &doc,
+                &styles,
+                400.,
+                100.,
+                &Stub,
+                &HashMap::from([(img, (320., 180.))]),
+                None,
+            );
+            let item = find_box(&tree, &|b| b.node == Some(img)).unwrap();
+            assert_eq!(
+                (
+                    item.dimensions.content.width,
+                    item.dimensions.content.height
+                ),
+                (expected, 60.)
+            );
+        }
+    }
+
+    #[test]
     fn image_contributions_follow_flow_and_include_margins() {
         for (display, expected) in [("inline", 58.), ("inline-block", 58.), ("block", 29.)] {
             let mut doc = dom::Document::new();

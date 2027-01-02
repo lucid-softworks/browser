@@ -1323,6 +1323,7 @@ pub(crate) fn build_replaced_or_control(
                     .then(|| crate::svg::intrinsic_size(el))
             })
         };
+        let size_contained = cs.contain_width && cs.contain_height && (is_img || is_canvas);
         // Resolve ch before deciding whether this image has a size
         // and before deriving an automatic height from its ratio.
         let css_w = cs
@@ -1370,7 +1371,16 @@ pub(crate) fn build_replaced_or_control(
         } else {
             None
         };
-        let (cw, ch) = if is_svg && cs.aspect_ratio.is_none() {
+        // Size containment replaces both natural dimensions and removes
+        // the natural ratio. An explicit preferred ratio still applies.
+        let (cw, ch) = if size_contained && cs.aspect_ratio.is_none() {
+            (
+                content_w.or(cs.contain_intrinsic_width).unwrap_or_default(),
+                content_h
+                    .or(cs.contain_intrinsic_height)
+                    .unwrap_or_default(),
+            )
+        } else if is_svg && cs.aspect_ratio.is_none() {
             let (iw, ih) = intrinsic.unwrap_or((300., 150.));
             match (content_w, content_h, svg_ratio) {
                 (Some(w), None, Some(r)) => (w, w / r),
@@ -1385,7 +1395,12 @@ pub(crate) fn build_replaced_or_control(
         } else if is_frame && cs.aspect_ratio.is_none() {
             (content_w.unwrap_or(300.0), content_h.unwrap_or(150.0))
         } else {
-            match (css_w, css_h, cs.aspect_ratio, cs.aspect_ratio_auto) {
+            match (
+                css_w,
+                css_h,
+                cs.aspect_ratio,
+                cs.aspect_ratio_auto && !size_contained,
+            ) {
                 (Some(width), None, Some(ratio), false) if ratio > 0.0 => {
                     if border_box {
                         (
@@ -1419,7 +1434,10 @@ pub(crate) fn build_replaced_or_control(
                     } else {
                         None
                     };
-                    let natural = if cs.aspect_ratio_auto {
+                    let natural = if size_contained {
+                        let w = cs.contain_intrinsic_width.unwrap_or_default();
+                        Some((w, w / cs.aspect_ratio.unwrap_or(1.0)))
+                    } else if cs.aspect_ratio_auto {
                         intrinsic
                             .or(attribute_intrinsic)
                             .or_else(|| cs.aspect_ratio.map(|ratio| (ratio, 1.0)))
@@ -1432,7 +1450,7 @@ pub(crate) fn build_replaced_or_control(
         };
         // A percentage minimum can give a zero-width frame a real viewport
         // once its containing block is known.
-        if (cw <= 0.0 && !(is_frame && cs.min_width.is_some())) || ch <= 0.0 {
+        if !size_contained && ((cw <= 0.0 && !(is_frame && cs.min_width.is_some())) || ch <= 0.0) {
             // No drawable bitmap and no explicit size. For <img> with alt text, lay out a small
             // box containing the alt string so a broken image isn't a 0×0 nothing.
             if is_img {
@@ -1473,7 +1491,10 @@ pub(crate) fn build_replaced_or_control(
                 _ => None,
             };
         }
-        if (el.tag.eq_ignore_ascii_case("img") || is_canvas)
+        if size_contained {
+            bx.style.auto_image_ratio = cs.aspect_ratio;
+            bx.style.independent_image_axes = cs.aspect_ratio.is_none();
+        } else if (el.tag.eq_ignore_ascii_case("img") || is_canvas)
             && ((css_h.is_none() && cs.width_pct.is_some())
                 || (css_w.is_none() && cs.width_pct.is_none() && cs.height_pct.is_some()))
         {
