@@ -3643,6 +3643,7 @@ pub(crate) fn layout_grid(
                 // A fixed minimum with a min-content maximum can grow
                 // toward the item's min-content contribution. Preserve the
                 // fixed floor when the available space is smaller.
+                let mut max = max;
                 if tracks.iter().any(|t| matches!(t, MinIntrinsic(_)))
                     && !tracks.iter().any(|t| {
                         matches!(
@@ -3660,7 +3661,7 @@ pub(crate) fn layout_grid(
                     let mut count = 0;
                     for (i, track) in range.clone().zip(tracks) {
                         rest -= match track {
-                            MinIntrinsic(v) => {
+                            MinIntrinsic(v) | MaxIntrinsic(v) => {
                                 count += 1;
                                 initial_min[i].max(*v)
                             }
@@ -3672,8 +3673,11 @@ pub(crate) fn layout_grid(
                     if rest > 0. {
                         for (i, track) in range.clone().zip(tracks) {
                             if let MinIntrinsic(v) = track {
-                                min_content_limits[i] = min_content_limits[i]
-                                    .max(initial_min[i].max(*v) + rest / count as f32);
+                                let limit = initial_min[i].max(*v) + rest / count as f32;
+                                min_content_limits[i] = min_content_limits[i].max(limit);
+                                // Only the other intrinsic maxima can absorb
+                                // the remaining max-content contribution.
+                                max -= limit - *v;
                             }
                         }
                     }
