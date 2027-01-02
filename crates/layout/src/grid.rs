@@ -1405,6 +1405,8 @@ pub(crate) fn intrinsic_columns(
             + edges;
         let min = if explicit_width(child, styles).is_some() {
             max
+        } else if style_of(child, styles).is_some_and(|s| s.column_count.is_some()) {
+            intrinsic_width_for(child, styles, measurer, true).max(floor) + edges
         } else {
             crate::table::cell_min_content_width(child, styles, measurer).max(floor) + edges
         };
@@ -3349,9 +3351,10 @@ pub(crate) fn layout_grid(
                 .fold(0., f32::max);
             crate::table::cell_min_content_width(child, styles, measurer)
                 .max(nested + d.padding.left + d.padding.right + d.border.left + d.border.right)
-        } else if style_of(child, styles).is_some_and(is_flex_row) {
-            // Text alone misses replaced flex items. Use the row's min-content
-            // contributions, including definite image widths and flex bases.
+        } else if style_of(child, styles)
+            .is_some_and(|s| is_flex_row(s) || s.column_count.is_some())
+        {
+            // Text alone misses flex bases and multi-column gutters.
             intrinsic_width_for(child, styles, measurer, true)
         } else {
             crate::table::cell_min_content_width(child, styles, measurer)

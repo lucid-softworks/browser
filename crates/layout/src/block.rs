@@ -2513,7 +2513,12 @@ pub(crate) fn layout_multicol(
     measurer: &dyn TextMeasurer,
 ) -> f32 {
     let content = boxx.dimensions.content;
-    let cs = style_of(boxx, styles).cloned().unwrap_or_default();
+    let mut cs = style_of(boxx, styles).cloned().unwrap_or_default();
+    // Multicol resolves a normal column gap to one em at used-value
+    // time, including when the keyword was inherited from a grid.
+    if cs.column_gap_normal {
+        cs.column_gap = cs.font_size;
+    }
     let vertical = cs.writing_mode != style::WritingMode::HorizontalTb;
     let inline_size = if vertical {
         content.height

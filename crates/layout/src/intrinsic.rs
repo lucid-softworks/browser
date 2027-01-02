@@ -271,11 +271,11 @@ pub(crate) fn intrinsic_width_for(
     } else {
         edges
     };
-    // With both a preferred column width and count, max-content must
-    // accommodate all the columns and their intervening gutters.
-    if let Some((cs, width, count)) = style_of(boxx, styles)
+    // A fixed count with automatic column widths reserves the
+    // intrinsic size of one column per track plus intervening gutters.
+    if let Some((cs, count)) = style_of(boxx, styles)
         .filter(|cs| {
-            !minimum
+            (!minimum || cs.column_width.is_none())
                 && !matches!(
                     cs.display,
                     style::Display::Grid
@@ -284,10 +284,31 @@ pub(crate) fn intrinsic_width_for(
                         | style::Display::InlineFlex
                 )
         })
-        .and_then(|cs| Some((cs, cs.column_width?, cs.column_count?)))
+        .and_then(|cs| Some((cs, cs.column_count?)))
+        .filter(|(cs, _)| {
+            cs.column_width.is_some() || cs.writing_mode == style::WritingMode::HorizontalTb
+        })
     {
         let count = count.max(1) as f32;
-        let preferred = width * count + (count - 1.) * cs.column_gap;
+        let width = cs.column_width.unwrap_or_else(|| {
+            boxx.children
+                .iter()
+                .filter(|child| {
+                    !is_out_of_flow(child, styles)
+                        && !style_of(child, styles).is_some_and(|s| s.column_span_all)
+                })
+                .map(|child| {
+                    let m = child.dimensions.margin;
+                    intrinsic_width_for(child, styles, measurer, minimum) + m.left + m.right
+                })
+                .fold(0., f32::max)
+        });
+        let gap = if cs.column_gap_normal {
+            cs.font_size
+        } else {
+            cs.column_gap
+        };
+        let preferred = width * count + (count - 1.) * gap;
         let spanner = boxx
             .children
             .iter()

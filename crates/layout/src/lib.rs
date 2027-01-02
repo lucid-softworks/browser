@@ -7775,6 +7775,37 @@ mod tests {
     }
 
     #[test]
+    fn multicol_intrinsic_grid_track_resolves_inherited_normal_gap_in_ems() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:inline-grid;grid-template-columns:min-content;gap:normal",
+        );
+        let columns = doc.append_element(grid, "div");
+        let item = doc.append_element(columns, "div");
+        set_attr(&mut doc, item, "style", "width:40px;height:10px");
+        for (gap, expected) in [("inherit", 156.), ("0px", 120.), ("5px", 130.)] {
+            set_attr(
+                &mut doc,
+                columns,
+                "style",
+                &format!("columns:3;font-size:18px;column-gap:{gap}"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let width = find_box(&root, &|b| b.node == Some(columns))
+                .unwrap()
+                .dimensions
+                .content
+                .width;
+            assert_eq!(width, expected, "{gap}");
+        }
+    }
+
+    #[test]
     fn multicol_places_children_in_side_by_side_columns() {
         // A `column-count: 2` box with two children separated by a column break lays them out side by
         // side (distinct x, same top), and its height is the tallest column (50), not the stacked sum.
