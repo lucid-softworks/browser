@@ -1899,6 +1899,7 @@ pub(crate) struct GridSpace {
     pub assigned_height: Option<f32>,
     pub containing_height: f32,
     pub repeat_height: f32,
+    pub ratio_minimum: bool,
 }
 
 /// Resolve grid placement and track sizes, then lay out each item in its area.
@@ -1914,6 +1915,7 @@ pub(crate) fn layout_grid(
         assigned_height,
         containing_height,
         repeat_height,
+        ratio_minimum,
     } = space;
     let mut cs = style_of(boxx, styles).cloned().unwrap_or_default();
     if let Some(original) = style_of(boxx, styles) {
@@ -4786,10 +4788,17 @@ pub(crate) fn layout_grid(
     // For an indefinite block size, percentages contribute as auto tracks to
     // the intrinsic grid height. Resolve them once against that content box
     // without feeding the result (including overflow) back into its height.
-    let total_h = container_h.or(flex_extent).unwrap_or_else(|| {
-        let natural = row_heights.iter().sum::<f32>() + cs.row_gap * gap_count(&row_tmpl) as f32;
-        clamp_height(boxx, natural, containing_height, styles)
-    });
+    // Auto rows may establish a content minimum larger than the
+    // preferred ratio height. Align against that used size.
+    let total_h = container_h
+        .or(flex_extent)
+        .filter(|_| !ratio_minimum)
+        .unwrap_or_else(|| {
+            let natural =
+                row_heights.iter().sum::<f32>() + cs.row_gap * gap_count(&row_tmpl) as f32;
+            let height = natural.max(container_h.unwrap_or_default());
+            clamp_height(boxx, height, containing_height, styles)
+        });
     if container_h.is_none() {
         // A cyclic percentage gutter contributes only its fixed component
         // during intrinsic sizing. The final gap can overflow that size.

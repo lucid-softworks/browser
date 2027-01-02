@@ -715,6 +715,7 @@ fn layout_block_beside_floats(
     // strip them. Set on the content rect now — BEFORE laying out children — so a percentage-height
     // child resolves against this box's definite height (threaded as the child's `containing.height`).
     let pb_v = padding.top + padding.bottom + border.top + border.bottom;
+    let mut ratio_minimum = false;
     let definite_content_h = explicit_h
         .map(|h| if border_box { (h - pb_v).max(0.0) } else { h })
         .or_else(|| boxx.select_width.filter(|_| boxx.style.vertical_flow))
@@ -753,6 +754,7 @@ fn layout_block_beside_floats(
                 } else {
                     (&cs.grid_template_columns, cs.column_gap)
                 };
+                ratio_minimum = tracks.contains(&style::TrackSize::Auto);
                 let floor = tracks
                     .iter()
                     .map(|track| match *track {
@@ -951,6 +953,7 @@ fn layout_block_beside_floats(
                         assigned_height: available,
                         containing_height: containing.height,
                         repeat_height: repeat_min_h,
+                        ratio_minimum,
                         ..Default::default()
                     },
                 )
@@ -1068,7 +1071,11 @@ fn layout_block_beside_floats(
 
     // A definite height (explicit px or resolved percentage, box-sizing already applied) wins over the
     // content-derived height.
-    let used_height = definite_content_h.or_else(|| boxx.editor_height(measurer));
+    let used_height = if ratio_minimum {
+        Some(content_height)
+    } else {
+        definite_content_h.or_else(|| boxx.editor_height(measurer))
+    };
     let final_height = used_height.unwrap_or_else(|| {
         if boxx.style.quirks_body
             && !is_out_of_flow(boxx, styles)
