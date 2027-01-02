@@ -412,8 +412,14 @@ pub(crate) fn intrinsic_width_for(
                 BoxContent::Block | BoxContent::Image(_) | BoxContent::Widget(_)
             ) && style_of(item, styles).is_some_and(|s| {
                 if column_flow {
-                    crate::grid::placement_to_cell(s.grid_column, cs.grid_template_columns.len()).1
-                        == 1
+                    cs.grid_auto_columns
+                        .iter()
+                        .all(|t| *t == style::TrackSize::Auto)
+                        || crate::grid::placement_to_cell(
+                            s.grid_column,
+                            cs.grid_template_columns.len(),
+                        )
+                        .1 == 1
                 } else {
                     s.grid_column.is_none() && s.grid_row.is_none()
                 }
@@ -429,13 +435,14 @@ pub(crate) fn intrinsic_width_for(
             } else {
                 cs.grid_template_rows.len().max(1)
             };
-            let count = if column_flow {
-                cs.grid_template_columns.len().max(1)
-            } else {
-                cs.grid_template_columns.len()
-            };
+            if column_flow {
+                return edges
+                    + crate::grid::intrinsic_flow_columns(
+                        &items, cs, rows, minimum, styles, measurer,
+                    );
+            }
+            let count = cs.grid_template_columns.len();
             let mut widths = vec![0f32; count];
-            let mut cursor = 0;
             for (i, item) in items.into_iter().enumerate() {
                 let m = item.dimensions.margin;
                 let size = if minimum {
@@ -444,22 +451,7 @@ pub(crate) fn intrinsic_width_for(
                     intrinsic_width(item, styles, measurer)
                 };
                 let size = size.max(crate::grid::item_min_width(item, styles));
-                let col = if column_flow {
-                    let s = style_of(item, styles);
-                    crate::grid::placement_to_cell(
-                        s.and_then(|s| s.grid_column),
-                        cs.grid_template_columns.len(),
-                    )
-                    .0
-                    .unwrap_or_else(|| {
-                        crate::grid::next_auto_column(&mut cursor, s.and_then(|s| s.grid_row), rows)
-                    })
-                } else {
-                    i % count
-                };
-                if col >= widths.len() {
-                    widths.resize(col + 1, 0.);
-                }
+                let col = i % count;
                 widths[col] = widths[col].max(size + m.left + m.right);
             }
             return edges + widths.iter().sum::<f32>() + cs.column_gap * (widths.len() - 1) as f32;

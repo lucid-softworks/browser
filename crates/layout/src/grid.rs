@@ -1663,6 +1663,72 @@ impl GridFlow {
     }
 }
 
+/// Measure implicit auto columns before an enclosing shrink-to-fit
+/// block chooses its line width. Spanning items occupy every crossed
+/// column even when their own width is smaller than the other items.
+pub(crate) fn intrinsic_flow_columns(
+    items: &[&LayoutBox],
+    cs: &style::ComputedStyle,
+    rows: usize,
+    minimum: bool,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> f32 {
+    let mut flow = GridFlow {
+        minor_count: rows,
+        ..Default::default()
+    };
+    let dense = cs
+        .extra_properties
+        .get("grid-auto-flow")
+        .is_some_and(|v| v.contains("dense"));
+    let mut placements = items
+        .iter()
+        .map(|&item| {
+            let style = style_of(item, styles);
+            let (col, cols) = placement_to_cell(
+                style.and_then(|s| s.grid_column),
+                cs.grid_template_columns.len(),
+            );
+            let (row, height) = placement_to_cell(style.and_then(|s| s.grid_row), rows);
+            (item, col, cols, row, height)
+        })
+        .collect::<Vec<_>>();
+    placements.sort_by_key(|(_, col, _, row, _)| (col.is_none(), col.is_some() && row.is_none()));
+    let mut widths = vec![0f32; cs.grid_template_columns.len().max(1)];
+    let mut spans = Vec::new();
+    for (item, col, cols, row, height) in placements {
+        let (start, _) = flow.place(col, row, cols, height, dense);
+        if widths.len() < start + cols {
+            widths.resize(start + cols, 0.);
+        }
+        let m = item.dimensions.margin;
+        let width = if minimum && explicit_width(item, styles).is_none() {
+            crate::table::cell_min_content_width(item, styles, measurer)
+        } else {
+            intrinsic_width(item, styles, measurer)
+        };
+        let outer = width.max(item_min_width(item, styles)) + m.left + m.right;
+        if cols == 1 {
+            widths[start] = widths[start].max(outer);
+        } else {
+            spans.push((cols, start, outer - cs.column_gap * (cols - 1) as f32));
+        }
+    }
+    spans.sort_by_key(|s| s.0);
+    for group in spans.chunk_by(|a, b| a.0 == b.0) {
+        let initial = widths.clone();
+        for &(cols, start, width) in group {
+            let range = start..start + cols;
+            let extra = (width - initial[range.clone()].iter().sum::<f32>()) / cols as f32;
+            for i in range {
+                widths[i] = widths[i].max(initial[i] + extra);
+            }
+        }
+    }
+    widths.iter().sum::<f32>() + cs.column_gap * (widths.len() - 1) as f32
+}
+
 #[derive(Default)]
 pub(crate) struct GridSpace {
     /// Flex and grid item layout already resolved the physical width.
@@ -1924,11 +1990,22 @@ pub(crate) fn layout_grid(
             .filter(|(r, _)| !r.is_empty() && r.end <= tracks.len())
         {
             let unit = &tracks[range.clone()];
-            if span > 1 && unit.len() > 1 {
+            if span > 1 && tracks.len() > 1 {
                 // An unplaced span can cross a repeat boundary. Reserve
                 // fixed tracks before sharing the remainder between the
                 // intrinsic tracks at each possible starting position.
-                let fixed = |i: usize| match unit[i % unit.len()] {
+                // Include spans crossing the fixed prefix or suffix,
+                // plus one full period of starts inside the repetition.
+                let prefix = range.start.min(span - 1);
+                let suffix = (tracks.len() - range.end).min(span - 1);
+                let middle = (span - 1).div_ceil(unit.len()) * unit.len() + unit.len();
+                let fixed = |i: usize| match if i < prefix {
+                    tracks[range.start - prefix + i]
+                } else if i < prefix + middle {
+                    unit[(i - prefix) % unit.len()]
+                } else {
+                    tracks[range.end + i - prefix - middle]
+                } {
                     style::TrackSize::Px(v) => Some(v),
                     style::TrackSize::FixedRange(_, v) => Some(v),
                     _ => None,
@@ -1943,11 +2020,22 @@ pub(crate) fn layout_grid(
                     }
                 }
                 let mut contribution = 0f32;
-                for i in 0..unit.len() {
-                    if flexible > 0
-                        && start.is_none_or(|s| s.saturating_sub(range.start) % unit.len() == i)
-                    {
+                let last = prefix + middle + suffix - span;
+                for i in 0..=last {
+                    let candidate = start.is_none_or(|s| {
+                        if s < range.start {
+                            s + prefix == range.start + i
+                        } else {
+                            i >= prefix
+                                && i < prefix + unit.len()
+                                && (s - range.start) % unit.len() == i - prefix
+                        }
+                    });
+                    if flexible > 0 && candidate {
                         contribution = contribution.max((space - sum) / flexible as f32);
+                    }
+                    if i == last {
+                        break;
                     }
                     if let Some(v) = fixed(i) {
                         sum -= v;
