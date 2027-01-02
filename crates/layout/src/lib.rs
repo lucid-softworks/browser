@@ -10743,6 +10743,20 @@ mod tests {
     }
 
     #[test]
+    fn grid_ignores_preserved_whitespace_only_runs() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, grid, "style", "display:grid;white-space:pre");
+        doc.append_child(grid, dom::NodeData::Text("\n  \t".into()));
+        doc.append_element(grid, "div");
+        doc.append_child(grid, dom::NodeData::Text("\n".into()));
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 400., 300., &Stub, &HashMap::new(), None);
+        let item = find_box(&root, &|b| b.node == Some(grid)).unwrap();
+        assert_eq!(item.children.len(), 1);
+    }
+
+    #[test]
     fn inline_grid_sizes_implicit_columns_before_percentage_resolution() {
         let rects = grid_item_rects(
             "display:inline-grid;grid-template-columns:50%;justify-content:space-between",

@@ -974,12 +974,23 @@ pub(crate) fn build_children(
     ) {
         let mut items = Vec::new();
         let mut run = Vec::new();
+        let grid = parent_style.is_some_and(|s| {
+            matches!(s.display, style::Display::Grid | style::Display::InlineGrid)
+        });
         let flush = |items: &mut Vec<LayoutBox>, run: &mut Vec<LayoutBox>| {
+            // Grid discards whitespace-only anonymous items even when
+            // the text was split into preserved lines. Keep real BRs.
             if run.iter().any(|b| match &b.content {
                 BoxContent::Text(t) => {
-                    b.style.white_space.preserves_spaces()
+                    (!grid && b.style.white_space.preserves_spaces())
                         || !t.bytes().all(|c| c.is_ascii_whitespace())
                 }
+                BoxContent::LineBreak if grid => b.node.is_none_or(|id| {
+                    !matches!(
+                        doc.get(id).data,
+                        dom::NodeData::Text(_) | dom::NodeData::Cdata(_)
+                    )
+                }),
                 _ => true,
             }) {
                 let mut item = make_anonymous(std::mem::take(run));
