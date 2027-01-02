@@ -2600,6 +2600,7 @@ fn layout_float_child(
             measurer,
             None,
             BlockBasis {
+                shares_flow: false,
                 width: content.width,
                 definite_height: content.height > 0.,
                 fit_button: false,
