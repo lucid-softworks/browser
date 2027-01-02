@@ -3982,6 +3982,7 @@ pub(crate) fn layout_grid(
         && cs.width.is_none()
         && cs.width_pct.is_none()
         && (cs.float != style::Float::None
+            || cs.width_fit_content
             || cs.display == style::Display::InlineGrid
             || (is_out_of_flow(boxx, styles) && (cs.left.is_none() || cs.right.is_none())))
         && col_tracks
