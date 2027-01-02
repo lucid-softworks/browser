@@ -2986,6 +2986,36 @@ mod tests {
     }
 
     #[test]
+    fn file_input_scroll_marker_scrolls_without_opening_chooser() {
+        let mut engine = load_rendered(
+            r#"<!doctype html><style>
+                body {margin:0}
+                #port {height:80px;overflow:auto;scroll-marker-group:before}
+                #port::scroll-marker-group {display:flex;height:20px}
+                input {display:block;width:160px;height:40px}
+                input::scroll-marker {display:block;content:"";width:20px;height:20px}
+            </style><div id="port"><div style="height:100px"></div><input type="file"></div>"#,
+            "file-input-marker.html",
+            320,
+            200,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        engine.set_file_chooser_handler(Some(std::sync::Arc::new(move |req| {
+            tx.send(req).unwrap();
+        })));
+
+        // The marker and the input hit the same DOM node but have different default actions.
+        let target = engine.mouse_target(10., 10.).unwrap();
+        assert!(engine.dispatch_click(10., 10.));
+        assert_eq!(engine.console_eval("port.scrollTop > 0"), "true");
+        assert!(rx.try_recv().is_err());
+
+        engine.render();
+        assert!(engine.dispatch_click(30., 80.));
+        assert_eq!(rx.try_recv().unwrap().node_id, target.0);
+    }
+
+    #[test]
     fn overflow_marker_tracks_the_selected_child() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
