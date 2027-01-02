@@ -958,7 +958,18 @@ pub(crate) fn layout_flex_with_height(
         // Cross size of this line = max actual item cross size, but if the container has an
         // explicit cross size and this is a single line, the line fills the container's cross
         // extent (so alignment / stretch are measured against the container box).
-        let content_cross: f32 = line.iter().map(|&mi| actual_cross[mi]).fold(0.0, f32::max);
+        // The item with the deepest baseline need not have the largest
+        // descent. Reserve room for both sides of the shared baseline.
+        let content_cross = line
+            .iter()
+            .map(|&mi| {
+                let shift = match (ref_baseline, item_baseline[mi]) {
+                    (Some(reference), Some(offset)) => reference - offset,
+                    _ => 0.,
+                };
+                actual_cross[mi] + shift
+            })
+            .fold(0.0, f32::max);
         let line_cross: f32 = match cross_container {
             Some(c) if !wrap => c,
             Some(c) if lines.len() == 1 => c.max(content_cross),
