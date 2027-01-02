@@ -1420,7 +1420,11 @@ pub(crate) fn paint_box_opacity(
                 };
                 let (pen, base, local) = match b.glyph_rotation {
                     Rotation::None => (tx, (ty + ascent).round(), 0),
-                    Rotation::Clockwise => (ty, (-tx - content.width * sx + ascent).round(), 1),
+                    // Snap the physical line edge before applying the font ascent,
+                    // matching the pixel boundary used by vertical backgrounds.
+                    Rotation::Clockwise => {
+                        (ty, -(tx + content.width * sx).round() + ascent.round(), 1)
+                    }
                     Rotation::HalfTurn => (
                         -tx - content.width * sx,
                         (-ty - content.height * sy + ascent).round(),
