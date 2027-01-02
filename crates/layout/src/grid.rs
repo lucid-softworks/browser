@@ -476,7 +476,8 @@ fn transferred_ratio_width(
     let border_box = item.box_sizing == style::BoxSizing::BorderBox;
     let height = if let Some(pct) = item.height_pct {
         h * pct + item.height_pct_offset - if border_box { v } else { 0. }
-    } else if item_alignment(item, s, false) == "stretch"
+    } else if (item_alignment(item, s, false) == "stretch"
+        || (item_alignment(item, s, false) == "normal" && s.width_max_content))
         && !item.margin_auto[0]
         && !item.margin_auto[2]
     {
