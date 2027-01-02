@@ -12636,6 +12636,54 @@ mod tests {
     }
 
     #[test]
+    fn vertical_inline_grid_exports_the_baseline_aligned_item() {
+        for mode in ["vertical-lr", "vertical-rl"] {
+            let mut doc = dom::Document::new();
+            let wrapper = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                wrapper,
+                "style",
+                &format!("writing-mode:{mode};text-orientation:sideways;line-height:0"),
+            );
+            let marker = doc.append_element(wrapper, "div");
+            set_attr(
+                &mut doc,
+                marker,
+                "style",
+                "display:inline-block;width:20px;height:10px",
+            );
+            let grid = doc.append_element(wrapper, "div");
+            set_attr(
+                &mut doc,
+                grid,
+                "style",
+                "display:inline-grid;grid-auto-flow:column",
+            );
+            let mut aligned = None;
+            for (width, align) in [(150, "start"), (75, "baseline"), (100, "start")] {
+                let item = doc.append_element(grid, "div");
+                set_attr(
+                    &mut doc,
+                    item,
+                    "style",
+                    &format!("width:{width}px;height:50px;align-self:{align}"),
+                );
+                if align == "baseline" {
+                    aligned = Some(item);
+                }
+            }
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 600., 400., &Stub, &HashMap::new(), None);
+            assert_eq!(
+                rect_of(&tree, marker).x,
+                rect_of(&tree, aligned.unwrap()).x,
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
     fn sideways_vertical_lr_grid_synthesizes_the_left_baseline() {
         let rects=grid_item_rects("display:grid;writing-mode:vertical-lr;text-orientation:sideways;align-items:baseline;grid-template-columns:100px 100px;width:200px;font:20px/1 monospace",&[("padding-left:10px","X"),("writing-mode:horizontal-tb;width:100px","Y")]);
         assert_eq!(rects[1].x - rects[0].x, 14.);
