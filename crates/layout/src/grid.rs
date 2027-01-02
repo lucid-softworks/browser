@@ -273,6 +273,43 @@ fn fit_vertical_text(
     Some(clamp_height(child, (limit - edges).max(min), 0., styles))
 }
 
+/// A definite row in a single-cell grid fixes the wrapping extent of
+/// orthogonal content before the parent allocates its inline size.
+pub(crate) fn orthogonal_grid_minimum(
+    grid: &LayoutBox,
+    s: &style::ComputedStyle,
+    ctx: Ctx,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> Option<f32> {
+    let [item] = grid.children.as_slice() else {
+        return None;
+    };
+    if s.grid_lanes
+        || s.contain_width
+        || s.writing_mode != style::WritingMode::HorizontalTb
+        || s.width.is_some()
+        || s.width_pct.is_some()
+        || is_out_of_flow(item, styles)
+        || !s.grid_template_columns.is_empty()
+        || s.grid_auto_columns
+            .iter()
+            .any(|t| *t != style::TrackSize::Auto)
+    {
+        return None;
+    }
+    let height = match s.grid_template_rows.as_slice() {
+        [style::TrackSize::Px(h)] => *h,
+        [] | [style::TrackSize::Auto] => s.height?,
+        _ => return None,
+    };
+    let d = item.dimensions;
+    let edges = d.margin_box().height - d.content.height;
+    let width =
+        orthogonal_contribution(item, Some((height - edges).max(0.)), ctx, styles, measurer)?;
+    Some(width + d.margin.left + d.margin.right)
+}
+
 /// A subgrid's orthogonal text can wrap against a definite row even
 /// while the parent column is under an intrinsic sizing constraint.
 fn orthogonal_contribution(

@@ -311,6 +311,17 @@ pub(crate) fn layout_flex_with_height(
         } else {
             None
         };
+        // The wrapped block extent of an orthogonal grid item contributes
+        // to both the flex basis and the automatic main-axis minimum.
+        let grid_min = if main_horizontal
+            && matches!(
+                ccs.display,
+                style::Display::Grid | style::Display::InlineGrid
+            ) {
+            crate::grid::orthogonal_grid_minimum(child, &ccs, ctx, styles, measurer)
+        } else {
+            None
+        };
         let content_width = || {
             if let Some((w, _)) = image_size {
                 return w;
@@ -320,7 +331,8 @@ pub(crate) fn layout_flex_with_height(
                 Some(w) if ccs.box_sizing == style::BoxSizing::BorderBox => (w - edges).max(0.0),
                 Some(w) => w,
                 None => {
-                    let preferred = (intrinsic_width(child, styles, measurer) - edges).max(0.);
+                    let preferred = (intrinsic_width(child, styles, measurer) - edges)
+                        .max(grid_min.unwrap_or(0.));
                     let available = (content.width - cross_edges).max(0.);
                     if !main_horizontal && !ccs.width_max_content && preferred > available {
                         // Non-stretched column items with auto width use fit-content.
@@ -530,6 +542,11 @@ pub(crate) fn layout_flex_with_height(
             }
         } else {
             0.
+        };
+        let auto_min = if ccs.min_width.is_none() && !ccs.overflow_scrollport {
+            auto_min.max(grid_min.unwrap_or_default())
+        } else {
+            auto_min
         };
         metas.push(Item {
             auto_min,
