@@ -82,20 +82,21 @@ impl Default for StrokeStyle {
 
 impl StrokeStyle {
     fn apply(&mut self, prop: impl Fn(&str) -> Option<String>) {
-        match prop("stroke-linecap").as_deref() {
+        let keyword = |name| prop(name).map(|v| v.trim().to_ascii_lowercase());
+        match keyword("stroke-linecap").as_deref() {
             Some("butt") => self.cap = Cap::Butt,
             Some("round") => self.cap = Cap::Round,
             Some("square") => self.cap = Cap::Square,
             _ => {}
         }
-        match prop("stroke-linejoin").as_deref() {
+        match keyword("stroke-linejoin").as_deref() {
             Some("miter") => self.join = Join::Miter,
             Some("round") => self.join = Join::Round,
             Some("bevel") => self.join = Join::Bevel,
             _ => {}
         }
-        if let Some(limit) = prop("stroke-miterlimit").and_then(|v| v.parse::<f32>().ok()) {
-            if limit >= 1. {
+        if let Some(limit) = prop("stroke-miterlimit").and_then(|v| v.trim().parse::<f32>().ok()) {
+            if limit >= 0. {
                 self.miter_limit = limit;
             }
         }
@@ -103,19 +104,31 @@ impl StrokeStyle {
             self.dash_offset = offset;
         }
         if let Some(value) = prop("stroke-dasharray").filter(|v| v != "inherit") {
-            let lengths: Option<Vec<f32>> = value
-                .split(|c: char| c == ',' || c.is_ascii_whitespace())
-                .filter(|v| !v.is_empty())
-                .map(|v| parse_len(v).filter(|v| *v >= 0.))
-                .collect();
-            // `none`, an invalid list and a list without ink all give a solid line.
-            let mut lengths = lengths.unwrap_or_default();
-            if lengths.iter().sum::<f32>() <= 0. {
-                lengths.clear();
-            } else if lengths.len() % 2 == 1 {
-                lengths.extend_from_within(..);
+            let lengths: Option<Vec<f32>> = if value.trim().eq_ignore_ascii_case("none") {
+                Some(Vec::new())
+            } else {
+                // A comma needs a length on both sides.
+                value
+                    .split(',')
+                    .map(|part| {
+                        part.split_ascii_whitespace()
+                            .map(|v| parse_len(v).filter(|v| *v >= 0.))
+                            .collect::<Option<Vec<_>>>()
+                            .filter(|lengths| !lengths.is_empty())
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .map(|parts| parts.concat())
+            };
+            // An invalid list is no declaration, so the inherited dashes stay.
+            if let Some(mut lengths) = lengths {
+                // `none` and a list without ink give a solid line.
+                if lengths.iter().sum::<f32>() <= 0. {
+                    lengths.clear();
+                } else if lengths.len() % 2 == 1 {
+                    lengths.extend_from_within(..);
+                }
+                self.dashes = lengths.into();
             }
-            self.dashes = lengths.into();
         }
     }
 }
@@ -701,7 +714,7 @@ fn apply_paint(
         };
     }
     if let Some(v) = prop(el, "stroke-width", &style) {
-        if let Some(w) = parse_len(&v) {
+        if let Some(w) = parse_len(&v).filter(|w| *w >= 0.) {
             st.stroke_width = w;
         }
     }
@@ -2620,6 +2633,8 @@ mod tests {
             (r#"stroke-linecap="butt""#, 0, 0),
             (r#"stroke-linecap="round""#, 255, 0),
             (r#"stroke-linecap="square""#, 255, 255),
+            (r#"stroke-linecap="SQUARE""#, 255, 255),
+            (r#"stroke-linecap="bogus""#, 0, 0),
         ] {
             for x in [44, 155] {
                 assert_eq!(alpha(cap, line, x, 100), middle, "{cap} {x}");
@@ -2651,6 +2666,9 @@ mod tests {
             (r#"stroke-linejoin="round""#, 0, 255),
             (r#"stroke-linejoin="bevel""#, 0, 0),
             (r#"stroke-miterlimit="1""#, 0, 0),
+            (r#"stroke-miterlimit="0.5""#, 0, 0),
+            (r#"stroke-miterlimit="-1""#, 255, 255),
+            (r#"stroke-linejoin="BEVEL""#, 0, 0),
         ] {
             assert_eq!(alpha(join, 75), miter, "{join}");
             assert_eq!(alpha(join, 82), arc, "{join}");
@@ -2707,6 +2725,38 @@ mod tests {
                 solid,
                 "{list}"
             );
+        }
+    }
+
+    #[test]
+    fn negative_stroke_width_keeps_the_inherited_width() {
+        let alpha = |width: &str| {
+            let html = format!(
+                r#"<svg width="200" height="200"><g stroke-width="40"><path d="M0 100H200" stroke="red" stroke-width="{width}"/></g></svg>"#
+            );
+            px(&render(&html, 200, 200), 100, 85).3
+        };
+        assert_eq!([alpha("-5"), alpha("10"), alpha("0")], [255, 0, 0]);
+    }
+
+    #[test]
+    fn invalid_dashes_keep_the_inherited_pattern() {
+        let row = |attrs: &str| {
+            let html = format!(
+                r#"<svg viewBox="0 0 100 10"><g stroke-dasharray="10 10"><path d="M0 5H100" stroke="red" stroke-width="10" {attrs}/></g></svg>"#
+            );
+            let image = render(&html, 200, 20);
+            [5, 25, 45, 65, 85].map(|x| px(&image, x, 10).3 != 0)
+        };
+        let dashed = [true, false, true, false, true];
+        assert_eq!(row(""), dashed);
+        for invalid in ["5 -5", "a", "5 a", "", "5,,5", ",5", "5,"] {
+            let attrs = format!(r#"stroke-dasharray="{invalid}""#);
+            assert_eq!(row(&attrs), dashed, "{invalid}");
+        }
+        for solid in ["none", "NONE", "0", "0 0"] {
+            let attrs = format!(r#"stroke-dasharray="{solid}""#);
+            assert_eq!(row(&attrs), [true; 5], "{solid}");
         }
     }
 
