@@ -7,6 +7,37 @@ fn add(ctx: &mut Ctx, list: &Value, name: Value, value: Value) -> Js<()> {
     invoke(ctx, list, "push", &[pair])?;
     Ok(())
 }
+
+enum EntryKind {
+    File,
+    Checkable,
+    Textarea,
+    Other,
+}
+
+fn entry_control(ctx: &mut Ctx, id: dom::NodeId) -> Option<(Value, EntryKind)> {
+    let state = host_state(ctx);
+    let doc = state.doc.borrow();
+    let dom::NodeData::Element(control) = &doc.get(id).data else {
+        return None;
+    };
+    let name = control.attrs.get("name").filter(|s| !s.is_empty())?;
+    if control.attrs.contains_key("disabled") || doc.disabled_by_fieldset(id) {
+        return None;
+    }
+    let kind = match control.tag.as_str() {
+        "input" => match input::kind(control).as_str() {
+            "file" => EntryKind::File,
+            "checkbox" | "radio" => EntryKind::Checkable,
+            "submit" | "button" | "reset" | "image" => return None,
+            _ => EntryKind::Other,
+        },
+        "textarea" => EntryKind::Textarea,
+        _ => EntryKind::Other,
+    };
+    Some((primitives::js_str(ctx, name), kind))
+}
+
 fn init(ctx: &mut Ctx, obj: &Value, args: &[Value]) -> Js {
     let list = ctx.make_array(vec![]);
     hidden(ctx, obj, "__entries", list.clone())?;
@@ -16,35 +47,26 @@ fn init(ctx: &mut Ctx, obj: &Value, args: &[Value]) -> Js {
         return Ok(Undefined);
     }
     for el in activation::forms::form_controls(ctx, form, "input,select,textarea")? {
-        let name = invoke(ctx, &el, "getAttribute", &[Value::str("name")])?;
-        if !name.boolean_value(ctx)
-            || invoke(ctx, &el, "hasAttribute", &[Value::str("disabled")])?.boolean_value(ctx)
-        {
+        let id = elements::controls::node(ctx, &el)?;
+        let Some((name, kind)) = entry_control(ctx, id) else {
+            continue;
+        };
+        // File entries come from the native selection, never the visible fake path.
+        if matches!(kind, EntryKind::File) {
+            if let Some(selection) = collections::files::selected_items(ctx, id)? {
+                for file in items(ctx, &selection)? {
+                    add(ctx, &list, name.clone(), file)?;
+                }
+            }
             continue;
         }
         let mut v = ctx.member_get(&el, "value")?;
-        match field(ctx, &el, "tagName")?.to_ascii_lowercase().as_str() {
-            "input" => match field(ctx, &el, "type")?.to_ascii_lowercase().as_str() {
-                "checkbox" | "radio" => {
-                    if !flag(ctx, &el, "checked")? {
-                        continue;
-                    }
-                    if !v.boolean_value(ctx) {
-                        v = Value::str("on");
-                    }
-                }
-                "file" => {
-                    if let Some(selection) = collections::files::selected_items(ctx, &el)? {
-                        for file in items(ctx, &selection)? {
-                            add(ctx, &list, name.clone(), file)?;
-                        }
-                    }
-                    continue;
-                }
-                "submit" | "button" | "reset" | "image" => continue,
-                _ => {}
-            },
-            "textarea" if !v.boolean_value(ctx) => v = ctx.member_get(&el, "textContent")?,
+        match kind {
+            EntryKind::Checkable if !flag(ctx, &el, "checked")? => continue,
+            EntryKind::Checkable if !v.boolean_value(ctx) => v = Value::str("on"),
+            EntryKind::Textarea if !v.boolean_value(ctx) => {
+                v = ctx.member_get(&el, "textContent")?
+            }
             _ => {}
         }
         if matches!(v, Null | Undefined) {

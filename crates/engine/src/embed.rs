@@ -453,9 +453,24 @@ mod tests {
         assert!(engine.complete_file_chooser(req.id, Some(std::slice::from_ref(&sample))));
         assert_eq!(engine.console_eval("fileEvents.join(',')"), "input,change");
         assert_eq!(
-            engine.console_eval("Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'files').get.call(document.getElementById('f'))[0].size"),
-            "13"
+            engine.console_eval(
+                r#"(() => {
+                    const f = document.getElementById('f');
+                    const files = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'files');
+                    const selected = files.get.call(f)[0];
+                    const value = Object.getOwnPropertyDescriptor(f, 'value');
+                    Object.defineProperty(f, 'value', {configurable: true, get() {
+                        fileEvents.push('value');
+                        throw Error('unexpected file value read');
+                    }});
+                    const data = new FormData(document.getElementById('login'));
+                    Object.defineProperty(f, 'value', value);
+                    return selected.size === 13 && data.get('upload') === selected;
+                })()"#
+            ),
+            "true"
         );
+        assert_eq!(engine.console_eval("fileEvents.join(',')"), "input,change");
         assert_eq!(
             engine
                 .console_eval("new FormData(document.getElementById('login')).get('upload').name"),

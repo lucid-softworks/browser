@@ -14699,6 +14699,34 @@ mod tests {
     }
 
     #[test]
+    fn formdata_excludes_files_in_disabled_fieldsets_until_reenabled() {
+        let doc = html::parse(
+            r#"<form><fieldset>
+                <legend><input type="file" name="exempt"></legend>
+                <div><input type="file" name="upload"></div>
+            </fieldset></form>"#,
+        );
+        let script = r#"
+            const form = document.querySelector('form');
+            const fieldset = form.querySelector('fieldset');
+            const file = new File(['dummy'], 'sample.txt');
+            const transfer = new DataTransfer();
+            transfer.items.add(file);
+            form.querySelector('[name=upload]').files = transfer.files;
+            form.querySelector('[name=exempt]').files = transfer.files;
+            if (new FormData(form).get('upload') !== file) throw Error('missing initial upload');
+            fieldset.setAttribute('disabled', '');
+            const disabled = new FormData(form);
+            if (disabled.has('upload')) throw Error('disabled upload included');
+            if (disabled.get('exempt') !== file) throw Error('first legend excluded');
+            fieldset.removeAttribute('disabled');
+            new FormData(form).get('upload') === file
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(out[0].value.as_deref(), Some("true"), "{out:?}");
+    }
+
+    #[test]
     fn formdata_routes_selected_files_to_the_live_form_owner() {
         let doc = html::parse(
             r#"<input form="b" name="before" value="1">

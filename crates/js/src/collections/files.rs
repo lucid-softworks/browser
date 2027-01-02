@@ -32,10 +32,7 @@ pub(crate) fn store(ctx: &mut Ctx, id: dom::NodeId, list: &Value) {
 }
 
 /// Read the backed selection without invoking the input's visible files property.
-pub(crate) fn selected_items(ctx: &mut Ctx, obj: &Value) -> Js<Option<Value>> {
-    let Some(id) = input(ctx, obj)? else {
-        return Ok(None);
-    };
+pub(crate) fn selected_items(ctx: &mut Ctx, id: dom::NodeId) -> Js<Option<Value>> {
     let list = host_state(ctx).file_lists.borrow().get(&id).cloned();
     let Some(list) = list else {
         return Ok(None);
