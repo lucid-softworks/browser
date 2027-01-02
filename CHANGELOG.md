@@ -4,6 +4,60 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [0.1.12](https://github.com/lucid-softworks/browser/compare/v0.1.11...v0.1.12) - 2027-01-02
+
+### Added
+
+- *(layout)* improve Grid sizing, subgrid placement and lane alignment ([#1960](https://github.com/lucid-softworks/browser/pull/1960))
+- *(overflow)* improve line clamping, clipping and scroll controls ([#1953](https://github.com/lucid-softworks/browser/pull/1953))
+- *(layout)* improve CSS Writing Modes conformance ([#1954](https://github.com/lucid-softworks/browser/pull/1954))
+- *(layout)* improve CSS Grid sizing, placement and subgrid support ([#1952](https://github.com/lucid-softworks/browser/pull/1952))
+- *(net)* add proxy, Accept-Language, HTTP Basic Auth, and streaming download hooks ([#1715](https://github.com/lucid-softworks/browser/pull/1715))
+- *(js)* support native WebGL 2 rendering contexts ([#1945](https://github.com/lucid-softworks/browser/pull/1945))
+- *(js)* enable native WebGL 1 in default builds ([#1849](https://github.com/lucid-softworks/browser/pull/1849))
+- *(desktop)* display and cache site favicons across tabs and restarts ([#1835](https://github.com/lucid-softworks/browser/pull/1835))
+- *(desktop)* support WebAuthn passkey registration and sign-in ([#1833](https://github.com/lucid-softworks/browser/pull/1833))
+- *(js)* implement HTMLFormControlsCollection and RadioNodeList ([#1950](https://github.com/lucid-softworks/browser/pull/1950))
+- *(net)* negotiate and decode Brotli responses ([#1839](https://github.com/lucid-softworks/browser/pull/1839))
+
+### Build & CI
+
+- *(js)* update Lumen to v0.3.0 ([#1943](https://github.com/lucid-softworks/browser/pull/1943))
+
+### Fixed
+
+- *(engine)* draw SVG stroke caps, joins and dashes ([#1959](https://github.com/lucid-softworks/browser/pull/1959))
+- *(js)* accept clamp() for sizes in CSSOM ([#1951](https://github.com/lucid-softworks/browser/pull/1951))
+- *(engine)* kern text with GPOS pair adjustments ([#1957](https://github.com/lucid-softworks/browser/pull/1957))
+- *(engine)* honor every preserveAspectRatio alignment in SVG viewports ([#1958](https://github.com/lucid-softworks/browser/pull/1958))
+- *(js)* apply ImageBitmap alpha options to WebGL 2 uploads ([#1946](https://github.com/lucid-softworks/browser/pull/1946))
+- *(engine)* improve CSS2 layout, text rendering and cascade conformance ([#1944](https://github.com/lucid-softworks/browser/pull/1944))
+- *(engine)* restore Bing homepage content and search navigation ([#1836](https://github.com/lucid-softworks/browser/pull/1836))
+- *(css)* resolve Acid Cat 1.0 and 1.1 conformance failures ([#1852](https://github.com/lucid-softworks/browser/pull/1852))
+- *(layout)* fit auto-sized block buttons to their contents ([#1840](https://github.com/lucid-softworks/browser/pull/1840))
+- *(style)* serialize computed border shorthands from their longhands ([#1949](https://github.com/lucid-softworks/browser/pull/1949))
+- *(js)* support binary IndexedDB keys and snapshot their bytes ([#1948](https://github.com/lucid-softworks/browser/pull/1948))
+- *(layout)* stretch grid editors inside minimum-height flex columns ([#1832](https://github.com/lucid-softworks/browser/pull/1832))
+- *(layout)* honor iframe aspect ratios after percentage sizing ([#1829](https://github.com/lucid-softworks/browser/pull/1829))
+
+### Performance
+
+- *(engine)* decode fallback font glyphs on demand ([#1955](https://github.com/lucid-softworks/browser/pull/1955))
+- *(css)* share parsed linked stylesheet rules with script sessions ([#1850](https://github.com/lucid-softworks/browser/pull/1850))
+- *(engine)* overlap async and blocking classic script downloads ([#1847](https://github.com/lucid-softworks/browser/pull/1847))
+- *(engine)* reuse image batch connections for CSS backgrounds ([#1846](https://github.com/lucid-softworks/browser/pull/1846))
+- *(engine)* reuse page connections for CSS font requests ([#1845](https://github.com/lucid-softworks/browser/pull/1845))
+- *(engine)* defer geometry after a complete scripted page preview ([#1841](https://github.com/lucid-softworks/browser/pull/1841))
+- *(style)* reuse compiled selectors on the script thread ([#1848](https://github.com/lucid-softworks/browser/pull/1848))
+- *(js)* adopt Lumen v0.2.1 for shallow object release ([#1843](https://github.com/lucid-softworks/browser/pull/1843))
+- *(js)* index custom element constructors within each realm ([#1842](https://github.com/lucid-softworks/browser/pull/1842))
+- *(js)* reuse prepared external classic scripts across navigations ([#1838](https://github.com/lucid-softworks/browser/pull/1838))
+- *(net)* reuse fresh immutable assets and large web fonts ([#1834](https://github.com/lucid-softworks/browser/pull/1834))
+- *(paint)* skip fully inset pixels in rounded rectangle strokes ([#1844](https://github.com/lucid-softworks/browser/pull/1844))
+- *(style)* skip pseudo-elements without content ([#1956](https://github.com/lucid-softworks/browser/pull/1956))
+- *(style)* reuse repeated media query results within a selector build ([#1851](https://github.com/lucid-softworks/browser/pull/1851))
+- *(style)* reuse recent :has() matches across nested ancestors ([#1837](https://github.com/lucid-softworks/browser/pull/1837))
+
 ## [0.1.11](https://github.com/lucid-softworks/browser/compare/v0.1.10...v0.1.11) - 2027-01-01
 
 ### Added
