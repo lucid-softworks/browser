@@ -343,19 +343,23 @@ pub(crate) fn intrinsic_width_for(
             (&cs.grid_template_rows, cs.row_gap)
         };
         if !tracks.is_empty() {
-            // Column auto-flow fills one logical column down the rows
-            // before moving to the next. In vertical writing modes those
-            // row contributions determine the physical intrinsic width.
+            // In vertical writing modes logical row contributions
+            // determine the physical intrinsic width. Row flow fills
+            // the available columns before advancing to another row.
+            let column_flow = cs
+                .extra_properties
+                .get("grid-auto-flow")
+                .is_some_and(|v| v.starts_with("column"));
+            let columns = cs.grid_template_columns.len();
             if cs.writing_mode != style::WritingMode::HorizontalTb
                 && !cs.grid_lanes
-                && cs
-                    .extra_properties
-                    .get("grid-auto-flow")
-                    .is_some_and(|v| v.starts_with("column"))
+                && (column_flow || columns > 0 && boxx.children.len() <= tracks.len() * columns)
                 && tracks.iter().all(|t| {
                     matches!(
                         t,
-                        style::TrackSize::MinContent | style::TrackSize::MaxContent
+                        style::TrackSize::MinContent
+                            | style::TrackSize::MaxContent
+                            | style::TrackSize::Auto
                     )
                 })
                 && boxx.children.iter().all(|child| {
@@ -370,9 +374,14 @@ pub(crate) fn intrinsic_width_for(
                     .filter(|c| !is_out_of_flow(c, styles))
                     .enumerate()
                 {
-                    let row = i % tracks.len();
+                    let row = if column_flow {
+                        i % tracks.len()
+                    } else {
+                        i / columns
+                    };
                     let m = child.dimensions.margin;
-                    let min = tracks[row] == style::TrackSize::MinContent;
+                    let min = tracks[row] == style::TrackSize::MinContent
+                        || minimum && tracks[row] == style::TrackSize::Auto;
                     let width = intrinsic_width_for(child, styles, measurer, min);
                     widths[row] = widths[row].max(width + m.left + m.right);
                 }
