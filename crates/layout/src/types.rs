@@ -61,6 +61,8 @@ pub struct GridGeometry {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ImageFit {
+    Natural,
+    ScaleDown,
     Cover,
     Contain,
 }
@@ -166,6 +168,7 @@ pub struct PaintStyle {
     pub auto_scrollbar: [bool; 2],
     /// Physical track thickness. Negative values indicate top/left.
     pub scroll_tracks: [i8; 2],
+    pub ellipsis_rtl: bool,
     pub text_ellipsis: Option<std::sync::Arc<str>>,
     /// Extra px advance added per character (`letter-spacing`). Painter uses it to space glyphs.
     pub letter_spacing: f32,
@@ -213,6 +216,7 @@ pub struct PaintExtras {
     /// The winning grid strokes at the four cell corners, clockwise from top left.
     pub collapsed_corners: Option<[style::Rgba; 4]>,
     /// Horizontal scroll range and current offset, in layout pixels.
+    pub scrollbar_colors: Option<[style::Rgba; 2]>,
     pub horizontal_scroll: Option<(f32, f32)>,
     /// Scroll owner for a separate, clipped foreground paint fragment.
     pub scroll_owner: Option<dom::NodeId>,
@@ -313,6 +317,7 @@ impl Default for PaintStyle {
             clip_axes: [false; 2],
             auto_scrollbar: [false; 2],
             scroll_tracks: [0; 2],
+            ellipsis_rtl: false,
             text_ellipsis: None,
             kerning: true,
             letter_spacing: 0.0,

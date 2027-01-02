@@ -1231,6 +1231,43 @@ impl Engine {
         let view_left = self.scroll_x;
         let view_right = view_left + root_w;
 
+        // Intersect the target with ancestor clips, leaving its own bounding
+        // box intact for boundingClientRect and the ratio denominator.
+        let mut clips: HashMap<_, _> = targets
+            .iter()
+            .filter(|t| matches!(t.kind, ObsKind::Io))
+            .map(|t| (t.node_id, None))
+            .collect();
+        if !clips.is_empty() {
+            let mut pending = vec![(
+                &cache.root,
+                [
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::INFINITY,
+                    f32::INFINITY,
+                ],
+            )];
+            while let Some((b, mut edges)) = pending.pop() {
+                if let Some(slot) = b.node.and_then(|n| clips.get_mut(&n.0)) {
+                    slot.get_or_insert(edges);
+                }
+                if b.style.has_overflow_clip() {
+                    let [x, y] = b.style.overflow_clip_axes();
+                    let clip = b.overflow_clip_geometry().0;
+                    if x {
+                        edges[0] = edges[0].max(clip.x);
+                        edges[2] = edges[2].min(clip.x + clip.width);
+                    }
+                    if y {
+                        edges[1] = edges[1].max(clip.y);
+                        edges[3] = edges[3].min(clip.y + clip.height);
+                    }
+                }
+                pending.extend(b.children.iter().map(|child| (child, edges)));
+            }
+        }
+
         // Build the delivery JSON, recording only changed/initial observations.
         let mut items: Vec<String> = Vec::new();
         for t in &targets {
@@ -1246,10 +1283,11 @@ impl Engine {
                     let ex1 = rect.x + rect.width;
                     let ey1 = rect.y + rect.height;
                     let [top, right, bottom, left] = t.margin;
-                    let ix0 = ex0.max(view_left - left);
-                    let iy0 = ey0.max(view_top - top);
-                    let ix1 = ex1.min(view_right + right);
-                    let iy1 = ey1.min(view_bottom + bottom);
+                    let [cx0, cy0, cx1, cy1] = clips[&t.node_id].unwrap_or([ex0, ey0, ex1, ey1]);
+                    let ix0 = ex0.max(view_left - left).max(cx0);
+                    let iy0 = ey0.max(view_top - top).max(cy0);
+                    let ix1 = ex1.min(view_right + right).min(cx1);
+                    let iy1 = ey1.min(view_bottom + bottom).min(cy1);
                     let iw = (ix1 - ix0).max(0.0);
                     let ih = (iy1 - iy0).max(0.0);
                     let overlap = iw * ih;

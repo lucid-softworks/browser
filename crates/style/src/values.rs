@@ -786,6 +786,7 @@ pub struct ComputedStyle {
     pub scroll_marker: Option<Box<ComputedStyle>>,
     pub current_marker: Option<Box<ComputedStyle>>,
     /// Normal and current styles of a generated column marker.
+    pub column_snap_align: Option<Box<str>>,
     pub column_markers: Option<Box<[Option<Box<ComputedStyle>>; 2]>>,
     /// Computed style of the `::after` pseudo-element (see [`before`](Self::before)).
     pub after: Option<Box<ComputedStyle>>,

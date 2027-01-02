@@ -2335,6 +2335,7 @@ pub(crate) fn compute_element_style<'a>(
         marker_group: None,
         scroll_marker: None,
         current_marker: None,
+        column_snap_align: None,
         column_markers: None,
         after: None,
         // `color-scheme` inherits (initial `Normal`).
@@ -2356,6 +2357,7 @@ pub(crate) fn compute_element_style<'a>(
                     | "grid-template-rows"
                     | "grid-auto-flow"
                     | "background-origin"
+                    | "scroll-snap-align"
                     | "scrollbar-width"
                     | "backdrop-filter"
                     | "background-clip"
@@ -2489,6 +2491,7 @@ pub(crate) fn compute_element_style<'a>(
     let mut group_matches = Vec::new();
     let mut marker_matches = Vec::new();
     let mut current_matches = Vec::new();
+    let mut column_matches = Vec::new();
     let mut column_markers = Vec::new();
     let mut current_columns = Vec::new();
     let mut backdrop_matches = Vec::new();
@@ -2532,6 +2535,7 @@ pub(crate) fn compute_element_style<'a>(
             Some(PseudoElement::Other(key)) if key == "scroll-marker-group" => {
                 group_matches.push(rule)
             }
+            Some(PseudoElement::Other(key)) if key == "column" => column_matches.push(rule),
             Some(PseudoElement::Other(key)) if key == "column::scroll-marker" => {
                 column_markers.push(rule)
             }
@@ -3489,13 +3493,21 @@ pub(crate) fn compute_element_style<'a>(
                 .insert("contain".into(), "size layout".into());
         }
     }
+    static LINK: std::sync::LazyLock<Vec<(String, String)>> = std::sync::LazyLock::new(|| {
+        vec![
+            ("color".into(), "#0000ee".into()),
+            ("text-decoration".into(), "underline".into()),
+        ]
+    });
+    if !marker_matches.is_empty() || !current_matches.is_empty() {
+        marker_matches.push((0, 0, 0, LINK.as_slice(), None));
+    }
+    if !column_matches.is_empty() {
+        style.column_snap_align = cascade_pseudo(&style, None, &column_matches, &vars)
+            .and_then(|mut cs| cs.extra_properties.remove("scroll-snap-align"))
+            .map(Into::into);
+    }
     if !column_markers.is_empty() || !current_columns.is_empty() {
-        static LINK: std::sync::LazyLock<Vec<(String, String)>> = std::sync::LazyLock::new(|| {
-            vec![
-                ("color".into(), "#0000ee".into()),
-                ("text-decoration".into(), "underline".into()),
-            ]
-        });
         column_markers.push((0, 0, 0, LINK.as_slice(), None));
         let base = cascade_pseudo(&style, Some(el), &column_markers, &vars);
         let active = if current_columns.is_empty() {
@@ -3690,7 +3702,9 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.marker_group = None;
     ps.scroll_marker = None;
     ps.current_marker = None;
+    ps.column_snap_align = None;
     ps.column_markers = None;
+    ps.extra_properties.remove("scroll-snap-align");
     ps.column_count = None;
     ps.column_width = None;
     ps.column_span_all = false;

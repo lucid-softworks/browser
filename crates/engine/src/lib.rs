@@ -2846,6 +2846,49 @@ mod tests {
     }
 
     #[test]
+    fn overflow_clip_margin_updates_intersection() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0">
+          <div style="height:110px"></div>
+          <div id="port" style="overflow:clip;overflow-clip-margin:20px;width:50px;height:50px">
+            <div id="target" style="position:relative;top:-40px;width:50px;height:100px"></div>
+          </div><script>
+          window.seen=[];
+          new IntersectionObserver(([entry])=>seen.push(entry.isIntersecting)).observe(target);
+          </script>"#,
+            "clip-intersection.html",
+            200,
+            100,
+        );
+        e.tick();
+        e.console_eval("port.style.overflowClipMargin='0px'");
+        e.render();
+        e.tick();
+        assert_eq!(e.console_eval("seen.join()"), "true,false");
+    }
+
+    #[test]
+    fn overflow_fullscreen_escapes_ancestor_clip() {
+        let mut e = load_rendered(
+            r#"<!doctype html>
+          <div style="overflow:hidden;width:50px;height:50px">
+            <div id="panel" style="height:100px;background:green"></div>
+          </div><script>panel.onclick=()=>panel.requestFullscreen()</script>"#,
+            "fullscreen-clip.html",
+            300,
+            200,
+        );
+        e.dispatch_click(20., 20.);
+        e.tick();
+        e.render();
+        assert_eq!(e.console_eval("document.fullscreenElement===panel"), "true");
+        assert_eq!(px_at(&e, 150, 150), (0, 128, 0));
+        e.console_eval("document.exitFullscreen()");
+        e.tick();
+        assert_eq!(e.console_eval("document.fullscreenElement===null"), "true");
+    }
+
+    #[test]
     fn overflow_columns_generate_one_marker_per_fragment() {
         let mut e = load_rendered(
             r#"<!doctype html><style>

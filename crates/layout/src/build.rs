@@ -566,11 +566,12 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             .map(|axis| cs.extra_properties.get(axis).is_some_and(|v| v == "clip")),
         auto_scrollbar: [false; 2],
         scroll_tracks: [0; 2],
+        ellipsis_rtl: cs.direction == style::Direction::Rtl,
         text_ellipsis: cs
             .extra_properties
             .get("text-overflow")
             .and_then(|v| style::overflow::text_marker(v))
-            .map(Into::into),
+            .map(|v| crate::bidi::isolated_marker(&v, cs.direction).into()),
         // At small sizes prefer the font's unadjusted spacing for
         // legibility. Explicit normal always requests pair positioning.
         kerning: match cs.extra_properties.get("font-kerning").map(String::as_str) {
@@ -590,6 +591,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             || cs.clip_rect.is_some()
             || (cs.overflow_scrollport
                 && matches!(cs.get_property("overflow-x").as_str(), "auto" | "scroll"))
+            || cs.extra_properties.contains_key("scrollbar-color")
             || cs.extra_properties.contains_key("background-clip")
             || cs.background_gradient.is_some()
             || drop_shadow.is_some()
@@ -621,6 +623,11 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                 is_caption: false,
                 table_cell_clips: None,
                 collapsed_corners: None,
+                scrollbar_colors: cs
+                    .extra_properties
+                    .get("scrollbar-color")
+                    .and_then(|v| style::overflow::scrollbar_colors(v, cs.color))
+                    .filter(|_| !style::forced_colors_active()),
                 horizontal_scroll: None,
                 scroll_owner: None,
                 clip_path: clip_path.map(|s| s.as_str().into()),
@@ -727,7 +734,7 @@ fn scroll_marker_group(
         bx.generated_sizes,
     )?;
     apply_ch_lengths(&mut group, cs, bx.measurer);
-    if let Some(markers) = scroller.column_markers.as_ref() {
+    if scroller.column_markers.is_some() {
         let count = bx.columns.get(&id).copied().unwrap_or(0);
         let selected = doc
             .scroll_column_target
@@ -735,14 +742,8 @@ fn scroll_marker_group(
             .copied()
             .unwrap_or(0)
             .min(count.saturating_sub(1));
-        for index in 0..count {
+        for (index, ref marker) in scroller.column_marker_styles(count, selected) {
             let current = index == selected;
-            let Some(marker) = markers[usize::from(current)]
-                .as_deref()
-                .or(markers[0].as_deref())
-            else {
-                continue;
-            };
             if let Some(mut b) = build_pseudo_box(
                 doc,
                 bx.styles,
@@ -1449,9 +1450,11 @@ pub(crate) fn build_replaced_or_control(
         if let Some(extras) = bx.style.extras.as_mut() {
             bx.style.image_filters = extras.group_filters.take();
         }
-        if is_img && !is_frame {
+        if (is_img || is_canvas || el.tag == "video") && !is_frame {
             bx.style.image_fit = match cs.extra_properties.get("object-fit").map(String::as_str) {
                 Some("cover") => Some(ImageFit::Cover),
+                Some("none") => Some(ImageFit::Natural),
+                Some("scale-down") => Some(ImageFit::ScaleDown),
                 Some("contain") => Some(ImageFit::Contain),
                 _ => None,
             };
@@ -1767,7 +1770,12 @@ pub(crate) fn build_pseudo_box(
     }
     // A generated block paints its own background and compositing
     // effects. Its anonymous text runs inherit only the text styling.
-    if matches!(bx.content, BoxContent::Block) {
+    if matches!(bx.content, BoxContent::Block)
+        || matches!(
+            pseudo,
+            BoxOrigin::ColumnMarker(..) | BoxOrigin::ScrollMarker(..) | BoxOrigin::ScrollButton(..)
+        )
+    {
         clear_box_effects(&mut ps);
     }
     let push_text = |text: &str, children: &mut Vec<LayoutBox>| {

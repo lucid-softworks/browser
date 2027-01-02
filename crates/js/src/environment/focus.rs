@@ -184,7 +184,7 @@ pub(super) fn focus(ctx: &mut Ctx, obj: &Value, opts: &Value) -> Js<()> {
     }
     Ok(())
 }
-fn delta(start: f64, size: f64, edge: f64, extent: f64, align: &str) -> f64 {
+pub(super) fn delta(start: f64, size: f64, edge: f64, extent: f64, align: &str) -> f64 {
     let first = start - edge;
     let last = first + size - extent;
     match align {

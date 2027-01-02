@@ -267,47 +267,42 @@ fn layout_flow(
             let (block, inline) = cs.writing_mode.start_edges(cs.direction);
             let reverse_x = [block, inline].contains(&style::EdgeSide::Right);
             let reverse_y = [block, inline].contains(&style::EdgeSide::Bottom);
-            let mut children: Vec<_> = b.children.iter().map(|c| (c, [true; 2])).collect();
-            while let Some((child, visible)) = children.pop() {
-                let edge = child.dimensions.margin_box();
+            // Carry the furthest reachable edge through each ancestor's
+            // overflow clip. An expanded clip only contributes to scrollable
+            // overflow where descendant content actually fills it.
+            let ends = |r: Rect| {
+                [
+                    if reverse_x { -r.x } else { r.x + r.width },
+                    if reverse_y { -r.y } else { r.y + r.height },
+                ]
+            };
+            let starts = [ends(port)[0] - port.width, ends(port)[1] - port.height];
+            let mut children: Vec<_> = b.children.iter().map(|c| (c, [f32::INFINITY; 2])).collect();
+            while let Some((child, mut limit)) = children.pop() {
                 let rect = child.dimensions.border_box();
+                let border = ends(rect);
+                let edge = ends(child.dimensions.margin_box());
                 if rect.width > 0.
                     && rect.height > 0.
-                    && (!visible[0]
-                        || if reverse_x {
-                            rect.x < port.x + port.width
-                        } else {
-                            rect.x + rect.width > port.x
-                        })
-                    && (!visible[1]
-                        || if reverse_y {
-                            rect.y < port.y + port.height
-                        } else {
-                            rect.y + rect.height > port.y
-                        })
+                    && (0..2).all(|i| limit[i].is_finite() || border[i] > starts[i])
                 {
-                    axes[0] |= visible[0]
-                        && if reverse_x {
-                            edge.x < port.x - 0.01
-                        } else {
-                            edge.x + edge.width > port.x + port.width + 0.01
-                        };
-                    axes[1] |= visible[1]
-                        && if reverse_y {
-                            edge.y < port.y - 0.01
-                        } else {
-                            edge.y + edge.height > port.y + port.height + 0.01
-                        };
+                    for i in 0..2 {
+                        axes[i] |= edge[i].min(limit[i]) > ends(port)[i] + 0.01;
+                    }
                 }
-                if child.style.clips_overflow && child.style.clip_axes == [false; 2] {
-                    continue;
+                if axes == [true; 2] {
+                    break;
                 }
-                let propagate = [
-                    visible[0] && !child.style.clip_axes[0],
-                    visible[1] && !child.style.clip_axes[1],
-                ];
-                if propagate != [false; 2] && axes != [true; 2] {
-                    children.extend(child.children.iter().map(|c| (c, propagate)));
+                if child.style.has_overflow_clip() {
+                    let clip = ends(child.overflow_clip_geometry().0);
+                    for (i, clipped) in child.style.overflow_clip_axes().into_iter().enumerate() {
+                        if clipped {
+                            limit[i] = limit[i].min(clip[i]);
+                        }
+                    }
+                }
+                if (0..2).any(|i| !axes[i] && limit[i] > ends(port)[i] + 0.01) {
+                    children.extend(child.children.iter().map(|c| (c, limit)));
                 }
             }
             if cs.scrollbar_tracks(axes) != cs.scrollbar_tracks(b.style.auto_scrollbar) {

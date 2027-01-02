@@ -230,6 +230,11 @@ pub(crate) fn layout_inline_children(
             ..
         } = &item
         {
+            if let Some(&(advance, height, size)) = spans.break_edges.get(&index) {
+                cursor_x += advance;
+                line_h = line_h.max(height);
+                max_fs = max_fs.max(size);
+            }
             let h = if line_h > 0.0 {
                 line_h
             } else {
@@ -644,7 +649,7 @@ pub(crate) fn layout_inline_children(
             // word belongs to a differently styled span.
             let mut style = boxx.style.clone();
             clear_box_effects(&mut style);
-            if line.items.is_empty() {
+            if line.items.is_empty() && line.width == 0. {
                 line.height = style.line_height.unwrap_or_else(|| {
                     measurer.line_height(style.font_size, style.font_family.as_deref())
                 });
@@ -1946,6 +1951,7 @@ impl LineStrut {
 struct InlineSpans {
     parent_font: Option<f32>,
     empty_struts: HashMap<usize, LineStrut>,
+    break_edges: HashMap<usize, (f32, f32, f32)>,
     line_strut: LineStrut,
     alignments: HashMap<dom::NodeId, InlineAlignment>,
     bidi: crate::bidi::Boundaries,
@@ -2636,6 +2642,19 @@ fn collect_inline_items(
                     Some(InlineItem::Word { trailing, .. }) if rtl => *trailing += start_edge,
                     Some(InlineItem::Word { leading, .. }) => *leading += start_edge,
                     Some(InlineItem::Atomic(b)) => b.dimensions.margin.left += left,
+                    // A decorated inline opening immediately before a forced
+                    // break still contributes its edge and strut to this line.
+                    Some(InlineItem::Break { .. }) if start_edge != 0. => {
+                        let e = spans.break_edges.entry(start).or_default();
+                        e.0 += start_edge;
+                        e.1 = e.1.max(child.style.line_height.unwrap_or_else(|| {
+                            measurer.line_height(
+                                child.style.font_size,
+                                child.style.font_family.as_deref(),
+                            )
+                        }));
+                        e.2 = e.2.max(child.style.font_size);
+                    }
                     _ => {}
                 }
                 // A final preserved newline has no painted fragment.

@@ -194,6 +194,7 @@ impl Default for ComputedStyle {
             marker_group: None,
             scroll_marker: None,
             current_marker: None,
+            column_snap_align: None,
             column_markers: None,
             after: None,
             color_scheme: ColorScheme::Normal,

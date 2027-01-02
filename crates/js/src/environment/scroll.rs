@@ -474,12 +474,21 @@ pub(crate) fn activate(ctx: &mut Ctx, origin: layout::BoxOrigin) -> Js {
     if let layout::BoxOrigin::ColumnMarker(owner, index, _) = origin {
         let port = call(ctx, "__nodeFor", &[Num(owner.0 as f64)])?;
         let width = metric(ctx, &port, "clientWidth");
-        let step = crate::style_query::with_metric_styles(&state, Some(owner), |_, styles| {
-            styles.get(&owner).map_or(width, |s| {
-                (width + f64::from(s.column_gap)) / f64::from(s.column_count.unwrap_or(1).max(1))
+        let offset = crate::style_query::with_metric_styles(&state, Some(owner), |_, styles| {
+            styles.get(&owner).map_or(index as f64 * width, |s| {
+                let gap = f64::from(s.column_gap);
+                let step = (width + gap) / f64::from(s.column_count.unwrap_or(1).max(1));
+                let align = s
+                    .column_snap_align
+                    .as_deref()
+                    .unwrap_or("start")
+                    .split_whitespace()
+                    .next_back()
+                    .unwrap_or("start");
+                super::focus::delta(index as f64 * step, step - gap, 0., width, align)
             })
         });
-        ctx.member_set(&port, "scrollLeft", Num(index as f64 * step))?;
+        ctx.member_set(&port, "scrollLeft", Num(offset))?;
         let mut doc = state.doc.borrow_mut();
         std::sync::Arc::make_mut(&mut doc.scroll_column_target).insert(owner, index);
         state.bump_dom_version();
@@ -557,12 +566,34 @@ pub(crate) fn activate(ctx: &mut Ctx, origin: layout::BoxOrigin) -> Js {
         let el = call(ctx, "__nodeFor", &[Num(target.0 as f64)])?;
         let r = invoke(ctx, &el, "getBoundingClientRect", &[])?;
         let p = invoke(ctx, &port, "getBoundingClientRect", &[])?;
+        let align = crate::style_query::with_metric_styles(&state, Some(target), |_, styles| {
+            styles
+                .get(&target)?
+                .extra_properties
+                .get("scroll-snap-align")
+                .cloned()
+        });
+        let mut parts = align.as_deref().unwrap_or("start").split_whitespace();
+        let block = parts.next().unwrap_or("start");
+        let inline = parts.next().unwrap_or(block);
         (
-            metric(ctx, &r, "left") - metric(ctx, &p, "left") - metric(ctx, &port, "clientLeft"),
-            metric(ctx, &r, "top") - metric(ctx, &p, "top") - metric(ctx, &port, "clientTop"),
+            super::focus::delta(
+                metric(ctx, &r, "left"),
+                metric(ctx, &r, "width"),
+                metric(ctx, &p, "left") + metric(ctx, &port, "clientLeft"),
+                metric(ctx, &port, "clientWidth"),
+                inline,
+            ),
+            super::focus::delta(
+                metric(ctx, &r, "top"),
+                metric(ctx, &r, "height"),
+                metric(ctx, &p, "top") + metric(ctx, &port, "clientTop"),
+                metric(ctx, &port, "clientHeight"),
+                block,
+            ),
         )
     };
-    scroll(ctx, port, "scrollBy", &[Num(dx.round()), Num(dy.round())])?;
+    scroll(ctx, port, "scrollBy", &[Num(dx), Num(dy)])?;
     if button.is_none() {
         let mut doc = state.doc.borrow_mut();
         if doc.scroll_marker_targets.get(&owner) != Some(&target) {

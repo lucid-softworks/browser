@@ -490,3 +490,20 @@ pub(crate) fn same_pseudo(style: &crate::ComputedStyle, selector: &str, requeste
     selector == "scroll-button(*)"
         || (requested != "scroll-button(*)" && physical(selector) == physical(requested))
 }
+
+/// Find the boundary between two CSS colors, including functional colors.
+pub fn scrollbar_colors(value: &str, current: (u8, u8, u8)) -> Option<[crate::Rgba; 2]> {
+    let mut depth = 0usize;
+    for (at, ch) in value.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.checked_sub(1)?,
+            c if depth == 0 && c.is_ascii_whitespace() => {
+                let parse = |token: &str| crate::parse_rgba_ctx(token.trim(), current, current);
+                return Some([parse(&value[..at])?, parse(&value[at..])?]);
+            }
+            _ => {}
+        }
+    }
+    None
+}

@@ -3307,6 +3307,8 @@ pub(crate) fn apply_declaration(
             let value = match val.trim().to_ascii_lowercase().as_str() {
                 "cover" => "cover".to_owned(),
                 "contain" => "contain".to_owned(),
+                "none" => "none".to_owned(),
+                "scale-down" => "scale-down".to_owned(),
                 "initial" | "unset" | "fill" => "fill".to_owned(),
                 "inherit" => parent.get_property(prop),
                 _ => return,
@@ -3326,6 +3328,24 @@ pub(crate) fn apply_declaration(
             };
             if let Some(value) = value {
                 style.extra_properties.insert(prop.into(), value);
+            }
+        }
+        "scroll-snap-align" => {
+            let value = val.trim().to_ascii_lowercase();
+            let values: Vec<_> = value.split_ascii_whitespace().collect();
+            if (1..=2).contains(&values.len())
+                && values
+                    .iter()
+                    .all(|v| matches!(*v, "none" | "center" | "start" | "end"))
+            {
+                style.extra_properties.insert(prop.into(), values.join(" "));
+            }
+        }
+        "scrollbar-color" => {
+            let value = val.trim();
+            if value == "auto" || crate::overflow::scrollbar_colors(value, current_color).is_some()
+            {
+                style.extra_properties.insert(prop.into(), value.into());
             }
         }
         "scrollbar-width" => {

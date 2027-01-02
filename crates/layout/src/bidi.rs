@@ -7,6 +7,21 @@ use style::{ComputedStyle, Direction};
 use unicode_bidi::{bidi_class, BidiClass, BidiInfo, Level};
 use unicode_segmentation::UnicodeSegmentation;
 
+/// Custom overflow strings form an isolated bidi run. Their direction
+/// comes from the paragraph, independently of the adjacent clipped text.
+pub(crate) fn isolated_marker(text: &str, direction: Direction) -> String {
+    let level = if direction == Direction::Rtl {
+        Level::rtl()
+    } else {
+        Level::ltr()
+    };
+    let info = BidiInfo::new(text, Some(level));
+    info.paragraphs
+        .iter()
+        .map(|p| info.reorder_line(p, p.range.clone()))
+        .collect()
+}
+
 #[derive(Default)]
 pub(crate) struct Boundaries(Vec<(usize, &'static str)>);
 
