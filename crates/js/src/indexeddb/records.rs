@@ -4,8 +4,6 @@ use keys::Key;
 struct Row {
     index: Key,
     primary: Key,
-    key: Value,
-    pk: Value,
     value: Value,
 }
 
@@ -34,7 +32,14 @@ impl Db<'_> {
             if op != "update" && !absent(&self.get(&data, "keyPath")?) && !matches!(b, Undefined) {
                 return Err(self.err("DataError"));
             }
+            if !matches!(b, Undefined) {
+                b = self.snapshot_key(&b)?;
+            }
             a = self.copy(&a)?;
+        } else if !absent(&a) && !matches!(op, "advance" | "clear") && !self.is_range(&a) {
+            // Requests run later; the caller may mutate or detach a view
+            // immediately after the method returns.
+            a = self.snapshot_key(&a)?;
         }
         let task = self.object();
         let continuation = matches!(op, "continue" | "advance");
@@ -43,11 +48,13 @@ impl Db<'_> {
             self.get(&state, "request")?
         } else {
             let source = if kind == "IDBCursor" {
-                let pk = self.get(obj, "primaryKey")?;
+                let pk = self.get(&state, "primaryKey")?;
                 if op == "delete" {
                     a = pk;
                 } else {
-                    b = pk;
+                    // write() exposes this key as update.result. Keep the
+                    // cursor's private position independent of that result.
+                    b = self.copy(&pk)?;
                 }
                 self.get(obj, "source")?
             } else {
@@ -127,6 +134,9 @@ impl Db<'_> {
         let auto = self.flag(data, "autoIncrement")?;
         if op != "update" && !absent(&path) {
             key = self.extract(&value, &path)?;
+            if !matches!(key, Undefined) {
+                key = self.snapshot_key(&key)?;
+            }
         }
         if auto {
             let next = self.get(data, "generator")?.as_num_opt().unwrap_or(1.);
@@ -201,8 +211,6 @@ impl Db<'_> {
                     out.push(Row {
                         index,
                         primary: primary.clone(),
-                        key,
-                        pk: pk.clone(),
                         value: value.clone(),
                     });
                 }
@@ -228,10 +236,10 @@ impl Db<'_> {
         if string(&direction).ends_with("unique") {
             rows.dedup_by(|a, b| a.index == b.index);
         }
-        let previous = self.get(cursor, "key")?;
+        let previous = self.get(&state, "key")?;
         if !matches!(previous, Undefined) {
             let key = self.key(&previous)?;
-            let pk = self.get(cursor, "primaryKey")?;
+            let pk = self.get(&state, "primaryKey")?;
             let pk = self.key(&pk)?;
             rows.retain(|row| {
                 let cur = (&row.index, &row.primary);
@@ -258,14 +266,19 @@ impl Db<'_> {
             0
         };
         let Some(row) = rows.get(offset) else {
+            self.fields(&state, &[("key", Undefined), ("primaryKey", Undefined)])?;
             self.fields(cursor, &[("key", Undefined), ("primaryKey", Undefined)])?;
             if with_value {
                 self.set(cursor, "value", Undefined)?;
             }
             return Ok(Null);
         };
-        let key = self.copy(&row.key)?;
-        let pk = self.copy(&row.pk)?;
+        let key = self.key_value(&row.index)?;
+        let pk = self.key_value(&row.primary)?;
+        // The public buffers can be changed or transferred between steps.
+        let position = self.copy(&key)?;
+        let primary = self.copy(&pk)?;
+        self.fields(&state, &[("key", position), ("primaryKey", primary)])?;
         self.fields(cursor, &[("key", key), ("primaryKey", pk)])?;
         if with_value {
             let value = self.copy(&row.value)?;
@@ -315,7 +328,11 @@ impl Db<'_> {
         let count = b.as_num_opt().unwrap_or(0.) as usize;
         let mut out = Vec::new();
         for row in rows {
-            let result = self.copy(if keys { &row.pk } else { &row.value })?;
+            let result = if keys {
+                self.key_value(&row.primary)?
+            } else {
+                self.copy(&row.value)?
+            };
             if !all {
                 return Ok(result);
             }

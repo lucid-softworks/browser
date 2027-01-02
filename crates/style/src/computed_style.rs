@@ -716,7 +716,7 @@ impl ComputedStyle {
                 None => "none".to_string(),
             },
             "border-top-color" | "border-right-color" | "border-bottom-color"
-            | "border-left-color" | "border-color"
+            | "border-left-color"
             // Logical border colors resolve (in the default horizontal-tb / ltr writing mode) to the
             // same physical border color.
             | "border-block-start-color" | "border-block-end-color"
@@ -960,6 +960,8 @@ impl ComputedStyle {
             "border-bottom-width" => px(self.border.bottom),
             "border-left-width" => px(self.border.left),
             "border-width" => edges_str(self.border),
+            "border-style" => sides_str(self.border_sides("-style")),
+            "border-color" => sides_str(self.border_sides("-color")),
             "border-top-style" => self.border_styles[0].keyword().to_owned(),
             "border-right-style" => self.border_styles[1].keyword().to_owned(),
             "border-bottom-style" => self.border_styles[2].keyword().to_owned(),
@@ -1064,11 +1066,15 @@ impl ComputedStyle {
 
             // --- border / font shorthands (resolved value; not enumerated by property_names) ---
             // Each per-side `border-*` shorthand resolves to `<width> <style> <color>`.
-            "border-top" => format!("{} none {}", px(self.border.top), rgb_str(self.border_color)),
-            "border-right" => format!("{} none {}", px(self.border.right), rgb_str(self.border_color)),
-            "border-bottom" => format!("{} none {}", px(self.border.bottom), rgb_str(self.border_color)),
-            "border-left" => format!("{} none {}", px(self.border.left), rgb_str(self.border_color)),
-            "border" => format!("{} none {}", px(self.border.top), rgb_str(self.border_color)),
+            "border-top" | "border-right" | "border-bottom" | "border-left" => {
+                ["width", "style", "color"].map(|part| self.get_property(&format!("{name}-{part}"))).join(" ")
+            }
+            // `border` sets every side alike, so differing sides have no serialization
+            // (CSSOM § 6.7.2, "serialize a CSS value").
+            "border" => {
+                let [top, others @ ..] = self.border_sides("");
+                if others.iter().all(|side| *side == top) { top } else { String::new() }
+            }
             "box-shadow" => {
                 if self.box_shadows.is_empty() {
                     "none".to_string()
@@ -1116,6 +1122,12 @@ impl ComputedStyle {
             // "unsupported/untracked" (which is the correct, honest answer for those callers).
             _ => String::new(),
         }
+    }
+
+    /// The computed values of `border-<side><suffix>` in top, right, bottom, left order.
+    fn border_sides(&self, suffix: &str) -> [String; 4] {
+        ["top", "right", "bottom", "left"]
+            .map(|side| self.get_property(&format!("border-{side}{suffix}")))
     }
 
     /// The CSSOM ["resolved value"](https://drafts.csswg.org/cssom/#resolved-value) of an inset
