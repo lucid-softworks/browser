@@ -4041,13 +4041,29 @@ fn layout_position_candidate(
         replaced_h = size.height;
     }
 
+    // The containing block's logical start wins when opposing insets
+    // overconstrain an axis, independently of the positioned child's flow.
+    let (cb_mode, cb_direction) = if cs.position == style::Position::Fixed {
+        ctx.fixed_flow
+    } else {
+        ctx.positioned_flow
+    };
+    let cb_vertical = cb_mode != style::WritingMode::HorizontalTb;
+    // Opposing insets stretch an automatic size only for normal or
+    // stretch alignment. A baseline fallback keeps its intrinsic size.
+    let (align_x, align_y) = if cb_vertical {
+        (&cs.align_self_css, &cs.justify_self)
+    } else {
+        (&cs.justify_self, &cs.align_self_css)
+    };
+    let fills = |value: &str| matches!(value, "" | "auto" | "normal" | "stretch");
     // Opposing definite insets give a non-replaced auto-height box
     // a definite height before percentage descendants are laid out.
     let explicit_h = explicit_h
         .or_else(|| {
             // The UA sizes a modal dialog to its contents even with both
             // viewport insets specified. A definite author height still wins.
-            if replaced || cs.modal_backdrop.is_some() {
+            if replaced || cs.modal_backdrop.is_some() || !fills(align_y) {
                 return None;
             }
             Some(
@@ -4106,7 +4122,7 @@ fn layout_position_candidate(
         } else {
             (height * ratio).max(0.0)
         }
-    } else if let (Some(l), Some(r)) = (inset_left, inset_right) {
+    } else if let (Some(l), Some(r)) = (inset_left.filter(|_| fills(align_x)), inset_right) {
         (cb.width - l - r - horizontal).max(0.0)
     } else {
         let intrinsic = intrinsic_width(boxx, styles, measurer);
@@ -4162,14 +4178,6 @@ fn layout_position_candidate(
             .map(|height| clamp_height(boxx, height, cb.height, styles))
     });
 
-    // The containing block's logical start wins when opposing insets
-    // overconstrain an axis, independently of the positioned child's flow.
-    let (cb_mode, cb_direction) = if cs.position == style::Position::Fixed {
-        ctx.fixed_flow
-    } else {
-        ctx.positioned_flow
-    };
-    let cb_vertical = cb_mode != style::WritingMode::HorizontalTb;
     let right_start = if cb_vertical {
         cb_mode.block_reversed()
     } else {
