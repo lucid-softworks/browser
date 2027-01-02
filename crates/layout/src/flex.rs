@@ -330,6 +330,9 @@ pub(crate) fn layout_flex_with_height(
             match resolved_width(child, styles, content.width) {
                 Some(w) if ccs.box_sizing == style::BoxSizing::BorderBox => (w - edges).max(0.0),
                 Some(w) => w,
+                None if !main_horizontal && ccs.width_min_content => {
+                    (crate::table::cell_min_content_width(child, styles, measurer) - edges).max(0.)
+                }
                 None => {
                     let preferred = (intrinsic_width(child, styles, measurer) - edges)
                         .max(grid_min.unwrap_or(0.));
@@ -403,6 +406,7 @@ pub(crate) fn layout_flex_with_height(
             )
             && !ccs.margin_auto[1]
             && !ccs.margin_auto[3]
+            && !ccs.width_min_content
             && resolved_width(child, styles, content.width).is_none()
         {
             // A single column stretches auto-width items to the container.
@@ -811,6 +815,7 @@ pub(crate) fn layout_flex_with_height(
                     || flex_image_size(child, styles, definite_height).is_some()
             } else {
                 resolved_width(child, styles, content.width).is_some()
+                    || style_of(child, styles).is_some_and(|s| s.width_min_content)
             };
             let stretches_to_line = !wrap
                 && cross_container.is_some()
@@ -1185,7 +1190,8 @@ pub(crate) fn layout_flex_with_height(
                 || auto_vertical
                 || (!main_horizontal
                     && align == style::AlignSelf::Stretch
-                    && resolved_width(child, styles, content.width).is_some())
+                    && (resolved_width(child, styles, content.width).is_some()
+                        || style_of(child, styles).is_some_and(|s| s.width_min_content)))
             {
                 style::AlignSelf::FlexStart
             } else {

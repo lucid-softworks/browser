@@ -11226,6 +11226,42 @@ mod tests {
     }
 
     #[test]
+    fn empty_row_lanes_keep_repeated_tracks_without_expanding_the_minimum_height() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid-lanes;grid-template-rows:repeat(auto-fill,40px);min-height:55px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let grid = find_box(&root, &|b| b.node == Some(grid)).unwrap();
+        assert_eq!(grid.dimensions.content.height, 55.);
+        assert_eq!(grid.grid_geometry.as_ref().unwrap().tracks[1], [40., 40.]);
+    }
+
+    #[test]
+    fn column_flex_min_content_width_resists_cross_axis_stretch() {
+        let mut doc = dom::Document::new();
+        let flex = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            flex,
+            "style",
+            "display:flex;flex-direction:column-reverse;width:100px;font-size:10px",
+        );
+        let item = doc.append_element(flex, "div");
+        set_attr(&mut doc, item, "style", "width:min-content");
+        doc.append_child(item, dom::NodeData::Text("abc d".into()));
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let item = find_box(&root, &|b| b.node == Some(item)).unwrap();
+        assert_eq!(item.dimensions.content.width, 18.);
+    }
+
+    #[test]
     fn grid_lanes_ignores_negative_lines_in_the_packing_axis() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");
