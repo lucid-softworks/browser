@@ -4861,11 +4861,14 @@ pub(crate) fn layout_grid(
     // With a percentage tolerance the final row heights can change
     // which lane receives an item, including in a shrink-to-fit float.
     let repacked = row_lanes
-        && lane_tolerance(total_h) != lane_tolerance(0.)
+        && (shared_columns || lane_tolerance(total_h) != lane_tolerance(0.))
         && (cs.float != style::Float::None || cs.display == style::Display::InlineGrid)
         && cs.width.is_none()
         && cs.width_pct.is_none();
+    // Intrinsic measurement only tracks the running ends. Dense
+    // packing can fill holes and reduce the final inline extent.
     if ((transferred_lane_width
+        || (row_lanes && dense_lanes)
         || (row_lanes
             && cs.grid_patterns[1]
                 .as_ref()
