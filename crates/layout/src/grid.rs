@@ -723,11 +723,73 @@ fn column_baseline(
 }
 
 #[derive(Default)]
-struct SharedRows {
+struct SharedRows<'a> {
+    wrap: Option<(Ctx<'a>, f32)>,
     count: usize,
     height: Option<f32>,
     // Distances from the parent column edges in local track order.
     baselines: Vec<[f32; 2]>,
+}
+
+/// Minimum inline extent of a single implicit column in an orthogonal
+/// subgrid. The standalone column must fit the longest unbreakable run
+/// and any item with a definite inline size before measuring block sizes.
+fn standalone_inline_minimum(
+    sub: &LayoutBox,
+    s: &style::ComputedStyle,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> Option<f32> {
+    if s.writing_mode == style::WritingMode::HorizontalTb
+        || !shares_grid_axis(s, false)
+        || s.grid_lanes
+        || !s.grid_template_columns.is_empty()
+        || s.height.is_some()
+        || s.height_pct.is_some()
+    {
+        return None;
+    }
+    let mut text = false;
+    let mut extent = 0f32;
+    for item in sub
+        .children
+        .iter()
+        .filter(|item| !is_out_of_flow(item, styles))
+    {
+        if style_of(item, styles).is_some_and(|c| {
+            c.grid_column.is_some() || c.writing_mode == style::WritingMode::HorizontalTb
+        }) {
+            return None;
+        }
+        let h = if let Some(h) = explicit_height(item, styles) {
+            h
+        } else if !item.children.is_empty()
+            && item
+                .children
+                .iter()
+                .all(|c| matches!(c.content, BoxContent::Text(_)))
+        {
+            text = true;
+            let min = crate::table::cell_min_content_width(item, styles, measurer);
+            if matches!(item.content, BoxContent::Anonymous) {
+                min.max(intrinsic_cross_height(item, styles, measurer))
+            } else {
+                min
+            }
+        } else {
+            return None;
+        };
+        let d = item.dimensions;
+        extent = extent.max(
+            h + d.margin.top
+                + d.margin.bottom
+                + d.border.top
+                + d.border.bottom
+                + d.padding.top
+                + d.padding.bottom,
+        );
+    }
+    (text && extent > 0.).then_some(extent)
 }
 
 /// Return each shared column's minimum and maximum outer contributions.
@@ -737,7 +799,7 @@ fn subgrid_column_sizes(
     sub: &LayoutBox,
     s: &style::ComputedStyle,
     mut names: Vec<Vec<String>>,
-    inherited_rows: SharedRows,
+    inherited_rows: SharedRows<'_>,
     parent_gap: f32,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
@@ -936,6 +998,7 @@ fn subgrid_column_sizes(
                 nested,
                 inherited,
                 SharedRows {
+                    wrap: None,
                     count: row_span,
                     height: row_height,
                     baselines: {
@@ -987,6 +1050,34 @@ fn subgrid_column_sizes(
         // for a preferred ratio before the parent's columns are sized.
         let transfer =
             row_height.and_then(|h| transferred_ratio_width(child, style?, s, h, styles));
+        let transfer = transfer.or_else(|| {
+            let (ctx, height) = inherited_rows.wrap?;
+            if explicit_height(child, styles).is_some() || explicit_width(child, styles).is_some() {
+                return None;
+            }
+            let mut probe = child.clone();
+            let d = child.dimensions;
+            let h = (height
+                - d.margin.top
+                - d.margin.bottom
+                - d.border.top
+                - d.border.bottom
+                - d.padding.top
+                - d.padding.bottom)
+                .max(0.);
+            probe.dimensions.content.height = h;
+            crate::flex::layout_item_contents_with_height(
+                &mut probe,
+                Ctx {
+                    parent_flow: (s.writing_mode, s.used_direction()),
+                    ..ctx
+                },
+                styles,
+                measurer,
+                Some(h),
+            );
+            Some(probe.dimensions.border_box().width)
+        });
         let max = transfer.unwrap_or_else(|| intrinsic_width(child, styles, measurer));
         let min = if transfer.is_some() || explicit_width(child, styles).is_some() {
             max
@@ -3920,11 +4011,17 @@ pub(crate) fn layout_grid(
         } else {
             None
         };
+        let inline_min = if column_lanes {
+            standalone_inline_minimum(sub, s, styles, measurer)
+        } else {
+            None
+        };
         let contributions = subgrid_column_sizes(
             sub,
             s,
             names,
             SharedRows {
+                wrap: inline_min.map(|h| (ctx, h)),
                 count: p.row_span,
                 height,
                 baselines: if (ambiguous && p.col_span < num_cols) || !has_column_baselines {
@@ -4700,6 +4797,11 @@ pub(crate) fn layout_grid(
                                     | style::TrackSize::MaxContent
                             )
                         })));
+            if vertical && used_rows == 1 && matches!(child.content, BoxContent::Anonymous) {
+                if let Some(h) = container_h {
+                    child.dimensions.content.height = (h - edges_v).max(0.);
+                }
+            }
             let laid = if matches!(child.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
                 // A percentage width was indefinite when the image was built.
                 // Transfer the resolved cell width before sizing the row, so the
@@ -5030,6 +5132,9 @@ pub(crate) fn layout_grid(
                     } else {
                         px
                     })
+                })
+                .or_else(|| {
+                    standalone_inline_minimum(child, style_of(child, styles)?, styles, measurer)
                 })
                 .unwrap_or(measured_h[p.idx]);
             let h = clamp_height(child, height.max(0.), basis, styles)
