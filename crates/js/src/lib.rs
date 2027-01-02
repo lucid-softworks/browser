@@ -16190,7 +16190,8 @@ mod tests {
             const box = document.getElementById("box"), child = document.getElementById("child");
             function measure() {
                 box.scrollTo(500, 500);
-                return [box.scrollWidth, box.scrollHeight, box.scrollLeft, box.scrollTop].join();
+                return [box.scrollWidth, box.scrollHeight, box.clientWidth, box.clientHeight,
+                        box.scrollLeft, box.scrollTop].join();
             }
             const fit = measure();
             child.style.width = "160px";
@@ -16200,9 +16201,11 @@ mod tests {
             .into()],
             "https://example.test/",
         );
+        // Only the overflowing case reserves both 12px tracks. The 10px
+        // borders never contribute to the client size or scroll range.
         assert_eq!(
             out[0].value.as_deref(),
-            Some("100,50,0,0|160,90,60,40"),
+            Some("100,50,100,50,0,0|160,90,88,38,72,52"),
             "{out:?}"
         );
     }
