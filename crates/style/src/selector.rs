@@ -1188,6 +1188,7 @@ pub(crate) fn pseudo_element_key(name: &str, arg: Option<&str>) -> Option<String
         "selection",
         "backdrop",
         "file-selector-button",
+        "-webkit-scrollbar",
         "grammar-error",
         "spelling-error",
         "target-text",

@@ -2236,6 +2236,7 @@ pub(crate) fn compute_element_style<'a>(
         border_current: 15,
         border_colors: None,
         border_color: parent.color, // initial border-color is currentColor
+        scrollbar_dimensions: [None; 2],
         overflow_scrollport: false, // not inherited; initial overflow is `visible`
         // border-collapse / border-spacing inherit (set on the table, read by cells).
         border_collapse: parent.border_collapse,
@@ -2520,6 +2521,7 @@ pub(crate) fn compute_element_style<'a>(
     let mut column_markers = Vec::new();
     let mut current_columns = Vec::new();
     let mut backdrop_matches = Vec::new();
+    let mut scrollbar_matches = Vec::new();
     let mut placeholder_matches = Vec::new();
     let mut first_line_matches = Vec::new();
     let mut first_letter_matches = Vec::new();
@@ -2574,6 +2576,9 @@ pub(crate) fn compute_element_style<'a>(
             Some(PseudoElement::Before) => before_matches.push(rule),
             Some(PseudoElement::Other(key)) if key == "backdrop" => backdrop_matches.push(rule),
             Some(PseudoElement::After) => after_matches.push(rule),
+            Some(PseudoElement::Other(key)) if key == "-webkit-scrollbar" => {
+                scrollbar_matches.push(rule)
+            }
             Some(PseudoElement::Other(key)) if key == "placeholder" => {
                 placeholder_matches.push(rule)
             }
@@ -3576,6 +3581,15 @@ pub(crate) fn compute_element_style<'a>(
         Display::Block | Display::Flex | Display::Grid | Display::None
     );
 
+    if style.overflow_scrollport || matches!(el.tag.as_str(), "html" | "body") {
+        if let Some(bar) = cascade_pseudo(&style, None, &scrollbar_matches, &vars) {
+            style.scrollbar_dimensions = if bar.display_none {
+                [Some(0.); 2]
+            } else {
+                [bar.width, bar.height]
+            };
+        }
+    }
     // Decorations cross an inline descendant even when it specifies 'none'.
     // Out-of-flow and atomic inline boxes start a separate decoration context.
     style.propagated_underline = propagated_underline(&style, parent);
@@ -3847,6 +3861,7 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
         .retain(|key, _| !key.starts_with("background-") && !key.starts_with("animation-"));
     ps.mask_image = None;
     ps.overflow_scrollport = false;
+    ps.scrollbar_dimensions = [None; 2];
     ps.extra_properties.remove("overflow-x");
     ps.extra_properties.remove("overflow-y");
     ps.clip_rect = None;

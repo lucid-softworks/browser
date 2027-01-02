@@ -106,6 +106,7 @@ impl Default for ComputedStyle {
             border_current: 15,
             border_colors: None,
             border_color: (0, 0, 0), // initial border-color is currentColor (black)
+            scrollbar_dimensions: [None; 2],
             overflow_scrollport: false,
             border_collapse: BorderCollapse::Separate,
             border_spacing: 0.0,

@@ -4601,6 +4601,20 @@ mod tests {
     }
 
     #[test]
+    fn scrollbar_pseudo_sizes_each_axis_unless_standard_width_overrides() {
+        let sheet = css::parse("div,section {overflow:auto} ::-webkit-scrollbar {width:14px;height:16px} div::-webkit-scrollbar {width:18px} section {scrollbar-width:thin}");
+        let doc = html::parse("<div></div><section></section>");
+        let styles = cascade(&doc, &[sheet]);
+        let div = &styles[&elem(&doc, |e| e.tag == "div")];
+        let section = &styles[&elem(&doc, |e| e.tag == "section")];
+        let edges = div.scrollbar_gutters(false, [true, true]);
+        assert_eq!((edges.right, edges.bottom), (18., 16.));
+        let edges = section.scrollbar_gutters(false, [true, true]);
+        assert_eq!((edges.right, edges.bottom), (6., 6.));
+        assert_eq!(div.scrollbar_gutters(false, [false; 2]).bottom, 0.);
+    }
+
+    #[test]
     fn grid_lanes_properties_compute_without_implicit_inheritance() {
         let sheet = css::parse("div { grid-lanes-direction:row track-reverse fill-reverse; grid-lanes-pack:dense; fit-tolerance:2em; font-size:15px }");
         let doc = html::parse("<div><span></span></div>");
