@@ -3020,9 +3020,16 @@ pub(crate) fn layout_grid(
     // Flexible tracks consume free space before alignment. First let an
     // adjacent auto track grow from its minimum up to max-content, so
     // breakable text is not forced down to the longest single word.
-    let flexible = col_tracks.iter().any(
-        |track| matches!(track, style::TrackSize::Fr(f) | style::TrackSize::MinFr(_, f) | style::TrackSize::MaxContentFr(f) if *f > 0.),
-    );
+    let flex_sum = col_tracks
+        .iter()
+        .filter_map(|track| match track {
+            style::TrackSize::MinFr(_, f)
+            | style::TrackSize::Fr(f)
+            | style::TrackSize::MaxContentFr(f) => Some(*f),
+            _ => None,
+        })
+        .sum::<f32>();
+    let flexible = flex_sum > 0.;
     let stretch = matches!(cs.justify_content_css.as_str(), "normal" | "stretch");
     // Auto maxima grow to content before any remaining space stretches
     // them. Keep fixed minima independent of the item's min-content size.
@@ -3093,10 +3100,12 @@ pub(crate) fn layout_grid(
     // Placement may add columns that were absent from the inline
     // shrink-to-fit estimate. Include the max-content flex fraction
     // before distributing space between explicit and implicit tracks.
+    // A flex sum below one consumes only a fraction of the intrinsic
+    // size. Recompute its definite tracks from that shrink-to-fit size.
     let implicit_flex = flexible
         && !row_lanes
         && !vertical
-        && (before_cols > 0 || num_cols > col_start)
+        && (before_cols > 0 || num_cols > col_start || flex_sum < 1.)
         && cs.display == style::Display::InlineGrid
         && cs.width.is_none()
         && cs.width_pct.is_none()
