@@ -490,6 +490,8 @@ pub(crate) fn parse_items_value(
         "center",
         "flex-start",
         "flex-end",
+        "flow-start",
+        "flow-end",
     ];
     if single.contains(&canonical)
         || (justify && matches!(canonical, "left" | "right"))
@@ -3840,8 +3842,10 @@ pub(crate) fn apply_declaration(
                 } else {
                     match position {
                         "stretch" | "normal" => AlignItems::Stretch,
-                        "flex-start" | "start" | "self-start" => AlignItems::FlexStart,
-                        "flex-end" | "end" | "self-end" => AlignItems::FlexEnd,
+                        "flex-start" | "flow-start" | "start" | "self-start" => {
+                            AlignItems::FlexStart
+                        }
+                        "flex-end" | "flow-end" | "end" | "self-end" => AlignItems::FlexEnd,
                         "center" => AlignItems::Center,
                         "baseline" => AlignItems::Baseline,
                         _ => style.align_items,
@@ -3976,8 +3980,10 @@ pub(crate) fn apply_declaration(
                     match position {
                         "auto" => AlignSelf::Auto,
                         "stretch" | "normal" => AlignSelf::Stretch,
-                        "flex-start" | "start" | "self-start" => AlignSelf::FlexStart,
-                        "flex-end" | "end" | "self-end" => AlignSelf::FlexEnd,
+                        "flex-start" | "flow-start" | "start" | "self-start" => {
+                            AlignSelf::FlexStart
+                        }
+                        "flex-end" | "flow-end" | "end" | "self-end" => AlignSelf::FlexEnd,
                         "center" => AlignSelf::Center,
                         "baseline" => AlignSelf::Baseline,
                         _ => style.align_self,

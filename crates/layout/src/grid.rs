@@ -54,6 +54,35 @@ fn reversed_axis(style: &style::ComputedStyle, horizontal: bool) -> bool {
     }
 }
 
+fn lane_alignment_offset(
+    parent: &style::ComputedStyle,
+    horizontal: bool,
+    free: f32,
+    alignment: &str,
+) -> f32 {
+    let direction = parent
+        .extra_properties
+        .get("grid-lanes-direction")
+        .map_or("normal", String::as_str);
+    let columns = if direction == "normal" {
+        !parent.grid_template_columns.is_empty() || parent.grid_template_rows.is_empty()
+    } else {
+        direction.starts_with("column")
+    };
+    let track_axis =
+        columns == (horizontal == (parent.writing_mode == style::WritingMode::HorizontalTb));
+    let reverse = direction.contains(if track_axis {
+        "track-reverse"
+    } else {
+        "fill-reverse"
+    });
+    if reversed_axis(parent, horizontal) ^ reverse ^ (alignment == "flow-end") {
+        free
+    } else {
+        0.
+    }
+}
+
 /// The static position of an out-of-flow lane item starts at the
 /// packing origin. Reversing either axis changes that origin without
 /// changing the grid lines used to resolve explicit insets.
@@ -71,27 +100,7 @@ pub(crate) fn static_alignment_offset(
             "normal" | "auto" | "legacy" | "flow-start" | "flow-end"
         )
     {
-        let direction = parent
-            .extra_properties
-            .get("grid-lanes-direction")
-            .map_or("normal", String::as_str);
-        let columns = if direction == "normal" {
-            !parent.grid_template_columns.is_empty() || parent.grid_template_rows.is_empty()
-        } else {
-            direction.starts_with("column")
-        };
-        let track_axis =
-            columns == (horizontal == (parent.writing_mode == style::WritingMode::HorizontalTb));
-        let reverse = direction.contains(if track_axis {
-            "track-reverse"
-        } else {
-            "fill-reverse"
-        });
-        return if reversed_axis(parent, horizontal) ^ reverse ^ (alignment == "flow-end") {
-            free
-        } else {
-            0.
-        };
+        return lane_alignment_offset(parent, horizontal, free, alignment);
     }
     // An absolutely positioned item may overflow its static-position
     // rectangle while still fitting inside the positioning ancestor.
@@ -145,7 +154,10 @@ fn position_offset(
             "baseline" if alignment.starts_with("last ") => !reversed,
             "self-start" => reversed_axis(item, horizontal),
             "self-end" => !reversed_axis(item, horizontal),
-            "end" | "flex-end" => !reversed,
+            "flow-start" | "flow-end" if parent.grid_lanes => {
+                return lane_alignment_offset(parent, horizontal, free, alignment);
+            }
+            "end" | "flex-end" | "flow-end" => !reversed,
             _ => reversed,
         }
     };
@@ -4076,8 +4088,10 @@ pub(crate) fn layout_grid(
                     .unwrap_or("normal")
                 {
                     "center" => style::AlignSelf::Center,
-                    "end" | "self-end" | "flex-end" => style::AlignSelf::FlexEnd,
-                    "start" | "self-start" | "flex-start" => style::AlignSelf::FlexStart,
+                    "end" | "self-end" | "flex-end" | "flow-end" => style::AlignSelf::FlexEnd,
+                    "start" | "self-start" | "flex-start" | "flow-start" => {
+                        style::AlignSelf::FlexStart
+                    }
                     _ => style::AlignSelf::Stretch,
                 };
             }
