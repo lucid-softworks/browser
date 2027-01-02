@@ -754,7 +754,7 @@ fn layout_block_beside_floats(
                 } else {
                     (&cs.grid_template_columns, cs.column_gap)
                 };
-                ratio_minimum = tracks.contains(&style::TrackSize::Auto);
+                ratio_minimum = tracks.is_empty() || tracks.contains(&style::TrackSize::Auto);
                 let floor = tracks
                     .iter()
                     .map(|track| match *track {
