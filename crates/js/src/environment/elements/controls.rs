@@ -102,7 +102,7 @@ fn option_value(ctx: &mut Ctx, el: &Value) -> Js {
     reflection::option_text(ctx, id)
 }
 use dom::{Document, NodeData, NodeId};
-pub(super) fn node(ctx: &mut Ctx, el: &Value) -> Js<NodeId> {
+pub(crate) fn node(ctx: &mut Ctx, el: &Value) -> Js<NodeId> {
     let raw = ctx.member_get(el, "__node")?;
     wrappers::node_id(ctx, &raw).ok_or_else(|| ctx.make_error("TypeError", "Expected a control"))
 }
@@ -333,6 +333,24 @@ fn select(ctx: &mut Ctx, el: Value, key: &str, value: Option<&Value>) -> Js {
         Ok(Value::str(""))
     }
 }
+/// Checking a radio button unchecks the rest of its group.
+pub(crate) fn set_checked(ctx: &mut Ctx, el: &Value, id: NodeId, value: bool) -> Js<()> {
+    let state = host_state(ctx);
+    if value
+        && activation::control_type(ctx, el, "text") == "radio"
+        && attr(ctx, el, "name")?.boolean_value(ctx)
+    {
+        for peer in activation::radio_group(ctx, el)? {
+            let other = node(ctx, &peer)?;
+            if other != id && state.doc.borrow().input_checked(other) {
+                state.doc.borrow_mut().get_mut(other).checkedness = Some(false);
+            }
+        }
+    }
+    state.bump_dom_version();
+    state.doc.borrow_mut().get_mut(id).checkedness = Some(value);
+    Ok(())
+}
 pub(super) fn install_checkedness(ctx: &mut Ctx, prototype: &Value) {
     for key in ["checked", "indeterminate"] {
         let get = ctx.new_native_fn(
@@ -355,25 +373,12 @@ pub(super) fn install_checkedness(ctx: &mut Ctx, prototype: &Value) {
             Rc::new(move |ctx, el, args| {
                 let id = node(ctx, &el)?;
                 let value = arg(args, 0).boolean_value(ctx);
-                let state = host_state(ctx);
-                if key == "checked"
-                    && value
-                    && activation::control_type(ctx, &el, "text") == "radio"
-                    && attr(ctx, &el, "name")?.boolean_value(ctx)
-                {
-                    for peer in activation::radio_group(ctx, &el)? {
-                        let other = node(ctx, &peer)?;
-                        if other != id && state.doc.borrow().input_checked(other) {
-                            state.doc.borrow_mut().get_mut(other).checkedness = Some(false);
-                        }
-                    }
-                }
-                state.bump_dom_version();
-                let mut doc = state.doc.borrow_mut();
                 if key == "checked" {
-                    doc.get_mut(id).checkedness = Some(value);
+                    set_checked(ctx, &el, id, value)?;
                 } else {
-                    doc.get_mut(id).indeterminate = value;
+                    let state = host_state(ctx);
+                    state.bump_dom_version();
+                    state.doc.borrow_mut().get_mut(id).indeterminate = value;
                 }
                 Ok(Undefined)
             }),
