@@ -358,6 +358,30 @@ pub(crate) fn intrinsic_width_for(
                 return edges + width;
             }
         }
+        // A vertical row-flow grid fills its inherited columns before
+        // adding implicit rows along the physical width.
+        if !cs.grid_lanes
+            && cs.writing_mode != style::WritingMode::HorizontalTb
+            && cs.grid_template_rows.is_empty()
+            && cs
+                .extra_properties
+                .get("grid-template-columns")
+                .is_some_and(|v| v.starts_with("subgrid"))
+            && !cs
+                .extra_properties
+                .get("grid-auto-flow")
+                .is_some_and(|v| v.starts_with("column"))
+        {
+            let rows = crate::grid::placement_to_cell(cs.grid_row, style::MAX_GRID_TRACKS).1;
+            let mut items = boxx
+                .children
+                .iter()
+                .filter(|c| !is_out_of_flow(c, styles))
+                .collect::<Vec<_>>();
+            items.sort_by_key(|c| style_of(c, styles).map_or(0, |s| s.order));
+            return edges
+                + crate::grid::intrinsic_flow_columns(&items, cs, rows, minimum, styles, measurer);
+        }
         let (tracks, gap) = if cs.writing_mode == style::WritingMode::HorizontalTb {
             (&cs.grid_template_columns, cs.column_gap)
         } else {

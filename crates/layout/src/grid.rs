@@ -831,6 +831,37 @@ fn subgrid_column_sizes(
         .collect();
     let largest = (0..count).map(extra).fold(f32::NEG_INFINITY, f32::max);
     let mut cursor = 0;
+    let mut flow = GridFlow {
+        minor_count: rows,
+        ..Default::default()
+    };
+    if column_flow {
+        // Reserve fully placed cells before auto-placement so they
+        // influence sizing even when they occur later in tree order.
+        for item in sub.children.iter().filter(|c| !is_out_of_flow(c, styles)) {
+            let Some(c) = style_of(item, styles) else {
+                continue;
+            };
+            let (x, w) = placement_to_cell(
+                constrain_subgrid(
+                    named_placement(c, horizontal, &names, count + 1),
+                    Some(count),
+                ),
+                count,
+            );
+            let (y, h) = placement_to_cell(
+                if horizontal {
+                    c.grid_row
+                } else {
+                    c.grid_column
+                },
+                rows,
+            );
+            if x.is_some() && y.is_some() {
+                flow.place(x, y, w.min(count), h.min(rows), false);
+            }
+        }
+    }
     let mut auto = (0f32, 0f32);
     let mut spans = Vec::new();
     for child in sub.children.iter().filter(|c| !is_out_of_flow(c, styles)) {
@@ -850,13 +881,18 @@ fn subgrid_column_sizes(
                 c.grid_column
             }
         });
-        let row_span = placement_to_cell(y, rows).1.min(rows);
+        let (row, row_span) = placement_to_cell(y, rows);
+        let row_span = row_span.min(rows);
         let local = if column_flow {
-            let column = start.unwrap_or_else(|| next_auto_column(&mut cursor, y, rows));
-            if start.is_some() && row_span == rows {
-                cursor = cursor.max((column + span) * rows);
-            }
-            column.min(count - span)
+            let dense = s
+                .extra_properties
+                .get("grid-auto-flow")
+                .is_some_and(|v| v.contains("dense"));
+            let col = match (start, row) {
+                (Some(col), Some(_)) => col,
+                _ => flow.place(start, row, span, row_span, dense).0,
+            };
+            col.min(count - span)
         } else {
             let local = start
                 .unwrap_or_else(|| if cursor + span > count { 0 } else { cursor })
@@ -1610,6 +1646,19 @@ pub(crate) fn intrinsic_row_lane_width(
                 Some(width + d.padding.left + d.padding.right + d.border.left + d.border.right)
             });
         let width = transferred
+            .or_else(|| {
+                let s = style_of(child, styles)?;
+                if !s.grid_lanes
+                    || !shares_grid_axis(s, s.writing_mode != style::WritingMode::HorizontalTb)
+                    || s.width.is_some()
+                    || s.width_pct.is_some()
+                {
+                    return None;
+                }
+                let d = &child.dimensions;
+                intrinsic_row_lane_width(child, s, span, styles, measurer, use_minimum)
+                    .map(|w| w + d.border.left + d.border.right + d.padding.left + d.padding.right)
+            })
             .unwrap_or_else(|| intrinsic_width_for(child, styles, measurer, use_minimum))
             .max(crate::intrinsic::definite_min_border_width(child, styles));
         let end = x + (width + m.left + m.right + packing_gap).max(0.);
@@ -1941,20 +1990,29 @@ pub(crate) fn intrinsic_flow_columns(
         .extra_properties
         .get("grid-auto-flow")
         .is_some_and(|v| v.contains("dense"));
+    let vertical = cs.writing_mode != style::WritingMode::HorizontalTb;
+    let (cols_len, gap) = if vertical {
+        (cs.grid_template_rows.len(), cs.row_gap)
+    } else {
+        (cs.grid_template_columns.len(), cs.column_gap)
+    };
     let mut placements = items
         .iter()
         .map(|&item| {
             let style = style_of(item, styles);
             let (col, cols) = placement_to_cell(
-                style.and_then(|s| s.grid_column),
-                cs.grid_template_columns.len(),
+                style.and_then(|s| if vertical { s.grid_row } else { s.grid_column }),
+                cols_len,
             );
-            let (row, height) = placement_to_cell(style.and_then(|s| s.grid_row), rows);
+            let (row, height) = placement_to_cell(
+                style.and_then(|s| if vertical { s.grid_column } else { s.grid_row }),
+                rows,
+            );
             (item, col, cols, row, height)
         })
         .collect::<Vec<_>>();
     placements.sort_by_key(|(_, col, _, row, _)| (col.is_none(), col.is_some() && row.is_none()));
-    let mut widths = vec![0f32; cs.grid_template_columns.len().max(1)];
+    let mut widths = vec![0f32; cols_len.max(1)];
     let mut spans = Vec::new();
     for (item, col, cols, row, height) in placements {
         let (start, _) = flow.place(col, row, cols, height, dense);
@@ -1962,7 +2020,32 @@ pub(crate) fn intrinsic_flow_columns(
             widths.resize(start + cols, 0.);
         }
         let m = item.dimensions.margin;
-        let width = if minimum && explicit_width(item, styles).is_none() {
+        let width = if let Some(nested) = style_of(item, styles).filter(|s| {
+            vertical
+                && shares_grid_axis(s, false)
+                && s.writing_mode == style::WritingMode::HorizontalTb
+                && s.grid_template_columns.is_empty()
+                && s.width.is_none()
+                && s.width_pct.is_none()
+                && s.extra_properties
+                    .get("grid-auto-flow")
+                    .is_some_and(|v| v.starts_with("column"))
+        }) {
+            // The vertical parent's column span determines how many
+            // inherited rows the horizontal grid fills before wrapping.
+            let mut children = item
+                .children
+                .iter()
+                .filter(|c| !is_out_of_flow(c, styles))
+                .collect::<Vec<_>>();
+            children.sort_by_key(|c| style_of(c, styles).map_or(0, |s| s.order));
+            let d = &item.dimensions;
+            intrinsic_flow_columns(&children, nested, height, minimum, styles, measurer)
+                + d.padding.left
+                + d.padding.right
+                + d.border.left
+                + d.border.right
+        } else if minimum && explicit_width(item, styles).is_none() {
             crate::table::cell_min_content_width(item, styles, measurer)
         } else {
             intrinsic_width(item, styles, measurer)
@@ -1971,7 +2054,7 @@ pub(crate) fn intrinsic_flow_columns(
         if cols == 1 {
             widths[start] = widths[start].max(outer);
         } else {
-            spans.push((cols, start, outer - cs.column_gap * (cols - 1) as f32));
+            spans.push((cols, start, outer - gap * (cols - 1) as f32));
         }
     }
     spans.sort_by_key(|s| s.0);
@@ -1985,7 +2068,7 @@ pub(crate) fn intrinsic_flow_columns(
             }
         }
     }
-    widths.iter().sum::<f32>() + cs.column_gap * (widths.len() - 1) as f32
+    widths.iter().sum::<f32>() + gap * (widths.len() - 1) as f32
 }
 
 #[derive(Default)]
@@ -3358,8 +3441,7 @@ pub(crate) fn layout_grid(
                     crate::table::cell_min_content_width(c, styles, measurer) + m.left + m.right
                 })
                 .fold(0., f32::max);
-            crate::table::cell_min_content_width(child, styles, measurer)
-                .max(nested + d.padding.left + d.padding.right + d.border.left + d.border.right)
+            nested + d.padding.left + d.padding.right + d.border.left + d.border.right
         } else if style_of(child, styles)
             .is_some_and(|s| is_flex_row(s) || s.column_count.is_some())
         {
@@ -3472,6 +3554,20 @@ pub(crate) fn layout_grid(
         {
             let max = if let Some(width) = transferred.or(orthogonal) {
                 width
+            } else if style_of(child, styles).is_some_and(|s| {
+                shares_grid_axis(s, false)
+                    && !shares_grid_axis(s, true)
+                    && s.writing_mode == style::WritingMode::HorizontalTb
+                    && !s.grid_lanes
+                    && s.grid_template_columns.is_empty()
+                    && child.children.len() <= p.row_span
+                    && s.width.is_none()
+                    && s.width_pct.is_none()
+            }) {
+                // The shared-track pass below measures the standalone
+                // columns individually. Inline siblings in different rows
+                // must not contribute as one continuous text run.
+                minimum
             } else if definite
                 || style_of(child, styles).is_some_and(|s| {
                     s.width_min_content
@@ -3513,8 +3609,8 @@ pub(crate) fn layout_grid(
             continue;
         };
         if p.col_span == 1
-            && s.writing_mode == style::WritingMode::HorizontalTb
-            && shares_grid_axis(s, false)
+            && (s.writing_mode == style::WritingMode::HorizontalTb || s.grid_lanes)
+            && shares_grid_axis(s, s.writing_mode != style::WritingMode::HorizontalTb)
             && (s.grid_lanes
                 || !s.grid_template_columns.is_empty()
                 || (sub.children.len() <= p.row_span
