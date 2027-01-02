@@ -954,6 +954,9 @@ fn layout_block_beside_floats(
                         containing_height: containing.height,
                         repeat_height: repeat_min_h,
                         ratio_minimum,
+                        fit_available: grid
+                            .filter(|s| s.width_fit_content)
+                            .map(|_| (basis.width - margin.left - margin.right - pb_h).max(0.)),
                         ..Default::default()
                     },
                 )

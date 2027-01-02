@@ -1940,6 +1940,7 @@ pub(crate) struct GridSpace {
     pub containing_height: f32,
     pub repeat_height: f32,
     pub ratio_minimum: bool,
+    pub fit_available: Option<f32>,
 }
 
 /// Resolve grid placement and track sizes, then lay out each item in its area.
@@ -1956,6 +1957,7 @@ pub(crate) fn layout_grid(
         containing_height,
         repeat_height,
         ratio_minimum,
+        fit_available,
     } = space;
     let mut cs = style_of(boxx, styles).cloned().unwrap_or_default();
     if let Some(original) = style_of(boxx, styles) {
@@ -3909,6 +3911,7 @@ pub(crate) fn layout_grid(
         || implicit_flex
         || transferred_columns && !cs.grid_lanes && !cs.width_min_content)
         && (max_content_grid
+            || fit_available.is_some() && transferred_columns
             || cs.display == style::Display::InlineGrid
             || cs.float != style::Float::None)
         && cs.width.is_none()
@@ -3964,12 +3967,11 @@ pub(crate) fn layout_grid(
             } else {
                 width
             };
-            content.width = clamp_width(
-                boxx,
-                width + cs.column_gap * gap_count(&col_tracks) as f32,
-                content.width,
-                styles,
-            );
+            // Orthogonal wrapping can increase the preferred width
+            // after the block's initial fit-content measurement.
+            let preferred = width + cs.column_gap * gap_count(&col_tracks) as f32;
+            let fitted = fit_available.map_or(preferred, |limit| preferred.min(limit));
+            content.width = clamp_width(boxx, fitted, content.width, styles);
             boxx.dimensions.content.width = content.width;
         }
     }
