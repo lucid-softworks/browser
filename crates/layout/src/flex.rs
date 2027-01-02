@@ -1359,6 +1359,13 @@ pub(crate) fn layout_flex_with_height(
             };
             if !ctx.measuring_flex {
                 layout_item_contents_with_height(child, ctx, styles, measurer, final_height);
+                if let Some(item) = style_of(child, styles).filter(|s| {
+                    !main_horizontal
+                        && align == style::AlignSelf::Stretch
+                        && s.writing_mode != style::WritingMode::HorizontalTb
+                }) {
+                    restore_vertical_width(child, cw, item.writing_mode, styles);
+                }
                 // Offsets move the finished item without changing the flex
                 // line's main advances or the alignment of its siblings.
                 apply_relative_offset(child, content, &ctx, styles, definite_height.is_some());
@@ -2338,4 +2345,26 @@ pub(crate) fn layout_item_contents_with_height(
     let laid_out = laid_out + gutter.top + gutter.bottom;
     // Wrapped text scrolls inside the editor rather than enlarging the flex line.
     boxx.editor_height(measurer).unwrap_or(laid_out)
+}
+
+/// Preserve the assigned physical width after vertical inline layout
+/// measures the intrinsic block size of a flex or grid item.
+pub(crate) fn restore_vertical_width(
+    child: &mut LayoutBox,
+    cw: f32,
+    writing_mode: style::WritingMode,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) {
+    // Vertical-rl lines start against the right content edge.
+    // The inline formatter measured them against its intrinsic
+    // block size, so restore that origin along with the width.
+    let delta = cw - child.dimensions.content.width;
+    if delta != 0. && writing_mode.block_reversed() {
+        for fragment in &mut child.children {
+            if !is_out_of_flow(fragment, styles) {
+                translate_layout_subtree(fragment, delta, 0.);
+            }
+        }
+    }
+    child.dimensions.content.width = cw;
 }

@@ -6008,18 +6008,7 @@ pub(crate) fn layout_grid(
                     .iter()
                     .any(|c| matches!(c.content, BoxContent::Block)))
         {
-            // Vertical-rl lines start against the right content edge.
-            // The inline formatter measured them against its intrinsic
-            // block size, so restore that origin along with the width.
-            let delta = cw - child.dimensions.content.width;
-            if delta != 0. && ccs.writing_mode.block_reversed() {
-                for fragment in &mut child.children {
-                    if !is_out_of_flow(fragment, styles) {
-                        translate_layout_subtree(fragment, delta, 0.);
-                    }
-                }
-            }
-            child.dimensions.content.width = cw;
+            crate::flex::restore_vertical_width(child, cw, ccs.writing_mode, styles);
         }
         // Relative positioning moves the finished subtree, leaving its
         // original area and the placement of subsequent items unchanged.
