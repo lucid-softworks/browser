@@ -739,7 +739,37 @@ fn layout_block_beside_floats(
             if shrink.is_none() {
                 explicit_w?;
             }
-            ratio_content_height(cs, content_width, pb_h, pb_v)
+            let preferred = ratio_content_height(cs, content_width, pb_h, pb_v)?;
+            // In the ratio-dependent axis a non-scrolling grid has an
+            // automatic content minimum. Fixed tracks and their gutters
+            // provide a lower bound even before measuring the items.
+            if grid.is_some()
+                && cs.min_height.is_none()
+                && !cs.contain_height
+                && !boxx.style.clips_overflow
+            {
+                let (tracks, gap) = if cs.writing_mode == style::WritingMode::HorizontalTb {
+                    (&cs.grid_template_rows, cs.row_gap)
+                } else {
+                    (&cs.grid_template_columns, cs.column_gap)
+                };
+                let floor = tracks
+                    .iter()
+                    .map(|track| match *track {
+                        style::TrackSize::Px(v)
+                        | style::TrackSize::FixedRange(v, _)
+                        | style::TrackSize::MinFr(v, _)
+                        | style::TrackSize::MinAuto(v)
+                        | style::TrackSize::MinIntrinsic(v)
+                        | style::TrackSize::MaxIntrinsic(v) => v,
+                        _ => 0.,
+                    })
+                    .sum::<f32>()
+                    + gap * tracks.len().saturating_sub(1) as f32;
+                Some(preferred.max(floor))
+            } else {
+                Some(preferred)
+            }
         })
         // Descendants resolve percentage heights against the constrained
         // definite content height, not the pre-clamp declaration.
