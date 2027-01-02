@@ -290,19 +290,21 @@ pub(crate) fn intrinsic_width_for(
         })
     {
         let count = count.max(1) as f32;
-        let width = cs.column_width.unwrap_or_else(|| {
-            boxx.children
-                .iter()
-                .filter(|child| {
-                    !is_out_of_flow(child, styles)
-                        && !style_of(child, styles).is_some_and(|s| s.column_span_all)
-                })
-                .map(|child| {
-                    let m = child.dimensions.margin;
-                    intrinsic_width_for(child, styles, measurer, minimum) + m.left + m.right
-                })
-                .fold(0., f32::max)
-        });
+        // A preferred column width cannot shrink an unbreakable
+        // contribution when computing the multicol max-content width.
+        let measure_min = minimum || cs.column_width.is_some();
+        let width = boxx
+            .children
+            .iter()
+            .filter(|child| {
+                !is_out_of_flow(child, styles)
+                    && !style_of(child, styles).is_some_and(|s| s.column_span_all)
+            })
+            .map(|child| {
+                let m = child.dimensions.margin;
+                intrinsic_width_for(child, styles, measurer, measure_min) + m.left + m.right
+            })
+            .fold(cs.column_width.unwrap_or_default(), f32::max);
         let gap = if cs.column_gap_normal {
             cs.font_size
         } else {
