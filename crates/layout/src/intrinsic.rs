@@ -392,7 +392,14 @@ pub(crate) fn intrinsic_width_for(
         style_of(boxx, styles).map(|cs| cs.writing_mode),
         Some(mode) if mode != style::WritingMode::HorizontalTb
     ) {
-        if boxx.children.iter().all(|child| {
+        // Flex, grid, table and multicol containers arrange their
+        // children independently of ordinary block stacking.
+        if style_of(boxx, styles).is_some_and(|s| {
+            matches!(
+                s.display,
+                style::Display::Block | style::Display::InlineBlock
+            ) && s.column_count.is_none_or(|n| n <= 1)
+        }) && boxx.children.iter().all(|child| {
             is_out_of_flow(child, styles)
                 || (matches!(child.content, BoxContent::Block)
                     && !child_is_inline_level(child, styles))
