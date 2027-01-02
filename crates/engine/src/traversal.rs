@@ -45,6 +45,18 @@ impl Fonts<'_> {
 }
 
 impl layout::TextMeasurer for FontMeasurer<'_> {
+    fn has_vertical_form(&self, ch: char, weight: f32, family: Option<&str>) -> bool {
+        let fonts = Fonts {
+            system: self.font,
+            faces: self.faces,
+        };
+        fonts
+            .pick(family, weight)
+            .web_font()
+            .unwrap_or(self.font)
+            .has_vertical_form(ch)
+    }
+
     fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
         Fonts {
             system: self.font,
@@ -199,6 +211,18 @@ pub(crate) struct PageMeasurer {
 }
 
 impl layout::TextMeasurer for PageMeasurer {
+    fn has_vertical_form(&self, ch: char, weight: f32, family: Option<&str>) -> bool {
+        let fonts = Fonts {
+            system: &self.font,
+            faces: &self.faces,
+        };
+        fonts
+            .pick(family, weight)
+            .web_font()
+            .unwrap_or(&self.font)
+            .has_vertical_form(ch)
+    }
+
     fn text_metrics(
         &self,
         text: &str,

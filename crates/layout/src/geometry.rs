@@ -468,7 +468,7 @@ fn order_subtree(
     {
         let port = boxx.dimensions.padding_box();
         let edge = port.x + port.width;
-        let range = overflow_right(boxx, styles, edge) - edge;
+        let range = overflow_right(boxx, styles, edge, false) - edge;
         if let Some(extras) = boxx.style.extras.as_deref_mut() {
             extras.horizontal_scroll = (range > 1.).then_some((range, 0.));
         }
@@ -769,14 +769,17 @@ pub fn document_scroll_width(
     root: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> f32 {
-    overflow_right(root, styles, root.dimensions.margin_box().width)
+    let reversed = root.viewport_reversed_x;
+    overflow_right(root, styles, root.dimensions.margin_box().width, reversed)
 }
 
 fn overflow_right(
     root: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     mut right: f32,
+    reversed: bool,
 ) -> f32 {
+    let origin = right;
     let mut pending: Vec<_> = root.children.iter().collect();
     while let Some(b) = pending.pop() {
         let style = crate::style_of(b, styles);
@@ -803,7 +806,11 @@ fn overflow_right(
         .is_some_and(|s| s.display == style::Display::Inline && !s.display_block);
         if !synthetic_inline {
             let rect = b.dimensions.border_box();
-            right = right.max(rect.x + rect.width);
+            right = right.max(if reversed {
+                origin - rect.x
+            } else {
+                rect.x + rect.width
+            });
         }
         if !b.style.clips_overflow
             && !style.is_some_and(|s| {

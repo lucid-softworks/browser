@@ -163,8 +163,7 @@ pub(crate) fn paint_backplates(
 /// A 2D affine mapping a CSS-space point `(x, y)` to a device-space point: `x' = a*x + c*y + e`,
 /// `y' = b*x + d*y + f`. Used to remap painted geometry for CSS `transform` (and to carry the
 /// scroll translation). Translate + scale stay axis-aligned (painted exactly); rotation/skew make
-/// it non-axis-aligned (background/border rects rasterized as transformed quads; text is positioned
-/// by the transform but glyphs are not themselves rotated — see [`paint_box_opacity`]).
+/// it non-axis-aligned (background/border rects rasterized as transformed quads; text supports exact quarter turns).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Affine {
     a: f32,
@@ -690,29 +689,40 @@ pub(crate) fn paint_box_opacity(
             // glyphs. Line height changes the half-leading, not the extent
             // of an inline's background, padding or border.
             let natural = b.style.normal_text_height.unwrap_or(b.style.font_size);
-            if let Some(height) = b.style.line_height {
-                // Use the same strut as the normal baseline. A named
-                // face includes its own leading, while the platform
-                // fallback uses the em box. Extra CSS leading is split
-                // equally above and below the painted content.
-                let strut = if b.style.normal_text_height.is_some()
-                    && fonts.family_face(b.style.font_family.as_deref()).is_some()
-                {
-                    natural
-                } else {
-                    b.style.font_size
-                };
-                border.y += (height - strut) * 0.5;
-            }
-            border.height += natural - b.dimensions.content.height;
-            // Use shared horizontal edges for adjacent inline backgrounds.
-            if axis && xf.a == 1. && b.style.background_color.is_some() {
-                let (x, _) = xf.apply(border.x, border.y);
-                border.width = (x + border.width).round() - x.round();
+            if b.style.vertical_flow {
+                // Half-leading belongs to the cross axis. Preserve the full
+                // inline advance even for a sideways run spanning many glyphs.
+                border.x += (b.dimensions.content.width - natural) * 0.5;
+                border.width += natural - b.dimensions.content.width;
+                if axis && xf.d == 1. && b.style.background_color.is_some() {
+                    let (_, y) = xf.apply(border.x, border.y);
+                    border.height = (y + border.height).round() - y.round();
+                }
+            } else {
+                if let Some(height) = b.style.line_height {
+                    // Use the same strut as the normal baseline. A named
+                    // face includes its own leading, while the platform
+                    // fallback uses the em box. Extra CSS leading is split
+                    // equally above and below the painted content.
+                    let strut = if b.style.normal_text_height.is_some()
+                        && fonts.family_face(b.style.font_family.as_deref()).is_some()
+                    {
+                        natural
+                    } else {
+                        b.style.font_size
+                    };
+                    border.y += (height - strut) * 0.5;
+                }
+                border.height += natural - b.dimensions.content.height;
+                // Use shared horizontal edges for adjacent inline backgrounds.
+                if axis && xf.a == 1. && b.style.background_color.is_some() {
+                    let (x, _) = xf.apply(border.x, border.y);
+                    border.width = (x + border.width).round() - x.round();
+                }
             }
         }
-        if b.style.is_table_cell && axis && xf.a == 1. && xf.d == 1. {
-            // Snap grid boundaries, not widths. Two adjacent half-pixel
+        if (b.style.is_table_cell || b.style.vertical_flow) && axis && xf.a == 1. && xf.d == 1. {
+            // Snap grid and vertical line boundaries. Two adjacent half-pixel
             // tracks must share the same physical edge.
             let (x, y) = xf.apply(border.x, border.y);
             border.width = (x + border.width).round() - x.round();
@@ -1163,17 +1173,21 @@ pub(crate) fn paint_box_opacity(
         }
 
         // (c) Text content, at the content rect's baseline. Don't paint into the console area.
-        // Text is positioned through the affine's mapped origin; glyphs are not rotated (NOTE:
-        // rotated/skewed text is positioned but rendered upright — an approximation).
+        // For arbitrary skew and non-quadrant angles only the origin is transformed.
         if let layout::BoxContent::Text(s) = &b.content {
             // Draw the run in the same face layout measured it with: the first `font-family` that
             // names a loaded `@font-face`, else the system font. Drawing in the system font instead
             // would mis-render any web-font text (e.g. a fallback face whose 'F' glyph spells PASS).
             let font = fonts
                 .pick(b.style.font_family.as_deref(), b.style.font_weight)
-                .with_kerning(b.style.kerning);
+                .with_kerning(b.style.kerning)
+                .with_combination(
+                    b.style.vertical_flow
+                        && b.glyph_rotation == layout::GlyphRotation::None
+                        && b.style.text_combine_upright != style::TextCombineUpright::None,
+                );
             let (dx, dy) = xf.apply(content.x, content.y);
-            if dy < clip_bottom {
+            if dy < clip_bottom || xf.b < 0. || xf.d < 0. {
                 // Scale font size by the affine's average linear magnitude so scale() enlarges text.
                 let sx = (xf.a * xf.a + xf.b * xf.b).sqrt();
                 let sy = (xf.c * xf.c + xf.d * xf.d).sqrt();
@@ -1199,19 +1213,6 @@ pub(crate) fn paint_box_opacity(
                     b: glyph.2,
                     a: scale_alpha(alpha, opacity),
                 };
-                let rotation = b.style.sideways_text.map(|mode| {
-                    if mode == style::WritingMode::SidewaysLr {
-                        GlyphRotation::CounterClockwise(
-                            (dx - dy).round() as i32,
-                            (dy + content.height * sy + dx - 1.).round() as i32,
-                        )
-                    } else {
-                        GlyphRotation::Clockwise(
-                            (dx + content.width * sx + dy - 1.).round() as i32,
-                            (dy - dx).round() as i32,
-                        )
-                    }
-                });
                 let x = dx;
                 let ascent = font.line_baseline(s, b.style.font_size, b.style.line_height) * scale;
                 let baseline = (dy + ascent).round();
@@ -1366,7 +1367,7 @@ pub(crate) fn paint_box_opacity(
                                 None,
                                 None,
                                 shadow.blur > 0.,
-                                rotation,
+                                layout::GlyphRotation::None,
                             );
                         };
                         if shadow.blur > 0. {
@@ -1399,12 +1400,48 @@ pub(crate) fn paint_box_opacity(
                     };
                     Underline::new(line, baseline + raise, fs, scale)
                 });
+                // Shape in horizontal font coordinates. The rasterizer maps the resulting
+                // coverage back into the physical strip, including glyph overhang.
+                use layout::GlyphRotation as Rotation;
+                // Express the mapped origin in the unrotated raster space.
+                // The writing mode and the CSS transform both rotate the
+                // glyph coverage, so compose them before sampling each pixel.
+                let (tx, ty, turns) = if xf.a.abs() < 1e-5 && xf.d.abs() < 1e-5 && xf.b * xf.c < 0.
+                {
+                    if xf.b > 0. {
+                        (dy, -dx, 1)
+                    } else {
+                        (-dy, dx, 3)
+                    }
+                } else if xf.b.abs() < 1e-5 && xf.c.abs() < 1e-5 && xf.a < 0. && xf.d < 0. {
+                    (-dx, -dy, 2)
+                } else {
+                    (x, dy, 0)
+                };
+                let (pen, base, local) = match b.glyph_rotation {
+                    Rotation::None => (tx, (ty + ascent).round(), 0),
+                    Rotation::Clockwise => (ty, (-tx - content.width * sx + ascent).round(), 1),
+                    Rotation::HalfTurn => (
+                        -tx - content.width * sx,
+                        (-ty - content.height * sy + ascent).round(),
+                        2,
+                    ),
+                    Rotation::Counterclockwise => {
+                        (-ty - content.height * sy, (tx + ascent).round(), 3)
+                    }
+                };
+                let rotation = [
+                    Rotation::None,
+                    Rotation::Clockwise,
+                    Rotation::HalfTurn,
+                    Rotation::Counterclockwise,
+                ][(turns + local) % 4];
                 let end_x = draw_run_with_fill(
                     fb,
                     &font,
                     shortened.unwrap_or(s),
-                    x,
-                    baseline,
+                    pen,
+                    base,
                     fs,
                     color,
                     font.synthetic_bold(),
@@ -1432,7 +1469,7 @@ pub(crate) fn paint_box_opacity(
                         &face,
                         marker,
                         marker_x.unwrap_or(end_x),
-                        baseline,
+                        base,
                         owner.font_size * scale,
                         Color {
                             r,
@@ -1450,7 +1487,7 @@ pub(crate) fn paint_box_opacity(
                         rotation,
                     );
                 }
-                let run_w = (end_x - x).max(0.0);
+                let run_w = (end_x - pen).max(0.0);
                 // A highlight pseudo (`::highlight(name)`/`::selection`) may carry its own underline.
                 if run_w > 0.0 {
                     if let (true, Some((_, _, Some(uc)))) = (fully_selected, sel_style) {
@@ -1615,7 +1652,7 @@ pub(crate) fn paint_box_opacity(
         // (c3) Form widget: a checkbox/radio, range slider, color swatch, or progress/meter bar,
         // drawn as primitive shapes (no glyphs) in the content rect.
         if let layout::BoxContent::Widget(kind) = &b.content {
-            paint_widget(fb, xf, content, *kind, opacity);
+            paint_widget(fb, xf, content, *kind, &b.style, opacity);
         }
 
         // (d) Replaced image content: blit the decoded pixels into the content rect, scaled.
@@ -2434,6 +2471,7 @@ pub(crate) fn paint_widget(
     xf: &Affine,
     content: layout::Rect,
     kind: layout::WidgetKind,
+    style: &layout::PaintStyle,
     opacity: f32,
 ) {
     let a = scale_alpha(255, opacity);
@@ -2448,7 +2486,67 @@ pub(crate) fn paint_widget(
         b: 118,
         a,
     }; // #767676, the UA control border
+    let (inline, block) = if style.vertical_flow {
+        (r.h, r.w)
+    } else {
+        (r.w, r.h)
+    };
+    let logical_rect = |i: i32, b: i32, length: i32, thickness: i32| {
+        let i = if style.inline_reversed {
+            inline - i - length
+        } else {
+            i
+        };
+        if style.vertical_flow {
+            Rect {
+                x: r.x + b,
+                y: r.y + i,
+                w: thickness,
+                h: length,
+            }
+        } else {
+            Rect {
+                x: r.x + i,
+                y: r.y + b,
+                w: length,
+                h: thickness,
+            }
+        }
+    };
     match kind {
+        layout::WidgetKind::Switch { checked } => {
+            let diameter = block.min(inline);
+            let track = if checked {
+                Color {
+                    r: 36,
+                    g: 110,
+                    b: 230,
+                    a,
+                }
+            } else {
+                border
+            };
+            fb.fill_round_rect(r, diameter as f32 / 2., track);
+            let knob = logical_rect(
+                if checked { inline - diameter } else { 0 },
+                (block - diameter) / 2,
+                diameter,
+                diameter,
+            );
+            let radius = diameter as f32 / 2.;
+            fill_circle(
+                fb,
+                knob.x as f32 + radius,
+                knob.y as f32 + radius,
+                (radius - 1.).max(0.),
+                Color {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a,
+                },
+            );
+        }
         layout::WidgetKind::Checkbox { checked } => {
             // A square box (centered in the content rect), white fill, gray border; a check mark
             // (two strokes) when checked. The font lacks ☑/☐ so we draw it.
@@ -2571,19 +2669,14 @@ pub(crate) fn paint_widget(
             }
         }
         layout::WidgetKind::Range { fraction } => {
-            // A thin rounded track centered vertically, with a circular thumb at `fraction`.
-            let track_h = (r.h / 4).max(3);
-            let ty = r.y + (r.h - track_h) / 2;
-            let pad = r.h / 2; // keep the thumb inside the box at the extremes
-            let track = Rect {
-                x: r.x + pad,
-                y: ty,
-                w: (r.w - 2 * pad).max(1),
-                h: track_h,
-            };
+            let track_h = (block / 4).max(3);
+            let ty = (block - track_h) / 2;
+            let pad = block / 2;
+            let length = (inline - 2 * pad).max(1);
+            let track = logical_rect(pad, ty, length, track_h);
             fb.fill_round_rect(
                 track,
-                track_h as f32 / 2.0,
+                track_h as f32 / 2.,
                 Color {
                     r: 180,
                     g: 180,
@@ -2591,17 +2684,11 @@ pub(crate) fn paint_widget(
                     a,
                 },
             );
-            // Filled (left) portion in the accent color.
-            let filled_w = (track.w as f32 * fraction.clamp(0.0, 1.0)).round() as i32;
-            if filled_w > 0 {
+            let offset = length as f32 * fraction.clamp(0., 1.);
+            if offset.round() > 0. {
                 fb.fill_round_rect(
-                    Rect {
-                        x: track.x,
-                        y: ty,
-                        w: filled_w,
-                        h: track_h,
-                    },
-                    track_h as f32 / 2.0,
+                    logical_rect(pad, ty, offset.round() as i32, track_h),
+                    track_h as f32 / 2.,
                     Color {
                         r: 36,
                         g: 110,
@@ -2610,9 +2697,20 @@ pub(crate) fn paint_widget(
                     },
                 );
             }
-            let thumb_cx = track.x as f32 + track.w as f32 * fraction.clamp(0.0, 1.0);
-            let thumb_cy = r.y as f32 + r.h as f32 / 2.0;
-            let thumb_r = (r.h as f32 / 2.0 - 1.0).max(3.0);
+            let along = if style.inline_reversed {
+                inline as f32 - pad as f32 - offset
+            } else {
+                pad as f32 + offset
+            };
+            let cross = block as f32 / 2.;
+            let (dx, dy) = if style.vertical_flow {
+                (cross, along)
+            } else {
+                (along, cross)
+            };
+            let thumb_cx = r.x as f32 + dx;
+            let thumb_cy = r.y as f32 + dy;
+            let thumb_r = (cross - 1.).max(3.);
             fill_circle(
                 fb,
                 thumb_cx,
@@ -2659,57 +2757,51 @@ pub(crate) fn paint_widget(
                 },
             );
         }
-        layout::WidgetKind::Progress { fraction } => {
-            // A rounded track (light bg) with a blue filled portion = fraction. Indeterminate
-            // (None) → a fully filled track (a reasonable static stand-in for the animation).
-            let rad = (r.h as f32 / 2.0).min(6.0);
-            fb.fill_round_rect(
-                r,
-                rad,
-                Color {
-                    r: 225,
-                    g: 225,
-                    b: 225,
-                    a,
-                },
-            );
-            stroke_rect(
-                fb,
-                r,
-                1,
-                Color {
-                    r: 190,
-                    g: 190,
-                    b: 190,
-                    a,
-                },
-            );
-            let frac = fraction.unwrap_or(1.0).clamp(0.0, 1.0);
-            let fw = (r.w as f32 * frac).round() as i32;
-            if fw > 0 {
-                fb.fill_round_rect(
-                    Rect {
-                        x: r.x,
-                        y: r.y,
-                        w: fw,
-                        h: r.h,
+        layout::WidgetKind::Progress { .. } | layout::WidgetKind::Meter { .. } => {
+            let (frac, color) = match kind {
+                layout::WidgetKind::Progress {
+                    fraction,
+                    native: false,
+                } => (
+                    fraction.unwrap_or(1.),
+                    Color {
+                        r: 0,
+                        g: 128,
+                        b: 0,
+                        a,
                     },
-                    rad,
+                ),
+                layout::WidgetKind::Progress {
+                    fraction,
+                    native: true,
+                } => (
+                    fraction.unwrap_or(1.),
                     Color {
                         r: 36,
                         g: 110,
                         b: 230,
                         a,
                     },
-                );
-            }
-        }
-        layout::WidgetKind::Meter { fraction } => {
-            // Like progress but a greenish fill.
-            let rad = (r.h as f32 / 2.0).min(6.0);
+                ),
+                layout::WidgetKind::Meter { fraction } => (
+                    fraction,
+                    Color {
+                        r: 76,
+                        g: 174,
+                        b: 80,
+                        a,
+                    },
+                ),
+                _ => unreachable!(),
+            };
+            let radius = if matches!(kind, layout::WidgetKind::Progress { native: false, .. }) {
+                0.
+            } else {
+                (block as f32 / 2.).min(6.)
+            };
             fb.fill_round_rect(
                 r,
-                rad,
+                radius,
                 Color {
                     r: 225,
                     g: 225,
@@ -2728,23 +2820,9 @@ pub(crate) fn paint_widget(
                     a,
                 },
             );
-            let fw = (r.w as f32 * fraction.clamp(0.0, 1.0)).round() as i32;
-            if fw > 0 {
-                fb.fill_round_rect(
-                    Rect {
-                        x: r.x,
-                        y: r.y,
-                        w: fw,
-                        h: r.h,
-                    },
-                    rad,
-                    Color {
-                        r: 76,
-                        g: 174,
-                        b: 80,
-                        a,
-                    },
-                );
+            let length = (inline as f32 * frac.clamp(0., 1.)).round() as i32;
+            if length > 0 {
+                fb.fill_round_rect(logical_rect(0, 0, length, block), radius, color);
             }
         }
     }
@@ -3922,23 +4000,6 @@ fn glyph_contrast_keeps_solid_interiors_and_adjusts_light_edges() {
     assert!(glyph_contrast(Color::BLACK)[128] < 128);
 }
 
-/// Rotate coverage around the corner of the vertical line box. The pen,
-/// kerning and baseline stay in the font's horizontal coordinate system.
-#[derive(Clone, Copy)]
-pub(crate) enum GlyphRotation {
-    Clockwise(i32, i32),
-    CounterClockwise(i32, i32),
-}
-
-impl GlyphRotation {
-    fn map(self, x: i32, y: i32) -> (i32, i32) {
-        match self {
-            Self::Clockwise(a, b) => (a.saturating_sub(y), b.saturating_add(x)),
-            Self::CounterClockwise(a, b) => (a.saturating_add(y), b.saturating_sub(x)),
-        }
-    }
-}
-
 /// Like [`draw_text`] but adds `letter_spacing` px to the pen after each character. Returns the
 /// final pen x (after the last glyph's advance + spacing), used to size text-decoration lines.
 #[allow(clippy::too_many_arguments)]
@@ -3956,7 +4017,7 @@ pub(crate) fn draw_text_spaced(
     fill: Option<&dyn Fn(i32, i32) -> Color>,
     mut underline: Option<&mut Underline>,
     mask: bool,
-    rotation: Option<GlyphRotation>,
+    rotation: layout::GlyphRotation,
 ) -> f32 {
     let curve = (fill.is_none() && !mask).then(|| glyph_contrast(color));
     let mut draw = |pen: f32, baseline_y: f32, mut glyph: paint::GlyphBitmap, thicken: bool| {
@@ -3972,7 +4033,7 @@ pub(crate) fn draw_text_spaced(
         if let Some(line) = underline.as_deref_mut() {
             line.intersect(pen, baseline_y, g, italic);
         }
-        if !italic && fill.is_none() && rotation.is_none() {
+        if !italic && fill.is_none() && rotation == layout::GlyphRotation::None {
             fb.draw_glyph(pen.round() as i32, baseline_y.round() as i32, g, color);
             return;
         }
@@ -3988,7 +4049,13 @@ pub(crate) fn draw_text_spaced(
             let mut blend = |col: usize, cov: u8| {
                 if cov != 0 {
                     let (x, y) = (start + col as i32, baseline_y.round() as i32 + y);
-                    let (x, y) = rotation.map_or((x, y), |r| r.map(x, y));
+                    // Transform pixel cells, whose far edge is one pixel beyond their origin.
+                    let (x, y) = match rotation {
+                        layout::GlyphRotation::None => (x, y),
+                        layout::GlyphRotation::Clockwise => (!y, x),
+                        layout::GlyphRotation::HalfTurn => (!x, !y),
+                        layout::GlyphRotation::Counterclockwise => (y, !x),
+                    };
                     if let Some(sample) = fill {
                         fb.blend_coverage(x, y, cov, sample(x, y));
                     }

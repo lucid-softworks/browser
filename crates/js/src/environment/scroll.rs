@@ -198,6 +198,52 @@ pub(super) fn scrolling_element(ctx: &mut Ctx, doc: &Value) -> Js {
     }
 }
 
+/// Reveal the caret in a focused single-line editor without moving the page.
+pub(super) fn reveal_selection(ctx: &mut Ctx, el: &Value, end: usize) -> Js<()> {
+    let node = aria::receiver(ctx, el)?;
+    if focused_node() != Some(node.0) {
+        return Ok(());
+    }
+    let state = host_state(ctx);
+    let caret = crate::style_query::with_metric_styles(&state, Some(node), |doc, styles| {
+        let dom::NodeData::Element(input) = &doc.get(node).data else {
+            return None;
+        };
+        if input.tag != "input" || !dom::is_editable_text_field(doc, node) {
+            return None;
+        }
+        let cs = styles.get(&node)?;
+        let text = super::input::value(input);
+        let prefix: Vec<_> = text.encode_utf16().take(end).collect();
+        let advance = crate::forced_layout::editor_advance(cs, &String::from_utf16_lossy(&prefix));
+        let vertical = cs.writing_mode != style::WritingMode::HorizontalTb;
+        let padding = if vertical {
+            cs.padding.top + cs.padding.bottom
+        } else {
+            cs.padding.left + cs.padding.right
+        };
+        Some((
+            vertical,
+            cs.writing_mode.inline_reversed(cs.direction),
+            f64::from(advance),
+            f64::from(padding),
+        ))
+    });
+    if let Some((vertical, reverse, pos, padding)) = caret {
+        let axis = if vertical { "scrollTop" } else { "scrollLeft" };
+        let size = if vertical {
+            "clientHeight"
+        } else {
+            "clientWidth"
+        };
+        let port = (metric(ctx, el, size) - padding).max(0.);
+        let old = metric(ctx, el, axis).abs();
+        let target = old.clamp((pos - port).max(0.), pos.max(0.));
+        ctx.member_set(el, axis, Num(if reverse { -target } else { target }))?;
+    }
+    Ok(())
+}
+
 fn access(ctx: &mut Ctx, obj: Value, vertical: bool, set: bool, args: &[Value]) -> Js {
     let node = aria::receiver(ctx, &obj)?;
     if viewport_owner(ctx, node) {
@@ -229,14 +275,17 @@ fn access(ctx: &mut Ctx, obj: Value, vertical: bool, set: bool, args: &[Value]) 
     };
     let id = Num(node.0 as f64);
     let mut range = 0.;
-    let value = if v.is_finite() && v != 0. && overflow(ctx, &obj, vertical, false).unwrap_or(true)
+    let editor = v != 0. && dom::is_editable_text_field(&host_state(ctx).doc.borrow(), node);
+    let value = if v.is_finite()
+        && v != 0.
+        && (editor || overflow(ctx, &obj, vertical, false).unwrap_or(true))
     {
         let m = call(ctx, "__elemMetrics", std::slice::from_ref(&id))?;
         range = (metric(ctx, &m, size) - metric(ctx, &m, client)).max(0.);
         let reversed =
             crate::style_query::with_metric_styles(&host_state(ctx), Some(node), |_, styles| {
-                styles.get(&node).is_some_and(|s| {
-                    let ((left, up), _) = crate::primitives::reversed_scroll_axes(s);
+                styles.get(&node).is_some_and(|cs| {
+                    let (left, up) = crate::primitives::reversed_scroll_axes(cs).0;
                     if vertical {
                         up
                     } else {

@@ -6,21 +6,43 @@ use std::collections::HashMap;
 // ---------------------------------------------------------------------------------------------
 
 impl LayoutBox {
-    /// Size the editing viewport independently of the value, placeholder and caret.
-    pub(crate) fn textarea_width(&self, measurer: &dyn TextMeasurer) -> Option<f32> {
-        let (cols, _) = self.textarea_grid?;
+    /// Columns advance on the inline axis. Rows stack on the block axis.
+    fn editor_size(&self, measurer: &dyn TextMeasurer, width: bool) -> Option<f32> {
         let s = &self.style;
-        let advance = run_width(measurer, "0", s);
-        Some(f32::from(cols) * advance.max(0.0))
+        let (cols, rows) = self.textarea_grid.or_else(|| {
+            self.input_size
+                .filter(|_| s.vertical_flow)
+                .map(|(cols, _)| (cols, 1))
+        })?;
+        if width == s.vertical_flow {
+            let line = s
+                .line_height
+                .unwrap_or_else(|| measurer.line_height(s.font_size, s.font_family.as_deref()));
+            return Some(f32::from(rows) * line);
+        }
+        if let Some(width) = self.input_inline_size(measurer) {
+            return Some(width);
+        }
+        Some(f32::from(cols) * run_width(measurer, "0", s).max(0.))
     }
 
-    pub(crate) fn textarea_height(&self, measurer: &dyn TextMeasurer) -> Option<f32> {
-        let (_, rows) = self.textarea_grid?;
+    fn input_inline_size(&self, measurer: &dyn TextMeasurer) -> Option<f32> {
+        let (columns, search) = self.input_size?;
         let s = &self.style;
-        let line = s
-            .line_height
-            .unwrap_or_else(|| measurer.line_height(s.font_size, s.font_family.as_deref()));
-        Some(f32::from(rows) * line)
+        let digit = run_width(measurer, "0", s);
+        Some(
+            f32::from(columns - 1) * digit
+                + run_width(measurer, "W", s).max(digit)
+                + if search { s.font_size } else { 0. },
+        )
+    }
+
+    pub(crate) fn editor_width(&self, measurer: &dyn TextMeasurer) -> Option<f32> {
+        self.editor_size(measurer, true)
+    }
+
+    pub(crate) fn editor_height(&self, measurer: &dyn TextMeasurer) -> Option<f32> {
+        self.editor_size(measurer, false)
     }
 }
 
@@ -213,7 +235,7 @@ pub(crate) fn intrinsic_width_for(
     minimum: bool,
 ) -> f32 {
     if let Some(cs) = style_of(boxx, styles) {
-        if cs.contain_width {
+        if cs.contain_width && explicit_width(boxx, styles).is_none() {
             let p = boxx.dimensions.padding;
             let b = boxx.dimensions.border;
             return cs.contain_intrinsic_width.unwrap_or(0.0) + p.left + p.right + b.left + b.right;
@@ -266,23 +288,17 @@ pub(crate) fn intrinsic_width_for(
             .fold(0., f32::max);
         return edges + preferred.max(spanner);
     }
-    if let Some(w) = boxx.textarea_width(measurer) {
+    if let Some(w) = boxx.editor_width(measurer) {
         return w + edges;
     }
-    if let Some(width) = boxx.select_width {
+    if let Some(width) = boxx.select_width.filter(|_| !boxx.style.vertical_flow) {
         return edges + width;
     }
 
     // A text input's preferred width is stable across placeholder, value
     // and focus changes. Reserve a wide final glyph and the search clear button.
-    if let Some((columns, search)) = boxx.input_size {
-        let s = &boxx.style;
-        let advance = |text| run_width(measurer, text, s);
-        let digit = advance("0");
-        return edges
-            + f32::from(columns - 1) * digit
-            + advance("W").max(digit)
-            + if search { s.font_size } else { 0. };
+    if let Some(size) = boxx.input_inline_size(measurer) {
+        return edges + size;
     }
 
     // Fixed tracks contribute their own breadth even when their items are
@@ -376,6 +392,36 @@ pub(crate) fn intrinsic_width_for(
         style_of(boxx, styles).map(|cs| cs.writing_mode),
         Some(mode) if mode != style::WritingMode::HorizontalTb
     ) {
+        if boxx.children.iter().all(|child| {
+            is_out_of_flow(child, styles)
+                || (matches!(child.content, BoxContent::Block)
+                    && !child_is_inline_level(child, styles))
+        }) {
+            // Block siblings stack horizontally. Sum their physical widths
+            // including borders, while collapsing adjoining block margins.
+            let mut pending = CollapsingMargin::default();
+            let mut size = 0.;
+            let rl = style_of(boxx, styles)
+                .unwrap()
+                .writing_mode
+                .block_reversed();
+            for child in boxx
+                .children
+                .iter()
+                .filter(|child| !is_out_of_flow(child, styles))
+            {
+                let m = child.dimensions.margin;
+                let (start, end) = if rl {
+                    (m.right, m.left)
+                } else {
+                    (m.left, m.right)
+                };
+                pending.add(start);
+                size += pending.value() + intrinsic_width_for(child, styles, measurer, minimum);
+                pending.replace(end);
+            }
+            return edges + (size + pending.value()).max(0.);
+        }
         return edges + vertical_block_size(boxx, styles, measurer);
     }
 

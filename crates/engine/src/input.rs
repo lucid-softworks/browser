@@ -281,7 +281,16 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|c| c.viewport_x_hidden)
         {
-            self.scroll_x = (self.scroll_x + dx).max(0.);
+            let target = self.scroll_x + dx;
+            self.scroll_x = if self
+                .layout_cache
+                .as_ref()
+                .is_some_and(|c| c.root.viewport_reversed_x)
+            {
+                target.min(0.)
+            } else {
+                target.max(0.)
+            };
         }
     }
 
@@ -919,6 +928,19 @@ impl Engine {
         let valid = matches!(&self.state, LoadState::Loaded { doc: Some(d), .. }
             if node_id < d.len() && is_editable_text_field(d, node));
         valid && self.focus_control(node)
+    }
+
+    /// WebDriver sends keyboard input to editable fields and list boxes.
+    pub fn focus_keyboard_control(&mut self, node_id: usize) -> bool {
+        let node = dom::NodeId(node_id);
+        let list = matches!(&self.state, LoadState::Loaded { doc: Some(d), .. }
+            if node_id < d.len() && d.list_box_rows(node).is_some()
+                && !d.control_disabled(node) && !d.disabled_by_fieldset(node));
+        if list {
+            self.focus_control(node)
+        } else {
+            self.focus_text_field(node_id)
+        }
     }
 
     fn focus_control(&mut self, node: dom::NodeId) -> bool {

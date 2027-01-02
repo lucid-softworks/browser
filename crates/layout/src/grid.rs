@@ -48,7 +48,7 @@ fn item_alignment<'a>(
 
 fn reversed_axis(style: &style::ComputedStyle, horizontal: bool) -> bool {
     if horizontal == (style.writing_mode == style::WritingMode::HorizontalTb) {
-        style.writing_mode.inline_reversed(style.direction)
+        style.writing_mode.inline_reversed(style.used_direction())
     } else {
         style.writing_mode.block_reversed()
     }
@@ -2450,10 +2450,7 @@ pub(crate) fn layout_grid(
             } else {
                 d.padding.left
             };
-            let sideways = s
-                .extra_properties
-                .get("text-orientation")
-                .is_some_and(|v| v == "sideways");
+            let sideways = s.text_orientation == style::TextOrientation::Sideways;
             let offset = if parallel && !child.children.is_empty() {
                 let line = s
                     .line_height
@@ -4269,7 +4266,7 @@ pub(crate) fn layout_grid(
             .map(|y| content.y + if reverse_y { total_h - *y } else { *y })
             .collect(),
         writing_mode: cs.writing_mode,
-        direction: cs.direction,
+        direction: cs.used_direction(),
     };
 
     let ctx = if positioned {

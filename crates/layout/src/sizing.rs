@@ -28,16 +28,23 @@ pub(crate) struct Ctx<'a> {
     pub(crate) flex_probes: &'a std::cell::RefCell<HashMap<dom::NodeId, FlexProbe>>,
     /// A temporary flex measurement needs item extents but discards descendant positions.
     pub(crate) measuring_flex: bool,
+    pub(crate) document_element: Option<dom::NodeId>,
+    /// Available physical height for an orthogonal inline formatting context
+    /// when the containing block has an indefinite block size.
+    pub(crate) orthogonal_height: f32,
+    /// The nearest scroll container limits descendants across intervening auto blocks.
+    pub(crate) scroll_height_limit: f32,
+    pub(crate) measuring_cyclic_padding: bool,
     /// Logical axes for anonymous line boxes and out-of-flow static positions.
     pub(crate) parent_flow: (style::WritingMode, style::Direction),
     pub(crate) clamp: Option<LineClamp>,
     /// A vertical shrink-to-fit float can inherit a min-content constraint.
     pub(crate) min_content_height: bool,
     pub(crate) positioned: Rect,
+    pub(crate) positioned_flow: (style::WritingMode, style::Direction),
+    pub(crate) fixed_flow: (style::WritingMode, style::Direction),
     /// Grid lines remain available through intervening static wrappers.
     pub(crate) positioned_grid: Option<&'a GridGeometry>,
-    pub(crate) positioned_rtl: bool,
-    pub(crate) fixed_rtl: bool,
     pub(crate) fixed: Rect,
     /// Stretch nested absolute boxes only after their containing block is sized.
     pub(crate) defer_stretch: bool,
@@ -71,9 +78,11 @@ impl Ctx<'_> {
         styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     ) -> Self {
         if let Some(cs) = style_of(parent, styles) {
-            self.parent_flow = (cs.writing_mode, cs.direction);
+            if parent.node != self.document_element {
+                self.parent_flow = (cs.writing_mode, cs.used_direction());
+            }
             if cs.position != style::Position::Static || captures_fixed(cs) {
-                self.positioned_rtl = cs.direction == style::Direction::Rtl;
+                self.positioned_flow = self.parent_flow;
             }
             self.clamp = None;
             self.min_content_height = cs.writing_mode != style::WritingMode::HorizontalTb
@@ -90,7 +99,7 @@ impl Ctx<'_> {
                 self.positioned_grid = None;
             }
             if captures_fixed(cs) {
-                self.fixed_rtl = self.positioned_rtl;
+                self.fixed_flow = self.positioned_flow;
                 self.fixed = parent.dimensions.padding_box();
                 self.positioned = self.fixed;
             }
@@ -264,10 +273,22 @@ pub(crate) fn clamp_height(
     let applicable = |limit: &style::SizeConstraint| {
         cb_height > 0. || matches!(limit, style::SizeConstraint::Px(_))
     };
-    if let Some(max) = cs.max_height.filter(applicable) {
+    if let Some(max) = cs
+        .max_height_ch
+        .zip(boxx.ch_advance)
+        .map(|(n, ch)| style::SizeConstraint::Px(n * ch))
+        .or(cs.max_height)
+        .filter(applicable)
+    {
         h = h.min(max.resolve(cb_height) - edges);
     }
-    if let Some(min) = cs.min_height.filter(applicable) {
+    if let Some(min) = cs
+        .min_height_ch
+        .zip(boxx.ch_advance)
+        .map(|(n, ch)| style::SizeConstraint::Px(n * ch))
+        .or(cs.min_height)
+        .filter(applicable)
+    {
         h = h.max(min.resolve(cb_height) - edges);
     }
     h.max(0.0)
@@ -459,7 +480,7 @@ pub(crate) fn text_align_of(
 ) -> TextAlignLocal {
     match node
         .and_then(|n| styles.get(&n))
-        .map(|cs| cs.text_align.resolve(cs.direction))
+        .map(|cs| cs.text_align.resolve(cs.used_direction()))
     {
         Some(style::TextAlign::Center | style::TextAlign::LegacyCenter) => TextAlignLocal::Center,
         Some(style::TextAlign::Right | style::TextAlign::LegacyRight) => TextAlignLocal::Right,
@@ -474,7 +495,14 @@ pub(crate) fn text_indent_of(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> f32 {
     style_of(boxx, styles)
-        .and_then(|cs| cs.text_indent.resolve_px(boxx.dimensions.content.width))
+        .and_then(|cs| {
+            cs.text_indent
+                .resolve_px(if cs.writing_mode == style::WritingMode::HorizontalTb {
+                    boxx.dimensions.content.width
+                } else {
+                    boxx.dimensions.content.height
+                })
+        })
         .unwrap_or(0.0)
 }
 

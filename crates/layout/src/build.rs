@@ -259,6 +259,13 @@ pub(crate) fn size_widget_box(
     default_w: f32,
     default_h: f32,
 ) {
+    // The natural dimensions of a native widget are inline and block
+    // sizes. Author-specified width and height remain physical.
+    let (default_w, default_h) = if cs.writing_mode == style::WritingMode::HorizontalTb {
+        (default_w, default_h)
+    } else {
+        (default_h, default_w)
+    };
     let p = bx.dimensions.padding;
     let b = bx.dimensions.border;
     let size = |specified: Option<f32>, fallback: f32, edges: f32| match specified {
@@ -529,7 +536,6 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         },
         line_through: cs.line_through,
         overline: cs.overline,
-        sideways_text: None,
         vertical_align: match cs.vertical_align {
             style::VerticalAlign::Percent(p) => {
                 style::VerticalAlign::Raise(cs.line_height.unwrap_or(cs.font_size * 1.2) * p / 100.)
@@ -581,6 +587,14 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             _ => cs.font_size >= 20.,
         },
         letter_spacing: cs.letter_spacing,
+        vertical_flow: cs.writing_mode != style::WritingMode::HorizontalTb,
+        inline_reversed: cs.writing_mode.inline_reversed(cs.used_direction()),
+        text_orientation: matches!(
+            cs.writing_mode,
+            style::WritingMode::VerticalLr | style::WritingMode::VerticalRl
+        )
+        .then_some(cs.text_orientation),
+        text_combine_upright: cs.text_combine_upright,
         word_spacing: cs.word_spacing,
         line_height: cs.line_height,
         font_family: cs.font_family.as_deref().map(Box::from),
@@ -1504,6 +1518,10 @@ pub(crate) fn build_replaced_or_control(
         let kind = if is_progress {
             WidgetKind::Progress {
                 fraction: bar_fraction(el, true),
+                native: !cs
+                    .extra_properties
+                    .get("appearance")
+                    .is_some_and(|v| v == "none"),
             }
         } else {
             WidgetKind::Meter {
@@ -1526,12 +1544,15 @@ pub(crate) fn build_replaced_or_control(
     // painter (the ☑/☐/●/○ code points aren't in the bundled font), keeping the existing toggle.
     if is_input && (input_ty == "checkbox" || input_ty == "radio") {
         let checked = doc.input_checked(id);
-        let kind = if input_ty == "checkbox" {
+        let switch = input_ty == "checkbox" && el.attrs.contains_key("switch");
+        let kind = if switch {
+            WidgetKind::Switch { checked }
+        } else if input_ty == "checkbox" {
             WidgetKind::Checkbox { checked }
         } else {
             WidgetKind::Radio { checked }
         };
-        size_widget_box(&mut bx, cs, 13.0, 13.0);
+        size_widget_box(&mut bx, cs, if switch { 26. } else { 13. }, 13.);
         bx.content = BoxContent::Widget(kind);
         return Some(bx);
     }
@@ -1606,8 +1627,14 @@ pub(crate) fn build_replaced_or_control(
             sps.clone(),
             Some(id),
         ));
-        bx.children
-            .push(LayoutBox::new(BoxContent::Text("▾".into()), sps, None));
+        if !cs
+            .extra_properties
+            .get("appearance")
+            .is_some_and(|v| v == "none")
+        {
+            bx.children
+                .push(LayoutBox::new(BoxContent::Text("▾".into()), sps, None));
+        }
         return Some(bx);
     }
 
@@ -1619,6 +1646,26 @@ pub(crate) fn build_replaced_or_control(
     } else {
         String::new()
     };
+    if is_input && input_ty == "file" {
+        // The chooser and its filename are distinct labels. Their order
+        // follows the control's inline direction, not the labels' script.
+        let mut text = ps;
+        clear_box_effects(&mut text);
+        text.white_space = style::WhiteSpace::Nowrap;
+        let labels = if cs.used_direction() == style::Direction::Rtl {
+            ["No file chosen", " Choose File"]
+        } else {
+            ["Choose File", " No file chosen"]
+        };
+        for label in labels {
+            bx.children.push(LayoutBox::new(
+                BoxContent::Text(label.into()),
+                text.clone(),
+                Some(id),
+            ));
+        }
+        return Some(bx);
+    }
     if let Some(label) = input_display_text(el, &textarea_default) {
         let text_field = is_caret_field(el);
         let caret = focused == Some(id) && text_field;
@@ -1637,7 +1684,7 @@ pub(crate) fn build_replaced_or_control(
             ps.white_space = style::WhiteSpace::Pre;
             bx.style.clips_overflow = true;
             bx.style.is_single_line_input = true;
-            if text_field && input_ty != "number" {
+            if text_field && (input_ty != "number" || bx.style.vertical_flow) {
                 bx.input_size = Some((control_count(el, "size", 20), input_ty == "search"));
             }
         }
@@ -1660,7 +1707,9 @@ pub(crate) fn build_replaced_or_control(
             // Reserve the field's line height without adding placeholder or selection text.
             bx.children
                 .push(LayoutBox::new(BoxContent::LineBreak, ps.clone(), None));
-        } else if bx.textarea_grid.is_some() && text_style.white_space.preserves_spaces() {
+        } else if (bx.textarea_grid.is_some() || (single_line && !text_field))
+            && text_style.white_space.preserves_spaces()
+        {
             push_preserved_lines(
                 id,
                 &show_text,
@@ -1721,6 +1770,19 @@ pub(crate) fn build_pseudo_box(
         BoxContent::Inline
     };
     let mut ps = paint_style_of(cs);
+    // Non-atomic inline generated text participates in the principal
+    // line's flow. Block pseudos retain their own computed writing mode.
+    if !block_display && !positioned && doc.get(originating).parent == Some(doc.root()) {
+        if let (_, Some(flow)) = principal_style(doc, styles) {
+            ps.vertical_flow = flow.writing_mode != style::WritingMode::HorizontalTb;
+            ps.text_orientation = matches!(
+                flow.writing_mode,
+                style::WritingMode::VerticalLr | style::WritingMode::VerticalRl
+            )
+            .then_some(cs.text_orientation);
+            ps.inline_reversed = flow.writing_mode.inline_reversed(flow.used_direction());
+        }
+    }
     if cs.position == style::Position::Relative && cs.display == style::Display::Inline {
         ps.relative_pseudo = match pseudo {
             GeneratedPseudo::Before(_) => Some(RelativePseudo::Before),
@@ -1840,7 +1902,14 @@ pub(crate) fn build_pseudo_box(
 
 /// Resolve character lengths after font selection, including controls that
 /// return before the ordinary element box is built.
-fn ch_advance(cs: &style::ComputedStyle, measurer: &dyn TextMeasurer) -> f32 {
+pub(crate) fn ch_advance(cs: &style::ComputedStyle, measurer: &dyn TextMeasurer) -> f32 {
+    if matches!(
+        cs.writing_mode,
+        style::WritingMode::VerticalRl | style::WritingMode::VerticalLr
+    ) && cs.text_orientation == style::TextOrientation::Upright
+    {
+        return cs.font_size;
+    }
     let advance = measurer.text_width("0", cs.font_size, cs.font_weight, cs.font_family.as_deref());
     if advance > 0. {
         advance
@@ -1854,13 +1923,18 @@ fn apply_ch_lengths(bx: &mut LayoutBox, cs: &style::ComputedStyle, measurer: &dy
         .width_math
         .as_deref()
         .filter(|v| v.contains("ch") && !v.contains('%'));
-    if cs.width_ch.is_some()
-        || cs.height_ch.is_some()
+    if cs.height_ch.is_some()
+        || cs.min_height_ch.is_some()
+        || cs.max_height_ch.is_some()
+        || cs.width_ch.is_some()
         || cs.max_width_ch.is_some()
+        || cs.padding_ch != [0.; 4]
+        || cs.border_ch != [0.; 4]
         || cs.margin_ch != [0.; 4]
         || expression.is_some()
     {
         let ch = ch_advance(cs, measurer);
+        bx.ch_advance = Some(ch);
         bx.measured_ch_width = cs.width_ch.map(|n| n * ch).or_else(|| {
             let mut metrics = style::math::Metrics::current(cs.font_size);
             metrics.ch = Some(ch as f64);
@@ -1868,6 +1942,28 @@ fn apply_ch_lengths(bx: &mut LayoutBox, cs: &style::ComputedStyle, measurer: &dy
         });
         bx.measured_ch_height = cs.height_ch.map(|n| n * ch);
         bx.measured_ch_max_width = cs.max_width_ch.map(|n| n * ch);
+        // The cascade had only the half-em fallback. Correct the physical
+        // padding once the font and its writing orientation are available.
+        let [t, r, b, l] = cs.padding_ch;
+        let delta = ch - cs.font_size * 0.5;
+        bx.dimensions.padding.top += t * delta;
+        bx.dimensions.padding.right += r * delta;
+        bx.dimensions.padding.bottom += b * delta;
+        bx.dimensions.padding.left += l * delta;
+        let border = &mut bx.dimensions.border;
+        for (edge, count) in [
+            &mut border.top,
+            &mut border.right,
+            &mut border.bottom,
+            &mut border.left,
+        ]
+        .into_iter()
+        .zip(cs.border_ch)
+        {
+            if *edge > 0. && count > 0. {
+                *edge = count * ch;
+            }
+        }
         let [t, r, b, l] = cs.margin_ch;
         bx.dimensions.margin.top += t * ch;
         bx.dimensions.margin.right += r * ch;
@@ -1936,7 +2032,7 @@ pub(crate) fn build_box(
             // re-collapse them.
             let ws = nearest_element_white_space(doc, id, styles);
             if ws.preserves_newlines() {
-                push_pre_text(doc, id, text, styles, out);
+                push_pre_text(doc, id, text, styles, bx_ctx.measurer, out);
                 return;
             }
             // Do not turn indentation into a line box. Keep just the
@@ -1983,7 +2079,7 @@ pub(crate) fn build_box(
                 {
                     out.push(LayoutBox::new(
                         BoxContent::Text(" ".into()),
-                        nearest_element_style(doc, id, styles),
+                        nearest_element_style(doc, id, styles, bx_ctx.measurer),
                         Some(id),
                     ));
                     return;
@@ -1999,7 +2095,7 @@ pub(crate) fn build_box(
                         BoxContent::Inline if b.dimensions.border != Edges::default() => {
                             out.push(LayoutBox::new(
                                 BoxContent::Text(" ".into()),
-                                nearest_element_style(doc, id, styles),
+                                nearest_element_style(doc, id, styles, bx_ctx.measurer),
                                 Some(id),
                             ));
                             break;
@@ -2019,7 +2115,7 @@ pub(crate) fn build_box(
                             // changes wrapping and may extend a colored inline.
                             out.push(LayoutBox::new(
                                 BoxContent::Text(" ".into()),
-                                nearest_element_style(doc, id, styles),
+                                nearest_element_style(doc, id, styles, bx_ctx.measurer),
                                 Some(id),
                             ));
                             break;
@@ -2035,7 +2131,7 @@ pub(crate) fn build_box(
             }
             // Text nodes inherit paint info from the nearest element ancestor; the cascade
             // stores a style for elements only, so look up the parent element's style.
-            let ps = nearest_element_style(doc, id, styles);
+            let ps = nearest_element_style(doc, id, styles, bx_ctx.measurer);
             // Apply text-transform (inherited from the nearest element) to the rendered string so
             // the transformed text is what gets measured + painted.
             let transform = nearest_element_text_transform(doc, id, styles);
@@ -2178,6 +2274,12 @@ pub(crate) fn build_box(
                             widest
                                 + if doc.list_box_rows(id).is_some() {
                                     17.
+                                } else if cs
+                                    .extra_properties
+                                    .get("appearance")
+                                    .is_some_and(|v| v == "none")
+                                {
+                                    0.
                                 } else {
                                     measure("  ▾").max(20.)
                                 },
@@ -2300,6 +2402,9 @@ pub(crate) fn build_box(
             // Assemble this element's box after recursion unwinds.
             let mut ps = paint_style_of(cs);
             ps.auto_scrollbar = bx_ctx.auto_scrollbars.get(&id).copied().unwrap_or_default();
+            if let Some(n) = cs.line_height_ch {
+                ps.line_height = Some(n * ch_advance(cs, bx_ctx.measurer));
+            }
             // CSS Overflow §3.3: the viewport already clips the rendered page. Applying
             // propagated overflow again at a short root/body would cut off overlays
             // and exclude them from pointer hit testing.
@@ -2518,14 +2623,18 @@ pub(crate) fn build_box(
             if (!doc.quirks_mode || collapse_body)
                 && layout_parent.is_some_and(|parent| {
                     styles.get(&parent).is_some_and(|s| {
-                        matches!(
-                            s.display,
-                            style::Display::Block
-                                | style::Display::Inline
-                                | style::Display::InlineBlock
-                                | style::Display::TableCell
-                                | style::Display::TableCaption
-                        ) && s.display_detail != Some("inline-table")
+                        // A different writing mode establishes an independent
+                        // formatting context even for parallel block axes.
+                        (s.writing_mode == cs.writing_mode || el.tag == "body")
+                            && matches!(
+                                s.display,
+                                style::Display::Block
+                                    | style::Display::Inline
+                                    | style::Display::InlineBlock
+                                    | style::Display::TableCell
+                                    | style::Display::TableCaption
+                            )
+                            && s.display_detail != Some("inline-table")
                     })
                 })
             {
@@ -2621,9 +2730,10 @@ pub(crate) fn push_pre_text(
     id: dom::NodeId,
     text: &str,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
     out: &mut Vec<LayoutBox>,
 ) {
-    let ps = nearest_element_style(doc, id, styles);
+    let ps = nearest_element_style(doc, id, styles, measurer);
     let transform = nearest_element_text_transform(doc, id, styles);
     push_preserved_lines(id, text, &ps, transform, out);
 }
@@ -2749,11 +2859,15 @@ pub(crate) fn nearest_element_style(
     doc: &dom::Document,
     mut id: dom::NodeId,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
 ) -> PaintStyle {
     // The text node itself has no style entry; climb parents.
     while let Some(parent) = doc.get(id).parent {
         if let Some(cs) = styles.get(&parent) {
             let mut run = paint_style_of(cs);
+            if let Some(n) = cs.line_height_ch {
+                run.line_height = Some(n * ch_advance(cs, measurer));
+            }
             // Ordinary inline ancestors are flattened into their runs, so a
             // span's background must stay. Block and atomic boxes paint their
             // own effects once, independently of the number of text runs.

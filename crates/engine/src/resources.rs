@@ -3123,7 +3123,7 @@ pub(crate) fn draw_run(
         None,
         None,
         false,
-        None,
+        layout::GlyphRotation::None,
     )
 }
 
@@ -3143,7 +3143,7 @@ pub(crate) fn draw_run_with_fill(
     fill: Option<&dyn Fn(i32, i32) -> Color>,
     mut underline: Option<&mut Underline>,
     mask: bool,
-    rotation: Option<GlyphRotation>,
+    rotation: layout::GlyphRotation,
 ) -> f32 {
     let mut pen = x;
     font::emoji::runs(text, |text, emoji| {

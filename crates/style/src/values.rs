@@ -391,6 +391,56 @@ pub enum WritingMode {
     SidewaysRl,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextOrientation {
+    #[default]
+    Mixed,
+    Upright,
+    Sideways,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextCombineUpright {
+    #[default]
+    None,
+    All,
+    Digits(u8),
+}
+
+impl TextCombineUpright {
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim().to_ascii_lowercase();
+        match value.as_str() {
+            "none" => Some(Self::None),
+            "all" => Some(Self::All),
+            "digits" => Some(Self::Digits(2)),
+            _ => {
+                let rest = value.strip_prefix("digits")?;
+                // A sign starts a number token even without separating whitespace.
+                if !rest.starts_with(['+', ' ', '\t', '\n', '\r', '\x0c']) {
+                    return None;
+                }
+                let suffix = rest.trim();
+                let count = if let Some(expr) = suffix.strip_prefix("calc(") {
+                    // The digits grammar requires integer operands, including
+                    // inside a calculation. A decimal or exponent is a number.
+                    if expr.contains(['.', 'e']) {
+                        return None;
+                    }
+                    let result = math::number(suffix)?;
+                    if result.fract() != 0. {
+                        return None;
+                    }
+                    result as u8
+                } else {
+                    suffix.parse().ok()?
+                };
+                (2..=4).contains(&count).then_some(Self::Digits(count))
+            }
+        }
+    }
+}
+
 impl WritingMode {
     pub fn block_reversed(self) -> bool {
         matches!(self, Self::VerticalRl | Self::SidewaysRl)
@@ -442,6 +492,8 @@ pub struct ComputedStyle {
     /// `direction` / `writing-mode` (both inherited); used for the CSSOM resolved value of insets.
     pub direction: Direction,
     pub writing_mode: WritingMode,
+    pub text_orientation: TextOrientation,
+    pub text_combine_upright: TextCombineUpright,
     /// Text color (r, g, b).
     pub color: (u8, u8, u8),
     pub color_alpha: u8,
@@ -556,8 +608,12 @@ pub struct ComputedStyle {
     /// Font-relative counts resolved using the selected face at layout time.
     pub width_ch: Option<f32>,
     pub height_ch: Option<f32>,
+    pub min_height_ch: Option<f32>,
+    pub max_height_ch: Option<f32>,
     pub max_width_ch: Option<f32>,
     pub margin_ch: [f32; 4],
+    pub padding_ch: [f32; 4],
+    pub border_ch: [f32; 4],
     /// Percentage points, in top, right, bottom, left order.
     pub margin_pct: [Option<f32>; 4],
     pub margin_math: Option<Box<math::MarginExpressions>>,
@@ -571,6 +627,7 @@ pub struct ComputedStyle {
     pub width_min_content: bool,
     pub width_fit_content: bool,
     pub width_max_content: bool,
+    pub height_max_content: bool,
     pub height_authored: bool,
     /// Physical intrinsic-size substitutes used when size containment suppresses an axis.
     pub contain_intrinsic_width: Option<f32>,
@@ -715,6 +772,7 @@ pub struct ComputedStyle {
     pub line_height: Option<f32>,
     /// Unitless values inherit as a ratio, even through a zero-sized font.
     pub line_height_ratio: Option<f32>,
+    pub line_height_ch: Option<f32>,
     /// `-webkit-line-clamp` line count (`None` = unset). Truncates the box to N lines; here used so a
     /// clamped box's *last* baseline comes from its Nth line rather than its true final line.
     pub line_clamp: Option<u32>,

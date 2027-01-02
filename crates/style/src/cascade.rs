@@ -2092,7 +2092,9 @@ pub(crate) fn compute_element_style<'a>(
         position_tries: None,
         anchored_fallback: None,
         custom_props: empty_vars(),
-        direction: parent.direction,       // inherited
+        direction: parent.direction, // inherited
+        text_orientation: parent.text_orientation,
+        text_combine_upright: parent.text_combine_upright,
         writing_mode: parent.writing_mode, // inherited
         color: parent.color,
         color_alpha: parent.color_alpha,
@@ -2157,8 +2159,12 @@ pub(crate) fn compute_element_style<'a>(
         width_math: None,
         width_ch: None,
         height_ch: None,
+        min_height_ch: None,
+        max_height_ch: None,
         max_width_ch: None,
         margin_ch: [0.; 4],
+        padding_ch: [0.; 4],
+        border_ch: [0.; 4],
         margin_pct: [None; 4],
         margin_math: None,
         aspect_ratio_set: false,
@@ -2171,6 +2177,7 @@ pub(crate) fn compute_element_style<'a>(
         width_min_content: false,
         width_fit_content: false,
         width_max_content: false,
+        height_max_content: false,
         height_authored: false,
         contain_intrinsic_width: None,
         contain_intrinsic_height: None,
@@ -2282,6 +2289,7 @@ pub(crate) fn compute_element_style<'a>(
         // Typography extras inherit.
         line_height: parent.line_height,
         line_height_ratio: parent.line_height_ratio,
+        line_height_ch: parent.line_height_ch,
         line_clamp: None, // not inherited
         text_transform: parent.text_transform,
         letter_spacing: parent.letter_spacing,
@@ -3410,12 +3418,43 @@ pub(crate) fn compute_element_style<'a>(
     if !display_was_set && style.display == Display::Inline && is_block_tag(&el.tag) {
         style.display = Display::Block;
     }
+    // Upright zero advances by one em. Track sizing and inherited line
+    // heights can consume these lengths before there is a layout box.
+    if matches!(
+        style.writing_mode,
+        WritingMode::VerticalRl | WritingMode::VerticalLr
+    ) && style.text_orientation == TextOrientation::Upright
+    {
+        if let Some(n) = style.width_ch {
+            style.width = Some(n * style.font_size);
+        }
+        if let Some(n) = style.height_ch {
+            style.height = Some(n * style.font_size);
+        }
+    }
+    // Native buttons have a rounded bezel unless author styling replaces it.
+    if el.tag == "button"
+        && !style
+            .extra_properties
+            .get("appearance")
+            .is_some_and(|v| v == "none")
+        && !matches
+            .iter()
+            .any(|m| m.decls.iter().any(|(p, _)| p.ends_with("radius")))
+    {
+        style.border_radius = 3.;
+    }
     if el.tag == "select" {
         if let Some(rows) = doc.list_box_rows(node_id) {
             let row_height = style.font_size.ceil() + 2.;
             style.line_height = Some(row_height);
-            if style.height.is_none() && style.height_pct.is_none() {
-                style.height = Some(row_height * rows as f32);
+            let block_size = row_height * rows as f32;
+            if style.writing_mode == WritingMode::HorizontalTb {
+                if style.height.is_none() && style.height_pct.is_none() {
+                    style.height = Some(block_size);
+                }
+            } else if style.width.is_none() && style.width_pct.is_none() {
+                style.width = Some(block_size);
             }
         }
     }
@@ -3826,8 +3865,12 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.width_pct_offset = 0.;
     ps.width_math = None;
     ps.width_ch = None;
+    ps.height_ch = None;
+    ps.min_height_ch = None;
+    ps.max_height_ch = None;
     ps.max_width_ch = None;
     ps.margin_ch = [0.; 4];
+    ps.padding_ch = [0.; 4];
     ps.margin_pct = [None; 4];
     ps.margin_math = None;
     ps.height = None;

@@ -359,9 +359,40 @@ pub(super) fn scroll(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
         }
         let target = offset.max(0.).round() as f32;
         if horizontal {
+            let state = host_state(ctx);
+            crate::forced_layout::ensure_layout_fresh(&state);
+            let reversed = crate::style_query::with_metric_styles(&state, None, |doc, styles| {
+                layout::principal_style(doc, styles).1.is_some_and(|cs| {
+                    if cs.writing_mode == style::WritingMode::HorizontalTb {
+                        cs.direction == style::Direction::Rtl
+                    } else {
+                        cs.writing_mode.block_reversed()
+                    }
+                })
+            });
+            let viewport = Viewport::current(ctx)?.width as f32;
+            // Initial script can scroll before the first frame has published
+            // document dimensions. Include freshly laid-out overflow then.
+            let range = state.layout_rects.borrow().values().fold(
+                (state.doc_width.get() - viewport).max(0.),
+                |range, &(x, _, w, _)| {
+                    range.max(if reversed {
+                        (-x).max(w - viewport)
+                    } else {
+                        x + w - viewport
+                    })
+                },
+            );
+            let target = if reversed {
+                (offset.round() as f32).clamp(-range, 0.)
+            } else {
+                target.min(range)
+            };
+            state.viewport_scroll_x.set(target);
             offset_xy.0 = target;
             crate::set_pending_scroll_x(target);
         } else {
+            state.viewport_scroll_y.set(target);
             offset_xy.1 = target;
             set_pending_scroll(target);
         }

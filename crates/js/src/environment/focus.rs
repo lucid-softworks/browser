@@ -36,7 +36,18 @@ pub(super) fn change(ctx: &mut Ctx, next: &Value) -> Js<()> {
         {
             state.bump_dom_version();
         }
+        let id = aria::receiver(ctx, &old)?;
+        let reset = {
+            let state = host_state(ctx);
+            let doc = state.doc.borrow();
+            matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.tag == "input")
+                && dom::is_editable_text_field(&doc, id)
+        };
         set_script_focus(None);
+        if reset {
+            hidden(ctx, &old, "__scrollLeftVal", Num(0.))?;
+            hidden(ctx, &old, "__scrollTopVal", Num(0.))?;
+        }
         fire(ctx, &old, "blur", next)?;
         fire(ctx, &old, "focusout", next)?;
     }

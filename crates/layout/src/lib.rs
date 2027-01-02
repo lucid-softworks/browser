@@ -137,6 +137,30 @@ pub fn measure_block_branch(
     layout_flow(doc, styles, viewport, measurer, images, None, Some(block))
 }
 
+/// HTML's principal flow governs both root layout and viewport scrolling.
+/// Return the root separately because its used flow may come from the body.
+pub fn principal_style<'a>(
+    doc: &dom::Document,
+    styles: &'a HashMap<dom::NodeId, style::ComputedStyle>,
+) -> (Option<dom::NodeId>, Option<&'a style::ComputedStyle>) {
+    // HTML propagates the first body's flow to the root's used style. Leave
+    // computed values intact for inheritance, logical properties and CSSOM.
+    let document_element =
+        doc.get(doc.root()).children.iter().copied().find(
+            |&id| matches!(&doc.get(id).data, dom::NodeData::Element(el) if el.tag == "html"),
+        );
+    let principal = document_element.and_then(|id| {
+        let root = styles.get(&id)?;
+        let body = doc.get(id).children.iter().find(|&&child| {
+            matches!(&doc.get(child).data, dom::NodeData::Element(el) if el.tag == "body")
+        });
+        body.and_then(|body| styles.get(body))
+            .filter(|s| !isolates_layout(s) && !isolates_layout(root))
+            .or(Some(root))
+    });
+    (document_element, principal)
+}
+
 fn layout_flow(
     doc: &dom::Document,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
@@ -202,24 +226,35 @@ fn layout_flow(
                 height: 0.,
                 ..viewport
             };
-            let root_rtl = root
-                .children
-                .iter()
-                .find_map(|b| style_of(b, styles))
-                .is_some_and(|s| s.direction == style::Direction::Rtl);
+            let (document_element, principal) = if branch.is_none() {
+                principal_style(doc, styles)
+            } else {
+                (None, None)
+            };
+            let principal_flow = principal
+                .map(|cs| (cs.writing_mode, cs.used_direction()))
+                .unwrap_or((style::WritingMode::HorizontalTb, style::Direction::Ltr));
+            let initial_flow = principal
+                .or_else(|| root.children.iter().find_map(|b| style_of(b, styles)))
+                .map(|s| (s.writing_mode, s.direction))
+                .unwrap_or(principal_flow);
             // The initial containing block (for absolutes with no positioned ancestor) is the viewport.
             let ctx = Ctx {
                 grid_probes: &Default::default(),
                 table_probes: &Default::default(),
                 flex_probes: &Default::default(),
                 measuring_flex: false,
-                parent_flow: (style::WritingMode::HorizontalTb, style::Direction::Ltr),
+                document_element,
+                orthogonal_height: viewport.height,
+                scroll_height_limit: viewport.height,
+                measuring_cyclic_padding: false,
+                parent_flow: principal_flow,
                 clamp: None,
-                positioned_grid: None,
-                min_content_height: false,
                 positioned: viewport,
-                positioned_rtl: root_rtl,
-                fixed_rtl: root_rtl,
+                positioned_flow: initial_flow,
+                fixed_flow: initial_flow,
+                min_content_height: false,
+                positioned_grid: None,
                 fixed: viewport,
                 defer_stretch: false,
                 query_height: viewport.height,
@@ -228,6 +263,7 @@ fn layout_flow(
                 // Sticky offsets use the viewport until a scrolling ancestor replaces it.
                 scrollport: Some(viewport),
             };
+            root.viewport_reversed_x = principal_flow.0.block_reversed();
             layout_block(&mut root, containing, ctx, styles, measurer);
             root
         };
@@ -1107,6 +1143,28 @@ mod tests {
             let last = runs.last().unwrap().dimensions.content;
             assert_eq!(last.x + last.width - first.x, first.width * 4.);
         }
+    }
+
+    #[test]
+    fn plaintext_lines_follow_each_paragraph_across_an_intervening_block() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            parent,
+            "style",
+            "unicode-bidi:plaintext;width:200px;font-size:20px",
+        );
+        doc.append_child(parent, dom::NodeData::Text("abc".into()));
+        doc.append_element(parent, "div");
+        doc.append_child(parent, dom::NodeData::Text("אבג".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        let runs = collect_text_box_list(&tree);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].dimensions.content.x, 0.);
+        let last = runs[1].dimensions.content;
+        assert_eq!(last.x + last.width, 200.);
     }
 
     #[test]
@@ -6059,6 +6117,191 @@ mod tests {
     }
 
     #[test]
+    fn body_flow_sets_the_viewport_edge_and_collapses_horizontal_margins() {
+        use style::WritingMode::{VerticalLr, VerticalRl};
+        for (flow, first_x, next_x) in [(VerticalLr, 16., 72.), (VerticalRl, 744., 628.)] {
+            let mut doc = dom::Document::new();
+            let html = doc.append_element(doc.root(), "html");
+            let body = doc.append_element(html, "body");
+            let first = doc.append_element(body, "p");
+            let next = doc.append_element(body, "div");
+            let vertical = |width| style::ComputedStyle {
+                writing_mode: flow,
+                display: style::Display::Block,
+                width,
+                ..block_style(true)
+            };
+            let mut body_style = vertical(None);
+            body_style.margin.left = 8.;
+            body_style.margin.right = 8.;
+            let mut paragraph = vertical(Some(40.));
+            paragraph.margin.left = 16.;
+            paragraph.margin.right = 16.;
+            let styles = HashMap::from([
+                (
+                    html,
+                    style::ComputedStyle {
+                        display: style::Display::Block,
+                        ..block_style(true)
+                    },
+                ),
+                (body, body_style),
+                (first, paragraph),
+                (next, vertical(Some(100.))),
+            ]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&root, first).x, first_x, "{flow:?}");
+            assert_eq!(rect_of(&root, next).x, next_x, "{flow:?}");
+        }
+    }
+
+    #[test]
+    fn vertical_floats_pack_then_wrap_toward_block_end() {
+        for (mode, delta) in [("vertical-rl", -40.), ("vertical-lr", 40.)] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                parent,
+                "style",
+                &format!("width:100px;height:90px;writing-mode:{mode}"),
+            );
+            let children: Vec<_> = (0..3)
+                .map(|_| {
+                    let child = doc.append_element(parent, "div");
+                    set_attr(
+                        &mut doc,
+                        child,
+                        "style",
+                        "float:left;width:40px;height:40px",
+                    );
+                    child
+                })
+                .collect();
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let first = rect_of(&root, children[0]);
+            let second = rect_of(&root, children[1]);
+            let third = rect_of(&root, children[2]);
+            assert_eq!((second.x, second.y), (first.x, first.y + 40.));
+            assert_eq!((third.x, third.y), (first.x + delta, first.y));
+        }
+    }
+
+    #[test]
+    fn vertical_table_progression_uses_the_table_axes() {
+        for (mode, direction, row_delta, col_delta) in [
+            ("vertical-rl", "ltr", -30., 20.),
+            ("vertical-lr", "rtl", 30., -20.),
+            ("sideways-lr", "ltr", 30., -20.),
+        ] {
+            let mut doc = dom::Document::new();
+            let table = doc.append_element(doc.root(), "table");
+            set_attr(
+                &mut doc,
+                table,
+                "style",
+                &format!("writing-mode:{mode};direction:{direction};border-spacing:0"),
+            );
+            let mut cells = Vec::new();
+            for _ in 0..2 {
+                let row = doc.append_element(table, "tr");
+                for _ in 0..2 {
+                    let cell = doc.append_element(row, "td");
+                    set_attr(&mut doc, cell, "style", "width:30px;height:20px;padding:0");
+                    cells.push(cell);
+                }
+            }
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let origin = rect_of(&root, cells[0]);
+            assert_eq!(rect_of(&root, cells[1]).y - origin.y, col_delta, "{mode}");
+            assert_eq!(rect_of(&root, cells[2]).x - origin.x, row_delta, "{mode}");
+        }
+    }
+
+    #[test]
+    fn vertical_table_caption_sits_on_the_logical_block_edge() {
+        for (flow, side, offset) in [
+            ("vertical-rl", "top", 30.),
+            ("vertical-lr", "bottom", 30.),
+            ("vertical-rl", "bottom", -20.),
+            ("vertical-lr", "top", -20.),
+        ] {
+            let mut doc = dom::Document::new();
+            let table = doc.append_element(doc.root(), "table");
+            set_attr(
+                &mut doc,
+                table,
+                "style",
+                &format!("writing-mode:{flow};caption-side:{side};border-spacing:0"),
+            );
+            let caption = doc.append_element(table, "caption");
+            set_attr(&mut doc, caption, "style", "width:20px;height:40px");
+            let row = doc.append_element(table, "tr");
+            let cell = doc.append_element(row, "td");
+            set_attr(&mut doc, cell, "style", "width:30px;height:40px;padding:0");
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let cap = rect_of(&root, caption);
+            let td = rect_of(&root, cell);
+            assert_eq!((cap.x - td.x, cap.y - td.y), (offset, 0.), "{flow} {side}");
+        }
+    }
+
+    #[test]
+    fn vertical_ch_uses_zero_advance_or_upright_em() {
+        for (orientation, expected) in [("mixed", 60.), ("upright", 100.)] {
+            let mut doc = dom::Document::new();
+            let item = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, item, "style", &format!("writing-mode:vertical-rl;text-orientation:{orientation};font-size:20px;height:8ch;max-height:5ch"));
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&root, item).height, expected);
+        }
+    }
+
+    #[test]
+    fn vertical_lines_preserve_runs_and_indent_at_inline_start() {
+        use style::WritingMode::{SidewaysLr, VerticalLr, VerticalRl};
+        for (flow, first_y, second_y, rotation) in [
+            (VerticalRl, 10., 22., GlyphRotation::Clockwise),
+            (VerticalLr, 10., 22., GlyphRotation::Clockwise),
+            (SidewaysLr, 78., 66., GlyphRotation::Counterclockwise),
+        ] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "div");
+            doc.append_child(parent, dom::NodeData::Text("A".into()));
+            let span = doc.append_element(parent, "span");
+            doc.append_child(span, dom::NodeData::Text("B".into()));
+            let common = style::ComputedStyle {
+                writing_mode: flow,
+                font_size: 20.,
+                line_height: Some(20.),
+                ..Default::default()
+            };
+            let mut block = common.clone();
+            block.display = style::Display::Block;
+            block.display_block = true;
+            block.height = Some(100.);
+            block.width = Some(40.);
+            block.text_indent = style::InsetValue::Percent(10.);
+            let styles = HashMap::from([(parent, block), (span, common)]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            for (text, y) in [("A", first_y), ("B", second_y)] {
+                let run = find_box(
+                    &root,
+                    &|b| matches!(&b.content,BoxContent::Text(s) if s == text),
+                )
+                .unwrap();
+                assert_eq!(run.glyph_rotation, rotation);
+                let rect = run.dimensions.content;
+                assert_eq!((rect.y, rect.width, rect.height), (y, 20., 12.), "{flow:?}");
+            }
+        }
+    }
+
+    #[test]
     fn absolute_static_position_follows_the_last_line_in_parent_flow() {
         use style::Direction::{Ltr, Rtl};
         use style::WritingMode::{HorizontalTb, VerticalLr, VerticalRl};
@@ -6076,6 +6319,7 @@ mod tests {
             (VerticalRl, Ltr, VerticalRl, 160., 160.),
             (VerticalRl, Rtl, VerticalRl, 160., 80.),
             (HorizontalTb, Ltr, VerticalLr, 160., 80.),
+            (HorizontalTb, Rtl, VerticalRl, 80., 80.),
             (HorizontalTb, Ltr, HorizontalTb, 160., 80.),
         ] {
             let mut doc = dom::Document::new();

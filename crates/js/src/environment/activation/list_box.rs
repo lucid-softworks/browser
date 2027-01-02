@@ -18,6 +18,23 @@ pub(super) fn choose(
     if state.doc.borrow().list_box_rows(select).is_none() {
         return Ok(());
     }
+    let mode = crate::style_query::with_metric_styles(&state, Some(select), |_, styles| {
+        styles
+            .get(&select)
+            .map_or(style::WritingMode::HorizontalTb, |s| s.writing_mode)
+    });
+    let vertical = mode != style::WritingMode::HorizontalTb;
+    let key = match key {
+        "ArrowUp" | "ArrowDown" if vertical => return Ok(()),
+        "ArrowLeft" | "ArrowRight" if vertical => {
+            if (key == "ArrowLeft") == mode.block_reversed() {
+                "ArrowDown"
+            } else {
+                "ArrowUp"
+            }
+        }
+        _ => key,
+    };
     let global = ctx.global_this();
     let cursor = ctx
         .realm_resource_for_host::<Cursor>(&global)
@@ -35,7 +52,11 @@ pub(super) fn choose(
         let options = doc.select_options(select);
         let old = doc.selected_options(select);
         let position = |id: NodeId| options.iter().position(|&o| o == id);
-        let last = cursor.0.get().filter(|v| v.0 == select);
+        // A programmatic selection can replace the keyboard cursor.
+        let last = cursor
+            .0
+            .get()
+            .filter(|v| v.0 == select && (modifier || old.contains(&v.1)));
         let current = last
             .and_then(|v| position(v.1))
             .or_else(|| old.first().copied().and_then(position));
@@ -87,12 +108,17 @@ pub(super) fn choose(
         let metric = |ctx: &mut Ctx, obj: &Value, k: &str| -> Js<f64> {
             Ok(ctx.member_get(obj, k)?.as_num_opt().unwrap_or_default())
         };
-        let above = metric(ctx, &row, "top")? - metric(ctx, &top, "top")?;
-        let below = metric(ctx, &row, "bottom")? - metric(ctx, &top, "bottom")?;
+        let (start, end, axis) = if vertical {
+            ("left", "right", "scrollLeft")
+        } else {
+            ("top", "bottom", "scrollTop")
+        };
+        let above = metric(ctx, &row, start)? - metric(ctx, &top, start)?;
+        let below = metric(ctx, &row, end)? - metric(ctx, &top, end)?;
         let delta = above.min(0.) + below.max(0.);
         if delta != 0. {
-            let scroll = metric(ctx, &el, "scrollTop")?;
-            ctx.member_set(&el, "scrollTop", Num(scroll + delta))?;
+            let scroll = metric(ctx, &el, axis)?;
+            ctx.member_set(&el, axis, Num(scroll + delta))?;
         }
     }
     if changed {

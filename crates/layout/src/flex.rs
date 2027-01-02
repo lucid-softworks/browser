@@ -205,7 +205,7 @@ pub(crate) fn layout_flex_with_height(
     // vertical writing mode the axes swap. (`^` since exactly one of the two flips the axis.)
     let vertical_wm = cs.writing_mode != style::WritingMode::HorizontalTb;
     let main_horizontal = is_row ^ vertical_wm;
-    let inline_reverse = cs.writing_mode.inline_reversed(cs.direction);
+    let inline_reverse = cs.writing_mode.inline_reversed(cs.used_direction());
     let block_reverse = cs.writing_mode.block_reversed();
     let (start_at_end, cross_reverse) = if is_row {
         (inline_reverse, block_reverse)
@@ -1999,7 +1999,7 @@ pub(crate) fn intrinsic_cross_height(
     if matches!(boxx.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
         return boxx.dimensions.content.height;
     }
-    if let Some(h) = explicit_height(boxx, styles).or_else(|| boxx.textarea_height(measurer)) {
+    if let Some(h) = explicit_height(boxx, styles).or_else(|| boxx.editor_height(measurer)) {
         return h;
     }
     if let Some(cs) = style_of(boxx, styles).filter(|cs| cs.contain_height) {
@@ -2249,5 +2249,5 @@ pub(crate) fn layout_item_contents_with_height(
     }
     let laid_out = laid_out + gutter.top + gutter.bottom;
     // Wrapped text scrolls inside the editor rather than enlarging the flex line.
-    boxx.textarea_height(measurer).unwrap_or(laid_out)
+    boxx.editor_height(measurer).unwrap_or(laid_out)
 }

@@ -148,6 +148,7 @@ struct Column<'a> {
     node: Option<dom::NodeId>,
     group: Option<dom::NodeId>,
     sizing: Option<&'a style::ComputedStyle>,
+    measured_width: Option<f32>,
     background: Option<style::Rgba>,
 }
 
@@ -158,7 +159,9 @@ impl Column<'_> {
             style::SizeConstraint::Px(px) => Some(px),
             _ => available.map(|w| v.resolve(w)),
         };
-        let mut width = available.map_or(s.width, |w| s.resolve_width(w));
+        let mut width = self
+            .measured_width
+            .or_else(|| available.map_or(s.width, |w| s.resolve_width(w)));
         if let Some(max) = s.max_width.and_then(resolve) {
             width = width.map(|w| w.min(max));
         }
@@ -196,6 +199,11 @@ fn columns<'a>(
     let column = |b: &LayoutBox, group: Column<'a>| Column {
         node: b.node,
         group: group.node,
+        measured_width: b.measured_ch_width.or_else(|| {
+            group
+                .measured_width
+                .filter(|_| explicit_width(b, styles).is_none())
+        }),
         sizing: style_of(b, styles)
             .filter(|s| s.resolve_width(0.).is_some() || s.min_width.is_some())
             .or(group.sizing),
@@ -492,9 +500,13 @@ pub(crate) fn cell_min_content_width(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) -> f32 {
+    // Orthogonal descendants contribute their block size to a horizontal
+    // cell. Their unbreakable text runs along the other axis.
+    let orthogonal = |child: &LayoutBox| child.style.vertical_flow != boxx.style.vertical_flow;
     let mut words: Vec<InlineWord> = Vec::new();
     collect_inline_words(&boxx.children, &mut words, &|child| {
         !is_out_of_flow(child, styles)
+            && !orthogonal(child)
             && float_of(child, styles) == style::Float::None
             && display_of(child, styles) != style::Display::Table
     });
@@ -548,7 +560,7 @@ pub(crate) fn cell_min_content_width(
             // A float contributes its outer minimum, not the width
             // of each word inside it. Negative margins may absorb all
             // of that contribution without hiding the float's contents.
-            if float_of(child, styles) != style::Float::None {
+            if orthogonal(child) || float_of(child, styles) != style::Float::None {
                 let m = child.dimensions.margin;
                 let width = crate::intrinsic::intrinsic_width_for(child, styles, measurer, true);
                 max_word = max_word.max(width + m.left + m.right);
@@ -773,8 +785,15 @@ fn column_widths(
         .iter()
         .all(|cell| cell.colspan == 1 && explicit_width(&cell.boxx, styles).is_some());
     let minimum = |cell: &LayoutBox| {
-        let content = cell_min_content_width(cell, styles, measurer)
-            .max(crate::intrinsic::definite_min_border_width(cell, styles));
+        let content = if cell.style.vertical_flow {
+            cell.dimensions
+                .border_box()
+                .width
+                .max(intrinsic_width(cell, styles, measurer))
+        } else {
+            cell_min_content_width(cell, styles, measurer)
+        }
+        .max(crate::intrinsic::definite_min_border_width(cell, styles));
         if constrained {
             return content;
         }
@@ -951,6 +970,17 @@ pub(crate) fn intrinsic_grid_width(
         .fold(tracks + spacing + perimeter_delta, f32::max)
 }
 
+fn orthogonal_cell_height(
+    b: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> Option<f32> {
+    explicit_height(b, styles).or_else(|| {
+        let s = style_of(b, styles)?;
+        matches!(s.max_height, Some(style::SizeConstraint::Px(_)))
+            .then(|| clamp_height(b, f32::MAX, 0., styles))
+    })
+}
+
 // At final placement the column width is unchanged. Static content can
 // move with the row unless it uses the final height as a sizing basis.
 // Check the original tree before inline fragmentation or table flattening.
@@ -972,6 +1002,167 @@ fn can_move_cell_contents(
     item.children
         .iter()
         .all(|child| can_move_cell_contents(child, styles))
+}
+
+/// Distribute a spanning cell's deficit across the covered tracks.
+fn grow_tracks(tracks: &mut [f32], gap: f32, required: f32) {
+    let used = tracks.iter().sum::<f32>() + gap * tracks.len().saturating_sub(1) as f32;
+    if required > used && !tracks.is_empty() {
+        let share = (required - used) / tracks.len() as f32;
+        for track in tracks {
+            *track += share;
+        }
+    }
+}
+
+/// Vertical tables progress through columns along y and through rows
+/// along x. Keep DOM order for equal-priority border conflict resolution.
+fn vertical_grid(
+    table: &mut LayoutBox,
+    mut cells: Vec<TableCell>,
+    shape: (usize, usize),
+    gaps: (f32, f32),
+    ctx: Ctx,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> f32 {
+    let (rows, columns) = shape;
+    let (dx, dy) = gaps;
+    let rect = table.dimensions.content;
+    let mut heights = vec![0f32; columns];
+    let mut widths = vec![0f32; rows];
+    // Cells have been mapped to physical track indices. Their inline
+    // minimum is the longest unbreakable run, unless wrapping is disabled.
+    for spanning in [false, true] {
+        for cell in cells.iter().filter(|c| (c.rowspan > 1) == spanning) {
+            let b = &cell.boxx;
+            let d = b.dimensions;
+            let mut minimum = explicit_height(b, styles).unwrap_or(0.);
+            if b.style.vertical_flow {
+                let mut words = Vec::new();
+                collect_inline_words(&b.children, &mut words, &|child| {
+                    !is_out_of_flow(child, styles)
+                });
+                let mut run = 0.;
+                for word in words {
+                    if !word.joins_previous
+                        && !matches!(
+                            b.style.white_space,
+                            style::WhiteSpace::Nowrap | style::WhiteSpace::Pre
+                        )
+                    {
+                        run = 0.;
+                    } else if word.leads_space {
+                        run += run_width(measurer, " ", &word.style);
+                    }
+                    run += run_width(measurer, &word.text, &word.style);
+                    minimum = minimum.max(run);
+                }
+            } else {
+                let mut probe = b.clone();
+                probe.dimensions.content.width = intrinsic_width(b, styles, measurer)
+                    - d.padding.left
+                    - d.padding.right
+                    - d.border.left
+                    - d.border.right;
+                minimum = minimum.max(layout_flex_item_contents(&mut probe, ctx, styles, measurer));
+            }
+            grow_tracks(
+                &mut heights[cell.row..cell.row + cell.rowspan],
+                dy,
+                minimum + d.padding.top + d.padding.bottom + d.border.top + d.border.bottom,
+            );
+        }
+    }
+    grow_tracks(&mut heights, dy, rect.height - 2. * dy);
+    // Lay out content at the resolved inline size to obtain row widths.
+    for cell in &mut cells {
+        let b = &mut cell.boxx;
+        let d = b.dimensions;
+        let height = heights[cell.row..cell.row + cell.rowspan]
+            .iter()
+            .sum::<f32>()
+            + dy * (cell.rowspan - 1) as f32;
+        b.dimensions.content = Rect {
+            x: 0.,
+            y: 0.,
+            width: (intrinsic_width(b, styles, measurer)
+                - d.padding.left
+                - d.padding.right
+                - d.border.left
+                - d.border.right)
+                .max(0.),
+            height: (height - d.padding.top - d.padding.bottom - d.border.top - d.border.bottom)
+                .max(0.),
+        };
+        if b.style.vertical_flow {
+            layout_flex_item_contents(b, ctx, styles, measurer);
+        }
+    }
+
+    for spanning in [false, true] {
+        for cell in cells.iter().filter(|c| (c.colspan > 1) == spanning) {
+            grow_tracks(
+                &mut widths[cell.col..cell.col + cell.colspan],
+                dx,
+                cell.boxx.dimensions.border_box().width,
+            );
+        }
+    }
+    if explicit_width(table, styles).is_some() {
+        grow_tracks(&mut widths, dx, rect.width - 2. * dx);
+    }
+    let offsets = |tracks: &[f32], gap: f32| {
+        let mut positions = vec![gap];
+        for size in tracks {
+            positions.push(positions.last().unwrap() + size + gap);
+        }
+        positions
+    };
+    let xs = offsets(&widths, dx);
+    let ys = offsets(&heights, dy);
+    table.dimensions.content.width = xs[rows];
+    for cell in cells {
+        let mut b = cell.boxx;
+        let d = b.dimensions;
+        let x = rect.x + xs[cell.col] + d.border.left + d.padding.left;
+        let y = rect.y + ys[cell.row] + d.border.top + d.padding.top;
+        let spare = xs[cell.col + cell.colspan] - xs[cell.col] - dx - d.border_box().width;
+        // Orthogonal content needs the final track width for its own
+        // text alignment and wraps. Its vertical-align acts along y.
+        if !b.style.vertical_flow {
+            b.dimensions.content.width += spare;
+            let laid = layout_flex_item_contents(&mut b, ctx, styles, measurer);
+            let spare = (b.dimensions.content.height - laid).max(0.);
+            let offset = match b.style.vertical_align {
+                style::VerticalAlign::Middle => spare / 2.,
+                style::VerticalAlign::Bottom => spare,
+                _ => 0.,
+            };
+            for child in &mut b.children {
+                translate_layout_subtree(child, 0., offset);
+            }
+        }
+        let spare = if b.style.vertical_flow { spare } else { 0. };
+        let align = match b.style.vertical_align {
+            style::VerticalAlign::Middle => spare / 2.,
+            style::VerticalAlign::Bottom => spare,
+            _ => 0.,
+        };
+        let shift = if ctx.parent_flow.0.block_reversed() {
+            spare - align
+        } else {
+            align
+        };
+        b.dimensions.content.x = x;
+        b.dimensions.content.y = y;
+        b.dimensions.content.width += spare;
+        for child in &mut b.children {
+            translate_layout_subtree(child, x + shift, y);
+        }
+        table.children.push(b);
+    }
+    ys[columns]
 }
 
 /// Lay out a `display: table` box as a grid of cells. The box's content rect (x/y/width) is already
@@ -1125,11 +1316,105 @@ pub(crate) fn layout_table(
             };
     }
 
+    if table_cs.writing_mode != style::WritingMode::HorizontalTb {
+        let mode = table_cs.writing_mode;
+        for cell in &mut cells {
+            // Column backgrounds follow logical source columns even when
+            // the physical placement is mirrored or the axes transpose.
+            if cell.boxx.style.row_background.is_none() {
+                cell.boxx.style.row_background = columns.get(cell.col).and_then(|c| c.background);
+            }
+            let x = if mode.block_reversed() {
+                num_rows - cell.row - cell.rowspan
+            } else {
+                cell.row
+            };
+            let y = if mode.inline_reversed(table_cs.used_direction()) {
+                col_count - cell.col - cell.colspan
+            } else {
+                cell.col
+            };
+            cell.row = y;
+            cell.col = x;
+            std::mem::swap(&mut cell.rowspan, &mut cell.colspan);
+        }
+        if collapsed {
+            collapsed::resolve(
+                boxx, styles, &origins, &columns, &mut cells, col_count, num_rows,
+            );
+        }
+        let height = vertical_grid(
+            boxx,
+            cells,
+            (num_rows, col_count),
+            (row_spacing, spacing),
+            ctx,
+            styles,
+            measurer,
+        );
+        // Captions occupy the block-start or block-end side of the
+        // wrapper. In vertical flow they share the grid's physical height.
+        let grid = boxx.dimensions.content;
+        let mut left = 0.;
+        let mut right = 0.;
+        for cap in &mut captions {
+            cap.style
+                .extras
+                .get_or_insert_with(Default::default)
+                .is_caption = true;
+            layout_block(cap, Rect { height, ..grid }, ctx, styles, measurer);
+            let width = cap.dimensions.margin_box().width;
+            let bottom = style_of(cap, styles).is_some_and(|s| s.caption_side_bottom);
+            if bottom == mode.block_reversed() {
+                translate_layout_subtree(cap, left, 0.);
+                left += width;
+            } else {
+                translate_layout_subtree(cap, grid.width + right, 0.);
+                right += width;
+            }
+        }
+        if left > 0. {
+            for cell in &mut boxx.children {
+                translate_layout_subtree(cell, left, 0.);
+            }
+            for cap in &mut captions {
+                if style_of(cap, styles).is_some_and(|s| s.caption_side_bottom)
+                    != mode.block_reversed()
+                {
+                    translate_layout_subtree(cap, left, 0.);
+                }
+            }
+        }
+        boxx.dimensions.content.width += left + right;
+        boxx.children.append(&mut captions);
+        boxx.children.append(&mut positioned);
+        return height;
+    }
+
     if collapsed {
         collapsed::resolve(
             boxx, styles, &origins, &columns, &mut cells, num_rows, col_count,
         );
         content = boxx.dimensions.content;
+    }
+
+    // A vertical cell with a definite inline extent wraps into columns
+    // before its physical width contributes to the horizontal table grid.
+    for cell in &mut cells {
+        let b = &mut cell.boxx;
+        if b.style.vertical_flow
+            && explicit_width(b, styles).is_none()
+            && b.children
+                .iter()
+                .all(|c| !matches!(c.content, BoxContent::Block))
+        {
+            if let Some(height) = orthogonal_cell_height(b, styles) {
+                let mut probe = b.clone();
+                probe.dimensions.content.height = height;
+                grow_stack(|| layout_flex_item_contents(&mut probe, ctx, styles, measurer));
+                b.dimensions.content.width = probe.dimensions.content.width;
+            }
+        }
     }
 
     // Total inter-cell + edge spacing consumed horizontally (separated model). `spacing` is 0 when
@@ -1430,7 +1715,11 @@ pub(crate) fn layout_table(
         cell.boxx.dimensions.content.x = cell_left(start, cell_border_w) + m.left + b.left + p.left;
         cell.boxx.dimensions.content.y = grid_top + m.top + b.top + p.top;
         cell.boxx.dimensions.content.width = cw;
-        let reusable = can_move_cell_contents(&cell.boxx, styles);
+        if cell.boxx.style.vertical_flow {
+            cell.boxx.dimensions.content.height =
+                orthogonal_cell_height(&cell.boxx, styles).unwrap_or_default();
+        }
+        let reusable = !cell.boxx.style.vertical_flow && can_move_cell_contents(&cell.boxx, styles);
         let mut probe;
         let measured = if reusable {
             &mut cell.boxx
@@ -1454,9 +1743,7 @@ pub(crate) fn layout_table(
             None
         };
         // Honor an explicit cell height as a floor.
-        let explicit_h = style_of(&cell.boxx, styles)
-            .and_then(|cs| cs.height)
-            .unwrap_or(0.0);
+        let explicit_h = explicit_height(&cell.boxx, styles).unwrap_or(0.0);
         if cell.rowspan == 1 && explicit_h > 0. {
             definite_row[cell.row] = true;
         }
@@ -1466,7 +1753,14 @@ pub(crate) fn layout_table(
     // --- Row heights = max cell (border-box) height; rowspan distributes to the last covered row. ---
     row_h.resize(num_rows, 0.0);
     let mut constrained: Vec<_> = row_h.iter().map(|h| *h > 0.).collect();
-    for (i, cell) in cells.iter().enumerate() {
+    // Account for all non-spanning minima before distributing a deficit.
+    // Otherwise later cells add their height a second time to the span.
+    for (i, cell) in [false, true].into_iter().flat_map(|spanning| {
+        cells
+            .iter()
+            .enumerate()
+            .filter(move |(_, c)| (c.rowspan > 1) == spanning)
+    }) {
         let b = cell.boxx.dimensions.border;
         let p = cell.boxx.dimensions.padding;
         let m = cell.boxx.dimensions.margin;
@@ -1482,7 +1776,8 @@ pub(crate) fn layout_table(
             // Distribute: ensure the rows it covers sum to at least its height.
             let start = cell.row;
             let end = (start + cell.rowspan).min(num_rows);
-            let have: f32 = row_h[start..end].iter().sum();
+            let have = row_h[start..end].iter().sum::<f32>()
+                + row_spacing * (end - start).saturating_sub(1) as f32;
             if total > have {
                 let last = end.saturating_sub(1).max(start);
                 if last < num_rows {
@@ -1587,7 +1882,8 @@ pub(crate) fn layout_table(
         } else {
             // An auto-height row fills its cells after measuring them.
             // This does not give percentage descendants a definite basis.
-            if !definite_row[cell.row]
+            if !cell.boxx.style.vertical_flow
+                && !definite_row[cell.row]
                 && style_of(&cell.boxx, styles)
                     .is_none_or(|s| s.height.is_none() && s.height_pct.is_none())
             {
@@ -1595,16 +1891,42 @@ pub(crate) fn layout_table(
             }
             let laid = layout_flex_item_contents(&mut cell.boxx, ctx, styles, measurer);
             cell.boxx.dimensions.content.height = ch;
+            cell.boxx.dimensions.content.width = cw;
             laid
         };
-        let spare = (ch - laid).max(0.);
+        // Orthogonal cells have already applied text-align along y.
+        // Their vertical-align distributes free space on the x axis.
+        let vertical = cell.boxx.style.vertical_flow;
+        let spare = if vertical { 0. } else { (ch - laid).max(0.) };
         let offset = match cell.boxx.style.vertical_align {
             style::VerticalAlign::Middle => spare / 2.,
             style::VerticalAlign::Bottom => spare,
             _ => baseline.map_or(0., |y| row_baseline[cell.row] - y),
         };
         let offset = (if reusable { dy + offset } else { offset }) - cut_y;
-        let dx = (if reusable { dx } else { 0. }) - cut_x;
+        let mut dx = (if reusable { dx } else { 0. }) - cut_x;
+        if vertical && !cell.boxx.children.is_empty() {
+            let (start, end) = cell
+                .boxx
+                .children
+                .iter()
+                .filter(|child| !is_out_of_flow(child, styles))
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(l, r), child| {
+                    let rect = child.dimensions.margin_box();
+                    (l.min(rect.x), r.max(rect.x + rect.width))
+                });
+            let spare = (cw - (end - start)).max(0.);
+            if start.is_finite() && spare > 0. {
+                let align = match cell.boxx.style.vertical_align {
+                    style::VerticalAlign::Middle => spare / 2.,
+                    style::VerticalAlign::Bottom => spare,
+                    _ => 0.,
+                };
+                let reversed =
+                    style_of(&cell.boxx, styles).is_some_and(|s| s.writing_mode.block_reversed());
+                dx = cx - start + if reversed { spare - align } else { align } - cut_x;
+            }
+        }
         if offset != 0. || dx != 0. {
             for child in &mut cell.boxx.children {
                 if !is_out_of_flow(child, styles) {

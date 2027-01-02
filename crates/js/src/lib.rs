@@ -16158,6 +16158,31 @@ mod tests {
     }
 
     #[test]
+    fn vertical_listbox_scrolls_in_the_block_direction() {
+        let doc = html::parse(
+            r#"<body><select id="list" size="2" style="writing-mode:vertical-rl">
+            <option>A</option><option>B</option><option>C</option><option>D</option>
+            </select></body>"#,
+        );
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const list = document.getElementById("list");
+            list.scrollLeft = 100;
+            const initial = list.scrollLeft;
+            list.scrollLeft = -100;
+            const moved = list.scrollLeft < 0;
+            const width = list.clientWidth;
+            list.size = 4;
+            [initial, moved, list.clientWidth > width].join()
+        "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].value.as_deref(), Some("0,true,true"), "{out:?}");
+    }
+
+    #[test]
     fn scrollable_grid_includes_empty_track_space_and_padding() {
         let doc = html::parse(
             r#"<body><div id="box" style="display:grid;grid:160px / 70px 80px;gap:10px;overflow:auto;width:80px;height:80px;padding:3px 5px"><div style="width:10px;height:10px"></div></div></body>"#,
