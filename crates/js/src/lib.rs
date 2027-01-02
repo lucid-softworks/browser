@@ -2774,6 +2774,160 @@ mod tests {
     }
 
     #[test]
+    fn indexeddb_binary_key_order() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const bytes = new Uint8Array([99, 1, 255, 88]);
+            const view = new DataView(bytes.buffer, 1, 2);
+            const keys = ["z", new ArrayBuffer(0), new Uint8Array([1]), view,
+                          new Uint8Array([2]), []];
+            for (let i = 0; i < keys.length; ++i) {
+                for (let j = 0; j < keys.length; ++j) {
+                    if (indexedDB.cmp(keys[i], keys[j]) !== Math.sign(i - j))
+                        throw new Error("wrong order at " + i + "," + j);
+                }
+            }
+            indexedDB.cmp([view], [new Uint8Array([1, 255]).buffer])
+            "#,
+        );
+        assert_eq!(out.value.as_deref(), Some("0"), "{out:?}");
+    }
+
+    #[test]
+    fn indexeddb_binary_range_snapshots_view_bytes() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const bytes = new Uint8Array([9, 1, 2, 9]);
+            const range = IDBKeyRange.bound(bytes.subarray(1, 3), new Uint8Array([3]), false, true);
+            bytes.fill(0);
+            const lower = new Uint8Array(range.lower);
+            const log = [range.lower instanceof ArrayBuffer, lower.join(",")];
+            lower.fill(9);
+            log.push(range.includes(new Uint8Array([1, 2])), range.includes(new Uint8Array([3])));
+            log.join("|")
+            "#,
+        );
+        assert_eq!(out.value.as_deref(), Some("true|1,2|true|false"), "{out:?}");
+    }
+
+    #[test]
+    fn indexeddb_binary_rejects_invalid_buffers() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const buf = new ArrayBuffer(4);
+            const invalid = [buf, new Uint8Array(buf), new DataView(buf), {byteLength: 4}];
+            structuredClone(buf, {transfer: [buf]});
+            if (typeof SharedArrayBuffer === "function") {
+                const shared = new SharedArrayBuffer(4);
+                invalid.push(shared, new Uint8Array(shared), new DataView(shared));
+            }
+            invalid.every(key => {
+                try { indexedDB.cmp(key, 0); } catch (e) { return e.name === "DataError"; }
+                return false;
+            })
+            "#,
+        );
+        assert_eq!(out.value.as_deref(), Some("true"), "{out:?}");
+    }
+
+    #[test]
+    fn indexeddb_binary_snapshots_queued_keys() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const req = indexedDB.open("binary");
+            req.onupgradeneeded = () => {
+                const store = req.result.createObjectStore("items");
+                const bytes = new Uint8Array([9, 1, 2, 9]);
+                const add = store.add("first", new DataView(bytes.buffer, 1, 2));
+                const get = store.get(bytes.subarray(1, 3));
+                bytes.fill(0);
+                add.onsuccess = () => console.log(add.result instanceof ArrayBuffer);
+                get.onsuccess = () => console.log(get.result);
+                const all = store.getAllKeys();
+                all.onsuccess = () => console.log(new Uint8Array(all.result[0]).join(","));
+                const duplicate = store.add("second", new Uint8Array([1, 2]).buffer);
+                duplicate.onerror = () => console.log(duplicate.error.name);
+            };
+            "#,
+        );
+        assert_eq!(
+            out.console,
+            ["true", "first", "1,2", "ConstraintError"],
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn indexeddb_binary_index_cursor_keeps_its_position() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const req = indexedDB.open("binary-index");
+            req.onupgradeneeded = () => {
+                const store = req.result.createObjectStore("items", {keyPath: "id"});
+                const index = store.createIndex("byTag", "tag");
+                for (const n of [2, 1]) {
+                    store.add({id: [new Uint8Array([n])], tag: new Uint8Array([3])});
+                }
+                const read = index.openKeyCursor(IDBKeyRange.only(new Uint8Array([3])));
+                read.onsuccess = () => {
+                    const cursor = read.result;
+                    if (!cursor) return;
+                    const pk = cursor.primaryKey[0];
+                    console.log([cursor.key instanceof ArrayBuffer, pk instanceof ArrayBuffer,
+                                 new Uint8Array(pk)[0]].join(","));
+                    new Uint8Array(cursor.key).fill(255);
+                    new Uint8Array(pk).fill(255);
+                    cursor.continue();
+                };
+            };
+            "#,
+        );
+        assert_eq!(out.console, ["true,true,1", "true,true,2"], "{out:?}");
+    }
+
+    #[test]
+    fn indexeddb_binary_cursor_update_result_is_independent_of_position() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const req = indexedDB.open("binary-update");
+            req.onupgradeneeded = () => {
+                const store = req.result.createObjectStore("items", {keyPath: "id"});
+                const index = store.createIndex("byTag", "tag");
+                for (const n of [1, 2]) {
+                    store.add({id: [new Uint8Array([n])], tag: new Uint8Array([3])});
+                }
+                const read = index.openCursor();
+                read.onsuccess = () => {
+                    const cursor = read.result;
+                    if (!cursor) return;
+                    const id = new Uint8Array(cursor.primaryKey[0])[0];
+                    console.log("visited " + id);
+                    if (id !== 1) return;
+                    const update = cursor.update(cursor.value);
+                    update.onsuccess = () => {
+                        const key = new Uint8Array(update.result[0]);
+                        console.log("updated " + key[0]);
+                        key.fill(255);
+                        cursor.continue();
+                    };
+                };
+            };
+            "#,
+        );
+        assert_eq!(
+            out.console,
+            ["visited 1", "updated 1", "visited 2"],
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn indexeddb_reverse_index_cursor_and_request_errors() {
         let out = env_eval(
             "https://example.com/",
