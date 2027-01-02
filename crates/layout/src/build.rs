@@ -829,6 +829,7 @@ pub(crate) fn build_children(
                 _ => true,
             }) {
                 let mut item = make_anonymous(std::mem::take(run));
+                item.style.vertical_flow = item.children[0].style.vertical_flow;
                 item.style.font_size = item.children[0].style.font_size;
                 item.style.line_height = item.children[0].style.line_height;
                 items.push(item);

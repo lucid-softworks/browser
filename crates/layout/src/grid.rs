@@ -2954,10 +2954,11 @@ pub(crate) fn layout_grid(
             width
         } else if definite
             || style_of(child, styles).is_some_and(|s| {
-                // A vertical subgrid's standalone rows size its physical
-                // width. Text in the shared columns may overflow those rows.
+                // A vertical subgrid's rows size its physical width.
+                // Measure vertical text along its block axis even when
+                // the rows themselves are shared with the parent.
                 s.writing_mode != style::WritingMode::HorizontalTb
-                    && ((shares_grid_axis(s, true) && !shares_grid_axis(s, false))
+                    && (matches!(s.display, style::Display::Grid | style::Display::InlineGrid)
                         || child
                             .children
                             .iter()
@@ -2967,6 +2968,7 @@ pub(crate) fn layout_grid(
             intrinsic_width(child, styles, measurer)
         } else if style_of(child, styles).is_some_and(|s| {
             shares_grid_axis(s, false)
+                && !shares_grid_axis(s, true)
                 && !s.grid_lanes
                 && s.grid_template_columns.is_empty()
                 && s.writing_mode == style::WritingMode::HorizontalTb

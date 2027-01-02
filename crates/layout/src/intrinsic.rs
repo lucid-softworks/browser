@@ -419,6 +419,12 @@ pub(crate) fn intrinsic_width_for(
         }
     }
 
+    // Anonymous flex and grid text items inherit their writing mode
+    // from the container and have no computed style of their own.
+    if matches!(boxx.content, BoxContent::Anonymous) && boxx.style.vertical_flow {
+        return vertical_block_size(boxx, styles, measurer) + edges;
+    }
+
     // Vertical writing mode: the physical width is the BLOCK size — the sum of the (unwrapped) line
     // heights — not the inline text width. Mirror the vertical branch of `layout_inline_children` so
     // the flex cross size and the laid-out box agree.
