@@ -4835,7 +4835,8 @@ pub(crate) fn layout_grid(
                 };
                 let cyclic_y = !column_lanes
                     && ccs.height_pct.is_some()
-                    && child.children.is_empty()
+                    && (child.children.is_empty()
+                        || ccs.writing_mode != style::WritingMode::HorizontalTb)
                     && row_tmpl[p.row..p.row + p.row_span]
                         .iter()
                         .any(depends_on_item);
