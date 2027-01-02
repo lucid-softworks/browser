@@ -2114,6 +2114,11 @@ pub(crate) fn compute_element_style<'a>(
         static_position_block: false,
         display: Display::Inline,
         display_detail: None,
+        box_parent_writing_mode: if parent.display == Display::Contents {
+            parent.box_parent_writing_mode
+        } else {
+            parent.writing_mode
+        },
         box_parent_display: if parent.display == Display::Contents {
             parent.box_parent_display
         } else {
@@ -2252,6 +2257,8 @@ pub(crate) fn compute_element_style<'a>(
         column_span_all: false,                          // not inherited
         caption_side_bottom: parent.caption_side_bottom, // inherited
         grid_lanes: false,
+        fit_tolerance: Some(InsetValue::Auto),
+        grid_patterns: Default::default(),
         grid_template_columns: Vec::new(),
         grid_template_rows: Vec::new(),
         grid_auto_columns: Vec::new(),
@@ -2324,16 +2331,25 @@ pub(crate) fn compute_element_style<'a>(
     // These CSSOM-only entries are non-inherited; `extra_properties` otherwise begins as the
     // inherited text-property set.
     style.extra_properties.retain(|name, _| {
-        !name.starts_with("animation-")
+        !crate::grid_lines::AREA_LINES.contains(&name.as_str())
+            && !name.starts_with("animation-")
             && !matches!(
                 name.as_str(),
                 "filter"
+                    | "break-inside"
+                    | "min-width"
                     | "table-layout"
                     | "counter-reset"
                     | "counter-increment"
                     | "grid-template-columns"
                     | "grid-template-rows"
+                    | "height"
                     | "grid-auto-flow"
+                    | "grid-auto-rows"
+                    | "grid-auto-columns"
+                    | "grid-template-areas"
+                    | "grid-lanes-direction"
+                    | "grid-lanes-pack"
                     | "background-origin"
                     | "scrollbar-width"
                     | "backdrop-filter"
@@ -2987,6 +3003,7 @@ pub(crate) fn compute_element_style<'a>(
     // Animation controls must cascade before any var() consumer of
     // a registered property whose value is supplied by a paused animation.
     let mut animated = Vec::new();
+    let mut grid_effects = Vec::new();
     if !index.keyframes.is_empty() {
         for pass in [false, true] {
             for m in &matches {
@@ -3012,6 +3029,13 @@ pub(crate) fn compute_element_style<'a>(
                     );
                 }
             }
+        }
+        if let Some(frames) = style
+            .extra_properties
+            .get("animation-name")
+            .and_then(|n| index.keyframes.get(n.as_str()))
+        {
+            grid_effects = crate::animations::initial_grid_effects(&style, frames);
         }
         let paused = style
             .extra_properties
@@ -3153,6 +3177,13 @@ pub(crate) fn compute_element_style<'a>(
             apply(&mut style, prop, value, None, true);
         }
     }
+    let effects = doc.keyframe_samples.get(&node_id);
+    let overrides = (effects.is_some() || !grid_effects.is_empty()).then(|| {
+        important_decls
+            .iter()
+            .map(|(_, prop, _, _)| *prop)
+            .collect::<Vec<_>>()
+    });
     important_decls.sort_by_key(|d| d.0);
     for (_, prop, val, base) in important_decls {
         apply(&mut style, prop, val, base, false);
@@ -3161,6 +3192,31 @@ pub(crate) fn compute_element_style<'a>(
         for (prop, value) in samples {
             apply(&mut style, prop, value, None, false);
         }
+    }
+    for (name, sample) in grid_effects
+        .iter()
+        .map(|(name, sample)| (name, sample))
+        .chain(effects.into_iter().flatten())
+    {
+        if overrides.as_ref().is_some_and(|keys| keys.contains(&name))
+            || doc
+                .transition_samples
+                .get(&node_id)
+                .is_some_and(|m| m.contains_key(name))
+        {
+            continue;
+        }
+        let value = crate::animations::sample_grid_effect(name, sample, &style, parent);
+        let color = style.color;
+        apply_declaration(
+            &mut style,
+            name,
+            &value,
+            parent,
+            color,
+            inherited_color,
+            None,
+        );
     }
     resolve_percentage_spacing(&mut style);
     resolve_border_colors(&mut style);
@@ -3331,6 +3387,12 @@ pub(crate) fn compute_element_style<'a>(
     if style.float != Float::None || matches!(style.position, Position::Absolute | Position::Fixed)
     {
         style.blockify();
+    }
+    // A change of writing mode establishes an independent formatting
+    // context. Keep an in-flow inline atomic in its parent's line box.
+    if style.display == Display::Inline && style.writing_mode != style.box_parent_writing_mode {
+        style.display = Display::InlineBlock;
+        style.display_detail = None;
     }
     // `float` has no effect on absolutely positioned boxes (CSS 2.2 §9.7): `position:absolute`/
     // `fixed` wins and the box is taken out of flow, not floated.

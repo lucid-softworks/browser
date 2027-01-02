@@ -335,6 +335,123 @@ fn mix_functions(a: &str, b: &str, t: f32) -> Option<String> {
     Some(result.join(" "))
 }
 
+fn mix_grid_breadth(a: &str, b: &str, t: f32, font: f32, add: bool) -> String {
+    let discrete = || if t < 0.5 { a.to_owned() } else { b.to_owned() };
+    if let (Some(x), Some(y)) = (
+        a.strip_suffix("fr").and_then(|v| v.parse::<f32>().ok()),
+        b.strip_suffix("fr").and_then(|v| v.parse::<f32>().ok()),
+    ) {
+        return format!(
+            "{}fr",
+            crate::num((if add { x + y } else { x + (y - x) * t }).max(0.))
+        );
+    }
+    let length = |s: &str| {
+        if let Some(v) = s.strip_suffix('%') {
+            return Some((0., v.parse::<f32>().ok()?));
+        }
+        if let Some(crate::InsetValue::Calc { pct, px }) =
+            crate::lengths::parse_calc_percent(s, font)
+        {
+            return Some((px, pct));
+        }
+        Some((crate::parse_length_fs(s, font)?, 0.))
+    };
+    let (Some((x, p)), Some((y, q))) = (length(a), length(b)) else {
+        return discrete();
+    };
+    let px = if add { x + y } else { x + (y - x) * t };
+    let pct = if add { p + q } else { p + (q - p) * t };
+    if p == 0. && q == 0. {
+        crate::px(px.max(0.))
+    } else if px == 0. {
+        format!("{}%", crate::num(pct.max(0.)))
+    } else {
+        crate::InsetValue::Calc { pct, px }.serialize_specified()
+    }
+}
+
+pub(crate) fn mix_grid_tracks(a: &str, b: &str, t: f32, font: f32, add: bool) -> Option<String> {
+    let a = crate::grid_lines::tokens(a)?;
+    let b = crate::grid_lines::tokens(b)?;
+    let mut left = a.iter().copied().filter(|v| !v.starts_with('['));
+    let mut right = b.iter().copied().filter(|v| !v.starts_with('['));
+    let mut out = vec![];
+    for &word in if t < 0.5 { &a } else { &b } {
+        if word.starts_with('[') {
+            out.push(word.to_owned());
+            continue;
+        }
+        let (x, y) = (left.next()?, right.next()?);
+        if [x, y]
+            .iter()
+            .any(|v| matches!(*v, "none" | "inherit" | "initial" | "unset" | "subgrid"))
+        {
+            return None;
+        }
+        let function = |s: &str| {
+            s.split_once('(')
+                .map(|(name, _)| match name {
+                    "repeat" => 1,
+                    "minmax" => 2,
+                    "fit-content" => 3,
+                    _ => 0,
+                })
+                .unwrap_or_default()
+        };
+        let (f, g) = (function(x), function(y));
+        if (f == 1 || g == 1) && f != g {
+            return None;
+        }
+        let track = if f != g {
+            word.to_owned()
+        } else if f == 0 {
+            mix_grid_breadth(x, y, t, font, add)
+        } else {
+            let (name, x) = x.split_once('(')?;
+            let (_, y) = y.split_once('(')?;
+            let (x, y) = (x.strip_suffix(')')?, y.strip_suffix(')')?);
+            let body = match f {
+                1 => {
+                    let (n, x) = crate::split_first_comma(x);
+                    let (m, y) = crate::split_first_comma(y);
+                    if n != m || n.trim().parse::<usize>().is_err() {
+                        return None;
+                    }
+                    format!("{n}, {}", mix_grid_tracks(x?, y?, t, font, add)?)
+                }
+                2 => {
+                    let (lo, hi) = crate::split_first_comma(x);
+                    let (other_lo, other_hi) = crate::split_first_comma(y);
+                    format!(
+                        "{}, {}",
+                        mix_grid_breadth(lo.trim(), other_lo.trim(), t, font, add),
+                        mix_grid_breadth(hi?.trim(), other_hi?.trim(), t, font, add)
+                    )
+                }
+                _ => mix_grid_breadth(x, y, t, font, add),
+            };
+            format!("{name}({body})")
+        };
+        out.push(track);
+    }
+    (left.next().is_none() && right.next().is_none() && !out.is_empty()).then(|| out.join(" "))
+}
+
+#[test]
+fn grid_interpolation_preserves_line_groups_and_repeat_structure() {
+    let mix = |a, b| mix_grid_tracks(a, b, 0.25, 16., false);
+    assert_eq!(
+        mix(
+            "[a b] 1fr repeat(2, minmax(10px, auto))",
+            "[c] 3fr repeat(2, minmax(30px, 2fr))"
+        )
+        .as_deref(),
+        Some("[a b] 1.5fr repeat(2, minmax(15px, auto))")
+    );
+    assert!(mix("1fr 2fr", "3fr").is_none());
+    assert!(mix("repeat(2, 1fr)", "repeat(3, 1fr)").is_none());
+}
 /// Discrete properties switch endpoints at the midpoint of eased progress.
 pub fn discrete_animation_property(prop: &str, a: &str, b: &str) -> bool {
     if prop == "line-height" {
@@ -369,6 +486,12 @@ pub fn discrete_animation_property(prop: &str, a: &str, b: &str) -> bool {
 /// Interpolate CSS values shared by keyframe samples and Web Animations seeks.
 pub fn interpolate_css(prop: &str, a: &str, b: &str, t: f32, font_size: f32) -> Option<String> {
     match prop {
+        "grid-template-columns" | "grid-template-rows" => {
+            mix_grid_tracks(a, b, t, font_size, false)
+        }
+        "fit-tolerance" if ![a, b].iter().any(|v| matches!(*v, "normal" | "infinite")) => {
+            Some(mix_grid_breadth(a, b, t, font_size, false))
+        }
         _ if discrete_animation_property(prop, a, b) => {
             Some(if t < 0.5 { a } else { b }.to_owned())
         }
@@ -528,6 +651,89 @@ fn endpoints(frames: &[css::Rule]) -> Option<(&css::Rule, &css::Rule)> {
     .then_some((from, to))
 }
 
+/// CSS animations contribute at local time zero before the first
+/// rendering update. Keep the endpoints for neutral and additive effects.
+pub(crate) fn initial_grid_effects(
+    style: &ComputedStyle,
+    frames: &[css::Rule],
+) -> Vec<(String, dom::KeyframeSample)> {
+    let (Some((from, to)), Some(t)) = (endpoints(frames), progress(style, 0.)) else {
+        return Vec::new();
+    };
+    grid_effects(from, to, t)
+}
+
+const GRID_ANIMATED_PROPERTIES: &[&str] = &[
+    "grid-template-columns",
+    "grid-template-rows",
+    "fit-tolerance",
+    "grid-auto-columns",
+    "grid-auto-rows",
+    "grid-auto-flow",
+    "grid-template-areas",
+    "grid-column-start",
+    "grid-column-end",
+    "grid-row-start",
+    "grid-row-end",
+];
+
+fn grid_effects(from: &css::Rule, to: &css::Rule, t: f32) -> Vec<(String, dom::KeyframeSample)> {
+    let mut result = Vec::new();
+    for name in GRID_ANIMATED_PROPERTIES.iter().copied() {
+        let find = |rule: &css::Rule, key: &str| {
+            rule.declarations
+                .iter()
+                .rev()
+                .find(|(p, _)| p == key)
+                .map(|(_, v)| v.clone())
+        };
+        let endpoints = [from, to].map(|r| find(r, name));
+        if endpoints.iter().all(Option::is_none) {
+            continue;
+        }
+        let additive = [from, to].map(|r| {
+            matches!(
+                find(r, "animation-composition").as_deref(),
+                Some("add" | "accumulate")
+            )
+        });
+        result.push((
+            name.into(),
+            dom::KeyframeSample {
+                endpoints,
+                additive,
+                progress: t,
+            },
+        ));
+    }
+    result
+}
+
+pub(crate) fn sample_grid_effect(
+    name: &str,
+    sample: &dom::KeyframeSample,
+    style: &ComputedStyle,
+    parent: &ComputedStyle,
+) -> String {
+    let underlying = style.get_property(name);
+    let [a, b] = [0, 1].map(|i| {
+        let Some(value) = sample.endpoints[i].as_ref() else {
+            return underlying.clone();
+        };
+        if value == "inherit" {
+            return parent.get_property(name);
+        }
+        if sample.additive[i] && matches!(name, "grid-template-columns" | "grid-template-rows") {
+            if let Some(added) = mix_grid_tracks(&underlying, value, 1., style.font_size, true) {
+                return added;
+            }
+        }
+        value.clone()
+    });
+    interpolate_css(name, &a, &b, sample.progress, style.font_size)
+        .unwrap_or(if sample.progress < 0.5 { a } else { b })
+}
+
 impl ComputedStyle {
     /// Unlike resolved CSSOM values, animation endpoints retain unitless ratios.
     pub fn animation_line_height(&self) -> String {
@@ -589,6 +795,9 @@ pub(crate) fn initial_values(
     from.declarations
         .iter()
         .filter_map(|(prop, a)| {
+            if GRID_ANIMATED_PROPERTIES.contains(&prop.as_str()) {
+                return None;
+            }
             let b = &to.declarations.iter().rev().find(|(p, _)| p == prop)?.1;
             if prop == "line-height" {
                 return None;
@@ -972,6 +1181,11 @@ impl Animations {
                         sample.shadow = Some(style.get_property("box-shadow"));
                     }
                 }
+                for (name, effect) in grid_effects(from, to, t) {
+                    let value = sample_grid_effect(&name, &effect, style, &a);
+                    let color = style.color;
+                    apply_declaration(style, &name, &value, &a, color, color, None);
+                }
                 self.sampled.insert(id, sample);
             }
         }
@@ -979,6 +1193,16 @@ impl Animations {
             playback.cancel(id, now, &mut self.pending);
         }
     }
+}
+
+#[test]
+fn negative_delay_samples_grid_keyframes_before_first_render() {
+    let doc = html::parse("<div></div>");
+    let sheet=css::parse("@keyframes columns {from {grid-template-columns:20px 1fr} to {grid-template-columns:40px 2fr}} div {animation:columns 100s linear -50s;}");
+    let styles = crate::cascade(&doc, &[sheet]);
+    assert!(styles
+        .values()
+        .any(|s| s.get_property("grid-template-columns") == "30px 1.5fr"));
 }
 
 #[test]

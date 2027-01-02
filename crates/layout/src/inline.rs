@@ -736,7 +736,15 @@ pub(crate) fn layout_inline_children(
         if content.height == 0. && lines.iter().any(|line| line.soft_wrap) {
             inline_size = inline_size.max(avail);
         }
-        if boxx.textarea_grid.is_none()
+        // Opposing insets already resolved the physical block size, even
+        // when their available space was clamped to zero.
+        let stretched = is_out_of_flow(boxx, styles)
+            && style_of(boxx, styles).is_some_and(|s| {
+                s.left_spec.resolve_px(0.).or(s.left).is_some()
+                    && s.right_spec.resolve_px(0.).or(s.right).is_some()
+            });
+        if !stretched
+            && boxx.textarea_grid.is_none()
             && boxx.input_size.is_none()
             && explicit_width(boxx, styles).is_none()
             && style_of(boxx, styles).is_none_or(|cs| cs.width_pct.is_none())
@@ -1576,8 +1584,10 @@ fn align_inline_blocks(
     // Replaced inline images share their bottom margin edge with adjacent
     // text, even without an explicit inline-block declaration.
     let inline_flex = |b: &LayoutBox| {
-        display_of(b, styles) == style::Display::InlineFlex
-            && !matches!(b.content, BoxContent::Text(_))
+        matches!(
+            display_of(b, styles),
+            style::Display::InlineFlex | style::Display::InlineGrid
+        ) && !matches!(b.content, BoxContent::Text(_))
     };
     let mixed = line
         .iter()
@@ -2578,7 +2588,19 @@ fn collect_inline_items(
             } else {
                 ctx
             };
-            layout_block(&mut child, containing, atomic_ctx, styles, measurer);
+            let basis_width = if display_of(&child, styles) == style::Display::InlineGrid {
+                cb_width
+            } else {
+                width
+            };
+            crate::block::layout_block_with_basis(
+                &mut child,
+                containing,
+                basis_width,
+                atomic_ctx,
+                styles,
+                measurer,
+            );
             // CSS 2.2 §10.3.9–10.3.10: inline-level auto margins are zero.
             // Undo block centering before measuring the line. Placement below
             // translates the whole subtree from its resulting margin box.

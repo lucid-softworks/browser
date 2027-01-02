@@ -914,7 +914,8 @@ pub(crate) fn compute_initial_rects(
         .collect();
     let mut margins: HashMap<usize, [f32; 4]> = HashMap::new();
     let mut grid_tracks = HashMap::new();
-    collect_used_geometry(&root, &mut margins, &mut grid_tracks, inv);
+    let mut paddings = HashMap::new();
+    collect_used_geometry(&root, &mut margins, &mut grid_tracks, &mut paddings, inv);
     let margin_list: Vec<(usize, f32, f32, f32, f32)> = margins
         .iter()
         .map(|(&id, v)| (id, v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv))
@@ -934,6 +935,7 @@ pub(crate) fn compute_initial_rects(
         insets: inset_list,
         margins: margin_list,
         grid_tracks,
+        paddings,
         scroll_x_css: 0.,
         doc_width_css: layout::document_scroll_width(&root, &computed) * inv,
         scroll_y_css: 0.,

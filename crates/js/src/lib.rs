@@ -205,7 +205,8 @@ struct HostState {
     /// box-less / non-positioned elements (those fall back to the computed value).
     used_insets: RefCell<HashMap<usize, (f32, f32, f32, f32)>>,
     /// Measured grid columns and rows in CSS pixels.
-    grid_tracks: RefCell<HashMap<usize, [Vec<f32>; 2]>>,
+    used_paddings: RefCell<HashMap<usize, [f32; 4]>>,
+    grid_tracks: RefCell<HashMap<usize, [layout::UsedGridAxis; 2]>>,
     /// CSSOM *used* margin values per box, keyed by node id, pushed by the engine alongside
     /// `layout_rects`. `(top, right, bottom, left)` in CSS px. Read by `getComputedStyle(el).margin*`
     /// so resolved `auto` margins (centering / over-constrained boxes) report their used pixel value.
@@ -351,6 +352,7 @@ impl HostState {
             rects_dom_version: Cell::new(u64::MAX),
             style_context_revision: Cell::new(0),
             used_insets: RefCell::new(HashMap::new()),
+            used_paddings: RefCell::default(),
             grid_tracks: RefCell::default(),
             used_margins: RefCell::new(HashMap::new()),
             vector_sizes: RefCell::default(),
@@ -5560,6 +5562,41 @@ mod tests {
     }
 
     #[test]
+    fn computed_grid_gap_aliases_survive_grid_reset() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const box = document.createElement('div');
+            document.body.appendChild(box);
+            box.style.cssText='display:grid;grid-row-gap:20px;grid-column-gap:10px';
+            box.style.grid='auto / auto';
+            const s=getComputedStyle(box);
+            [s.gridGap,s.gridRowGap,s['grid-column-gap'],s.gap].join("|")
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("20px 10px|20px|10px|20px 10px")
+        );
+    }
+
+    #[test]
+    fn computed_grid_item_minimum_skips_contents_ancestors() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(doc,vec![r#"
+            document.body.innerHTML = '<div style="display:grid"><div style="display:contents"><div id="child" style="min-width:auto;min-height:auto"></div></div></div>';
+            var s=getComputedStyle(document.getElementById("child"));
+            [s.minWidth,s.minHeight].join("|")
+        "#.into()], "https://example.com/");
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("auto|auto"));
+    }
+
+    #[test]
     fn computed_grid_tracks_serialize_as_expanded_used_pixels() {
         let (mut doc, body) = doc_with_body("");
         let grid = doc.append_element(body, "div");
@@ -5573,13 +5610,16 @@ mod tests {
         let (_doc, out) = run_with_dom(
             doc,
             vec![
-                "var s=getComputedStyle(document.querySelector('div')); [s.gridTemplateColumns,s.gridTemplateRows].join('|')"
+                "var s=getComputedStyle(document.querySelector('div')); [s.gridTemplateColumns,s.gridTemplateRows,s.gridTemplate].join('|')"
                     .to_string(),
             ],
             "https://example.com/",
         );
         assert_eq!(out[0].error, None, "{:?}", out[0]);
-        assert_eq!(out[0].value.as_deref(), Some("100px 100px 100px|40px 80px"));
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("100px 100px 100px|40px 80px|1fr 2fr / repeat(3, 1fr)")
+        );
     }
 
     #[test]
@@ -7102,6 +7142,34 @@ mod tests {
         assert_eq!(
             out[0].value.as_deref(),
             Some("2|50px|30px|matrix(1, 0, 0, 1, 14, 0)|50px")
+        );
+    }
+
+    #[test]
+    fn grid_neutral_animation_tracks_cascaded_value_until_cancelled() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const target=document.body;
+            target.style.gridTemplateColumns='1fr 200px';
+            const anim=target.animate([{}, {gridTemplateColumns:'30px 300px'}],1000);
+            anim.pause();
+            anim.currentTime=500;
+            const read=()=>getComputedStyle(target).gridTemplateColumns;
+            const before=read();
+            target.style.gridTemplateColumns='20px 200px';
+            const after=read();
+            anim.cancel();
+            [before,after,read()].join('|')
+        "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("30px 250px|25px 250px|20px 200px")
         );
     }
 
@@ -16110,6 +16178,25 @@ mod tests {
             "https://example.test/",
         );
         assert_eq!(out[0].value.as_deref(), Some("0,true,true"), "{out:?}");
+    }
+
+    #[test]
+    fn scrollable_grid_includes_empty_track_space_and_padding() {
+        let doc = html::parse(
+            r#"<body><div id="box" style="display:grid;grid:160px / 70px 80px;gap:10px;overflow:auto;width:80px;height:80px;padding:3px 5px"><div style="width:10px;height:10px"></div></div></body>"#,
+        );
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const box = document.getElementById('box');
+            const before = [box.scrollWidth, box.scrollHeight];
+            box.firstElementChild.style.transform = 'translateX(1px)';
+            before.concat([box.scrollWidth, box.scrollHeight]).join(',')
+        "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].value.as_deref(), Some("170,166,170,166"), "{out:?}");
     }
 
     #[test]

@@ -192,7 +192,11 @@ fn unused_web_font(styles: &[css::Stylesheet], doc: &dom::Document, family: &str
         let dom::NodeData::Element(el) = &doc.get(dom::NodeId(i)).data else {
             return false;
         };
+        // Script can create the first matching element and measure it in
+        // the same task. The initial DOM alone cannot prove that a class
+        // selector referencing this face will stay unused.
         el.tag == "canvas"
+            || (el.tag == "script" && !classes.is_empty())
             || el
                 .classes()
                 .any(|name| classes.iter().any(|class| class.eq_ignore_ascii_case(name)))
@@ -252,6 +256,11 @@ fn optional_font_properties_need_a_reference() {
 fn font_declarations_need_a_consumer() {
     let sheets = [css::parse("@font-face{font-family:Demo;src:url(demo.ttf)}")];
     assert!(unused_web_font(&sheets, &html::parse("<p>Text"), "demo"));
+    assert!(unused_web_font(
+        &sheets,
+        &html::parse("<script src=app.js></script>"),
+        "demo"
+    ));
     for markup in [
         "<font face=Demo>",
         "<svg><text font-family='Demo'>x</text></svg>",
@@ -271,6 +280,7 @@ fn class_font_checks_pseudo_elements_and_inline_overrides() {
     for markup in [
         "<i class=icon>",
         "<p class='other alert'>",
+        "<script type=module src=items.js></script>",
         "<p style='font-family:Icons'>",
     ] {
         assert!(!unused_web_font(&sheets, &html::parse(markup), "icons"));
@@ -1243,6 +1253,26 @@ impl Engine {
                     // Start parser-discovered images before stylesheet loading and initial
                     // layout. Only the layout thread selects responsive candidates.
                     let mut image_log = Vec::new();
+                    // A synchronous navigation dispatches load inside start_session.
+                    // Seed parser image metrics before that session starts. Reuse
+                    // the decoded images when reconciling script changes below.
+                    let mut seed_images = PageImages::new();
+                    if !previewed && !painted_prefix {
+                        let batch = prepare_images(
+                            &final_doc,
+                            &base,
+                            &mut image_log,
+                            &mut sources,
+                            &mut seed_images,
+                        );
+                        load_images_cached(
+                            batch,
+                            &base,
+                            &mut image_log,
+                            &mut seed_images,
+                            Some(&self.raster_cache),
+                        );
+                    }
 
                     let (session, mut snapshot, sess_console) = std::thread::scope(|scope| {
                         let mut image_job = None;
@@ -1462,11 +1492,10 @@ impl Engine {
                             navigation_css.recycle(&mut early_styles);
                             self.load_web_fonts_early(&final_doc, &base, &mut navigation_css);
                             let inline_styles = collect_inline_stylesheets(&final_doc, &base);
-                            let no_images: PageImages = HashMap::new();
                             compute_initial_rects(
                                 &final_doc,
                                 &inline_styles,
-                                &no_images,
+                                &seed_images,
                                 self.font.as_ref(),
                                 &self.font_faces,
                                 self.vp_w,
@@ -1529,6 +1558,7 @@ impl Engine {
                         }
                         result
                     });
+                    images.extend(seed_images);
                     console.extend(image_log);
                     console.extend(sess_console);
                     // Page JS can leave stale node ids; drop any out of the arena.
@@ -2891,7 +2921,14 @@ impl Engine {
         // CSSOM used margin values (device px -> CSS px), for getComputedStyle's resolved margins.
         let mut margins: HashMap<usize, [f32; 4]> = HashMap::new();
         let mut grid_tracks = HashMap::new();
-        collect_used_geometry(&cache.root, &mut margins, &mut grid_tracks, inv);
+        let mut paddings = HashMap::new();
+        collect_used_geometry(
+            &cache.root,
+            &mut margins,
+            &mut grid_tracks,
+            &mut paddings,
+            inv,
+        );
         let margin_list: Vec<(usize, f32, f32, f32, f32)> = margins
             .iter()
             .map(|(&id, v)| (id, v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv))
@@ -2951,6 +2988,7 @@ impl Engine {
             insets: inset_list,
             margins: margin_list,
             grid_tracks,
+            paddings,
             scroll_x_css: cache.script_scroll_x,
             doc_width_css: cache.content_w * inv,
             scroll_y_css,

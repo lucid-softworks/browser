@@ -693,7 +693,9 @@ pub(crate) fn set_margin_side(style: &mut ComputedStyle, side: EdgeSide, idx: us
     style.margin_ch[idx] = ch.unwrap_or(0.);
     style.margin_pct[idx] = parse_percent(val);
     let lower = val.to_ascii_lowercase();
-    if (lower.contains('%') || lower.contains("ch")) && math::has_step_or_sign(&lower) {
+    if lower.contains('%') && lower.contains('(')
+        || lower.contains("ch") && math::has_step_or_sign(&lower)
+    {
         let metrics = math::Metrics::current(style.font_size);
         let expressions = style.margin_math.get_or_insert_with(|| {
             Box::new(math::MarginExpressions {

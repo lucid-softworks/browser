@@ -236,6 +236,15 @@ impl FloatCtx {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn overflowing_floats_wrap_in_zero_width_containers() {
+        for side in [style::Float::Left, style::Float::Right] {
+            let mut floats = super::FloatCtx::new(10., 10.);
+            assert_eq!(floats.place(50., 50., 0., side).1, 0.);
+            assert_eq!(floats.place(50., 50., 0., side).1, 50.);
+            assert_eq!(floats.max_bottom(0.), 100.);
+        }
+    }
     use super::*;
     #[test]
     fn oversized_float_respects_real_obstacles_beyond_the_containing_block() {

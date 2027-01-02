@@ -143,6 +143,9 @@ pub(crate) fn apply_padding(style: &mut ComputedStyle, prop: &str, val: &str) {
     for (i, part) in parts.iter().enumerate() {
         values[i] = if let Some(p) = parse_percent(part).filter(|p| p.is_finite() && *p >= 0.) {
             (0., p / 100.)
+        } else if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(part, style.font_size)
+        {
+            (if pct == 0. { px.max(0.) } else { px }, pct / 100.)
         } else if let Some(px) = parse_length_fs(part, style.font_size).filter(|n| *n >= 0.) {
             (px, 0.)
         } else {
@@ -757,6 +760,18 @@ impl ComputedStyle {
 
     pub fn list_style_image_url(&self) -> Option<String> {
         single_content_url(self.extra_properties.get("list-style-image")?)
+    }
+
+    /// The background color shares the last image layer's clipping area.
+    pub fn background_color_clip(&self) -> Option<&str> {
+        let clips = self.extra_properties.get("background-clip")?;
+        let last = self
+            .extra_properties
+            .get("background-image")
+            .map_or(0, |images| {
+                split_top_level_commas(images).len().saturating_sub(1)
+            });
+        clips.split(',').cycle().nth(last).map(str::trim)
     }
 
     /// Match longhands to URL layers after cascade. Shorter CSS lists repeat

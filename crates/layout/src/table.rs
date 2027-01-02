@@ -551,8 +551,8 @@ pub(crate) fn cell_min_content_width(
     };
     max_word = max_word.max(nowrap_width(boxx, true));
     // A fixed-width block (including a nested table) cannot wrap like text.
-    let mut pending = vec![boxx.children.as_slice()];
-    while let Some(children) = pending.pop() {
+    let mut pending = vec![(boxx.children.as_slice(), explicit_height(boxx, styles))];
+    while let Some((children, cb_height)) = pending.pop() {
         for child in children {
             if is_out_of_flow(child, styles) {
                 continue;
@@ -585,6 +585,34 @@ pub(crate) fn cell_min_content_width(
                 let floor = crate::intrinsic::definite_min_border_width(child, styles)
                     .max(border_box_width(child, styles, 0.));
                 max_word = max_word.max(floor + margin.left + margin.right);
+                if let Some(cs) = style_of(child, styles).filter(|s| {
+                    matches!(s.display, style::Display::Grid | style::Display::InlineGrid)
+                        && s.grid_patterns[0]
+                            .as_ref()
+                            .is_some_and(|p| p.repeat.is_some())
+                        && explicit_width(child, styles).is_none()
+                }) {
+                    // For a cyclic percentage padding, the intrinsic pass
+                    // includes only the fixed part of each edge.
+                    // A definite block-axis minimum can set the repeat
+                    // count through the grid's preferred aspect ratio.
+                    let transferred = cs.aspect_ratio.map_or(0., |ratio| {
+                        ratio * clamp_height(child, 0., cb_height.unwrap_or(0.), styles)
+                    });
+                    let extent = crate::grid::intrinsic_repeat_extent(
+                        cs,
+                        true,
+                        transferred,
+                        None,
+                        child,
+                        styles,
+                        measurer,
+                    );
+                    let d = child.dimensions;
+                    max_word = max_word.max(
+                        extent + d.padding.left + d.padding.right + d.border.left + d.border.right,
+                    );
+                }
             }
             // An atomic inline with a specified width cannot wrap below it,
             // even when nested in an anonymous caption wrapper.
@@ -602,7 +630,11 @@ pub(crate) fn cell_min_content_width(
                     .max(intrinsic_width(child, styles, measurer) + margin.left + margin.right);
             } else if !child.children.is_empty() {
                 max_word = max_word.max(nowrap_width(child, false));
-                pending.push(&child.children);
+                let height = explicit_height(child, styles).or_else(|| {
+                    let cs = style_of(child, styles)?;
+                    Some((cb_height? * cs.height_pct? + cs.height_pct_offset).max(0.))
+                });
+                pending.push((&child.children, height));
             }
         }
     }
@@ -1720,6 +1752,7 @@ pub(crate) fn layout_table(
 
     // --- Row heights = max cell (border-box) height; rowspan distributes to the last covered row. ---
     row_h.resize(num_rows, 0.0);
+    let mut constrained: Vec<_> = row_h.iter().map(|h| *h > 0.).collect();
     // Account for all non-spanning minima before distributing a deficit.
     // Otherwise later cells add their height a second time to the span.
     for (i, cell) in [false, true].into_iter().flat_map(|spanning| {
@@ -1738,6 +1771,7 @@ pub(crate) fn layout_table(
         if cell.rowspan <= 1 {
             let r = cell.row.min(num_rows.saturating_sub(1));
             row_h[r] = row_h[r].max(total);
+            constrained[r] |= explicit_height(&cell.boxx, styles).is_some();
         } else {
             // Distribute: ensure the rows it covers sum to at least its height.
             let start = cell.row;
@@ -1753,16 +1787,30 @@ pub(crate) fn layout_table(
         }
     }
 
-    // Grow the rows to fill a definite table height. `content.height` carries the table's definite
-    // content height (set by `layout_block` for a `height`-constrained table; 0 when auto), so the
-    // extra space above what the content needs is shared evenly across the rows — letting cells fill
-    // a `height: 100px` table instead of shrinking to their content.
+    // In a definite-height table, distribute excess height to
+    // unconstrained rows first, in proportion to their natural sizes.
     let rows_total = row_h.iter().sum::<f32>() + row_spacing * (num_rows as f32 + 1.0);
     let target_height = clamp_height(boxx, content.height, 0., styles);
     if num_rows > 0 && target_height > rows_total + 0.5 {
-        let per = (target_height - rows_total) / num_rows as f32;
-        for h in row_h.iter_mut() {
-            *h += per;
+        let all_fixed = constrained.iter().all(|fixed| *fixed);
+        let eligible = |fixed: bool| all_fixed || !fixed;
+        let mut count = 0;
+        let mut weight = 0.;
+        for (&h, &fixed) in row_h.iter().zip(&constrained) {
+            if eligible(fixed) {
+                count += 1;
+                weight += h;
+            }
+        }
+        for (h, fixed) in row_h.iter_mut().zip(constrained) {
+            if eligible(fixed) {
+                let share = if weight > 0. {
+                    *h / weight
+                } else {
+                    1. / count as f32
+                };
+                *h += (target_height - rows_total) * share;
+            }
         }
     }
 

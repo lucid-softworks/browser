@@ -6,22 +6,48 @@ use std::collections::HashMap;
 pub fn collect_used_geometry(
     b: &LayoutBox,
     out: &mut HashMap<usize, [f32; 4]>,
-    tracks: &mut HashMap<usize, [Vec<f32>; 2]>,
+    tracks: &mut HashMap<usize, [crate::UsedGridAxis; 2]>,
+    paddings: &mut HashMap<usize, [f32; 4]>,
     inv: f32,
 ) {
     if let (Some(node), Some(grid)) = (b.node, &b.grid_geometry) {
         tracks.insert(
             node.0,
-            grid.tracks
-                .each_ref()
-                .map(|axis| axis.iter().map(|size| size * inv).collect()),
+            std::array::from_fn(|i| crate::UsedGridAxis {
+                scroll_extent: {
+                    let pad = b.dimensions.padding;
+                    let horizontal =
+                        (i == 0) == (grid.writing_mode == style::WritingMode::HorizontalTb);
+                    let padding = if horizontal {
+                        pad.left + pad.right
+                    } else {
+                        pad.top + pad.bottom
+                    };
+                    (grid.track_end[i] + padding) * inv
+                },
+                sizes: grid.tracks[i].iter().map(|size| size * inv).collect(),
+                subgrid: grid.subgrid[i],
+                implicit_before: grid.implicit_before[i],
+                repetitions: grid.repetitions[i],
+            }),
         );
+    }
+    if let Some(node) = b.node {
+        let p = b.dimensions.padding;
+        if p.top != 0. || p.right != 0. || p.bottom != 0. || p.left != 0. {
+            paddings.entry(node.0).or_insert([
+                p.top * inv,
+                p.right * inv,
+                p.bottom * inv,
+                p.left * inv,
+            ]);
+        }
     }
     if let (Some(node), Some(margins)) = (b.node, b.used_margins) {
         out.entry(node.0).or_insert(margins);
     }
     for c in &b.children {
-        collect_used_geometry(c, out, tracks, inv);
+        collect_used_geometry(c, out, tracks, paddings, inv);
     }
 }
 
@@ -568,7 +594,7 @@ fn separate_overlapping_foregrounds(
     let mut bottom = f32::NEG_INFINITY;
     let mut paint_bottom = f32::NEG_INFINITY;
     let overlaps = parent.children.iter().any(|child| {
-        if crate::position_of(child, styles) != style::Position::Static {
+        if child.stacked_item || crate::position_of(child, styles) != style::Position::Static {
             return false;
         }
         let (top, end, paints) = flow_paint_bounds(child, styles);
@@ -604,7 +630,13 @@ fn collect_foregrounds(
     let Some(cs) = crate::style_of(block, styles) else {
         return;
     };
-    if cs.display != Display::Block || cs.position != Position::Static || effect_context(cs) {
+    // Static grid and flex items with a stack level paint atomically.
+    // Their text must remain above their own background after lifting.
+    if block.stacked_item
+        || cs.display != Display::Block
+        || cs.position != Position::Static
+        || effect_context(cs)
+    {
         return;
     }
     // A block iframe's background and border belong to the block phase.
