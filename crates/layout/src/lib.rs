@@ -63,6 +63,29 @@ pub struct VectorSize {
     pub ratio: Option<f32>,
 }
 
+/// Measure query containers in CSS pixels, including their nesting depth.
+pub fn query_sizes(
+    root: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> (usize, HashMap<dom::NodeId, (f32, f32)>) {
+    let mut depth = 0;
+    let mut sizes = HashMap::new();
+    let mut pending = vec![(root, 0)];
+    while let Some((item, mut level)) = pending.pop() {
+        if let Some(id) = item
+            .node
+            .filter(|id| styles.get(id).is_some_and(style::is_size_container))
+        {
+            let content = item.dimensions.content;
+            sizes.entry(id).or_insert((content.width, content.height));
+            level += 1;
+            depth = depth.max(level);
+        }
+        pending.extend(item.children.iter().map(|child| (child, level)));
+    }
+    (depth, sizes)
+}
+
 /// Sample dimensions and intrinsic sizing information for vector images.
 pub struct ImageMetrics<'a> {
     pub sizes: &'a HashMap<dom::NodeId, (f32, f32)>,

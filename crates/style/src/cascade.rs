@@ -54,7 +54,7 @@ pub fn cascade(
     doc: &dom::Document,
     sheets: &[css::Stylesheet],
 ) -> HashMap<dom::NodeId, ComputedStyle> {
-    cascade_document(doc, sheets, None, None).0
+    cascade_document(doc, sheets, None, None, HashMap::new()).0
 }
 
 /// Like [`cascade`], but `os_dark` is the OS appearance for this document (true = Dark), applied
@@ -66,7 +66,7 @@ pub fn cascade_with_root_scheme(
     sheets: &[css::Stylesheet],
     os_dark: bool,
 ) -> (HashMap<dom::NodeId, ComputedStyle>, bool) {
-    cascade_document(doc, sheets, Some(os_dark), None)
+    cascade_document(doc, sheets, Some(os_dark), None, HashMap::new())
 }
 
 /// Compute styles and the class tests used to match this document. Keep
@@ -76,8 +76,53 @@ pub fn cascade_with_class_dependencies(
     sheets: &[css::Stylesheet],
 ) -> (HashMap<dom::NodeId, ComputedStyle>, Arc<ClassDependencies>) {
     let mut classes = Arc::default();
-    let styles = cascade_document(doc, sheets, None, Some(&mut classes)).0;
+    let styles = cascade_document(doc, sheets, None, Some(&mut classes), HashMap::new()).0;
     (styles, classes)
+}
+
+pub fn has_container_queries(sheets: &[css::Stylesheet]) -> bool {
+    sheets
+        .iter()
+        .any(|sheet| sheet.rules.iter().any(|rule| rule.container.is_some()))
+}
+
+pub fn is_size_container(s: &ComputedStyle) -> bool {
+    s.extra_properties
+        .get("container-type")
+        .is_some_and(|t| matches!(t.as_str(), "inline-size" | "size"))
+}
+
+/// A size query may depend on a percentage, a stretched grid area or
+/// another layout-dependent dimension. Measure the query containers and
+/// cascade their descendants again. Each nesting level can depend on
+/// the preceding one, while size containment isolates the reverse path.
+pub fn resolve_size_queries(
+    doc: &dom::Document,
+    sheets: &[css::Stylesheet],
+    styles: &mut HashMap<dom::NodeId, ComputedStyle>,
+    mut measure: impl FnMut(
+        &HashMap<dom::NodeId, ComputedStyle>,
+    ) -> (usize, HashMap<dom::NodeId, (f32, f32)>),
+) {
+    if !has_container_queries(sheets) {
+        return;
+    }
+    if !styles.values().any(is_size_container) {
+        return;
+    }
+    let mut previous = HashMap::new();
+    let mut depth = 1;
+    let mut pass = 0;
+    while pass < depth {
+        let (levels, sizes) = measure(styles);
+        depth = depth.max(levels);
+        if sizes == previous {
+            break;
+        }
+        previous = sizes.clone();
+        *styles = cascade_document(doc, sheets, None, None, sizes).0;
+        pass += 1;
+    }
 }
 
 /// The shared cascade body. When `os_dark` is `Some`, update this thread's appearance first;
@@ -87,11 +132,13 @@ pub(crate) fn cascade_document(
     sheets: &[css::Stylesheet],
     os_dark: Option<bool>,
     classes: Option<&mut Arc<ClassDependencies>>,
+    sizes: HashMap<dom::NodeId, (f32, f32)>,
 ) -> (HashMap<dom::NodeId, ComputedStyle>, bool) {
     if let Some(dark) = os_dark {
         set_color_scheme_dark(dark);
     }
-    let index = prepare_document(doc, sheets);
+    let mut index = prepare_document(doc, sheets);
+    index.query_sizes = sizes;
     // Each map entry holds a full computed style. Avoid moving these large
     // values during table growth even in small frames. Count only the
     // reachable elements that cascade_node visits, excluding detached trees.
@@ -932,6 +979,7 @@ pub(crate) struct Entry {
 /// Filter media conditions once per cascade. Size queries are evaluated
 /// later because matching elements can have different containers.
 pub(crate) struct SelectorIndex<'a> {
+    query_sizes: HashMap<dom::NodeId, (f32, f32)>,
     // Keep live scope separate from reusable selector buckets.
     scopes: Vec<Option<usize>>,
     scope_runs: HashMap<Option<usize>, Vec<std::ops::Range<usize>>>,
@@ -1571,6 +1619,7 @@ impl<'a> SelectorIndex<'a> {
             }
         }
         SelectorIndex {
+            query_sizes: HashMap::new(),
             layers,
             functions,
             scopes,
@@ -2085,6 +2134,12 @@ pub(crate) fn compute_element_style<'a>(
     let centered_table = el.tag == "table" && parent.text_align == TextAlign::LegacyCenter;
     let aligned_table =
         centered_table || (el.tag == "table" && parent.text_align == TextAlign::LegacyRight);
+    // Keep the parent's authored dimensions intact for inheritance.
+    let query_box = doc
+        .get(node_id)
+        .parent
+        .and_then(|id| index.query_sizes.get(&id))
+        .map_or((parent.width, parent.height), |&(w, h)| (Some(w), Some(h)));
     // Start from inherited values; non-inherited properties get reset below.
     let mut style = ComputedStyle {
         clip_rect: None,
@@ -2199,7 +2254,7 @@ pub(crate) fn compute_element_style<'a>(
                     .get("container-name")
                     .cloned()
                     .unwrap_or_default(),
-                size: (parent.width, parent.height),
+                size: query_box,
                 font_size: parent.font_size,
                 variables: parent.custom_props.clone(),
                 outer: parent.query_containers.clone(),
@@ -2212,11 +2267,11 @@ pub(crate) fn compute_element_style<'a>(
             .get("container-type")
             .map(String::as_str)
         {
-            Some("size") => (parent.width, parent.height),
+            Some("size") => query_box,
             Some("inline-size") if parent.writing_mode == WritingMode::HorizontalTb => {
-                (parent.width, parent.query_size.1)
+                (query_box.0, parent.query_size.1)
             }
-            Some("inline-size") => (parent.query_size.0, parent.height),
+            Some("inline-size") => (parent.query_size.0, query_box.1),
             _ => parent.query_size,
         },
         contain_height: false,

@@ -185,7 +185,7 @@ fn font_cache() -> &'static FontCache {
     FONTS.get_or_init(|| FontCache::new(FONT_CANDIDATES, FALLBACK_CANDIDATES))
 }
 
-fn measure(
+pub(crate) fn measure(
     state: &HostState,
     doc: &dom::Document,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,

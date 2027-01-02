@@ -47,6 +47,8 @@ fn ensure_cascade(state: &HostState, target: CascadeScope) {
     }
     let doc = state.doc.borrow();
     let sheets = state.author_sheets(&doc);
+    // Query containers need sibling layout, even for a single style read.
+    let has_queries = style::has_container_queries(&sheets);
     if let Some(c) = cache.as_mut() {
         if let Some((old, previous)) = &mut c.baseline {
             if Rc::ptr_eq(previous, &sheets) {
@@ -66,7 +68,8 @@ fn ensure_cascade(state: &HostState, target: CascadeScope) {
     // not style thousands of unrelated siblings. Cache at most three paths
     // or small branches before promoting a scan to a document cascade.
     // Only Branch covers descendants, even when an ancestor is in styles.
-    if (matches!(target, CascadeScope::Element(_)) || doc.len() >= 1024)
+    if !has_queries
+        && (matches!(target, CascadeScope::Element(_)) || doc.len() >= 1024)
         && current.is_none_or(|c| c.additional_scopes.len() < 2 && c.styles.len() <= doc.len() / 8)
     {
         let mut classes = None;
@@ -95,11 +98,18 @@ fn ensure_cascade(state: &HostState, target: CascadeScope) {
             return;
         }
     }
-    let (styles, classes) = style::cascade_with_class_dependencies(&doc, &sheets);
+    let (mut styles, classes) = style::cascade_with_class_dependencies(&doc, &sheets);
+    style::resolve_size_queries(&doc, &sheets, &mut styles, |map| {
+        let (vw, vh, _) = crate::device_metrics();
+        layout::query_sizes(
+            &crate::forced_layout::measure(state, &doc, map, vw, vh, None),
+            map,
+        )
+    });
     *cache = Some(CachedCascade {
         version,
         styles,
-        baseline: (doc.len() >= 1024).then(|| (doc.clone(), sheets)),
+        baseline: (!has_queries && doc.len() >= 1024).then(|| (doc.clone(), sheets)),
         classes: Some(classes),
         scope: CascadeScope::Document,
         additional_scopes: Vec::new(),
