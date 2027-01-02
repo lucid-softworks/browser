@@ -184,6 +184,7 @@ pub(crate) fn layout_inline_children(
     let mut cleared_bottom = content.y;
     // Greedy line breaking. Each line is a list of (item, x-offset-within-line).
     struct PlacedLine {
+        atomic_start: Option<f32>,
         empty_strut: LineStrut,
         soft_wrap: bool,
         top: f32,
@@ -270,6 +271,7 @@ pub(crate) fn layout_inline_children(
             };
             let fs = if max_fs > 0.0 { max_fs } else { *font_size };
             lines.push(PlacedLine {
+                atomic_start: None,
                 empty_strut: std::mem::take(&mut empty_strut),
                 soft_wrap: false,
                 top: line_top,
@@ -442,6 +444,7 @@ pub(crate) fn layout_inline_children(
         let overflow = cursor_x + space_w + group.map_or(w, |&(width, _)| width) - line_avail;
         if can_wrap && !cur.is_empty() && (move_word || overflow > f32::EPSILON * line_avail) {
             lines.push(PlacedLine {
+                atomic_start: None,
                 empty_strut: std::mem::take(&mut empty_strut),
                 soft_wrap: true,
                 top: line_top,
@@ -552,6 +555,7 @@ pub(crate) fn layout_inline_children(
     }
     if !cur.is_empty() {
         lines.push(PlacedLine {
+            atomic_start: None,
             empty_strut,
             soft_wrap: false,
             top: line_top,
@@ -727,30 +731,6 @@ pub(crate) fn layout_inline_children(
                 )
             }
         };
-        let block_size: f32 = lines.iter().map(line_h).sum();
-        let mut inline_size = lines
-            .iter()
-            .enumerate()
-            .map(|(i, l)| l.width + if i == 0 { text_indent } else { 0. })
-            .fold(0., f32::max);
-        if content.height == 0. && lines.iter().any(|line| line.soft_wrap) {
-            inline_size = inline_size.max(avail);
-        }
-        // Opposing insets already resolved the physical block size, even
-        // when their available space was clamped to zero.
-        let stretched = is_out_of_flow(boxx, styles)
-            && style_of(boxx, styles).is_some_and(|s| {
-                s.left_spec.resolve_px(0.).or(s.left).is_some()
-                    && s.right_spec.resolve_px(0.).or(s.right).is_some()
-            });
-        if !stretched
-            && boxx.textarea_grid.is_none()
-            && boxx.input_size.is_none()
-            && explicit_width(boxx, styles).is_none()
-            && style_of(boxx, styles).is_none_or(|cs| cs.width_pct.is_none())
-        {
-            boxx.dimensions.content.width = block_size;
-        }
         let sideways_lr = writing_mode == style::WritingMode::SidewaysLr;
         // Line-over points right in both vertical modes. Sideways-lr
         // rotates the line in the opposite direction.
@@ -807,6 +787,54 @@ pub(crate) fn layout_inline_children(
                 mb.width * 0.5
             }
         };
+        // An inline that sets the greatest ascent may differ from
+        // the one that sets the greatest descent. Reserve both before
+        // computing the container width and the line origins.
+        for line in &mut lines {
+            let mut left = f32::NEG_INFINITY;
+            let mut right = f32::NEG_INFINITY;
+            for (item, _) in &line.items {
+                if let InlineItem::Atomic(b) = item {
+                    if b.style.vertical_align == style::VerticalAlign::Baseline {
+                        let base = atomic_base(b);
+                        left = left.max(base);
+                        right = right.max(b.dimensions.margin_box().width - base);
+                    }
+                }
+            }
+            if left.is_finite() {
+                line.height = line.height.max(left + right);
+                line.atomic_start = Some(if writing_mode.block_reversed() {
+                    right
+                } else {
+                    left
+                });
+            }
+        }
+        let block_size: f32 = lines.iter().map(line_h).sum();
+        let mut inline_size = lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| l.width + if i == 0 { text_indent } else { 0. })
+            .fold(0., f32::max);
+        if content.height == 0. && lines.iter().any(|line| line.soft_wrap) {
+            inline_size = inline_size.max(avail);
+        }
+        // Opposing insets already resolved the physical block size, even
+        // when their available space was clamped to zero.
+        let stretched = is_out_of_flow(boxx, styles)
+            && style_of(boxx, styles).is_some_and(|s| {
+                s.left_spec.resolve_px(0.).or(s.left).is_some()
+                    && s.right_spec.resolve_px(0.).or(s.right).is_some()
+            });
+        if !stretched
+            && boxx.textarea_grid.is_none()
+            && boxx.input_size.is_none()
+            && explicit_width(boxx, styles).is_none()
+            && style_of(boxx, styles).is_none_or(|cs| cs.width_pct.is_none())
+        {
+            boxx.dimensions.content.width = block_size;
+        }
         let mut block_cursor = 0.;
         let extent = if content.height > 0. {
             content.height
@@ -839,24 +867,7 @@ pub(crate) fn layout_inline_children(
                     }
                 }
             }
-            // Align every atomic inline to the greatest distance from
-            // block-start. A later, smaller inline cannot move earlier
-            // boxes past the start edge of the line.
-            let mut atomic_start: Option<f32> = None;
-            for (item, _) in &line.items {
-                if let InlineItem::Atomic(b) = item {
-                    if b.style.vertical_align == style::VerticalAlign::Baseline {
-                        let base = atomic_base(b);
-                        let distance = if writing_mode.block_reversed() {
-                            b.dimensions.margin_box().width - base
-                        } else {
-                            base
-                        };
-                        atomic_start = Some(atomic_start.map_or(distance, |d| d.max(distance)));
-                    }
-                }
-            }
-            if let Some(distance) = atomic_start {
+            if let Some(distance) = line.atomic_start {
                 center = if writing_mode.block_reversed() {
                     lh - distance
                 } else {
