@@ -8090,10 +8090,20 @@ mod tests {
                     e => events.push(label + ':' + e.name)
                 );
             }
+            function exitAndRecord() {
+                events.length = 0;
+                document.exitFullscreen().then(() => events.push('exit:ok'));
+                events.push('exit:returned');
+                return document.fullscreenElement === null;
+            }
+            document.addEventListener('fullscreenchange', () => {
+                events.push(document.fullscreenElement ? 'enter:change' : 'exit:change');
+            });
             request(target, 'load');
             target.onclick = () => {
                 request(document.createElement('div'), 'detached');
-                request(target, 'active');
+                request(target, 'enter');
+                events.push('enter:returned');
                 request(document.documentElement, 'repeat');
             };
         "#;
@@ -8122,12 +8132,30 @@ mod tests {
         session.dispatch_event(body.0, "click", 0., 0.);
         assert_eq!(
             session.repl_eval("events.join()").0,
-            "load:TypeError,detached:TypeError,active:ok,repeat:TypeError"
+            "load:TypeError,enter:returned,detached:TypeError,enter:ok,repeat:TypeError,enter:change"
         );
         assert_eq!(
             session.repl_eval("document.fullscreenElement === target").0,
             "true"
         );
+        // A new activation on the same element does not cause another transition.
+        session.repl_eval("events.length = 0");
+        session.dispatch_event(body.0, "click", 0., 0.);
+        assert_eq!(
+            session.repl_eval("events.join()").0,
+            "enter:returned,detached:TypeError,enter:ok,repeat:TypeError"
+        );
+        assert_eq!(*changes.lock().unwrap(), [true]);
+        assert_eq!(session.repl_eval("exitAndRecord()").0, "true");
+        session.repl_eval("document.exitFullscreen()");
+        assert_eq!(
+            session.repl_eval("events.join()").0,
+            "exit:returned,exit:ok,exit:change"
+        );
+        assert_eq!(*changes.lock().unwrap(), [true, false]);
+
+        changes.lock().unwrap().clear();
+        session.dispatch_event(body.0, "click", 0., 0.);
         assert_eq!(*changes.lock().unwrap(), [true]);
         assert_eq!(
             session
